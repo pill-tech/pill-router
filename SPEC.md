@@ -1,0 +1,198 @@
+# pill-router Technical Specification (v1)
+
+## 1. Architecture Overview
+
+`pill-router` is a single-binary Rust service (`axum` + `tokio` + SQLite WAL + embedded React/Vite UI) that unifies four concerns into one clean runtime:
+
+1. **Dual-Plane AI Router (ACP-First + HTTP `/v1/*`)**
+2. **Quota Bucket Graph & Internal Per-Model Burn Tracker**
+3. **Horizon Beam-Search Banked-Reset Optimizer (Auto-Consume ON by default)**
+4. **Hosted MCP Control Plane (`/mcp`) & Human-First Web Portal**
+
+### Workspace Crates
+
+| Crate | Responsibility |
+| --- | --- |
+| `crates/core` | Config, single-writer SQLite WAL + lockfile, AES-256-GCM credential vault, canonical model routes, Quota Bucket Graph, internal per-model burn ledger, session affinity store (monotonic lock guard), family-scoped thought-signature store. |
+| `crates/planner` | Capacity calibration (API-equivalent $/tier), 24h/7d hour-of-day demand model, multi-account hourly simulator, Horizon Beam-Search Reset Optimizer, reset-prep routing hints, idempotent redemption ledger. |
+| `crates/proxy` | HTTP data plane (`/v1/messages`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/models`), custom API provider pool (failover, weighted LB, EWMA latency, lowest cost, $ budget caps, circuit breakers), protocol translation, thinking/signature preservation, empty/SSE-error failover, remote image prefetch, opt-in Claude/Codex OAuth HTTP executors. |
+| `crates/acp` | ACP-first subscription router (stdio, HTTP-SSE, WebSocket ingress), isolated per-account harness homes (`claude`, `codex`, `antigravity`, `muse acp`), remote OAuth/device sign-in state machine, live quota pollers. |
+| `crates/mcp` | Hosted Streamable HTTP MCP server (`/mcp`) + local stdio bridge (`pill-router mcp-stdio`) exposing full control-plane parity with strict secret redaction. |
+| `crates/server` | `pill-router` binary, Axum server, three independent optional auth gates, hot config reload, graceful drain, embedded Web Portal (`rust-embed`), CLI (`serve`, `mcp-stdio`, `doctor`, `version`). |
+
+---
+
+## 2. Subscription Providers & Compliance Model (ACP-First + Opt-In HTTP OAuth)
+
+| Provider | Primary Plane | Isolated Home | Opt-In HTTP OAuth | Quota & Grant Source |
+| --- | --- | --- | --- | --- |
+| **Claude Code** | ACP (`claude`) | Per-account dir | Allowed (`http_oauth_enabled`, default `false`) | `api.anthropic.com/api/oauth/usage?cedar_ember=1` + unified response headers |
+| **Codex** | ACP (`codex`) | Per-account dir | Allowed (`http_oauth_enabled`, default `false`) | `chatgpt.com/backend-api/wham/usage` + `/wham/rate-limit-reset-credits` |
+| **Antigravity** | ACP (`antigravity`) | Per-account dir | **Forbidden** (strictly ACP-only) | Official Antigravity quota surface (per-family 5h/7d + per-model + `VALIDATION_REQUIRED` gating) |
+| **Muse** | ACP (`muse acp`) | Per-account dir | **Forbidden** (strictly ACP-only) | `muse usage` / ACP allowance reporting |
+
+### Compliance invariant
+Antigravity and Muse cannot be configured for raw HTTP OAuth execution. This is enforced in the domain type system (`ProviderKind::supports_http_oauth()`) and validated on config load, Admin API writes, and MCP writes.
+
+### Remote Sign-In Flow (Web Portal + MCP)
+Because `pill-router` may run headless on a remote server, every subscription provider supports a two-step remote sign-in state machine:
+1. `account_signin_start(provider, label)` → returns `{ flow_id, kind: "oauth_url" | "device_code", auth_url, user_code?, expires_at, instructions }`.
+2. `account_signin_complete(flow_id, callback_url_or_code)` → exchanges/verifies credentials, stores tokens in the encrypted vault, runs an initial quota/profile probe, and marks the account active.
+
+---
+
+## 3. Custom API Providers (1 to N)
+
+Users can register any number of custom API providers and keys:
+- **Dialects:** `openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`.
+- **Capabilities per provider:** base URL, encrypted API key (or multiple keys per provider), custom headers, model alias map (`canonical_model -> upstream_model`), optional param transforms (e.g., strip unsupported thinking fields, enforce standard service tier), rate-limit/retry HTTP status policy, circuit breaker thresholds, and **daily / monthly USD spend caps** (auto-trips to the next tier when hit).
+- **Pool strategies:**
+  - `ordered_failover` (priority + circuit breaker)
+  - `weighted_lb` (weighted round-robin / smooth weighted)
+  - `lowest_latency` (EWMA TTFT)
+  - `lowest_cost` (cheapest $/1M tokens)
+  - `least_active` (fewest concurrent in-flight streams)
+
+---
+
+## 4. Canonical Model Routes & Internal Quota Bucket Graph
+
+Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, `gemini-4-neon`). Each canonical model owns an ordered list of **Tiers**, where each tier is either a **Subscription Pool** (e.g., 5 Claude Code accounts, or 2 Antigravity accounts drawing from `claude_gpt`) or a **Custom API Provider Pool**.
+
+### Internal Quota Bucket Graph
+- Each account owns 1..N live **Quota Buckets**:
+  - `five_hour` (rolling 5h session window)
+  - `seven_day` (7d weekly window)
+  - `scoped_weekly:<model_or_family>` (e.g., Anthropic Fable allowance with `allowance_of_weekly` share, or Antigravity family buckets like `claude_gpt`, `gemini_argon`, `gemini`)
+  - `spend_cap` (optional OpenAI business individual spend cap)
+- Every `(account, model)` edge links to the exact bucket(s) it draws from.
+- Internally, every completed request records **per-model burn** (`requests`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_read_tokens`, `cache_write_tokens`, `api_equiv_usd`, `bucket_delta_pct`) in hourly SQLite rollups, so shared-bucket accounts still expose exact per-model attribution and cache-hit rates.
+
+### Optimal Default Routing Policies (Overridable per Tier)
+- **Claude Code:** `soonest_7d_reset` (drain expiring weekly capacity first, spilling on 5h saturation, preserving session affinity).
+- **Codex:** `soonest_7d_reset` + spend-cap awareness + reset-prep hints for accounts holding `restarts_week` credits.
+- **Antigravity:** `family_soonest_reset` (evaluates the exact family bucket for the requested model; auto-excludes `VALIDATION_REQUIRED` and ineligible tiers).
+- **Muse:** `most_remaining` (spreads across remaining allowance & concurrency).
+- **All selectable strategies:** `soonest_7d_reset`, `soonest_5h_reset`, `most_remaining`, `least_active_sessions`, `strict_priority`, `weighted_lb`, `lowest_latency_ewma`, `lowest_cost`.
+
+---
+
+## 5. Protocol & Proxy Fidelity Guarantees
+
+1. **Session Affinity & Prompt-Cache Protection:**
+   - Extracts session key from ACP `sessionId`, headers (`x-session-id`, `x-opencode-session`, `x-claude-code-session-id`, `x-session-affinity`), or body (`prompt_cache_key`, `session_id`, `conversation_id`, `metadata.user_id`).
+   - Short-lock wait (configurable, default up to 8s) for transient upstream glitches so a warm prompt cache isn't evicted prematurely; immediate failover on hard quota exhaustion or non-transient errors.
+   - **Monotonic lock guard:** Every request stamps `sent_at`. An older in-flight `200` (`sent_at < lock.rejected_at`) never clears a fresher `429` quota lock.
+2. **Empty & SSE-Embedded Error Failover:**
+   - Streams are buffered in a small pre-commit peek window until real user-visible progress (text delta, thinking delta, tool call delta, image output) arrives. Empty completions or SSE-embedded capacity/overload errors transparently retry or fail over to the next eligible account/tier without corrupting client state.
+3. **Preserve Thinking & Thought Signatures:**
+   - Lossless passthrough of reasoning/thinking blocks across Anthropic, OpenAI Responses, and Gemini formats.
+   - Family-scoped thought-signature store (`claude` vs `gemini` vs `openai`) with in-memory LRU + SQLite persistence; never replays a signature across incompatible families; separates private/unlogged requests from logged captures.
+4. **Server-Side Compaction:**
+   - First-class `/v1/responses/compact` support including headerless response classification (sniffs initial bytes for SSE vs JSON without losing bytes).
+   - Preserves Anthropic compaction headers/betas and streaming/non-streaming semantics.
+5. **Image Generation & Multimodal:**
+   - Dedicated `/v1/images/generations` plus chat-embedded image generation models.
+   - Automatic remote image URL → base64 prefetch for upstream providers that cannot fetch remote URLs.
+6. **Cache-Rate Telemetry:**
+   - Computes `cache_hit_rate = cache_read_tokens / (input_tokens + cache_read_tokens + cache_write_tokens)` per model, account, provider, and overall.
+
+---
+
+## 6. Smart Banked-Reset Optimizer (Auto-Consume ON by Default)
+
+### Grant Model
+Each subscription account exposes 0..N normalized `BankedGrant` records:
+- `id`, `account_id`, `provider`, `label`
+- `scope`: `all_models` | `scoped(model_or_family)`
+- `clears`: subset of `["five_hour", "seven_day", "scoped_weekly"]`
+- `gives_back_weekly`: `bool` (Anthropic scoped grants returning consumed weekly share)
+- `restarts_week`: `bool` (`false` for Anthropic — keeps existing reset timestamp; `true` for OpenAI — resets 7d clock to `now + 7d`, forfeiting the upcoming natural refill)
+- `requires_limit`: `bool` (must be at/near limit before provider accepts redemption)
+- `starts_at`, `expires_at`, `cooldown_until`, `usable_now`, `paused`, `unavailable_reason`, `resets_left`
+
+### Capacity Calibration & Demand Forecast
+- Learns API-equivalent USD per full 7d and 5h window per plan tier from measured history (`spent_since_window_open / utilization_frac`, median across accounts), falling back to nominal tier weights until calibrated.
+- Builds an hourly demand profile over a 14-day (or 30-day) horizon blending 24h recent burn (60%) and 7d baseline (40%) modulated by the 7-day hour-of-day shape.
+
+### Horizon Beam-Search Optimizer
+Runs every 5 minutes (and on demand after quota changes). Searches grant-redemption schedules over the planning horizon with bounded beam width (`W = 24`) to maximize:
+
+```
+NetValue(schedule) =
+    avoided_api_fallback_usd
+  + recovered_working_hours * value_per_hour
+  - forfeited_natural_refill_usd        // penalizes premature OpenAI restarts_week
+  - unused_grant_opportunity_cost       // favors spending expiring grants before non-expiring ones
+```
+
+**Three intelligent mechanisms:**
+1. **Shortfall Rescue (5h-blip immune):** Ignores transient 5h dips that resolve within the session window; schedules a reset only when weekly capacity runs genuinely dry (or spills onto paid API fallback above the configured threshold).
+2. **Expiry Harvest:** Detects grants that will expire before natural shortfall occurs and schedules them at the highest-recoverable-usage moment before `expires_at` (never wasting a grant at 0 value).
+3. **Closed-Loop Reset-Prep Routing Hints:** Emits soft routing hints back to the router:
+   - *Post-reset drain for `restarts_week` grants:* When an account holding an OpenAI credit has just naturally reset (`ahead > 0.75` of its week), prioritize routing to it so when it reaches limit, redeeming the credit recovers maximum net weekly capacity.
+   - *Expiry prep for `requires_limit` grants:* When a `requires_limit` grant is approaching expiry, bias traffic onto that account so it cleanly reaches eligibility in time to harvest.
+
+### Auto-Consume Policy & Safety
+- **Global default: `auto_consume_enabled = true` (ON by default).**
+- One-click toggle to switch globally to `suggest_only` (OFF).
+- Per-provider and per-grant overrides: `inherit | auto | suggest_only | hold`.
+- **Idempotency & audit:** Every redemption generates a stable `request_id` recorded in SQLite (`redemptions` table) before calling the upstream redeem endpoint; ambiguous outcomes retry with the same `request_id`, never double-spending.
+
+---
+
+## 7. Hosted MCP Server (`/mcp`)
+
+Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-router mcp-stdio --url <router-url>`.
+
+### Tool Catalog (Full Control-Plane Parity)
+- **Accounts & Sign-In:**
+  - `accounts_list` — list all subscription accounts, status, `needs_signin`, `validation_required`, `expiring_soon`, active buckets
+  - `account_signin_start` — begin remote OAuth / device-code flow
+  - `account_signin_complete` — complete remote sign-in with callback URL / code
+  - `account_health_check` — trigger live quota/auth probe on one or all accounts
+  - `account_toggle` — enable/disable account or toggle opt-in `http_oauth_enabled` (rejected for Antigravity/Muse)
+  - `account_remove` — remove account and wipe vault entry
+- **Quotas & Banked Resets:**
+  - `quotas_summary` — human-readable runway, pooled capacity across all models/providers, cache hit rate, attention flags
+  - `quotas_forecast` — hourly 7d/14d projection with and without resets
+  - `resets_plan` — full optimizer output: actionable recommendations, plain-English explanations, expiry harvest alerts, routing hints
+  - `reset_spend` — redeem a specific grant now (idempotent `request_id`)
+  - `reset_policy_set` — toggle global auto-consume or set per-provider / per-grant override (`auto | suggest_only | hold`)
+- **Models & Custom API Providers:**
+  - `models_list` — list canonical models and effective health
+  - `model_route_get` / `model_route_set` — inspect or configure ordered tiers & strategy per model
+  - `api_provider_list` / `api_provider_upsert` / `api_provider_delete` — manage custom API providers, keys, aliases, caps, LB policies
+  - `route_test` — dry-run (or live probe) showing exact tier/account selected, affinity match, and fallback chain
+- **Observability:**
+  - `usage_stats` — per-model internal burn, cache-hit rates, subscription API-equivalent value vs. paid API spend
+  - `errors_recent` — recent failures separated into `upstream` vs. `local` provenance
+
+**Secret redaction invariant:** No MCP tool or Admin API endpoint ever returns plaintext tokens, cookies, or API keys.
+
+---
+
+## 8. Independent Optional Authentication & Vault
+
+Three completely independent auth toggles (each can be `none` or enabled):
+1. **Data Plane (`auth.api`):** `none` | `api_keys` (multi-key table with optional per-key model allowlist, rate limit, monthly USD cap, and expiry).
+2. **Web Portal (`auth.portal`):** `none` | `password` (Argon2id hash, HTTP-only SameSite=Lax signed session cookie).
+3. **MCP Server (`auth.mcp`):** `none` | `bearer_tokens` (scoped `read_only` or `admin`; can optionally share Data Plane API keys).
+
+### Encrypted Credential Vault
+- Master 256-bit key loaded from: `PILL_ROUTER_MASTER_KEY` env → OS Keychain (`pill-router-master-key`) → auto-generated `0600` keyfile in data dir.
+- Every secret stored in SQLite is encrypted with AES-256-GCM + random 96-bit nonce + AAD bound to `(record_id, secret_kind)`.
+
+---
+
+## 9. Web Portal UX (`pill.dev` Brand)
+
+Built in React + TypeScript + Vite using `@ui-sdk/react` for accessible interactive controls, embedded into the Rust binary via `rust-embed`, styled strictly with `DESIGN.md` (`pill.dev` Ink/Paper/Signal, Instrument Sans + JetBrains Mono, flat 12px panels, 999px pill controls, Control Start-Edge Alignment, minimal copy, light & dark, responsive down to 390px).
+
+### Views
+1. **Overview (Runway & All-Models Quotas):** Top plain-English runway hero ("3.8 days Claude · 5.2 days Codex · 87% cache hit"), urgent action strip (accounts needing sign-in or verification), and unified all-models capacity bars across every provider and model family.
+2. **Resets & Forecast:** Clean 7d/14d runway chart toggling `Without resets` vs `With smart resets`, global Auto-Consume pill (ON by default), and scannable **Reset Action Cards** (what it clears, expiry countdown, why the optimizer picked Wait / Spend now / Harvest, exact hours/USD gained, `Spend now` / `Auto` / `Hold` pills).
+3. **Models & Routes:** Visual stacked tier waterfall per canonical model, reorder tiers, pick routing strategy, click `Test route`.
+4. **Accounts & APIs:** Unified Accounts (Claude, Codex, Antigravity, Muse) with remote sign-in modal + Custom API Providers drawer (dialect, keys, aliases, LB strategy, spend cap).
+5. **Usage & Cache:** Cache hit rate breakdown, per-model internal burn inside shared buckets, subscription value harvested vs. paid API spend, live request/error log with upstream-vs-local badges.
+6. **Access & MCP:** Independent toggles for Data Plane keys, Web Portal password, MCP auth, plus one-click copyable MCP client configs.

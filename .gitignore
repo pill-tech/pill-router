@@ -1,0 +1,24 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Frontend
+/web/node_modules
+/web/dist
+/web/.vite
+
+# Runtime & secrets
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+.env
+.env.*
+*.key
+*.pem
+/data/
+
+# Tooling & OS
+.taste-skill/
+.DS_Store
+*.log
