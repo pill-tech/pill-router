@@ -8,4 +8,5 @@ pub mod auth;
 pub mod doctor;
 pub mod guard;
 pub mod lifecycle;
+pub mod service;
 pub mod ui;

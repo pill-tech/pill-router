@@ -876,3 +876,102 @@ fn default_scratch_root_is_per_user_and_outside_the_data_dir() {
     assert!(name.starts_with("pill-router-sessions"), "{name}");
     assert!(name != "pill-router-sessions" || std::env::var_os("XDG_RUNTIME_DIR").is_some());
 }
+
+async fn headless_mode_requested(modes: Option<&str>) -> Option<String> {
+    let e = env("strict_priority");
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    if let Some(m) = modes {
+        std::fs::write(home.join("mock-modes"), m).unwrap();
+    }
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(matches!(events.last().unwrap(), PromptEvent::Done { .. }));
+    std::fs::read_to_string(home.join("mock-set-mode")).ok()
+}
+
+#[tokio::test]
+async fn headless_sessions_only_request_advertised_modes() {
+    assert_eq!(
+        headless_mode_requested(Some(r#"["default","plan"]"#))
+            .await
+            .as_deref(),
+        Some("plan")
+    );
+    // Antigravity / Codex style: no plan mode advertised.
+    assert_eq!(
+        headless_mode_requested(Some(r#"["default","auto_edit","yolo"]"#))
+            .await
+            .as_deref(),
+        Some("default")
+    );
+    assert_eq!(headless_mode_requested(Some(r#"["yolo"]"#)).await, None);
+    assert_eq!(headless_mode_requested(None).await, None);
+}
+
+#[tokio::test]
+async fn antigravity_authenticates_with_oauth_personal_when_offered() {
+    use pill_router_core::config::HarnessBinary;
+    let mut cfg = common::base_config("strict_priority");
+    cfg.accounts.push(
+        pill_router_core::RouterConfig::parse(
+            "[[accounts]]\nid = \"ag1\"\nprovider = \"antigravity\"\n",
+        )
+        .unwrap()
+        .accounts
+        .remove(0),
+    );
+    cfg.harness.binaries.insert(
+        SubscriptionProvider::Antigravity,
+        HarnessBinary {
+            path: common::mock_bin(),
+            args: vec![],
+        },
+    );
+    cfg.signin.antigravity = Some(pill_router_core::config::SigninProviderConfig {
+        client_id: Some("test-client".into()),
+        client_secret: Some("test-client-secret".into()),
+        ..Default::default()
+    });
+    let e = common::env_with(cfg);
+    e.store_credential("ag1", SubscriptionProvider::Antigravity, "ag-token");
+    let offered = r#"[{"id":"oauth-personal","name":"Google"}]"#;
+    let ag_home = e.home(SubscriptionProvider::Antigravity, "ag1");
+    std::fs::create_dir_all(&ag_home).unwrap();
+    std::fs::write(ag_home.join("mock-auth-methods"), offered).unwrap();
+    let acct = e.config.current().account("ag1").cloned().unwrap();
+    let child = e.harness.child(&acct).await.unwrap();
+    assert!(child.is_alive());
+    assert_eq!(
+        std::fs::read_to_string(ag_home.join("mock-authenticated")).unwrap(),
+        "oauth-personal"
+    );
+    // The isolated home carries the settings and the authorized-user token.
+    let settings =
+        std::fs::read_to_string(ag_home.join(".gemini/antigravity-acp/settings.json")).unwrap();
+    assert_eq!(settings, "{\"auth\":{\"type\":\"oauth-personal\"}}\n");
+    let token: Value = serde_json::from_str(
+        &std::fs::read_to_string(ag_home.join(".gemini/antigravity-acp/acp_token.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(token["type"], "authorized_user");
+    assert_eq!(token["token"], "ag-token");
+    assert_eq!(token["client_id"], "test-client");
+    assert_eq!(token["client_secret"], "test-client-secret");
+    assert!(ag_home.join(".gemini/antigravity-acp/tmp").is_dir());
+
+    // Other providers never authenticate, even when a method is offered.
+    let cc_home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&cc_home).unwrap();
+    std::fs::write(cc_home.join("mock-auth-methods"), offered).unwrap();
+    let acct = e.config.current().account("a1").cloned().unwrap();
+    e.harness.child(&acct).await.unwrap();
+    assert!(!cc_home.join("mock-authenticated").exists());
+    let log = std::fs::read_to_string(cc_home.join("mock-methods.log")).unwrap();
+    assert!(!log.contains("authenticate"));
+}

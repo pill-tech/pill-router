@@ -12,7 +12,7 @@ use tokio::sync::watch;
 
 use pill_router_acp::{
     AcpRouter, AnthropicRedeemer, HarnessManager, OAuthRefresher, OpenAiRedeemer, PollerLoop,
-    PostPollHook, SigninManager, SigninSettings, http_router,
+    PostPollHook, SigninManager, SigninSettingsSource, http_router,
 };
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
 use pill_router_core::quota::AccountQuota;
@@ -187,7 +187,8 @@ pub fn bootstrap(
         vault.clone(),
         data_dir.clone(),
         http.clone(),
-        SigninSettings::from_env(),
+        // `[signin]` + environment, re-read on every use (hot reload safe).
+        SigninSettingsSource::ConfigAndEnv,
     );
     // A live harness rotates its own token: no proactive refresh under it.
     let live = Arc::downgrade(&harness);
@@ -203,7 +204,7 @@ pub fn bootstrap(
         pool.clone(),
         data_dir.clone(),
         http.clone(),
-        SigninSettings::from_env(),
+        SigninSettingsSource::ConfigAndEnv,
         pollers,
     ));
 

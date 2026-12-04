@@ -28,11 +28,56 @@ cargo run --release -p pill-router -- serve     # http://127.0.0.1:8317
 | `pill-router acp-stdio --url <router>` | ACP over stdio, bridged to a running router |
 | `pill-router mcp-stdio --url <router>` | MCP over stdio, bridged to a running router's `/mcp` |
 | `pill-router doctor` | Read-only environment checks |
+| `pill-router service install\|status\|uninstall\|print` | Run the router as a per-user background service |
 | `pill-router version` | Print the version |
 
 The master key comes from `PILL_ROUTER_MASTER_KEY` (base64 or hex, 32 bytes), the OS keychain when `vault.use_keychain = true`, or an auto-generated `0600` keyfile at `<data_dir>/private/master.key`. The database lives next to it in `<data_dir>/private/`; per-account harness homes live in `<data_dir>/homes/`. Files from older releases in the data directory root are moved into `private/` on first start.
 
 > **Subscription routes execute tools.** `/acp` and `/v1/*` requests routed to subscription accounts drive real agent harnesses that can read and write files and run commands as the router's user, so a data-plane key that reaches them is owner access to harness-readable files. Keep the router on loopback, or enable auth before binding to another address: on non-loopback binds, `/acp`, `/v1` subscription routes, an open admin API and open MCP are refused until their auth is on (or `server.allow_insecure_remote = true`). See [`SECURITY.md`](SECURITY.md).
+
+## Harnesses
+
+Each subscription account runs the provider's ACP server in its own home under `<data_dir>/homes/`, with the provider's config directory, credential file and telemetry switches pointed there. With no `[harness.binaries.<provider>]` entry, pill-router searches `PATH`:
+
+| Provider | Default ACP server | Notes |
+| --- | --- | --- |
+| `claude_code` | `claude-agent-acp` (or `claude-code-acp`) | Reads `<home>/.claude/.credentials.json` |
+| `codex` | `codex-acp` | Reads `<home>/.codex/auth.json`; `config.toml` forces file-based ChatGPT credentials |
+| `antigravity` | `agy_acp_server.par` (`.exe` on Windows) | `ANTIGRAVITY_ACP_EXECUTABLE` overrides; `--uid=` on Linux; signs in with `oauth-personal` from `<home>/.gemini/antigravity-acp/acp_token.json` |
+| `muse` | `muse acp` | Device sign-in through the Muse CLI |
+
+```toml
+[harness.binaries.codex]
+path = "/usr/local/bin/codex-acp"
+args = []
+```
+
+A configured entry is used exactly as written. `pill-router doctor` shows which binary each provider resolves to.
+
+## Remote sign-in
+
+The portal's **Add account** and the `account_signin_start` MCP tool return a sign-in link (or a device code for Muse). Claude Code and Codex use their public PKCE clients out of the box. Antigravity signs in with Google OAuth, which needs a client ID and secret of your own:
+
+```toml
+[signin.antigravity]
+client_id = "<your Google OAuth client id>"
+client_secret = "<your Google OAuth client secret>"
+```
+
+Every field of `[signin.claude_code]`, `[signin.codex]` and `[signin.antigravity]` (`client_id`, `client_secret`, `authorize_url`, `token_url`, `redirect_uri`, `scopes`) can also come from `PILL_ROUTER_<PROVIDER>_OAUTH_<FIELD>` environment variables (`<PROVIDER>` is `CLAUDE_CODE`, `CODEX` or `ANTIGRAVITY`; `SCOPES` is space-separated). Environment variables win over `config.toml`, which wins over the built-in defaults. Config edits apply without a restart. Client secrets stay in the `0600` config file and are redacted from logs, the Admin API and MCP.
+
+`GET /api/accounts/signin/providers` (MCP: `accounts_signin_providers`) reports, per provider, whether sign-in is ready and which variables are missing. The portal shows the same and keeps **Continue** disabled until a provider is configured.
+
+## Running as a service
+
+```bash
+pill-router --config /path/to/pill-router.toml service install    # write the unit and load it
+pill-router service status                                         # unit file present? loaded?
+pill-router service print --target linux                           # render without installing
+pill-router service uninstall                                      # unload and remove
+```
+
+On macOS this writes a launchd agent at `~/Library/LaunchAgents/dev.pill.router.plist` (`RunAtLoad`, `KeepAlive`, logs in `<data_dir>/logs/pill-router.log`). On Linux it writes a systemd user unit at `~/.config/systemd/user/pill-router.service` (`Restart=on-failure`, logs in the journal). `--binary`, `--log-path` and `--env-file` (a file of `KEY=value` lines, e.g. the `PILL_ROUTER_*_OAUTH_*` variables) adjust the unit; `install --no-load` only writes it. The unit keeps the `PATH` it was installed with, so harness binaries resolve as they do in your shell.
 
 See [`SPEC.md`](SPEC.md) for the full technical architecture.
 

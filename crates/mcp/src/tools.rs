@@ -70,6 +70,12 @@ pub const TOOLS: &[ToolDef] = &[
         schema: empty,
     },
     ToolDef {
+        name: "accounts_signin_providers",
+        description: "Sign-in readiness per provider: whether its OAuth client is configured, and the environment variables or config.toml [signin.<provider>] section still to set. Never returns secrets.",
+        admin: false,
+        schema: empty,
+    },
+    ToolDef {
         name: "account_signin_start",
         description: "Begin a remote sign-in (OAuth URL or device code) for a subscription provider. Pass account_id to re-sign an existing account in place.",
         admin: true,

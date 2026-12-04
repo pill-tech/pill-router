@@ -31,6 +31,9 @@ pub struct RouterConfig {
     pub accounts: Vec<AccountConfig>,
     pub api_providers: Vec<ApiProviderConfig>,
     pub models: Vec<ModelRoute>,
+    /// OAuth client overrides for remote sign-in (`[signin.<provider>]`).
+    #[serde(skip_serializing_if = "SigninConfig::is_empty")]
+    pub signin: SigninConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -214,14 +217,129 @@ pub struct HarnessConfig {
 }
 
 impl HarnessConfig {
+    /// The harness to launch for `provider` (see [`resolve_harness_binary`]).
     pub fn binary_for(&self, provider: SubscriptionProvider) -> HarnessBinary {
-        self.binaries
-            .get(&provider)
-            .cloned()
-            .unwrap_or_else(|| HarnessBinary {
-                path: provider.default_harness_binary().to_string(),
-                args: provider.default_harness_args(),
-            })
+        resolve_harness_binary(
+            provider,
+            self.binaries.get(&provider),
+            |k| std::env::var(k).ok(),
+            std::env::var_os("PATH").as_deref(),
+        )
+    }
+}
+
+/// Resolve the harness binary for `provider`:
+///
+/// 1. `[harness.binaries.<provider>]` from the config, verbatim;
+/// 2. the provider's environment override (e.g. `ANTIGRAVITY_ACP_EXECUTABLE`);
+/// 3. the first of the provider's candidate names found on `path`;
+/// 4. the primary default name, so a missing binary fails with a clear name.
+pub fn resolve_harness_binary(
+    provider: SubscriptionProvider,
+    configured: Option<&HarnessBinary>,
+    env: impl Fn(&str) -> Option<String>,
+    path: Option<&std::ffi::OsStr>,
+) -> HarnessBinary {
+    if let Some(b) = configured {
+        return b.clone();
+    }
+    let args = provider.default_harness_args();
+    if let Some(v) = provider
+        .harness_binary_env()
+        .and_then(&env)
+        .filter(|v| !v.trim().is_empty())
+    {
+        return HarnessBinary { path: v, args };
+    }
+    let found = provider
+        .harness_binary_candidates()
+        .iter()
+        .find_map(|name| find_on_path(name, path));
+    HarnessBinary {
+        path: found
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| provider.default_harness_binary().to_string()),
+        args,
+    }
+}
+
+/// `bin` itself when it is a path to a file, else the first `path` entry holding it.
+pub fn find_on_path(bin: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let p = Path::new(bin);
+    if p.components().count() > 1 {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    std::env::split_paths(path?)
+        .map(|d| d.join(bin))
+        .find(|c| c.is_file())
+}
+
+/// OAuth client overrides for one sign-in provider. Every field is optional;
+/// unset fields keep the built-in default (environment variables win over both).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SigninProviderConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Kept in the 0600 config file only; redacted from every other output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<SecretString>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+}
+
+impl SigninProviderConfig {
+    /// The configured client secret, ignoring empty and redaction-marker values.
+    pub fn secret(&self) -> Option<&SecretString> {
+        self.client_secret
+            .as_ref()
+            .filter(|s| !s.expose().trim().is_empty() && s.expose() != crate::secret::REDACTED)
+    }
+}
+
+/// `[signin]`: per-provider OAuth client overrides.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SigninConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_code: Option<SigninProviderConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex: Option<SigninProviderConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<SigninProviderConfig>,
+}
+
+impl SigninConfig {
+    pub fn is_empty(&self) -> bool {
+        self.claude_code.is_none() && self.codex.is_none() && self.antigravity.is_none()
+    }
+
+    /// Overrides for an OAuth provider (`None` for Muse or when unset).
+    pub fn provider(&self, provider: SubscriptionProvider) -> Option<&SigninProviderConfig> {
+        match provider {
+            SubscriptionProvider::ClaudeCode => self.claude_code.as_ref(),
+            SubscriptionProvider::Codex => self.codex.as_ref(),
+            SubscriptionProvider::Antigravity => self.antigravity.as_ref(),
+            SubscriptionProvider::Muse => None,
+        }
+    }
+
+    /// `(provider key, secret)` for every configured client secret.
+    fn client_secrets(&self) -> Vec<(&'static str, &SecretString)> {
+        [
+            ("claude_code", &self.claude_code),
+            ("codex", &self.codex),
+            ("antigravity", &self.antigravity),
+        ]
+        .into_iter()
+        .filter_map(|(k, p)| p.as_ref().and_then(|p| p.secret()).map(|s| (k, s)))
+        .collect()
     }
 }
 
@@ -709,12 +827,53 @@ impl ConfigStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let text = if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            serde_json::to_string_pretty(cfg)?
-        } else {
-            cfg.to_toml()?
-        };
+        let json = path.extension().and_then(|e| e.to_str()) == Some("json");
+        let text = render_config_file(cfg, json)?;
         crate::layout::write_private_file(path, text.as_bytes())
+    }
+}
+
+/// Render the config for its own (0600) file. `SecretString` serializes as a
+/// redaction marker everywhere, so `[signin.<provider>] client_secret` values
+/// are written back explicitly here; no other output path ever carries them.
+fn render_config_file(cfg: &RouterConfig, json: bool) -> CoreResult<String> {
+    let secrets = cfg.signin.client_secrets();
+    if secrets.is_empty() {
+        return if json {
+            Ok(serde_json::to_string_pretty(cfg)?)
+        } else {
+            cfg.to_toml()
+        };
+    }
+    let mut v = serde_json::to_value(cfg)?;
+    for (provider, secret) in secrets {
+        if let Some(p) = v
+            .get_mut("signin")
+            .and_then(|s| s.get_mut(provider))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            p.insert(
+                "client_secret".into(),
+                serde_json::Value::String(secret.expose().to_string()),
+            );
+        }
+    }
+    if json {
+        return Ok(serde_json::to_string_pretty(&v)?);
+    }
+    strip_nulls(&mut v);
+    toml::to_string_pretty(&v).map_err(|e| CoreError::Config(e.to_string()))
+}
+
+/// TOML has no null: drop `null` object members (unset options) recursively.
+fn strip_nulls(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            m.retain(|_, x| !x.is_null());
+            m.values_mut().for_each(strip_nulls);
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(strip_nulls),
+        _ => {}
     }
 }
 
@@ -891,6 +1050,100 @@ mod tests {
                 .is_err()
         );
         assert!(store.current().reset_policy.auto_consume_enabled);
+    }
+
+    #[test]
+    fn signin_section_parses_and_secret_survives_persist_only_on_disk() {
+        let text = r#"
+            [signin.antigravity]
+            client_id = "ag-client"
+            client_secret = "ag-secret-value"
+            scopes = ["s1", "s2"]
+
+            [signin.claude_code]
+            redirect_uri = "https://example.invalid/cb"
+        "#;
+        let cfg = RouterConfig::parse(text).unwrap();
+        let ag = cfg.signin.antigravity.as_ref().unwrap();
+        assert_eq!(ag.client_id.as_deref(), Some("ag-client"));
+        assert_eq!(ag.secret().unwrap().expose(), "ag-secret-value");
+        assert_eq!(
+            cfg.signin
+                .claude_code
+                .as_ref()
+                .unwrap()
+                .redirect_uri
+                .as_deref(),
+            Some("https://example.invalid/cb")
+        );
+        // Every non-file output redacts the secret.
+        assert!(!format!("{cfg:?}").contains("ag-secret-value"));
+        assert!(
+            !serde_json::to_string(&cfg)
+                .unwrap()
+                .contains("ag-secret-value")
+        );
+        assert!(!cfg.to_toml().unwrap().contains("ag-secret-value"));
+
+        for ext in ["toml", "json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("c.{ext}"));
+            let store = ConfigStore::new(cfg.clone(), Some(path.clone())).unwrap();
+            store
+                .update(|c| {
+                    c.reset_policy.auto_consume_enabled = false;
+                    Ok(())
+                })
+                .unwrap();
+            let back = RouterConfig::load(&path).unwrap();
+            assert_eq!(back.signin, cfg.signin, "{ext}");
+            assert!(!back.reset_policy.auto_consume_enabled);
+        }
+    }
+
+    #[test]
+    fn redaction_marker_is_not_a_secret_and_empty_signin_is_omitted() {
+        let cfg =
+            RouterConfig::parse("[signin.antigravity]\nclient_secret = \"[REDACTED]\"\n").unwrap();
+        assert!(cfg.signin.antigravity.as_ref().unwrap().secret().is_none());
+        assert!(
+            !RouterConfig::default()
+                .to_toml()
+                .unwrap()
+                .contains("signin")
+        );
+    }
+
+    #[test]
+    fn harness_binary_resolution_order() {
+        use crate::provider::SubscriptionProvider as P;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude-code-acp");
+        std::fs::write(&bin, "").unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        let none = |_: &str| None::<String>;
+
+        // PATH fallback across candidate names.
+        let b = resolve_harness_binary(P::ClaudeCode, None, none, Some(&path));
+        assert_eq!(b.path, bin.display().to_string());
+        assert!(b.args.is_empty());
+        // Nothing found: the primary default name, for a clear error.
+        let b = resolve_harness_binary(P::Codex, None, none, Some(&path));
+        assert_eq!(b.path, "codex-acp");
+        // Configured binary wins verbatim.
+        let custom = HarnessBinary {
+            path: "/opt/x".into(),
+            args: vec!["--a".into()],
+        };
+        let b = resolve_harness_binary(P::ClaudeCode, Some(&custom), none, Some(&path));
+        assert_eq!(b, custom);
+        // Provider env override beats PATH.
+        let env = |k: &str| (k == "ANTIGRAVITY_ACP_EXECUTABLE").then(|| "/opt/agy".to_string());
+        let b = resolve_harness_binary(P::Antigravity, None, env, Some(&path));
+        assert_eq!(b.path, "/opt/agy");
+        assert_eq!(b.args, P::Antigravity.default_harness_args());
+        let b = resolve_harness_binary(P::Muse, None, none, None);
+        assert_eq!((b.path.as_str(), b.args), ("muse", vec!["acp".to_string()]));
     }
 
     #[cfg(unix)]

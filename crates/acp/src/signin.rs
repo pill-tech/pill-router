@@ -18,7 +18,7 @@
 
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
-use pill_router_core::config::AccountConfig;
+use pill_router_core::config::{AccountConfig, SigninConfig, SigninProviderConfig};
 use pill_router_core::routing::{ModelPoolRouter, account_key};
 use pill_router_core::{
     ConfigStore, CoreError, Database, OAuthCredential, SecretString, SubscriptionProvider, Vault,
@@ -36,7 +36,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::credentials::META_HOME_WRITTEN;
 use crate::error::{AcpError, AcpResult};
-use crate::harness::{MUSE_CREDENTIAL_FILE, account_home, materialize_credential};
+use crate::harness::{MUSE_CREDENTIAL_FILE, account_home, materialize_credential_with};
 use crate::pollers::{PollerRegistry, apply_poll_result};
 use crate::util::create_private_dir;
 
@@ -78,17 +78,21 @@ pub struct SigninSettings {
 impl Default for SigninSettings {
     fn default() -> Self {
         Self {
-            // Claude Code's client is not open source: its client id must be configured.
+            // Public PKCE client of the Claude Code CLI (no client secret).
             claude_code: SigninEndpoints {
-                authorize_url: "https://claude.ai/oauth/authorize".into(),
-                token_url: "https://console.anthropic.com/v1/oauth/token".into(),
-                client_id: None,
+                authorize_url: "https://claude.com/cai/oauth/authorize".into(),
+                token_url: "https://platform.claude.com/v1/oauth/token".into(),
+                client_id: Some("9d1c250a-e61b-44d9-88ed-5944d1962f5e".into()),
                 client_secret: None,
-                redirect_uri: "https://console.anthropic.com/oauth/code/callback".into(),
+                redirect_uri: "https://platform.claude.com/oauth/code/callback".into(),
                 scopes: vec![
                     "org:create_api_key".into(),
                     "user:profile".into(),
                     "user:inference".into(),
+                    "user:sessions:claude_code".into(),
+                    "user:mcp_servers".into(),
+                    "user:file_upload".into(),
+                    "user:plugins".into(),
                 ],
                 token_format: TokenFormat::Json,
                 extra_authorize_params: vec![("code".into(), "true".into())],
@@ -112,6 +116,8 @@ impl Default for SigninSettings {
                     ("codex_cli_simplified_flow".into(), "true".into()),
                 ],
             },
+            // Google OAuth clients need a secret, which is never shipped here:
+            // configure `[signin.antigravity]` or the environment variables.
             antigravity: SigninEndpoints {
                 authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
                 token_url: "https://oauth2.googleapis.com/token".into(),
@@ -136,6 +142,21 @@ impl Default for SigninSettings {
     }
 }
 
+/// The OAuth providers sign-in configures, with their environment prefix.
+pub const OAUTH_PROVIDERS: [(SubscriptionProvider, &str); 3] = [
+    (SubscriptionProvider::ClaudeCode, "CLAUDE_CODE"),
+    (SubscriptionProvider::Codex, "CODEX"),
+    (SubscriptionProvider::Antigravity, "ANTIGRAVITY"),
+];
+
+/// `PILL_ROUTER_<PROVIDER>_OAUTH_<FIELD>`.
+pub fn oauth_env_var(provider: SubscriptionProvider, field: &str) -> String {
+    format!(
+        "PILL_ROUTER_{}_OAUTH_{field}",
+        provider.as_str().to_ascii_uppercase()
+    )
+}
+
 impl SigninSettings {
     /// Defaults overlaid with `PILL_ROUTER_<PROVIDER>_OAUTH_<FIELD>` environment variables
     /// (`CLIENT_ID`, `CLIENT_SECRET`, `AUTHORIZE_URL`, `TOKEN_URL`, `REDIRECT_URI`, `SCOPES`).
@@ -144,35 +165,44 @@ impl SigninSettings {
     }
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self::from_config_and_lookup(&SigninConfig::default(), get)
+    }
+
+    /// Effective settings: environment variables > `[signin.<provider>]` > defaults.
+    pub fn from_config_and_env(cfg: &SigninConfig) -> Self {
+        Self::from_config_and_lookup(cfg, |k| std::env::var(k).ok())
+    }
+
+    pub fn from_config_and_lookup(
+        cfg: &SigninConfig,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let mut s = Self::default();
-        for (prefix, ep) in [
-            ("CLAUDE_CODE", &mut s.claude_code),
-            ("CODEX", &mut s.codex),
-            ("ANTIGRAVITY", &mut s.antigravity),
-        ] {
-            let var = |f: &str| {
-                get(&format!("PILL_ROUTER_{prefix}_OAUTH_{f}")).filter(|v| !v.trim().is_empty())
+        for (provider, _) in OAUTH_PROVIDERS {
+            let ep = s.endpoints_mut(provider);
+            if let Some(c) = cfg.provider(provider) {
+                apply_overrides(ep, c);
+            }
+            let var = |f: &str| get(&oauth_env_var(provider, f)).filter(|v| !v.trim().is_empty());
+            let env = SigninProviderConfig {
+                client_id: var("CLIENT_ID"),
+                client_secret: var("CLIENT_SECRET").map(SecretString::new),
+                authorize_url: var("AUTHORIZE_URL"),
+                token_url: var("TOKEN_URL"),
+                redirect_uri: var("REDIRECT_URI"),
+                scopes: var("SCOPES").map(|v| v.split_whitespace().map(str::to_string).collect()),
             };
-            if let Some(v) = var("CLIENT_ID") {
-                ep.client_id = Some(v);
-            }
-            if let Some(v) = var("CLIENT_SECRET") {
-                ep.client_secret = Some(SecretString::new(v));
-            }
-            if let Some(v) = var("AUTHORIZE_URL") {
-                ep.authorize_url = v;
-            }
-            if let Some(v) = var("TOKEN_URL") {
-                ep.token_url = v;
-            }
-            if let Some(v) = var("REDIRECT_URI") {
-                ep.redirect_uri = v;
-            }
-            if let Some(v) = var("SCOPES") {
-                ep.scopes = v.split_whitespace().map(str::to_string).collect();
-            }
+            apply_overrides(ep, &env);
         }
         s
+    }
+
+    fn endpoints_mut(&mut self, provider: SubscriptionProvider) -> &mut SigninEndpoints {
+        match provider {
+            SubscriptionProvider::ClaudeCode => &mut self.claude_code,
+            SubscriptionProvider::Codex => &mut self.codex,
+            SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => &mut self.antigravity,
+        }
     }
 
     pub fn endpoints(&self, provider: SubscriptionProvider) -> Option<&SigninEndpoints> {
@@ -182,6 +212,122 @@ impl SigninSettings {
             SubscriptionProvider::Antigravity => Some(&self.antigravity),
             SubscriptionProvider::Muse => None,
         }
+    }
+}
+
+fn apply_overrides(ep: &mut SigninEndpoints, c: &SigninProviderConfig) {
+    let set = |v: &Option<String>| v.clone().filter(|v| !v.trim().is_empty());
+    if let Some(v) = set(&c.client_id) {
+        ep.client_id = Some(v);
+    }
+    if let Some(v) = c.secret() {
+        ep.client_secret = Some(v.clone());
+    }
+    if let Some(v) = set(&c.authorize_url) {
+        ep.authorize_url = v;
+    }
+    if let Some(v) = set(&c.token_url) {
+        ep.token_url = v;
+    }
+    if let Some(v) = set(&c.redirect_uri) {
+        ep.redirect_uri = v;
+    }
+    if let Some(v) = c.scopes.as_ref().filter(|v| !v.is_empty()) {
+        ep.scopes = v.clone();
+    }
+}
+
+/// Where sign-in settings come from.
+#[derive(Debug, Clone)]
+pub enum SigninSettingsSource {
+    /// Fixed settings (tests, embedders).
+    Fixed(Box<SigninSettings>),
+    /// Recomputed on every use from the live `[signin]` config and the
+    /// environment, so config hot reloads apply without a restart.
+    ConfigAndEnv,
+}
+
+impl From<SigninSettings> for SigninSettingsSource {
+    fn from(s: SigninSettings) -> Self {
+        Self::Fixed(Box::new(s))
+    }
+}
+
+impl SigninSettingsSource {
+    pub fn resolve(&self, config: &ConfigStore) -> SigninSettings {
+        match self {
+            Self::Fixed(s) => (**s).clone(),
+            Self::ConfigAndEnv => SigninSettings::from_config_and_env(&config.current().signin),
+        }
+    }
+}
+
+/// Non-secret sign-in readiness of one provider (`GET /api/accounts/signin/providers`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SigninProviderStatus {
+    pub provider: SubscriptionProvider,
+    pub kind: SigninKind,
+    pub ready: bool,
+    /// Environment variables still to set before sign-in can work.
+    pub missing: Vec<String>,
+    /// Environment variables that configure this provider's sign-in.
+    pub env_vars: Vec<String>,
+    /// `config.toml` section that configures it, if any.
+    pub config_section: Option<String>,
+    pub hint: Option<String>,
+}
+
+impl SigninSettings {
+    /// Readiness of every provider. `muse_binary` is the resolved Muse CLI
+    /// path when it was found (Muse signs in through its own CLI).
+    pub fn readiness(&self, muse_binary: Option<&str>) -> Vec<SigninProviderStatus> {
+        let mut out = Vec::new();
+        for (provider, _) in OAUTH_PROVIDERS {
+            let ep = self.endpoints(provider).expect("oauth provider");
+            let mut missing = Vec::new();
+            if ep.client_id.is_none() {
+                missing.push(oauth_env_var(provider, "CLIENT_ID"));
+            }
+            // Google rejects the token exchange without the client secret.
+            let needs_secret = provider == SubscriptionProvider::Antigravity;
+            if needs_secret && ep.client_secret.is_none() {
+                missing.push(oauth_env_var(provider, "CLIENT_SECRET"));
+            }
+            let mut env_vars = vec![oauth_env_var(provider, "CLIENT_ID")];
+            if needs_secret {
+                env_vars.push(oauth_env_var(provider, "CLIENT_SECRET"));
+            }
+            let section = format!("signin.{}", provider.as_str());
+            let hint = (!missing.is_empty()).then(|| {
+                format!(
+                    "Set {} or add them to [{section}] in config.toml, then reload.",
+                    missing.join(" and ")
+                )
+            });
+            out.push(SigninProviderStatus {
+                provider,
+                kind: SigninKind::OauthUrl,
+                ready: missing.is_empty(),
+                missing,
+                env_vars,
+                config_section: Some(section),
+                hint,
+            });
+        }
+        out.push(SigninProviderStatus {
+            provider: SubscriptionProvider::Muse,
+            kind: SigninKind::DeviceCode,
+            // Device sign-in needs no client config; a missing CLI only warns.
+            ready: true,
+            missing: Vec::new(),
+            env_vars: Vec::new(),
+            config_section: None,
+            hint: muse_binary.is_none().then(|| {
+                "The muse CLI was not found on PATH; set [harness.binaries.muse] if it lives elsewhere."
+                    .to_string()
+            }),
+        });
+        out
     }
 }
 
@@ -262,6 +408,12 @@ fn random_b64(n: usize) -> String {
     b64url(&buf)
 }
 
+/// OAuth `state`: 32 random bytes, 43 URL-safe characters (shorter states are
+/// rejected by some providers).
+fn new_state() -> String {
+    random_b64(32)
+}
+
 /// PKCE S256 challenge for a verifier.
 pub fn pkce_challenge(verifier: &str) -> String {
     b64url(&Sha256::digest(verifier.as_bytes()))
@@ -330,6 +482,17 @@ fn jwt_claims(token: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// `email`, else `sub`, from OIDC id-token claims.
+fn oidc_account_ref(claims: Option<&Value>) -> Option<String> {
+    let c = claims?;
+    ["email", "sub"].iter().find_map(|k| {
+        c.get(*k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    })
+}
+
 fn provider_prefix(p: SubscriptionProvider) -> &'static str {
     match p {
         SubscriptionProvider::ClaudeCode => "cc",
@@ -358,7 +521,7 @@ pub struct SigninManager {
     pool: Arc<ModelPoolRouter>,
     data_dir: PathBuf,
     http: reqwest::Client,
-    settings: SigninSettings,
+    settings: SigninSettingsSource,
     pollers: PollerRegistry,
     flows: tokio::sync::Mutex<HashMap<String, Flow>>,
 }
@@ -372,7 +535,7 @@ impl SigninManager {
         pool: Arc<ModelPoolRouter>,
         data_dir: impl Into<PathBuf>,
         http: reqwest::Client,
-        settings: SigninSettings,
+        settings: impl Into<SigninSettingsSource>,
         pollers: PollerRegistry,
     ) -> Self {
         Self {
@@ -382,14 +545,28 @@ impl SigninManager {
             pool,
             data_dir: data_dir.into(),
             http,
-            settings,
+            settings: settings.into(),
             pollers,
             flows: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn settings(&self) -> &SigninSettings {
-        &self.settings
+    /// The effective settings right now (live config + environment unless fixed).
+    pub fn settings(&self) -> SigninSettings {
+        self.settings.resolve(&self.config)
+    }
+
+    /// Non-secret sign-in readiness of every provider.
+    pub fn providers(&self) -> Vec<SigninProviderStatus> {
+        let muse = self
+            .config
+            .current()
+            .harness
+            .binary_for(SubscriptionProvider::Muse);
+        let found =
+            pill_router_core::config::find_on_path(&muse.path, std::env::var_os("PATH").as_deref());
+        self.settings()
+            .readiness(found.as_ref().map(|_| muse.path.as_str()))
     }
 
     /// Number of flows still waiting for completion.
@@ -469,8 +646,9 @@ impl SigninManager {
             Some(a) if label.trim().is_empty() => a.label.as_str(),
             _ => label,
         };
+        let settings = self.settings();
         let now = Utc::now();
-        let expires_at = now + Duration::seconds(self.settings.flow_ttl_secs as i64);
+        let expires_at = now + Duration::seconds(settings.flow_ttl_secs as i64);
         self.flows.lock().await.retain(|_, f| f.expires_at > now);
         let flow_id = format!("flow_{}", uuid::Uuid::new_v4().simple());
 
@@ -479,19 +657,24 @@ impl SigninManager {
                 .start_device(flow_id, label, target_account_id, expires_at)
                 .await;
         }
-        let ep = self
-            .settings
+        let ep = settings
             .endpoints(provider)
             .cloned()
             .ok_or_else(|| AcpError::Config(format!("no OAuth endpoints for {provider}")))?;
         let client_id = ep.client_id.clone().ok_or_else(|| {
             AcpError::Config(format!(
-                "{provider} sign-in needs an OAuth client id: set PILL_ROUTER_{}_OAUTH_CLIENT_ID",
-                provider.as_str().to_ascii_uppercase()
+                "{provider} sign-in needs an OAuth client id: set {} or [signin.{provider}] client_id",
+                oauth_env_var(provider, "CLIENT_ID")
             ))
         })?;
+        if provider == SubscriptionProvider::Antigravity && ep.client_secret.is_none() {
+            return Err(AcpError::Config(format!(
+                "{provider} sign-in needs an OAuth client secret: set {} or [signin.{provider}] client_secret",
+                oauth_env_var(provider, "CLIENT_SECRET")
+            )));
+        }
         let verifier = SecretString::new(random_b64(32));
-        let state = random_b64(16);
+        let state = new_state();
         let mut url = url::Url::parse(&ep.authorize_url)
             .map_err(|e| AcpError::Config(format!("invalid authorize url: {e}")))?;
         {
@@ -548,8 +731,8 @@ impl SigninManager {
         let home = account_home(&self.data_dir, provider, &account_id);
         create_private_dir(&home)?;
         let bin = self.config.current().harness.binary_for(provider);
-        let mut child = crate::harness::scrubbed_command(&bin.path, &home)
-            .args(&self.settings.muse_login_args)
+        let mut child = crate::harness::provider_command(provider, &bin.path, &home)?
+            .args(&self.settings().muse_login_args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -684,7 +867,7 @@ impl SigninManager {
                 account_id,
                 home,
             } => {
-                let wait = std::time::Duration::from_secs(self.settings.device_wait_secs);
+                let wait = std::time::Duration::from_secs(self.settings().device_wait_secs);
                 let status = match tokio::time::timeout(wait, child.wait()).await {
                     Ok(s) => s?,
                     Err(_) => {
@@ -796,7 +979,9 @@ impl SigninManager {
                 v.pointer("/account/uuid")
                     .and_then(Value::as_str)
                     .map(str::to_string)
-            });
+            })
+            // Standard OIDC claims (Google issues no provider account id).
+            .or_else(|| oidc_account_ref(claims.as_ref()));
         let plan_tier = auth_claims
             .and_then(|a| a.get("chatgpt_plan_type"))
             .and_then(Value::as_str)
@@ -823,7 +1008,13 @@ impl SigninManager {
         if !home.exists() {
             return Ok(());
         }
-        let path = materialize_credential(account.provider, &home, cred)?;
+        let settings = self.settings();
+        let path = materialize_credential_with(
+            account.provider,
+            &home,
+            cred,
+            settings.endpoints(account.provider),
+        )?;
         let mtime: DateTime<Utc> = std::fs::metadata(&path)?.modified()?.into();
         self.db
             .set_account_meta(&account.id, META_HOME_WRITTEN, &mtime.to_rfc3339())?;
@@ -959,7 +1150,11 @@ mod tests {
         });
         assert_eq!(s.antigravity.client_id.as_deref(), Some("cid"));
         assert_eq!(s.codex.scopes, vec!["a", "b"]);
-        assert!(s.claude_code.client_id.is_none());
+        // Untouched providers keep their public default client.
+        assert_eq!(
+            s.claude_code.client_id,
+            SigninSettings::default().claude_code.client_id
+        );
         assert_eq!(slug("Work Laptop #2"), "work-laptop-2");
         let dbg = format!(
             "{:?}",
@@ -968,6 +1163,151 @@ mod tests {
             )
         );
         assert!(!dbg.contains("topsecret"));
+    }
+
+    #[test]
+    fn state_is_43_url_safe_chars() {
+        for _ in 0..16 {
+            let st = new_state();
+            assert_eq!(st.len(), 43);
+            assert!(
+                st.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            );
+        }
+    }
+
+    #[test]
+    fn claude_code_defaults_match_current_cli() {
+        let s = SigninSettings::default();
+        let c = &s.claude_code;
+        assert_eq!(c.authorize_url, "https://claude.com/cai/oauth/authorize");
+        assert_eq!(c.token_url, "https://platform.claude.com/v1/oauth/token");
+        assert_eq!(
+            c.redirect_uri,
+            "https://platform.claude.com/oauth/code/callback"
+        );
+        assert_eq!(
+            c.client_id.as_deref(),
+            Some("9d1c250a-e61b-44d9-88ed-5944d1962f5e")
+        );
+        assert!(c.client_secret.is_none());
+        assert_eq!(c.scopes.len(), 7);
+        // No Google client is ever shipped.
+        assert!(s.antigravity.client_id.is_none());
+        assert!(s.antigravity.client_secret.is_none());
+    }
+
+    #[test]
+    fn config_overrides_defaults_and_env_overrides_config() {
+        let cfg = pill_router_core::RouterConfig::parse(
+            r#"
+            [signin.claude_code]
+            scopes = ["a", "b"]
+            redirect_uri = "https://cfg.invalid/cb"
+            authorize_url = "https://cfg.invalid/auth"
+            token_url = "https://cfg.invalid/token"
+            client_id = "cfg-cc"
+
+            [signin.antigravity]
+            client_id = "cfg-ag"
+            client_secret = "cfg-ag-secret"
+            "#,
+        )
+        .unwrap()
+        .signin;
+        let s = SigninSettings::from_config_and_lookup(&cfg, |_| None);
+        assert_eq!(s.claude_code.scopes, vec!["a", "b"]);
+        assert_eq!(s.claude_code.redirect_uri, "https://cfg.invalid/cb");
+        assert_eq!(s.claude_code.authorize_url, "https://cfg.invalid/auth");
+        assert_eq!(s.claude_code.token_url, "https://cfg.invalid/token");
+        assert_eq!(s.claude_code.client_id.as_deref(), Some("cfg-cc"));
+        assert_eq!(s.antigravity.client_id.as_deref(), Some("cfg-ag"));
+        assert_eq!(
+            s.antigravity.client_secret.as_ref().unwrap().expose(),
+            "cfg-ag-secret"
+        );
+        // Unset sections keep defaults.
+        assert_eq!(s.codex, SigninSettings::default().codex);
+
+        let s = SigninSettings::from_config_and_lookup(&cfg, |k| match k {
+            "PILL_ROUTER_CLAUDE_CODE_OAUTH_SCOPES" => Some("x y z".into()),
+            "PILL_ROUTER_CLAUDE_CODE_OAUTH_REDIRECT_URI" => Some("https://env.invalid/cb".into()),
+            "PILL_ROUTER_CLAUDE_CODE_OAUTH_AUTHORIZE_URL" => Some("https://env.invalid/a".into()),
+            "PILL_ROUTER_CLAUDE_CODE_OAUTH_TOKEN_URL" => Some("https://env.invalid/t".into()),
+            "PILL_ROUTER_CLAUDE_CODE_OAUTH_CLIENT_ID" => Some("env-cc".into()),
+            "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET" => Some("env-ag-secret".into()),
+            _ => None,
+        });
+        assert_eq!(s.claude_code.scopes, vec!["x", "y", "z"]);
+        assert_eq!(s.claude_code.redirect_uri, "https://env.invalid/cb");
+        assert_eq!(s.claude_code.authorize_url, "https://env.invalid/a");
+        assert_eq!(s.claude_code.token_url, "https://env.invalid/t");
+        assert_eq!(s.claude_code.client_id.as_deref(), Some("env-cc"));
+        assert_eq!(s.antigravity.client_id.as_deref(), Some("cfg-ag"));
+        assert_eq!(
+            s.antigravity.client_secret.as_ref().unwrap().expose(),
+            "env-ag-secret"
+        );
+        assert!(!format!("{s:?}").contains("ag-secret"));
+        assert!(!serde_json::to_string(&s).unwrap().contains("ag-secret"));
+    }
+
+    #[test]
+    fn readiness_reports_missing_oauth_clients() {
+        let s = SigninSettings::default();
+        let r = s.readiness(None);
+        let get = |p: SubscriptionProvider| r.iter().find(|x| x.provider == p).unwrap();
+        assert!(get(SubscriptionProvider::ClaudeCode).ready);
+        assert!(get(SubscriptionProvider::Codex).ready);
+        let ag = get(SubscriptionProvider::Antigravity);
+        assert!(!ag.ready);
+        assert_eq!(
+            ag.missing,
+            vec![
+                "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_ID",
+                "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET"
+            ]
+        );
+        assert_eq!(ag.config_section.as_deref(), Some("signin.antigravity"));
+        assert!(ag.hint.as_ref().unwrap().contains("[signin.antigravity]"));
+        let muse = get(SubscriptionProvider::Muse);
+        assert!(muse.ready);
+        assert_eq!(muse.kind, SigninKind::DeviceCode);
+        assert!(muse.hint.is_some());
+
+        let s = SigninSettings::from_lookup(|k| match k {
+            "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_ID" => Some("id".into()),
+            _ => None,
+        });
+        let r = s.readiness(Some("/bin/muse"));
+        let ag = r
+            .iter()
+            .find(|x| x.provider == SubscriptionProvider::Antigravity)
+            .unwrap();
+        assert_eq!(
+            ag.missing,
+            vec!["PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET"]
+        );
+        assert!(
+            r.iter()
+                .all(|x| x.provider != SubscriptionProvider::Muse || x.hint.is_none())
+        );
+    }
+
+    #[test]
+    fn oidc_claims_fill_account_ref() {
+        assert_eq!(
+            oidc_account_ref(Some(
+                &serde_json::json!({"email": "u@example.invalid", "sub": "1"})
+            )),
+            Some("u@example.invalid".into())
+        );
+        assert_eq!(
+            oidc_account_ref(Some(&serde_json::json!({"sub": "123"}))),
+            Some("123".into())
+        );
+        assert_eq!(oidc_account_ref(Some(&serde_json::json!({}))), None);
     }
 
     #[test]

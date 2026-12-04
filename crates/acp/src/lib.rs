@@ -18,7 +18,10 @@ pub mod signin;
 pub mod transport;
 pub mod util;
 
-pub use credentials::{OAuthRefresher, reconcile_home_credential, store_vault_credential};
+pub use credentials::{
+    OAuthRefresher, reconcile_home_credential, reconcile_home_credential_with,
+    store_vault_credential,
+};
 pub use error::{AcpError, AcpResult};
 pub use harness::{AcpChild, ChildEvent, HarnessManager, account_home};
 pub use pollers::{
@@ -28,7 +31,8 @@ pub use pollers::{
 pub use protocol::{Message, RequestId, RpcError};
 pub use router::{AcpRouter, ClientSink, ConnCtx, PromptEvent, ScratchDir, SessionInfo};
 pub use signin::{
-    SigninEndpoints, SigninKind, SigninManager, SigninResult, SigninSettings, SigninStart,
+    SigninEndpoints, SigninKind, SigninManager, SigninProviderStatus, SigninResult, SigninSettings,
+    SigninSettingsSource, SigninStart,
 };
 pub use transport::{
     bridge_io_to_ws, bridge_stdio_to_ws, check_bearer_transport, http_router, run_stdio,

@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use super::{PollError, PollResult, QuotaPoller};
-use crate::harness::{account_home, scrubbed_command};
+use crate::harness::{account_home, provider_command};
 use crate::util::{first, num, parse_time};
 
 fn used_of(w: &Value) -> Option<f64> {
@@ -248,7 +248,8 @@ impl QuotaPoller for AntigravityPoller {
             &account.id,
         );
         crate::util::create_private_dir(&home).map_err(|e| PollError::Other(e.to_string()))?;
-        let mut cmd = scrubbed_command(&probe.path, &home);
+        let mut cmd = provider_command(SubscriptionProvider::Antigravity, &probe.path, &home)
+            .map_err(|e| PollError::Other(e.to_string()))?;
         cmd.args(&probe.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

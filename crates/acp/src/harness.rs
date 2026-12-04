@@ -1,12 +1,13 @@
 //! Per-account harness processes with isolated homes.
 //!
 //! Each subscription account gets its own home at
-//! `<data_dir>/homes/<provider>/<account_id>/` (mode 0700). The official harness
-//! binary (`claude`, `codex`, `antigravity`, `muse acp`, or a configured
-//! override) runs with `HOME` and the provider config-dir variables pointed at
-//! that home and a scrubbed environment, so accounts never share credentials,
-//! caches or session state. Before spawning, the account's vault credential is
-//! written into the home in the harness's own credential format (0600).
+//! `<data_dir>/homes/<provider>/<account_id>/` (mode 0700). The provider's ACP
+//! server (`claude-agent-acp`, `codex-acp`, `agy_acp_server`, `muse acp`, or a
+//! configured override) runs with `HOME` and the provider config-dir variables
+//! pointed at that home and a scrubbed environment, so accounts never share
+//! credentials, caches or session state. Before spawning, the account's vault
+//! credential is written into the home in the harness's own credential format
+//! (0600), together with the config files that make the harness read it.
 
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
@@ -25,6 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{AcpError, AcpResult};
 use crate::protocol::{Message, PROTOCOL_VERSION, RequestId, RpcError, methods};
+use crate::signin::{SigninEndpoints, SigninSettings};
 use crate::util::{create_private_dir, write_private_file};
 
 /// Environment variables passed through to harness processes. Everything else is scrubbed.
@@ -47,6 +49,15 @@ const ENV_PASSTHROUGH: &[&str] = &[
 /// Credential file written for Muse device sign-ins (relative to the account home).
 pub const MUSE_CREDENTIAL_FILE: &str = ".muse/credentials.json";
 
+/// Antigravity ACP server state directory (relative to the account home).
+pub const ANTIGRAVITY_ACP_DIR: &str = ".gemini/antigravity-acp";
+
+/// Antigravity OAuth credential, Google authorized-user JSON (relative to the home).
+pub const ANTIGRAVITY_TOKEN_FILE: &str = ".gemini/antigravity-acp/acp_token.json";
+
+/// ACP `authenticate` method of Antigravity's personal Google OAuth sign-in.
+pub const ANTIGRAVITY_AUTH_METHOD: &str = "oauth-personal";
+
 /// Longest single JSON-RPC line accepted from a harness. Longer lines are
 /// discarded (and logged) instead of growing memory without bound.
 pub const MAX_HARNESS_LINE: usize = 32 * 1024 * 1024;
@@ -57,7 +68,8 @@ const SUBSCRIBER_CAPACITY: usize = 4096;
 /// A command for any harness / provider CLI child process: the environment is
 /// cleared and only [`ENV_PASSTHROUGH`] plus the isolated-home variables are
 /// set, so no router secret (master key, API keys, tokens) can leak into a
-/// child. Every child spawn in this crate goes through here.
+/// child. Every child spawn in this crate goes through here (see
+/// [`provider_command`] for the per-provider variables).
 pub fn scrubbed_command(binary: &str, home: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.current_dir(home).env_clear().kill_on_drop(true);
@@ -69,10 +81,59 @@ pub fn scrubbed_command(binary: &str, home: &Path) -> Command {
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("XDG_CACHE_HOME", home.join(".cache"))
-        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-        .env("CODEX_HOME", home.join(".codex"));
+        .env("XDG_CACHE_HOME", home.join(".cache"));
     cmd
+}
+
+/// Per-provider variables that pin a harness to its isolated home and turn
+/// off telemetry, update checks and other non-essential traffic.
+pub fn provider_env(provider: SubscriptionProvider, home: &Path) -> Vec<(&'static str, String)> {
+    let p = |rel: &str| home.join(rel).display().to_string();
+    let one = |v: &str| v.to_string();
+    match provider {
+        SubscriptionProvider::ClaudeCode => vec![
+            ("CLAUDE_CONFIG_DIR", p(".claude")),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", one("1")),
+            ("DISABLE_TELEMETRY", one("1")),
+            ("DISABLE_ERROR_REPORTING", one("1")),
+            ("DO_NOT_TRACK", one("1")),
+        ],
+        SubscriptionProvider::Codex => {
+            vec![("CODEX_HOME", p(".codex")), ("DO_NOT_TRACK", one("1"))]
+        }
+        SubscriptionProvider::Antigravity => vec![
+            ("GEMINI_HOME", p(".gemini")),
+            ("AGY_ACP_FORCE_FILE_STORAGE", one("1")),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE", one("1")),
+            ("PYTHONUNBUFFERED", one("1")),
+            ("DO_NOT_TRACK", one("1")),
+            // Headless: never try to open a local browser.
+            ("SSH_CONNECTION", one("127.0.0.1 0 127.0.0.1 0")),
+            // The packaged server unpacks itself here, inside the isolated home.
+            ("TMPDIR", p(&format!("{ANTIGRAVITY_ACP_DIR}/tmp"))),
+        ],
+        SubscriptionProvider::Muse => vec![
+            ("MUSE_EXPERIMENTAL_ACP", one("on")),
+            ("DO_NOT_TRACK", one("1")),
+        ],
+    }
+}
+
+/// [`scrubbed_command`] plus [`provider_env`]; creates the private
+/// directories those variables point at.
+pub fn provider_command(
+    provider: SubscriptionProvider,
+    binary: &str,
+    home: &Path,
+) -> std::io::Result<Command> {
+    if provider == SubscriptionProvider::Antigravity {
+        create_private_dir(&home.join(ANTIGRAVITY_ACP_DIR).join("tmp"))?;
+    }
+    let mut cmd = scrubbed_command(binary, home);
+    for (k, v) in provider_env(provider, home) {
+        cmd.env(k, v);
+    }
+    Ok(cmd)
 }
 
 /// Read one `\n`-terminated line of at most `max` bytes into `buf` (without the
@@ -145,7 +206,7 @@ pub fn credential_path(provider: SubscriptionProvider, home: &Path) -> PathBuf {
         SubscriptionProvider::ClaudeCode => home.join(".claude/.credentials.json"),
         SubscriptionProvider::Codex => home.join(".codex/auth.json"),
         SubscriptionProvider::Muse => home.join(MUSE_CREDENTIAL_FILE),
-        SubscriptionProvider::Antigravity => home.join(".pill-router/credentials.json"),
+        SubscriptionProvider::Antigravity => home.join(ANTIGRAVITY_TOKEN_FILE),
     }
 }
 
@@ -157,6 +218,16 @@ fn jwt_exp(token: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     crate::util::parse_time(v.get("exp")?)
+}
+
+/// Google authorized-user `expiry` (RFC 3339, or naive UTC without an offset).
+fn parse_expiry(v: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    crate::util::parse_time(v).or_else(|| {
+        let t = v.as_str()?.trim().trim_end_matches('Z');
+        chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f")
+            .ok()
+            .map(|n| n.and_utc())
+    })
 }
 
 /// Parse the harness-native credential file in `home` (the inverse of
@@ -203,11 +274,16 @@ pub fn read_home_credential(
         SubscriptionProvider::Antigravity => {
             let v: Value = serde_json::from_str(&text).ok()?;
             OAuthCredential {
-                access_token: SecretString::new(s(v.get("access_token"))?),
+                access_token: SecretString::new(
+                    s(v.get("token")).or_else(|| s(v.get("access_token")))?,
+                ),
                 refresh_token: s(v.get("refresh_token")).map(SecretString::new),
                 id_token: None,
-                expires_at: v.get("expires_at").and_then(crate::util::parse_time),
-                account_ref: s(v.get("account_ref")),
+                expires_at: v
+                    .get("expiry")
+                    .or_else(|| v.get("expires_at"))
+                    .and_then(parse_expiry),
+                account_ref: s(v.get("account")).filter(|a| !a.is_empty()),
                 plan_tier: None,
             }
         }
@@ -280,6 +356,18 @@ pub fn materialize_credential(
     home: &Path,
     cred: &OAuthCredential,
 ) -> std::io::Result<PathBuf> {
+    materialize_credential_with(provider, home, cred, None)
+}
+
+/// [`materialize_credential`] with the effective OAuth client for `provider`.
+/// Antigravity's token file names the client the harness refreshes with; when
+/// `oauth` is `None` (or lacks a field) the values already in the file are kept.
+pub fn materialize_credential_with(
+    provider: SubscriptionProvider,
+    home: &Path,
+    cred: &OAuthCredential,
+    oauth: Option<&SigninEndpoints>,
+) -> std::io::Result<PathBuf> {
     let (path, body) = match provider {
         SubscriptionProvider::ClaudeCode => (
             home.join(".claude/.credentials.json"),
@@ -311,19 +399,138 @@ pub fn materialize_credential(
             write_private_file(&path, cred.access_token.expose().as_bytes())?;
             return Ok(path);
         }
-        SubscriptionProvider::Antigravity => (
-            home.join(".pill-router/credentials.json"),
-            json!({
-                "access_token": cred.access_token.expose(),
-                "refresh_token": cred.refresh_token.as_ref().map(|s| s.expose()),
-                "expires_at": cred.expires_at,
-                "account_ref": cred.account_ref,
-            }),
-        ),
+        SubscriptionProvider::Antigravity => {
+            let path = home.join(ANTIGRAVITY_TOKEN_FILE);
+            let body = antigravity_token_json(&path, cred, oauth);
+            (path, body)
+        }
     };
     let text = serde_json::to_vec_pretty(&body).map_err(std::io::Error::other)?;
     write_private_file(&path, &text)?;
     Ok(path)
+}
+
+/// Google authorized-user JSON for Antigravity's ACP server.
+fn antigravity_token_json(
+    path: &Path,
+    cred: &OAuthCredential,
+    oauth: Option<&SigninEndpoints>,
+) -> Value {
+    let existing: Value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    let kept = |k: &str| existing.get(k).filter(|v| !v.is_null()).cloned();
+    let defaults = SigninSettings::default().antigravity;
+    let mut o = serde_json::Map::new();
+    o.insert("type".into(), json!("authorized_user"));
+    o.insert("token".into(), json!(cred.access_token.expose()));
+    if let Some(r) = &cred.refresh_token {
+        o.insert("refresh_token".into(), json!(r.expose()));
+    }
+    let token_uri = oauth
+        .map(|e| json!(e.token_url))
+        .or_else(|| kept("token_uri"))
+        .unwrap_or_else(|| json!(defaults.token_url));
+    o.insert("token_uri".into(), token_uri);
+    if let Some(v) = oauth
+        .and_then(|e| e.client_id.as_ref())
+        .map(|id| json!(id))
+        .or_else(|| kept("client_id"))
+    {
+        o.insert("client_id".into(), v);
+    }
+    if let Some(v) = oauth
+        .and_then(|e| e.client_secret.as_ref())
+        .map(|s| json!(s.expose()))
+        .or_else(|| kept("client_secret"))
+    {
+        o.insert("client_secret".into(), v);
+    }
+    let scopes = oauth
+        .map(|e| json!(e.scopes))
+        .or_else(|| kept("scopes"))
+        .unwrap_or_else(|| json!(defaults.scopes));
+    o.insert("scopes".into(), scopes);
+    if let Some(t) = cred.expires_at {
+        o.insert(
+            "expiry".into(),
+            json!(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
+        );
+    }
+    if let Some(a) = &cred.account_ref {
+        o.insert("account".into(), json!(a));
+    }
+    Value::Object(o)
+}
+
+/// Make `<home>/.gemini/antigravity-acp/settings.json` select personal Google
+/// OAuth, keeping any other settings. Written only when it changes.
+pub fn write_antigravity_settings(home: &Path) -> std::io::Result<()> {
+    let path = home.join(ANTIGRAVITY_ACP_DIR).join("settings.json");
+    let mut v: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if v.pointer("/auth/type").and_then(Value::as_str) == Some(ANTIGRAVITY_AUTH_METHOD)
+        && path.exists()
+    {
+        return Ok(());
+    }
+    if !v.get("auth").is_some_and(Value::is_object) {
+        v["auth"] = json!({});
+    }
+    v["auth"]["type"] = json!(ANTIGRAVITY_AUTH_METHOD);
+    let mut body = serde_json::to_vec(&v).map_err(std::io::Error::other)?;
+    body.push(b'\n');
+    write_private_file(&path, &body)
+}
+
+/// Settings `<home>/.codex/config.toml` must carry so `codex-acp` uses the
+/// ChatGPT login in `auth.json` (never an OS keychain) and stays quiet.
+fn codex_required_config() -> toml::Table {
+    let mut t = toml::Table::new();
+    t.insert("model_provider".into(), "openai".into());
+    t.insert("cli_auth_credentials_store".into(), "file".into());
+    t.insert("forced_login_method".into(), "chatgpt".into());
+    t.insert("check_for_update_on_startup".into(), false.into());
+    let off = || {
+        let mut x = toml::Table::new();
+        x.insert("enabled".into(), false.into());
+        toml::Value::Table(x)
+    };
+    t.insert("analytics".into(), off());
+    t.insert("feedback".into(), off());
+    let mut otel = toml::Table::new();
+    otel.insert("exporter".into(), "none".into());
+    otel.insert("log_user_prompt".into(), false.into());
+    t.insert("otel".into(), toml::Value::Table(otel));
+    t
+}
+
+/// Merge [`codex_required_config`] into `<home>/.codex/config.toml` (0600),
+/// keeping every other setting. A malformed file is replaced.
+pub fn write_codex_config(home: &Path) -> std::io::Result<()> {
+    let path = home.join(".codex/config.toml");
+    let existing: Option<toml::Table> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.parse().ok());
+    let mut cfg = existing.clone().unwrap_or_default();
+    for (k, v) in codex_required_config() {
+        if let (Some(toml::Value::Table(have)), toml::Value::Table(want)) = (cfg.get_mut(&k), &v) {
+            for (wk, wv) in want {
+                have.insert(wk.clone(), wv.clone());
+            }
+            continue;
+        }
+        cfg.insert(k, v);
+    }
+    if existing.as_ref() == Some(&cfg) {
+        return Ok(());
+    }
+    let text = toml::to_string_pretty(&cfg).map_err(std::io::Error::other)?;
+    write_private_file(&path, text.as_bytes())
 }
 
 /// Something the harness sent that is addressed to a client session.
@@ -443,7 +650,7 @@ impl AcpChild {
         binary: &str,
         args: &[String],
     ) -> AcpResult<Self> {
-        let mut cmd = scrubbed_command(binary, home);
+        let mut cmd = provider_command(provider, binary, home)?;
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -664,9 +871,32 @@ impl AcpChild {
             )
             .await
             .map_err(|e| AcpError::Harness(format!("initialize failed: {e}")))?;
+        // Antigravity answers prompts only after its personal OAuth method is
+        // selected; it reads the token materialized in the home.
+        if offers_auth_method(self.provider, &result) {
+            self.request(
+                methods::AUTHENTICATE,
+                json!({"methodId": ANTIGRAVITY_AUTH_METHOD}),
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .map_err(|e| AcpError::Harness(format!("authenticate failed: {e}")))?;
+        }
         *self.agent_info.lock() = result;
         Ok(())
     }
+}
+
+/// Whether `initialize` advertised the Antigravity personal OAuth method.
+fn offers_auth_method(provider: SubscriptionProvider, init: &Value) -> bool {
+    provider == SubscriptionProvider::Antigravity
+        && init
+            .get("authMethods")
+            .and_then(Value::as_array)
+            .is_some_and(|m| {
+                m.iter()
+                    .any(|x| x.get("id").and_then(Value::as_str) == Some(ANTIGRAVITY_AUTH_METHOD))
+            })
 }
 
 /// Spawns and caches one harness process per account.
@@ -719,15 +949,24 @@ impl HarnessManager {
     pub fn prepare_home(&self, account: &AccountConfig) -> AcpResult<PathBuf> {
         let home = self.home(account.provider, &account.id);
         create_private_dir(&home)?;
-        if account.provider == SubscriptionProvider::ClaudeCode {
-            write_claude_settings(&home, &self.data_dir)?;
+        match account.provider {
+            SubscriptionProvider::ClaudeCode => write_claude_settings(&home, &self.data_dir)?,
+            SubscriptionProvider::Codex => write_codex_config(&home)?,
+            SubscriptionProvider::Antigravity => {
+                write_antigravity_settings(&home)?;
+                create_private_dir(&home.join(ANTIGRAVITY_ACP_DIR).join("tmp"))?;
+            }
+            SubscriptionProvider::Muse => {}
         }
-        crate::credentials::reconcile_home_credential(
+        // The live `[signin]` config + environment name the OAuth client.
+        let settings = SigninSettings::from_config_and_env(&self.config.current().signin);
+        crate::credentials::reconcile_home_credential_with(
             &self.db,
             &self.vault,
             account.provider,
             &account.id,
             &home,
+            settings.endpoints(account.provider),
         )?;
         Ok(home)
     }
@@ -919,15 +1158,8 @@ mod tests {
         for k in &envs {
             assert!(
                 ENV_PASSTHROUGH.contains(&k.as_str())
-                    || [
-                        "HOME",
-                        "XDG_CONFIG_HOME",
-                        "XDG_DATA_HOME",
-                        "XDG_CACHE_HOME",
-                        "CLAUDE_CONFIG_DIR",
-                        "CODEX_HOME"
-                    ]
-                    .contains(&k.as_str()),
+                    || ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]
+                        .contains(&k.as_str()),
                 "unexpected env {k}"
             );
         }
@@ -939,6 +1171,194 @@ mod tests {
             !text.contains("CARGO_PKG_NAME"),
             "cargo test env leaked: {text}"
         );
+    }
+
+    fn env_of(cmd: &Command) -> HashMap<String, String> {
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().to_string(),
+                    v?.to_string_lossy().to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_commands_pin_each_harness_to_its_home() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let at = |rel: &str| h.join(rel).display().to_string();
+
+        let e = env_of(&provider_command(SubscriptionProvider::ClaudeCode, "x", h).unwrap());
+        assert_eq!(e["CLAUDE_CONFIG_DIR"], at(".claude"));
+        for k in [
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DO_NOT_TRACK",
+        ] {
+            assert_eq!(e[k], "1", "{k}");
+        }
+        assert!(!e.contains_key("CODEX_HOME"));
+
+        let e = env_of(&provider_command(SubscriptionProvider::Codex, "x", h).unwrap());
+        assert_eq!(e["CODEX_HOME"], at(".codex"));
+        assert_eq!(e["DO_NOT_TRACK"], "1");
+        assert!(!e.contains_key("CLAUDE_CONFIG_DIR"));
+
+        let e = env_of(&provider_command(SubscriptionProvider::Antigravity, "x", h).unwrap());
+        assert_eq!(e["GEMINI_HOME"], at(".gemini"));
+        assert_eq!(e["AGY_ACP_FORCE_FILE_STORAGE"], "1");
+        assert_eq!(e["AGY_CLI_DISABLE_AUTO_UPDATE"], "1");
+        assert_eq!(e["PYTHONUNBUFFERED"], "1");
+        assert_eq!(e["SSH_CONNECTION"], "127.0.0.1 0 127.0.0.1 0");
+        let tmp = h.join(".gemini/antigravity-acp/tmp");
+        assert_eq!(e["TMPDIR"], tmp.display().to_string());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let e = env_of(&provider_command(SubscriptionProvider::Muse, "x", h).unwrap());
+        assert_eq!(e["MUSE_EXPERIMENTAL_ACP"], "on");
+        assert_eq!(e["DO_NOT_TRACK"], "1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_config_forces_file_credentials_and_keeps_other_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(".codex/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "model = \"keep-me\"\ncli_auth_credentials_store = \"keyring\"\n[analytics]\nenabled = true\nother = 1\n",
+        )
+        .unwrap();
+        write_codex_config(d.path()).unwrap();
+        write_codex_config(d.path()).unwrap();
+        let t: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(t["model"].as_str(), Some("keep-me"));
+        assert_eq!(t["model_provider"].as_str(), Some("openai"));
+        assert_eq!(t["cli_auth_credentials_store"].as_str(), Some("file"));
+        assert_eq!(t["forced_login_method"].as_str(), Some("chatgpt"));
+        assert_eq!(t["check_for_update_on_startup"].as_bool(), Some(false));
+        assert_eq!(t["analytics"]["enabled"].as_bool(), Some(false));
+        assert_eq!(t["analytics"]["other"].as_integer(), Some(1));
+        assert_eq!(t["feedback"]["enabled"].as_bool(), Some(false));
+        assert_eq!(t["otel"]["exporter"].as_str(), Some("none"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_home_uses_google_authorized_user_format() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        write_antigravity_settings(d.path()).unwrap();
+        let settings = d.path().join(".gemini/antigravity-acp/settings.json");
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            "{\"auth\":{\"type\":\"oauth-personal\"}}\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let cred = OAuthCredential {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(
+                chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+            ),
+            account_ref: Some("user-ref".into()),
+            ..Default::default()
+        };
+        let mut ep = SigninSettings::default().antigravity;
+        ep.client_id = Some("cid".into());
+        ep.client_secret = Some("csecret".into());
+        let p = materialize_credential_with(
+            SubscriptionProvider::Antigravity,
+            d.path(),
+            &cred,
+            Some(&ep),
+        )
+        .unwrap();
+        assert_eq!(p, d.path().join(ANTIGRAVITY_TOKEN_FILE));
+        assert_eq!(
+            credential_path(SubscriptionProvider::Antigravity, d.path()),
+            p
+        );
+        let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["type"], "authorized_user");
+        assert_eq!(v["token"], "at");
+        assert_eq!(v["refresh_token"], "rt");
+        assert_eq!(v["token_uri"], ep.token_url.as_str());
+        assert_eq!(v["client_id"], "cid");
+        assert_eq!(v["client_secret"], "csecret");
+        assert_eq!(v["scopes"], json!(ep.scopes));
+        assert_eq!(v["expiry"], "2030-01-01T00:00:00.000000Z");
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // A later write without client settings keeps the client fields.
+        let rotated = OAuthCredential {
+            access_token: "at2".into(),
+            ..cred.clone()
+        };
+        materialize_credential(SubscriptionProvider::Antigravity, d.path(), &rotated).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["token"], "at2");
+        assert_eq!(v["client_id"], "cid");
+        assert_eq!(v["client_secret"], "csecret");
+
+        // Rotations by the harness (Python-style naive expiry) read back.
+        std::fs::write(
+            &p,
+            r#"{"token":"at3","refresh_token":"rt3","expiry":"2031-02-03T04:05:06.789"}"#,
+        )
+        .unwrap();
+        let (back, _) = read_home_credential(SubscriptionProvider::Antigravity, d.path()).unwrap();
+        assert_eq!(back.access_token.expose(), "at3");
+        assert_eq!(back.refresh_token.unwrap().expose(), "rt3");
+        assert_eq!(
+            back.expires_at.unwrap().to_rfc3339(),
+            "2031-02-03T04:05:06.789+00:00"
+        );
+    }
+
+    #[test]
+    fn only_antigravity_with_oauth_personal_authenticates() {
+        let offered = json!({"authMethods": [{"id": "oauth-personal", "name": "Google"}]});
+        assert!(offers_auth_method(
+            SubscriptionProvider::Antigravity,
+            &offered
+        ));
+        assert!(!offers_auth_method(
+            SubscriptionProvider::ClaudeCode,
+            &offered
+        ));
+        assert!(!offers_auth_method(
+            SubscriptionProvider::Antigravity,
+            &json!({"authMethods": []})
+        ));
+        assert!(!offers_auth_method(
+            SubscriptionProvider::Antigravity,
+            &json!({})
+        ));
     }
 
     #[cfg(unix)]

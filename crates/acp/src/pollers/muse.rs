@@ -183,7 +183,8 @@ impl MusePoller {
             .current()
             .harness
             .binary_for(SubscriptionProvider::Muse);
-        let mut cmd = crate::harness::scrubbed_command(&bin.path, home);
+        let mut cmd = crate::harness::provider_command(SubscriptionProvider::Muse, &bin.path, home)
+            .map_err(|e| PollError::Other(e.to_string()))?;
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

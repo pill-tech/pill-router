@@ -327,3 +327,98 @@ async fn resets_returns_the_stored_policy() {
         r.text
     );
 }
+
+#[tokio::test]
+async fn account_health_get_explains_post_with_405() {
+    let h = harness().await;
+    let r = send(&h.app, get("/api/accounts/cc-1/health", &[])).await;
+    assert_eq!(r.status, 405, "{}", r.text);
+    assert_eq!(r.headers.get("allow").unwrap(), "POST");
+    assert_eq!(r.body["error"]["type"], "method_not_allowed");
+    assert!(
+        r.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("use POST /api/accounts/{id}/health")
+    );
+}
+
+#[tokio::test]
+async fn signin_providers_report_readiness_and_follow_live_config() {
+    let h = harness().await;
+    let r = send(&h.app, get("/api/accounts/signin/providers", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let providers = r.body["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 4);
+    let find = |body: &serde_json::Value, p: &str| {
+        body["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["provider"] == p)
+            .cloned()
+            .unwrap()
+    };
+    let cc = find(&r.body, "claude_code");
+    assert_eq!(cc["kind"], "oauth_url");
+    assert_eq!(cc["ready"], true);
+    assert_eq!(cc["config_section"], "signin.claude_code");
+    assert_eq!(cc["env_vars"][0], "PILL_ROUTER_CLAUDE_CODE_OAUTH_CLIENT_ID");
+    let ag = find(&r.body, "antigravity");
+    assert_eq!(ag["ready"], false);
+    assert_eq!(
+        ag["missing"],
+        json!([
+            "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_ID",
+            "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET"
+        ])
+    );
+    let muse = find(&r.body, "muse");
+    assert_eq!(muse["kind"], "device_code");
+    assert_eq!(muse["ready"], true);
+
+    // A Google client added to the live config makes Antigravity ready
+    // without a restart, and its secret never leaves the config file.
+    h.services
+        .config
+        .update(|c| {
+            c.signin.antigravity = Some(pill_router_core::config::SigninProviderConfig {
+                client_id: Some("ag-client-id".into()),
+                client_secret: Some("ag-client-secret-value".into()),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    let r = send(&h.app, get("/api/accounts/signin/providers", &[])).await;
+    let ag = find(&r.body, "antigravity");
+    assert_eq!(ag["ready"], true, "{}", r.text);
+    assert_eq!(ag["missing"], json!([]));
+    assert!(!r.text.contains("ag-client-secret-value"));
+    let start = send(
+        &h.app,
+        json_req(
+            "POST",
+            "/api/accounts/signin/start",
+            json!({"provider": "antigravity", "label": "x"}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(start.status, 200, "{}", start.text);
+    let url = start.body["auth_url"].as_str().unwrap();
+    assert!(url.contains("client_id=ag-client-id"));
+    assert!(!start.text.contains("ag-client-secret-value"));
+    let on_disk = std::fs::read_to_string(h.services.config.path().unwrap()).unwrap();
+    assert!(on_disk.contains("ag-client-secret-value"));
+
+    let mcp_list = mcp(
+        &h.app,
+        "tools/call",
+        json!({"name": "accounts_signin_providers", "arguments": {}}),
+        None,
+    )
+    .await;
+    assert!(mcp_list.text.contains("antigravity"), "{}", mcp_list.text);
+    assert!(!mcp_list.text.contains("ag-client-secret-value"));
+}

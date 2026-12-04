@@ -52,8 +52,23 @@ pub type ClientSink = mpsc::UnboundedSender<Value>;
 const BACKLOG_LIMIT: usize = 10_000;
 const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
-/// ACP session mode requested for headless (HTTP bridge) sessions.
-const HEADLESS_MODE: &str = "plan";
+/// ACP session modes preferred for headless (HTTP bridge) sessions, in order:
+/// the read-only planning mode where advertised, else the asking default.
+const HEADLESS_MODES: [&str; 2] = ["plan", "default"];
+
+/// The headless mode to request from a `session/new` result: the first of
+/// [`HEADLESS_MODES`] listed in `modes.availableModes`, or `None` (skip
+/// `session/set_mode`) when the harness advertises neither or no modes.
+pub fn headless_mode(session_new: &Value) -> Option<&'static str> {
+    let modes = session_new
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)?;
+    HEADLESS_MODES.into_iter().find(|want| {
+        modes
+            .iter()
+            .any(|m| m.get("id").and_then(Value::as_str) == Some(*want))
+    })
+}
 /// Largest transcript replayed into a fresh harness session after failover.
 pub const MAX_REPLAY_BYTES: usize = 256 * 1024;
 /// Assistant text kept per turn for replay.
@@ -967,9 +982,9 @@ impl AcpRouter {
                     Some(SESSION_NEW_TIMEOUT),
                 )
                 .await;
-            let child_sid = match created {
+            let (child_sid, mode) = match created {
                 Ok(v) => match v.get("sessionId").and_then(Value::as_str) {
-                    Some(s) => s.to_string(),
+                    Some(s) => (s.to_string(), headless_mode(&v)),
                     None => {
                         let msg = "harness session/new returned no sessionId".to_string();
                         self.record_error(
@@ -1010,13 +1025,13 @@ impl AcpRouter {
                     continue;
                 }
             }
-            if session.headless {
-                // No user to approve anything: ask for the read-only planning
-                // mode where the harness supports session modes (best effort).
+            if let Some(mode) = mode.filter(|_| session.headless) {
+                // No user to approve anything: pick the read-only planning mode
+                // (or the asking default) only when the harness advertises it.
                 let _ = child
                     .request(
                         methods::SESSION_SET_MODE,
-                        json!({"sessionId": child_sid, "modeId": HEADLESS_MODE}),
+                        json!({"sessionId": child_sid, "modeId": mode}),
                         Some(Duration::from_secs(10)),
                     )
                     .await;
@@ -1496,5 +1511,25 @@ async fn forward_events(
                 sess.emit(Message::request(client_id, &method, params).to_value());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_mode_follows_advertised_modes() {
+        let with = |ids: &[&str]| {
+            json!({"sessionId": "s", "modes": {"currentModeId": "x", "availableModes":
+                ids.iter().map(|id| json!({"id": id, "name": id})).collect::<Vec<_>>()}})
+        };
+        assert_eq!(headless_mode(&with(&["default", "plan"])), Some("plan"));
+        assert_eq!(
+            headless_mode(&with(&["default", "auto_edit", "yolo"])),
+            Some("default")
+        );
+        assert_eq!(headless_mode(&with(&["yolo"])), None);
+        assert_eq!(headless_mode(&json!({"sessionId": "s"})), None);
     }
 }

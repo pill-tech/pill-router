@@ -6,7 +6,7 @@ import { NumberInput, NumberInputControl, NumberInputGroup } from "@ui-sdk/react
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from "@ui-sdk/react/password-input"
 import { Textarea } from "@ui-sdk/react/textarea"
 import { del, errorMessage, isDemo, patch, post, put } from "../api/client"
-import type { Account, ApiProvider, Dialect, Provider, ProviderBody, SigninComplete, SigninStart, SigninStartBody } from "../api/types"
+import type { Account, ApiProvider, Dialect, Provider, ProviderBody, SigninComplete, SigninProviderStatus, SigninProviders, SigninStart, SigninStartBody } from "../api/types"
 import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk, run } from "../components/ui"
 import { PROVIDERS, ago, dialectName, httpOauthAllowed, providerName, skipReason, statusLabel, usd } from "../lib/format"
@@ -28,7 +28,34 @@ export function signinBody(seed: { provider: Provider; label: string; accountId?
   return body
 }
 
-function SigninDialog({ seed, onClose }: { seed: SigninSeed | null; onClose: () => void }) {
+/** `PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET` -> `client_secret`. */
+export function configKey(envVar: string): string {
+  const m = /_OAUTH_([A-Z_]+)$/.exec(envVar)
+  return (m?.[1] ?? envVar).toLowerCase()
+}
+
+/** What an unconfigured provider needs before sign-in can work. */
+export function SigninSetup({ status }: { status: SigninProviderStatus }) {
+  const keys = status.missing.map(configKey)
+  return (
+    <div className="setup" role="note" aria-label={`${providerName[status.provider]} sign-in setup`}>
+      <p className="setup-lead">{providerName[status.provider]} needs an OAuth client</p>
+      {status.missing.map((v) => (
+        <div className="code" key={v}>
+          <span translate="no">{v}</span>
+          <CopyButton text={v} what={v} />
+        </div>
+      ))}
+      {status.config_section ? (
+        <p className="setup-alt">
+          Restart after setting, or add <code translate="no">{keys.join(", ")}</code> to <code translate="no">[{status.config_section}]</code> in config.toml.
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+function SigninDialog({ seed, readiness, onClose }: { seed: SigninSeed | null; readiness: SigninProviderStatus[]; onClose: () => void }) {
   const [provider, setProvider] = useState<Provider>("claude_code")
   const [label, setLabel] = useState("")
   const [flow, setFlow] = useState<SigninStart | null>(null)
@@ -46,6 +73,8 @@ function SigninDialog({ seed, onClose }: { seed: SigninSeed | null; onClose: () 
   }, [seed])
 
   const device = flow?.kind === "device_code"
+  // Unknown readiness (still loading, older router) never blocks sign-in.
+  const blocked = readiness.find((r) => r.provider === provider && !r.ready) ?? null
 
   return (
     <Dialog
@@ -84,6 +113,7 @@ function SigninDialog({ seed, onClose }: { seed: SigninSeed | null; onClose: () 
                 </Field>
               </>
             )}
+            {blocked ? <SigninSetup status={blocked} /> : null}
             {error ? (
               <p className="inline-err" role="alert">
                 {error}
@@ -93,6 +123,7 @@ function SigninDialog({ seed, onClose }: { seed: SigninSeed | null; onClose: () 
               <Button
                 type="submit"
                 className="btn btn-inv"
+                disabled={!!blocked}
                 onClick={async () => {
                   setError(null)
                   try {
@@ -488,6 +519,7 @@ export function Accounts() {
   const q = useQuery()
   const accounts = useResource<{ accounts: Account[] }>("/api/accounts")
   const providers = useResource<{ providers: ApiProvider[] }>("/api/providers")
+  const signinProviders = useResource<SigninProviders>("/api/accounts/signin/providers")
   const [signin, setSignin] = useState<SigninSeed | null>(null)
   const [provDialog, setProvDialog] = useState<{ open: boolean; editing: ApiProvider | null }>({ open: false, editing: null })
   const list = accounts.data?.accounts ?? []
@@ -579,7 +611,7 @@ export function Accounts() {
         )}
       </section>
 
-      <SigninDialog seed={signin} onClose={() => setSignin(null)} />
+      <SigninDialog seed={signin} readiness={signinProviders.data?.providers ?? []} onClose={() => setSignin(null)} />
       <ProviderDialog open={provDialog.open} editing={provDialog.editing} onClose={() => setProvDialog({ open: false, editing: null })} />
     </>
   )

@@ -3,6 +3,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+use pill_router::service::{self, SpecOptions, Target};
 use pill_router::{app, doctor};
 
 #[derive(Parser)]
@@ -48,8 +49,63 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Run the router as a per-user background service (launchd / systemd).
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
     /// Print the version.
     Version,
+}
+
+#[derive(clap::Args)]
+struct UnitArgs {
+    /// Router binary the service runs (default: this binary).
+    #[arg(long)]
+    binary: Option<PathBuf>,
+    /// Log file for stdout and stderr (default on macOS: <data_dir>/logs/pill-router.log;
+    /// on Linux: the journal).
+    #[arg(long)]
+    log_path: Option<PathBuf>,
+    /// File of KEY=value lines loaded into the router's environment
+    /// (e.g. PILL_ROUTER_* OAuth client settings).
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+}
+
+impl UnitArgs {
+    fn options(self, config: Option<PathBuf>) -> SpecOptions {
+        SpecOptions {
+            config,
+            binary: self.binary,
+            log_path: self.log_path,
+            env_file: self.env_file,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Print the unit file without installing it.
+    Print {
+        #[command(flatten)]
+        unit: UnitArgs,
+        /// Render for this service manager (default: the current OS).
+        #[arg(long, value_enum)]
+        target: Option<Target>,
+    },
+    /// Write the unit file and load it.
+    Install {
+        #[command(flatten)]
+        unit: UnitArgs,
+        /// Only write the unit file.
+        #[arg(long)]
+        no_load: bool,
+    },
+    /// Unload the service and remove its unit file.
+    Uninstall,
+    /// Show whether the unit file exists and the service is loaded.
+    Status,
 }
 
 fn init_tracing(to_stderr: bool) {
@@ -104,6 +160,16 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(1)
             }
         }
+        Cmd::Service { action } => match action {
+            ServiceAction::Print { unit, target } => {
+                service::print(target, &unit.options(cli.config))
+            }
+            ServiceAction::Install { unit, no_load } => {
+                service::install(&unit.options(cli.config), !no_load)
+            }
+            ServiceAction::Uninstall => service::uninstall(),
+            ServiceAction::Status => service::status(),
+        },
         Cmd::Version => {
             println!("pill-router {}", env!("CARGO_PKG_VERSION"));
             Ok(())

@@ -18,6 +18,7 @@ import type {
   ResetPolicy,
   RouteTestReport,
   Runway,
+  SigninProviderStatus,
   UsageTotals,
 } from "./types"
 
@@ -603,6 +604,26 @@ function routeTest(model: string, session?: string): RouteTestReport {
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const rid = () => Math.random().toString(36).slice(2, 10)
+/** Like a fresh router: Claude Code and Codex ship public clients; Antigravity needs a Google OAuth client. */
+function signinProviders(): SigninProviderStatus[] {
+  const oauth = (provider: Provider, missing: string[], vars: string[]): SigninProviderStatus => ({
+    provider,
+    kind: "oauth_url",
+    ready: missing.length === 0,
+    missing,
+    env_vars: vars,
+    config_section: `signin.${provider}`,
+    hint: missing.length ? `Set ${missing.join(" and ")} or add them to [signin.${provider}] in config.toml, then reload.` : null,
+  })
+  const ag = ["PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_ID", "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET"]
+  return [
+    oauth("claude_code", [], ["PILL_ROUTER_CLAUDE_CODE_OAUTH_CLIENT_ID"]),
+    oauth("codex", [], ["PILL_ROUTER_CODEX_OAUTH_CLIENT_ID"]),
+    oauth("antigravity", ag, ag),
+    { provider: "muse", kind: "device_code", ready: true, missing: [], env_vars: [], config_section: null, hint: null },
+  ]
+}
+
 const notFound = (what: string) => new ApiError(404, "not_found", `${what} not found`)
 const invalid = (msg: string) => new ApiError(400, "invalid_request", msg)
 
@@ -718,9 +739,12 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     }
   }
   if (path === "/api/route/test") return routeTest(String(b.model ?? ""), b.session ? String(b.session) : undefined)
+  if (path === "/api/accounts/signin/providers" && method === "GET") return { providers: signinProviders() }
   if (path === "/api/accounts/signin/start") {
     const provider = b.provider as Provider
     if (!provider) throw invalid("missing argument `provider`")
+    const readiness = signinProviders().find((p) => p.provider === provider)
+    if (readiness && !readiness.ready) throw invalid(`${provider} sign-in needs an OAuth client: set ${readiness.missing.join(" and ")} or [${readiness.config_section}]`)
     const accountId = typeof b.account_id === "string" ? b.account_id : undefined
     if (accountId) {
       const existing = state.accounts.find((a) => a.id === accountId)
@@ -735,7 +759,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       provider,
       kind: device ? "device_code" : "oauth_url",
       auth_url: {
-        claude_code: `https://claude.ai/oauth/authorize?code=true&client_id=pill-router&state=${flow_id}`,
+        claude_code: `https://claude.com/cai/oauth/authorize?code=true&client_id=pill-router&state=${flow_id}`,
         codex: "https://auth.openai.com/codex/device",
         antigravity: `https://accounts.google.com/o/oauth2/v2/auth?client_id=pill-router&state=${flow_id}`,
         muse: `${typeof window === "undefined" ? "http://127.0.0.1:8317" : window.location.origin}/demo/device`,

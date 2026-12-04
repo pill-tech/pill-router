@@ -24,6 +24,13 @@
 //! `session/set_model` switches the session's model (echoed by `__echo_model__`);
 //! a `modelId` starting with `bad-` is rejected with an invalid-params error.
 //!
+//! Handshake files in `$HOME`: `mock-auth-methods` (JSON array) is returned as
+//! `authMethods` from `initialize`, and `authenticate` records its `methodId`
+//! in `mock-authenticated`. `mock-modes` (JSON array of mode ids) is advertised
+//! as `modes.availableModes` from `session/new`, and `session/set_mode` records
+//! its `modeId` in `mock-set-mode`. Every request method is appended to
+//! `mock-methods.log`.
+//!
 //! Subcommands: `login --device` (prints a verification URL + user code, writes
 //! `$HOME/.muse/credentials.json`, exits 0), `usage [--json]` (prints usage
 //! from `$HOME/mock-usage.json` or a default), `ag-status` (prints Antigravity
@@ -142,11 +149,37 @@ fn main() {
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        if !method.is_empty() {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(home().join("mock-methods.log"))
+            {
+                let _ = writeln!(f, "{method}");
+            }
+        }
         match method {
-            "initialize" => send(
-                &mut out,
-                json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}}),
-            ),
+            "initialize" => {
+                let auth: Value = std::fs::read_to_string(home().join("mock-auth-methods"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_else(|| json!([]));
+                send(
+                    &mut out,
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": auth}}),
+                )
+            }
+            "authenticate" => {
+                let m = params.get("methodId").and_then(Value::as_str).unwrap_or("");
+                let _ = std::fs::write(home().join("mock-authenticated"), m);
+                send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+            }
+            "session/set_mode" => {
+                let m = params.get("modeId").and_then(Value::as_str).unwrap_or("");
+                let _ = std::fs::write(home().join("mock-set-mode"), m);
+                send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+            }
             "session/new" => {
                 if mode() == "quota_new" {
                     quota_error(&mut out, &id);
@@ -165,9 +198,19 @@ fn main() {
                     .unwrap_or("")
                     .to_string();
                 sessions.insert(sid.clone(), (model, cwd));
+                let mut result = json!({"sessionId": sid});
+                if let Some(ids) = std::fs::read_to_string(home().join("mock-modes"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+                {
+                    let modes: Vec<Value> =
+                        ids.iter().map(|m| json!({"id": m, "name": m})).collect();
+                    result["modes"] =
+                        json!({"currentModeId": ids.first(), "availableModes": modes});
+                }
                 send(
                     &mut out,
-                    json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": sid}}),
+                    json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 );
             }
             "session/prompt" => {

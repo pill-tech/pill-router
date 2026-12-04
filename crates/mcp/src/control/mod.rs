@@ -95,6 +95,7 @@ impl ControlPlane {
     pub async fn call_tool(&self, name: &str, args: Value) -> Result<Value, ControlError> {
         match name {
             "accounts_list" => self.accounts_list().await,
+            "accounts_signin_providers" => self.accounts_signin_providers().await,
             "account_signin_start" => self.account_signin_start(args).await,
             "account_signin_complete" => self.account_signin_complete(args).await,
             "account_health_check" => self.account_health_check(args).await,
@@ -117,6 +118,12 @@ impl ControlPlane {
             "errors_recent" => self.errors_recent(args).await,
             other => Err(ControlError::NotFound(format!("tool `{other}`"))),
         }
+    }
+
+    /// Non-secret sign-in readiness of every provider (which OAuth client
+    /// settings are still missing, and where to set them).
+    pub async fn accounts_signin_providers(&self) -> Result<Value, ControlError> {
+        Ok(json!({ "providers": self.signin.providers() }))
     }
 
     pub async fn account_signin_start(&self, args: Value) -> Result<Value, ControlError> {

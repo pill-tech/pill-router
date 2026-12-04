@@ -2,9 +2,9 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
-import type { AuthSettings, Redemption } from "../api/types"
+import type { AuthSettings, Redemption, SigninProviders } from "../api/types"
 import { Access, mcpState, spentThisMonth, utcMonth } from "../views/Access"
-import { Accounts, PROVIDER_ID, providerSlug, signinBody } from "../views/Accounts"
+import { Accounts, PROVIDER_ID, configKey, providerSlug, signinBody } from "../views/Accounts"
 import { Resets, policyScope } from "../views/Resets"
 import { deleteRoute } from "../views/Routes"
 import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
@@ -194,6 +194,103 @@ describe("Re-sign-in", () => {
   test("adding a new account leaves account_id out", () => {
     expect(signinBody({ provider: "codex", label: " Pro #3 " })).toEqual({ provider: "codex", label: "Pro #3" })
     expect("account_id" in signinBody({ provider: "codex", label: "x" })).toBe(false)
+  })
+})
+
+describe("Sign-in readiness", () => {
+  test("GET /api/accounts/signin/providers reports readiness without secrets", async () => {
+    const r = await demoFetch<SigninProviders>("GET", "/api/accounts/signin/providers")
+    expect(r.providers.map((p) => p.provider)).toEqual(["claude_code", "codex", "antigravity", "muse"])
+    const ag = r.providers.find((p) => p.provider === "antigravity")!
+    expect(ag).toMatchObject({
+      kind: "oauth_url",
+      ready: false,
+      missing: ["PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_ID", "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET"],
+      config_section: "signin.antigravity",
+    })
+    expect(r.providers.find((p) => p.provider === "claude_code")).toMatchObject({ ready: true, missing: [] })
+    expect(r.providers.find((p) => p.provider === "muse")).toMatchObject({ kind: "device_code", ready: true })
+    await expect(demoFetch("POST", "/api/accounts/signin/start", { provider: "antigravity", label: "x" })).rejects.toThrow(/OAuth client/)
+  })
+
+  test("config keys come from the env var names", () => {
+    expect(configKey("PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET")).toBe("client_secret")
+    expect(configKey("PILL_ROUTER_CLAUDE_CODE_OAUTH_CLIENT_ID")).toBe("client_id")
+  })
+
+  test("a ready provider signs in with no setup notice", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo()
+    render(<Accounts />)
+    await screen.findByText("Claude Max #4")
+    await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
+    await user.click(screen.getByRole("button", { name: "Add account" }))
+    const dlg = await screen.findByRole("dialog")
+    expect(within(dlg).queryByRole("note")).toBeNull()
+    const go = within(dlg).getByRole("button", { name: "Continue" })
+    expect(go).toBeEnabled()
+    await user.click(go)
+    await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/start")).toBe(true))
+  })
+
+  test("an unconfigured provider shows what to set and blocks Continue", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo()
+    render(<Accounts />)
+    await screen.findByText("Claude Max #4")
+    await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
+    await user.click(screen.getByRole("button", { name: "Add account" }))
+    const dlg = await screen.findByRole("dialog")
+    await user.click(within(dlg).getByRole("radio", { name: "Antigravity" }))
+    const note = await within(dlg).findByRole("note", { name: "Antigravity sign-in setup" })
+    expect(note).toHaveTextContent("Antigravity needs an OAuth client")
+    expect(note).toHaveTextContent("PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_ID")
+    expect(note).toHaveTextContent("PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET")
+    expect(note).toHaveTextContent("client_id, client_secret")
+    expect(note).toHaveTextContent("[signin.antigravity]")
+    expect(within(dlg).getByRole("button", { name: "Continue" })).toBeDisabled()
+    expect(calls.some((c) => c.url === "/api/accounts/signin/start")).toBe(false)
+
+    // Back to a ready provider: the notice goes and Continue works again.
+    await user.click(within(dlg).getByRole("radio", { name: "Codex" }))
+    expect(within(dlg).queryByRole("note")).toBeNull()
+    expect(within(dlg).getByRole("button", { name: "Continue" })).toBeEnabled()
+  })
+
+  test("once configured, Antigravity signs in like the others", async () => {
+    const user = userEvent.setup()
+    const ready: SigninProviders = {
+      providers: (["claude_code", "codex", "antigravity"] as const).map((provider) => ({
+        provider,
+        kind: "oauth_url" as const,
+        ready: true,
+        missing: [],
+        env_vars: [],
+        config_section: `signin.${provider}`,
+        hint: null,
+      })),
+    }
+    calls = stubFetchWithDemo({
+      "GET /api/accounts/signin/providers": ready,
+      "POST /api/accounts/signin/start": {
+        flow_id: "flow-1",
+        provider: "antigravity",
+        kind: "oauth_url",
+        auth_url: "https://accounts.example.test/auth",
+        user_code: null,
+        expires_at: "2026-12-04T10:00:00Z",
+        instructions: "Sign in, then paste the page address you land on.",
+      },
+    })
+    render(<Accounts />)
+    await screen.findByText("Claude Max #4")
+    await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
+    await user.click(screen.getByRole("button", { name: "Add account" }))
+    const dlg = await screen.findByRole("dialog")
+    await user.click(within(dlg).getByRole("radio", { name: "Antigravity" }))
+    expect(within(dlg).queryByRole("note")).toBeNull()
+    await user.click(within(dlg).getByRole("button", { name: "Continue" }))
+    await waitFor(() => expect(calls.find((c) => c.url === "/api/accounts/signin/start")?.body).toMatchObject({ provider: "antigravity" }))
   })
 })
 

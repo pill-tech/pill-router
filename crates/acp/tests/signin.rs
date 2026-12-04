@@ -43,7 +43,12 @@ async fn token(
             Json(json!({"error": "invalid_grant", "error_description": "code expired"})),
         );
     }
-    let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-123", "chatgpt_plan_type": "pro"}});
+    // Google issues plain OIDC claims; OpenAI adds its own account claims.
+    let claims = if code.starts_with("ag") {
+        json!({"email": "person@example.invalid", "sub": "sub-1"})
+    } else {
+        json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-123", "chatgpt_plan_type": "pro"}, "email": "person@example.invalid", "sub": "sub-1"})
+    };
     let id_token = format!("e30.{}.sig", b64(claims.to_string().as_bytes()));
     (
         StatusCode::OK,
@@ -259,7 +264,7 @@ async fn bare_code_and_code_hash_state_with_form_exchange() {
 
 #[tokio::test]
 async fn antigravity_requires_client_id_and_stays_acp_only() {
-    let (e, _base, _seen, mut settings) = setup().await;
+    let (e, _base, seen, mut settings) = setup().await;
     let m = manager(&e, settings.clone());
     let err = m
         .start_signin(SubscriptionProvider::Antigravity, "g")
@@ -267,7 +272,16 @@ async fn antigravity_requires_client_id_and_stays_acp_only() {
         .unwrap_err();
     assert!(matches!(err, AcpError::Config(ref s) if s.contains("client id")));
 
+    // Google rejects the exchange without the client secret: refuse up front.
     settings.antigravity.client_id = Some("ag-client".into());
+    let m = manager(&e, settings.clone());
+    let err = m
+        .start_signin(SubscriptionProvider::Antigravity, "g")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AcpError::Config(ref s) if s.contains("client secret")));
+
+    settings.antigravity.client_secret = Some("ag-client-secret".into());
     settings.antigravity.token_format = TokenFormat::Form;
     let m = manager(&e, settings);
     let s = m
@@ -275,10 +289,23 @@ async fn antigravity_requires_client_id_and_stays_acp_only() {
         .await
         .unwrap();
     assert_eq!(query(&s.auth_url, "access_type"), "offline");
+    assert_eq!(query(&s.auth_url, "state").len(), 43);
+    assert!(!s.auth_url.contains("ag-client-secret"));
     let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
     assert_eq!(r.provider, SubscriptionProvider::Antigravity);
+    assert_eq!(
+        seen.lock().last().unwrap()["client_secret"],
+        "ag-client-secret"
+    );
     let cfg = e.config.current();
     assert!(!cfg.account(&r.account_id).unwrap().http_oauth_enabled);
+    // The OIDC id token's email fills the account reference.
+    let secret =
+        e.db.account_credential_secret(&e.vault, &r.account_id)
+            .unwrap()
+            .unwrap();
+    let cred = pill_router_core::OAuthCredential::from_secret(&secret).unwrap();
+    assert_eq!(cred.account_ref.as_deref(), Some("person@example.invalid"));
 
     // The compliance invariant still blocks turning HTTP OAuth on later.
     let err = e
@@ -293,6 +320,86 @@ async fn antigravity_requires_client_id_and_stays_acp_only() {
         })
         .unwrap_err();
     assert!(matches!(err, CoreError::Compliance(_)));
+}
+
+#[tokio::test]
+async fn claude_code_defaults_build_the_current_authorize_url() {
+    let (e, _base, _seen, _) = setup().await;
+    let m = manager(&e, SigninSettings::default());
+    let s = m
+        .start_signin(SubscriptionProvider::ClaudeCode, "cc")
+        .await
+        .unwrap();
+    assert!(
+        s.auth_url
+            .starts_with("https://claude.com/cai/oauth/authorize?"),
+        "{}",
+        s.auth_url
+    );
+    assert_eq!(
+        query(&s.auth_url, "redirect_uri"),
+        "https://platform.claude.com/oauth/code/callback"
+    );
+    assert_eq!(
+        query(&s.auth_url, "client_id"),
+        "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+    );
+    assert_eq!(
+        query(&s.auth_url, "scope"),
+        "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"
+    );
+    let state = query(&s.auth_url, "state");
+    assert_eq!(state.len(), 43);
+    assert!(
+        state
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    );
+    let s = m
+        .start_signin(SubscriptionProvider::Codex, "cx")
+        .await
+        .unwrap();
+    assert_eq!(query(&s.auth_url, "state").len(), 43);
+}
+
+#[tokio::test]
+async fn live_signin_settings_follow_config_reloads() {
+    use pill_router_acp::SigninSettingsSource;
+    let (e, _base, _seen, _) = setup().await;
+    let http = reqwest::Client::new();
+    let pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), http.clone());
+    let m = SigninManager::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        e.pool.clone(),
+        e.data_dir(),
+        http,
+        SigninSettingsSource::ConfigAndEnv,
+        pollers,
+    );
+    assert!(m.settings().antigravity.client_id.is_none());
+    e.config
+        .update(|c| {
+            c.signin.claude_code = Some(pill_router_core::config::SigninProviderConfig {
+                redirect_uri: Some("https://example.invalid/cb".into()),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        m.settings().claude_code.redirect_uri,
+        "https://example.invalid/cb"
+    );
+    let s = m
+        .start_signin(SubscriptionProvider::ClaudeCode, "cc")
+        .await
+        .unwrap();
+    assert_eq!(
+        query(&s.auth_url, "redirect_uri"),
+        "https://example.invalid/cb"
+    );
 }
 
 #[tokio::test]

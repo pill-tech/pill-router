@@ -52,21 +52,56 @@ impl SubscriptionProvider {
         }
     }
 
-    /// Default binary name of the official harness.
+    /// Default binary name of the provider's ACP server (see
+    /// [`SubscriptionProvider::harness_binary_candidates`] for `PATH` fallbacks).
     pub const fn default_harness_binary(&self) -> &'static str {
         match self {
-            SubscriptionProvider::ClaudeCode => "claude",
-            SubscriptionProvider::Codex => "codex",
-            SubscriptionProvider::Antigravity => "antigravity",
+            SubscriptionProvider::ClaudeCode => "claude-agent-acp",
+            SubscriptionProvider::Codex => "codex-acp",
+            SubscriptionProvider::Antigravity => {
+                if cfg!(windows) {
+                    "agy_acp_server.exe"
+                } else {
+                    "agy_acp_server.par"
+                }
+            }
             SubscriptionProvider::Muse => "muse",
         }
     }
 
-    /// Default ACP launch arguments for the official harness.
+    /// Binary names searched on `PATH`, in order, when no binary is configured.
+    pub const fn harness_binary_candidates(&self) -> &'static [&'static str] {
+        match self {
+            SubscriptionProvider::ClaudeCode => &["claude-agent-acp", "claude-code-acp"],
+            SubscriptionProvider::Codex => &["codex-acp"],
+            SubscriptionProvider::Antigravity => {
+                if cfg!(windows) {
+                    &["agy_acp_server.exe", "agy_acp_server.par", "agy_acp_server"]
+                } else {
+                    &["agy_acp_server.par", "agy_acp_server", "agy_acp_server.exe"]
+                }
+            }
+            SubscriptionProvider::Muse => &["muse"],
+        }
+    }
+
+    /// Environment variable that points at the provider's ACP server binary.
+    pub const fn harness_binary_env(&self) -> Option<&'static str> {
+        match self {
+            SubscriptionProvider::Antigravity => Some("ANTIGRAVITY_ACP_EXECUTABLE"),
+            _ => None,
+        }
+    }
+
+    /// Default ACP launch arguments for the provider's ACP server.
     pub fn default_harness_args(&self) -> Vec<String> {
         match self {
             SubscriptionProvider::Muse => vec!["acp".to_string()],
-            _ => vec!["--acp".to_string()],
+            // Linux builds run as the invoking user only with an empty `--uid`.
+            SubscriptionProvider::Antigravity if cfg!(target_os = "linux") => {
+                vec!["--uid=".to_string()]
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -235,6 +270,35 @@ mod tests {
         assert_eq!(antigravity_family("gpt-6-astra"), "claude_gpt");
         assert_eq!(antigravity_family("gemini-4-neon"), "gemini_argon");
         assert_eq!(antigravity_family("gemini-3-flash"), "gemini");
+    }
+
+    #[test]
+    fn default_harness_launch_contracts() {
+        use SubscriptionProvider::*;
+        assert_eq!(ClaudeCode.default_harness_binary(), "claude-agent-acp");
+        assert!(ClaudeCode.default_harness_args().is_empty());
+        assert_eq!(
+            ClaudeCode.harness_binary_candidates(),
+            &["claude-agent-acp", "claude-code-acp"]
+        );
+        assert_eq!(Codex.default_harness_binary(), "codex-acp");
+        assert!(Codex.default_harness_args().is_empty());
+        assert_eq!(Muse.default_harness_binary(), "muse");
+        assert_eq!(Muse.default_harness_args(), vec!["acp"]);
+        assert_eq!(
+            Antigravity.harness_binary_env(),
+            Some("ANTIGRAVITY_ACP_EXECUTABLE")
+        );
+        if cfg!(windows) {
+            assert_eq!(Antigravity.default_harness_binary(), "agy_acp_server.exe");
+        } else {
+            assert_eq!(Antigravity.default_harness_binary(), "agy_acp_server.par");
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(Antigravity.default_harness_args(), vec!["--uid="]);
+        } else {
+            assert!(Antigravity.default_harness_args().is_empty());
+        }
     }
 
     #[test]

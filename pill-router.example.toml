@@ -23,6 +23,39 @@ mcp_accept_api_keys = false
 [vault]
 use_keychain = false  # macOS Keychain for the master key (else PILL_ROUTER_MASTER_KEY or data/private/master.key)
 
+# ACP servers launched per account (each in its own isolated home). Without an
+# entry, pill-router looks for the default names on PATH:
+#   claude_code -> claude-agent-acp (or claude-code-acp)
+#   codex       -> codex-acp
+#   antigravity -> agy_acp_server.par (or $ANTIGRAVITY_ACP_EXECUTABLE; `--uid=` on Linux)
+#   muse        -> muse acp
+# A configured entry is used exactly as written.
+# [harness.binaries.claude_code]
+# path = "/usr/local/bin/claude-agent-acp"
+# args = []
+# [harness.binaries.codex]
+# path = "/usr/local/bin/codex-acp"
+# [harness.binaries.antigravity]
+# path = "/opt/antigravity/agy_acp_server.par"
+# args = []                                   # Linux: ["--uid="]
+# [harness.binaries.muse]
+# path = "muse"
+# args = ["acp"]
+
+# Remote sign-in OAuth clients. Claude Code and Codex use their public PKCE
+# clients by default. Antigravity (Google) needs your own OAuth client ID and
+# secret. Environment variables override this section:
+#   PILL_ROUTER_<PROVIDER>_OAUTH_{CLIENT_ID,CLIENT_SECRET,AUTHORIZE_URL,TOKEN_URL,REDIRECT_URI,SCOPES}
+# with <PROVIDER> = CLAUDE_CODE, CODEX or ANTIGRAVITY (SCOPES is space-separated).
+# Secrets set here stay in this 0600 file and are redacted everywhere else.
+# [signin.antigravity]
+# client_id = "<your Google OAuth client id>"
+# client_secret = "<your Google OAuth client secret>"
+# [signin.claude_code]
+# redirect_uri = "https://platform.claude.com/oauth/code/callback"
+# scopes = ["org:create_api_key", "user:profile", "user:inference", "user:sessions:claude_code",
+#           "user:mcp_servers", "user:file_upload", "user:plugins"]
+
 # ACP sessions run in a fresh scratch dir outside data_dir unless allow_client_cwd is on.
 [acp]
 allow_client_cwd = false

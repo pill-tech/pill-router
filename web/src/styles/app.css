@@ -1587,6 +1587,29 @@ textarea.input {
   letter-spacing: 0.08em;
   font-weight: 600;
 }
+/* Sign-in setup notice: flush with the form's start edge, no inset or frame of its own. */
+.setup {
+  display: grid;
+  gap: 8px;
+}
+.setup-lead {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.setup-alt {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--mu);
+}
+.setup-alt code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--tx);
+  overflow-wrap: anywhere;
+}
+
 pre.snippet {
   margin: 0;
   padding: 14px 16px;

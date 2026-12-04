@@ -23,15 +23,7 @@ fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
 }
 
 fn which(bin: &str) -> Option<PathBuf> {
-    let p = Path::new(bin);
-    if p.components().count() > 1 {
-        return p.is_file().then(|| p.to_path_buf());
-    }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(bin))
-            .find(|c| c.is_file())
-    })
+    pill_router_core::config::find_on_path(bin, std::env::var_os("PATH").as_deref())
 }
 
 /// Run every check. Never mutates state: the vault check only reads an

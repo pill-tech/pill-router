@@ -53,6 +53,7 @@ async fn lifecycle_initialize_list_ping() {
         .collect();
     for want in [
         "accounts_list",
+        "accounts_signin_providers",
         "account_signin_start",
         "account_signin_complete",
         "account_health_check",
@@ -76,7 +77,7 @@ async fn lifecycle_initialize_list_ping() {
     ] {
         assert!(names.iter().any(|n| n == want), "missing tool {want}");
     }
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 22);
     for t in list.body["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
@@ -150,14 +151,28 @@ async fn every_control_tool_works_and_never_leaks_secrets() {
     assert_eq!(ag["http_oauth_supported"], false);
     assert_eq!(ag["needs_signin"], true);
 
-    // Claude Code needs an operator-configured OAuth client id: clear tool error.
+    // Antigravity needs an operator-configured Google OAuth client: clear tool error.
     let (t, (err, _)) = call(
+        "account_signin_start",
+        json!({"provider": "antigravity", "label": "second"}),
+    )
+    .await;
+    transcript += &t;
+    assert!(err, "{t}");
+    // Claude Code ships its public PKCE client.
+    let (t, (err, v)) = call(
         "account_signin_start",
         json!({"provider": "claude_code", "label": "second"}),
     )
     .await;
     transcript += &t;
-    assert!(err, "{t}");
+    assert!(!err, "{t}");
+    assert!(
+        v["auth_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://claude.com/cai/oauth/authorize")
+    );
     let (t, (err, v)) = call(
         "account_signin_start",
         json!({"provider": "codex", "label": "second"}),
@@ -371,7 +386,7 @@ async fn read_only_vs_admin_scopes() {
 
     // admin: full catalog and admin tools work
     let list = mcp(&h.app, "tools/list", json!({}), Some(admin.expose())).await;
-    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 22);
     let toggled = mcp(
         &h.app,
         "tools/call",

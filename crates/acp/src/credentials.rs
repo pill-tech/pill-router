@@ -36,8 +36,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::harness::{account_home, materialize_credential, read_home_credential};
-use crate::signin::{SigninSettings, TokenFormat};
+use crate::harness::{account_home, materialize_credential_with, read_home_credential};
+use crate::signin::{SigninEndpoints, SigninSettingsSource, TokenFormat};
 
 /// Account meta key: when pill-router last sealed a credential into the vault.
 pub const META_VAULT_WRITTEN: &str = "cred_vault_written_at";
@@ -94,8 +94,9 @@ fn write_home(
     account_id: &str,
     home: &Path,
     cred: &OAuthCredential,
+    oauth: Option<&SigninEndpoints>,
 ) -> CoreResult<()> {
-    let path = materialize_credential(provider, home, cred)?;
+    let path = materialize_credential_with(provider, home, cred, oauth)?;
     let mtime: DateTime<Utc> = std::fs::metadata(&path)?.modified()?.into();
     db.set_account_meta(account_id, META_HOME_WRITTEN, &mtime.to_rfc3339())?;
     Ok(())
@@ -139,6 +140,19 @@ pub fn reconcile_home_credential(
     account_id: &str,
     home: &Path,
 ) -> CoreResult<Option<OAuthCredential>> {
+    reconcile_home_credential_with(db, vault, provider, account_id, home, None)
+}
+
+/// [`reconcile_home_credential`] with the effective OAuth client written into
+/// harness credential files that name it (Antigravity).
+pub fn reconcile_home_credential_with(
+    db: &Database,
+    vault: &Vault,
+    provider: SubscriptionProvider,
+    account_id: &str,
+    home: &Path,
+    oauth: Option<&SigninEndpoints>,
+) -> CoreResult<Option<OAuthCredential>> {
     let v = load_vault_credential(db, vault, provider, account_id)?;
     let h = read_home_credential(provider, home);
     match (v, h) {
@@ -149,7 +163,7 @@ pub fn reconcile_home_credential(
             Ok(Some(h))
         }
         (Some(v), None) => {
-            write_home(db, provider, account_id, home, &v)?;
+            write_home(db, provider, account_id, home, &v, oauth)?;
             Ok(Some(v))
         }
         (Some(v), Some((h, mtime))) => {
@@ -171,7 +185,7 @@ pub fn reconcile_home_credential(
                 store_vault_credential(db, vault, account_id, &merged)?;
                 Ok(Some(merged))
             } else {
-                write_home(db, provider, account_id, home, &v)?;
+                write_home(db, provider, account_id, home, &v, oauth)?;
                 Ok(Some(v))
             }
         }
@@ -195,7 +209,7 @@ pub struct OAuthRefresher {
     vault: Arc<Vault>,
     data_dir: PathBuf,
     http: reqwest::Client,
-    settings: SigninSettings,
+    settings: SigninSettingsSource,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     live: Mutex<Option<LiveHarnessProbe>>,
 }
@@ -207,7 +221,7 @@ impl OAuthRefresher {
         vault: Arc<Vault>,
         data_dir: impl Into<PathBuf>,
         http: reqwest::Client,
-        settings: SigninSettings,
+        settings: impl Into<SigninSettingsSource>,
     ) -> Self {
         Self {
             config,
@@ -215,7 +229,7 @@ impl OAuthRefresher {
             vault,
             data_dir: data_dir.into(),
             http,
-            settings,
+            settings: settings.into(),
             locks: Mutex::new(HashMap::new()),
             live: Mutex::new(None),
         }
@@ -243,7 +257,15 @@ impl OAuthRefresher {
         if !home.exists() {
             return None;
         }
-        match reconcile_home_credential(&self.db, &self.vault, provider, account_id, &home) {
+        let settings = self.settings.resolve(&self.config);
+        match reconcile_home_credential_with(
+            &self.db,
+            &self.vault,
+            provider,
+            account_id,
+            &home,
+            settings.endpoints(provider),
+        ) {
             Ok(Some(c)) if !same_tokens(&c, old) => Some(c),
             Ok(_) => None,
             Err(e) => {
@@ -279,7 +301,15 @@ impl OAuthRefresher {
     ) -> CoreResult<OAuthCredential> {
         let home = account_home(&self.data_dir, provider, account_id);
         let cred = if home.exists() {
-            reconcile_home_credential(&self.db, &self.vault, provider, account_id, &home)?
+            let settings = self.settings.resolve(&self.config);
+            reconcile_home_credential_with(
+                &self.db,
+                &self.vault,
+                provider,
+                account_id,
+                &home,
+                settings.endpoints(provider),
+            )?
         } else {
             load_vault_credential(&self.db, &self.vault, provider, account_id)?
         };
@@ -311,7 +341,8 @@ impl OAuthRefresher {
                 "credential expired and has no refresh token".into(),
             ));
         };
-        let Some(ep) = self.settings.endpoints(provider) else {
+        let settings = self.settings.resolve(&self.config);
+        let Some(ep) = settings.endpoints(provider) else {
             return Err(CoreError::Invalid(format!(
                 "{provider} credentials cannot be refreshed over OAuth"
             )));
@@ -409,7 +440,15 @@ impl OAuthRefresher {
         store_vault_credential(&self.db, &self.vault, account_id, &fresh)?;
         let home = account_home(&self.data_dir, provider, account_id);
         if home.exists() {
-            write_home(&self.db, provider, account_id, &home, &fresh)?;
+            let settings = self.settings.resolve(&self.config);
+            write_home(
+                &self.db,
+                provider,
+                account_id,
+                &home,
+                &fresh,
+                settings.endpoints(provider),
+            )?;
         }
         tracing::info!(account = account_id, "refreshed OAuth credential");
         Ok(fresh)
@@ -469,6 +508,7 @@ impl CredentialRefresher for OAuthRefresher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::materialize_credential;
     use pill_router_core::MasterKey;
 
     fn setup() -> (tempfile::TempDir, Database, Vault) {

@@ -323,6 +323,23 @@ export interface SigninStart {
   instructions: string
 }
 
+/** `GET /api/accounts/signin/providers`: non-secret sign-in readiness. */
+export interface SigninProviderStatus {
+  provider: Provider
+  kind: "oauth_url" | "device_code"
+  ready: boolean
+  /** Environment variables still to set. */
+  missing: string[]
+  env_vars: string[]
+  /** `config.toml` section, e.g. `signin.antigravity`. */
+  config_section: string | null
+  hint: string | null
+}
+
+export interface SigninProviders {
+  providers: SigninProviderStatus[]
+}
+
 export interface SigninComplete {
   result: { account_id: string; provider: Provider; status: string; plan_tier: string | null; probe_error: string | null }
   account: Account | null

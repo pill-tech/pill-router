@@ -73,13 +73,17 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
             get(model_get).put(model_set).delete(delete_model_route),
         )
         .route("/api/accounts", get(accounts))
+        .route("/api/accounts/signin/providers", get(signin_providers))
         .route("/api/accounts/signin/start", post(signin_start))
         .route("/api/accounts/signin/complete", post(signin_complete))
         .route(
             "/api/accounts/{id}",
             axum::routing::patch(account_toggle).delete(account_remove),
         )
-        .route("/api/accounts/{id}/health", post(account_health))
+        .route(
+            "/api/accounts/{id}/health",
+            post(account_health).get(account_health_get),
+        )
         .route("/api/providers", get(providers).post(provider_upsert))
         .route(
             "/api/providers/{id}",
@@ -191,6 +195,10 @@ async fn accounts(State(s): State<AdminState>) -> Response {
     respond(s.control.accounts_list().await)
 }
 
+async fn signin_providers(State(s): State<AdminState>) -> Response {
+    respond(s.control.accounts_signin_providers().await)
+}
+
 async fn signin_start(State(s): State<AdminState>, Json(body): Json<Value>) -> Response {
     let body = match object_body(body) {
         Ok(b) => b,
@@ -230,6 +238,20 @@ async fn account_health(State(s): State<AdminState>, Path(id): Path<String>) -> 
             .account_health_check(json!({"account_id": id}))
             .await,
     )
+}
+
+/// A live health check changes state (it probes the provider), so it is
+/// POST-only; a GET explains how to run it instead of an empty 405.
+async fn account_health_get() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(axum::http::header::ALLOW, "POST")],
+        Json(json!({"error": {
+            "type": "method_not_allowed",
+            "message": "use POST /api/accounts/{id}/health with Content-Type: application/json (or X-Pill-Router-CSRF) to run a live health check"
+        }})),
+    )
+        .into_response()
 }
 
 async fn providers(State(s): State<AdminState>) -> Response {
