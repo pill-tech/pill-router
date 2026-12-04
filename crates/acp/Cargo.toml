@@ -1,0 +1,42 @@
+[package]
+name = "pill-router-acp"
+description = "ACP-first subscription router, harness manager, remote sign-in and quota pollers for pill-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+# Test fixture: a scripted ACP harness used by the integration tests.
+name = "mock-acp-harness"
+path = "src/bin/mock-acp-harness.rs"
+test = false
+doc = false
+
+[dependencies]
+pill-router-core.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

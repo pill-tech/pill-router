@@ -1,0 +1,907 @@
+//! Strongly typed router configuration with validated, atomic hot reload.
+//!
+//! In-flight requests hold an `Arc<RouterConfig>` snapshot taken when they
+//! started. Reloads publish a new `Arc` through a `tokio::sync::watch` channel,
+//! so a reload never mutates the configuration under a running stream.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::watch;
+
+use crate::error::{CoreError, CoreResult};
+use crate::grants::ResetPolicyConfig;
+use crate::provider::{ApiDialect, SubscriptionProvider};
+use crate::routing::{ModelRoute, TierTarget};
+use crate::secret::SecretString;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct RouterConfig {
+    pub server: ServerConfig,
+    pub auth: AuthConfig,
+    pub vault: VaultConfig,
+    pub harness: HarnessConfig,
+    pub acp: AcpConfig,
+    pub affinity: AffinityConfig,
+    pub planner: PlannerConfig,
+    pub pollers: PollerConfig,
+    pub reset_policy: ResetPolicyConfig,
+    pub accounts: Vec<AccountConfig>,
+    pub api_providers: Vec<ApiProviderConfig>,
+    pub models: Vec<ModelRoute>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub data_dir: PathBuf,
+    /// Externally reachable base URL (used for OAuth callbacks and MCP configs).
+    pub public_url: Option<String>,
+    /// Max seconds to wait for in-flight streams on shutdown.
+    pub drain_timeout_secs: u64,
+    /// Extra `Host` values (host or host:port) accepted besides loopback and
+    /// the `public_url` host. Guards against DNS rebinding.
+    pub allowed_hosts: Vec<String>,
+    /// Allow `/acp` ingress on a non-loopback bind even when `auth.api = none`.
+    /// ACP ingress grants harness-level execution; leave this off.
+    pub allow_insecure_remote: bool,
+    /// Max request body for `/v1/*` data-plane routes (default 64 MiB).
+    pub max_body_bytes: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:8317".to_string(),
+            data_dir: PathBuf::from("data"),
+            public_url: None,
+            drain_timeout_secs: 30,
+            allowed_hosts: Vec::new(),
+            allow_insecure_remote: false,
+            max_body_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Whether `bind` is a loopback address (`127.0.0.0/8`, `::1`, `localhost`).
+    pub fn binds_loopback(&self) -> bool {
+        is_loopback_bind(&self.bind)
+    }
+
+    pub fn layout(&self) -> crate::layout::DataLayout {
+        crate::layout::DataLayout::of(&self.data_dir)
+    }
+}
+
+/// Whether a `host:port` bind string is loopback-only.
+pub fn is_loopback_bind(bind: &str) -> bool {
+    let host = if let Some(rest) = bind.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        match bind.rsplit_once(':') {
+            Some((h, _)) if !h.contains(':') => h,
+            Some(_) => bind,
+            None => bind,
+        }
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// ACP ingress (`/acp`, `/acp/ws`) behaviour.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AcpConfig {
+    /// Honour the client-supplied `cwd` on `session/new`. Off by default:
+    /// sessions run in a fresh per-session scratch directory outside `data_dir`.
+    /// Even when on, a `cwd` inside `data_dir` is always refused.
+    pub allow_client_cwd: bool,
+    /// Parent of per-session scratch dirs. Default: a private per-user dir,
+    /// `$XDG_RUNTIME_DIR/pill-router-sessions` or `<tmp>/pill-router-sessions-<user>`
+    /// (always outside `data_dir`; a symlinked or foreign-owned root is refused).
+    pub scratch_dir: Option<PathBuf>,
+    /// Max seconds one headless HTTP `/v1/*` -> ACP prompt may run.
+    pub prompt_timeout_secs: u64,
+}
+
+impl Default for AcpConfig {
+    fn default() -> Self {
+        Self {
+            allow_client_cwd: false,
+            scratch_dir: None,
+            prompt_timeout_secs: 600,
+        }
+    }
+}
+
+impl AcpConfig {
+    pub fn scratch_root(&self) -> PathBuf {
+        if let Some(d) = &self.scratch_dir {
+            return d.clone();
+        }
+        if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            let run = PathBuf::from(run);
+            if run.is_absolute() {
+                return run.join("pill-router-sessions");
+            }
+        }
+        let user: String = ["USER", "LOGNAME", "USERNAME"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| "default".into())
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        std::env::temp_dir().join(format!("pill-router-sessions-{user}"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiAuthMode {
+    #[default]
+    None,
+    ApiKeys,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PortalAuthMode {
+    #[default]
+    None,
+    Password,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuthMode {
+    #[default]
+    None,
+    BearerTokens,
+}
+
+/// Three fully independent auth toggles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AuthConfig {
+    pub api: ApiAuthMode,
+    pub portal: PortalAuthMode,
+    pub mcp: McpAuthMode,
+    /// Allow data-plane API keys to authenticate MCP with `read_only` scope.
+    pub mcp_accept_api_keys: bool,
+    /// With `portal = password` and `mcp = none`, unauthenticated `/mcp`
+    /// callers are `read_only` unless this is explicitly set.
+    pub mcp_open_admin: bool,
+    /// Portal session lifetime in hours.
+    pub portal_session_hours: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct VaultConfig {
+    /// Try the OS keychain (`pill-router-master-key`) before the keyfile.
+    pub use_keychain: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HarnessBinary {
+    pub path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct HarnessConfig {
+    /// Override binary + args per provider (mock harnesses in tests, custom installs).
+    pub binaries: BTreeMap<SubscriptionProvider, HarnessBinary>,
+    /// Max seconds to wait for the first output before treating a session as stalled.
+    pub first_output_timeout_secs: Option<u64>,
+}
+
+impl HarnessConfig {
+    pub fn binary_for(&self, provider: SubscriptionProvider) -> HarnessBinary {
+        self.binaries
+            .get(&provider)
+            .cloned()
+            .unwrap_or_else(|| HarnessBinary {
+                path: provider.default_harness_binary().to_string(),
+                args: provider.default_harness_args(),
+            })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AffinityConfig {
+    /// Max time to wait on a transiently locked sticky account before failing over.
+    pub short_lock_wait_ms: u64,
+    /// Idle time after which a sticky session binding is forgotten.
+    pub session_ttl_secs: u64,
+}
+
+impl Default for AffinityConfig {
+    fn default() -> Self {
+        Self {
+            short_lock_wait_ms: 8_000,
+            session_ttl_secs: 3_600,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PlannerConfig {
+    pub horizon_days: u32,
+    pub beam_width: usize,
+    /// Value of one recovered working hour (USD) in the objective.
+    pub value_per_hour_usd: f64,
+    /// Paid API spillover (USD) per day tolerated before a shortfall rescue triggers.
+    pub fallback_threshold_usd: f64,
+    pub interval_secs: u64,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            horizon_days: 14,
+            beam_width: 24,
+            value_per_hour_usd: 5.0,
+            fallback_threshold_usd: 1.0,
+            interval_secs: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PollerConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub anthropic_base_url: String,
+    pub openai_base_url: String,
+    /// Optional official Antigravity status probe (e.g. a CLI subcommand that
+    /// prints quota JSON). Antigravity is ACP-only: pill-router never calls
+    /// Google internal quota endpoints directly. Without a probe, quota comes
+    /// from harness-observed state only.
+    pub antigravity_status_command: Option<HarnessBinary>,
+}
+
+impl Default for PollerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 300,
+            anthropic_base_url: "https://api.anthropic.com".to_string(),
+            openai_base_url: "https://chatgpt.com".to_string(),
+            antigravity_status_command: None,
+        }
+    }
+}
+
+/// A pooled subscription account.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccountConfig {
+    pub id: String,
+    pub provider: SubscriptionProvider,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Opt-in raw HTTP OAuth execution (Claude Code / Codex only).
+    #[serde(default)]
+    pub http_oauth_enabled: bool,
+    /// Plan tier, e.g. `pro`, `max_5x`, `max_20x`, `plus`, `business`.
+    #[serde(default)]
+    pub plan_tier: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ParamTransforms {
+    /// Strip thinking/reasoning request fields the upstream rejects (Gemini compat layers).
+    pub strip_thinking_fields: bool,
+    /// Force `service_tier` to this value (e.g. `default`) on every request.
+    pub enforce_service_tier: Option<String>,
+    /// Upstream cannot fetch remote image URLs; inline them as base64 first.
+    pub inline_remote_images: bool,
+    /// Extra top-level body fields to drop.
+    pub drop_fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BreakerConfig {
+    pub failure_threshold: u32,
+    pub cooldown_secs: u64,
+}
+
+impl Default for BreakerConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 5,
+            cooldown_secs: 30,
+        }
+    }
+}
+
+/// USD per 1M tokens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Pricing {
+    pub input_per_mtok: f64,
+    pub output_per_mtok: f64,
+    pub cache_read_per_mtok: f64,
+    pub cache_write_per_mtok: f64,
+    /// USD per generated image.
+    pub per_image: f64,
+}
+
+impl Pricing {
+    pub fn blended_per_mtok(&self) -> f64 {
+        // 3:1 input:output blend, the typical agentic mix.
+        (self.input_per_mtok * 3.0 + self.output_per_mtok) / 4.0
+    }
+}
+
+/// A custom API provider (1..N per router).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApiProviderConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub dialect: ApiDialect,
+    pub base_url: String,
+    /// Bootstrap keys accepted from the config file. Imported into the vault on
+    /// startup and never written back out.
+    #[serde(default, skip_serializing)]
+    pub api_keys: Vec<SecretString>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// canonical model -> upstream model id.
+    #[serde(default)]
+    pub model_aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    pub transforms: ParamTransforms,
+    #[serde(default = "default_retry_statuses")]
+    pub retry_statuses: Vec<u16>,
+    #[serde(default)]
+    pub breaker: BreakerConfig,
+    #[serde(default)]
+    pub daily_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub monthly_cap_usd: Option<f64>,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub pricing: Pricing,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+}
+
+impl ApiProviderConfig {
+    pub fn upstream_model<'a>(&'a self, canonical: &'a str) -> &'a str {
+        self.model_aliases
+            .get(canonical)
+            .map(String::as_str)
+            .unwrap_or(canonical)
+    }
+
+    /// Header map safe for display: credential-looking values are redacted.
+    pub fn display_headers(&self) -> BTreeMap<String, String> {
+        self.headers
+            .iter()
+            .map(|(k, v)| {
+                let lk = k.to_ascii_lowercase();
+                let sensitive = ["auth", "key", "token", "secret", "cookie"]
+                    .iter()
+                    .any(|s| lk.contains(s));
+                let shown = if sensitive {
+                    crate::secret::REDACTED.to_string()
+                } else {
+                    v.clone()
+                };
+                (k.clone(), shown)
+            })
+            .collect()
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_weight() -> u32 {
+    1
+}
+fn default_timeout() -> u64 {
+    600
+}
+fn default_retry_statuses() -> Vec<u16> {
+    vec![408, 429, 500, 502, 503, 504, 529]
+}
+
+/// Validate an id that is used as a filesystem path component (account homes)
+/// or a stable key: `^[a-z0-9][a-z0-9_-]{0,63}$`. Lowercase-only so ids can
+/// never collide on case-insensitive filesystems.
+pub fn validate_resource_id(kind: &str, id: &str) -> CoreResult<()> {
+    let b = id.as_bytes();
+    let ok = !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err(CoreError::Invalid(format!(
+            "{kind} id `{id}` must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"
+        )))
+    }
+}
+
+impl RouterConfig {
+    /// Parse TOML or JSON (auto-detected by leading `{`).
+    pub fn parse(text: &str) -> CoreResult<Self> {
+        let cfg: RouterConfig = if text.trim_start().starts_with('{') {
+            serde_json::from_str(text).map_err(|e| CoreError::Config(e.to_string()))?
+        } else {
+            toml::from_str(text).map_err(|e| CoreError::Config(e.to_string()))?
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load(path: &Path) -> CoreResult<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Self::parse(&text)
+    }
+
+    pub fn to_toml(&self) -> CoreResult<String> {
+        toml::to_string_pretty(self).map_err(|e| CoreError::Config(e.to_string()))
+    }
+
+    pub fn account(&self, id: &str) -> Option<&AccountConfig> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+
+    pub fn api_provider(&self, id: &str) -> Option<&ApiProviderConfig> {
+        self.api_providers.iter().find(|p| p.id == id)
+    }
+
+    /// Resolve a requested model (canonical name or alias) to its route.
+    pub fn route(&self, model: &str) -> Option<&ModelRoute> {
+        self.models.iter().find(|m| m.model == model).or_else(|| {
+            self.models
+                .iter()
+                .find(|m| m.aliases.iter().any(|a| a == model))
+        })
+    }
+
+    /// The `harness_model` of the first subscription tier of `model`'s route
+    /// that serves `account`.
+    pub fn harness_model_for(&self, model: &str, account: &AccountConfig) -> Option<String> {
+        self.route(model)?
+            .tiers
+            .iter()
+            .find_map(|t| match &t.target {
+                TierTarget::SubscriptionPool {
+                    provider,
+                    accounts,
+                    harness_model,
+                } if *provider == account.provider
+                    && (accounts.is_empty() || accounts.iter().any(|a| a == &account.id)) =>
+                {
+                    Some(harness_model.clone())
+                }
+                _ => None,
+            })?
+    }
+
+    /// Validate the whole config, including the provider compliance invariant.
+    pub fn validate(&self) -> CoreResult<()> {
+        let mut account_ids = BTreeSet::new();
+        for a in &self.accounts {
+            validate_resource_id("account", &a.id).map_err(|e| CoreError::Config(e.to_string()))?;
+            if !account_ids.insert(a.id.as_str()) {
+                return Err(CoreError::Config(format!(
+                    "duplicate account id `{}`",
+                    a.id
+                )));
+            }
+            a.provider.check_http_oauth(a.http_oauth_enabled)?;
+            if a.weight == 0 {
+                return Err(CoreError::Config(format!(
+                    "account `{}` weight must be > 0",
+                    a.id
+                )));
+            }
+        }
+        let mut provider_ids = BTreeSet::new();
+        for p in &self.api_providers {
+            validate_resource_id("api provider", &p.id)
+                .map_err(|e| CoreError::Config(e.to_string()))?;
+            if !provider_ids.insert(p.id.as_str()) {
+                return Err(CoreError::Config(format!(
+                    "duplicate api provider id `{}`",
+                    p.id
+                )));
+            }
+            if !(p.base_url.starts_with("http://") || p.base_url.starts_with("https://")) {
+                return Err(CoreError::Config(format!(
+                    "api provider `{}` base_url must be http(s)",
+                    p.id
+                )));
+            }
+            for cap in [p.daily_cap_usd, p.monthly_cap_usd].into_iter().flatten() {
+                if !cap.is_finite() || cap < 0.0 {
+                    return Err(CoreError::Config(format!(
+                        "api provider `{}` spend caps must be >= 0",
+                        p.id
+                    )));
+                }
+            }
+            if p.weight == 0 {
+                return Err(CoreError::Config(format!(
+                    "api provider `{}` weight must be > 0",
+                    p.id
+                )));
+            }
+        }
+        if self.server.max_body_bytes < 1024 {
+            return Err(CoreError::Config(
+                "server.max_body_bytes must be at least 1024".into(),
+            ));
+        }
+        let mut model_names = BTreeSet::new();
+        for m in &self.models {
+            if !model_names.insert(m.model.as_str()) {
+                return Err(CoreError::Config(format!(
+                    "duplicate model route `{}`",
+                    m.model
+                )));
+            }
+            if m.tiers.is_empty() {
+                return Err(CoreError::Config(format!(
+                    "model `{}` has no tiers",
+                    m.model
+                )));
+            }
+            for t in &m.tiers {
+                match &t.target {
+                    TierTarget::SubscriptionPool {
+                        provider, accounts, ..
+                    } => {
+                        for id in accounts {
+                            let acct = self.account(id).ok_or_else(|| {
+                                CoreError::Config(format!(
+                                    "model `{}` references unknown account `{id}`",
+                                    m.model
+                                ))
+                            })?;
+                            if acct.provider != *provider {
+                                return Err(CoreError::Config(format!(
+                                    "model `{}`: account `{id}` is not a {provider} account",
+                                    m.model
+                                )));
+                            }
+                        }
+                    }
+                    TierTarget::ApiProviderPool { providers } => {
+                        if providers.is_empty() {
+                            return Err(CoreError::Config(format!(
+                                "model `{}` has an empty api provider tier",
+                                m.model
+                            )));
+                        }
+                        for id in providers {
+                            if self.api_provider(id).is_none() {
+                                return Err(CoreError::Config(format!(
+                                    "model `{}` references unknown api provider `{id}`",
+                                    m.model
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Holds the live configuration and publishes atomic updates.
+#[derive(Clone)]
+pub struct ConfigStore {
+    tx: Arc<watch::Sender<Arc<RouterConfig>>>,
+    path: Option<PathBuf>,
+    write_lock: Arc<parking_lot::Mutex<()>>,
+}
+
+impl ConfigStore {
+    pub fn new(config: RouterConfig, path: Option<PathBuf>) -> CoreResult<Self> {
+        config.validate()?;
+        let (tx, _rx) = watch::channel(Arc::new(config));
+        Ok(Self {
+            tx: Arc::new(tx),
+            path,
+            write_lock: Arc::new(parking_lot::Mutex::new(())),
+        })
+    }
+
+    pub fn load(path: &Path) -> CoreResult<Self> {
+        let cfg = RouterConfig::load(path)?;
+        Self::new(cfg, Some(path.to_path_buf()))
+    }
+
+    /// Snapshot of the current configuration. Hold it for the life of a request.
+    pub fn current(&self) -> Arc<RouterConfig> {
+        self.tx.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Arc<RouterConfig>> {
+        self.tx.subscribe()
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Validate and publish a full replacement (in-memory only).
+    pub fn replace(&self, config: RouterConfig) -> CoreResult<()> {
+        let _g = self.write_lock.lock();
+        config.validate()?;
+        self.tx.send_replace(Arc::new(config));
+        Ok(())
+    }
+
+    /// Clone-modify-validate-persist-publish. Rejected edits (or a failed
+    /// write) leave both the live config and the file untouched.
+    pub fn update<F>(&self, f: F) -> CoreResult<Arc<RouterConfig>>
+    where
+        F: FnOnce(&mut RouterConfig) -> CoreResult<()>,
+    {
+        let _g = self.write_lock.lock();
+        let mut next = (*self.current()).clone();
+        f(&mut next)?;
+        next.validate()?;
+        let next = Arc::new(next);
+        self.persist_locked(&next)?;
+        self.tx.send_replace(next.clone());
+        Ok(next)
+    }
+
+    /// Re-read the backing file (if any) and publish it. Serialized with
+    /// `update` so a reload can never interleave with a write.
+    pub fn reload(&self) -> CoreResult<Arc<RouterConfig>> {
+        let _g = self.write_lock.lock();
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| CoreError::Config("config store has no backing file".into()))?;
+        let cfg = Arc::new(RouterConfig::load(path)?);
+        self.tx.send_replace(cfg.clone());
+        Ok(cfg)
+    }
+
+    fn persist_locked(&self, cfg: &RouterConfig) -> CoreResult<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let text = if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            serde_json::to_string_pretty(cfg)?
+        } else {
+            cfg.to_toml()?
+        };
+        crate::layout::write_private_file(path, text.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::{RouteTier, RoutingStrategy};
+
+    fn sample() -> RouterConfig {
+        RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "cc-1"
+            provider = "claude_code"
+            plan_tier = "max_20x"
+
+            [[accounts]]
+            id = "ag-1"
+            provider = "antigravity"
+
+            [[api_providers]]
+            id = "api-a"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            api_keys = ["sk-test-123"]
+
+            [[models]]
+            model = "claude-opus-5-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc-1"] }
+            [[models.tiers]]
+            strategy = "lowest_cost"
+            target = { kind = "api_provider_pool", providers = ["api-a"] }
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn parses_toml_and_routes() {
+        let cfg = sample();
+        assert!(cfg.reset_policy.auto_consume_enabled);
+        let r = cfg.route("claude-opus-5-5").unwrap();
+        assert_eq!(r.tiers.len(), 2);
+        assert_eq!(r.tiers[1].strategy, RoutingStrategy::LowestCost);
+        // secrets never serialize back out
+        let out = cfg.to_toml().unwrap();
+        assert!(!out.contains("sk-test-123"));
+    }
+
+    #[test]
+    fn rejects_http_oauth_on_acp_only_providers() {
+        for p in ["antigravity", "muse"] {
+            let text = format!(
+                "[[accounts]]\nid = \"x\"\nprovider = \"{p}\"\nhttp_oauth_enabled = true\n"
+            );
+            let err = RouterConfig::parse(&text).unwrap_err();
+            assert!(matches!(err, CoreError::Compliance(_)), "{p}: {err}");
+        }
+        let ok = "[[accounts]]\nid = \"x\"\nprovider = \"codex\"\nhttp_oauth_enabled = true\n";
+        assert!(RouterConfig::parse(ok).is_ok());
+    }
+
+    #[test]
+    fn store_update_rejects_compliance_violation_and_keeps_old() {
+        let store = ConfigStore::new(sample(), None).unwrap();
+        let err = store
+            .update(|c| {
+                c.accounts[1].http_oauth_enabled = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Compliance(_)));
+        assert!(!store.current().accounts[1].http_oauth_enabled);
+    }
+
+    #[test]
+    fn hot_reload_does_not_mutate_in_flight_snapshot() {
+        let store = ConfigStore::new(sample(), None).unwrap();
+        let mut rx = store.subscribe();
+        let in_flight = store.current();
+        store
+            .update(|c| {
+                c.models[0].tiers.push(RouteTier {
+                    name: None,
+                    strategy: RoutingStrategy::StrictPriority,
+                    target: TierTarget::ApiProviderPool {
+                        providers: vec!["api-a".into()],
+                    },
+                });
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(in_flight.models[0].tiers.len(), 2);
+        assert_eq!(store.current().models[0].tiers.len(), 3);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(rx.borrow_and_update().models[0].tiers.len(), 3);
+    }
+
+    #[test]
+    fn rejects_unknown_references() {
+        let text = r#"
+            [[models]]
+            model = "m"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["nope"] }
+        "#;
+        assert!(RouterConfig::parse(text).is_err());
+    }
+
+    #[test]
+    fn json_config_supported_and_file_persist_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, sample().to_toml().unwrap()).unwrap();
+        let store = ConfigStore::load(&path).unwrap();
+        store
+            .update(|c| {
+                c.reset_policy.auto_consume_enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        let reloaded = RouterConfig::load(&path).unwrap();
+        assert!(!reloaded.reset_policy.auto_consume_enabled);
+        let json = serde_json::to_string(&reloaded).unwrap();
+        assert!(RouterConfig::parse(&json).is_ok());
+    }
+
+    #[test]
+    fn resource_ids_are_strict() {
+        for ok in ["a", "cc-1", "x_y", "0abc", &"a".repeat(64)] {
+            assert!(validate_resource_id("account", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "A",
+            "Cc-1",
+            "-a",
+            "_a",
+            "a/b",
+            "..",
+            "a.b",
+            "a b",
+            &"a".repeat(65),
+        ] {
+            assert!(validate_resource_id("account", bad).is_err(), "{bad}");
+        }
+        let text = "[[accounts]]\nid = \"CC-1\"\nprovider = \"codex\"\n";
+        assert!(RouterConfig::parse(text).is_err());
+    }
+
+    #[test]
+    fn loopback_bind_detection() {
+        for b in ["127.0.0.1:8317", "localhost:1", "[::1]:80", "127.1.2.3:9"] {
+            assert!(is_loopback_bind(b), "{b}");
+        }
+        for b in ["0.0.0.0:8317", "[::]:80", "192.168.1.2:1", "example.com:80"] {
+            assert!(!is_loopback_bind(b), "{b}");
+        }
+    }
+
+    #[test]
+    fn failed_persist_does_not_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the config file should be makes the write fail.
+        let path = dir.path().join("missing").join("c.toml");
+        let store = ConfigStore::new(sample(), Some(path)).unwrap();
+        assert!(
+            store
+                .update(|c| {
+                    c.reset_policy.auto_consume_enabled = false;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(store.current().reset_policy.auto_consume_enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_config_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let store = ConfigStore::new(sample(), Some(path.clone())).unwrap();
+        store.update(|_| Ok(())).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}

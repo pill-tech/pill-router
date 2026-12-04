@@ -1,0 +1,24 @@
+//! pill-router planner: capacity calibration, demand forecasting, a multi-account
+//! hourly simulator and the horizon beam-search banked-reset optimizer.
+//!
+//! Entry point: [`plan`]. Spending is done by [`RedemptionExecutor`], which is
+//! idempotent per grant; [`AutoConsumeScheduler`] ties planning, routing hints
+//! and auto-consume together on an interval.
+
+pub mod calibration;
+pub mod demand;
+pub mod executor;
+pub mod optimizer;
+pub mod scheduler;
+pub mod simulator;
+pub mod types;
+
+pub use calibration::{
+    Calibration, CalibrationHistory, CalibrationSample, CalibrationSource, TierCalibration,
+    WindowKind,
+};
+pub use demand::{DemandProfile, StreamKey};
+pub use executor::RedemptionExecutor;
+pub use optimizer::{auto_due, build_world, evaluate_schedule, plan, provider_name};
+pub use scheduler::{AutoConsumeScheduler, PlannerInputSource, SchedulerRun, SharedCalibration};
+pub use types::*;

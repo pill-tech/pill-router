@@ -1,0 +1,185 @@
+//! Single-writer SQLite (WAL) storage guarded by an exclusive data-dir lockfile.
+
+mod lockfile;
+mod migrations;
+mod repo;
+
+pub use lockfile::DataDirLock;
+pub use repo::*;
+
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::error::CoreResult;
+
+pub const DB_FILE: &str = "pill-router.db";
+
+/// Shared handle to the single SQLite connection. All writes are serialized
+/// through one connection owned by the one process holding the lockfile.
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+    path: Option<PathBuf>,
+    _lock: Option<Arc<DataDirLock>>,
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Database")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl Database {
+    /// Open `<data_dir>/private/pill-router.db` (mode `0600`), acquiring the
+    /// exclusive lockfile first. A second process (or a second open in this
+    /// process) fails cleanly with [`crate::CoreError::AlreadyRunning`] instead
+    /// of splitting the brain. Legacy `<data_dir>/pill-router.db` files are
+    /// moved into `private/` (see [`crate::layout`]).
+    pub fn open(data_dir: &Path) -> CoreResult<Self> {
+        crate::layout::create_private_dir(data_dir)?;
+        let lock = DataDirLock::acquire(data_dir)?;
+        let layout = crate::layout::DataLayout::prepare(data_dir)?;
+        let path = layout.db_path();
+        let conn = Connection::open(&path)?;
+        crate::layout::set_mode(&path, 0o600)?;
+        Self::init(conn, Some(path), Some(Arc::new(lock)))
+    }
+
+    /// In-memory database for tests (no lockfile).
+    pub fn open_in_memory() -> CoreResult<Self> {
+        Self::init(Connection::open_in_memory()?, None, None)
+    }
+
+    fn init(
+        conn: Connection,
+        path: Option<PathBuf>,
+        lock: Option<Arc<DataDirLock>>,
+    ) -> CoreResult<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        if path.is_some() {
+            let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+            debug_assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        migrations::migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path,
+            _lock: lock,
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn journal_mode(&self) -> CoreResult<String> {
+        let c = self.conn.lock();
+        Ok(c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
+    }
+
+    /// Run `f` with exclusive access to the connection.
+    pub fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> CoreResult<T> {
+        let c = self.conn.lock();
+        Ok(f(&c)?)
+    }
+
+    /// Run `f` inside a transaction.
+    pub fn tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> CoreResult<T> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn schema_version(&self) -> CoreResult<i64> {
+        self.with(|c| {
+            c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::CoreError;
+
+    #[test]
+    fn wal_mode_and_migrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        assert!(db.schema_version().unwrap() >= 2);
+        let db_path = dir.path().join("private").join(DB_FILE);
+        assert_eq!(db.path(), Some(db_path.as_path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let tables: Vec<String> = db
+            .with(|c| {
+                let mut st =
+                    c.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                rows.collect()
+            })
+            .unwrap();
+        for t in [
+            "accounts",
+            "api_providers",
+            "api_provider_keys",
+            "model_routes",
+            "quota_buckets",
+            "banked_grants",
+            "usage_rollups",
+            "thought_signatures",
+            "redemptions",
+            "api_keys",
+            "mcp_tokens",
+            "portal_auth",
+            "reset_policies",
+            "error_events",
+        ] {
+            assert!(tables.iter().any(|x| x == t), "missing table {t}");
+        }
+    }
+
+    #[test]
+    fn second_instance_is_refused_then_allowed_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        match Database::open(dir.path()) {
+            Err(CoreError::AlreadyRunning(p)) => assert!(p.contains("pill-router.lock")),
+            other => panic!("expected AlreadyRunning, got {other:?}"),
+        }
+        drop(db);
+        let reopened = Database::open(dir.path()).unwrap();
+        assert!(reopened.schema_version().unwrap() >= 1);
+    }
+
+    #[test]
+    fn reopen_is_idempotent_for_migrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = Database::open(dir.path())
+            .unwrap()
+            .schema_version()
+            .unwrap();
+        let v2 = Database::open(dir.path())
+            .unwrap()
+            .schema_version()
+            .unwrap();
+        assert_eq!(v1, v2);
+    }
+}

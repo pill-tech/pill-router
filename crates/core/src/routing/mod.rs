@@ -1,0 +1,124 @@
+//! Canonical model routes, routing strategies, session affinity and the model pool router.
+
+mod hints;
+mod lock;
+mod router;
+mod session;
+
+pub use hints::{HintBoard, RoutingHint, RoutingHintKind};
+pub use lock::{LockKind, QuotaLock, QuotaLockTable};
+pub use router::{
+    AffinityDecision, Candidate, ModelPoolRouter, PlannedTier, PlannedTierKind, RouteError,
+    RoutePlan, SessionGuard, account_key, api_key,
+};
+pub use session::{AffinityTable, SessionKey, SessionKeySource, extract_session_key};
+
+use serde::{Deserialize, Serialize};
+
+use crate::provider::SubscriptionProvider;
+
+/// Per-tier selection strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStrategy {
+    /// Provider-specific optimal default (see [`RoutingStrategy::resolve`]).
+    #[default]
+    OptimalDefault,
+    #[serde(rename = "soonest_7d_reset", alias = "soonest7d_reset")]
+    Soonest7dReset,
+    #[serde(rename = "soonest_5h_reset", alias = "soonest5h_reset")]
+    Soonest5hReset,
+    FamilySoonestReset,
+    MostRemaining,
+    LeastActiveSessions,
+    StrictPriority,
+    WeightedLb,
+    LowestLatencyEwma,
+    LowestCost,
+}
+
+impl RoutingStrategy {
+    /// Resolve `OptimalDefault` for a subscription provider.
+    pub fn resolve(self, provider: Option<SubscriptionProvider>) -> RoutingStrategy {
+        if self != RoutingStrategy::OptimalDefault {
+            return self;
+        }
+        match provider {
+            Some(SubscriptionProvider::ClaudeCode) | Some(SubscriptionProvider::Codex) => {
+                RoutingStrategy::Soonest7dReset
+            }
+            Some(SubscriptionProvider::Antigravity) => RoutingStrategy::FamilySoonestReset,
+            Some(SubscriptionProvider::Muse) => RoutingStrategy::MostRemaining,
+            // API pools default to ordered failover.
+            None => RoutingStrategy::StrictPriority,
+        }
+    }
+}
+
+/// What a tier draws from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum TierTarget {
+    /// Subscription accounts of one provider. Empty `accounts` = every account of that provider.
+    SubscriptionPool {
+        provider: SubscriptionProvider,
+        #[serde(default)]
+        accounts: Vec<String>,
+        /// Model id selected inside the harness with ACP `session/set_model`.
+        /// When set, a harness that rejects it fails over instead of silently
+        /// serving its default model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_model: Option<String>,
+    },
+    /// Custom API providers, in priority order.
+    ApiProviderPool { providers: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteTier {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub strategy: RoutingStrategy,
+    pub target: TierTarget,
+}
+
+/// A canonical model with its ordered tiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoute {
+    pub model: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// The model produces images (served by `/v1/images/generations`).
+    #[serde(default)]
+    pub image_generation: bool,
+    pub tiers: Vec<RouteTier>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strategy_wire_names_match_spec() {
+        for (s, want) in [
+            (RoutingStrategy::Soonest7dReset, "\"soonest_7d_reset\""),
+            (RoutingStrategy::Soonest5hReset, "\"soonest_5h_reset\""),
+            (
+                RoutingStrategy::FamilySoonestReset,
+                "\"family_soonest_reset\"",
+            ),
+            (
+                RoutingStrategy::LowestLatencyEwma,
+                "\"lowest_latency_ewma\"",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&s).unwrap(), want);
+            assert_eq!(serde_json::from_str::<RoutingStrategy>(want).unwrap(), s);
+        }
+        assert_eq!(
+            RoutingStrategy::OptimalDefault.resolve(Some(SubscriptionProvider::Muse)),
+            RoutingStrategy::MostRemaining
+        );
+    }
+}

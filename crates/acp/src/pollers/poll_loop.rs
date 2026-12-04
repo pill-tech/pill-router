@@ -1,0 +1,430 @@
+//! Background polling loop: refreshes every enabled account's quota buckets and
+//! banked grants, persists them, updates account status, then calls the
+//! post-poll hook (wired by the server to the reset planner's auto-consume
+//! scheduler, which is ON by default).
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
+use pill_router_core::config::AccountConfig;
+use pill_router_core::grants::BankedGrant;
+use pill_router_core::quota::{AccountQuota, QuotaBucket};
+use pill_router_core::routing::{ModelPoolRouter, account_key};
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
+use pill_router_core::{
+    ConfigStore, CoreResult, CredentialRefresher, Database, OAuthCredential, SubscriptionProvider,
+    Vault,
+};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use super::{
+    AnthropicPoller, AntigravityPoller, META_ORG_REF, MusePoller, OpenAiPoller, PollError,
+    PollResult, PollerRegistry, QuotaPoller,
+};
+
+/// Default per-account poll budget: one slow upstream cannot stall a pass.
+pub const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(25);
+use crate::error::{AcpError, AcpResult};
+
+/// Called after every polling pass.
+#[async_trait]
+pub trait PostPollHook: Send + Sync {
+    async fn after_poll(&self);
+}
+
+/// Serializable per-account health (no credentials).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountHealth {
+    pub account_id: String,
+    pub provider: SubscriptionProvider,
+    /// `active`, `needs_signin`, `validation_required`, `error`, `disabled`.
+    pub status: String,
+    pub needs_signin: bool,
+    pub validation_required: bool,
+    pub buckets: Vec<QuotaBucket>,
+    pub grants: usize,
+    pub plan_tier: Option<String>,
+    pub error: Option<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
+/// Apply a poll result to the live quota graph and the database. Returns the account status.
+pub fn apply_poll_result(
+    pool: &ModelPoolRouter,
+    db: &Database,
+    account: &AccountConfig,
+    r: &PollResult,
+) -> CoreResult<String> {
+    let now = pool.now();
+    if let Some(org) = &r.org_ref {
+        db.set_account_meta(&account.id, META_ORG_REF, org)?;
+    }
+    let status = if r.needs_signin {
+        "needs_signin"
+    } else if r.validation_required {
+        "validation_required"
+    } else {
+        "active"
+    };
+    if r.needs_signin {
+        // Keep the last known buckets but stop routing to the account.
+        let mut q = pool
+            .quotas()
+            .get(&account.id)
+            .unwrap_or_else(|| AccountQuota::new(&account.id, account.provider, now));
+        q.needs_signin = true;
+        q.updated_at = now;
+        pool.quotas().upsert(q);
+    } else if r.passive {
+        // No live quota source: keep harness-observed buckets, refresh flags only.
+        let mut q = pool
+            .quotas()
+            .get(&account.id)
+            .unwrap_or_else(|| AccountQuota::new(&account.id, account.provider, now));
+        q.needs_signin = false;
+        q.validation_required = r.validation_required;
+        q.updated_at = now;
+        pool.quotas().upsert(q);
+    } else {
+        pool.quotas().upsert(AccountQuota {
+            account_id: account.id.clone(),
+            provider: account.provider,
+            buckets: r.buckets.clone(),
+            validation_required: r.validation_required,
+            needs_signin: false,
+            updated_at: now,
+        });
+        db.save_buckets(&account.id, &r.buckets)?;
+        db.save_grants(&account.id, &r.grants)?;
+    }
+    db.upsert_account(&account.id, account.provider, &account.label, status)?;
+    db.set_account_status(&account.id, status, None)?;
+    Ok(status.to_string())
+}
+
+pub struct PollerLoop {
+    config: ConfigStore,
+    pool: Arc<ModelPoolRouter>,
+    db: Database,
+    vault: Arc<Vault>,
+    pollers: PollerRegistry,
+    hook: Mutex<Option<Arc<dyn PostPollHook>>>,
+    refresher: Mutex<Option<Arc<dyn CredentialRefresher>>>,
+    poll_timeout: Mutex<Duration>,
+}
+
+impl PollerLoop {
+    pub fn new(
+        config: ConfigStore,
+        pool: Arc<ModelPoolRouter>,
+        db: Database,
+        vault: Arc<Vault>,
+        pollers: PollerRegistry,
+    ) -> Self {
+        Self {
+            config,
+            pool,
+            db,
+            vault,
+            pollers,
+            hook: Mutex::new(None),
+            refresher: Mutex::new(None),
+            poll_timeout: Mutex::new(DEFAULT_POLL_TIMEOUT),
+        }
+    }
+
+    /// Refresh expiring credentials (and retry once after a 401) through `refresher`.
+    pub fn set_refresher(&self, refresher: Arc<dyn CredentialRefresher>) {
+        *self.refresher.lock() = Some(refresher);
+    }
+
+    /// Per-account poll budget (default [`DEFAULT_POLL_TIMEOUT`]).
+    pub fn set_poll_timeout(&self, timeout: Duration) {
+        *self.poll_timeout.lock() = timeout;
+    }
+
+    /// The standard pollers for all four providers.
+    pub fn default_pollers(
+        config: &ConfigStore,
+        data_dir: &Path,
+        http: reqwest::Client,
+    ) -> PollerRegistry {
+        let mut reg: PollerRegistry = PollerRegistry::new();
+        reg.insert(
+            SubscriptionProvider::ClaudeCode,
+            Arc::new(AnthropicPoller::new(http.clone(), config.clone())),
+        );
+        reg.insert(
+            SubscriptionProvider::Codex,
+            Arc::new(OpenAiPoller::new(http, config.clone())),
+        );
+        reg.insert(
+            SubscriptionProvider::Antigravity,
+            Arc::new(AntigravityPoller::new(config.clone(), data_dir)),
+        );
+        reg.insert(
+            SubscriptionProvider::Muse,
+            Arc::new(MusePoller::new(config.clone(), data_dir)),
+        );
+        reg
+    }
+
+    pub fn set_hook(&self, hook: Arc<dyn PostPollHook>) {
+        *self.hook.lock() = Some(hook);
+    }
+
+    pub fn poller(&self, provider: SubscriptionProvider) -> Option<Arc<dyn QuotaPoller>> {
+        self.pollers.get(&provider).cloned()
+    }
+
+    async fn credential(
+        &self,
+        account: &AccountConfig,
+    ) -> Result<Option<OAuthCredential>, PollError> {
+        let refresher = self.refresher.lock().clone();
+        if let Some(r) = refresher {
+            // ACP-only providers never go through the OAuth refresher, and an
+            // expired vault timestamp is not a sign-in signal for them.
+            if account.provider.supports_http_oauth() {
+                match r.fresh(&account.id).await {
+                    Ok(c) => return Ok(Some(c)),
+                    Err(e) if e.to_string().contains("needs_signin") => return Ok(None),
+                    Err(e) => {
+                        tracing::debug!(account = %account.id, error = %e, "credential refresh failed; using the stored credential");
+                    }
+                }
+            }
+        }
+        let secret = self
+            .db
+            .account_credential_secret(&self.vault, &account.id)
+            .map_err(|e| PollError::Other(e.to_string()))?;
+        Ok(secret.and_then(|s| OAuthCredential::from_secret(&s).ok()))
+    }
+
+    /// Run the provider poller, refreshing and retrying once on a rejected token.
+    async fn run_poller(
+        &self,
+        poller: &Arc<dyn QuotaPoller>,
+        account: &AccountConfig,
+    ) -> Result<PollResult, PollError> {
+        let cred = self.credential(account).await?;
+        let r = poller.poll(account, cred.as_ref()).await?;
+        if !r.unauthorized {
+            return Ok(r);
+        }
+        let refresher = self.refresher.lock().clone();
+        match (refresher, cred) {
+            (Some(rf), Some(c)) => {
+                match rf
+                    .refresh_after_unauthorized(&account.id, c.access_token.expose())
+                    .await
+                {
+                    Ok(fresh) => poller.poll(account, Some(&fresh)).await,
+                    Err(_) => Ok(r),
+                }
+            }
+            _ => Ok(r),
+        }
+    }
+
+    /// Poll one account and return its fresh grants (no post-poll hook). Used
+    /// by the redemption executor to reconcile an ambiguous redemption before
+    /// retrying it: a grant that disappeared or whose `resets_left` dropped was
+    /// already spent upstream.
+    pub async fn refresh_grants(&self, account_id: &str) -> AcpResult<Vec<BankedGrant>> {
+        let account = self
+            .config
+            .current()
+            .account(account_id)
+            .cloned()
+            .ok_or_else(|| AcpError::Config(format!("unknown account `{account_id}`")))?;
+        let poller = self
+            .poller(account.provider)
+            .ok_or_else(|| AcpError::Config(format!("no poller for {}", account.provider)))?;
+        let timeout = *self.poll_timeout.lock();
+        let r = tokio::time::timeout(timeout, self.run_poller(&poller, &account))
+            .await
+            .map_err(|_| AcpError::Harness(format!("poll of `{account_id}` timed out")))?
+            .map_err(|e| AcpError::Harness(e.to_string()))?;
+        if r.needs_signin || r.passive {
+            return Err(AcpError::Harness(format!(
+                "no live grant state for `{account_id}`"
+            )));
+        }
+        apply_poll_result(&self.pool, &self.db, &account, &r)?;
+        Ok(r.grants)
+    }
+
+    /// Poll one account and apply the result.
+    pub async fn check_account(&self, account: &AccountConfig) -> AccountHealth {
+        let now = self.pool.now();
+        let mut health = AccountHealth {
+            account_id: account.id.clone(),
+            provider: account.provider,
+            status: "disabled".into(),
+            needs_signin: false,
+            validation_required: false,
+            buckets: Vec::new(),
+            grants: 0,
+            plan_tier: None,
+            error: None,
+            checked_at: now,
+        };
+        if !account.enabled {
+            return health;
+        }
+        let Some(poller) = self.poller(account.provider) else {
+            health.status = "error".into();
+            health.error = Some(format!("no poller for {}", account.provider));
+            return health;
+        };
+        let result = self.run_poller(&poller, account).await;
+        match result {
+            Ok(r) => match apply_poll_result(&self.pool, &self.db, account, &r) {
+                Ok(status) => {
+                    health.status = status;
+                    health.needs_signin = r.needs_signin;
+                    health.validation_required = r.validation_required;
+                    health.buckets = r.buckets;
+                    health.grants = r.grants.len();
+                    health.plan_tier = r.plan_tier;
+                }
+                Err(e) => {
+                    health.status = "error".into();
+                    health.error = Some(e.to_string());
+                }
+            },
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = self.db.record_error(&ErrorEvent {
+                    ts: Utc::now(),
+                    provenance: if e.is_upstream() {
+                        ErrorProvenance::Upstream
+                    } else {
+                        ErrorProvenance::Local
+                    },
+                    model: None,
+                    target: Some(account_key(&account.id)),
+                    status: match &e {
+                        PollError::Http { status, .. } => Some(*status),
+                        _ => None,
+                    },
+                    kind: "quota_poll".into(),
+                    message: msg.clone(),
+                });
+                let _ =
+                    self.db
+                        .upsert_account(&account.id, account.provider, &account.label, "error");
+                let _ = self.db.set_account_status(&account.id, "error", Some(&msg));
+                health.status = "error".into();
+                health.error = Some(msg);
+            }
+        }
+        health
+    }
+
+    /// Poll one account with the per-account budget.
+    async fn check_account_bounded(&self, account: &AccountConfig) -> AccountHealth {
+        let timeout = *self.poll_timeout.lock();
+        match tokio::time::timeout(timeout, self.check_account(account)).await {
+            Ok(h) => h,
+            Err(_) => {
+                let msg = format!("quota poll timed out after {}s", timeout.as_secs());
+                let _ = self.db.record_error(&ErrorEvent {
+                    ts: Utc::now(),
+                    provenance: ErrorProvenance::Upstream,
+                    model: None,
+                    target: Some(account_key(&account.id)),
+                    status: None,
+                    kind: "quota_poll".into(),
+                    message: msg.clone(),
+                });
+                let _ = self.db.set_account_status(&account.id, "error", Some(&msg));
+                AccountHealth {
+                    account_id: account.id.clone(),
+                    provider: account.provider,
+                    status: "error".into(),
+                    needs_signin: false,
+                    validation_required: false,
+                    buckets: Vec::new(),
+                    grants: 0,
+                    plan_tier: None,
+                    error: Some(msg),
+                    checked_at: self.pool.now(),
+                }
+            }
+        }
+    }
+
+    /// Poll one account (`Some(id)`) or every account. The post-poll hook
+    /// (reset planner / auto-consume) runs only when `run_hook` is true.
+    pub async fn poll_accounts(
+        &self,
+        account_id: Option<&str>,
+        run_hook: bool,
+    ) -> Vec<AccountHealth> {
+        let cfg = self.config.current();
+        let accounts: Vec<AccountConfig> = cfg
+            .accounts
+            .iter()
+            .filter(|a| account_id.is_none_or(|id| a.id == id))
+            .cloned()
+            .collect();
+        let results =
+            futures::future::join_all(accounts.iter().map(|a| self.check_account_bounded(a))).await;
+        if run_hook {
+            let hook = self.hook.lock().clone();
+            if let Some(h) = hook {
+                h.after_poll().await;
+            }
+        }
+        results
+    }
+
+    /// Poll one account (`Some(id)`) or every account, then run the hook.
+    /// This is the background loop's pass.
+    pub async fn poll_now(&self, account_id: Option<&str>) -> Vec<AccountHealth> {
+        self.poll_accounts(account_id, true).await
+    }
+
+    /// Live probe of one account. Never triggers the post-poll hook, so a
+    /// health check cannot silently start auto-consume.
+    pub async fn account_health_check(&self, account_id: &str) -> AcpResult<AccountHealth> {
+        if self.config.current().account(account_id).is_none() {
+            return Err(AcpError::Config(format!("unknown account `{account_id}`")));
+        }
+        Ok(self
+            .poll_accounts(Some(account_id), false)
+            .await
+            .into_iter()
+            .next()
+            .expect("one account"))
+    }
+
+    /// Run until `shutdown` flips to `true`, polling every `pollers.interval_secs`.
+    pub fn spawn(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let cfg = self.config.current();
+                if cfg.pollers.enabled {
+                    self.poll_now(None).await;
+                }
+                let wait = Duration::from_secs(cfg.pollers.interval_secs.max(10));
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}

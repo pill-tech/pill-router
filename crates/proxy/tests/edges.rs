@@ -1,0 +1,329 @@
+//! Image prefetch SSRF safety, image generation, models listing, per-key auth, route test.
+
+mod common;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Request};
+use axum::routing::{get, post};
+use common::*;
+use pill_router_core::CallerIdentity;
+use pill_router_core::storage::NewApiKey;
+use pill_router_proxy::{ImageFetcher, PrefetchError};
+use serde_json::{Value, json};
+
+#[tokio::test]
+async fn prefetch_rejects_unsafe_destinations() {
+    let f = ImageFetcher::default();
+    assert!(matches!(
+        f.fetch_base64("file:///etc/passwd").await,
+        Err(PrefetchError::Scheme(_))
+    ));
+    assert!(matches!(
+        f.fetch_base64("gopher://example.com/x").await,
+        Err(PrefetchError::Scheme(_))
+    ));
+    for u in [
+        "http://127.0.0.1/x.png",
+        "http://10.1.2.3/x.png",
+        "http://192.168.0.5/x.png",
+        "http://172.16.0.1/x.png",
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.64.0.10/x.png",
+        "http://[::1]/x.png",
+        "http://[fe80::1]/x.png",
+        "http://[fd00::1]/x.png",
+        "http://[::ffff:127.0.0.1]/x.png",
+        "http://0.0.0.0/x.png",
+        "http://localhost/x.png",
+        // NAT64, 6to4, site-local and IPv4-compatible forms of private addresses.
+        "http://[64:ff9b::a9fe:a9fe]/x.png",
+        "http://[64:ff9b::7f00:1]/x.png",
+        "http://[2002:7f00:1::1]/x.png",
+        "http://[2002:a9fe:a9fe::1]/x.png",
+        "http://[fec0::1]/x.png",
+        "http://[::7f00:1]/x.png",
+    ] {
+        let r = f.fetch_base64(u).await;
+        assert!(
+            matches!(r, Err(PrefetchError::PrivateAddress(_))),
+            "{u}: {r:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prefetch_inlines_with_size_limit_when_allowed() {
+    let img = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3, 4];
+    let big = vec![0u8; 4096];
+    let app = Router::new()
+        .route(
+            "/img.png",
+            get({
+                let img = img.clone();
+                move || {
+                    let img = img.clone();
+                    async move { ([("content-type", "image/png")], img) }
+                }
+            }),
+        )
+        .route(
+            "/big.png",
+            get(move || {
+                let big = big.clone();
+                async move { ([("content-type", "image/png")], big) }
+            }),
+        );
+    let base = spawn(app).await;
+    let f = ImageFetcher {
+        allow_private: true,
+        max_bytes: 1024,
+        ..Default::default()
+    };
+    let (mt, data) = f.fetch_base64(&format!("{base}/img.png")).await.unwrap();
+    assert_eq!(mt, "image/png");
+    use base64::Engine;
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap(),
+        img
+    );
+    assert!(matches!(
+        f.fetch_base64(&format!("{base}/big.png")).await,
+        Err(PrefetchError::TooLarge(1024))
+    ));
+}
+
+#[tokio::test]
+async fn inline_remote_images_transform_sends_base64_upstream() {
+    let img_app = Router::new().route(
+        "/cat.jpg",
+        get(|| async { ([("content-type", "image/jpeg")], vec![1u8, 2, 3]) }),
+    );
+    let img_base = spawn(img_app).await;
+    let rec = Recorder::default();
+    let up = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(200, json!({"id": "c", "choices": [{"message": {"content": "a cat"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}}))
+                }
+            }
+        }),
+    );
+    let base = spawn(up).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "p"
+        dialect = "openai_chat"
+        base_url = "{base}/v1"
+        [api_providers.transforms]
+        inline_remote_images = true
+        enforce_service_tier = "default"
+        drop_fields = ["user"]
+        [[models]]
+        model = "gpt-6-astra"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["p"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    let (status, _, out) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "gpt-6-astra", "user": "someone", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is it"},
+                {"type": "image_url", "image_url": {"url": format!("{img_base}/cat.jpg")}}
+            ]}]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let b = rec.last_body();
+    assert_eq!(
+        b["messages"][0]["content"][1]["image_url"]["url"],
+        "data:image/jpeg;base64,AQID"
+    );
+    assert_eq!(b["service_tier"], "default");
+    assert!(b.get("user").is_none());
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "a cat");
+}
+
+#[tokio::test]
+async fn image_generation_routes_through_model_route() {
+    let rec = Recorder::default();
+    let up = Router::new().route(
+        "/v1/images/generations",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(200, json!({"created": 1, "data": [{"b64_json": "aW1n"}]}))
+                }
+            }
+        }),
+    );
+    let base = spawn(up).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "img"
+        dialect = "openai_chat"
+        base_url = "{base}/v1"
+        model_aliases = {{ "pill-image" = "upstream-image-1" }}
+        [api_providers.pricing]
+        per_image = 0.04
+        [[models]]
+        model = "pill-image"
+        image_generation = true
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["img"] }}
+        [[models]]
+        model = "text-only"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["img"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("img", "sk-image-key-00001");
+    let (status, _, out) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": "pill-image", "prompt": "a pill"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).unwrap()["data"][0]["b64_json"],
+        "aW1n"
+    );
+    assert_eq!(rec.last_body()["model"], "upstream-image-1");
+    assert_eq!(
+        rec.last_headers()["authorization"],
+        "Bearer sk-image-key-00001"
+    );
+    let usage =
+        h.db.usage_since(chrono::Utc::now() - chrono::Duration::hours(1))
+            .unwrap();
+    assert!((usage[0].actual_api_usd - 0.04).abs() < 1e-9);
+    let (status, _, _) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": "text-only", "prompt": "x"}),
+        )
+        .await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn models_listing_route_test_and_per_key_allowlist_and_spend() {
+    let up = Router::new().route(
+        "/v1/messages",
+        post(|| async { sse(anthropic_text_sse("ok")) }),
+    );
+    let base = spawn(up).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "p"
+        dialect = "anthropic_messages"
+        base_url = "{base}"
+        [api_providers.pricing]
+        input_per_mtok = 1000000.0
+        [[models]]
+        model = "claude-opus-5-5"
+        aliases = ["opus"]
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["p"] }}
+        [[models]]
+        model = "other-model"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["p"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("p", "sk-provider-secret-99");
+    let (status, _, body) = h.get("/v1/models").await;
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["claude-opus-5-5", "other-model"]);
+    assert_eq!(v["data"][0]["health"]["available"], true);
+    assert!(!String::from_utf8_lossy(&body).contains("sk-provider-secret-99"));
+
+    let report = pill_router_proxy::route_test(&h.state, "opus", Some("s1")).await;
+    assert!(report.ok);
+    assert_eq!(report.selected.as_deref(), Some("api:p"));
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("sk-provider-secret-99")
+    );
+
+    // Per-key allowlist + spend accounting through a request extension.
+    let (rec, _plain) =
+        h.db.create_api_key(&NewApiKey {
+            name: "ci".into(),
+            allowed_models: vec!["claude-opus-5-5".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let caller = CallerIdentity {
+        api_key_id: Some(rec.id.clone()),
+        allowed_models: rec.allowed_models.clone(),
+        private: false,
+    };
+    let app = h.app.clone().layer(axum::Extension(caller));
+    let mk = |model: &str| {
+        Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model": model, "max_tokens": 4, "stream": true, "messages": [{"role": "user", "content": "x"}]}).to_string(),
+            ))
+            .unwrap()
+    };
+    let (s, _, _) = send(app.clone(), mk("other-model")).await;
+    assert_eq!(s, 403);
+    let (s, _, _) = send(app.clone(), mk("claude-opus-5-5")).await;
+    assert_eq!(s, 200);
+    let spent = h.db.list_api_keys().unwrap()[0].spent_usd;
+    // 10 input tokens at $1/token plus cached reads
+    assert!(spent >= 10.0, "spent {spent}");
+}
+
+#[tokio::test]
+async fn graceful_drain_waits_for_streams() {
+    let h = Harness::new("");
+    let guard = h.state.inflight.enter();
+    assert_eq!(h.state.inflight.count(), 1);
+    assert!(
+        !h.state
+            .inflight
+            .drain(std::time::Duration::from_millis(50))
+            .await
+    );
+    let state = h.state.clone();
+    let waiter = tokio::spawn(async move {
+        state
+            .inflight
+            .drain(std::time::Duration::from_secs(5))
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    drop(guard);
+    assert!(waiter.await.unwrap());
+}

@@ -1,0 +1,205 @@
+import type { Account, Dialect, Provider, Strategy } from "../api/types"
+
+export const PROVIDERS: Provider[] = ["claude_code", "codex", "antigravity", "muse"]
+
+export const providerName: Record<Provider, string> = {
+  claude_code: "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  muse: "Muse",
+}
+
+export const providerShort: Record<Provider, string> = {
+  claude_code: "Claude",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  muse: "Muse",
+}
+
+export const httpOauthAllowed = (p: Provider) => p === "claude_code" || p === "codex"
+
+export const dialectName: Record<Dialect, string> = {
+  openai_chat: "OpenAI Chat",
+  openai_responses: "OpenAI Responses",
+  anthropic_messages: "Anthropic",
+  gemini_native: "Gemini",
+}
+
+export const strategyName: Record<Strategy, string> = {
+  optimal_default: "Optimal default",
+  soonest_7d_reset: "Soonest 7d reset",
+  soonest_5h_reset: "Soonest 5h reset",
+  family_soonest_reset: "Family soonest reset",
+  most_remaining: "Most remaining",
+  least_active_sessions: "Least active sessions",
+  strict_priority: "Strict priority",
+  weighted_lb: "Weighted",
+  lowest_latency_ewma: "Lowest latency",
+  lowest_cost: "Lowest cost",
+}
+
+export const STRATEGIES = Object.keys(strategyName) as Strategy[]
+
+const SCOPE_NAMES: Record<string, string> = {
+  fable: "Fable",
+  claude_gpt: "Claude + GPT",
+  gemini_argon: "Gemini Argon",
+  gemini: "Gemini",
+}
+
+export function scopeName(s: string): string {
+  return SCOPE_NAMES[s] ?? s.replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase())
+}
+
+export function bucketLabel(key: string, provider?: Provider): string {
+  const [kind, scope] = key.split(":")
+  switch (kind) {
+    case "five_hour":
+      return "5 hour"
+    case "seven_day":
+      return provider === "muse" ? "Allowance" : "Weekly"
+    case "scoped_weekly":
+      return `${scopeName(scope ?? "")} weekly`
+    case "family_five_hour":
+      return `${scopeName(scope ?? "")} 5h`
+    case "family_seven_day":
+      return scopeName(scope ?? "")
+    case "spend_cap":
+      return "Spend cap"
+    default:
+      return key
+  }
+}
+
+export function bucketOrder(key: string): number {
+  const kind = key.split(":")[0]
+  return ["five_hour", "seven_day", "scoped_weekly", "family_five_hour", "family_seven_day", "spend_cap"].indexOf(kind ?? "")
+}
+
+export const clamp = (n: number, lo = 0, hi = 100) => Math.min(hi, Math.max(lo, n))
+export const pct = (n: number) => `${Math.round(n)}%`
+export const ratioPct = (r: number) => `${Math.round(r * 100)}%`
+
+export function usd(n: number, digits?: number): string {
+  const d = digits ?? (Math.abs(n) >= 100 ? 0 : 2)
+  return `$${n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`
+}
+
+export function compact(n: number): string {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
+  if (n >= 1e4) return `${(n / 1e3).toFixed(0)}k`
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`
+  return String(Math.round(n))
+}
+
+export function days(n: number): string {
+  return `${n.toFixed(1)} days`
+}
+
+export function hours(n: number): string {
+  if (Math.abs(n) >= 48) return `${(n / 24).toFixed(1)}d`
+  return `${Math.round(n)}h`
+}
+
+export function until(iso: string | null | undefined, now: number): string {
+  if (!iso) return "—"
+  const mins = Math.round((Date.parse(iso) - now) / 60000)
+  if (mins <= 0) return "now"
+  if (mins < 60) return `${mins}m`
+  if (mins < 24 * 60) {
+    const h = Math.floor(mins / 60)
+    const m = mins % 60
+    return m ? `${h}h ${String(m).padStart(2, "0")}m` : `${h}h`
+  }
+  const d = Math.floor(mins / 1440)
+  const h = Math.round((mins % 1440) / 60)
+  return h ? `${d}d ${h}h` : `${d}d`
+}
+
+export function ago(iso: string | null | undefined, now: number): string {
+  if (!iso) return "—"
+  const mins = Math.round((now - Date.parse(iso)) / 60000)
+  if (mins < 1) return "just now"
+  if (mins < 60) return `${mins}m ago`
+  if (mins < 1440) return `${Math.floor(mins / 60)}h ago`
+  return `${Math.floor(mins / 1440)}d ago`
+}
+
+const WEEKDAY = new Intl.DateTimeFormat("en-GB", { weekday: "short" })
+const HHMM = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false })
+const DAYMONTH = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" })
+
+export function clock(iso: string | Date): string {
+  return HHMM.format(typeof iso === "string" ? new Date(iso) : iso)
+}
+
+export function when(iso: string | null | undefined, now: number): string {
+  if (!iso) return "—"
+  const d = new Date(iso)
+  const diffDays = (d.getTime() - now) / 86_400_000
+  if (Math.abs(diffDays) < 6.5) return `${WEEKDAY.format(d)} ${HHMM.format(d)}`
+  return `${DAYMONTH.format(d)} ${HHMM.format(d)}`
+}
+
+export function weekday(d: Date): string {
+  return WEEKDAY.format(d)
+}
+
+export function dayMonth(iso: string | null | undefined): string {
+  if (!iso) return "—"
+  return DAYMONTH.format(new Date(iso))
+}
+
+export function accountName(id: string, accounts: Account[] | undefined): string {
+  return accounts?.find((a) => a.id === id)?.label || id
+}
+
+export function targetName(
+  key: string,
+  accounts: Account[] | undefined,
+  providers: Array<{ id: string; name: string }> | undefined
+): string {
+  if (key.startsWith("acct:")) return accountName(key.slice(5), accounts)
+  if (key.startsWith("api:")) {
+    const id = key.slice(4)
+    return providers?.find((p) => p.id === id)?.name || id
+  }
+  return key
+}
+
+export function statusLabel(a: Account): string {
+  if (!a.enabled) return "Disabled"
+  if (a.needs_signin) return "Needs sign-in"
+  if (a.validation_required) return "Verify"
+  if (a.lock) return a.lock.kind === "hard" ? "Out of quota" : "Cooling down"
+  if (a.status === "error") return "Error"
+  if (a.status === "pending") return "Pending"
+  return "Active"
+}
+
+export function remainingOf(a: Account, keyPrefix: string): number | null {
+  const b = a.buckets.find((x) => x.key === keyPrefix || x.key.startsWith(`${keyPrefix}:`))
+  return b ? clamp(100 - b.used_pct) : null
+}
+
+export function isLive(a: Account): boolean {
+  return a.enabled && !a.needs_signin && !a.validation_required
+}
+
+export function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`
+}
+
+export function skipReason(code: string): string {
+  const map: Record<string, string> = {
+    DISABLED: "Disabled",
+    BREAKER_OPEN: "Breaker open",
+    DAILY_SPEND_CAP: "Daily cap reached",
+    MONTHLY_SPEND_CAP: "Monthly cap reached",
+    NO_KEYS: "No keys",
+    NEEDS_SIGNIN: "Needs sign-in",
+    VALIDATION_REQUIRED: "Needs verification",
+  }
+  return map[code] ?? code.replace(/_/g, " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase())
+}

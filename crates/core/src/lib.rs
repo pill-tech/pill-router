@@ -1,0 +1,28 @@
+//! pill-router core: configuration, storage, vault, quota graph, routing and signatures.
+//!
+//! Everything protocol- or transport-specific lives in the other crates; this
+//! crate holds the domain model they share.
+
+pub mod clock;
+pub mod config;
+pub mod credentials;
+pub mod error;
+pub mod grants;
+pub mod layout;
+pub mod provider;
+pub mod quota;
+pub mod routing;
+pub mod secret;
+pub mod signatures;
+pub mod storage;
+pub mod usage;
+pub mod vault;
+
+pub use clock::{Clock, ManualClock, SharedClock, SystemClock, system_clock};
+pub use config::{AccountConfig, ApiProviderConfig, ConfigStore, RouterConfig};
+pub use credentials::{CallerIdentity, CallerPolicy, CredentialRefresher, OAuthCredential};
+pub use error::{CoreError, CoreResult};
+pub use provider::{ApiDialect, ModelFamily, SubscriptionProvider};
+pub use secret::{REDACTED, SecretString};
+pub use storage::Database;
+pub use vault::{MasterKey, SecretKind, Vault};

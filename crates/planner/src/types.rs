@@ -1,0 +1,154 @@
+//! Planner inputs and plain-English outputs.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use pill_router_core::config::{AccountConfig, PlannerConfig};
+use pill_router_core::grants::{BankedGrant, EffectiveConsume, ResetPolicyConfig};
+use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::quota::AccountQuota;
+use pill_router_core::routing::RoutingHint;
+use pill_router_core::usage::UsageRollup;
+
+use crate::calibration::{CalibrationSample, TierCalibration};
+
+/// Everything the planner needs. `plan()` never reads the wall clock.
+#[derive(Debug, Clone)]
+pub struct PlannerInput {
+    pub now: DateTime<Utc>,
+    pub accounts: Vec<AccountConfig>,
+    pub quotas: Vec<AccountQuota>,
+    pub grants: Vec<BankedGrant>,
+    /// Hourly rollups covering at least the last 7 days.
+    pub usage: Vec<UsageRollup>,
+    pub policy: ResetPolicyConfig,
+    pub config: PlannerConfig,
+    /// Historical calibration samples (current-window samples are derived automatically).
+    pub calibration_samples: Vec<CalibrationSample>,
+    /// Whether demand subscriptions cannot serve spills onto a paid API tier.
+    pub api_fallback_available: bool,
+}
+
+impl PlannerInput {
+    pub fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            now,
+            accounts: Vec::new(),
+            quotas: Vec::new(),
+            grants: Vec::new(),
+            usage: Vec::new(),
+            policy: ResetPolicyConfig::default(),
+            config: PlannerConfig::default(),
+            calibration_samples: Vec::new(),
+            api_fallback_available: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type", content = "at")]
+pub enum RecommendationAction {
+    /// Keep the grant for later.
+    Wait,
+    /// Redeem now to rescue a shortfall.
+    SpendNow,
+    /// Redeem at a later time.
+    ScheduleAt(DateTime<Utc>),
+    /// Redeem now so an expiring grant is not wasted.
+    Harvest,
+    /// A policy override holds the grant.
+    Hold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecommendationTrigger {
+    ShortfallRescue,
+    ExpiryHarvest,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrantRecommendation {
+    pub grant_id: String,
+    pub account_id: String,
+    pub provider: SubscriptionProvider,
+    pub label: String,
+    pub action: RecommendationAction,
+    pub effective_mode: EffectiveConsume,
+    pub scheduled_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub hours_gained: f64,
+    pub api_usd_saved: f64,
+    pub forfeited_refill_usd: f64,
+    pub net_value_usd: f64,
+    pub trigger: RecommendationTrigger,
+    /// Plain-English reasoning.
+    pub reason: String,
+    /// Further planned uses of a multi-use grant (after `scheduled_at`).
+    #[serde(default)]
+    pub later_uses: Vec<DateTime<Utc>>,
+}
+
+impl GrantRecommendation {
+    /// Due for execution at `now` (spend-now, harvest, or a past scheduled time).
+    pub fn due_at(&self, now: DateTime<Utc>) -> bool {
+        match self.action {
+            RecommendationAction::SpendNow | RecommendationAction::Harvest => true,
+            RecommendationAction::ScheduleAt(t) => t <= now,
+            RecommendationAction::Wait | RecommendationAction::Hold => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunwaySummary {
+    pub provider: SubscriptionProvider,
+    /// Days until subscriptions first fail to cover demand (capped at the horizon).
+    pub days_runway: f64,
+    pub runs_dry_at: Option<DateTime<Utc>>,
+    pub days_runway_with_resets: f64,
+    pub runs_dry_at_with_resets: Option<DateTime<Utc>>,
+    pub hours_gained: f64,
+    pub api_usd_saved: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForecastPoint {
+    pub t: DateTime<Utc>,
+    pub provider: SubscriptionProvider,
+    pub remaining_pct_without: f64,
+    pub remaining_pct_with: f64,
+    pub api_spill_usd_without: f64,
+    pub api_spill_usd_with: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Forecast {
+    pub points: Vec<ForecastPoint>,
+}
+
+/// Objective terms of a schedule relative to doing nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct ValueBreakdown {
+    pub avoided_api_fallback_usd: f64,
+    pub recovered_working_hours: f64,
+    pub recovered_hours_value_usd: f64,
+    pub forfeited_natural_refill_usd: f64,
+    pub unused_grant_opportunity_cost: f64,
+    pub net_value_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetPlan {
+    pub generated_at: DateTime<Utc>,
+    pub horizon_hours: i64,
+    pub recommendations: Vec<GrantRecommendation>,
+    pub routing_hints: Vec<RoutingHint>,
+    pub runway: Vec<RunwaySummary>,
+    pub forecast: Forecast,
+    pub value: ValueBreakdown,
+    pub calibration: Vec<TierCalibration>,
+    pub summary: String,
+}

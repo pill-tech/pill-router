@@ -1,0 +1,1003 @@
+//! End-to-end planner scenarios: rescue, blip immunity, clock semantics,
+//! expiry harvest, reset-prep hints, policy and idempotent redemption.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use parking_lot::Mutex;
+use std::sync::Arc;
+
+use pill_router_core::config::AccountConfig;
+use pill_router_core::grants::{
+    BankedGrant, ConsumeMode, EffectiveConsume, GrantClears, GrantRedeemer, GrantScope,
+    GrantStateProbe, RedeemOutcome,
+};
+use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::routing::{HintBoard, RoutingHintKind};
+use pill_router_core::storage::{Database, RedemptionStatus};
+use pill_router_core::usage::UsageRollup;
+use pill_router_planner::*;
+
+fn now() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-12-07T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn account(id: &str, provider: SubscriptionProvider) -> AccountConfig {
+    AccountConfig {
+        id: id.into(),
+        provider,
+        label: String::new(),
+        enabled: true,
+        http_oauth_enabled: false,
+        plan_tier: "pro".into(), // nominal: $120 / 7d, $12 / 5h
+        priority: 0,
+        weight: 1,
+    }
+}
+
+fn quota(
+    id: &str,
+    provider: SubscriptionProvider,
+    five: (f64, i64),
+    week: (f64, i64),
+) -> AccountQuota {
+    let mut q = AccountQuota::new(id, provider, now());
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        five.0,
+        Some(now() + Duration::hours(five.1)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        week.0,
+        Some(now() + Duration::hours(week.1)),
+    ));
+    q
+}
+
+/// Flat `usd_per_hour` of demand on `target` for the last 7 days.
+fn flat_usage(target: &str, model: &str, usd_per_hour: f64) -> Vec<UsageRollup> {
+    (1..=168)
+        .map(|h| UsageRollup {
+            hour: now() - Duration::hours(h),
+            model: model.into(),
+            target: target.into(),
+            requests: 1,
+            api_equiv_usd: usd_per_hour,
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn grant(id: &str, acct: &str, provider: SubscriptionProvider) -> BankedGrant {
+    BankedGrant {
+        id: id.into(),
+        account_id: acct.into(),
+        provider,
+        label: "reset".into(),
+        scope: GrantScope::AllModels,
+        clears: vec![GrantClears::FiveHour, GrantClears::SevenDay],
+        gives_back_weekly: false,
+        restarts_week: provider == SubscriptionProvider::Codex,
+        requires_limit: false,
+        starts_at: None,
+        expires_at: None,
+        cooldown_until: None,
+        usable_now: true,
+        paused: false,
+        unavailable_reason: None,
+        resets_left: 1,
+    }
+}
+
+fn input(
+    accounts: Vec<AccountConfig>,
+    quotas: Vec<AccountQuota>,
+    grants: Vec<BankedGrant>,
+    usage: Vec<UsageRollup>,
+) -> PlannerInput {
+    let mut i = PlannerInput::new(now());
+    i.accounts = accounts;
+    i.quotas = quotas;
+    i.grants = grants;
+    i.usage = usage;
+    i
+}
+
+fn rec<'a>(p: &'a ResetPlan, id: &str) -> &'a GrantRecommendation {
+    p.recommendations.iter().find(|r| r.grant_id == id).unwrap()
+}
+
+fn claude_dry() -> PlannerInput {
+    let p = SubscriptionProvider::ClaudeCode;
+    input(
+        vec![account("a", p)],
+        vec![quota("a", p, (0.0, 3), (100.0, 96))],
+        vec![grant("g", "a", p)],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    )
+}
+
+#[test]
+fn shortfall_rescue_spends_now_when_weekly_runs_dry() {
+    let plan = plan(&claude_dry());
+    let r = rec(&plan, "g");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert_eq!(r.trigger, RecommendationTrigger::ShortfallRescue);
+    assert_eq!(r.effective_mode, EffectiveConsume::Auto);
+    assert!(r.hours_gained >= 90.0, "{}", r.hours_gained);
+    assert!(r.api_usd_saved > 90.0);
+    assert_eq!(r.forfeited_refill_usd, 0.0);
+    assert!(
+        r.reason.contains("runs out of weekly capacity"),
+        "{}",
+        r.reason
+    );
+    let rw = &plan.runway[0];
+    assert!(rw.days_runway < 0.1);
+    assert!(rw.days_runway_with_resets > rw.days_runway);
+    assert!(rw.reason.contains("runs dry"), "{}", rw.reason);
+    assert!(
+        plan.summary.contains("1 reset(s) to spend now"),
+        "{}",
+        plan.summary
+    );
+    assert!(plan.value.net_value_usd > 0.0);
+    assert_eq!(plan.horizon_hours, 14 * 24);
+    assert!(!plan.forecast.points.is_empty());
+}
+
+#[test]
+fn five_hour_blip_does_not_trigger_a_reset() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let i = input(
+        vec![account("a", p)],
+        // 5h exhausted for 3 more hours, weekly only 20% used
+        vec![quota("a", p, (100.0, 3), (20.0, 120))],
+        vec![grant("g", "a", p)],
+        flat_usage("acct:a", "claude-opus-5-5", 0.1),
+    );
+    let plan = plan(&i);
+    let r = rec(&plan, "g");
+    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
+    assert!(!r.reason.is_empty());
+    // the blip is real (subscriptions dry for 3h) but stays under the paid-API threshold
+    assert!(plan.runway[0].days_runway < 1.0);
+    assert!(
+        plan.recommendations
+            .iter()
+            .all(|r| r.action == RecommendationAction::Wait)
+    );
+}
+
+#[test]
+fn five_hour_dip_is_a_rescue_candidate_only_above_the_paid_api_threshold() {
+    use pill_router_planner::optimizer::{Objective, candidate_hours};
+    let p = SubscriptionProvider::ClaudeCode;
+    let build = |threshold: f64| {
+        let mut acct = account("a", p);
+        acct.plan_tier = "max_20x".into(); // weekly capacity never runs dry here
+        let mut i = input(
+            vec![acct],
+            vec![quota("a", p, (100.0, 4), (20.0, 120))],
+            vec![grant("g", "a", p)],
+            flat_usage("acct:a", "claude-opus-5-5", 2.0),
+        );
+        i.config.fallback_threshold_usd = threshold;
+        i
+    };
+    for (threshold, expect_candidate) in [(1.0, true), (100.0, false)] {
+        let i = build(threshold);
+        let (world, _) = build_world(&i);
+        let baseline = world.simulate(&world.empty_schedule(), true);
+        let obj = Objective::new(&world, &baseline, &i.config);
+        let c = candidate_hours(&world, &baseline, &obj, 0, &i.config);
+        // the 4h dip spills $8 onto paid API
+        assert_eq!(
+            c.contains(&0),
+            expect_candidate,
+            "threshold {threshold}: {c:?}"
+        );
+        if !expect_candidate {
+            assert!(c.is_empty(), "{c:?}");
+            assert_eq!(rec(&plan(&i), "g").action, RecommendationAction::Wait);
+        }
+    }
+}
+
+#[test]
+fn anthropic_keeps_clock_openai_restart_is_penalized() {
+    // Same situation: weekly exhausted, natural reset in 24h, $1/h demand.
+    let build = |provider: SubscriptionProvider| {
+        input(
+            vec![account("a", provider)],
+            vec![quota("a", provider, (0.0, 3), (100.0, 24))],
+            vec![grant("g", "a", provider)],
+            flat_usage("acct:a", "claude-opus-5-5", 1.0),
+        )
+    };
+    let mut anthropic = build(SubscriptionProvider::ClaudeCode);
+    let mut openai = build(SubscriptionProvider::Codex);
+    // make the model resolve to each provider's own account
+    for r in &mut openai.usage {
+        r.model = "gpt-6-astra".into();
+    }
+    for r in &mut anthropic.usage {
+        r.model = "claude-opus-5-5".into();
+    }
+    let va = evaluate_schedule(&anthropic, &[("g", 0)]);
+    let vo = evaluate_schedule(&openai, &[("g", 0)]);
+    assert_eq!(va.forfeited_natural_refill_usd, 0.0);
+    let expected = 120.0 * (1.0 - 24.0 / 168.0);
+    assert!(
+        (vo.forfeited_natural_refill_usd - expected).abs() < 1e-6,
+        "{vo:?}"
+    );
+    assert!(
+        va.net_value_usd > vo.net_value_usd + 50.0,
+        "{va:?} vs {vo:?}"
+    );
+
+    // Redeeming the Anthropic grant now is worth it on its own (24h of runway, no forfeit)...
+    assert!(
+        va.recovered_working_hours >= 23.0 && va.avoided_api_fallback_usd > 20.0,
+        "{va:?}"
+    );
+    // ...while the OpenAI restart now buys nothing over the horizon and forfeits the refill.
+    assert!(vo.net_value_usd < 0.0, "{vo:?}");
+    let pa = plan(&anthropic);
+    let ra = rec(&pa, "g");
+    // Over 14 days the optimizer may hold it for the larger later shortfall; either way no forfeit.
+    assert!(
+        matches!(
+            ra.action,
+            RecommendationAction::SpendNow | RecommendationAction::ScheduleAt(_)
+        ),
+        "{ra:?}"
+    );
+    assert_eq!(ra.forfeited_refill_usd, 0.0);
+    assert!(ra.net_value_usd > 0.0);
+    let po = plan(&openai);
+    let ro = rec(&po, "g");
+    // Restarting the week now would forfeit most of tomorrow's refill: never spent now.
+    match ro.action {
+        RecommendationAction::Wait => {
+            assert!(ro.reason.contains("natural refill"), "{}", ro.reason)
+        }
+        RecommendationAction::ScheduleAt(t) => {
+            assert!(t > now());
+            assert!(
+                ro.forfeited_refill_usd < vo.forfeited_natural_refill_usd,
+                "{ro:?}"
+            );
+            assert!(ro.reason.contains("natural refill"), "{}", ro.reason);
+        }
+        other => panic!(
+            "OpenAI credit must not be spent now: {other:?} {}",
+            ro.reason
+        ),
+    }
+}
+
+#[test]
+fn openai_credit_redeemed_right_after_natural_reset_is_not_penalized() {
+    let p = SubscriptionProvider::Codex;
+    let i = input(
+        vec![account("a", p)],
+        // exhausted with 160h of the week still ahead (just reset, then drained)
+        vec![quota("a", p, (0.0, 3), (100.0, 160))],
+        vec![grant("g", "a", p)],
+        flat_usage("acct:a", "gpt-6-astra", 1.0),
+    );
+    let v = evaluate_schedule(&i, &[("g", 0)]);
+    assert!(
+        v.forfeited_natural_refill_usd < 120.0 * 0.05 + 1e-9,
+        "{v:?}"
+    );
+    let plan = plan(&i);
+    assert_eq!(
+        rec(&plan, "g").action,
+        RecommendationAction::SpendNow,
+        "{}",
+        rec(&plan, "g").reason
+    );
+}
+
+#[test]
+fn expiry_harvest_schedules_before_lapse_and_never_at_zero_value() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let mut g = grant("g", "a", p);
+    g.clears = vec![GrantClears::SevenDay];
+    g.expires_at = Some(now() + Duration::hours(48));
+    let i = input(
+        vec![account("a", p)],
+        vec![quota("a", p, (0.0, 3), (60.0, 120))],
+        vec![g.clone()],
+        flat_usage("acct:a", "claude-opus-5-5", 0.2),
+    );
+    let plan = plan(&i);
+    let r = rec(&plan, "g");
+    match r.action {
+        RecommendationAction::ScheduleAt(t) => {
+            assert!(t < g.expires_at.unwrap());
+            assert!(
+                t >= now() + Duration::hours(40),
+                "harvest at the highest usage, got {t}"
+            );
+        }
+        other => panic!("expected ScheduleAt, got {other:?}: {}", r.reason),
+    }
+    assert_eq!(r.trigger, RecommendationTrigger::ExpiryHarvest);
+    assert!(r.reason.contains("harvests"), "{}", r.reason);
+
+    // expiring within the hour: harvest now
+    let mut g2 = g.clone();
+    g2.expires_at = Some(now() + Duration::minutes(30));
+    let mut i2 = i.clone();
+    i2.grants = vec![g2];
+    let p2 = pill_router_planner::plan(&i2);
+    assert_eq!(
+        rec(&p2, "g").action,
+        RecommendationAction::Harvest,
+        "{}",
+        rec(&p2, "g").reason
+    );
+
+    // nothing to recover: never spend at zero value
+    let mut i3 = i.clone();
+    i3.quotas = vec![quota("a", p, (0.0, 3), (0.0, 120))];
+    i3.usage.clear();
+    let p3 = pill_router_planner::plan(&i3);
+    assert_eq!(
+        rec(&p3, "g").action,
+        RecommendationAction::Wait,
+        "{}",
+        rec(&p3, "g").reason
+    );
+}
+
+#[test]
+fn reset_prep_hints_for_both_kinds() {
+    let codex = SubscriptionProvider::Codex;
+    let claude = SubscriptionProvider::ClaudeCode;
+    let mut limit_grant = grant("gl", "c", claude);
+    limit_grant.requires_limit = true;
+    limit_grant.expires_at = Some(now() + Duration::hours(48));
+    let i = input(
+        vec![account("x", codex), account("c", claude)],
+        vec![
+            // freshly reset: 160h of 168h ahead
+            quota("x", codex, (0.0, 3), (5.0, 160)),
+            quota("c", claude, (10.0, 3), (50.0, 100)),
+        ],
+        vec![grant("gx", "x", codex), limit_grant],
+        [
+            flat_usage("acct:x", "gpt-6-astra", 0.5),
+            flat_usage("acct:c", "claude-opus-5-5", 0.5),
+        ]
+        .concat(),
+    );
+    let plan = plan(&i);
+    let drain = plan
+        .routing_hints
+        .iter()
+        .find(|h| h.kind == RoutingHintKind::DrainForRestartCredit)
+        .expect("drain hint");
+    assert_eq!(drain.account_id, "x");
+    assert!(drain.reason.contains("week-restart credit"));
+    let reach = plan
+        .routing_hints
+        .iter()
+        .find(|h| h.kind == RoutingHintKind::ReachLimitForExpiringGrant)
+        .expect("reach-limit hint");
+    assert_eq!(reach.account_id, "c");
+    assert!(reach.expires_at > now());
+
+    // a Hold on the grant suppresses its hint
+    let mut held = i.clone();
+    held.policy.per_grant.insert("gl".into(), ConsumeMode::Hold);
+    let p2 = pill_router_planner::plan(&held);
+    assert!(
+        p2.routing_hints
+            .iter()
+            .all(|h| h.kind != RoutingHintKind::ReachLimitForExpiringGrant)
+    );
+    assert_eq!(rec(&p2, "gl").action, RecommendationAction::Hold);
+}
+
+/// Mock redeemer recording every call and request id.
+struct MockRedeemer {
+    calls: Mutex<Vec<String>>,
+    script: Mutex<Vec<RedeemOutcome>>,
+}
+
+impl MockRedeemer {
+    fn new(script: Vec<RedeemOutcome>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            script: Mutex::new(script),
+        })
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().clone()
+    }
+}
+
+#[async_trait]
+impl GrantRedeemer for MockRedeemer {
+    async fn redeem(
+        &self,
+        _account: &AccountConfig,
+        _grant: &BankedGrant,
+        request_id: &str,
+    ) -> RedeemOutcome {
+        self.calls.lock().push(request_id.to_string());
+        let mut s = self.script.lock();
+        if s.is_empty() {
+            RedeemOutcome::Redeemed {
+                detail: "ok".into(),
+            }
+        } else {
+            s.remove(0)
+        }
+    }
+}
+
+#[tokio::test]
+async fn auto_consume_on_by_default_and_overrides_block_execution() {
+    let base = claude_dry();
+    let plan = plan(&base);
+    assert!(base.policy.auto_consume_enabled);
+
+    // default: spends
+    let mock = MockRedeemer::new(vec![]);
+    let exec = RedemptionExecutor::new(Database::open_in_memory().unwrap())
+        .with_redeemer(SubscriptionProvider::ClaudeCode, mock.clone());
+    let done = exec
+        .execute_due(&plan, &base.accounts, &base.grants, &base.policy, now())
+        .await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].status, RedemptionStatus::Redeemed);
+    assert_eq!(mock.calls().len(), 1);
+
+    // global OFF: suggest only, nothing spent
+    let mock = MockRedeemer::new(vec![]);
+    let exec = RedemptionExecutor::new(Database::open_in_memory().unwrap())
+        .with_redeemer(SubscriptionProvider::ClaudeCode, mock.clone());
+    let mut off = base.policy.clone();
+    off.auto_consume_enabled = false;
+    assert!(
+        exec.execute_due(&plan, &base.accounts, &base.grants, &off, now())
+            .await
+            .is_empty()
+    );
+    assert!(mock.calls().is_empty());
+    let mut i_off = base.clone();
+    i_off.policy = off;
+    let p_off = pill_router_planner::plan(&i_off);
+    assert_eq!(
+        rec(&p_off, "g").effective_mode,
+        EffectiveConsume::SuggestOnly
+    );
+    assert!(rec(&p_off, "g").reason.contains("only a suggestion"));
+
+    // per-grant Hold: nothing spent even with auto on
+    let mut hold = base.policy.clone();
+    hold.per_grant.insert("g".into(), ConsumeMode::Hold);
+    assert!(
+        exec.execute_due(&plan, &base.accounts, &base.grants, &hold, now())
+            .await
+            .is_empty()
+    );
+    assert!(mock.calls().is_empty());
+}
+
+#[tokio::test]
+async fn redemption_is_idempotent_across_ambiguous_retries() {
+    let p = SubscriptionProvider::Codex;
+    let acct = account("a", p);
+    let mut g = grant("g_1", "a", p);
+    g.resets_left = 2;
+    let mock = MockRedeemer::new(vec![
+        RedeemOutcome::Ambiguous {
+            reason: "timeout".into(),
+        },
+        RedeemOutcome::Redeemed {
+            detail: "ok".into(),
+        },
+    ]);
+    let db = Database::open_in_memory().unwrap();
+    let exec = RedemptionExecutor::new(db.clone()).with_redeemer(p, mock.clone());
+
+    let first = exec.redeem(&acct, &g, "manual").await.unwrap();
+    assert_eq!(first.status, RedemptionStatus::Ambiguous);
+    assert_eq!(first.request_id, "rdm_g_1_2", "deterministic request id");
+    let second = exec.redeem(&acct, &g, "manual").await.unwrap();
+    assert_eq!(second.status, RedemptionStatus::Redeemed);
+    assert_eq!(
+        second.request_id, first.request_id,
+        "retry must reuse the request id"
+    );
+    assert_eq!(second.attempts, 2);
+    let calls = mock.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+
+    // stale grant data (same resets_left): never re-sent
+    let third = exec.redeem(&acct, &g, "auto").await.unwrap();
+    assert_eq!(third.request_id, first.request_id);
+    assert_eq!(mock.calls().len(), 2);
+
+    // the provider now reports one reset left: a new, distinct request is allowed
+    g.resets_left = 1;
+    let fourth = exec.redeem(&acct, &g, "auto").await.unwrap();
+    assert_ne!(fourth.request_id, first.request_id);
+    assert_eq!(mock.calls().len(), 3);
+
+    // a rejected attempt is not "redeemed": the next try gets a fresh request id
+    let mock2 = MockRedeemer::new(vec![RedeemOutcome::Rejected {
+        reason: "not at limit".into(),
+    }]);
+    let exec2 = RedemptionExecutor::new(Database::open_in_memory().unwrap())
+        .with_redeemer(p, mock2.clone());
+    let r1 = exec2.redeem(&acct, &g, "auto").await.unwrap();
+    assert_eq!(r1.status, RedemptionStatus::Rejected);
+    let r2 = exec2.redeem(&acct, &g, "auto").await.unwrap();
+    assert_eq!(r2.status, RedemptionStatus::Redeemed);
+    assert_ne!(r1.request_id, r2.request_id);
+
+    // wrong account is refused; missing redeemer is refused
+    assert!(exec.redeem(&account("other", p), &g, "auto").await.is_err());
+    let none = RedemptionExecutor::new(Database::open_in_memory().unwrap());
+    assert!(none.redeem(&acct, &g, "auto").await.is_err());
+}
+
+struct StaticSource(PlannerInput);
+
+#[async_trait]
+impl PlannerInputSource for StaticSource {
+    async fn planner_input(
+        &self,
+        now: DateTime<Utc>,
+    ) -> pill_router_core::CoreResult<PlannerInput> {
+        let mut i = self.0.clone();
+        i.now = now;
+        Ok(i)
+    }
+}
+
+#[tokio::test]
+async fn scheduler_plans_publishes_hints_and_auto_consumes() {
+    let source = Arc::new(StaticSource(claude_dry()));
+    let mock = MockRedeemer::new(vec![]);
+    let exec = Arc::new(
+        RedemptionExecutor::new(Database::open_in_memory().unwrap())
+            .with_redeemer(SubscriptionProvider::ClaudeCode, mock.clone()),
+    );
+    let hints = Arc::new(HintBoard::new());
+    let sched = AutoConsumeScheduler::new(source, exec, Some(hints));
+    assert!(sched.latest_plan().is_none());
+    let preview = sched.preview(now()).await.unwrap();
+    assert_eq!(rec(&preview, "g").action, RecommendationAction::SpendNow);
+    assert!(mock.calls().is_empty(), "preview never spends");
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.redemptions.len(), 1);
+    assert_eq!(mock.calls().len(), 1);
+    assert!(sched.latest_plan().is_some());
+    // second pass with the same (stale) grant data does not double-spend
+    sched.run_once(now()).await.unwrap();
+    assert_eq!(mock.calls().len(), 1);
+}
+
+#[test]
+fn hold_disabled_and_unavailable_grants_explain_themselves() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let mut paused = grant("paused", "a", p);
+    paused.paused = true;
+    let mut gone = grant("gone", "a", p);
+    gone.expires_at = Some(now() - Duration::hours(1));
+    let orphan = grant("orphan", "missing", p);
+    let mut i = claude_dry();
+    i.grants = vec![paused, gone, orphan];
+    let plan = plan(&i);
+    assert!(rec(&plan, "paused").reason.contains("Paused"));
+    assert!(rec(&plan, "gone").reason.contains("expired"));
+    assert!(rec(&plan, "orphan").reason.contains("not configured"));
+    assert!(
+        plan.recommendations
+            .iter()
+            .all(|r| r.action == RecommendationAction::Wait)
+    );
+}
+
+#[test]
+fn plan_is_deterministic_and_serializable() {
+    let i = claude_dry();
+    let a = plan(&i);
+    let b = plan(&i);
+    assert_eq!(a, b);
+    let json = serde_json::to_value(&a).unwrap();
+    assert!(json["summary"].as_str().unwrap().contains("Claude Code"));
+    assert_eq!(json["recommendations"][0]["action"]["type"], "spend_now");
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+#[test]
+fn pro_tier_five_hour_dip_never_auto_spends_a_weekly_reset() {
+    // Pro: 5h window exhausted for 4 more hours, weekly only 20% used, $0.6/h.
+    // The dip spills ~$2.40 onto paid API; a weekly reset must not be spent on it.
+    let p = SubscriptionProvider::ClaudeCode;
+    let i = input(
+        vec![account("a", p)],
+        vec![quota("a", p, (100.0, 4), (20.0, 120))],
+        vec![grant("g", "a", p)],
+        flat_usage("acct:a", "claude-opus-5-5", 0.6),
+    );
+    let plan = plan(&i);
+    let r = rec(&plan, "g");
+    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
+    assert!(
+        plan.recommendations
+            .iter()
+            .all(|r| !auto_due(r, now()) && r.scheduled_at.is_none()),
+        "{:?}",
+        plan.recommendations
+    );
+    // The same weekly reset is still spent when the week genuinely runs dry.
+    let dry = input(
+        vec![account("a", p)],
+        vec![quota("a", p, (0.0, 4), (100.0, 96))],
+        vec![grant("g", "a", p)],
+        flat_usage("acct:a", "claude-opus-5-5", 0.6),
+    );
+    assert_eq!(
+        rec(&pill_router_planner::plan(&dry), "g").action,
+        RecommendationAction::SpendNow
+    );
+}
+
+#[test]
+fn pro_tier_five_hour_dip_with_busy_week_does_not_spend_a_reset() {
+    // Pro: 5h window full for 4 more hours, weekly 70% used and resetting in
+    // 40h, $0.6/h. The dip spills ~$2.40 onto paid API, above the $1/day
+    // threshold, but the week never runs dry: the weekly capacity a reset
+    // would clear refills for free in 40h, and the fallback keeps work going.
+    let p = SubscriptionProvider::ClaudeCode;
+    let i = input(
+        vec![account("a", p)],
+        vec![quota("a", p, (100.0, 4), (70.0, 40))],
+        vec![grant("g", "a", p)],
+        flat_usage("acct:a", "claude-opus-5-5", 0.6),
+    );
+    let plan = plan(&i);
+    let r = rec(&plan, "g");
+    assert_ne!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
+    assert!(!auto_due(r, now()), "{r:?}");
+
+    // Spending now is worth only the avoided spill, and the cleared weekly
+    // capacity demand cannot use before the natural reset is not credited.
+    let v = evaluate_schedule(&i, &[("g", 0)]);
+    assert_eq!(v.recovered_hours_value_usd, 0.0, "{v:?}");
+    assert!(v.avoided_api_fallback_usd < 3.0, "{v:?}");
+    assert!(v.net_value_usd < 0.0, "{v:?}");
+    let (world, _) = build_world(&i);
+    let s = world.simulate(&vec![Some(0)], false);
+    let e = &s.events[0];
+    assert!(e.applied);
+    assert!(e.recovered_usd > 90.0, "{e:?}");
+    assert!(e.usable_usd < 3.0, "only the 5h dip is used: {e:?}");
+
+    // Without a paid fallback the dip hours are real lost work again.
+    let mut no_api = i.clone();
+    no_api.api_fallback_available = false;
+    let v = evaluate_schedule(&no_api, &[("g", 0)]);
+    assert!(v.recovered_hours_value_usd > 0.0, "{v:?}");
+}
+
+#[test]
+fn fallback_covered_hours_below_threshold_are_not_lost_hours() {
+    // 3h dip at $0.1/h: $0.30 of spill in the day, under the $1/day threshold.
+    let p = SubscriptionProvider::ClaudeCode;
+    let i = input(
+        vec![account("a", p)],
+        vec![quota("a", p, (100.0, 3), (20.0, 120))],
+        vec![grant("g", "a", p)],
+        flat_usage("acct:a", "claude-opus-5-5", 0.1),
+    );
+    let (world, _) = build_world(&i);
+    let base = world.simulate(&world.empty_schedule(), false);
+    assert!(base.api_fallback_usd > 0.0);
+    assert_eq!(
+        base.dry_hours, 0,
+        "covered by the fallback within tolerance"
+    );
+    let mut strict = i.clone();
+    strict.config.fallback_threshold_usd = 0.0;
+    let (world, _) = build_world(&strict);
+    assert_eq!(world.simulate(&world.empty_schedule(), false).dry_hours, 3);
+}
+
+#[test]
+fn zero_or_tiny_demand_expiring_grant_is_not_harvested_at_hour_zero() {
+    let p = SubscriptionProvider::ClaudeCode;
+    for usd_per_hour in [0.0, 0.01] {
+        let mut g = grant("g", "a", p);
+        g.clears = vec![GrantClears::SevenDay];
+        g.expires_at = Some(now() + Duration::hours(300));
+        let usage = if usd_per_hour > 0.0 {
+            flat_usage("acct:a", "claude-opus-5-5", usd_per_hour)
+        } else {
+            Vec::new()
+        };
+        let i = input(
+            vec![account("a", p)],
+            vec![quota("a", p, (0.0, 3), (30.0, 200))],
+            vec![g],
+            usage,
+        );
+        let plan = plan(&i);
+        let r = rec(&plan, "g");
+        assert!(
+            !matches!(
+                r.action,
+                RecommendationAction::Harvest | RecommendationAction::SpendNow
+            ),
+            "demand {usd_per_hour}: {:?} {}",
+            r.action,
+            r.reason
+        );
+        assert!(
+            r.scheduled_at
+                .is_none_or(|t| t > now() + Duration::hours(24)),
+            "demand {usd_per_hour}: harvested early at {:?}",
+            r.scheduled_at
+        );
+    }
+}
+
+#[test]
+fn multi_use_grant_is_used_across_two_shortfalls() {
+    // Weekly drained with 150h to the natural reset at $1/h: one reset covers
+    // the first shortfall; the week runs dry again later in the horizon.
+    let p = SubscriptionProvider::ClaudeCode;
+    let mut g = grant("g", "a", p);
+    g.resets_left = 2;
+    let i = input(
+        vec![account("a", p)],
+        vec![quota("a", p, (0.0, 3), (100.0, 150))],
+        vec![g],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    let plan = plan(&i);
+    let r = rec(&plan, "g");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert_eq!(r.later_uses.len(), 1, "{r:?}");
+    assert!(r.later_uses[0] > now() + Duration::hours(100), "{r:?}");
+    assert!(r.reason.contains("next use"), "{}", r.reason);
+    // A single-use grant in the same situation is used once.
+    let mut single = i.clone();
+    single.grants[0].resets_left = 1;
+    let p1 = pill_router_planner::plan(&single);
+    assert!(rec(&p1, "g").later_uses.is_empty());
+    assert!(plan.value.net_value_usd > p1.value.net_value_usd);
+}
+
+#[test]
+fn chained_grants_cover_sequential_shortfalls() {
+    // Two single-use grants on one account: the second chains onto the
+    // shortfall that only appears after the first redemption.
+    let p = SubscriptionProvider::ClaudeCode;
+    let i = input(
+        vec![account("a", p)],
+        vec![quota("a", p, (0.0, 3), (100.0, 150))],
+        vec![grant("g1", "a", p), grant("g2", "a", p)],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    let plan = plan(&i);
+    let scheduled = plan
+        .recommendations
+        .iter()
+        .filter(|r| r.scheduled_at.is_some())
+        .count();
+    assert_eq!(scheduled, 2, "{:?}", plan.recommendations);
+}
+
+#[test]
+fn suggest_only_grant_does_not_crowd_out_an_auto_grant() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let auto_g = grant("g_auto", "a", p);
+    // Cheaper-looking (multi-use) grant, but suggest-only.
+    let mut sugg = grant("g_sugg", "a", p);
+    sugg.resets_left = 3;
+    let mut i = input(
+        vec![account("a", p)],
+        vec![quota("a", p, (0.0, 3), (100.0, 96))],
+        vec![sugg, auto_g],
+        flat_usage("acct:a", "claude-opus-5-5", 0.5),
+    );
+    i.policy
+        .per_grant
+        .insert("g_sugg".into(), ConsumeMode::SuggestOnly);
+    let plan = plan(&i);
+    let a = rec(&plan, "g_auto");
+    assert_eq!(a.effective_mode, EffectiveConsume::Auto);
+    assert_eq!(a.action, RecommendationAction::SpendNow, "{}", a.reason);
+    assert!(auto_due(a, now()));
+    let s = rec(&plan, "g_sugg");
+    assert_eq!(s.effective_mode, EffectiveConsume::SuggestOnly);
+    assert_eq!(s.action, RecommendationAction::Wait, "{}", s.reason);
+}
+
+/// Redeemer that sleeps before answering and counts calls.
+struct SlowRedeemer {
+    calls: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl GrantRedeemer for SlowRedeemer {
+    async fn redeem(
+        &self,
+        _account: &AccountConfig,
+        _grant: &BankedGrant,
+        request_id: &str,
+    ) -> RedeemOutcome {
+        self.calls.lock().push(request_id.to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        RedeemOutcome::Redeemed {
+            detail: "reset".into(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_redeem_calls_make_exactly_one_upstream_call() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let acct = account("a", p);
+    let g = grant("g", "a", p);
+    let slow = Arc::new(SlowRedeemer {
+        calls: Mutex::new(Vec::new()),
+    });
+    let exec = Arc::new(
+        RedemptionExecutor::new(Database::open_in_memory().unwrap()).with_redeemer(p, slow.clone()),
+    );
+    let (r1, r2) = tokio::join!(
+        exec.redeem(&acct, &g, "auto"),
+        exec.redeem(&acct, &g, "manual")
+    );
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    assert_eq!(slow.calls.lock().len(), 1, "{:?}", slow.calls.lock());
+    assert_eq!(r1.request_id, r2.request_id);
+    assert_eq!(r1.request_id, "rdm_g_1");
+    assert_eq!(r1.status, RedemptionStatus::Redeemed);
+    assert_eq!(r2.status, RedemptionStatus::Redeemed);
+}
+
+struct Probe(Option<BankedGrant>);
+
+#[async_trait]
+impl GrantStateProbe for Probe {
+    async fn current_grant(
+        &self,
+        _account: &AccountConfig,
+        _grant_id: &str,
+    ) -> pill_router_core::CoreResult<Option<BankedGrant>> {
+        Ok(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_redemption_reconciles_from_provider_state_without_resending() {
+    let p = SubscriptionProvider::Codex;
+    let acct = account("a", p);
+    let g = grant("g", "a", p);
+    // Provider reports the grant gone.
+    let mock = MockRedeemer::new(vec![RedeemOutcome::Ambiguous {
+        reason: "HTTP 503".into(),
+    }]);
+    let exec = RedemptionExecutor::new(Database::open_in_memory().unwrap())
+        .with_redeemer(p, mock.clone())
+        .with_probe(Arc::new(Probe(None)));
+    let first = exec.redeem(&acct, &g, "auto").await.unwrap();
+    assert_eq!(first.status, RedemptionStatus::Ambiguous);
+    let second = exec.redeem(&acct, &g, "auto").await.unwrap();
+    assert_eq!(second.status, RedemptionStatus::Redeemed);
+    assert_eq!(second.request_id, first.request_id);
+    assert!(second.detail.contains("reconciled"), "{}", second.detail);
+    assert_eq!(mock.calls().len(), 1, "never resent");
+
+    // Provider still shows the grant unspent: retry with the same request id.
+    let mock = MockRedeemer::new(vec![RedeemOutcome::Ambiguous {
+        reason: "timeout".into(),
+    }]);
+    let exec = RedemptionExecutor::new(Database::open_in_memory().unwrap())
+        .with_redeemer(p, mock.clone())
+        .with_probe(Arc::new(Probe(Some(g.clone()))));
+    exec.redeem(&acct, &g, "auto").await.unwrap();
+    let retried = exec.redeem(&acct, &g, "auto").await.unwrap();
+    assert_eq!(retried.status, RedemptionStatus::Redeemed);
+    let calls = mock.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+
+    // Fresh caller data showing fewer resets left also reconciles, probe or not.
+    let mock = MockRedeemer::new(vec![RedeemOutcome::Ambiguous {
+        reason: "reset".into(),
+    }]);
+    let exec =
+        RedemptionExecutor::new(Database::open_in_memory().unwrap()).with_redeemer(p, mock.clone());
+    let mut g2 = g.clone();
+    g2.resets_left = 2;
+    exec.redeem(&acct, &g2, "auto").await.unwrap();
+    g2.resets_left = 1;
+    let r = exec.redeem(&acct, &g2, "auto").await.unwrap();
+    assert_eq!(r.status, RedemptionStatus::Redeemed);
+    assert_eq!(r.request_id, "rdm_g_2");
+    assert_eq!(mock.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_scheduler_passes_and_manual_spend_never_double_execute() {
+    let source = Arc::new(StaticSource(claude_dry()));
+    let slow = Arc::new(SlowRedeemer {
+        calls: Mutex::new(Vec::new()),
+    });
+    let exec = Arc::new(
+        RedemptionExecutor::new(Database::open_in_memory().unwrap())
+            .with_redeemer(SubscriptionProvider::ClaudeCode, slow.clone()),
+    );
+    let sched = AutoConsumeScheduler::new(source, exec, None);
+    let base = claude_dry();
+    let (a, b, c) = tokio::join!(
+        sched.run_once(now()),
+        sched.run_once(now()),
+        sched.redeem_exclusive(&base.accounts[0], &base.grants[0], "manual"),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(c.unwrap().status, RedemptionStatus::Redeemed);
+    assert_eq!(slow.calls.lock().len(), 1, "{:?}", slow.calls.lock());
+}
+
+#[test]
+fn one_post_restart_sample_is_not_measured_and_augment_never_double_counts() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let i = input(
+        vec![account("a", p)],
+        vec![quota("a", p, (0.0, 3), (50.0, 100))],
+        vec![],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    let cal = SharedCalibration::new(8);
+    let mut first = i.clone();
+    cal.augment(&mut first, now());
+    let mut again = i.clone();
+    cal.augment(&mut again, now());
+    assert!(
+        first.calibration_samples.is_empty(),
+        "{:?}",
+        first.calibration_samples
+    );
+    assert!(again.calibration_samples.is_empty());
+    assert_eq!(cal.samples().len(), 1);
+    let weekly = |plan: &ResetPlan| {
+        plan.calibration
+            .iter()
+            .find(|c| c.kind == WindowKind::SevenDay)
+            .unwrap()
+            .clone()
+    };
+    assert_ne!(weekly(&plan(&again)).source, CalibrationSource::Measured);
+
+    // A second, distinct observation later makes the tier measured.
+    let mut later = i.clone();
+    later.quotas = vec![quota("a", p, (0.0, 3), (60.0, 100))];
+    cal.augment(&mut later, now());
+    assert_eq!(later.calibration_samples.len(), 1);
+    assert_eq!(weekly(&plan(&later)).source, CalibrationSource::Measured);
+    // Clones share one history.
+    assert_eq!(cal.clone().samples().len(), 2);
+}

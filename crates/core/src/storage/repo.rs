@@ -1,0 +1,1613 @@
+//! Typed repositories over the SQLite schema.
+//!
+//! Public records never carry plaintext secrets or ciphertext: credentials go
+//! in through the [`Vault`] and only come back out through explicit
+//! `*_secret` accessors used by executors.
+
+use base64::Engine;
+use chrono::{DateTime, Datelike, Utc};
+use rand::RngCore;
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::Database;
+use crate::error::{CoreError, CoreResult};
+use crate::grants::BankedGrant;
+use crate::provider::SubscriptionProvider;
+use crate::quota::{BucketKey, QuotaBucket};
+use crate::routing::ModelRoute;
+use crate::secret::SecretString;
+use crate::usage::{ErrorEvent, ErrorProvenance, UsageRecord, UsageRollup};
+use crate::vault::{SecretKind, Vault};
+
+fn ts(t: DateTime<Utc>) -> String {
+    t.to_rfc3339()
+}
+
+fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+fn parse_opt(s: Option<String>) -> Option<DateTime<Utc>> {
+    s.as_deref().and_then(parse_ts)
+}
+
+/// SHA-256 hex of a high-entropy token.
+pub fn hash_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// Generate a random URL-safe token with a prefix.
+pub fn generate_token(prefix: &str) -> SecretString {
+    let mut buf = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    SecretString::new(format!(
+        "{prefix}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+    ))
+}
+
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
+}
+
+// ---------------------------------------------------------------- accounts
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: String,
+    pub provider: SubscriptionProvider,
+    pub label: String,
+    /// `pending`, `active`, `needs_signin`, `validation_required`, `error`, `disabled`.
+    pub status: String,
+    pub has_credential: bool,
+    pub credential_expires_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+// ---------------------------------------------------------------- api provider keys
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderKeyInfo {
+    pub id: String,
+    pub provider_id: String,
+    pub hint: String,
+    pub position: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+// ---------------------------------------------------------------- redemptions
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedemptionStatus {
+    Pending,
+    /// The provider call is in progress (or the process died mid-call).
+    InFlight,
+    Redeemed,
+    Rejected,
+    Ambiguous,
+}
+
+impl RedemptionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InFlight => "in_flight",
+            Self::Redeemed => "redeemed",
+            Self::Rejected => "rejected",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+    fn parse(s: &str) -> Self {
+        match s {
+            "redeemed" => Self::Redeemed,
+            "rejected" => Self::Rejected,
+            "ambiguous" => Self::Ambiguous,
+            "in_flight" => Self::InFlight,
+            _ => Self::Pending,
+        }
+    }
+    /// Pending/in-flight/ambiguous redemptions must be retried with the same request id.
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Pending | Self::InFlight | Self::Ambiguous)
+    }
+}
+
+/// Outcome of an atomic redemption claim.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RedemptionClaim {
+    /// A fresh pending row was inserted for this attempt.
+    New(RedemptionRecord),
+    /// An open row already existed for the grant: retry it with its request id.
+    Open(RedemptionRecord),
+    /// This scope was already confirmed redeemed: never send again.
+    AlreadyRedeemed(RedemptionRecord),
+}
+
+impl RedemptionClaim {
+    pub fn record(&self) -> &RedemptionRecord {
+        match self {
+            Self::New(r) | Self::Open(r) | Self::AlreadyRedeemed(r) => r,
+        }
+    }
+}
+
+/// Deterministic idempotency scope for a grant at a given remaining count.
+pub fn redemption_scope(grant_id: &str, resets_left: u32) -> String {
+    format!("rdm_{grant_id}_{resets_left}")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RedemptionRecord {
+    pub request_id: String,
+    pub grant_id: String,
+    pub account_id: String,
+    pub status: RedemptionStatus,
+    pub detail: String,
+    pub attempts: i64,
+    pub trigger: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+// ---------------------------------------------------------------- api keys / mcp tokens
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiKeyRecord {
+    pub id: String,
+    pub name: String,
+    pub key_hint: String,
+    pub allowed_models: Vec<String>,
+    pub rate_limit_rpm: Option<i64>,
+    pub monthly_cap_usd: Option<f64>,
+    pub spent_month: String,
+    pub spent_usd: f64,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl ApiKeyRecord {
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.allowed_models.is_empty() || self.allowed_models.iter().any(|m| m == model)
+    }
+
+    pub fn expired_at(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at.is_some_and(|e| now >= e)
+    }
+
+    /// Spend for the current month (resets when the month rolls over).
+    pub fn spent_this_month(&self, now: DateTime<Utc>) -> f64 {
+        if self.spent_month == month_key(now) {
+            self.spent_usd
+        } else {
+            0.0
+        }
+    }
+
+    pub fn over_cap(&self, now: DateTime<Utc>) -> bool {
+        self.monthly_cap_usd
+            .is_some_and(|cap| self.spent_this_month(now) >= cap)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewApiKey {
+    pub name: String,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub rate_limit_rpm: Option<i64>,
+    #[serde(default)]
+    pub monthly_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpScope {
+    ReadOnly,
+    Admin,
+}
+
+impl McpScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            McpScope::ReadOnly => "read_only",
+            McpScope::Admin => "admin",
+        }
+    }
+    pub fn parse(s: &str) -> CoreResult<Self> {
+        match s {
+            "read_only" => Ok(McpScope::ReadOnly),
+            "admin" => Ok(McpScope::Admin),
+            other => Err(CoreError::Invalid(format!("unknown mcp scope `{other}`"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpTokenRecord {
+    pub id: String,
+    pub name: String,
+    pub token_hint: String,
+    pub scope: McpScope,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Raw `quota_buckets` row: key, used_pct, resets_at, allowance, independent, eligible, reason.
+type BucketRow = (
+    String,
+    f64,
+    Option<String>,
+    Option<f64>,
+    bool,
+    bool,
+    Option<String>,
+);
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('_', "\\_")
+        .replace('%', "\\%")
+}
+
+pub fn month_key(t: DateTime<Utc>) -> String {
+    format!("{:04}-{:02}", t.year(), t.month())
+}
+
+impl Database {
+    // ------------------------------------------------------------ accounts
+
+    pub fn upsert_account(
+        &self,
+        id: &str,
+        provider: SubscriptionProvider,
+        label: &str,
+        status: &str,
+    ) -> CoreResult<()> {
+        let now = ts(Utc::now());
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO accounts(id, provider, label, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, label=excluded.label,
+                   status=excluded.status, updated_at=excluded.updated_at",
+                params![id, provider.as_str(), label, status, now],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn set_account_status(
+        &self,
+        id: &str,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> CoreResult<()> {
+        let now = ts(Utc::now());
+        let n = self.with(|c| {
+            c.execute(
+                "UPDATE accounts SET status=?2, last_error=?3, last_checked_at=?4, updated_at=?4 WHERE id=?1",
+                params![id, status, last_error, now],
+            )
+        })?;
+        if n == 0 {
+            return Err(CoreError::NotFound(format!("account `{id}`")));
+        }
+        Ok(())
+    }
+
+    pub fn set_account_credential(
+        &self,
+        vault: &Vault,
+        id: &str,
+        secret: &SecretString,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> CoreResult<()> {
+        let blob = vault.seal(id, SecretKind::AccountCredential, secret)?;
+        let now = ts(Utc::now());
+        let n = self.with(|c| {
+            c.execute(
+                "UPDATE accounts SET credential_ct=?2, credential_expires_at=?3, updated_at=?4 WHERE id=?1",
+                params![id, blob, expires_at.map(ts), now],
+            )
+        })?;
+        if n == 0 {
+            return Err(CoreError::NotFound(format!("account `{id}`")));
+        }
+        Ok(())
+    }
+
+    /// Decrypt an account credential. For executors only; never return over APIs.
+    pub fn account_credential_secret(
+        &self,
+        vault: &Vault,
+        id: &str,
+    ) -> CoreResult<Option<SecretString>> {
+        let blob: Option<Vec<u8>> = self
+            .with(|c| {
+                c.query_row(
+                    "SELECT credential_ct FROM accounts WHERE id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+            })?
+            .flatten();
+        blob.map(|b| vault.open(id, SecretKind::AccountCredential, &b))
+            .transpose()
+    }
+
+    fn map_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<(AccountRecord, String)> {
+        let provider: String = r.get(1)?;
+        Ok((
+            AccountRecord {
+                id: r.get(0)?,
+                provider: SubscriptionProvider::Codex,
+                label: r.get(2)?,
+                status: r.get(3)?,
+                has_credential: r.get::<_, Option<Vec<u8>>>(4)?.is_some(),
+                credential_expires_at: parse_opt(r.get(5)?),
+                last_error: r.get(6)?,
+                last_checked_at: parse_opt(r.get(7)?),
+                created_at: parse_ts(&r.get::<_, String>(8)?).unwrap_or_else(Utc::now),
+                updated_at: parse_ts(&r.get::<_, String>(9)?).unwrap_or_else(Utc::now),
+            },
+            provider,
+        ))
+    }
+
+    const ACCOUNT_COLS: &'static str = "id, provider, label, status, credential_ct, credential_expires_at, last_error, last_checked_at, created_at, updated_at";
+
+    pub fn get_account(&self, id: &str) -> CoreResult<Option<AccountRecord>> {
+        let row = self.with(|c| {
+            c.query_row(
+                &format!("SELECT {} FROM accounts WHERE id=?1", Self::ACCOUNT_COLS),
+                params![id],
+                Self::map_account,
+            )
+            .optional()
+        })?;
+        row.map(|(mut rec, p)| {
+            rec.provider = p.parse()?;
+            Ok(rec)
+        })
+        .transpose()
+    }
+
+    pub fn list_accounts(&self) -> CoreResult<Vec<AccountRecord>> {
+        let rows = self.with(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT {} FROM accounts ORDER BY id",
+                Self::ACCOUNT_COLS
+            ))?;
+            let it = st.query_map([], Self::map_account)?;
+            it.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        rows.into_iter()
+            .map(|(mut rec, p)| {
+                rec.provider = p.parse()?;
+                Ok(rec)
+            })
+            .collect()
+    }
+
+    /// Remove an account and wipe its vault entry, buckets and grants.
+    pub fn delete_account(&self, id: &str) -> CoreResult<bool> {
+        self.tx(|t| {
+            t.execute("DELETE FROM quota_buckets WHERE account_id=?1", params![id])?;
+            t.execute("DELETE FROM banked_grants WHERE account_id=?1", params![id])?;
+            t.execute("DELETE FROM account_meta WHERE account_id=?1", params![id])?;
+            t.execute(
+                "UPDATE accounts SET credential_ct=NULL WHERE id=?1",
+                params![id],
+            )?;
+            Ok(t.execute("DELETE FROM accounts WHERE id=?1", params![id])? > 0)
+        })
+    }
+
+    // ------------------------------------------------------------ account meta
+
+    /// Store a non-secret per-account value (e.g. a provider organization id).
+    pub fn set_account_meta(&self, account_id: &str, key: &str, value: &str) -> CoreResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO account_meta(account_id, meta_key, meta_value, updated_at) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(account_id, meta_key) DO UPDATE SET meta_value=excluded.meta_value, updated_at=excluded.updated_at",
+                params![account_id, key, value, ts(Utc::now())],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn account_meta(&self, account_id: &str, key: &str) -> CoreResult<Option<String>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT meta_value FROM account_meta WHERE account_id=?1 AND meta_key=?2",
+                params![account_id, key],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    // ------------------------------------------------------------ api providers
+
+    pub fn upsert_api_provider_meta(
+        &self,
+        id: &str,
+        dialect: &str,
+        base_url: &str,
+    ) -> CoreResult<()> {
+        let now = ts(Utc::now());
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO api_providers(id, dialect, base_url, created_at, updated_at) VALUES (?1,?2,?3,?4,?4)
+                 ON CONFLICT(id) DO UPDATE SET dialect=excluded.dialect, base_url=excluded.base_url, updated_at=excluded.updated_at",
+                params![id, dialect, base_url, now],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn delete_api_provider(&self, id: &str) -> CoreResult<()> {
+        self.tx(|t| {
+            t.execute(
+                "DELETE FROM api_provider_keys WHERE provider_id=?1",
+                params![id],
+            )?;
+            t.execute("DELETE FROM api_providers WHERE id=?1", params![id])?;
+            Ok(())
+        })
+    }
+
+    /// Store a provider key (deduplicated by fingerprint). Returns display info only.
+    pub fn add_api_provider_key(
+        &self,
+        vault: &Vault,
+        provider_id: &str,
+        key: &SecretString,
+    ) -> CoreResult<ProviderKeyInfo> {
+        if key.is_empty() {
+            return Err(CoreError::Invalid("api key must not be empty".into()));
+        }
+        let fingerprint = hash_token(key.expose())[..16].to_string();
+        if let Some(existing) = self
+            .list_api_provider_keys(provider_id)?
+            .into_iter()
+            .find(|k| k.id.ends_with(&fingerprint))
+        {
+            return Ok(existing);
+        }
+        let id = format!("pk_{provider_id}_{fingerprint}");
+        let blob = vault.seal(&id, SecretKind::ApiProviderKey, key)?;
+        let hint = key.hint();
+        let now = Utc::now();
+        let position: i64 = self.with(|c| {
+            c.query_row(
+                "SELECT COALESCE(MAX(position)+1, 0) FROM api_provider_keys WHERE provider_id=?1",
+                params![provider_id],
+                |r| r.get(0),
+            )
+        })?;
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO api_provider_keys(id, provider_id, key_ct, key_hint, fingerprint, position, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![id, provider_id, blob, hint, fingerprint, position, ts(now)],
+            )
+        })?;
+        Ok(ProviderKeyInfo {
+            id,
+            provider_id: provider_id.to_string(),
+            hint,
+            position,
+            created_at: now,
+        })
+    }
+
+    pub fn list_api_provider_keys(&self, provider_id: &str) -> CoreResult<Vec<ProviderKeyInfo>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id, provider_id, key_hint, position, created_at FROM api_provider_keys
+                 WHERE provider_id=?1 ORDER BY position",
+            )?;
+            let it = st.query_map(params![provider_id], |r| {
+                Ok(ProviderKeyInfo {
+                    id: r.get(0)?,
+                    provider_id: r.get(1)?,
+                    hint: r.get(2)?,
+                    position: r.get(3)?,
+                    created_at: parse_ts(&r.get::<_, String>(4)?).unwrap_or_else(Utc::now),
+                })
+            })?;
+            it.collect()
+        })
+    }
+
+    /// Decrypt every key of a provider, in position order. Executors only.
+    pub fn api_provider_key_secrets(
+        &self,
+        vault: &Vault,
+        provider_id: &str,
+    ) -> CoreResult<Vec<(String, SecretString)>> {
+        let rows: Vec<(String, Vec<u8>)> = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id, key_ct FROM api_provider_keys WHERE provider_id=?1 ORDER BY position",
+            )?;
+            let it = st.query_map(params![provider_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect()
+        })?;
+        rows.into_iter()
+            .map(|(id, blob)| {
+                let s = vault.open(&id, SecretKind::ApiProviderKey, &blob)?;
+                Ok((id, s))
+            })
+            .collect()
+    }
+
+    pub fn delete_api_provider_key(&self, key_id: &str) -> CoreResult<bool> {
+        Ok(self
+            .with(|c| c.execute("DELETE FROM api_provider_keys WHERE id=?1", params![key_id]))?
+            > 0)
+    }
+
+    // ------------------------------------------------------------ model routes
+
+    pub fn save_model_route(&self, route: &ModelRoute) -> CoreResult<()> {
+        let json = serde_json::to_string(route)?;
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO model_routes(model, route_json, updated_at) VALUES (?1,?2,?3)
+                 ON CONFLICT(model) DO UPDATE SET route_json=excluded.route_json, updated_at=excluded.updated_at",
+                params![route.model, json, ts(Utc::now())],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn delete_model_route(&self, model: &str) -> CoreResult<bool> {
+        Ok(
+            self.with(|c| c.execute("DELETE FROM model_routes WHERE model=?1", params![model]))?
+                > 0,
+        )
+    }
+
+    pub fn list_model_routes(&self) -> CoreResult<Vec<ModelRoute>> {
+        let rows: Vec<String> = self.with(|c| {
+            let mut st = c.prepare("SELECT route_json FROM model_routes ORDER BY model")?;
+            let it = st.query_map([], |r| r.get(0))?;
+            it.collect()
+        })?;
+        rows.iter().map(|j| Ok(serde_json::from_str(j)?)).collect()
+    }
+
+    // ------------------------------------------------------------ quota buckets
+
+    pub fn save_buckets(&self, account_id: &str, buckets: &[QuotaBucket]) -> CoreResult<()> {
+        let now = ts(Utc::now());
+        self.tx(|t| {
+            t.execute("DELETE FROM quota_buckets WHERE account_id=?1", params![account_id])?;
+            for b in buckets {
+                t.execute(
+                    "INSERT INTO quota_buckets(account_id, bucket_key, used_pct, resets_at, allowance_of_weekly,
+                       independent, eligible, ineligible_reason, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        account_id,
+                        b.key.to_string(),
+                        b.used_pct,
+                        b.resets_at.map(ts),
+                        b.allowance_of_weekly,
+                        b.independent,
+                        b.eligible,
+                        b.ineligible_reason,
+                        now
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn load_buckets(&self, account_id: &str) -> CoreResult<Vec<QuotaBucket>> {
+        let rows: Vec<BucketRow> = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT bucket_key, used_pct, resets_at, allowance_of_weekly, independent, eligible, ineligible_reason
+                 FROM quota_buckets WHERE account_id=?1 ORDER BY bucket_key",
+            )?;
+            let it = st.query_map(params![account_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            })?;
+            it.collect()
+        })?;
+        rows.into_iter()
+            .map(|(k, used, resets, allow, indep, elig, reason)| {
+                Ok(QuotaBucket {
+                    key: k.parse::<BucketKey>()?,
+                    used_pct: used,
+                    resets_at: parse_opt(resets),
+                    allowance_of_weekly: allow,
+                    independent: indep,
+                    eligible: elig,
+                    ineligible_reason: reason,
+                })
+            })
+            .collect()
+    }
+
+    // ------------------------------------------------------------ banked grants
+
+    /// Replace the full grant set reported for an account.
+    pub fn save_grants(&self, account_id: &str, grants: &[BankedGrant]) -> CoreResult<()> {
+        let now = ts(Utc::now());
+        let encoded: Vec<(String, String, String)> = grants
+            .iter()
+            .map(|g| {
+                Ok((
+                    g.id.clone(),
+                    g.provider.as_str().to_string(),
+                    serde_json::to_string(g)?,
+                ))
+            })
+            .collect::<CoreResult<_>>()?;
+        self.tx(|t| {
+            t.execute("DELETE FROM banked_grants WHERE account_id=?1", params![account_id])?;
+            for (id, provider, json) in &encoded {
+                t.execute(
+                    "INSERT OR REPLACE INTO banked_grants(id, account_id, provider, grant_json, updated_at) VALUES (?1,?2,?3,?4,?5)",
+                    params![id, account_id, provider, json, now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn list_grants(&self) -> CoreResult<Vec<BankedGrant>> {
+        let rows: Vec<String> = self.with(|c| {
+            let mut st =
+                c.prepare("SELECT grant_json FROM banked_grants ORDER BY account_id, id")?;
+            let it = st.query_map([], |r| r.get(0))?;
+            it.collect()
+        })?;
+        rows.iter().map(|j| Ok(serde_json::from_str(j)?)).collect()
+    }
+
+    pub fn get_grant(&self, id: &str) -> CoreResult<Option<BankedGrant>> {
+        let row: Option<String> = self.with(|c| {
+            c.query_row(
+                "SELECT grant_json FROM banked_grants WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+        })?;
+        row.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
+    }
+
+    // ------------------------------------------------------------ usage rollups
+
+    pub fn record_usage(&self, rec: &UsageRecord) -> CoreResult<()> {
+        let hour = ts(rec.hour());
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO usage_rollups(hour, model, target, requests, input_tokens, output_tokens, reasoning_tokens,
+                   cache_read_tokens, cache_write_tokens, api_equiv_usd, actual_api_usd, bucket_delta_pct)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                 ON CONFLICT(hour, model, target) DO UPDATE SET
+                   requests=requests+excluded.requests,
+                   input_tokens=input_tokens+excluded.input_tokens,
+                   output_tokens=output_tokens+excluded.output_tokens,
+                   reasoning_tokens=reasoning_tokens+excluded.reasoning_tokens,
+                   cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,
+                   cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,
+                   api_equiv_usd=api_equiv_usd+excluded.api_equiv_usd,
+                   actual_api_usd=actual_api_usd+excluded.actual_api_usd,
+                   bucket_delta_pct=bucket_delta_pct+excluded.bucket_delta_pct",
+                params![
+                    hour,
+                    rec.model,
+                    rec.target,
+                    rec.requests as i64,
+                    rec.input_tokens as i64,
+                    rec.output_tokens as i64,
+                    rec.reasoning_tokens as i64,
+                    rec.cache_read_tokens as i64,
+                    rec.cache_write_tokens as i64,
+                    rec.api_equiv_usd,
+                    rec.actual_api_usd,
+                    rec.bucket_delta_pct
+                ],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn usage_since(&self, since: DateTime<Utc>) -> CoreResult<Vec<UsageRollup>> {
+        let since_hour = ts(crate::usage::floor_hour(since));
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT hour, model, target, requests, input_tokens, output_tokens, reasoning_tokens,
+                   cache_read_tokens, cache_write_tokens, api_equiv_usd, actual_api_usd, bucket_delta_pct
+                 FROM usage_rollups WHERE hour >= ?1 ORDER BY hour, model, target",
+            )?;
+            let it = st.query_map(params![since_hour], |r| {
+                Ok(UsageRollup {
+                    hour: parse_ts(&r.get::<_, String>(0)?).unwrap_or_else(Utc::now),
+                    model: r.get(1)?,
+                    target: r.get(2)?,
+                    requests: r.get::<_, i64>(3)? as u64,
+                    input_tokens: r.get::<_, i64>(4)? as u64,
+                    output_tokens: r.get::<_, i64>(5)? as u64,
+                    reasoning_tokens: r.get::<_, i64>(6)? as u64,
+                    cache_read_tokens: r.get::<_, i64>(7)? as u64,
+                    cache_write_tokens: r.get::<_, i64>(8)? as u64,
+                    api_equiv_usd: r.get(9)?,
+                    actual_api_usd: r.get(10)?,
+                    bucket_delta_pct: r.get(11)?,
+                })
+            })?;
+            it.collect()
+        })
+    }
+
+    /// Paid API spend for a target since `since` (spend-cap enforcement).
+    pub fn api_spend_since(&self, target: &str, since: DateTime<Utc>) -> CoreResult<f64> {
+        let since_hour = ts(crate::usage::floor_hour(since));
+        self.with(|c| {
+            c.query_row(
+                "SELECT COALESCE(SUM(actual_api_usd), 0) FROM usage_rollups WHERE target=?1 AND hour >= ?2",
+                params![target, since_hour],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    // ------------------------------------------------------------ thought signatures
+
+    pub fn put_signature(&self, family: &str, key: &str, signature: &str) -> CoreResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO thought_signatures(family, sig_key, signature, created_at) VALUES (?1,?2,?3,?4)",
+                params![family, key, signature, ts(Utc::now())],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn get_signature(&self, family: &str, key: &str) -> CoreResult<Option<String>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT signature FROM thought_signatures WHERE family=?1 AND sig_key=?2",
+                params![family, key],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    pub fn prune_signatures(&self, older_than: DateTime<Utc>) -> CoreResult<usize> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM thought_signatures WHERE created_at < ?1",
+                params![ts(older_than)],
+            )
+        })
+    }
+
+    // ------------------------------------------------------------ redemptions
+
+    /// Find the open (pending/in-flight/ambiguous) redemption for a grant, if any.
+    pub fn open_redemption_for_grant(
+        &self,
+        grant_id: &str,
+    ) -> CoreResult<Option<RedemptionRecord>> {
+        Ok(self
+            .list_redemptions_where(
+                "grant_id=?1 AND status IN ('pending','in_flight','ambiguous')",
+                grant_id,
+                1,
+            )?
+            .into_iter()
+            .next())
+    }
+
+    pub fn get_redemption(&self, request_id: &str) -> CoreResult<Option<RedemptionRecord>> {
+        Ok(self
+            .list_redemptions_where("request_id=?1", request_id, 1)?
+            .into_iter()
+            .next())
+    }
+
+    /// Persist a pending redemption *before* calling the provider.
+    ///
+    /// Prefer [`Database::claim_redemption`], which also enforces the
+    /// one-open-row-per-grant and never-resend-a-redeemed-scope invariants
+    /// atomically.
+    pub fn insert_redemption(
+        &self,
+        request_id: &str,
+        grant_id: &str,
+        account_id: &str,
+        trigger: &str,
+    ) -> CoreResult<RedemptionRecord> {
+        let now = ts(Utc::now());
+        self.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO redemptions(request_id, grant_id, account_id, status, trigger, created_at, updated_at)
+                 VALUES (?1,?2,?3,'pending',?4,?5,?5)",
+                params![request_id, grant_id, account_id, trigger, now],
+            )
+        })?;
+        self.get_redemption(request_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("redemption {request_id}")))
+    }
+
+    /// Atomically claim a redemption attempt for `grant_id` at `resets_left`.
+    ///
+    /// In one transaction:
+    /// 1. a redeemed row in the scope `rdm_{grant}_{resets_left}` wins
+    ///    (`AlreadyRedeemed`, nothing is sent again);
+    /// 2. an existing open row for the grant is reused (`Open`);
+    /// 3. otherwise a pending row is inserted with the deterministic request id
+    ///    `rdm_{grant}_{resets_left}` (suffixed `_r{n}` after `n` rejected
+    ///    attempts in that scope, so a rejected id is never replayed).
+    ///
+    /// The partial unique index on open rows makes a racing second insert fail
+    /// instead of creating a duplicate.
+    pub fn claim_redemption(
+        &self,
+        grant_id: &str,
+        resets_left: u32,
+        account_id: &str,
+        trigger: &str,
+    ) -> CoreResult<RedemptionClaim> {
+        let scope = redemption_scope(grant_id, resets_left);
+        let like = format!("{}\\_r%", escape_like(&scope));
+        let now = ts(Utc::now());
+        let (kind, request_id) = self.tx(|t| {
+            let redeemed: Option<String> = t
+                .query_row(
+                    "SELECT request_id FROM redemptions WHERE grant_id=?1 AND status='redeemed'
+                     AND (request_id=?2 OR request_id LIKE ?3 ESCAPE '\\')
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![grant_id, scope, like],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = redeemed {
+                return Ok((2u8, id));
+            }
+            let open: Option<String> = t
+                .query_row(
+                    "SELECT request_id FROM redemptions WHERE grant_id=?1
+                     AND status IN ('pending','in_flight','ambiguous') LIMIT 1",
+                    params![grant_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = open {
+                return Ok((1u8, id));
+            }
+            let rejected: i64 = t.query_row(
+                "SELECT COUNT(*) FROM redemptions WHERE grant_id=?1
+                 AND (request_id=?2 OR request_id LIKE ?3 ESCAPE '\\')",
+                params![grant_id, scope, like],
+                |r| r.get(0),
+            )?;
+            let request_id = if rejected == 0 {
+                scope.clone()
+            } else {
+                format!("{scope}_r{rejected}")
+            };
+            t.execute(
+                "INSERT INTO redemptions(request_id, grant_id, account_id, status, trigger, created_at, updated_at)
+                 VALUES (?1,?2,?3,'pending',?4,?5,?5)",
+                params![request_id, grant_id, account_id, trigger, now],
+            )?;
+            Ok((0u8, request_id))
+        })?;
+        let rec = self
+            .get_redemption(&request_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("redemption {request_id}")))?;
+        Ok(match kind {
+            0 => RedemptionClaim::New(rec),
+            1 => RedemptionClaim::Open(rec),
+            _ => RedemptionClaim::AlreadyRedeemed(rec),
+        })
+    }
+
+    /// Update a redemption's status. A `redeemed` row is final and is never
+    /// overwritten. Returns whether a row changed.
+    pub fn update_redemption(
+        &self,
+        request_id: &str,
+        status: RedemptionStatus,
+        detail: &str,
+    ) -> CoreResult<bool> {
+        let bump = if status == RedemptionStatus::InFlight {
+            1
+        } else {
+            0
+        };
+        let n = self.with(|c| {
+            c.execute(
+                "UPDATE redemptions SET status=?2, detail=?3, attempts=attempts+?5, updated_at=?4
+                 WHERE request_id=?1 AND status != 'redeemed'",
+                params![request_id, status.as_str(), detail, ts(Utc::now()), bump],
+            )
+        })?;
+        Ok(n > 0)
+    }
+
+    pub fn list_redemptions(&self, limit: usize) -> CoreResult<Vec<RedemptionRecord>> {
+        self.list_redemptions_where("1=1 OR ?1=''", "", limit)
+    }
+
+    fn list_redemptions_where(
+        &self,
+        clause: &str,
+        arg: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<RedemptionRecord>> {
+        let sql = format!(
+            "SELECT request_id, grant_id, account_id, status, detail, attempts, trigger, created_at, updated_at
+             FROM redemptions WHERE {clause} ORDER BY created_at DESC LIMIT {limit}"
+        );
+        self.with(|c| {
+            let mut st = c.prepare(&sql)?;
+            let it = st.query_map(params![arg], |r| {
+                Ok(RedemptionRecord {
+                    request_id: r.get(0)?,
+                    grant_id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    status: RedemptionStatus::parse(&r.get::<_, String>(3)?),
+                    detail: r.get(4)?,
+                    attempts: r.get(5)?,
+                    trigger: r.get(6)?,
+                    created_at: parse_ts(&r.get::<_, String>(7)?).unwrap_or_else(Utc::now),
+                    updated_at: parse_ts(&r.get::<_, String>(8)?).unwrap_or_else(Utc::now),
+                })
+            })?;
+            it.collect()
+        })
+    }
+
+    // ------------------------------------------------------------ data-plane api keys
+
+    /// Create a data-plane key. The plaintext is returned exactly once.
+    pub fn create_api_key(&self, req: &NewApiKey) -> CoreResult<(ApiKeyRecord, SecretString)> {
+        let token = generate_token("pr-");
+        let id = new_id("key");
+        let now = Utc::now();
+        let rec = ApiKeyRecord {
+            id: id.clone(),
+            name: req.name.clone(),
+            key_hint: token.hint(),
+            allowed_models: req.allowed_models.clone(),
+            rate_limit_rpm: req.rate_limit_rpm,
+            monthly_cap_usd: req.monthly_cap_usd,
+            spent_month: month_key(now),
+            spent_usd: 0.0,
+            expires_at: req.expires_at,
+            created_at: now,
+        };
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO api_keys(id, name, key_hash, key_hint, allowed_models, rate_limit_rpm, monthly_cap_usd,
+                   spent_month, spent_usd, expires_at, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10)",
+                params![
+                    id,
+                    rec.name,
+                    hash_token(token.expose()),
+                    rec.key_hint,
+                    serde_json::to_string(&rec.allowed_models).unwrap_or_else(|_| "[]".into()),
+                    rec.rate_limit_rpm,
+                    rec.monthly_cap_usd,
+                    rec.spent_month,
+                    rec.expires_at.map(ts),
+                    ts(now)
+                ],
+            )
+        })?;
+        Ok((rec, token))
+    }
+
+    fn map_api_key(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyRecord> {
+        let models: String = r.get(3)?;
+        Ok(ApiKeyRecord {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            key_hint: r.get(2)?,
+            allowed_models: serde_json::from_str(&models).unwrap_or_default(),
+            rate_limit_rpm: r.get(4)?,
+            monthly_cap_usd: r.get(5)?,
+            spent_month: r.get(6)?,
+            spent_usd: r.get(7)?,
+            expires_at: parse_opt(r.get(8)?),
+            created_at: parse_ts(&r.get::<_, String>(9)?).unwrap_or_else(Utc::now),
+        })
+    }
+
+    const API_KEY_COLS: &'static str = "id, name, key_hint, allowed_models, rate_limit_rpm, monthly_cap_usd, spent_month, spent_usd, expires_at, created_at";
+
+    pub fn verify_api_key(&self, presented: &str) -> CoreResult<Option<ApiKeyRecord>> {
+        let h = hash_token(presented);
+        self.with(|c| {
+            c.query_row(
+                &format!(
+                    "SELECT {} FROM api_keys WHERE key_hash=?1",
+                    Self::API_KEY_COLS
+                ),
+                params![h],
+                Self::map_api_key,
+            )
+            .optional()
+        })
+    }
+
+    pub fn list_api_keys(&self) -> CoreResult<Vec<ApiKeyRecord>> {
+        self.with(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT {} FROM api_keys ORDER BY created_at",
+                Self::API_KEY_COLS
+            ))?;
+            let it = st.query_map([], Self::map_api_key)?;
+            it.collect()
+        })
+    }
+
+    pub fn delete_api_key(&self, id: &str) -> CoreResult<bool> {
+        Ok(self.with(|c| c.execute("DELETE FROM api_keys WHERE id=?1", params![id]))? > 0)
+    }
+
+    /// Add spend to a key's monthly counter (rolls over at month boundaries).
+    pub fn add_api_key_spend(&self, id: &str, usd: f64, now: DateTime<Utc>) -> CoreResult<()> {
+        let month = month_key(now);
+        self.with(|c| {
+            c.execute(
+                "UPDATE api_keys SET
+                   spent_usd = CASE WHEN spent_month=?2 THEN spent_usd + ?3 ELSE ?3 END,
+                   spent_month = ?2
+                 WHERE id=?1",
+                params![id, month, usd],
+            )
+        })?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ mcp tokens
+
+    pub fn create_mcp_token(
+        &self,
+        name: &str,
+        scope: McpScope,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> CoreResult<(McpTokenRecord, SecretString)> {
+        let token = generate_token("prm-");
+        let now = Utc::now();
+        let rec = McpTokenRecord {
+            id: new_id("mcp"),
+            name: name.to_string(),
+            token_hint: token.hint(),
+            scope,
+            expires_at,
+            created_at: now,
+        };
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO mcp_tokens(id, name, token_hash, token_hint, scope, expires_at, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    rec.id,
+                    rec.name,
+                    hash_token(token.expose()),
+                    rec.token_hint,
+                    scope.as_str(),
+                    expires_at.map(ts),
+                    ts(now)
+                ],
+            )
+        })?;
+        Ok((rec, token))
+    }
+
+    fn map_mcp(r: &rusqlite::Row<'_>) -> rusqlite::Result<(McpTokenRecord, String)> {
+        Ok((
+            McpTokenRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                token_hint: r.get(2)?,
+                scope: McpScope::ReadOnly,
+                expires_at: parse_opt(r.get(4)?),
+                created_at: parse_ts(&r.get::<_, String>(5)?).unwrap_or_else(Utc::now),
+            },
+            r.get(3)?,
+        ))
+    }
+
+    pub fn verify_mcp_token(&self, presented: &str) -> CoreResult<Option<McpTokenRecord>> {
+        let h = hash_token(presented);
+        let row = self.with(|c| {
+            c.query_row(
+                "SELECT id, name, token_hint, scope, expires_at, created_at FROM mcp_tokens WHERE token_hash=?1",
+                params![h],
+                Self::map_mcp,
+            )
+            .optional()
+        })?;
+        row.map(|(mut rec, scope)| {
+            rec.scope = McpScope::parse(&scope)?;
+            Ok(rec)
+        })
+        .transpose()
+    }
+
+    pub fn list_mcp_tokens(&self) -> CoreResult<Vec<McpTokenRecord>> {
+        let rows = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id, name, token_hint, scope, expires_at, created_at FROM mcp_tokens ORDER BY created_at",
+            )?;
+            let it = st.query_map([], Self::map_mcp)?;
+            it.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        rows.into_iter()
+            .map(|(mut rec, scope)| {
+                rec.scope = McpScope::parse(&scope)?;
+                Ok(rec)
+            })
+            .collect()
+    }
+
+    pub fn delete_mcp_token(&self, id: &str) -> CoreResult<bool> {
+        Ok(self.with(|c| c.execute("DELETE FROM mcp_tokens WHERE id=?1", params![id]))? > 0)
+    }
+
+    // ------------------------------------------------------------ portal auth
+
+    pub fn set_portal_password_hash(&self, hash: Option<&str>) -> CoreResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO portal_auth(id, password_hash, updated_at) VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET password_hash=excluded.password_hash, updated_at=excluded.updated_at",
+                params![hash, ts(Utc::now())],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn portal_password_hash(&self) -> CoreResult<Option<String>> {
+        Ok(self
+            .with(|c| {
+                c.query_row(
+                    "SELECT password_hash FROM portal_auth WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+            })?
+            .flatten())
+    }
+
+    /// Current portal session epoch (embedded in every session token).
+    pub fn portal_session_epoch(&self) -> CoreResult<i64> {
+        Ok(self
+            .with(|c| {
+                c.query_row(
+                    "SELECT session_epoch FROM portal_auth WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+            })?
+            .unwrap_or(0))
+    }
+
+    /// Invalidate every outstanding portal session. Returns the new epoch.
+    pub fn bump_portal_session_epoch(&self) -> CoreResult<i64> {
+        self.tx(|t| {
+            t.execute(
+                "INSERT INTO portal_auth(id, session_epoch, updated_at) VALUES (1, 1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET session_epoch=session_epoch+1, updated_at=excluded.updated_at",
+                params![ts(Utc::now())],
+            )?;
+            t.query_row(
+                "SELECT session_epoch FROM portal_auth WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// Signing secret for portal session cookies (created on first use, sealed in the vault).
+    pub fn portal_session_secret(&self, vault: &Vault) -> CoreResult<SecretString> {
+        let existing: Option<Vec<u8>> = self
+            .with(|c| {
+                c.query_row(
+                    "SELECT session_secret_ct FROM portal_auth WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+            })?
+            .flatten();
+        if let Some(blob) = existing {
+            return vault.open("portal", SecretKind::PortalSessionSecret, &blob);
+        }
+        let secret = generate_token("");
+        let blob = vault.seal("portal", SecretKind::PortalSessionSecret, &secret)?;
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO portal_auth(id, session_secret_ct, updated_at) VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET session_secret_ct=excluded.session_secret_ct, updated_at=excluded.updated_at",
+                params![blob, ts(Utc::now())],
+            )
+        })?;
+        Ok(secret)
+    }
+
+    // ------------------------------------------------------------ reset policies (audit mirror)
+
+    pub fn set_reset_policy(&self, scope: &str, mode: &str) -> CoreResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO reset_policies(scope, mode, updated_at) VALUES (?1,?2,?3)
+                 ON CONFLICT(scope) DO UPDATE SET mode=excluded.mode, updated_at=excluded.updated_at",
+                params![scope, mode, ts(Utc::now())],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn list_reset_policies(&self) -> CoreResult<Vec<(String, String)>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT scope, mode FROM reset_policies ORDER BY scope")?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect()
+        })
+    }
+
+    // ------------------------------------------------------------ error events
+
+    pub fn record_error(&self, e: &ErrorEvent) -> CoreResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO error_events(ts, provenance, model, target, status, kind, message) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    ts(e.ts),
+                    e.provenance.as_str(),
+                    e.model,
+                    e.target,
+                    e.status.map(i64::from),
+                    e.kind,
+                    e.message
+                ],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn recent_errors(&self, limit: usize) -> CoreResult<Vec<ErrorEvent>> {
+        self.with(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT ts, provenance, model, target, status, kind, message FROM error_events ORDER BY id DESC LIMIT {limit}"
+            ))?;
+            let it = st.query_map([], |r| {
+                Ok(ErrorEvent {
+                    ts: parse_ts(&r.get::<_, String>(0)?).unwrap_or_else(Utc::now),
+                    provenance: ErrorProvenance::parse(&r.get::<_, String>(1)?),
+                    model: r.get(2)?,
+                    target: r.get(3)?,
+                    status: r.get::<_, Option<i64>>(4)?.map(|s| s as u16),
+                    kind: r.get(5)?,
+                    message: r.get(6)?,
+                })
+            })?;
+            it.collect()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grants::{GrantClears, GrantScope};
+    use crate::quota::BucketKind;
+    use crate::vault::MasterKey;
+
+    fn setup() -> (Database, Vault) {
+        (
+            Database::open_in_memory().unwrap(),
+            Vault::new(MasterKey::generate()),
+        )
+    }
+
+    #[test]
+    fn account_credentials_are_sealed_and_not_exposed() {
+        let (db, v) = setup();
+        db.upsert_account("a1", SubscriptionProvider::ClaudeCode, "work", "pending")
+            .unwrap();
+        db.set_account_credential(&v, "a1", &"refresh-token-xyz".into(), None)
+            .unwrap();
+        let rec = db.get_account("a1").unwrap().unwrap();
+        assert!(rec.has_credential);
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(!json.contains("refresh-token-xyz"));
+        // the raw column is ciphertext
+        let raw: Vec<u8> = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT credential_ct FROM accounts WHERE id='a1'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("refresh-token"));
+        assert_eq!(
+            db.account_credential_secret(&v, "a1")
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "refresh-token-xyz"
+        );
+        assert!(db.delete_account("a1").unwrap());
+        assert!(db.account_credential_secret(&v, "a1").unwrap().is_none());
+    }
+
+    #[test]
+    fn provider_keys_dedupe_and_decrypt() {
+        let (db, v) = setup();
+        let k1 = db
+            .add_api_provider_key(&v, "p", &"sk-aaaaaaaaaaaa1111".into())
+            .unwrap();
+        let k1b = db
+            .add_api_provider_key(&v, "p", &"sk-aaaaaaaaaaaa1111".into())
+            .unwrap();
+        assert_eq!(k1.id, k1b.id);
+        db.add_api_provider_key(&v, "p", &"sk-bbbbbbbbbbbb2222".into())
+            .unwrap();
+        let infos = db.list_api_provider_keys("p").unwrap();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].hint, "••••1111");
+        let secrets = db.api_provider_key_secrets(&v, "p").unwrap();
+        assert_eq!(secrets[1].1.expose(), "sk-bbbbbbbbbbbb2222");
+    }
+
+    #[test]
+    fn redemption_ledger_is_idempotent() {
+        let (db, _) = setup();
+        let r1 = db.insert_redemption("req-1", "g1", "a1", "auto").unwrap();
+        let r2 = db.insert_redemption("req-1", "g1", "a1", "auto").unwrap();
+        assert_eq!(r1.created_at, r2.created_at);
+        assert_eq!(
+            db.open_redemption_for_grant("g1")
+                .unwrap()
+                .unwrap()
+                .request_id,
+            "req-1"
+        );
+        db.update_redemption("req-1", RedemptionStatus::InFlight, "")
+            .unwrap();
+        db.update_redemption("req-1", RedemptionStatus::Ambiguous, "timeout")
+            .unwrap();
+        assert_eq!(
+            db.open_redemption_for_grant("g1")
+                .unwrap()
+                .unwrap()
+                .attempts,
+            1
+        );
+        assert!(
+            db.update_redemption("req-1", RedemptionStatus::Redeemed, "ok")
+                .unwrap()
+        );
+        // A redeemed row is final.
+        assert!(
+            !db.update_redemption("req-1", RedemptionStatus::Rejected, "late")
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_redemption("req-1").unwrap().unwrap().status,
+            RedemptionStatus::Redeemed
+        );
+        assert!(db.open_redemption_for_grant("g1").unwrap().is_none());
+        assert_eq!(db.list_redemptions(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn claim_is_deterministic_single_open_and_never_resends_redeemed() {
+        let (db, _) = setup();
+        let c1 = db.claim_redemption("g1", 2, "a1", "auto").unwrap();
+        assert!(matches!(c1, RedemptionClaim::New(_)));
+        assert_eq!(c1.record().request_id, "rdm_g1_2");
+        // A second claim reuses the open row.
+        let c2 = db.claim_redemption("g1", 2, "a1", "manual").unwrap();
+        assert!(matches!(c2, RedemptionClaim::Open(_)));
+        assert_eq!(c2.record().request_id, "rdm_g1_2");
+        // The partial unique index refuses a second open row for the grant.
+        assert!(db.insert_redemption("other", "g1", "a1", "x").is_err());
+        // Rejected -> next attempt gets a fresh deterministic id.
+        db.update_redemption("rdm_g1_2", RedemptionStatus::Rejected, "not_limited")
+            .unwrap();
+        let c3 = db.claim_redemption("g1", 2, "a1", "auto").unwrap();
+        assert_eq!(c3.record().request_id, "rdm_g1_2_r1");
+        db.update_redemption("rdm_g1_2_r1", RedemptionStatus::Redeemed, "reset")
+            .unwrap();
+        let c4 = db.claim_redemption("g1", 2, "a1", "auto").unwrap();
+        assert!(matches!(c4, RedemptionClaim::AlreadyRedeemed(_)));
+        // Scope `rdm_g1_2` must not be confused with `rdm_g1_20`.
+        let c5 = db.claim_redemption("g1", 20, "a1", "auto").unwrap();
+        assert!(matches!(c5, RedemptionClaim::New(_)));
+        assert_eq!(c5.record().request_id, "rdm_g1_20");
+    }
+
+    #[test]
+    fn concurrent_claims_produce_one_open_row() {
+        let (db, _) = setup();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                std::thread::spawn(move || db.claim_redemption("gx", 1, "a1", "auto").unwrap())
+            })
+            .collect();
+        let claims: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let new = claims
+            .iter()
+            .filter(|c| matches!(c, RedemptionClaim::New(_)))
+            .count();
+        assert_eq!(new, 1);
+        assert!(claims.iter().all(|c| c.record().request_id == "rdm_gx_1"));
+        assert_eq!(db.list_redemptions(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn portal_epoch_and_account_meta() {
+        let (db, _) = setup();
+        assert_eq!(db.portal_session_epoch().unwrap(), 0);
+        assert_eq!(db.bump_portal_session_epoch().unwrap(), 1);
+        assert_eq!(db.bump_portal_session_epoch().unwrap(), 2);
+        assert_eq!(db.portal_session_epoch().unwrap(), 2);
+        db.set_account_meta("a1", "org", "o-1").unwrap();
+        db.set_account_meta("a1", "org", "o-2").unwrap();
+        assert_eq!(
+            db.account_meta("a1", "org").unwrap().as_deref(),
+            Some("o-2")
+        );
+        assert_eq!(db.account_meta("a1", "nope").unwrap(), None);
+    }
+
+    #[test]
+    fn api_keys_and_mcp_tokens_hash_only() {
+        let (db, _) = setup();
+        let (rec, plain) = db
+            .create_api_key(&NewApiKey {
+                name: "ci".into(),
+                allowed_models: vec!["m1".into()],
+                monthly_cap_usd: Some(1.0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(plain.expose().starts_with("pr-"));
+        let found = db.verify_api_key(plain.expose()).unwrap().unwrap();
+        assert_eq!(found.id, rec.id);
+        assert!(found.allows_model("m1") && !found.allows_model("m2"));
+        assert!(db.verify_api_key("pr-wrong").unwrap().is_none());
+        let now = Utc::now();
+        db.add_api_key_spend(&rec.id, 1.5, now).unwrap();
+        assert!(
+            db.verify_api_key(plain.expose())
+                .unwrap()
+                .unwrap()
+                .over_cap(now)
+        );
+        let dump = serde_json::to_string(&db.list_api_keys().unwrap()).unwrap();
+        assert!(!dump.contains(plain.expose()));
+
+        let (t, tok) = db.create_mcp_token("agent", McpScope::Admin, None).unwrap();
+        assert_eq!(
+            db.verify_mcp_token(tok.expose()).unwrap().unwrap().scope,
+            McpScope::Admin
+        );
+        assert!(db.delete_mcp_token(&t.id).unwrap());
+        assert!(db.verify_mcp_token(tok.expose()).unwrap().is_none());
+    }
+
+    #[test]
+    fn buckets_grants_usage_errors_roundtrip() {
+        let (db, v) = setup();
+        let mut b = QuotaBucket::new(
+            BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+            42.0,
+            Some(Utc::now()),
+        );
+        b.allowance_of_weekly = Some(0.3);
+        db.save_buckets("a", &[b.clone()]).unwrap();
+        let back = db.load_buckets("a").unwrap();
+        assert_eq!(back[0].key, b.key);
+        assert_eq!(back[0].allowance_of_weekly, Some(0.3));
+
+        let g = BankedGrant {
+            id: "g1".into(),
+            account_id: "a".into(),
+            provider: SubscriptionProvider::Codex,
+            label: "credit".into(),
+            scope: GrantScope::AllModels,
+            clears: vec![GrantClears::SevenDay],
+            gives_back_weekly: false,
+            restarts_week: true,
+            requires_limit: true,
+            starts_at: None,
+            expires_at: None,
+            cooldown_until: None,
+            usable_now: true,
+            paused: false,
+            unavailable_reason: None,
+            resets_left: 1,
+        };
+        db.save_grants("a", std::slice::from_ref(&g)).unwrap();
+        assert_eq!(db.get_grant("g1").unwrap().unwrap(), g);
+
+        let now = Utc::now();
+        let rec = UsageRecord {
+            ts: now,
+            model: "m".into(),
+            target: "api:p".into(),
+            requests: 1,
+            input_tokens: 100,
+            output_tokens: 10,
+            reasoning_tokens: 0,
+            cache_read_tokens: 300,
+            cache_write_tokens: 0,
+            api_equiv_usd: 0.0,
+            actual_api_usd: 0.25,
+            bucket_delta_pct: 0.0,
+        };
+        db.record_usage(&rec).unwrap();
+        db.record_usage(&rec).unwrap();
+        let rows = db.usage_since(now - chrono::Duration::hours(1)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].requests, 2);
+        assert_eq!(rows[0].cache_read_tokens, 600);
+        assert!(
+            (db.api_spend_since("api:p", now - chrono::Duration::days(1))
+                .unwrap()
+                - 0.5)
+                .abs()
+                < 1e-9
+        );
+
+        db.record_error(&ErrorEvent {
+            ts: now,
+            provenance: ErrorProvenance::Upstream,
+            model: Some("m".into()),
+            target: Some("api:p".into()),
+            status: Some(529),
+            kind: "overloaded".into(),
+            message: "busy".into(),
+        })
+        .unwrap();
+        assert_eq!(db.recent_errors(5).unwrap()[0].status, Some(529));
+
+        db.set_portal_password_hash(Some("$argon2id$x")).unwrap();
+        assert_eq!(
+            db.portal_password_hash().unwrap().as_deref(),
+            Some("$argon2id$x")
+        );
+        let s1 = db.portal_session_secret(&v).unwrap();
+        let s2 = db.portal_session_secret(&v).unwrap();
+        assert_eq!(s1.expose(), s2.expose());
+        assert_eq!(
+            db.portal_password_hash().unwrap().as_deref(),
+            Some("$argon2id$x")
+        );
+    }
+}

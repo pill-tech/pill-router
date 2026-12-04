@@ -1,0 +1,586 @@
+import { useEffect, useState } from "react"
+import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@ui-sdk/react/dialog"
+import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
+import { Input } from "@ui-sdk/react/input"
+import { NumberInput, NumberInputControl, NumberInputGroup } from "@ui-sdk/react/number-input"
+import { PasswordInput, PasswordInputControl, PasswordInputToggle } from "@ui-sdk/react/password-input"
+import { Textarea } from "@ui-sdk/react/textarea"
+import { del, errorMessage, isDemo, patch, post, put } from "../api/client"
+import type { Account, ApiProvider, Dialect, Provider, ProviderBody, SigninComplete, SigninStart, SigninStartBody } from "../api/types"
+import { Icon } from "../components/Icon"
+import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk, run } from "../components/ui"
+import { PROVIDERS, ago, dialectName, httpOauthAllowed, providerName, skipReason, statusLabel, usd } from "../lib/format"
+import { invalidate, useNow, useResource } from "../lib/resource"
+import { navigate, useQuery } from "../lib/router"
+
+// ------------------------------------------------------------------ sign-in
+
+interface SigninSeed {
+  provider: Provider
+  label: string
+  /** Set when signing in again to an account that already exists. */
+  accountId?: string
+}
+
+export function signinBody(seed: { provider: Provider; label: string; accountId?: string }): SigninStartBody {
+  const body: SigninStartBody = { provider: seed.provider, label: seed.label.trim() }
+  if (seed.accountId) body.account_id = seed.accountId
+  return body
+}
+
+function SigninDialog({ seed, onClose }: { seed: SigninSeed | null; onClose: () => void }) {
+  const [provider, setProvider] = useState<Provider>("claude_code")
+  const [label, setLabel] = useState("")
+  const [flow, setFlow] = useState<SigninStart | null>(null)
+  const [input, setInput] = useState("")
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (seed) {
+      setProvider(seed.provider)
+      setLabel(seed.label)
+      setFlow(null)
+      setInput("")
+      setError(null)
+    }
+  }, [seed])
+
+  const device = flow?.kind === "device_code"
+
+  return (
+    <Dialog
+      open={seed !== null}
+      onOpenChange={(o) => {
+        if (!o) onClose()
+      }}
+    >
+      <DialogBackdrop />
+      <DialogContent>
+        <div className="dlg-head">
+          <div>
+            <DialogTitle>{flow ? `Sign in to ${providerName[flow.provider]}` : seed?.accountId ? `Sign in to ${seed.label}` : "Add account"}</DialogTitle>
+            {flow ? <DialogDescription>{flow.instructions}</DialogDescription> : null}
+          </div>
+        </div>
+
+        {!flow ? (
+          <form className="form" onSubmit={(e) => e.preventDefault()}>
+            {seed?.accountId ? null : (
+              <>
+                <div className="form" style={{ gap: 6 }}>
+                  <span className="lbl" id="prov-lbl">
+                    Provider
+                  </span>
+                  <Seg
+                    label="Provider"
+                    value={provider}
+                    onChange={setProvider}
+                    items={PROVIDERS.map((p) => ({ value: p, label: providerName[p] }))}
+                  />
+                </div>
+                <Field>
+                  <FieldLabel>Label</FieldLabel>
+                  <Input value={label} onValueChange={(v) => setLabel(v)} placeholder={`${providerName[provider]} #1…`} autoComplete="off" />
+                </Field>
+              </>
+            )}
+            {error ? (
+              <p className="inline-err" role="alert">
+                {error}
+              </p>
+            ) : null}
+            <div className="dlg-actions">
+              <Button
+                type="submit"
+                className="btn btn-inv"
+                onClick={async () => {
+                  setError(null)
+                  try {
+                    setFlow(await post<SigninStart>("/api/accounts/signin/start", signinBody({ provider, label, accountId: seed?.accountId })))
+                  } catch (e) {
+                    setError(errorMessage(e))
+                  }
+                }}
+              >
+                Continue
+              </Button>
+              <DialogClose className="btn btn-ghost">Cancel</DialogClose>
+            </div>
+          </form>
+        ) : (
+          <form className="form" onSubmit={(e) => e.preventDefault()}>
+            <div className="form" style={{ gap: 6 }}>
+              <span className="lbl">{device ? "Open this page" : "Sign-in link"}</span>
+              <div className="code">
+                <span>{flow.auth_url}</span>
+                <a className="btn btn-sm" href={flow.auth_url} target="_blank" rel="noreferrer noopener">
+                  <Icon name="external" size="sm" />
+                  Open
+                </a>
+                <CopyButton text={flow.auth_url} what="sign-in link" />
+              </div>
+            </div>
+            {flow.user_code ? (
+              <div className="form" style={{ gap: 6 }}>
+                <span className="lbl">Code</span>
+                <div className="code big">
+                  <span>{flow.user_code}</span>
+                  <CopyButton text={flow.user_code} what="code" />
+                </div>
+              </div>
+            ) : null}
+            {!device ? (
+              <Field>
+                <FieldLabel>Address or code you land on</FieldLabel>
+                <Input
+                  className="mono"
+                  value={input}
+                  onValueChange={(v) => setInput(v)}
+                  placeholder="https://…?code=…"
+                  data-agent-secret
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </Field>
+            ) : null}
+            {error ? (
+              <p className="inline-err" role="alert">
+                {error}
+              </p>
+            ) : null}
+            <div className="dlg-actions">
+              <Button
+                type="submit"
+                className="btn btn-inv"
+                disabled={!device && !input.trim()}
+                onClick={async () => {
+                  setError(null)
+                  try {
+                    const r = await post<SigninComplete>("/api/accounts/signin/complete", { flow_id: flow.flow_id, input: input.trim() })
+                    invalidate()
+                    const name = r.account?.label || r.result.account_id
+                    notifyOk(seed?.accountId ? `${name} signed in` : `${name} added`, r.result.probe_error ?? undefined)
+                    onClose()
+                  } catch (e) {
+                    setError(errorMessage(e))
+                  }
+                }}
+              >
+                {device ? "I've signed in" : "Finish"}
+              </Button>
+              <Button className="btn btn-ghost" onClick={() => setFlow(null)}>
+                Back
+              </Button>
+            </div>
+          </form>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+// ------------------------------------------------------------------ accounts
+
+function AccountRow({ a, now, onSignin }: { a: Account; now: number; onSignin: (a: Account) => void }) {
+  const status = statusLabel(a)
+  const critical = a.enabled && (a.needs_signin || a.validation_required)
+  const toggle = (body: Record<string, boolean>, ok: string) =>
+    run(async () => {
+      await patch(`/api/accounts/${encodeURIComponent(a.id)}`, body)
+      invalidate()
+    }, ok)
+  return (
+    <div className="row acct">
+      <div className="t">
+        <b>{a.label || a.id}</b>
+        <span className="sub">
+          {[a.plan_tier, a.last_checked_at ? `Checked ${ago(a.last_checked_at, now)}` : null].filter(Boolean).join(" · ")}
+        </span>
+      </div>
+      <div className="c2">
+        <span className={critical ? "tag tag-crit" : status === "Active" ? "tag tag-mu" : "tag tag-line"}>{status}</span>
+      </div>
+      <div className="c3 mode">
+        {httpOauthAllowed(a.provider) && a.http_oauth_supported ? (
+          <SwitchRow
+            label={`HTTP OAuth for ${a.label}`}
+            checked={a.http_oauth_enabled}
+            agentConfirm={`Switches ${a.label} between HTTP OAuth and ACP`}
+            onChange={(v) => toggle({ http_oauth_enabled: v }, v ? "HTTP OAuth on" : "Back to ACP")}
+          >
+            <span>{a.http_oauth_enabled ? "HTTP OAuth" : "ACP"}</span>
+          </SwitchRow>
+        ) : (
+          <span className="tag tag-mu">ACP only</span>
+        )}
+      </div>
+      <div className="acts">
+        {a.needs_signin ? (
+          <Button className="btn btn-sm btn-inv" onClick={() => onSignin(a)}>
+            Sign in
+          </Button>
+        ) : null}
+        <Button
+          className="btn btn-sm"
+          aria-label={`Check ${a.label}`}
+          onClick={() =>
+            run(async () => {
+              await post(`/api/accounts/${encodeURIComponent(a.id)}/health`)
+              invalidate()
+            }, `${a.label} checked`)
+          }
+        >
+          Check
+        </Button>
+        <SwitchRow label={`Enable ${a.label}`} checked={a.enabled} onChange={(v) => toggle({ enabled: v }, v ? `${a.label} enabled` : `${a.label} disabled`)}>
+          {a.enabled ? "On" : "Off"}
+        </SwitchRow>
+        <Confirm
+          trigger="Remove"
+          triggerClass="btn btn-sm btn-ghost"
+          title={`Remove ${a.label}?`}
+          description="Its tokens are wiped from the vault and it leaves every route."
+          confirmLabel="Remove"
+          onConfirm={async () => {
+            await del(`/api/accounts/${encodeURIComponent(a.id)}`)
+            invalidate()
+            notifyOk(`${a.label} removed`)
+          }}
+        />
+      </div>
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ API providers
+
+const DIALECTS: Dialect[] = ["openai_chat", "openai_responses", "anthropic_messages", "gemini_native"]
+
+function parseAliases(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of text.split("\n")) {
+    const [k, v] = line.split("=").map((s) => s.trim())
+    if (k && v) out[k] = v
+  }
+  return out
+}
+
+export const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
+export function providerSlug(s: string): string {
+  return s
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9_]+/g, "-")
+    .replace(/^[-_]+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/, "")
+}
+
+function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | null; open: boolean; onClose: () => void }) {
+  const [id, setId] = useState("")
+  const [name, setName] = useState("")
+  const [dialect, setDialect] = useState<Dialect>("openai_chat")
+  const [baseUrl, setBaseUrl] = useState("")
+  const [key, setKey] = useState("")
+  const [aliases, setAliases] = useState("")
+  const [daily, setDaily] = useState<number | null>(null)
+  const [monthly, setMonthly] = useState<number | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setId(editing?.id ?? "")
+    setName(editing?.name ?? "")
+    setDialect(editing?.dialect ?? "openai_chat")
+    setBaseUrl(editing?.base_url ?? "")
+    setKey("")
+    setAliases(
+      Object.entries(editing?.model_aliases ?? {})
+        .map(([k, v]) => `${k} = ${v}`)
+        .join("\n")
+    )
+    setDaily(editing?.daily_cap_usd ?? null)
+    setMonthly(editing?.monthly_cap_usd ?? null)
+    setError(null)
+  }, [open, editing])
+
+  const finalId = editing ? editing.id : id.trim() || providerSlug(name)
+  const idError = !editing && finalId && !PROVIDER_ID.test(finalId) ? "Lowercase letters, digits, - and _; up to 64, starting with a letter or digit" : null
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(o) => {
+        if (!o) onClose()
+      }}
+    >
+      <DialogBackdrop />
+      <DialogContent className="dlg-wide">
+        <div className="dlg-head">
+          <div>
+            <DialogTitle>{editing ? `Edit ${editing.name || editing.id}` : "Add API"}</DialogTitle>
+          </div>
+        </div>
+        <form className="form" onSubmit={(e) => e.preventDefault()}>
+          <div className="form-row">
+            <Field>
+              <FieldLabel>Name</FieldLabel>
+              <Input value={name} onValueChange={(v) => setName(v)} placeholder="Anthropic API…" autoComplete="off" />
+            </Field>
+            {editing ? (
+              <Field>
+                <FieldLabel>ID</FieldLabel>
+                <Input className="mono" value={editing.id} readOnly />
+              </Field>
+            ) : (
+              <Field invalid={!!idError}>
+                <FieldLabel>ID</FieldLabel>
+                <Input
+                  className="mono"
+                  value={id}
+                  onValueChange={(v) => setId(v.slice(0, 64))}
+                  maxLength={64}
+                  pattern="[a-z0-9][a-z0-9_\-]{0,63}"
+                  placeholder={`${providerSlug(name) || "anthropic-api"}…`}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                {idError ? <FieldDescription>{idError}</FieldDescription> : null}
+              </Field>
+            )}
+          </div>
+          <div className="form-row">
+            <Pick label="Dialect" showLabel value={dialect} items={DIALECTS.map((d) => ({ value: d, label: dialectName[d] }))} onChange={(v) => setDialect(v as Dialect)} />
+            <Field>
+              <FieldLabel>Base URL</FieldLabel>
+              <Input className="mono" type="url" value={baseUrl} onValueChange={(v) => setBaseUrl(v)} placeholder="https://api.openai.com/v1…" autoComplete="off" spellCheck={false} />
+            </Field>
+          </div>
+          <Field>
+            <FieldLabel>{editing ? "Add a key" : "API key"}</FieldLabel>
+            <PasswordInput value={key} onValueChange={(v) => setKey(v)} autoComplete="off">
+              <PasswordInputControl className="mono" placeholder={editing?.keys.length ? `Saved: ${editing.keys.map((k) => k.hint).join(", ")}` : ""} />
+              <PasswordInputToggle aria-label="Show key">Show</PasswordInputToggle>
+            </PasswordInput>
+          </Field>
+          <Field>
+            <FieldLabel>Model aliases</FieldLabel>
+            <Textarea value={aliases} onValueChange={(v: string) => setAliases(v)} placeholder="claude-opus-5-5 = anthropic/claude-opus-5.5…" spellCheck={false} />
+            <FieldDescription>One per line: route model = upstream model</FieldDescription>
+          </Field>
+          <div className="form-row">
+            <Field>
+              <FieldLabel>Daily cap, USD</FieldLabel>
+              <NumberInput value={daily} onValueChange={(v) => setDaily(v)} min={0} step={0.01}>
+                <NumberInputGroup>
+                  <NumberInputControl placeholder="No cap" />
+                </NumberInputGroup>
+              </NumberInput>
+            </Field>
+            <Field>
+              <FieldLabel>Monthly cap, USD</FieldLabel>
+              <NumberInput value={monthly} onValueChange={(v) => setMonthly(v)} min={0} step={0.01}>
+                <NumberInputGroup>
+                  <NumberInputControl placeholder="No cap" />
+                </NumberInputGroup>
+              </NumberInput>
+            </Field>
+          </div>
+          {error ? (
+            <p className="inline-err" role="alert">
+              {error}
+            </p>
+          ) : null}
+          <div className="dlg-actions">
+            <Button
+              type="submit"
+              className="btn btn-inv"
+              disabled={!finalId || !!idError || !baseUrl.trim() || (!editing && !key.trim())}
+              onClick={async () => {
+                setError(null)
+                // An emptied cap is sent as null so the router clears it.
+                const body: ProviderBody = {
+                  id: finalId,
+                  name: name.trim() || finalId,
+                  dialect,
+                  base_url: baseUrl.trim(),
+                  api_keys: key.trim() ? [key.trim()] : [],
+                  model_aliases: parseAliases(aliases),
+                  daily_cap_usd: daily ?? null,
+                  monthly_cap_usd: monthly ?? null,
+                }
+                try {
+                  if (editing) await put(`/api/providers/${encodeURIComponent(editing.id)}`, body)
+                  else await post("/api/providers", body)
+                  setKey("")
+                  invalidate()
+                  notifyOk(editing ? "API saved" : "API added")
+                  onClose()
+                } catch (e) {
+                  setError(errorMessage(e))
+                }
+              }}
+            >
+              {editing ? "Save" : "Add API"}
+            </Button>
+            <DialogClose className="btn btn-ghost">Cancel</DialogClose>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function breakerLabel(p: ApiProvider): { text: string; crit: boolean } {
+  const h = p.health
+  if (!p.enabled) return { text: "Disabled", crit: false }
+  if (!h) return { text: "—", crit: false }
+  if (h.breaker === "open") return { text: "Breaker open", crit: true }
+  if (h.breaker === "half_open") return { text: "Probing", crit: false }
+  if (h.skip_reason) return { text: skipReason(h.skip_reason), crit: true }
+  return { text: "Healthy", crit: false }
+}
+
+function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
+  const b = breakerLabel(p)
+  const h = p.health
+  return (
+    <div className="row prov">
+      <div className="t">
+        <b>{p.name || p.id}</b>
+        <span className="sub">
+          {dialectName[p.dialect]} · <span className="mono" translate="no">{p.base_url}</span>
+        </span>
+      </div>
+      <div className="c2 fig">
+        {usd(h?.spend_today_usd ?? 0)}
+        <span>{p.daily_cap_usd != null ? `of ${usd(p.daily_cap_usd, 0)} today` : "today, no cap"}</span>
+      </div>
+      <div className="c3">
+        <span className={b.crit ? "tag tag-crit" : "tag tag-mu"}>{b.text}</span>
+      </div>
+      <div className="acts">
+        <Button className="btn btn-sm" aria-label={`Edit ${p.name || p.id}`} onClick={() => onEdit(p)}>
+          Edit
+        </Button>
+        <Confirm
+          trigger="Delete"
+          triggerClass="btn btn-sm btn-ghost"
+          title={`Delete ${p.name || p.id}?`}
+          description="Its keys are wiped and it leaves every route."
+          confirmLabel="Delete"
+          onConfirm={async () => {
+            await del(`/api/providers/${encodeURIComponent(p.id)}`)
+            invalidate()
+            notifyOk(`${p.name || p.id} deleted`)
+          }}
+        />
+      </div>
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ view
+
+export function Accounts() {
+  const now = useNow()
+  const q = useQuery()
+  const accounts = useResource<{ accounts: Account[] }>("/api/accounts")
+  const providers = useResource<{ providers: ApiProvider[] }>("/api/providers")
+  const [signin, setSignin] = useState<SigninSeed | null>(null)
+  const [provDialog, setProvDialog] = useState<{ open: boolean; editing: ApiProvider | null }>({ open: false, editing: null })
+  const list = accounts.data?.accounts ?? []
+
+  const signinParam = q.get("signin")
+  const addParam = q.get("add")
+  useEffect(() => {
+    if (signinParam && accounts.data) {
+      const a = accounts.data.accounts.find((x) => x.id === signinParam)
+      if (a) setSignin({ provider: a.provider, label: a.label, accountId: a.id })
+      navigate("/accounts", { replace: true })
+    } else if (addParam) {
+      setSignin({ provider: "claude_code", label: "" })
+      navigate("/accounts", { replace: true })
+    }
+  }, [signinParam, addParam, accounts.data])
+
+  const groups = PROVIDERS.filter((p) => list.some((a) => a.provider === p))
+
+  return (
+    <>
+      <div className="tbar">
+        <h1>Accounts</h1>
+        {isDemo ? <span className="demo-flag">Demo</span> : null}
+        <Stamp at={accounts.updatedAt} />
+      </div>
+
+      <ReloadNotice resources={[accounts, providers]} />
+
+      <section aria-labelledby="subs-h">
+        <div className="sec-h">
+          <h2 id="subs-h">Subscriptions</h2>
+          <Button className="btn btn-inv" onClick={() => setSignin({ provider: "claude_code", label: "" })}>
+            <Icon name="plus" size="sm" />
+            Add account
+          </Button>
+        </div>
+        {accounts.error && !accounts.data ? (
+          <BlockError error={accounts.error} what="accounts" onRetry={accounts.reload} />
+        ) : !accounts.data ? (
+          <Loading label="Loading accounts" />
+        ) : list.length === 0 ? (
+          <Empty>No subscription accounts yet.</Empty>
+        ) : (
+          groups.map((p) => (
+            <div key={p} style={{ marginTop: 16 }}>
+              <div className="group-h">
+                <h3>{providerName[p]}</h3>
+                <span className="mu">{httpOauthAllowed(p) ? "ACP by default" : "ACP only"}</span>
+              </div>
+              <div className="rows">
+                {list
+                  .filter((a) => a.provider === p)
+                  .map((a) => (
+                    <AccountRow key={a.id} a={a} now={now} onSignin={(x) => setSignin({ provider: x.provider, label: x.label, accountId: x.id })} />
+                  ))}
+              </div>
+            </div>
+          ))
+        )}
+      </section>
+
+      <section className="sec" aria-labelledby="apis-h">
+        <div className="sec-h">
+          <h2 id="apis-h">Custom APIs</h2>
+          <Button className="btn" onClick={() => setProvDialog({ open: true, editing: null })}>
+            <Icon name="plus" size="sm" />
+            Add API
+          </Button>
+        </div>
+        {providers.error && !providers.data ? (
+          <BlockError error={providers.error} what="custom APIs" onRetry={providers.reload} />
+        ) : !providers.data ? (
+          <Loading label="Loading custom APIs" />
+        ) : providers.data.providers.length === 0 ? (
+          <Empty>No custom APIs. Add one to use as a paid fallback tier.</Empty>
+        ) : (
+          <div className="rows">
+            <div className="row head prov" aria-hidden="true">
+              <span>API</span>
+              <span>Spend</span>
+              <span>Health</span>
+              <span />
+            </div>
+            {providers.data.providers.map((p) => (
+              <ProviderRow key={p.id} p={p} onEdit={(x) => setProvDialog({ open: true, editing: x })} />
+            ))}
+          </div>
+        )}
+      </section>
+
+      <SigninDialog seed={signin} onClose={() => setSignin(null)} />
+      <ProviderDialog open={provDialog.open} editing={provDialog.editing} onClose={() => setProvDialog({ open: false, editing: null })} />
+    </>
+  )
+}

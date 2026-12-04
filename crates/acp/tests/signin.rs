@@ -1,0 +1,465 @@
+mod common;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use base64::Engine;
+use common::{Env, base_config, env_with, serve};
+use parking_lot::Mutex;
+use pill_router_acp::signin::{SigninSettings, TokenFormat, pkce_challenge};
+use pill_router_acp::{AcpError, PollerLoop, SigninKind, SigninManager};
+use pill_router_core::{CoreError, OAuthCredential, SubscriptionProvider};
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+
+type Seen = Arc<Mutex<Vec<Map<String, Value>>>>;
+
+fn b64(v: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v)
+}
+
+async fn token(
+    State(seen): State<Seen>,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, Json<Value>) {
+    let is_json = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.contains("json"));
+    let fields: Map<String, Value> = if is_json {
+        serde_json::from_str(&body).unwrap()
+    } else {
+        url::form_urlencoded::parse(body.as_bytes())
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+            .collect()
+    };
+    let code = fields["code"].as_str().unwrap().to_string();
+    seen.lock().push(fields);
+    if code == "bad" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant", "error_description": "code expired"})),
+        );
+    }
+    let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-123", "chatgpt_plan_type": "pro"}});
+    let id_token = format!("e30.{}.sig", b64(claims.to_string().as_bytes()));
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": format!("at-{code}"),
+            "refresh_token": "rt-secret-value",
+            "id_token": id_token,
+            "expires_in": 3600
+        })),
+    )
+}
+
+async fn mock_provider() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let app = axum::Router::new()
+        .route("/oauth/token", post(token))
+        .route(
+            "/api/oauth/usage",
+            get(|| async {
+                Json(json!({
+                    "five_hour": {"utilization": 5, "resets_at": "2030-01-01T05:00:00Z"},
+                    "seven_day": {"utilization": 20, "resets_at": "2030-01-07T00:00:00Z"},
+                    "cedar_ember": [{"id": "ce_1", "scope": "all"}]
+                }))
+            }),
+        )
+        .route(
+            "/api/oauth/profile",
+            get(|| async {
+                Json(json!({"organization": {"rate_limit_tier": "default_claude_max_20x"}}))
+            }),
+        )
+        .with_state(seen.clone());
+    (serve(app).await, seen)
+}
+
+fn manager(e: &Env, settings: SigninSettings) -> SigninManager {
+    let http = reqwest::Client::new();
+    let pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), http.clone());
+    SigninManager::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        e.pool.clone(),
+        e.data_dir(),
+        http,
+        settings,
+        pollers,
+    )
+}
+
+async fn setup() -> (Env, String, Seen, SigninSettings) {
+    let (base, seen) = mock_provider().await;
+    let mut cfg = base_config("strict_priority");
+    cfg.pollers.anthropic_base_url = base.clone();
+    cfg.pollers.openai_base_url = base.clone();
+    let e = env_with(cfg);
+    let mut s = SigninSettings::default();
+    for ep in [&mut s.claude_code, &mut s.codex, &mut s.antigravity] {
+        ep.token_url = format!("{base}/oauth/token");
+    }
+    s.claude_code.client_id = Some("test-client".into());
+    (e, base, seen, s)
+}
+
+fn query(url: &str, key: &str) -> String {
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.to_string())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pkce_flow_with_callback_url_seals_credential_and_adds_account() {
+    let (e, _base, seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    let start = m
+        .start_signin(SubscriptionProvider::ClaudeCode, "Work")
+        .await
+        .unwrap();
+    assert_eq!(start.kind, SigninKind::OauthUrl);
+    assert_eq!(query(&start.auth_url, "client_id"), "test-client");
+    assert_eq!(query(&start.auth_url, "code_challenge_method"), "S256");
+    let state = query(&start.auth_url, "state");
+    let challenge = query(&start.auth_url, "code_challenge");
+
+    // A code minted for a different sign-in is refused and the flow survives.
+    let err = m
+        .complete_signin(&start.flow_id, "code1#not-the-state")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AcpError::Signin(ref s) if s.contains("state mismatch")));
+    assert_eq!(m.pending().await, 1);
+
+    let cb = format!("https://console.example/oauth/code/callback?code=code1&state={state}");
+    let res = m.complete_signin(&start.flow_id, &cb).await.unwrap();
+    assert_eq!(res.account_id, "cc-work");
+    assert_eq!(res.status, "active");
+    assert_eq!(res.plan_tier.as_deref(), Some("max_20x"));
+    assert_eq!(m.pending().await, 0);
+
+    // PKCE verifier matches the challenge; JSON format for Claude carries state.
+    let sent = seen.lock()[0].clone();
+    let verifier = sent["code_verifier"].as_str().unwrap();
+    assert_eq!(pkce_challenge(verifier), challenge);
+    assert_eq!(sent["state"], state.as_str());
+    assert_eq!(sent["grant_type"], "authorization_code");
+
+    // Sealed in the vault, never in plaintext at rest.
+    let secret =
+        e.db.account_credential_secret(&e.vault, "cc-work")
+            .unwrap()
+            .unwrap();
+    let cred = OAuthCredential::from_secret(&secret).unwrap();
+    assert_eq!(cred.access_token.expose(), "at-code1");
+    let raw: Vec<u8> =
+        e.db.with(|c| {
+            c.query_row(
+                "SELECT credential_ct FROM accounts WHERE id='cc-work'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("at-code1"));
+
+    // Added to the live config, ACP-only, and probed into the quota graph.
+    let cfg = e.config.current();
+    let acct = cfg.account("cc-work").unwrap();
+    assert!(!acct.http_oauth_enabled);
+    assert_eq!(acct.label, "Work");
+    let q = e.pool.quotas().get("cc-work").unwrap();
+    assert_eq!(q.buckets.len(), 2);
+    assert_eq!(e.db.list_grants().unwrap()[0].id, "cc-work:ce_1");
+
+    // Nothing secret in any public output.
+    for s in [
+        format!("{start:?}"),
+        serde_json::to_string(&start).unwrap(),
+        format!("{res:?}"),
+        serde_json::to_string(&res).unwrap(),
+    ] {
+        for needle in ["at-code1", "rt-secret-value", verifier] {
+            assert!(!s.contains(needle), "{needle} leaked in {s}");
+        }
+    }
+
+    // Finished flows cannot be replayed.
+    assert!(m.complete_signin(&start.flow_id, &cb).await.is_err());
+}
+
+#[tokio::test]
+async fn bare_code_and_code_hash_state_with_form_exchange() {
+    let (e, _base, seen, settings) = setup().await;
+    let m = manager(&e, settings);
+
+    let s1 = m
+        .start_signin(SubscriptionProvider::Codex, "")
+        .await
+        .unwrap();
+    let r1 = m.complete_signin(&s1.flow_id, "plain-code").await.unwrap();
+    assert!(r1.account_id.starts_with("codex-"));
+    let cred = OAuthCredential::from_secret(
+        &e.db
+            .account_credential_secret(&e.vault, &r1.account_id)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cred.account_ref.as_deref(), Some("acc-123"));
+    assert_eq!(cred.plan_tier.as_deref(), Some("pro"));
+    assert!(cred.id_token.is_some());
+    let sent = seen.lock()[0].clone();
+    assert_eq!(sent["client_id"], "app_EMoamEEZ73f0CkXaXp7hrann");
+    assert!(sent.get("state").is_none(), "form exchange omits state");
+
+    let s2 = m
+        .start_signin(SubscriptionProvider::Codex, "home")
+        .await
+        .unwrap();
+    let state = query(&s2.auth_url, "state");
+    let r2 = m
+        .complete_signin(&s2.flow_id, &format!("code2#{state}"))
+        .await
+        .unwrap();
+    assert_eq!(r2.account_id, "codex-home");
+
+    // A second sign-in with the same label gets a unique id.
+    let s3 = m
+        .start_signin(SubscriptionProvider::Codex, "home")
+        .await
+        .unwrap();
+    let r3 = m.complete_signin(&s3.flow_id, "code3").await.unwrap();
+    assert_eq!(r3.account_id, "codex-home-2");
+
+    // Token endpoint failures are reported without leaking the request.
+    let s4 = m
+        .start_signin(SubscriptionProvider::Codex, "x")
+        .await
+        .unwrap();
+    let err = m
+        .complete_signin(&s4.flow_id, "bad")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("HTTP 400") && err.contains("invalid_grant"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_requires_client_id_and_stays_acp_only() {
+    let (e, _base, _seen, mut settings) = setup().await;
+    let m = manager(&e, settings.clone());
+    let err = m
+        .start_signin(SubscriptionProvider::Antigravity, "g")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AcpError::Config(ref s) if s.contains("client id")));
+
+    settings.antigravity.client_id = Some("ag-client".into());
+    settings.antigravity.token_format = TokenFormat::Form;
+    let m = manager(&e, settings);
+    let s = m
+        .start_signin(SubscriptionProvider::Antigravity, "g")
+        .await
+        .unwrap();
+    assert_eq!(query(&s.auth_url, "access_type"), "offline");
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.provider, SubscriptionProvider::Antigravity);
+    let cfg = e.config.current();
+    assert!(!cfg.account(&r.account_id).unwrap().http_oauth_enabled);
+
+    // The compliance invariant still blocks turning HTTP OAuth on later.
+    let err = e
+        .config
+        .update(|c| {
+            c.accounts
+                .iter_mut()
+                .find(|a| a.id == r.account_id)
+                .unwrap()
+                .http_oauth_enabled = true;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Compliance(_)));
+}
+
+#[tokio::test]
+async fn muse_device_signin_via_cli() {
+    let (e, _base, _seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    let s = m
+        .start_signin(SubscriptionProvider::Muse, "Laptop")
+        .await
+        .unwrap();
+    assert_eq!(s.kind, SigninKind::DeviceCode);
+    assert_eq!(s.auth_url, "https://example.invalid/device");
+    assert_eq!(s.user_code.as_deref(), Some("WXYZ-1234"));
+    let r = m.complete_signin(&s.flow_id, "").await.unwrap();
+    assert_eq!(r.account_id, "muse-laptop");
+    assert_eq!(r.status, "active");
+    assert_eq!(r.plan_tier.as_deref(), Some("plus"));
+    let secret =
+        e.db.account_credential_secret(&e.vault, "muse-laptop")
+            .unwrap()
+            .unwrap();
+    let cred = OAuthCredential::from_secret(&secret).unwrap();
+    assert!(cred.access_token.expose().contains("mock-device-token"));
+    let cfg = e.config.current();
+    let acct = cfg.account("muse-laptop").unwrap();
+    assert_eq!(acct.provider, SubscriptionProvider::Muse);
+    assert!(!acct.http_oauth_enabled);
+    assert_eq!(e.pool.quotas().get("muse-laptop").unwrap().buckets.len(), 2);
+}
+
+#[tokio::test]
+async fn expired_flows_are_rejected() {
+    let (e, _base, _seen, mut settings) = setup().await;
+    settings.flow_ttl_secs = 0;
+    let m = manager(&e, settings);
+    let s = m
+        .start_signin(SubscriptionProvider::Codex, "")
+        .await
+        .unwrap();
+    let err = m.complete_signin(&s.flow_id, "c").await.unwrap_err();
+    assert!(err.to_string().contains("expired") || err.to_string().contains("unknown"));
+}
+
+#[tokio::test]
+async fn failed_first_probe_marks_the_account_error_not_active() {
+    let (e, _base, _seen, settings) = setup().await;
+    e.config
+        .update(|c| {
+            c.pollers.anthropic_base_url = "http://127.0.0.1:9".into();
+            Ok(())
+        })
+        .unwrap();
+    let m = manager(&e, settings);
+    let start = m
+        .start_signin(SubscriptionProvider::ClaudeCode, "Down")
+        .await
+        .unwrap();
+    let state = query(&start.auth_url, "state");
+    let res = m
+        .complete_signin(&start.flow_id, &format!("code1#{state}"))
+        .await
+        .unwrap();
+    assert_eq!(res.status, "error");
+    assert!(res.probe_error.is_some());
+    assert_eq!(
+        e.db.get_account(&res.account_id).unwrap().unwrap().status,
+        "error"
+    );
+}
+
+#[tokio::test]
+async fn resignin_updates_the_existing_account_in_place() {
+    use pill_router_acp::harness::materialize_credential;
+    use pill_router_acp::reconcile_home_credential;
+    use pill_router_core::quota::AccountQuota;
+    use pill_router_core::routing::{LockKind, account_key};
+
+    let (e, _base, _seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    let now = chrono::Utc::now();
+
+    // `a1` is signed out: stale credential, needs_signin everywhere, locked.
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "old-token");
+    e.db.set_account_status("a1", "needs_signin", Some("credential rejected"))
+        .unwrap();
+    let mut q = AccountQuota::new("a1", SubscriptionProvider::ClaudeCode, now);
+    q.needs_signin = true;
+    e.pool.quotas().upsert(q);
+    e.pool.locks().observe_rejection(
+        &account_key("a1"),
+        LockKind::Hard,
+        now,
+        now + chrono::Duration::hours(1),
+        "auth",
+    );
+    // The harness home still holds the old credential, with a later expiry
+    // than the new one: it must not win reconciliation afterwards.
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    materialize_credential(
+        SubscriptionProvider::ClaudeCode,
+        &home,
+        &OAuthCredential {
+            access_token: "old-token".into(),
+            expires_at: Some(now + chrono::Duration::days(30)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let accounts_before = e.config.current().accounts.clone();
+
+    // Unknown accounts and provider mismatches are refused up front.
+    let err = m
+        .start(SubscriptionProvider::ClaudeCode, "", Some("nope"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AcpError::Core(CoreError::NotFound(_))),
+        "{err}"
+    );
+    let err = m
+        .start(SubscriptionProvider::Codex, "", Some("a1"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AcpError::Core(CoreError::Invalid(_))),
+        "{err}"
+    );
+    assert_eq!(m.pending().await, 0);
+
+    let start = m
+        .start(SubscriptionProvider::ClaudeCode, "", Some("a1"))
+        .await
+        .unwrap();
+    let state = query(&start.auth_url, "state");
+    let res = m
+        .complete_signin(&start.flow_id, &format!("code9#{state}"))
+        .await
+        .unwrap();
+    assert_eq!(res.account_id, "a1");
+    assert_eq!(res.status, "active");
+
+    // No duplicate account: same config entries, same storage rows.
+    assert_eq!(e.config.current().accounts, accounts_before);
+    assert!(e.db.get_account("a1-2").unwrap().is_none());
+    assert_eq!(e.db.list_accounts().unwrap().len(), 1);
+
+    // Credential replaced in place, everywhere.
+    let secret =
+        e.db.account_credential_secret(&e.vault, "a1")
+            .unwrap()
+            .unwrap();
+    let cred = OAuthCredential::from_secret(&secret).unwrap();
+    assert_eq!(cred.access_token.expose(), "at-code9");
+    let effective = reconcile_home_credential(
+        &e.db,
+        &e.vault,
+        SubscriptionProvider::ClaudeCode,
+        "a1",
+        &home,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(effective.access_token.expose(), "at-code9");
+
+    // No longer signed out or locked.
+    assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
+    assert!(!e.pool.quotas().get("a1").unwrap().needs_signin);
+    assert!(e.pool.locks().get(&account_key("a1"), now).is_none());
+}

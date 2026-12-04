@@ -1,0 +1,70 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/planner",
+    "crates/proxy",
+    "crates/acp",
+    "crates/mcp",
+    "crates/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/pill-tech/pill-router"
+rust-version = "1.85"
+
+[workspace.dependencies]
+pill-router-core = { path = "crates/core" }
+pill-router-planner = { path = "crates/planner" }
+pill-router-proxy = { path = "crates/proxy" }
+pill-router-acp = { path = "crates/acp" }
+pill-router-mcp = { path = "crates/mcp" }
+
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+anyhow = "1"
+argon2 = "0.5"
+async-stream = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+fs2 = "0.4"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+lru = "0.12"
+mime_guess = "2"
+parking_lot = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-embed = { version = "8", features = ["include-exclude"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+zeroize = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"

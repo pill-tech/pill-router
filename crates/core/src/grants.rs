@@ -1,0 +1,284 @@
+//! Banked reset grants, consume policy, and the redeemer abstraction.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::config::AccountConfig;
+use crate::provider::SubscriptionProvider;
+
+/// Which models a grant applies to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type", content = "value")]
+pub enum GrantScope {
+    AllModels,
+    /// Model or family (e.g. `fable`, `claude_gpt`).
+    Scoped(String),
+}
+
+/// Which windows a redemption clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantClears {
+    FiveHour,
+    SevenDay,
+    ScopedWeekly,
+}
+
+/// A normalized banked-reset grant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BankedGrant {
+    pub id: String,
+    pub account_id: String,
+    pub provider: SubscriptionProvider,
+    #[serde(default)]
+    pub label: String,
+    pub scope: GrantScope,
+    pub clears: Vec<GrantClears>,
+    /// Anthropic scoped grants hand consumed weekly share back.
+    #[serde(default)]
+    pub gives_back_weekly: bool,
+    /// OpenAI semantics: redemption restarts the 7d clock at `now + 7d`,
+    /// forfeiting the upcoming natural refill.
+    #[serde(default)]
+    pub restarts_week: bool,
+    /// Provider only accepts redemption at/near the limit.
+    #[serde(default)]
+    pub requires_limit: bool,
+    #[serde(default)]
+    pub starts_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub cooldown_until: Option<DateTime<Utc>>,
+    #[serde(default = "default_true")]
+    pub usable_now: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    #[serde(default = "default_one")]
+    pub resets_left: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_one() -> u32 {
+    1
+}
+
+impl BankedGrant {
+    /// Whether the grant can be redeemed at `at` (ignoring `requires_limit`).
+    pub fn redeemable_at(&self, at: DateTime<Utc>) -> bool {
+        if self.paused || self.resets_left == 0 || self.unavailable_reason.is_some() {
+            return false;
+        }
+        if self.starts_at.is_some_and(|s| at < s) {
+            return false;
+        }
+        if self.expires_at.is_some_and(|e| at >= e) {
+            return false;
+        }
+        if self.cooldown_until.is_some_and(|c| at < c) {
+            return false;
+        }
+        true
+    }
+
+    pub fn clears(&self, c: GrantClears) -> bool {
+        self.clears.contains(&c)
+    }
+}
+
+/// Per-provider or per-grant override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsumeMode {
+    #[default]
+    Inherit,
+    Auto,
+    SuggestOnly,
+    Hold,
+}
+
+/// The resolved behaviour for one grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveConsume {
+    Auto,
+    SuggestOnly,
+    Hold,
+}
+
+/// Auto-consume policy. **ON by default.**
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResetPolicyConfig {
+    pub auto_consume_enabled: bool,
+    pub per_provider: BTreeMap<SubscriptionProvider, ConsumeMode>,
+    pub per_grant: BTreeMap<String, ConsumeMode>,
+}
+
+impl Default for ResetPolicyConfig {
+    fn default() -> Self {
+        Self {
+            auto_consume_enabled: true,
+            per_provider: BTreeMap::new(),
+            per_grant: BTreeMap::new(),
+        }
+    }
+}
+
+impl ResetPolicyConfig {
+    /// Resolution order:
+    /// 1. `Hold` anywhere (grant or provider) always wins: nothing is spent.
+    /// 2. The global switch is an instant pause: when OFF, nothing auto-spends.
+    /// 3. Otherwise the most specific non-`Inherit` override applies (grant, then
+    ///    provider), defaulting to `Auto`.
+    pub fn effective(&self, provider: SubscriptionProvider, grant_id: &str) -> EffectiveConsume {
+        let grant = self.per_grant.get(grant_id).copied().unwrap_or_default();
+        let prov = self
+            .per_provider
+            .get(&provider)
+            .copied()
+            .unwrap_or_default();
+        if grant == ConsumeMode::Hold
+            || (grant == ConsumeMode::Inherit && prov == ConsumeMode::Hold)
+        {
+            return EffectiveConsume::Hold;
+        }
+        if !self.auto_consume_enabled {
+            return EffectiveConsume::SuggestOnly;
+        }
+        let specific = if grant != ConsumeMode::Inherit {
+            grant
+        } else {
+            prov
+        };
+        match specific {
+            ConsumeMode::Inherit | ConsumeMode::Auto => EffectiveConsume::Auto,
+            ConsumeMode::SuggestOnly => EffectiveConsume::SuggestOnly,
+            ConsumeMode::Hold => EffectiveConsume::Hold,
+        }
+    }
+}
+
+/// Outcome from a provider redemption call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum RedeemOutcome {
+    /// Provider confirmed the redemption.
+    Redeemed { detail: String },
+    /// Provider refused (not at limit, expired, already used...). Safe to retry later.
+    Rejected { reason: String },
+    /// Transport failure / unknown result. Must retry with the *same* request id.
+    Ambiguous { reason: String },
+}
+
+/// Implemented by provider-specific grant redeemers (Anthropic, OpenAI...).
+#[async_trait]
+pub trait GrantRedeemer: Send + Sync {
+    /// Redeem `grant` for `account`. Implementations must forward `request_id`
+    /// as the upstream idempotency key so a retry never double-spends.
+    async fn redeem(
+        &self,
+        account: &AccountConfig,
+        grant: &BankedGrant,
+        request_id: &str,
+    ) -> RedeemOutcome;
+}
+
+/// Fresh provider view of a grant, used to reconcile an ambiguous or
+/// interrupted redemption before it is ever re-sent.
+#[async_trait]
+pub trait GrantStateProbe: Send + Sync {
+    /// Fresh provider view of the grant (`None` = grant gone/consumed).
+    async fn current_grant(
+        &self,
+        account: &AccountConfig,
+        grant_id: &str,
+    ) -> crate::error::CoreResult<Option<BankedGrant>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    #[test]
+    fn auto_consume_on_by_default() {
+        let p = ResetPolicyConfig::default();
+        assert!(p.auto_consume_enabled);
+        assert_eq!(
+            p.effective(SubscriptionProvider::Codex, "g1"),
+            EffectiveConsume::Auto
+        );
+    }
+
+    #[test]
+    fn precedence() {
+        let mut p = ResetPolicyConfig::default();
+        p.per_provider
+            .insert(SubscriptionProvider::Codex, ConsumeMode::SuggestOnly);
+        assert_eq!(
+            p.effective(SubscriptionProvider::Codex, "g1"),
+            EffectiveConsume::SuggestOnly
+        );
+        p.per_grant.insert("g1".into(), ConsumeMode::Auto);
+        assert_eq!(
+            p.effective(SubscriptionProvider::Codex, "g1"),
+            EffectiveConsume::Auto
+        );
+        p.per_grant.insert("g2".into(), ConsumeMode::Hold);
+        assert_eq!(
+            p.effective(SubscriptionProvider::ClaudeCode, "g2"),
+            EffectiveConsume::Hold
+        );
+        p.auto_consume_enabled = false;
+        assert_eq!(
+            p.effective(SubscriptionProvider::Codex, "g1"),
+            EffectiveConsume::SuggestOnly
+        );
+        assert_eq!(
+            p.effective(SubscriptionProvider::ClaudeCode, "g2"),
+            EffectiveConsume::Hold
+        );
+        p.per_provider
+            .insert(SubscriptionProvider::Muse, ConsumeMode::Hold);
+        p.auto_consume_enabled = true;
+        assert_eq!(
+            p.effective(SubscriptionProvider::Muse, "gx"),
+            EffectiveConsume::Hold
+        );
+    }
+
+    #[test]
+    fn redeemable_window() {
+        let now = Utc::now();
+        let mut g = BankedGrant {
+            id: "g".into(),
+            account_id: "a".into(),
+            provider: SubscriptionProvider::ClaudeCode,
+            label: String::new(),
+            scope: GrantScope::AllModels,
+            clears: vec![GrantClears::SevenDay],
+            gives_back_weekly: false,
+            restarts_week: false,
+            requires_limit: false,
+            starts_at: Some(now + Duration::hours(1)),
+            expires_at: Some(now + Duration::days(2)),
+            cooldown_until: None,
+            usable_now: true,
+            paused: false,
+            unavailable_reason: None,
+            resets_left: 1,
+        };
+        assert!(!g.redeemable_at(now));
+        assert!(g.redeemable_at(now + Duration::hours(2)));
+        assert!(!g.redeemable_at(now + Duration::days(3)));
+        g.paused = true;
+        assert!(!g.redeemable_at(now + Duration::hours(2)));
+    }
+}

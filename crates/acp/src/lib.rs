@@ -1,0 +1,36 @@
+//! pill-router ACP plane: the ACP-first subscription router, isolated harness
+//! homes, remote sign-in, live quota pollers and grant redeemers.
+//!
+//! - [`router::AcpRouter`] routes ACP sessions through the shared model pool
+//!   (quota bucket graph, strategies, 429 locks) with pre-first-output failover.
+//! - [`transport`] serves ACP over stdio, HTTP (`POST /acp` + SSE) and WebSocket.
+//! - [`harness::HarnessManager`] runs official harness binaries per account.
+//! - [`signin::SigninManager`] runs PKCE and device sign-in for headless servers.
+//! - [`pollers`] keeps quota buckets and banked grants fresh and redeems grants.
+
+pub mod credentials;
+pub mod error;
+pub mod harness;
+pub mod pollers;
+pub mod protocol;
+pub mod router;
+pub mod signin;
+pub mod transport;
+pub mod util;
+
+pub use credentials::{OAuthRefresher, reconcile_home_credential, store_vault_credential};
+pub use error::{AcpError, AcpResult};
+pub use harness::{AcpChild, ChildEvent, HarnessManager, account_home};
+pub use pollers::{
+    AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, MusePoller, OpenAiPoller,
+    OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook, QuotaPoller,
+};
+pub use protocol::{Message, RequestId, RpcError};
+pub use router::{AcpRouter, ClientSink, ConnCtx, PromptEvent, ScratchDir, SessionInfo};
+pub use signin::{
+    SigninEndpoints, SigninKind, SigninManager, SigninResult, SigninSettings, SigninStart,
+};
+pub use transport::{
+    bridge_io_to_ws, bridge_stdio_to_ws, check_bearer_transport, http_router, run_stdio,
+    ws_endpoint,
+};

@@ -1,0 +1,249 @@
+//! MCP tool catalog (SPEC §7): names, descriptions, input schemas, scopes.
+
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone)]
+pub struct ToolDef {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Requires the `admin` scope when MCP auth is enabled.
+    pub admin: bool,
+    pub schema: fn() -> Value,
+}
+
+impl ToolDef {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": (self.schema)(),
+            "annotations": {
+                "readOnlyHint": !self.admin,
+                "destructiveHint": matches!(self.name, "account_remove" | "api_provider_delete" | "model_route_delete" | "reset_spend"),
+            }
+        })
+    }
+}
+
+fn empty() -> Value {
+    json!({"type": "object", "properties": {}, "additionalProperties": false})
+}
+
+fn provider_enum() -> Value {
+    json!({"type": "string", "enum": ["claude_code", "codex", "antigravity", "muse"]})
+}
+
+fn strategy_enum() -> Value {
+    json!({"type": "string", "enum": [
+        "optimal_default", "soonest_7d_reset", "soonest_5h_reset", "family_soonest_reset", "most_remaining",
+        "least_active_sessions", "strict_priority", "weighted_lb", "lowest_latency_ewma", "lowest_cost"
+    ]})
+}
+
+fn tier_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["target"],
+        "properties": {
+            "name": {"type": "string"},
+            "strategy": strategy_enum(),
+            "target": {"oneOf": [
+                {"type": "object", "required": ["kind", "provider"], "properties": {
+                    "kind": {"const": "subscription_pool"},
+                    "provider": provider_enum(),
+                    "accounts": {"type": "array", "items": {"type": "string"}}
+                }},
+                {"type": "object", "required": ["kind", "providers"], "properties": {
+                    "kind": {"const": "api_provider_pool"},
+                    "providers": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+                }}
+            ]}
+        }
+    })
+}
+
+pub const TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "accounts_list",
+        description: "List subscription accounts with status, needs_signin, validation_required, expiring grants and live quota buckets.",
+        admin: false,
+        schema: empty,
+    },
+    ToolDef {
+        name: "account_signin_start",
+        description: "Begin a remote sign-in (OAuth URL or device code) for a subscription provider. Pass account_id to re-sign an existing account in place.",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "required": ["provider"], "properties": {
+                "provider": provider_enum(),
+                "label": {"type": "string"},
+                "account_id": {"type": "string", "description": "Existing account of the same provider to re-sign instead of adding a new one."}
+            }})
+        },
+    },
+    ToolDef {
+        name: "account_signin_complete",
+        description: "Complete a remote sign-in with the callback URL or code. Stores credentials in the encrypted vault.",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "required": ["flow_id"], "properties": {
+                "flow_id": {"type": "string"},
+                "input": {"type": "string", "description": "Callback URL or authorization code (omit for device flows)."}
+            }})
+        },
+    },
+    ToolDef {
+        name: "account_health_check",
+        description: "Run a live quota/auth probe on one account (or all accounts when account_id is omitted).",
+        admin: true,
+        schema: || json!({"type": "object", "properties": {"account_id": {"type": "string"}}}),
+    },
+    ToolDef {
+        name: "account_toggle",
+        description: "Enable/disable an account or toggle opt-in http_oauth_enabled (rejected for Antigravity and Muse).",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "required": ["account_id"], "properties": {
+                "account_id": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "http_oauth_enabled": {"type": "boolean"}
+            }})
+        },
+    },
+    ToolDef {
+        name: "account_remove",
+        description: "Remove an account and wipe its vault entry.",
+        admin: true,
+        schema: || json!({"type": "object", "required": ["account_id"], "properties": {"account_id": {"type": "string"}}}),
+    },
+    ToolDef {
+        name: "quotas_summary",
+        description: "Plain-English runway, pooled capacity across all models and providers, cache hit rate and attention flags.",
+        admin: false,
+        schema: empty,
+    },
+    ToolDef {
+        name: "quotas_forecast",
+        description: "Hourly projection with and without smart resets.",
+        admin: false,
+        schema: || json!({"type": "object", "properties": {"days": {"type": "integer", "minimum": 1, "maximum": 30}}}),
+    },
+    ToolDef {
+        name: "resets_plan",
+        description: "Banked-reset optimizer output: recommendations, explanations, expiry harvest alerts and routing hints.",
+        admin: false,
+        schema: empty,
+    },
+    ToolDef {
+        name: "reset_spend",
+        description: "Redeem a banked reset grant now (idempotent request_id; never double-spends).",
+        admin: true,
+        schema: || json!({"type": "object", "required": ["grant_id"], "properties": {"grant_id": {"type": "string"}}}),
+    },
+    ToolDef {
+        name: "reset_policy_set",
+        description: "Toggle global auto-consume or set a per-provider / per-grant override (inherit | auto | suggest_only | hold).",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "properties": {
+                "auto_consume_enabled": {"type": "boolean"},
+                "provider": provider_enum(),
+                "grant_id": {"type": "string"},
+                "mode": {"type": "string", "enum": ["inherit", "auto", "suggest_only", "hold"]}
+            }})
+        },
+    },
+    ToolDef {
+        name: "models_list",
+        description: "List canonical models and their effective health.",
+        admin: false,
+        schema: empty,
+    },
+    ToolDef {
+        name: "model_route_get",
+        description: "Inspect the ordered tiers and strategies of one canonical model.",
+        admin: false,
+        schema: || json!({"type": "object", "required": ["model"], "properties": {"model": {"type": "string"}}}),
+    },
+    ToolDef {
+        name: "model_route_set",
+        description: "Create or replace a canonical model route (ordered tiers and per-tier strategy).",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "required": ["model", "tiers"], "properties": {
+                "model": {"type": "string"},
+                "aliases": {"type": "array", "items": {"type": "string"}},
+                "image_generation": {"type": "boolean"},
+                "tiers": {"type": "array", "minItems": 1, "items": tier_schema()}
+            }})
+        },
+    },
+    ToolDef {
+        name: "model_route_delete",
+        description: "Delete a canonical model route.",
+        admin: true,
+        schema: || json!({"type": "object", "required": ["model"], "properties": {"model": {"type": "string"}}}),
+    },
+    ToolDef {
+        name: "api_provider_list",
+        description: "List custom API providers with dialect, aliases, caps, health and key hints (never the keys).",
+        admin: false,
+        schema: empty,
+    },
+    ToolDef {
+        name: "api_provider_upsert",
+        description: "Create or update a custom API provider. New api_keys are sealed in the vault and never returned.",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "required": ["id", "dialect", "base_url"], "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "dialect": {"type": "string", "enum": ["openai_chat", "openai_responses", "anthropic_messages", "gemini_native"]},
+                "base_url": {"type": "string"},
+                "api_keys": {"type": "array", "items": {"type": "string"}},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                "model_aliases": {"type": "object", "additionalProperties": {"type": "string"}},
+                "transforms": {"type": "object"},
+                "daily_cap_usd": {"type": ["number", "null"]},
+                "monthly_cap_usd": {"type": ["number", "null"]},
+                "weight": {"type": "integer", "minimum": 1},
+                "priority": {"type": "integer"},
+                "pricing": {"type": "object"},
+                "enabled": {"type": "boolean"}
+            }})
+        },
+    },
+    ToolDef {
+        name: "api_provider_delete",
+        description: "Delete a custom API provider and its stored keys.",
+        admin: true,
+        schema: || json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}),
+    },
+    ToolDef {
+        name: "route_test",
+        description: "Dry-run routing: exact tier/account selected, affinity match and fallback chain.",
+        admin: false,
+        schema: || {
+            json!({"type": "object", "required": ["model"], "properties": {
+                "model": {"type": "string"},
+                "session": {"type": "string"}
+            }})
+        },
+    },
+    ToolDef {
+        name: "usage_stats",
+        description: "Per-model internal burn, cache-hit rates, subscription value vs paid API spend.",
+        admin: false,
+        schema: || json!({"type": "object", "properties": {"hours": {"type": "integer", "minimum": 1, "maximum": 720}}}),
+    },
+    ToolDef {
+        name: "errors_recent",
+        description: "Recent failures with upstream vs local provenance.",
+        admin: false,
+        schema: || json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 500}}}),
+    },
+];
+
+pub fn find(name: &str) -> Option<&'static ToolDef> {
+    TOOLS.iter().find(|t| t.name == name)
+}

@@ -1,0 +1,317 @@
+//! Gemini native `generateContent` / `streamGenerateContent` (upstream only).
+
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+use super::{Decoder, norm_stop, thinking_budget};
+use crate::canonical::{
+    CanonicalRequest, ContentPart, ImageSource, Role, StreamEvent, Usage, classify_error_text,
+};
+use crate::sse::SseFrame;
+use crate::thinking::GEMINI_SKIP_SIGNATURE;
+
+/// Request path relative to the provider base URL.
+pub fn path(upstream_model: &str, stream: bool) -> String {
+    if stream {
+        format!("/v1beta/models/{upstream_model}:streamGenerateContent?alt=sse")
+    } else {
+        format!("/v1beta/models/{upstream_model}:generateContent")
+    }
+}
+
+pub fn build_request(req: &CanonicalRequest) -> Value {
+    // functionResponse needs the function name: recover it from earlier tool calls.
+    let mut names: HashMap<&str, &str> = HashMap::new();
+    for m in &req.messages {
+        for p in &m.content {
+            if let ContentPart::ToolUse { id, name, .. } = p {
+                names.insert(id.as_str(), name.as_str());
+            }
+        }
+    }
+    let mut contents = Vec::new();
+    for m in &req.messages {
+        let mut parts = Vec::new();
+        for p in &m.content {
+            match p {
+                ContentPart::Text { text } => parts.push(json!({"text": text})),
+                ContentPart::Image { source } => match source {
+                    ImageSource::Base64 { media_type, data } => {
+                        parts.push(json!({"inlineData": {"mimeType": media_type, "data": data}}))
+                    }
+                    ImageSource::Url { url } => parts.push(json!({"fileData": {"fileUri": url}})),
+                },
+                // Gemini thought parts are only replayed when they carry a signature.
+                ContentPart::Thinking {
+                    text,
+                    signature: Some(sig),
+                } => parts.push(json!({"text": text, "thought": true, "thoughtSignature": sig})),
+                ContentPart::Thinking { .. } => {}
+                ContentPart::ToolUse {
+                    name,
+                    input,
+                    signature,
+                    ..
+                } => {
+                    // Gemini 3 rejects replayed function calls without the
+                    // `thoughtSignature` it attached to them. Calls with no
+                    // signature for this family (another family produced them,
+                    // or it was stripped) get Google's documented placeholder.
+                    let sig = signature.as_deref().unwrap_or(GEMINI_SKIP_SIGNATURE);
+                    parts.push(json!({
+                        "functionCall": {"name": name, "args": input},
+                        "thoughtSignature": sig
+                    }))
+                }
+                ContentPart::ToolResult {
+                    tool_use_id, content, ..
+                } => parts.push(json!({"functionResponse": {
+                    "name": names.get(tool_use_id.as_str()).copied().unwrap_or(tool_use_id.as_str()),
+                    "response": {"content": content}
+                }})),
+            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let role = match m.role {
+            Role::User => "user",
+            Role::Assistant => "model",
+        };
+        contents.push(json!({"role": role, "parts": parts}));
+    }
+    let mut gen_cfg = serde_json::Map::new();
+    if let Some(m) = req.max_tokens {
+        gen_cfg.insert("maxOutputTokens".into(), json!(m));
+    }
+    if let Some(t) = req.temperature {
+        gen_cfg.insert("temperature".into(), json!(t));
+    }
+    if let Some(b) = req.thinking.as_ref().and_then(thinking_budget) {
+        gen_cfg.insert(
+            "thinkingConfig".into(),
+            json!({"thinkingBudget": b, "includeThoughts": true}),
+        );
+    }
+    let mut out = json!({"contents": contents});
+    if let Some(s) = &req.system {
+        out["systemInstruction"] = json!({"parts": [{"text": s}]});
+    }
+    if !gen_cfg.is_empty() {
+        out["generationConfig"] = Value::Object(gen_cfg);
+    }
+    if !req.tools.is_empty() {
+        out["tools"] = json!([{"functionDeclarations": req.tools.iter().map(|t| json!({
+            "name": t.name, "description": t.description, "parameters": t.input_schema
+        })).collect::<Vec<_>>()}]);
+    }
+    out
+}
+
+fn usage_from(u: &Value) -> Usage {
+    let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let cached = g("cachedContentTokenCount");
+    let thoughts = g("thoughtsTokenCount");
+    Usage {
+        input_tokens: g("promptTokenCount").saturating_sub(cached),
+        output_tokens: g("candidatesTokenCount") + thoughts,
+        reasoning_tokens: thoughts,
+        cache_read_tokens: cached,
+        cache_write_tokens: 0,
+    }
+}
+
+fn error_from(e: &Value) -> StreamEvent {
+    let status = e.get("status").and_then(Value::as_str).unwrap_or("error");
+    let message = e.get("message").and_then(Value::as_str).unwrap_or(status);
+    StreamEvent::Error {
+        kind: classify_error_text(status, message),
+        message: format!("{status}: {message}"),
+    }
+}
+
+#[derive(Default)]
+pub struct GeminiDecoder {
+    started: bool,
+    calls: u64,
+}
+
+impl GeminiDecoder {
+    fn chunk(&mut self, v: &Value) -> Vec<StreamEvent> {
+        if let Some(e) = v.get("error") {
+            return vec![error_from(e)];
+        }
+        let mut out = Vec::new();
+        if !self.started {
+            self.started = true;
+            out.push(StreamEvent::MessageStart {
+                id: v
+                    .get("responseId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                model: v
+                    .get("modelVersion")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+        for cand in v
+            .get("candidates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(1)
+        {
+            for part in cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                        out.push(StreamEvent::ThinkingDelta {
+                            text: t.to_string(),
+                        });
+                    } else if !t.is_empty() {
+                        out.push(StreamEvent::TextDelta {
+                            text: t.to_string(),
+                        });
+                    }
+                }
+                if let Some(fc) = part.get("functionCall") {
+                    self.calls += 1;
+                    let id = fc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call_{}", self.calls));
+                    out.push(StreamEvent::ToolCallStart {
+                        id: id.clone(),
+                        name: fc
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    });
+                    out.push(StreamEvent::ToolCallDelta {
+                        id,
+                        arguments: fc
+                            .get("args")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}))
+                            .to_string(),
+                    });
+                }
+                if let Some(d) = part.get("inlineData") {
+                    out.push(StreamEvent::ImageOutput {
+                        media_type: d
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png")
+                            .into(),
+                        data: d
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .into(),
+                    });
+                }
+                let sig = part.get("thoughtSignature").or_else(|| {
+                    part.get("functionCall")
+                        .and_then(|fc| fc.get("thoughtSignature"))
+                });
+                if let Some(sig) = sig.and_then(Value::as_str) {
+                    out.push(StreamEvent::SignatureDelta {
+                        signature: sig.to_string(),
+                    });
+                }
+            }
+            if let Some(r) = cand.get("finishReason").and_then(Value::as_str) {
+                if let Some(u) = v.get("usageMetadata") {
+                    out.push(StreamEvent::Usage {
+                        usage: usage_from(u),
+                    });
+                }
+                let reason = if self.calls > 0 && r == "STOP" {
+                    "tool_use".to_string()
+                } else {
+                    norm_stop(r)
+                };
+                out.push(StreamEvent::Stop { reason });
+                return out;
+            }
+        }
+        if let Some(u) = v.get("usageMetadata") {
+            out.push(StreamEvent::Usage {
+                usage: usage_from(u),
+            });
+        }
+        out
+    }
+}
+
+impl Decoder for GeminiDecoder {
+    fn frame(&mut self, f: &SseFrame) -> Vec<StreamEvent> {
+        match serde_json::from_str::<Value>(&f.data) {
+            Ok(v) => self.chunk(&v),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
+    let mut d = GeminiDecoder::default();
+    match v {
+        Value::Array(items) => items.iter().flat_map(|i| d.chunk(i)).collect(),
+        other => d.chunk(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::CanonMessage;
+
+    #[test]
+    fn function_call_thought_signature_roundtrips() {
+        let v = json!({"candidates": [{"content": {"parts": [
+            {"functionCall": {"name": "f", "args": {"a": 1}}, "thoughtSignature": "sig-part"}
+        ]}, "finishReason": "STOP"}]});
+        let evs = decode_json(&v);
+        let sig_after_call = evs.windows(3).any(|w| {
+            matches!(&w[0], StreamEvent::ToolCallStart { name, .. } if name == "f")
+                && matches!(&w[1], StreamEvent::ToolCallDelta { .. })
+                && matches!(&w[2], StreamEvent::SignatureDelta { signature } if signature == "sig-part")
+        });
+        assert!(sig_after_call, "{evs:?}");
+
+        // Nested placement is accepted too.
+        let v = json!({"candidates": [{"content": {"parts": [
+            {"functionCall": {"name": "g", "args": {}, "thoughtSignature": "sig-nested"}}
+        ]}}]});
+        assert!(decode_json(&v).iter().any(
+            |e| matches!(e, StreamEvent::SignatureDelta { signature } if signature == "sig-nested")
+        ));
+
+        let req = CanonicalRequest {
+            messages: vec![CanonMessage {
+                role: Role::Assistant,
+                content: vec![ContentPart::ToolUse {
+                    id: "c1".into(),
+                    name: "f".into(),
+                    input: json!({"a": 1}),
+                    signature: Some("sig-part".into()),
+                }],
+            }],
+            ..Default::default()
+        };
+        let body = build_request(&req);
+        assert_eq!(
+            body["contents"][0]["parts"][0]["thoughtSignature"],
+            "sig-part"
+        );
+        assert_eq!(body["contents"][0]["parts"][0]["functionCall"]["name"], "f");
+    }
+}

@@ -13,6 +13,8 @@ colors:
   graphite: "#5A5C54"
   signal: "#FF4019"
   signal-deep: "#C42B08"
+  border-dark: "#2A2B27"
+  border-light: "#D9D9D2"
 typography:
   display:
     fontFamily: Instrument Sans
@@ -58,6 +60,38 @@ typography:
     fontSize: 14px
     fontWeight: 400
     lineHeight: 1.55
+  app-title:
+    fontFamily: Instrument Sans
+    fontSize: 24px
+    fontWeight: 600
+    lineHeight: 1.25
+    letterSpacing: "-0.015em"
+  app-figure:
+    fontFamily: Instrument Sans
+    fontSize: 26px
+    fontWeight: 600
+    lineHeight: 1.2
+    letterSpacing: "-0.015em"
+  app-section:
+    fontFamily: Instrument Sans
+    fontSize: 16px
+    fontWeight: 600
+    lineHeight: 1.4
+  app-body:
+    fontFamily: Instrument Sans
+    fontSize: 14px
+    fontWeight: 400
+    lineHeight: 1.45
+  app-small:
+    fontFamily: Instrument Sans
+    fontSize: 13px
+    fontWeight: 400
+    lineHeight: 1.4
+  app-meta:
+    fontFamily: Instrument Sans
+    fontSize: 12px
+    fontWeight: 500
+    lineHeight: 1.35
 rounded:
   none: 0px
   md: 12px
@@ -216,6 +250,36 @@ decorative shapes, blobs or gradients.
 text (`button-on-light`). Links are Signal on Ink and Signal Deep on Paper. Code sits in
 `code-block` on Ink 2. A `signal-field` (a whole section in Signal with Ink type) may appear
 once per page as its loudest moment.
+
+## App screens
+
+The pill-router portal (`web/`) is an Operate surface in the **Achromatic ledger** style: answers
+first, plain sentences in ink, Signal kept for the one number that matters.
+
+- **Brand mark:** the portal's top-left mark (sidebar, phone top bar, sign-in screen) is the
+  `pill router` lockup: Glossy Buddy with the `pill router` wordmark, from
+  `web/public/brand/pill-router-lockup-on-dark.svg` and `pill-router-lockup-on-light.svg`
+  (wordmark-only: `pill-router-wordmark-on-{dark,light}.svg`). Its accessible name is
+  "pill router". 28-32px tall in the sidebar and top bar, 40px on sign-in. Nothing sits beside it:
+  no "router" chip, no product name in text. The favicon and small buddy is
+  `web/public/favicon.svg`.
+- **Type scale (app):** 12px meta and axis text, 13px secondary, 14px body and rows, 16px section
+  heads, 24px screen titles, 26px figures. The lead answer on each screen is `h2` (32px; 26px on
+  phones). Nothing under 12px. Figures use tabular numerals in Instrument Sans; JetBrains Mono only
+  for model names, IDs, keys, URLs and config.
+- **Borders:** a 1px rule separates rows and frames controls: `border-dark` (#2A2B27) on Ink,
+  `border-light` (#D9D9D2) on Paper. A rule or a tone step, never both, and never a shadow at rest.
+- **Shell:** open plane. A 236px labelled sidebar on the page ground, no top bar. At 768px and
+  below it folds into a 48px top bar with the screen name and a menu button that opens a full-screen
+  nav sheet.
+- **Signal budget:** the lead answer figure, the runway chart's main line, focus rings and critical
+  dots. Buttons are Ink on Paper (light) or Paper on Ink (dark) pills, never Signal-filled.
+- **Control start-edge alignment:** the outer box edge of every button, pill, picker and input sits
+  flush with the left edge of the heading or label above it. No negative inline-start margins.
+  In the sidebar the brand lockup, the group labels, the nav pills' outer boxes and the footer
+  controls all start on the sidebar's own padding edge; nothing gets an extra inline-start inset.
+- **Light and dark** both ship; the sidebar footer toggles them and the choice persists, defaulting
+  to `prefers-color-scheme`.
 
 ## Do's and Don'ts
 

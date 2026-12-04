@@ -1,0 +1,54 @@
+//! pill-router HTTP data plane.
+//!
+//! - `/v1/messages`, `/v1/chat/completions`, `/v1/responses`,
+//!   `/v1/responses/compact`, `/v1/images/generations`, `/v1/models`
+//! - custom API provider pool (failover, weighted LB, EWMA latency, lowest cost,
+//!   least active, breakers, daily/monthly spend caps)
+//! - protocol translation with thinking and family-scoped signature preservation
+//! - pre-commit peek failover on empty or SSE-embedded error streams
+//! - headerless JSON-vs-SSE sniffing for compaction
+//! - SSRF-safe remote image prefetch
+//! - opt-in HTTP OAuth executors for Claude Code and Codex only
+//!
+//! Upstream URL conventions: `openai_*` base URLs include the version path
+//! (e.g. `https://api.example.com/v1`, then `/chat/completions`, `/responses`);
+//! `anthropic_messages` and `gemini_native` base URLs are the API root
+//! (`/v1/messages`, `/v1beta/models/{model}:generateContent` are appended).
+
+pub mod backend;
+pub mod canonical;
+pub mod dialect;
+pub mod engine;
+pub mod handlers;
+pub mod images;
+pub mod oauth;
+pub mod pool;
+pub mod prefetch;
+pub mod report;
+pub mod sniff;
+pub mod sse;
+pub mod state;
+pub mod thinking;
+
+/// Shared upstream HTTP client: never follows redirects (an upstream cannot
+/// bounce a request, with its credentials, to another host) and ignores
+/// ambient proxy environment variables.
+pub fn build_http_client(connect_timeout: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("http client")
+}
+
+pub use backend::{CanonicalStream, ExecContext, ExecError, SubscriptionBackend};
+pub use canonical::{
+    CanonMessage, CanonicalRequest, ContentPart, ErrorKind, ImageSource, Role, StreamEvent, Usage,
+};
+pub use handlers::{PRIVATE_HEADER, router};
+pub use pool::{Admission, ApiProviderPool, BreakerState, ProviderHealth, SkipReason};
+pub use prefetch::{ImageFetcher, PrefetchError};
+pub use report::{RouteTestReport, models_list, route_test};
+pub use sniff::{BodyKind, sniff_body};
+pub use state::{InFlight, ProxyDeps, ProxyState};

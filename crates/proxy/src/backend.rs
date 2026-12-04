@@ -1,0 +1,68 @@
+//! Subscription execution backend abstraction (served by the ACP harness router).
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures::stream::BoxStream;
+use pill_router_core::AccountConfig;
+use pill_router_core::routing::SessionKey;
+use thiserror::Error;
+
+use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent};
+
+/// Per-attempt execution context.
+#[derive(Debug, Clone)]
+pub struct ExecContext {
+    /// Private/unlogged request.
+    pub private: bool,
+    pub session: Option<SessionKey>,
+    /// Stamp for the monotonic 429 lock guard.
+    pub sent_at: DateTime<Utc>,
+    /// Canonical model requested by the client.
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Error, PartialEq)]
+pub enum ExecError {
+    #[error("quota exhausted (resets at {reset_at:?})")]
+    QuotaExhausted { reset_at: Option<DateTime<Utc>> },
+    /// Short-lived rate limit: lock the target briefly (until `retry_at` when known).
+    #[error("rate limited (retry at {retry_at:?})")]
+    RateLimited { retry_at: Option<DateTime<Utc>> },
+    /// This target cannot serve this request (e.g. client-side tools on a
+    /// harness route): skip it without locking it.
+    #[error("unsupported on this target: {0}")]
+    Unsupported(String),
+    #[error("transient upstream failure: {0}")]
+    Transient(String),
+    #[error("fatal backend failure: {0}")]
+    Fatal(String),
+    #[error("request rejected: {0}")]
+    Client(String),
+}
+
+impl ExecError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            ExecError::QuotaExhausted { .. } => ErrorKind::QuotaExhausted,
+            ExecError::Transient(_) | ExecError::RateLimited { .. } => ErrorKind::Transient,
+            ExecError::Fatal(_) | ExecError::Unsupported(_) => ErrorKind::Other,
+            ExecError::Client(_) => ErrorKind::Invalid,
+        }
+    }
+}
+
+/// Why harness (ACP) targets are skipped for requests with client-side tools.
+pub const CLIENT_TOOLS_UNSUPPORTED: &str = "client tools unsupported on subscription harness route";
+
+pub type CanonicalStream = BoxStream<'static, Result<StreamEvent, ExecError>>;
+
+/// Serves a subscription account for HTTP clients (e.g. through its ACP harness).
+#[async_trait]
+pub trait SubscriptionBackend: Send + Sync {
+    async fn execute(
+        &self,
+        account: &AccountConfig,
+        req: &CanonicalRequest,
+        ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError>;
+}

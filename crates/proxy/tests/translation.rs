@@ -1,0 +1,508 @@
+//! Protocol translation, thinking + signature preservation, same-dialect passthrough.
+
+mod common;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::HeaderMap;
+use axum::routing::post;
+use common::*;
+use pill_router_core::signatures::{SignatureNamespace, signature_key};
+use serde_json::{Value, json};
+
+fn route(provider_id: &str, dialect: &str, base: &str, model: &str) -> String {
+    format!(
+        r#"
+        [[api_providers]]
+        id = "{provider_id}"
+        dialect = "{dialect}"
+        base_url = "{base}"
+
+        [[models]]
+        model = "{model}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["{provider_id}"] }}
+        "#
+    )
+}
+
+fn mock(
+    path: &'static str,
+    rec: Recorder,
+    reply: impl Fn() -> axum::response::Response + Clone + Send + Sync + 'static,
+) -> Router {
+    Router::new().route(
+        path,
+        post(move |h: HeaderMap, b: Bytes| {
+            let rec = rec.clone();
+            let reply = reply.clone();
+            async move {
+                rec.record(&h, &b);
+                reply()
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn same_dialect_passthrough_is_byte_exact() {
+    let rec = Recorder::default();
+    // Unusual spacing and an unknown event type must survive untouched.
+    let upstream = format!(
+        "{}event: vendor_extension\ndata: {{\"x\":   1}}\n\n",
+        anthropic_text_sse("exact bytes")
+    );
+    let up = upstream.clone();
+    let base = spawn(mock("/v1/messages", rec.clone(), move || sse(up.clone()))).await;
+    let h = Harness::new(&route("p", "anthropic_messages", &base, "claude-opus-5-5"));
+    let (status, _, body) = h
+        .post_with(
+            "/v1/messages",
+            json!({"model": "claude-opus-5-5", "max_tokens": 9, "stream": true, "metadata": {"user_id": "u-1"},
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            &[("anthropic-beta", "context-management-2025-06-27")],
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body.as_ref(), upstream.as_bytes());
+    // unknown fields and betas forwarded on the passthrough path
+    assert_eq!(rec.last_body()["metadata"]["user_id"], "u-1");
+    assert_eq!(
+        rec.last_headers()["anthropic-beta"],
+        "context-management-2025-06-27"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_client_to_openai_chat_upstream_with_thinking_and_tools() {
+    let rec = Recorder::default();
+    let chunks = [
+        json!({"id": "c1", "model": "gpt-6", "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "Let me think."}}]}),
+        json!({"id": "c1", "choices": [{"index": 0, "delta": {"content": "Calling a tool."}}]}),
+        json!({"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": ""}}]}}]}),
+        json!({"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"city\":\"Paris\"}"}}]}}]}),
+        json!({"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        json!({"id": "c1", "choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 100}, "completion_tokens_details": {"reasoning_tokens": 8}}}),
+    ];
+    let mut body = String::new();
+    for c in &chunks {
+        body.push_str(&format!("data: {c}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    let base = spawn(mock("/v1/chat/completions", rec.clone(), move || {
+        sse(body.clone())
+    }))
+    .await;
+    let h = Harness::new(&route(
+        "oa",
+        "openai_chat",
+        &format!("{base}/v1"),
+        "gpt-6-astra",
+    ));
+    let (status, _, out) = h
+        .post(
+            "/v1/messages",
+            json!({
+                "model": "gpt-6-astra", "max_tokens": 100, "stream": true,
+                "system": "be brief",
+                "tools": [{"name": "get_weather", "description": "weather", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "weather?"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "t0", "name": "get_weather", "input": {"city": "Rome"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t0", "content": "sunny"}]}
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    // Upstream got a proper chat request.
+    let up = rec.last_body();
+    assert_eq!(
+        up["messages"][0],
+        json!({"role": "system", "content": "be brief"})
+    );
+    assert_eq!(
+        up["messages"][2]["tool_calls"][0]["function"]["name"],
+        "get_weather"
+    );
+    assert_eq!(
+        up["messages"][3],
+        json!({"role": "tool", "tool_call_id": "t0", "content": "sunny"})
+    );
+    assert_eq!(up["tools"][0]["function"]["name"], "get_weather");
+    assert_eq!(up["stream_options"]["include_usage"], true);
+
+    // Client got a well-formed Anthropic stream.
+    let fr = frames(&out);
+    let names: Vec<String> = fr.iter().filter_map(|(e, _)| e.clone()).collect();
+    assert_eq!(names.first().map(String::as_str), Some("message_start"));
+    assert_eq!(names.last().map(String::as_str), Some("message_stop"));
+    let deltas: Vec<&Value> = fr
+        .iter()
+        .filter(|(e, _)| e.as_deref() == Some("content_block_delta"))
+        .map(|(_, v)| v)
+        .collect();
+    assert!(
+        deltas
+            .iter()
+            .any(|d| d["delta"]["thinking"] == "Let me think.")
+    );
+    assert!(
+        deltas
+            .iter()
+            .any(|d| d["delta"]["text"] == "Calling a tool.")
+    );
+    assert!(
+        deltas
+            .iter()
+            .any(|d| d["delta"]["partial_json"] == "{\"city\":\"Paris\"}")
+    );
+    let tool_start = fr
+        .iter()
+        .find(|(e, v)| {
+            e.as_deref() == Some("content_block_start") && v["content_block"]["type"] == "tool_use"
+        })
+        .unwrap();
+    assert_eq!(tool_start.1["content_block"]["id"], "call_1");
+    let md = fr
+        .iter()
+        .find(|(e, _)| e.as_deref() == Some("message_delta"))
+        .unwrap();
+    assert_eq!(md.1["delta"]["stop_reason"], "tool_use");
+    assert_eq!(md.1["usage"]["cache_read_input_tokens"], 100);
+    assert_eq!(md.1["usage"]["input_tokens"], 20);
+}
+
+#[tokio::test]
+async fn openai_chat_client_to_anthropic_upstream_captures_signature() {
+    let rec = Recorder::default();
+    let up = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Deep thought.\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"claude-sig-1\"}}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"42\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n";
+    let base = spawn(mock("/v1/messages", rec.clone(), move || sse(up))).await;
+    let h = Harness::new(&route("an", "anthropic_messages", &base, "claude-opus-5-5"));
+    let (status, _, out) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "claude-opus-5-5", "stream": true, "reasoning_effort": "high",
+                   "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "q"}]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let upb = rec.last_body();
+    assert_eq!(upb["system"], "sys");
+    assert_eq!(upb["thinking"]["type"], "enabled");
+    assert_eq!(upb["thinking"]["budget_tokens"], 16000);
+    let fr = frames(&out);
+    let reasoning: String = fr
+        .iter()
+        .filter_map(|(_, v)| v["choices"][0]["delta"]["reasoning_content"].as_str())
+        .collect();
+    let text: String = fr
+        .iter()
+        .filter_map(|(_, v)| v["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!((reasoning.as_str(), text.as_str()), ("Deep thought.", "42"));
+    // signature captured for the claude family, keyed by the thinking text
+    let key = signature_key("Deep thought.");
+    assert_eq!(
+        h.state
+            .signatures
+            .lookup(SignatureNamespace::Captured, "claude-sonnet-5-5", &key)
+            .unwrap()
+            .as_deref(),
+        Some("claude-sig-1")
+    );
+    assert!(
+        h.state
+            .signatures
+            .lookup(SignatureNamespace::Captured, "gemini-4-neon", &key)
+            .unwrap()
+            .is_none()
+    );
+
+    // Next turn from the chat client carries reasoning_content without a signature:
+    // the stored claude signature is injected for the claude upstream.
+    let (status, _, _) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "claude-opus-5-5", "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "reasoning_content": "Deep thought.", "content": "42"},
+                {"role": "user", "content": "and?"}
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let upb = rec.last_body();
+    assert_eq!(
+        upb["messages"][1]["content"][0],
+        json!({"type": "thinking", "thinking": "Deep thought.", "signature": "claude-sig-1"})
+    );
+}
+
+#[tokio::test]
+async fn signatures_never_cross_claude_and_gemini() {
+    let rec = Recorder::default();
+    let gem_reply = json!({"candidates": [{"content": {"role": "model", "parts": [
+        {"text": "Gemini ponders.", "thought": true, "thoughtSignature": "gem-sig-7"},
+        {"text": "answer"}
+    ]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "thoughtsTokenCount": 3}});
+    let base = spawn(mock(
+        "/v1beta/models/gemini-4-neon:generateContent",
+        rec.clone(),
+        move || json_resp(200, gem_reply.clone()),
+    ))
+    .await;
+    let h = Harness::new(&route("gm", "gemini_native", &base, "gemini-4-neon"));
+    h.add_key("gm", "gk-test-key-123456");
+
+    // Anthropic client replays a *Claude*-signed thinking block to a Gemini route.
+    let (status, _, out) = h
+        .post(
+            "/v1/messages",
+            json!({"model": "gemini-4-neon", "max_tokens": 50, "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Claude pondered.", "signature": "claude-sig-xyz"},
+                    {"type": "text", "text": "prev"}
+                ]},
+                {"role": "user", "content": "go on"}
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let upstream = rec.last_body().to_string();
+    assert!(
+        !upstream.contains("claude-sig-xyz"),
+        "claude signature leaked to gemini: {upstream}"
+    );
+    assert!(!upstream.contains("Claude pondered."));
+    assert_eq!(rec.last_headers()["x-goog-api-key"], "gk-test-key-123456");
+    // Anthropic-shaped non-stream reply assembled from Gemini output.
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["content"][0]["type"], "thinking");
+    // The Gemini signature is never handed to an Anthropic client (a Claude
+    // upstream would reject it if the client replayed it).
+    assert!(
+        !String::from_utf8_lossy(&out).contains("gem-sig-7"),
+        "gemini signature leaked to an anthropic client"
+    );
+    assert_eq!(v["content"][1]["text"], "answer");
+    assert_eq!(v["usage"]["output_tokens"], 5);
+
+    // The Gemini signature was captured for the gemini family only.
+    let key = signature_key("Gemini ponders.");
+    assert_eq!(
+        h.state
+            .signatures
+            .lookup(SignatureNamespace::Captured, "gemini-4-neon", &key)
+            .unwrap()
+            .as_deref(),
+        Some("gem-sig-7")
+    );
+    assert!(
+        h.state
+            .signatures
+            .lookup(SignatureNamespace::Captured, "claude-opus-5-5", &key)
+            .unwrap()
+            .is_none()
+    );
+
+    // Replay through a chat client (no signature in the wire format): injected for gemini.
+    let (status, _, _) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "gemini-4-neon", "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "reasoning_content": "Gemini ponders.", "content": "answer"},
+                {"role": "user", "content": "more"}
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let parts = &rec.last_body()["contents"][1]["parts"];
+    assert_eq!(
+        parts[0],
+        json!({"text": "Gemini ponders.", "thought": true, "thoughtSignature": "gem-sig-7"})
+    );
+
+    // Next turn: the client replays the (unsigned) Gemini thinking; the router
+    // re-injects the captured Gemini signature for the Gemini upstream.
+    let (status, _, _) = h
+        .post(
+            "/v1/messages",
+            json!({"model": "gemini-4-neon", "max_tokens": 50, "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Gemini ponders."},
+                    {"type": "text", "text": "answer"}
+                ]},
+                {"role": "user", "content": "more"}
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let parts = rec.last_body()["contents"][1]["parts"].clone();
+    assert_eq!(
+        parts[0],
+        json!({"text": "Gemini ponders.", "thought": true, "thoughtSignature": "gem-sig-7"})
+    );
+}
+
+#[tokio::test]
+async fn private_requests_use_private_signature_namespace() {
+    let rec = Recorder::default();
+    let up = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"secret plan\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"priv-sig\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n";
+    let base = spawn(mock("/v1/messages", rec.clone(), move || sse(up))).await;
+    let h = Harness::new(&route("an", "anthropic_messages", &base, "claude-opus-5-5"));
+    let (status, _, _) = h
+        .post_with(
+            "/v1/chat/completions",
+            json!({"model": "claude-opus-5-5", "stream": true, "messages": [{"role": "user", "content": "x"}]}),
+            &[("x-pill-private", "1")],
+        )
+        .await;
+    assert_eq!(status, 200);
+    let key = signature_key("secret plan");
+    assert!(
+        h.state
+            .signatures
+            .lookup(SignatureNamespace::Captured, "claude-opus-5-5", &key)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        h.state
+            .signatures
+            .lookup(SignatureNamespace::Private, "claude-opus-5-5", &key)
+            .unwrap()
+            .as_deref(),
+        Some("priv-sig")
+    );
+    assert!(h.db.get_signature("claude", &key).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn responses_client_to_anthropic_upstream_non_stream() {
+    let rec = Recorder::default();
+    let reply = json!({"id": "msg_9", "type": "message", "content": [
+        {"type": "thinking", "thinking": "hmm", "signature": "s9"},
+        {"type": "text", "text": "done"},
+        {"type": "tool_use", "id": "tu_1", "name": "run", "input": {"cmd": "ls"}}
+    ], "stop_reason": "tool_use", "usage": {"input_tokens": 7, "output_tokens": 3, "cache_creation_input_tokens": 50}});
+    let base = spawn(mock("/v1/messages", rec.clone(), move || {
+        json_resp(200, reply.clone())
+    }))
+    .await;
+    let h = Harness::new(&route("an", "anthropic_messages", &base, "claude-opus-5-5"));
+    let (status, _, out) = h
+        .post(
+            "/v1/responses",
+            json!({"model": "claude-opus-5-5", "instructions": "sys", "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "list"}]},
+                {"type": "function_call", "call_id": "c0", "name": "run", "arguments": "{\"cmd\":\"pwd\"}"},
+                {"type": "function_call_output", "call_id": "c0", "output": "/home"}
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let upb = rec.last_body();
+    assert_eq!(upb["system"], "sys");
+    assert_eq!(upb["messages"][1]["content"][0]["type"], "tool_use");
+    assert_eq!(upb["messages"][2]["content"][0]["type"], "tool_result");
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["object"], "response");
+    let types: Vec<&str> = v["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, vec!["reasoning", "message", "function_call"]);
+    // A Claude signature is not OpenAI `encrypted_content`: never shown to a
+    // Responses client (it stays server-side for the next Claude turn).
+    assert!(v["output"][0].get("encrypted_content").is_none());
+    assert_eq!(v["output"][0]["summary"][0]["text"], "hmm");
+    assert_eq!(v["output"][2]["call_id"], "tu_1");
+    assert_eq!(v["usage"]["input_tokens"], 57);
+}
+
+#[tokio::test]
+async fn cross_family_tool_loop_survives_thinking_signature_stripping() {
+    // Claude target: the replayed tool-calling turn came from another family,
+    // so its thinking is stripped and extended thinking must be turned off.
+    let rec = Recorder::default();
+    let reply = json!({"id": "msg_1", "type": "message", "content": [
+        {"type": "text", "text": "done"}
+    ], "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 1}});
+    let base = spawn(mock("/v1/messages", rec.clone(), move || {
+        json_resp(200, reply.clone())
+    }))
+    .await;
+    let h = Harness::new(&route("an", "anthropic_messages", &base, "claude-opus-5-5"));
+    let (status, _, _) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "claude-opus-5-5", "reasoning_effort": "high", "messages": [
+                {"role": "user", "content": "list"},
+                {"role": "assistant", "reasoning_content": "other family plan", "content": null,
+                 "tool_calls": [{"id": "c1", "type": "function",
+                                 "function": {"name": "run", "arguments": "{\"cmd\":\"ls\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "a.txt"}
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let upb = rec.last_body();
+    assert!(upb.get("thinking").is_none(), "{upb}");
+    assert_eq!(upb["messages"][1]["content"][0]["type"], "tool_use");
+
+    // Gemini target: a Claude-produced tool call has no Gemini signature, so
+    // the documented placeholder is attached to the functionCall part.
+    let rec = Recorder::default();
+    let gem_reply = json!({"candidates": [{"content": {"role": "model", "parts": [
+        {"text": "ok"}
+    ]}, "finishReason": "STOP"}]});
+    let base = spawn(mock(
+        "/v1beta/models/gemini-4-neon:generateContent",
+        rec.clone(),
+        move || json_resp(200, gem_reply.clone()),
+    ))
+    .await;
+    let h = Harness::new(&route("gm", "gemini_native", &base, "gemini-4-neon"));
+    h.add_key("gm", "gk-test-key-123456");
+    let (status, _, _) = h
+        .post(
+            "/v1/messages",
+            json!({"model": "gemini-4-neon", "max_tokens": 50, "messages": [
+                {"role": "user", "content": "list"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Claude plan.", "signature": "claude-sig-1"},
+                    {"type": "tool_use", "id": "tu_1", "name": "run", "input": {"cmd": "ls"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "a.txt"}
+                ]}
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let upb = rec.last_body();
+    assert!(!upb.to_string().contains("claude-sig-1"), "{upb}");
+    let call = upb["contents"][1]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p.get("functionCall").is_some())
+        .cloned()
+        .unwrap();
+    assert_eq!(call["functionCall"]["name"], "run");
+    assert_eq!(call["thoughtSignature"], "skip_thought_signature_validator");
+}

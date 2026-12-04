@@ -1,0 +1,581 @@
+//! Control-plane operations over accounts, model routes, API providers, policy,
+//! usage and errors. Every DTO here is secret-free by construction.
+
+use chrono::Duration;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+use pill_router_core::config::{
+    ApiProviderConfig, BreakerConfig, ParamTransforms, Pricing, validate_resource_id,
+};
+use pill_router_core::grants::ConsumeMode;
+use pill_router_core::routing::{ModelRoute, RouteTier, account_key};
+use pill_router_core::usage::UsageTotals;
+use pill_router_core::{ApiDialect, SecretString, SubscriptionProvider};
+
+use super::{ControlError, ControlPlane, arg, opt_arg};
+
+/// For `Option<Option<T>>` update fields with `#[serde(default)]`: an omitted
+/// field stays `None` (keep), JSON `null` becomes `Some(None)` (clear) and a
+/// value becomes `Some(Some(v))` (set). Plain `Option<Option<T>>` would read
+/// `null` as omitted, so a value could never be cleared.
+fn deserialize_nullable_option<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+impl ControlPlane {
+    pub(crate) fn account_view(&self, id: &str) -> Result<Value, ControlError> {
+        let cfg = self.config.current();
+        let acct = cfg
+            .account(id)
+            .ok_or_else(|| ControlError::NotFound(format!("account `{id}`")))?;
+        let rec = self.db.get_account(id)?;
+        let now = self.clock.now();
+        let quota = self.router.quotas().get(id);
+        let lock = self.router.locks().get(&account_key(id), now);
+        let grants: Vec<Value> = self
+            .db
+            .list_grants()?
+            .into_iter()
+            .filter(|g| g.account_id == id)
+            .map(|g| {
+                let expiring_soon = g
+                    .expires_at
+                    .is_some_and(|e| e > now && e - now < Duration::hours(48));
+                json!({
+                    "id": g.id, "label": g.label, "scope": g.scope, "clears": g.clears,
+                    "restarts_week": g.restarts_week, "requires_limit": g.requires_limit,
+                    "expires_at": g.expires_at, "usable_now": g.redeemable_at(now),
+                    "resets_left": g.resets_left, "expiring_soon": expiring_soon,
+                    "effective_mode": cfg.reset_policy.effective(g.provider, &g.id),
+                })
+            })
+            .collect();
+        let expiring_soon = grants
+            .iter()
+            .any(|g| g.get("expiring_soon").and_then(Value::as_bool) == Some(true));
+        let status = rec
+            .as_ref()
+            .map(|r| r.status.clone())
+            .unwrap_or_else(|| "pending".into());
+        let needs_signin = rec.as_ref().is_none_or(|r| !r.has_credential)
+            || status == "needs_signin"
+            || quota.as_ref().is_some_and(|q| q.needs_signin);
+        let validation_required = status == "validation_required"
+            || quota.as_ref().is_some_and(|q| q.validation_required);
+        Ok(json!({
+            "id": acct.id,
+            "provider": acct.provider,
+            "label": acct.label,
+            "plan_tier": acct.plan_tier,
+            "enabled": acct.enabled,
+            "http_oauth_enabled": acct.http_oauth_enabled,
+            "http_oauth_supported": acct.provider.supports_http_oauth(),
+            "status": status,
+            "needs_signin": needs_signin,
+            "validation_required": validation_required,
+            "expiring_soon": expiring_soon,
+            "last_error": rec.as_ref().and_then(|r| r.last_error.clone()),
+            "last_checked_at": rec.as_ref().and_then(|r| r.last_checked_at),
+            "credential_expires_at": rec.as_ref().and_then(|r| r.credential_expires_at),
+            "buckets": quota.as_ref().map(|q| q.buckets.clone()).unwrap_or_default(),
+            "lock": lock,
+            "active_sessions": self.router.active_sessions(&account_key(id)),
+            "grants": grants,
+        }))
+    }
+
+    pub async fn accounts_list(&self) -> Result<Value, ControlError> {
+        let cfg = self.config.current();
+        let accounts = cfg
+            .accounts
+            .iter()
+            .map(|a| self.account_view(&a.id))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({ "accounts": accounts }))
+    }
+
+    pub async fn account_toggle(&self, args: Value) -> Result<Value, ControlError> {
+        let id: String = arg(&args, "account_id")?;
+        validate_resource_id("account", &id)?;
+        let enabled: Option<bool> = opt_arg(&args, "enabled")?;
+        let http: Option<bool> = opt_arg(&args, "http_oauth_enabled")?;
+        if enabled.is_none() && http.is_none() {
+            return Err(ControlError::Invalid(
+                "pass `enabled` and/or `http_oauth_enabled`".into(),
+            ));
+        }
+        self.config.update(|c| {
+            let a =
+                c.accounts.iter_mut().find(|a| a.id == id).ok_or_else(|| {
+                    pill_router_core::CoreError::NotFound(format!("account `{id}`"))
+                })?;
+            if let Some(h) = http {
+                a.provider.check_http_oauth(h)?;
+                a.http_oauth_enabled = h;
+            }
+            if let Some(e) = enabled {
+                a.enabled = e;
+            }
+            Ok(())
+        })?;
+        if let Some(e) = enabled {
+            let status = if e { "active" } else { "disabled" };
+            let _ = self.db.set_account_status(&id, status, None);
+        }
+        self.account_view(&id)
+    }
+
+    pub async fn account_remove(&self, args: Value) -> Result<Value, ControlError> {
+        let id: String = arg(&args, "account_id")?;
+        validate_resource_id("account", &id)?;
+        // Verify the account exists *before* touching anything on disk, so a
+        // typo can never delete another account's (or an unrelated) home dir.
+        let in_config = self.config.current().account(&id).is_some();
+        let in_db = self.db.get_account(&id)?.is_some();
+        if !in_config && !in_db {
+            return Err(ControlError::NotFound(format!("account `{id}`")));
+        }
+        let mut existed = false;
+        self.config.update(|c| {
+            let before = c.accounts.len();
+            c.accounts.retain(|a| a.id != id);
+            existed = c.accounts.len() != before;
+            for m in &mut c.models {
+                for t in &mut m.tiers {
+                    if let pill_router_core::routing::TierTarget::SubscriptionPool {
+                        accounts,
+                        ..
+                    } = &mut t.target
+                    {
+                        accounts.retain(|a| a != &id);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let wiped = self.db.delete_account(&id)?;
+        self.router.quotas().remove(&id);
+        self.router.locks().clear(&account_key(&id));
+        self.remove_account_home(&id).await;
+        Ok(json!({"removed": id, "was_configured": existed, "vault_entry_wiped": wiped}))
+    }
+
+    pub async fn models_list(&self) -> Result<Value, ControlError> {
+        let cfg = self.config.current();
+        let models: Vec<Value> = cfg
+            .models
+            .iter()
+            .map(|m| {
+                let health = match self.router.plan_readonly(&cfg, &m.model, None) {
+                    Ok(plan) => {
+                        let chain = plan.chain();
+                        json!({"available": !chain.is_empty(), "targets": chain.len(), "first": chain.first()})
+                    }
+                    Err(e) => json!({"available": false, "targets": 0, "reason": e.to_string()}),
+                };
+                json!({
+                    "model": m.model,
+                    "aliases": m.aliases,
+                    "image_generation": m.image_generation,
+                    "tiers": m.tiers.len(),
+                    "health": health,
+                })
+            })
+            .collect();
+        Ok(json!({ "models": models }))
+    }
+
+    pub async fn model_route_get(&self, args: Value) -> Result<Value, ControlError> {
+        let model: String = arg(&args, "model")?;
+        let cfg = self.config.current();
+        let route = cfg
+            .route(&model)
+            .ok_or_else(|| ControlError::NotFound(format!("model `{model}`")))?;
+        Ok(serde_json::to_value(route)?)
+    }
+
+    pub async fn model_route_set(&self, args: Value) -> Result<Value, ControlError> {
+        let model: String = arg(&args, "model")?;
+        let tiers: Vec<RouteTier> = arg(&args, "tiers")?;
+        let aliases: Vec<String> = opt_arg(&args, "aliases")?.unwrap_or_default();
+        let image_generation: bool = opt_arg(&args, "image_generation")?.unwrap_or(false);
+        let route = ModelRoute {
+            model: model.clone(),
+            aliases,
+            image_generation,
+            tiers,
+        };
+        let r2 = route.clone();
+        self.config.update(move |c| {
+            match c.models.iter_mut().find(|m| m.model == r2.model) {
+                Some(m) => *m = r2,
+                None => c.models.push(r2),
+            }
+            Ok(())
+        })?;
+        self.db.save_model_route(&route)?;
+        Ok(serde_json::to_value(route)?)
+    }
+
+    pub async fn model_route_delete(&self, args: Value) -> Result<Value, ControlError> {
+        let model: String = arg(&args, "model")?;
+        if !self
+            .config
+            .current()
+            .models
+            .iter()
+            .any(|m| m.model == model)
+        {
+            return Err(ControlError::NotFound(format!("model `{model}`")));
+        }
+        let mut existed = false;
+        self.config.update(|c| {
+            let before = c.models.len();
+            c.models.retain(|m| m.model != model);
+            existed = c.models.len() != before;
+            Ok(())
+        })?;
+        // A concurrent delete may have won between the check and the update.
+        if !existed {
+            return Err(ControlError::NotFound(format!("model `{model}`")));
+        }
+        self.db.delete_model_route(&model)?;
+        Ok(json!({"deleted": true, "model": model}))
+    }
+
+    pub(crate) fn provider_view(&self, p: &ApiProviderConfig) -> Result<Value, ControlError> {
+        let keys = self.db.list_api_provider_keys(&p.id)?;
+        Ok(json!({
+            "id": p.id,
+            "name": p.name,
+            "dialect": p.dialect,
+            "base_url": p.base_url,
+            "enabled": p.enabled,
+            "headers": p.display_headers(),
+            "model_aliases": p.model_aliases,
+            "transforms": p.transforms,
+            "daily_cap_usd": p.daily_cap_usd,
+            "monthly_cap_usd": p.monthly_cap_usd,
+            "weight": p.weight,
+            "priority": p.priority,
+            "pricing": p.pricing,
+            "breaker": p.breaker,
+            "keys": keys.iter().map(|k| json!({"id": k.id, "hint": k.hint})).collect::<Vec<_>>(),
+        }))
+    }
+
+    pub async fn api_provider_list(&self) -> Result<Value, ControlError> {
+        let cfg = self.config.current();
+        let health = self.api_provider_health();
+        let providers = cfg
+            .api_providers
+            .iter()
+            .map(|p| {
+                let mut v = self.provider_view(p)?;
+                if let Some(h) = health.get(&p.id) {
+                    v["health"] = h.clone();
+                }
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>, ControlError>>()?;
+        Ok(json!({ "providers": providers }))
+    }
+
+    pub async fn api_provider_upsert(&self, args: Value) -> Result<Value, ControlError> {
+        #[derive(Deserialize)]
+        struct Upsert {
+            id: String,
+            #[serde(default)]
+            name: Option<String>,
+            dialect: ApiDialect,
+            base_url: String,
+            #[serde(default)]
+            api_keys: Vec<SecretString>,
+            #[serde(default)]
+            headers: Option<BTreeMap<String, String>>,
+            #[serde(default)]
+            model_aliases: Option<BTreeMap<String, String>>,
+            #[serde(default)]
+            transforms: Option<ParamTransforms>,
+            #[serde(default, deserialize_with = "deserialize_nullable_option")]
+            daily_cap_usd: Option<Option<f64>>,
+            #[serde(default, deserialize_with = "deserialize_nullable_option")]
+            monthly_cap_usd: Option<Option<f64>>,
+            #[serde(default)]
+            weight: Option<u32>,
+            #[serde(default)]
+            priority: Option<i32>,
+            #[serde(default)]
+            pricing: Option<Pricing>,
+            #[serde(default)]
+            breaker: Option<BreakerConfig>,
+            #[serde(default)]
+            enabled: Option<bool>,
+        }
+        let u: Upsert =
+            serde_json::from_value(args).map_err(|e| ControlError::Invalid(e.to_string()))?;
+        validate_resource_id("api provider", &u.id)?;
+        let id = u.id.clone();
+        self.config.update(|c| {
+            let existing = c.api_providers.iter().position(|p| p.id == u.id);
+            let mut p = match existing {
+                Some(i) => c.api_providers[i].clone(),
+                None => ApiProviderConfig {
+                    id: u.id.clone(),
+                    name: String::new(),
+                    dialect: u.dialect,
+                    base_url: u.base_url.clone(),
+                    api_keys: Vec::new(),
+                    headers: BTreeMap::new(),
+                    model_aliases: BTreeMap::new(),
+                    transforms: ParamTransforms::default(),
+                    retry_statuses: vec![408, 429, 500, 502, 503, 504, 529],
+                    breaker: BreakerConfig::default(),
+                    daily_cap_usd: None,
+                    monthly_cap_usd: None,
+                    weight: 1,
+                    priority: 0,
+                    pricing: Pricing::default(),
+                    enabled: true,
+                    timeout_secs: 600,
+                },
+            };
+            p.dialect = u.dialect;
+            p.base_url = u.base_url.clone();
+            if let Some(n) = &u.name {
+                p.name = n.clone();
+            }
+            if let Some(h) = &u.headers {
+                p.headers = h.clone();
+            }
+            if let Some(a) = &u.model_aliases {
+                p.model_aliases = a.clone();
+            }
+            if let Some(t) = &u.transforms {
+                p.transforms = t.clone();
+            }
+            if let Some(d) = u.daily_cap_usd {
+                p.daily_cap_usd = d;
+            }
+            if let Some(m) = u.monthly_cap_usd {
+                p.monthly_cap_usd = m;
+            }
+            if let Some(w) = u.weight {
+                p.weight = w;
+            }
+            if let Some(pr) = u.priority {
+                p.priority = pr;
+            }
+            if let Some(pr) = &u.pricing {
+                p.pricing = pr.clone();
+            }
+            if let Some(b) = &u.breaker {
+                p.breaker = b.clone();
+            }
+            if let Some(e) = u.enabled {
+                p.enabled = e;
+            }
+            match existing {
+                Some(i) => c.api_providers[i] = p,
+                None => c.api_providers.push(p),
+            }
+            Ok(())
+        })?;
+        let cfg = self.config.current();
+        let p = cfg
+            .api_provider(&id)
+            .ok_or_else(|| ControlError::Internal("provider vanished after upsert".into()))?;
+        self.db
+            .upsert_api_provider_meta(&p.id, p.dialect.as_str(), &p.base_url)?;
+        for key in &u.api_keys {
+            self.db.add_api_provider_key(&self.vault, &id, key)?;
+        }
+        self.provider_view(p)
+    }
+
+    pub async fn api_provider_delete(&self, args: Value) -> Result<Value, ControlError> {
+        let id: String = arg(&args, "id")?;
+        let cfg = self.config.current();
+        if cfg.api_provider(&id).is_none() {
+            return Err(ControlError::NotFound(format!("api provider `{id}`")));
+        }
+        let referenced: Vec<String> = cfg
+            .models
+            .iter()
+            .filter(|m| {
+                m.tiers.iter().any(|t| {
+                    matches!(&t.target, pill_router_core::routing::TierTarget::ApiProviderPool { providers } if providers.contains(&id))
+                })
+            })
+            .map(|m| m.model.clone())
+            .collect();
+        self.config.update(|c| {
+            c.api_providers.retain(|p| p.id != id);
+            for m in &mut c.models {
+                for t in &mut m.tiers {
+                    if let pill_router_core::routing::TierTarget::ApiProviderPool { providers } = &mut t.target {
+                        providers.retain(|p| p != &id);
+                    }
+                }
+                m.tiers.retain(|t| {
+                    !matches!(&t.target, pill_router_core::routing::TierTarget::ApiProviderPool { providers } if providers.is_empty())
+                });
+            }
+            c.models.retain(|m| !m.tiers.is_empty());
+            Ok(())
+        })?;
+        self.db.delete_api_provider(&id)?;
+        Ok(json!({"deleted": id, "routes_updated": referenced}))
+    }
+
+    pub async fn reset_policy_set(&self, args: Value) -> Result<Value, ControlError> {
+        let global: Option<bool> = opt_arg(&args, "auto_consume_enabled")?;
+        let provider: Option<SubscriptionProvider> = opt_arg(&args, "provider")?;
+        let grant: Option<String> = opt_arg(&args, "grant_id")?;
+        let mode: Option<ConsumeMode> = opt_arg(&args, "mode")?;
+        if global.is_none() && mode.is_none() {
+            return Err(ControlError::Invalid(
+                "pass `auto_consume_enabled` and/or `mode`".into(),
+            ));
+        }
+        if mode.is_some() && provider.is_none() && grant.is_none() {
+            return Err(ControlError::Invalid(
+                "`mode` needs `provider` or `grant_id`".into(),
+            ));
+        }
+        if provider.is_some() && grant.is_some() {
+            return Err(ControlError::Invalid(
+                "set `provider` or `grant_id`, not both".into(),
+            ));
+        }
+        let next = self.config.update(|c| {
+            if let Some(g) = global {
+                c.reset_policy.auto_consume_enabled = g;
+            }
+            if let Some(m) = mode {
+                if let Some(p) = provider {
+                    if m == ConsumeMode::Inherit {
+                        c.reset_policy.per_provider.remove(&p);
+                    } else {
+                        c.reset_policy.per_provider.insert(p, m);
+                    }
+                }
+                if let Some(g) = &grant {
+                    if m == ConsumeMode::Inherit {
+                        c.reset_policy.per_grant.remove(g);
+                    } else {
+                        c.reset_policy.per_grant.insert(g.clone(), m);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(g) = global {
+            self.db
+                .set_reset_policy("global", if g { "auto" } else { "suggest_only" })?;
+        }
+        if let Some(m) = mode {
+            let mode_s = serde_json::to_value(m)?
+                .as_str()
+                .unwrap_or("inherit")
+                .to_string();
+            if let Some(p) = provider {
+                self.db
+                    .set_reset_policy(&format!("provider:{p}"), &mode_s)?;
+            }
+            if let Some(g) = &grant {
+                self.db.set_reset_policy(&format!("grant:{g}"), &mode_s)?;
+            }
+        }
+        Ok(json!({ "policy": next.reset_policy }))
+    }
+
+    pub async fn usage_stats(&self, args: Value) -> Result<Value, ControlError> {
+        let hours: i64 = opt_arg(&args, "hours")?.unwrap_or(24);
+        let hours = hours.clamp(1, 720);
+        let since = self.clock.now() - Duration::hours(hours);
+        let rows = self.db.usage_since(since)?;
+        let mut by_model: BTreeMap<String, UsageTotals> = BTreeMap::new();
+        let mut by_target: BTreeMap<String, UsageTotals> = BTreeMap::new();
+        let mut overall = UsageTotals::default();
+        for r in &rows {
+            by_model.entry(r.model.clone()).or_default().add_rollup(r);
+            by_target.entry(r.target.clone()).or_default().add_rollup(r);
+            overall.add_rollup(r);
+        }
+        let fmt = |m: &BTreeMap<String, UsageTotals>| -> Value {
+            m.iter()
+                .map(|(k, t)| {
+                    (
+                        k.clone(),
+                        json!({
+                            "requests": t.requests, "input_tokens": t.input_tokens, "output_tokens": t.output_tokens,
+                            "reasoning_tokens": t.reasoning_tokens, "cache_read_tokens": t.cache_read_tokens,
+                            "cache_write_tokens": t.cache_write_tokens, "cache_hit_rate": t.cache_hit_rate(),
+                            "api_equiv_usd": t.api_equiv_usd, "actual_api_usd": t.actual_api_usd,
+                        }),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let subscription_value: f64 = by_target
+            .iter()
+            .filter(|(k, _)| k.starts_with("acct:"))
+            .map(|(_, t)| t.api_equiv_usd)
+            .sum();
+        Ok(json!({
+            "window_hours": hours,
+            "overall": {
+                "requests": overall.requests,
+                "cache_hit_rate": overall.cache_hit_rate(),
+                "subscription_value_usd": subscription_value,
+                "paid_api_usd": overall.actual_api_usd,
+            },
+            "by_model": fmt(&by_model),
+            "by_target": fmt(&by_target),
+            "live": self.ledger.live().snapshot(),
+        }))
+    }
+
+    pub async fn errors_recent(&self, args: Value) -> Result<Value, ControlError> {
+        let limit: usize = opt_arg(&args, "limit")?.unwrap_or(50);
+        let events = self.db.recent_errors(limit.clamp(1, 500))?;
+        let upstream = events
+            .iter()
+            .filter(|e| e.provenance == pill_router_core::usage::ErrorProvenance::Upstream)
+            .count();
+        Ok(json!({
+            "errors": events,
+            "counts": {"upstream": upstream, "local": events.len() - upstream},
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Caps {
+        #[serde(default, deserialize_with = "deserialize_nullable_option")]
+        cap: Option<Option<f64>>,
+    }
+
+    fn cap(v: Value) -> Option<Option<f64>> {
+        serde_json::from_value::<Caps>(v).unwrap().cap
+    }
+
+    #[test]
+    fn nullable_option_distinguishes_omitted_null_and_value() {
+        assert_eq!(cap(json!({})), None);
+        assert_eq!(cap(json!({"cap": null})), Some(None));
+        assert_eq!(cap(json!({"cap": 2.5})), Some(Some(2.5)));
+    }
+}

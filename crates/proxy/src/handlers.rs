@@ -1,0 +1,169 @@
+//! Axum handlers for the `/v1/*` data plane.
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Extension, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use pill_router_core::CallerIdentity;
+use pill_router_core::routing::extract_session_key;
+use serde_json::Value;
+
+use crate::dialect;
+use crate::engine::{Endpoint, RequestCtx, error_response, handle, json_response};
+use crate::state::ProxyState;
+
+/// Header marking a request private/unlogged.
+pub const PRIVATE_HEADER: &str = "x-pill-private";
+
+/// Mount the data plane. Auth is layered by the caller; when enabled it inserts
+/// a [`CallerIdentity`] request extension.
+///
+/// Request bodies up to `server.max_body_bytes` (default 64 MiB) are accepted
+/// on these routes (axum's 2 MiB default would reject large multimodal turns).
+pub fn router(state: ProxyState) -> Router {
+    let limit = state.config.current().server.max_body_bytes;
+    Router::new()
+        .route("/v1/messages", post(messages))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/responses", post(responses))
+        .route("/v1/responses/compact", post(compact))
+        .route("/v1/images/generations", post(images))
+        .route("/v1/models", get(models))
+        .layer(axum::extract::DefaultBodyLimit::max(limit))
+        .with_state(state)
+}
+
+fn is_private(headers: &HeaderMap, caller: &Option<CallerIdentity>) -> bool {
+    let header = headers
+        .get(PRIVATE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    header || caller.as_ref().is_some_and(|c| c.private)
+}
+
+async fn dispatch(
+    state: ProxyState,
+    endpoint: Endpoint,
+    headers: HeaderMap,
+    caller: Option<CallerIdentity>,
+    body: Bytes,
+) -> Response {
+    let client = endpoint.client_dialect();
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response(
+                client,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("invalid JSON body: {e}"),
+            );
+        }
+    };
+    let Some(model) = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return error_response(
+            client,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing `model`",
+        );
+    };
+    let lookup = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let session = extract_session_key(None, lookup, Some(&value));
+    let client_stream = endpoint != Endpoint::Compact
+        && value
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let ctx = RequestCtx {
+        endpoint,
+        body_len: body.len(),
+        model,
+        private: is_private(&headers, &caller),
+        session,
+        client_stream,
+        anthropic_beta: headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        caller,
+        body: value,
+    };
+    handle(&state, ctx).await
+}
+
+async fn messages(
+    State(s): State<ProxyState>,
+    h: HeaderMap,
+    c: Option<Extension<CallerIdentity>>,
+    b: Bytes,
+) -> Response {
+    dispatch(s, Endpoint::Messages, h, c.map(|e| e.0), b).await
+}
+
+async fn chat(
+    State(s): State<ProxyState>,
+    h: HeaderMap,
+    c: Option<Extension<CallerIdentity>>,
+    b: Bytes,
+) -> Response {
+    dispatch(s, Endpoint::ChatCompletions, h, c.map(|e| e.0), b).await
+}
+
+async fn responses(
+    State(s): State<ProxyState>,
+    h: HeaderMap,
+    c: Option<Extension<CallerIdentity>>,
+    b: Bytes,
+) -> Response {
+    dispatch(s, Endpoint::Responses, h, c.map(|e| e.0), b).await
+}
+
+async fn compact(
+    State(s): State<ProxyState>,
+    h: HeaderMap,
+    c: Option<Extension<CallerIdentity>>,
+    b: Bytes,
+) -> Response {
+    dispatch(s, Endpoint::Compact, h, c.map(|e| e.0), b).await
+}
+
+async fn images(
+    State(s): State<ProxyState>,
+    h: HeaderMap,
+    c: Option<Extension<CallerIdentity>>,
+    b: Bytes,
+) -> Response {
+    let caller = c.map(|e| e.0);
+    let value: Value = match serde_json::from_slice(&b) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                dialect::error_body(
+                    pill_router_core::ApiDialect::OpenaiChat,
+                    "invalid_request_error",
+                    &format!("invalid JSON body: {e}"),
+                ),
+            );
+        }
+    };
+    let private = is_private(&h, &caller);
+    crate::images::handle_images(&s, value, caller, private).await
+}
+
+async fn models(State(s): State<ProxyState>) -> Response {
+    json_response(StatusCode::OK, crate::report::models_list(&s).await)
+}

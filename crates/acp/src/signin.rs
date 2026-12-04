@@ -1,0 +1,983 @@
+//! Remote sign-in state machine for headless deployments.
+//!
+//! 1. `start_signin(provider, label)` returns either an OAuth authorize URL
+//!    (PKCE S256 + `state`, for Claude Code, Codex and Antigravity) or a device
+//!    code (Muse, via the official CLI's `login --device` in the account's home).
+//! 2. `complete_signin(flow_id, input)` accepts the pasted callback URL, the bare
+//!    code, or `code#state`; validates `state`; exchanges the code; seals the
+//!    resulting credential in the vault; adds the account to the live config
+//!    (with `http_oauth_enabled = false`, so the compliance invariant holds);
+//!    runs a first quota probe; and marks the account active.
+//!
+//! [`SigninManager::start`] with an `account_id` re-signs an existing account:
+//! the new credential replaces that account's vault entry in place and its
+//! `needs_signin` flag and quota lock are cleared, instead of adding a new account.
+//!
+//! PKCE verifiers and device processes never leave this process and are
+//! redacted from every `Debug` / `Serialize` output.
+
+use base64::Engine;
+use chrono::{DateTime, Duration, Utc};
+use pill_router_core::config::AccountConfig;
+use pill_router_core::routing::{ModelPoolRouter, account_key};
+use pill_router_core::{
+    ConfigStore, CoreError, Database, OAuthCredential, SecretString, SubscriptionProvider, Vault,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+use crate::credentials::META_HOME_WRITTEN;
+use crate::error::{AcpError, AcpResult};
+use crate::harness::{MUSE_CREDENTIAL_FILE, account_home, materialize_credential};
+use crate::pollers::{PollerRegistry, apply_poll_result};
+use crate::util::create_private_dir;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenFormat {
+    Json,
+    Form,
+}
+
+/// OAuth endpoints for one provider. Every field is overridable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SigninEndpoints {
+    pub authorize_url: String,
+    pub token_url: String,
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<SecretString>,
+    pub redirect_uri: String,
+    pub scopes: Vec<String>,
+    pub token_format: TokenFormat,
+    #[serde(default)]
+    pub extra_authorize_params: Vec<(String, String)>,
+}
+
+/// Sign-in configuration for all providers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SigninSettings {
+    pub claude_code: SigninEndpoints,
+    pub codex: SigninEndpoints,
+    pub antigravity: SigninEndpoints,
+    /// Arguments for the Muse CLI device login.
+    pub muse_login_args: Vec<String>,
+    pub flow_ttl_secs: u64,
+    /// Max seconds `complete_signin` waits for a device login to finish.
+    pub device_wait_secs: u64,
+}
+
+impl Default for SigninSettings {
+    fn default() -> Self {
+        Self {
+            // Claude Code's client is not open source: its client id must be configured.
+            claude_code: SigninEndpoints {
+                authorize_url: "https://claude.ai/oauth/authorize".into(),
+                token_url: "https://console.anthropic.com/v1/oauth/token".into(),
+                client_id: None,
+                client_secret: None,
+                redirect_uri: "https://console.anthropic.com/oauth/code/callback".into(),
+                scopes: vec![
+                    "org:create_api_key".into(),
+                    "user:profile".into(),
+                    "user:inference".into(),
+                ],
+                token_format: TokenFormat::Json,
+                extra_authorize_params: vec![("code".into(), "true".into())],
+            },
+            // Public PKCE client of the open-source Codex CLI.
+            codex: SigninEndpoints {
+                authorize_url: "https://auth.openai.com/oauth/authorize".into(),
+                token_url: "https://auth.openai.com/oauth/token".into(),
+                client_id: Some("app_EMoamEEZ73f0CkXaXp7hrann".into()),
+                client_secret: None,
+                redirect_uri: "http://localhost:1455/auth/callback".into(),
+                scopes: vec![
+                    "openid".into(),
+                    "profile".into(),
+                    "email".into(),
+                    "offline_access".into(),
+                ],
+                token_format: TokenFormat::Form,
+                extra_authorize_params: vec![
+                    ("id_token_add_organizations".into(), "true".into()),
+                    ("codex_cli_simplified_flow".into(), "true".into()),
+                ],
+            },
+            antigravity: SigninEndpoints {
+                authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+                token_url: "https://oauth2.googleapis.com/token".into(),
+                client_id: None,
+                client_secret: None,
+                redirect_uri: "http://localhost:51121/oauth-callback".into(),
+                scopes: vec![
+                    "https://www.googleapis.com/auth/cloud-platform".into(),
+                    "https://www.googleapis.com/auth/userinfo.email".into(),
+                    "https://www.googleapis.com/auth/userinfo.profile".into(),
+                ],
+                token_format: TokenFormat::Form,
+                extra_authorize_params: vec![
+                    ("access_type".into(), "offline".into()),
+                    ("prompt".into(), "consent".into()),
+                ],
+            },
+            muse_login_args: vec!["login".into(), "--device".into()],
+            flow_ttl_secs: 15 * 60,
+            device_wait_secs: 120,
+        }
+    }
+}
+
+impl SigninSettings {
+    /// Defaults overlaid with `PILL_ROUTER_<PROVIDER>_OAUTH_<FIELD>` environment variables
+    /// (`CLIENT_ID`, `CLIENT_SECRET`, `AUTHORIZE_URL`, `TOKEN_URL`, `REDIRECT_URI`, `SCOPES`).
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let mut s = Self::default();
+        for (prefix, ep) in [
+            ("CLAUDE_CODE", &mut s.claude_code),
+            ("CODEX", &mut s.codex),
+            ("ANTIGRAVITY", &mut s.antigravity),
+        ] {
+            let var = |f: &str| {
+                get(&format!("PILL_ROUTER_{prefix}_OAUTH_{f}")).filter(|v| !v.trim().is_empty())
+            };
+            if let Some(v) = var("CLIENT_ID") {
+                ep.client_id = Some(v);
+            }
+            if let Some(v) = var("CLIENT_SECRET") {
+                ep.client_secret = Some(SecretString::new(v));
+            }
+            if let Some(v) = var("AUTHORIZE_URL") {
+                ep.authorize_url = v;
+            }
+            if let Some(v) = var("TOKEN_URL") {
+                ep.token_url = v;
+            }
+            if let Some(v) = var("REDIRECT_URI") {
+                ep.redirect_uri = v;
+            }
+            if let Some(v) = var("SCOPES") {
+                ep.scopes = v.split_whitespace().map(str::to_string).collect();
+            }
+        }
+        s
+    }
+
+    pub fn endpoints(&self, provider: SubscriptionProvider) -> Option<&SigninEndpoints> {
+        match provider {
+            SubscriptionProvider::ClaudeCode => Some(&self.claude_code),
+            SubscriptionProvider::Codex => Some(&self.codex),
+            SubscriptionProvider::Antigravity => Some(&self.antigravity),
+            SubscriptionProvider::Muse => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigninKind {
+    OauthUrl,
+    DeviceCode,
+}
+
+/// Returned by `start_signin`. Contains no secrets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SigninStart {
+    pub flow_id: String,
+    pub provider: SubscriptionProvider,
+    pub kind: SigninKind,
+    pub auth_url: String,
+    pub user_code: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub instructions: String,
+}
+
+/// Returned by `complete_signin`. Contains no secrets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SigninResult {
+    pub account_id: String,
+    pub provider: SubscriptionProvider,
+    pub status: String,
+    pub plan_tier: Option<String>,
+    pub probe_error: Option<String>,
+}
+
+enum FlowKind {
+    Pkce {
+        verifier: SecretString,
+        state: String,
+        endpoints: SigninEndpoints,
+    },
+    Device {
+        child: tokio::process::Child,
+        account_id: String,
+        home: PathBuf,
+    },
+}
+
+struct Flow {
+    provider: SubscriptionProvider,
+    label: String,
+    /// Existing account this flow re-signs, if any.
+    target_account_id: Option<String>,
+    kind: FlowKind,
+    expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for Flow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match &self.kind {
+            FlowKind::Pkce { .. } => "pkce",
+            FlowKind::Device { .. } => "device",
+        };
+        f.debug_struct("Flow")
+            .field("provider", &self.provider)
+            .field("kind", &kind)
+            .field("target_account_id", &self.target_account_id)
+            .field("verifier", &pill_router_core::REDACTED)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn random_b64(n: usize) -> String {
+    let mut buf = vec![0u8; n];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    b64url(&buf)
+}
+
+/// PKCE S256 challenge for a verifier.
+pub fn pkce_challenge(verifier: &str) -> String {
+    b64url(&Sha256::digest(verifier.as_bytes()))
+}
+
+/// Split pasted sign-in input into `(code, state)`.
+pub fn parse_callback_input(input: &str) -> AcpResult<(String, Option<String>)> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(AcpError::Signin("empty sign-in input".into()));
+    }
+    let from_pairs = |q: &str| {
+        let mut code = None;
+        let mut state = None;
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            match k.as_ref() {
+                "code" => code = Some(v.to_string()),
+                "state" => state = Some(v.to_string()),
+                _ => {}
+            }
+        }
+        (code, state)
+    };
+    if s.starts_with("http://") || s.starts_with("https://") {
+        let u = url::Url::parse(s)
+            .map_err(|e| AcpError::Signin(format!("invalid callback url: {e}")))?;
+        let (mut code, mut state) = from_pairs(u.query().unwrap_or(""));
+        if code.is_none() {
+            (code, state) = from_pairs(u.fragment().unwrap_or(""));
+        } else if state.is_none() {
+            state = u
+                .fragment()
+                .map(str::to_string)
+                .filter(|f| !f.contains('='));
+        }
+        if let Some(err) = url::form_urlencoded::parse(u.query().unwrap_or("").as_bytes())
+            .find(|(k, _)| k == "error")
+            .map(|(_, v)| v.to_string())
+        {
+            return Err(AcpError::Signin(format!("provider returned error: {err}")));
+        }
+        let code = code.ok_or_else(|| AcpError::Signin("callback url has no `code`".into()))?;
+        return Ok((code, state));
+    }
+    if s.contains("code=") {
+        let (code, state) = from_pairs(s.trim_start_matches('?'));
+        let code = code.ok_or_else(|| AcpError::Signin("input has no `code`".into()))?;
+        return Ok((code, state));
+    }
+    if let Some((code, state)) = s.split_once('#') {
+        return Ok((
+            code.to_string(),
+            Some(state.to_string()).filter(|x| !x.is_empty()),
+        ));
+    }
+    Ok((s.to_string(), None))
+}
+
+/// Decode a JWT payload without verification (the token came straight from the
+/// provider's token endpoint over TLS; only non-secret claims are read).
+fn jwt_claims(token: &str) -> Option<Value> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn provider_prefix(p: SubscriptionProvider) -> &'static str {
+    match p {
+        SubscriptionProvider::ClaudeCode => "cc",
+        SubscriptionProvider::Codex => "codex",
+        SubscriptionProvider::Antigravity => "ag",
+        SubscriptionProvider::Muse => "muse",
+    }
+}
+
+fn slug(label: &str) -> String {
+    let mut out = String::new();
+    for c in label.to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').chars().take(32).collect()
+}
+
+pub struct SigninManager {
+    config: ConfigStore,
+    db: Database,
+    vault: Arc<Vault>,
+    pool: Arc<ModelPoolRouter>,
+    data_dir: PathBuf,
+    http: reqwest::Client,
+    settings: SigninSettings,
+    pollers: PollerRegistry,
+    flows: tokio::sync::Mutex<HashMap<String, Flow>>,
+}
+
+impl SigninManager {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: ConfigStore,
+        db: Database,
+        vault: Arc<Vault>,
+        pool: Arc<ModelPoolRouter>,
+        data_dir: impl Into<PathBuf>,
+        http: reqwest::Client,
+        settings: SigninSettings,
+        pollers: PollerRegistry,
+    ) -> Self {
+        Self {
+            config,
+            db,
+            vault,
+            pool,
+            data_dir: data_dir.into(),
+            http,
+            settings,
+            pollers,
+            flows: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn settings(&self) -> &SigninSettings {
+        &self.settings
+    }
+
+    /// Number of flows still waiting for completion.
+    pub async fn pending(&self) -> usize {
+        let now = Utc::now();
+        let mut flows = self.flows.lock().await;
+        flows.retain(|_, f| f.expires_at > now);
+        flows.len()
+    }
+
+    fn new_account_id(&self, provider: SubscriptionProvider, label: &str) -> String {
+        let cfg = self.config.current();
+        let prefix = provider_prefix(provider);
+        let base = match slug(label) {
+            s if s.is_empty() => format!(
+                "{prefix}-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ),
+            s => format!("{prefix}-{s}"),
+        };
+        let taken = |id: &str| {
+            cfg.account(id).is_some() || self.db.get_account(id).ok().flatten().is_some()
+        };
+        if !taken(&base) {
+            return base;
+        }
+        (2..)
+            .map(|n| format!("{base}-{n}"))
+            .find(|id| !taken(id))
+            .expect("unbounded suffixes")
+    }
+
+    /// The configured account `id`, which must belong to `provider`.
+    fn existing_account(
+        &self,
+        provider: SubscriptionProvider,
+        id: &str,
+    ) -> AcpResult<AccountConfig> {
+        let account = self
+            .config
+            .current()
+            .account(id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("account `{id}`")))?;
+        if account.provider != provider {
+            return Err(CoreError::Invalid(format!(
+                "account `{id}` belongs to {}, not {provider}",
+                account.provider
+            ))
+            .into());
+        }
+        Ok(account)
+    }
+
+    /// Begin a sign-in flow for a new account.
+    pub async fn start_signin(
+        &self,
+        provider: SubscriptionProvider,
+        label: &str,
+    ) -> AcpResult<SigninStart> {
+        self.start(provider, label, None).await
+    }
+
+    /// Begin a sign-in flow. With `account_id`, the flow re-signs that existing
+    /// account (same provider) in place instead of adding a new one.
+    pub async fn start(
+        &self,
+        provider: SubscriptionProvider,
+        label: &str,
+        account_id: Option<&str>,
+    ) -> AcpResult<SigninStart> {
+        let target = account_id
+            .map(|id| self.existing_account(provider, id))
+            .transpose()?;
+        let target_account_id = target.as_ref().map(|a| a.id.clone());
+        let label = match &target {
+            Some(a) if label.trim().is_empty() => a.label.as_str(),
+            _ => label,
+        };
+        let now = Utc::now();
+        let expires_at = now + Duration::seconds(self.settings.flow_ttl_secs as i64);
+        self.flows.lock().await.retain(|_, f| f.expires_at > now);
+        let flow_id = format!("flow_{}", uuid::Uuid::new_v4().simple());
+
+        if provider == SubscriptionProvider::Muse {
+            return self
+                .start_device(flow_id, label, target_account_id, expires_at)
+                .await;
+        }
+        let ep = self
+            .settings
+            .endpoints(provider)
+            .cloned()
+            .ok_or_else(|| AcpError::Config(format!("no OAuth endpoints for {provider}")))?;
+        let client_id = ep.client_id.clone().ok_or_else(|| {
+            AcpError::Config(format!(
+                "{provider} sign-in needs an OAuth client id: set PILL_ROUTER_{}_OAUTH_CLIENT_ID",
+                provider.as_str().to_ascii_uppercase()
+            ))
+        })?;
+        let verifier = SecretString::new(random_b64(32));
+        let state = random_b64(16);
+        let mut url = url::Url::parse(&ep.authorize_url)
+            .map_err(|e| AcpError::Config(format!("invalid authorize url: {e}")))?;
+        {
+            let mut q = url.query_pairs_mut();
+            for (k, v) in &ep.extra_authorize_params {
+                q.append_pair(k, v);
+            }
+            q.append_pair("response_type", "code")
+                .append_pair("client_id", &client_id)
+                .append_pair("redirect_uri", &ep.redirect_uri)
+                .append_pair("scope", &ep.scopes.join(" "))
+                .append_pair("code_challenge", &pkce_challenge(verifier.expose()))
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", &state);
+        }
+        self.flows.lock().await.insert(
+            flow_id.clone(),
+            Flow {
+                provider,
+                label: label.to_string(),
+                target_account_id,
+                kind: FlowKind::Pkce {
+                    verifier,
+                    state,
+                    endpoints: ep,
+                },
+                expires_at,
+            },
+        );
+        Ok(SigninStart {
+            flow_id,
+            provider,
+            kind: SigninKind::OauthUrl,
+            auth_url: url.to_string(),
+            user_code: None,
+            expires_at,
+            instructions: "Open the link, approve access, then paste the final callback URL (or the code shown) to finish."
+                .into(),
+        })
+    }
+
+    async fn start_device(
+        &self,
+        flow_id: String,
+        label: &str,
+        target_account_id: Option<String>,
+        expires_at: DateTime<Utc>,
+    ) -> AcpResult<SigninStart> {
+        let provider = SubscriptionProvider::Muse;
+        // A re-sign-in logs in again inside the account's existing home.
+        let account_id = target_account_id
+            .clone()
+            .unwrap_or_else(|| self.new_account_id(provider, label));
+        let home = account_home(&self.data_dir, provider, &account_id);
+        create_private_dir(&home)?;
+        let bin = self.config.current().harness.binary_for(provider);
+        let mut child = crate::harness::scrubbed_command(&bin.path, &home)
+            .args(&self.settings.muse_login_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| AcpError::Signin(format!("cannot start `{}` login: {e}", bin.path)))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AcpError::Signin("no stdout".into()))?;
+        let mut lines = BufReader::new(stdout).lines();
+        let mut auth_url = None;
+        let mut user_code = None;
+        let scan = async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                for tok in line.split_whitespace() {
+                    let t = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '"' | '\''));
+                    if auth_url.is_none() && (t.starts_with("https://") || t.starts_with("http://"))
+                    {
+                        auth_url = Some(t.to_string());
+                    }
+                }
+                let lower = line.to_ascii_lowercase();
+                if user_code.is_none() {
+                    if let Some(i) = lower.find("code") {
+                        let rest = &line[i + 4..];
+                        let rest = rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
+                        if let Some(code) = rest.split_whitespace().next() {
+                            let code =
+                                code.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                            if !code.is_empty() && !code.starts_with("http") {
+                                user_code = Some(code.to_string());
+                            }
+                        }
+                    }
+                }
+                if auth_url.is_some() && user_code.is_some() {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), scan).await;
+        // Keep draining so the CLI never blocks on a full pipe.
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        let auth_url = auth_url
+            .ok_or_else(|| AcpError::Signin("device login printed no verification url".into()))?;
+        self.flows.lock().await.insert(
+            flow_id.clone(),
+            Flow {
+                provider,
+                label: label.to_string(),
+                target_account_id,
+                kind: FlowKind::Device {
+                    child,
+                    account_id,
+                    home,
+                },
+                expires_at,
+            },
+        );
+        Ok(SigninStart {
+            flow_id,
+            provider,
+            kind: SigninKind::DeviceCode,
+            auth_url,
+            user_code,
+            expires_at,
+            instructions:
+                "Open the link, enter the code, approve, then call complete with this flow id."
+                    .into(),
+        })
+    }
+
+    /// Finish a flow with the pasted callback URL / code (ignored for device flows).
+    pub async fn complete_signin(&self, flow_id: &str, input: &str) -> AcpResult<SigninResult> {
+        let flow = self.flows.lock().await.remove(flow_id).ok_or_else(|| {
+            AcpError::Signin(format!("unknown or finished sign-in flow `{flow_id}`"))
+        })?;
+        if flow.expires_at <= Utc::now() {
+            return Err(AcpError::Signin("sign-in flow expired; start again".into()));
+        }
+        match flow.kind {
+            FlowKind::Pkce {
+                ref verifier,
+                ref state,
+                ref endpoints,
+            } => {
+                let (code, got_state) = match parse_callback_input(input) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let id = flow_id.to_string();
+                        self.flows.lock().await.insert(id, flow);
+                        return Err(e);
+                    }
+                };
+                if got_state.as_deref().is_some_and(|s| s != state) {
+                    let id = flow_id.to_string();
+                    self.flows.lock().await.insert(id, flow);
+                    return Err(AcpError::Signin(
+                        "state mismatch: this code belongs to a different sign-in".into(),
+                    ));
+                }
+                let cred = self.exchange(endpoints, &code, state, verifier).await?;
+                match &flow.target_account_id {
+                    Some(id) => {
+                        let target = self.existing_account(flow.provider, id)?;
+                        self.write_home_credential(&target, &cred)?;
+                        self.record_account(
+                            flow.provider,
+                            id,
+                            &flow.label,
+                            Some(&cred),
+                            Some(target),
+                        )
+                        .await
+                    }
+                    None => {
+                        let account_id = self.new_account_id(flow.provider, &flow.label);
+                        self.record_account(
+                            flow.provider,
+                            &account_id,
+                            &flow.label,
+                            Some(&cred),
+                            None,
+                        )
+                        .await
+                    }
+                }
+            }
+            FlowKind::Device {
+                mut child,
+                account_id,
+                home,
+            } => {
+                let wait = std::time::Duration::from_secs(self.settings.device_wait_secs);
+                let status = match tokio::time::timeout(wait, child.wait()).await {
+                    Ok(s) => s?,
+                    Err(_) => {
+                        self.flows.lock().await.insert(
+                            flow_id.to_string(),
+                            Flow {
+                                kind: FlowKind::Device {
+                                    child,
+                                    account_id,
+                                    home,
+                                },
+                                ..flow
+                            },
+                        );
+                        return Err(AcpError::Signin(
+                            "device login is still waiting for approval; try again shortly".into(),
+                        ));
+                    }
+                };
+                if !status.success() {
+                    return Err(AcpError::Signin(format!("device login failed ({status})")));
+                }
+                let cred_path = home.join(MUSE_CREDENTIAL_FILE);
+                let cred = std::fs::read_to_string(&cred_path)
+                    .ok()
+                    .map(|text| OAuthCredential {
+                        access_token: SecretString::new(text),
+                        ..Default::default()
+                    });
+                let target = flow
+                    .target_account_id
+                    .as_deref()
+                    .map(|id| self.existing_account(SubscriptionProvider::Muse, id))
+                    .transpose()?;
+                self.record_account(
+                    SubscriptionProvider::Muse,
+                    &account_id,
+                    &flow.label,
+                    cred.as_ref(),
+                    target,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn exchange(
+        &self,
+        ep: &SigninEndpoints,
+        code: &str,
+        state: &str,
+        verifier: &SecretString,
+    ) -> AcpResult<OAuthCredential> {
+        let client_id = ep.client_id.clone().unwrap_or_default();
+        let mut fields: Vec<(&str, String)> = vec![
+            ("grant_type", "authorization_code".into()),
+            ("code", code.to_string()),
+            ("redirect_uri", ep.redirect_uri.clone()),
+            ("client_id", client_id),
+            ("code_verifier", verifier.expose().to_string()),
+        ];
+        if let Some(secret) = &ep.client_secret {
+            fields.push(("client_secret", secret.expose().to_string()));
+        }
+        let rb = self
+            .http
+            .post(&ep.token_url)
+            .header("accept", "application/json");
+        let rb = match ep.token_format {
+            TokenFormat::Json => {
+                fields.push(("state", state.to_string()));
+                let body: serde_json::Map<String, Value> = fields
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), Value::String(v)))
+                    .collect();
+                rb.json(&body)
+            }
+            TokenFormat::Form => rb.form(&fields),
+        };
+        let resp = rb
+            .send()
+            .await
+            .map_err(|e| AcpError::Signin(format!("token exchange failed: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(AcpError::Signin(format!(
+                "token exchange rejected (HTTP {}): {}",
+                status.as_u16(),
+                crate::pollers::error_summary(&text)
+            )));
+        }
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|_| AcpError::Signin("token endpoint returned invalid JSON".into()))?;
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let access = s("access_token")
+            .ok_or_else(|| AcpError::Signin("token response has no access_token".into()))?;
+        let id_token = s("id_token");
+        let claims = id_token.as_deref().and_then(jwt_claims);
+        let auth_claims = claims
+            .as_ref()
+            .and_then(|c| c.get("https://api.openai.com/auth"));
+        let account_ref = auth_claims
+            .and_then(|a| a.get("chatgpt_account_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| s("account_id"))
+            .or_else(|| {
+                v.pointer("/account/uuid")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let plan_tier = auth_claims
+            .and_then(|a| a.get("chatgpt_plan_type"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(OAuthCredential {
+            access_token: SecretString::new(access),
+            refresh_token: s("refresh_token").map(SecretString::new),
+            id_token: id_token.map(SecretString::new),
+            expires_at: crate::util::num(v.get("expires_in"))
+                .map(|secs| Utc::now() + Duration::seconds(secs as i64)),
+            account_ref,
+            plan_tier,
+        })
+    }
+
+    /// A re-signed account's harness home may hold the old credential; replace it
+    /// so home/vault reconciliation can never resurrect the stale copy.
+    fn write_home_credential(
+        &self,
+        account: &AccountConfig,
+        cred: &OAuthCredential,
+    ) -> AcpResult<()> {
+        let home = account_home(&self.data_dir, account.provider, &account.id);
+        if !home.exists() {
+            return Ok(());
+        }
+        let path = materialize_credential(account.provider, &home, cred)?;
+        let mtime: DateTime<Utc> = std::fs::metadata(&path)?.modified()?.into();
+        self.db
+            .set_account_meta(&account.id, META_HOME_WRITTEN, &mtime.to_rfc3339())?;
+        Ok(())
+    }
+
+    /// Seal the credential and probe the account. `existing` is the configured
+    /// account a re-sign-in updates in place; otherwise a new account is added.
+    async fn record_account(
+        &self,
+        provider: SubscriptionProvider,
+        account_id: &str,
+        label: &str,
+        cred: Option<&OAuthCredential>,
+        existing: Option<AccountConfig>,
+    ) -> AcpResult<SigninResult> {
+        let label = if label.trim().is_empty() {
+            account_id
+        } else {
+            label
+        };
+        let db_label = existing.as_ref().map_or(label, |a| a.label.as_str());
+        self.db
+            .upsert_account(account_id, provider, db_label, "pending")?;
+        if let Some(c) = cred {
+            crate::credentials::store_vault_credential(&self.db, &self.vault, account_id, c)?;
+        }
+        let account = match existing {
+            Some(account) => {
+                // The fresh credential lifts the sign-in block and any quota lock.
+                self.pool.quotas().set_flags(account_id, Some(false), None);
+                self.pool.locks().clear(&account_key(account_id));
+                account
+            }
+            None => {
+                let plan_tier = cred.and_then(|c| c.plan_tier.clone()).unwrap_or_default();
+                let account = AccountConfig {
+                    id: account_id.to_string(),
+                    provider,
+                    label: label.to_string(),
+                    enabled: true,
+                    // Sign-in never opts into raw HTTP OAuth; ACP stays the default plane.
+                    http_oauth_enabled: false,
+                    plan_tier,
+                    priority: 0,
+                    weight: 1,
+                };
+                let acct = account.clone();
+                self.config.update(move |c| {
+                    if c.account(&acct.id).is_none() {
+                        c.accounts.push(acct);
+                    }
+                    Ok(())
+                })?;
+                account
+            }
+        };
+
+        // A failed first probe must not leave the account looking healthy.
+        let mut status = if cred.is_some() || provider == SubscriptionProvider::Muse {
+            "active".to_string()
+        } else {
+            "needs_signin".to_string()
+        };
+        let mut probe_error = None;
+        let mut plan = cred.and_then(|c| c.plan_tier.clone());
+        if let Some(poller) = self.pollers.get(&provider) {
+            match poller.poll(&account, cred).await {
+                Ok(r) => {
+                    plan = r.plan_tier.clone().or(plan);
+                    status = apply_poll_result(&self.pool, &self.db, &account, &r)?;
+                }
+                Err(e) => {
+                    status = "error".to_string();
+                    probe_error = Some(e.to_string());
+                }
+            }
+        }
+        if probe_error.is_some() || !self.pollers.contains_key(&provider) {
+            self.db
+                .set_account_status(account_id, &status, probe_error.as_deref())?;
+        }
+        Ok(SigninResult {
+            account_id: account_id.to_string(),
+            provider,
+            status,
+            plan_tier: plan,
+            probe_error,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_rfc7636_vector() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn callback_input_forms() {
+        assert_eq!(
+            parse_callback_input("http://localhost:1455/auth/callback?code=abc&state=xyz").unwrap(),
+            ("abc".into(), Some("xyz".into()))
+        );
+        assert_eq!(
+            parse_callback_input("abc#xyz").unwrap(),
+            ("abc".into(), Some("xyz".into()))
+        );
+        assert_eq!(
+            parse_callback_input("  abc  ").unwrap(),
+            ("abc".into(), None)
+        );
+        assert_eq!(
+            parse_callback_input("code=a1&state=s1").unwrap(),
+            ("a1".into(), Some("s1".into()))
+        );
+        assert!(parse_callback_input("https://x/cb?error=access_denied").is_err());
+        assert!(parse_callback_input("").is_err());
+    }
+
+    #[test]
+    fn env_overrides_and_slug() {
+        let s = SigninSettings::from_lookup(|k| match k {
+            "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_ID" => Some("cid".into()),
+            "PILL_ROUTER_CODEX_OAUTH_SCOPES" => Some("a b".into()),
+            _ => None,
+        });
+        assert_eq!(s.antigravity.client_id.as_deref(), Some("cid"));
+        assert_eq!(s.codex.scopes, vec!["a", "b"]);
+        assert!(s.claude_code.client_id.is_none());
+        assert_eq!(slug("Work Laptop #2"), "work-laptop-2");
+        let dbg = format!(
+            "{:?}",
+            SigninSettings::from_lookup(
+                |k| (k == "PILL_ROUTER_CODEX_OAUTH_CLIENT_SECRET").then(|| "topsecret".into())
+            )
+        );
+        assert!(!dbg.contains("topsecret"));
+    }
+
+    #[test]
+    fn jwt_claim_extraction() {
+        let payload = b64url(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc-1","chatgpt_plan_type":"pro"}}"#);
+        let token = format!("h.{payload}.sig");
+        let c = jwt_claims(&token).unwrap();
+        assert_eq!(
+            c["https://api.openai.com/auth"]["chatgpt_account_id"],
+            "acc-1"
+        );
+    }
+}

@@ -1,0 +1,271 @@
+//! Idempotent redemption executor.
+//!
+//! Every redemption attempt is claimed atomically in the `redemptions` table
+//! *before* the provider is called, under the deterministic request id
+//! `rdm_{grant_id}_{resets_left}` (see
+//! [`pill_router_core::storage::Database::claim_redemption`]):
+//!
+//! - a scope that was already confirmed redeemed is never sent again;
+//! - an open (pending / in-flight / ambiguous) attempt is retried with the
+//!   *same* request id, after re-checking the provider's view of the grant when
+//!   a [`GrantStateProbe`] is configured (a consumed grant is reconciled to
+//!   `redeemed` without resending);
+//! - concurrent calls for one grant are serialized by a per-grant async mutex,
+//!   so two triggers racing on the same grant produce exactly one upstream call.
+
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use pill_router_core::config::AccountConfig;
+use pill_router_core::error::{CoreError, CoreResult};
+use pill_router_core::grants::{
+    BankedGrant, GrantRedeemer, GrantStateProbe, RedeemOutcome, ResetPolicyConfig,
+};
+use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::storage::{Database, RedemptionClaim, RedemptionRecord, RedemptionStatus};
+
+use crate::optimizer::auto_due;
+use crate::types::ResetPlan;
+
+pub const RECONCILED_DETAIL: &str = "reconciled from provider state";
+
+pub struct RedemptionExecutor {
+    db: Database,
+    redeemers: HashMap<SubscriptionProvider, Arc<dyn GrantRedeemer>>,
+    probe: Option<Arc<dyn GrantStateProbe>>,
+    grant_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// The `resets_left` count encoded in a deterministic request id
+/// (`rdm_{grant}_{n}` or `rdm_{grant}_{n}_r{k}`).
+pub fn scope_count(request_id: &str, grant_id: &str) -> Option<u32> {
+    let rest = request_id.strip_prefix(&format!("rdm_{grant_id}_"))?;
+    let n = rest.split("_r").next()?;
+    n.parse().ok()
+}
+
+impl RedemptionExecutor {
+    pub fn new(db: Database) -> Self {
+        Self {
+            db,
+            redeemers: HashMap::new(),
+            probe: None,
+            grant_locks: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_redeemer(
+        mut self,
+        provider: SubscriptionProvider,
+        redeemer: Arc<dyn GrantRedeemer>,
+    ) -> Self {
+        self.redeemers.insert(provider, redeemer);
+        self
+    }
+
+    pub fn register(&mut self, provider: SubscriptionProvider, redeemer: Arc<dyn GrantRedeemer>) {
+        self.redeemers.insert(provider, redeemer);
+    }
+
+    /// Re-poll the provider before retrying an ambiguous / interrupted attempt.
+    pub fn with_probe(mut self, probe: Arc<dyn GrantStateProbe>) -> Self {
+        self.probe = Some(probe);
+        self
+    }
+
+    pub fn set_probe(&mut self, probe: Arc<dyn GrantStateProbe>) {
+        self.probe = Some(probe);
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.db
+    }
+
+    fn grant_lock(&self, grant_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.grant_locks
+            .lock()
+            .entry(grant_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn release_grant_lock(&self, grant_id: &str, lock: Arc<tokio::sync::Mutex<()>>) {
+        drop(lock);
+        let mut g = self.grant_locks.lock();
+        if g.get(grant_id).is_some_and(|l| Arc::strong_count(l) == 1) {
+            g.remove(grant_id);
+        }
+    }
+
+    /// Redeem `grant` idempotently. `trigger` is recorded for audit (`auto`, `manual`, ...).
+    pub async fn redeem(
+        &self,
+        account: &AccountConfig,
+        grant: &BankedGrant,
+        trigger: &str,
+    ) -> CoreResult<RedemptionRecord> {
+        if grant.account_id != account.id {
+            return Err(CoreError::Invalid(format!(
+                "grant `{}` belongs to account `{}`, not `{}`",
+                grant.id, grant.account_id, account.id
+            )));
+        }
+        let redeemer = self
+            .redeemers
+            .get(&grant.provider)
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::Invalid(format!("no redeemer registered for {}", grant.provider))
+            })?;
+        let lock = self.grant_lock(&grant.id);
+        let out = {
+            let _guard = lock.lock().await;
+            self.redeem_locked(account, grant, trigger, redeemer.as_ref())
+                .await
+        };
+        self.release_grant_lock(&grant.id, lock);
+        out
+    }
+
+    async fn redeem_locked(
+        &self,
+        account: &AccountConfig,
+        grant: &BankedGrant,
+        trigger: &str,
+        redeemer: &dyn GrantRedeemer,
+    ) -> CoreResult<RedemptionRecord> {
+        let claim = self
+            .db
+            .claim_redemption(&grant.id, grant.resets_left, &account.id, trigger)?;
+        let record = match claim {
+            RedemptionClaim::AlreadyRedeemed(r) => return Ok(r),
+            RedemptionClaim::New(r) => r,
+            RedemptionClaim::Open(r) => {
+                if self.already_consumed(account, grant, &r).await {
+                    self.db.update_redemption(
+                        &r.request_id,
+                        RedemptionStatus::Redeemed,
+                        RECONCILED_DETAIL,
+                    )?;
+                    tracing::info!(
+                        grant = %grant.id,
+                        request_id = %r.request_id,
+                        "open redemption reconciled from provider state; not resent"
+                    );
+                    return self.reload(&r.request_id);
+                }
+                r
+            }
+        };
+        if !self
+            .db
+            .update_redemption(&record.request_id, RedemptionStatus::InFlight, "")?
+        {
+            // Confirmed meanwhile: a redeemed row is final.
+            return self.reload(&record.request_id);
+        }
+        let outcome = redeemer.redeem(account, grant, &record.request_id).await;
+        let (status, detail) = match outcome {
+            RedeemOutcome::Redeemed { detail } => (RedemptionStatus::Redeemed, detail),
+            RedeemOutcome::Rejected { reason } => (RedemptionStatus::Rejected, reason),
+            RedeemOutcome::Ambiguous { reason } => (RedemptionStatus::Ambiguous, reason),
+        };
+        self.db
+            .update_redemption(&record.request_id, status, &detail)?;
+        tracing::info!(
+            grant = %grant.id,
+            account = %account.id,
+            request_id = %record.request_id,
+            status = status.as_str(),
+            "grant redemption"
+        );
+        self.reload(&record.request_id)
+    }
+
+    /// Whether an open attempt `open` already took effect upstream.
+    async fn already_consumed(
+        &self,
+        account: &AccountConfig,
+        grant: &BankedGrant,
+        open: &RedemptionRecord,
+    ) -> bool {
+        let scope = scope_count(&open.request_id, &grant.id);
+        // The caller's (fresh) grant data already shows fewer resets left than
+        // the attempt was made at: the earlier attempt went through.
+        if scope.is_some_and(|n| grant.resets_left < n) {
+            return true;
+        }
+        if !matches!(
+            open.status,
+            RedemptionStatus::Ambiguous | RedemptionStatus::InFlight
+        ) {
+            return false;
+        }
+        let Some(probe) = &self.probe else {
+            return false;
+        };
+        match probe.current_grant(account, &grant.id).await {
+            Ok(None) => true,
+            Ok(Some(fresh)) => scope.is_some_and(|n| fresh.resets_left < n),
+            Err(e) => {
+                tracing::warn!(grant = %grant.id, error = %e, "grant probe failed; retrying with the same request id");
+                false
+            }
+        }
+    }
+
+    fn reload(&self, request_id: &str) -> CoreResult<RedemptionRecord> {
+        self.db
+            .get_redemption(request_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("redemption {request_id}")))
+    }
+
+    /// Execute every recommendation that is due now and resolves to `Auto`.
+    /// Suggest-only and held grants are never spent here.
+    pub async fn execute_due(
+        &self,
+        plan: &ResetPlan,
+        accounts: &[AccountConfig],
+        grants: &[BankedGrant],
+        policy: &ResetPolicyConfig,
+        now: DateTime<Utc>,
+    ) -> Vec<RedemptionRecord> {
+        let mut out = Vec::new();
+        for rec in &plan.recommendations {
+            // Re-resolve against the live policy: a pause after planning wins.
+            let mut rec = rec.clone();
+            rec.effective_mode = policy.effective(rec.provider, &rec.grant_id);
+            if !auto_due(&rec, now) {
+                continue;
+            }
+            let (Some(account), Some(grant)) = (
+                accounts.iter().find(|a| a.id == rec.account_id),
+                grants.iter().find(|g| g.id == rec.grant_id),
+            ) else {
+                continue;
+            };
+            if !account.enabled {
+                continue;
+            }
+            match self.redeem(account, grant, "auto").await {
+                Ok(r) => out.push(r),
+                Err(e) => tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_count_parses_deterministic_ids() {
+        assert_eq!(scope_count("rdm_g_1_2", "g_1"), Some(2));
+        assert_eq!(scope_count("rdm_g_1_2_r3", "g_1"), Some(2));
+        assert_eq!(scope_count("rdm_g_12", "g"), Some(12));
+        assert_eq!(scope_count("other", "g"), None);
+    }
+}

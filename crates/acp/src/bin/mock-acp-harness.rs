@@ -1,0 +1,316 @@
+//! TEST FIXTURE — a scripted ACP harness used by pill-router's integration tests.
+//!
+//! It is not a real agent. It speaks ACP (ndjson JSON-RPC) over stdio and reads
+//! its behaviour from `$HOME/mock-mode` on every prompt:
+//!
+//! - `ok` (default): streams `echo: <prompt text>` and `home: $HOME`, then `end_turn`.
+//! - `quota`: fails `session/prompt` with a usage-limit error before any output.
+//! - `quota_new`: fails `session/new` with a usage-limit error.
+//! - `quota_text`: reports the usage limit as the first assistant message chunk.
+//! - `quota_after_output`: streams `partial`, then fails with a usage-limit error.
+//! - `slow`: like `ok`, with a delay before each chunk.
+//! - `permission`: asks the client `session/request_permission` and echoes the outcome.
+//! - `hang`: never answers `session/prompt` (timeout tests).
+//! - `quota_error_update`: reports a limit as a `sessionUpdate: "error"` frame
+//!   before any output, then ends the turn.
+//!
+//! Prompt-text markers (any mode that streams normally):
+//! - `__permission__`: sends `session/request_permission` to the client and only
+//!   finishes the turn after an answer, replying `permission:<outcome>`
+//!   (`optionId` when selected, else the outcome kind, or `error`).
+//! - `__echo_model__`: the reply includes `model=<model from session/new>` (or `model=none`).
+//! - `__echo_cwd__`: the reply includes `cwd=<cwd from session/new>`.
+//!
+//! `session/set_model` switches the session's model (echoed by `__echo_model__`);
+//! a `modelId` starting with `bad-` is rejected with an invalid-params error.
+//!
+//! Subcommands: `login --device` (prints a verification URL + user code, writes
+//! `$HOME/.muse/credentials.json`, exits 0), `usage [--json]` (prints usage
+//! from `$HOME/mock-usage.json` or a default), `ag-status` (prints Antigravity
+//! quota JSON from `$HOME/mock-ag.json` or a default; exits 3 with
+//! `VALIDATION_REQUIRED` on stderr when `$HOME/mock-ag-blocked` exists) and
+//! `env` (prints its environment, for isolation tests).
+
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+}
+
+fn mode() -> String {
+    std::fs::read_to_string(home().join("mock-mode"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "ok".into())
+}
+
+fn send(out: &mut impl Write, v: Value) {
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+fn chunk(out: &mut impl Write, sid: &str, text: &str) {
+    send(
+        out,
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+        }}),
+    );
+}
+
+fn quota_error(out: &mut impl Write, id: &Value) {
+    send(
+        out,
+        json!({"jsonrpc": "2.0", "id": id, "error": {
+            "code": -32000,
+            "message": "Usage limit reached for this account",
+            "data": {"type": "rate_limit_error", "resetsAt": "2030-01-01T00:00:00Z"}
+        }}),
+    );
+}
+
+fn login() {
+    let dir = home().join(".muse");
+    let _ = std::fs::create_dir_all(&dir);
+    println!("To sign in, open https://example.invalid/device and enter code: WXYZ-1234");
+    let _ = std::io::stdout().flush();
+    let _ = std::fs::write(
+        dir.join("credentials.json"),
+        r#"{"token":"mock-device-token"}"#,
+    );
+}
+
+fn usage(json_out: bool) {
+    let custom = std::fs::read_to_string(home().join("mock-usage.json")).ok();
+    if json_out {
+        match custom {
+            Some(c) => println!("{}", c.trim()),
+            None => println!(
+                "{}",
+                json!({"five_hour": {"used_percent": 12.5, "resets_at": "2030-01-01T05:00:00Z"},
+                       "seven_day": {"used_percent": 40, "resets_at": "2030-01-07T00:00:00Z"},
+                       "plan": "plus"})
+            ),
+        }
+    } else {
+        println!("5h: 12% used, resets 2030-01-01T05:00:00Z\nWeekly: 40% used (resets in 2d 3h)");
+    }
+}
+
+fn ag_status() {
+    if home().join("mock-ag-blocked").exists() {
+        eprintln!("error: VALIDATION_REQUIRED: verify your account");
+        std::process::exit(3);
+    }
+    match std::fs::read_to_string(home().join("mock-ag.json")) {
+        Ok(c) => println!("{}", c.trim()),
+        Err(_) => println!(
+            "{}",
+            json!({"families": {"claude_gpt": {"five_hour": {"used_percent": 12}}}})
+        ),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("login") => return login(),
+        Some("usage") => return usage(args.iter().any(|a| a == "--json")),
+        Some("ag-status") => return ag_status(),
+        Some("env") => {
+            for (k, v) in std::env::vars() {
+                println!("{k}={v}");
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    let mut lines = stdin.lock().lines();
+    let mut next_session = 0u32;
+    let mut next_req = 1000i64;
+    let mut sessions: HashMap<String, (Option<String>, String)> = HashMap::new();
+    while let Some(Ok(line)) = lines.next() {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        match method {
+            "initialize" => send(
+                &mut out,
+                json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}}),
+            ),
+            "session/new" => {
+                if mode() == "quota_new" {
+                    quota_error(&mut out, &id);
+                    continue;
+                }
+                next_session += 1;
+                let sid = format!("mock-{next_session}");
+                let model = params
+                    .get("model")
+                    .or_else(|| params.pointer("/_meta/model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let cwd = params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                sessions.insert(sid.clone(), (model, cwd));
+                send(
+                    &mut out,
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": sid}}),
+                );
+            }
+            "session/prompt" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = params
+                    .get("prompt")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|b| b.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let home_s = home().display().to_string();
+                let (model, cwd) = sessions.get(&sid).cloned().unwrap_or((None, String::new()));
+                let mut mode = mode();
+                if text.contains("__permission__") && !mode.starts_with("quota") {
+                    mode = "permission_marker".into();
+                }
+                match mode.as_str() {
+                    "hang" => {}
+                    "quota_error_update" => {
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                                "sessionId": sid,
+                                "update": {"sessionUpdate": "error", "message": "Usage limit reached for this account"}
+                            }}),
+                        );
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "quota" => quota_error(&mut out, &id),
+                    "quota_text" => {
+                        chunk(
+                            &mut out,
+                            &sid,
+                            "You've hit your usage limit. Resets at 5pm.",
+                        );
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "quota_after_output" => {
+                        chunk(&mut out, &sid, "partial");
+                        quota_error(&mut out, &id);
+                    }
+                    "permission" | "permission_marker" => {
+                        let marker = mode == "permission_marker";
+                        next_req += 1;
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": next_req, "method": "session/request_permission", "params": {
+                                "sessionId": sid,
+                                "toolCall": {"toolCallId": "t1", "title": "write file"},
+                                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
+                            }}),
+                        );
+                        let mut outcome = String::from("none");
+                        // Wait for the client's answer to our request.
+                        while let Some(Ok(l)) = lines.next() {
+                            let Ok(r) = serde_json::from_str::<Value>(&l) else {
+                                continue;
+                            };
+                            if r.get("id") == Some(&json!(next_req)) && r.get("method").is_none() {
+                                outcome = r
+                                    .pointer("/result/outcome/optionId")
+                                    .or_else(|| r.pointer("/result/outcome/outcome"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("error")
+                                    .to_string();
+                                break;
+                            }
+                        }
+                        if marker {
+                            chunk(&mut out, &sid, &format!("permission:{outcome}"));
+                        } else {
+                            chunk(&mut out, &sid, &format!("permission: {outcome}"));
+                        }
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    m => {
+                        let slow = m == "slow";
+                        let mut lines = vec![format!("echo: {text}"), format!("home: {home_s}")];
+                        if text.contains("__echo_model__") {
+                            lines.push(format!("model={}", model.as_deref().unwrap_or("none")));
+                        }
+                        if text.contains("__echo_cwd__") {
+                            lines.push(format!("cwd={cwd}"));
+                        }
+                        for t in lines {
+                            if slow {
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                            }
+                            chunk(&mut out, &sid, &t);
+                        }
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                }
+            }
+            "session/set_model" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let model = params
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if model.starts_with("bad-") {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": format!("invalid model: {model}")}}),
+                    );
+                    continue;
+                }
+                if let Some(s) = sessions.get_mut(&sid) {
+                    s.0 = Some(model);
+                }
+                send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+            }
+            "session/cancel" => {}
+            _ if !id.is_null() && msg.get("method").is_some() => send(
+                &mut out,
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found"}}),
+            ),
+            _ => {}
+        }
+    }
+}

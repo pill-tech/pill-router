@@ -1,0 +1,53 @@
+[package]
+name = "pill-router"
+description = "ACP-first AI subscription & API router with quota forecasting, banked-reset optimization and a hosted MCP control plane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pill_router"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pill-router"
+path = "src/main.rs"
+
+[dependencies]
+pill-router-core.workspace = true
+pill-router-planner.workspace = true
+pill-router-proxy.workspace = true
+pill-router-acp.workspace = true
+pill-router-mcp.workspace = true
+anyhow.workspace = true
+argon2.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures.workspace = true
+hex.workspace = true
+hmac.workspace = true
+mime_guess.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true
+http-body-util.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,509 @@
+//! Admin REST API (`/api/*`) for the Web Portal. Thin HTTP mapping over the
+//! same [`ControlPlane`] the MCP server uses, so both surfaces stay in parity.
+
+use axum::Json;
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use pill_router_core::config::{ApiAuthMode, McpAuthMode, PortalAuthMode};
+use pill_router_core::storage::{McpScope, NewApiKey};
+use pill_router_mcp::ControlError;
+use pill_router_mcp::control::ControlPlane;
+use pill_router_mcp::redact::redact;
+
+use crate::auth::{AuthState, hash_password, verify_password};
+
+#[derive(Clone)]
+pub struct AdminState {
+    pub control: Arc<ControlPlane>,
+    pub auth: AuthState,
+}
+
+fn ok(mut v: Value) -> Response {
+    redact(&mut v);
+    Json(v).into_response()
+}
+
+fn err(e: ControlError) -> Response {
+    let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status,
+        Json(json!({"error": {"type": e.kind(), "message": e.to_string()}})),
+    )
+        .into_response()
+}
+
+/// Admin handlers merge path params into JSON bodies; anything but an object
+/// is a client error, never a panic.
+fn object_body(body: Value) -> Result<Value, Response> {
+    if body.is_object() {
+        Ok(body)
+    } else {
+        Err(err(ControlError::Invalid(
+            "request body must be a JSON object".into(),
+        )))
+    }
+}
+
+fn respond(r: Result<Value, ControlError>) -> Response {
+    match r {
+        Ok(v) => ok(v),
+        Err(e) => err(e),
+    }
+}
+
+/// Routes that require a portal session when portal auth is on.
+pub fn protected_routes(state: AdminState) -> axum::Router {
+    axum::Router::new()
+        .route("/api/overview", get(overview))
+        .route("/api/quotas", get(quotas))
+        .route("/api/forecast", get(forecast))
+        .route("/api/resets", get(resets))
+        .route("/api/resets/{id}/spend", post(reset_spend))
+        .route("/api/resets/policy", post(reset_policy).put(reset_policy))
+        .route("/api/models", get(models))
+        .route(
+            "/api/models/{model}",
+            get(model_get).put(model_set).delete(delete_model_route),
+        )
+        .route("/api/accounts", get(accounts))
+        .route("/api/accounts/signin/start", post(signin_start))
+        .route("/api/accounts/signin/complete", post(signin_complete))
+        .route(
+            "/api/accounts/{id}",
+            axum::routing::patch(account_toggle).delete(account_remove),
+        )
+        .route("/api/accounts/{id}/health", post(account_health))
+        .route("/api/providers", get(providers).post(provider_upsert))
+        .route(
+            "/api/providers/{id}",
+            axum::routing::put(provider_put).delete(provider_delete),
+        )
+        .route("/api/route/test", post(route_test))
+        .route("/api/usage", get(usage))
+        .route("/api/errors", get(errors))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/auth/logout-all", post(logout_all))
+        .route(
+            "/api/auth/settings",
+            get(auth_settings).put(auth_settings_put),
+        )
+        .route("/api/auth/keys", get(keys_list).post(keys_create))
+        .route("/api/auth/keys/{id}", delete(keys_delete))
+        .route("/api/auth/mcp-tokens", get(mcp_list).post(mcp_create))
+        .route("/api/auth/mcp-tokens/{id}", delete(mcp_delete))
+        .with_state(state)
+}
+
+/// Routes that stay reachable without a session (status + login).
+pub fn open_routes(state: AdminState) -> axum::Router {
+    axum::Router::new()
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/login", post(login))
+        .with_state(state)
+}
+
+async fn overview(State(s): State<AdminState>) -> Response {
+    let summary = match s.control.quotas_summary().await {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    let accounts = match s.control.accounts_list().await {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    ok(json!({"summary": summary, "accounts": accounts["accounts"]}))
+}
+
+async fn quotas(State(s): State<AdminState>) -> Response {
+    let summary = match s.control.quotas_summary().await {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    let accounts = match s.control.accounts_list().await {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    ok(json!({
+        "models": summary["models"],
+        "runway": summary["runway"],
+        "accounts": accounts["accounts"],
+    }))
+}
+
+#[derive(Deserialize)]
+struct DaysQ {
+    days: Option<u32>,
+}
+
+async fn forecast(State(s): State<AdminState>, Query(q): Query<DaysQ>) -> Response {
+    respond(s.control.quotas_forecast(json!({"days": q.days})).await)
+}
+
+async fn resets(State(s): State<AdminState>) -> Response {
+    respond(s.control.resets_plan().await)
+}
+
+async fn reset_spend(State(s): State<AdminState>, Path(id): Path<String>) -> Response {
+    respond(s.control.reset_spend(json!({"grant_id": id})).await)
+}
+
+async fn reset_policy(State(s): State<AdminState>, Json(body): Json<Value>) -> Response {
+    let body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    respond(s.control.reset_policy_set(body).await)
+}
+
+async fn models(State(s): State<AdminState>) -> Response {
+    respond(s.control.models_list().await)
+}
+
+async fn model_get(State(s): State<AdminState>, Path(model): Path<String>) -> Response {
+    respond(s.control.model_route_get(json!({"model": model})).await)
+}
+
+async fn model_set(
+    State(s): State<AdminState>,
+    Path(model): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    body["model"] = json!(model);
+    respond(s.control.model_route_set(body).await)
+}
+
+async fn delete_model_route(State(s): State<AdminState>, Path(model): Path<String>) -> Response {
+    respond(s.control.model_route_delete(json!({"model": model})).await)
+}
+
+async fn accounts(State(s): State<AdminState>) -> Response {
+    respond(s.control.accounts_list().await)
+}
+
+async fn signin_start(State(s): State<AdminState>, Json(body): Json<Value>) -> Response {
+    let body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    respond(s.control.account_signin_start(body).await)
+}
+
+async fn signin_complete(State(s): State<AdminState>, Json(body): Json<Value>) -> Response {
+    let body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    respond(s.control.account_signin_complete(body).await)
+}
+
+async fn account_toggle(
+    State(s): State<AdminState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    body["account_id"] = json!(id);
+    respond(s.control.account_toggle(body).await)
+}
+
+async fn account_remove(State(s): State<AdminState>, Path(id): Path<String>) -> Response {
+    respond(s.control.account_remove(json!({"account_id": id})).await)
+}
+
+async fn account_health(State(s): State<AdminState>, Path(id): Path<String>) -> Response {
+    respond(
+        s.control
+            .account_health_check(json!({"account_id": id}))
+            .await,
+    )
+}
+
+async fn providers(State(s): State<AdminState>) -> Response {
+    respond(s.control.api_provider_list().await)
+}
+
+async fn provider_upsert(State(s): State<AdminState>, Json(body): Json<Value>) -> Response {
+    let body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    respond(s.control.api_provider_upsert(body).await)
+}
+
+async fn provider_put(
+    State(s): State<AdminState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    body["id"] = json!(id);
+    respond(s.control.api_provider_upsert(body).await)
+}
+
+async fn provider_delete(State(s): State<AdminState>, Path(id): Path<String>) -> Response {
+    respond(s.control.api_provider_delete(json!({"id": id})).await)
+}
+
+async fn route_test(State(s): State<AdminState>, Json(body): Json<Value>) -> Response {
+    let body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    respond(s.control.route_test(body).await)
+}
+
+#[derive(Deserialize)]
+struct HoursQ {
+    hours: Option<i64>,
+}
+
+async fn usage(State(s): State<AdminState>, Query(q): Query<HoursQ>) -> Response {
+    respond(s.control.usage_stats(json!({"hours": q.hours})).await)
+}
+
+#[derive(Deserialize)]
+struct LimitQ {
+    limit: Option<usize>,
+}
+
+async fn errors(State(s): State<AdminState>, Query(q): Query<LimitQ>) -> Response {
+    respond(s.control.errors_recent(json!({"limit": q.limit})).await)
+}
+
+// ---------------------------------------------------------------- auth
+
+fn auth_settings_value(s: &AdminState) -> Value {
+    let cfg = s.auth.config.current();
+    let has_password = s.auth.db.portal_password_hash().ok().flatten().is_some();
+    json!({
+        "api": cfg.auth.api,
+        "portal": cfg.auth.portal,
+        "mcp": cfg.auth.mcp,
+        "mcp_accept_api_keys": cfg.auth.mcp_accept_api_keys,
+        "mcp_open_admin": cfg.auth.mcp_open_admin,
+        "portal_password_set": has_password,
+    })
+}
+
+async fn auth_status(State(s): State<AdminState>, headers: HeaderMap) -> Response {
+    let cfg = s.auth.config.current();
+    ok(json!({
+        "portal_auth": cfg.auth.portal,
+        "authenticated": s.auth.portal_authenticated(&headers),
+    }))
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    password: String,
+}
+
+fn client_ip(peer: Option<&ConnectInfo<SocketAddr>>) -> String {
+    peer.map(|c| c.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+async fn login(
+    State(s): State<AdminState>,
+    peer: Option<axum::extract::Extension<ConnectInfo<SocketAddr>>>,
+    Json(body): Json<LoginBody>,
+) -> Response {
+    let client = client_ip(peer.as_ref().map(|e| &e.0));
+    if s.auth.config.current().auth.portal == PortalAuthMode::None {
+        return ok(json!({"authenticated": true, "portal_auth": "none"}));
+    }
+    if !s.auth.login_allowed(&client) {
+        return err(ControlError::Conflict(
+            "too many failed sign-ins; try again in a few minutes".into(),
+        ));
+    }
+    let hash = match s.auth.db.portal_password_hash() {
+        Ok(Some(h)) => h,
+        _ => return err(ControlError::Invalid("no portal password is set".into())),
+    };
+    if !verify_password(&body.password, &hash) {
+        s.auth.record_login_failure(&client);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": {"type": "authentication_error", "message": "wrong password"}})),
+        )
+            .into_response();
+    }
+    match s.auth.issue_session() {
+        Ok((token, expires)) => {
+            let mut r = Json(json!({"authenticated": true, "expires_at": expires})).into_response();
+            r.headers_mut()
+                .insert(header::SET_COOKIE, s.auth.session_cookie(&token, expires));
+            r
+        }
+        Err(_) => err(ControlError::Internal("could not create session".into())),
+    }
+}
+
+async fn logout(State(s): State<AdminState>, headers: HeaderMap) -> Response {
+    if let Some(t) = AuthState::session_from_headers(&headers) {
+        s.auth.revoke_session(&t);
+    }
+    let mut r = Json(json!({"authenticated": false})).into_response();
+    r.headers_mut()
+        .insert(header::SET_COOKIE, AuthState::clear_cookie());
+    r
+}
+
+/// Sign out every portal session (bumps the persistent session epoch).
+async fn logout_all(State(s): State<AdminState>) -> Response {
+    if s.auth.logout_all().is_err() {
+        return err(ControlError::Internal("could not end sessions".into()));
+    }
+    let mut r = Json(json!({"authenticated": false, "all_sessions_ended": true})).into_response();
+    r.headers_mut()
+        .insert(header::SET_COOKIE, AuthState::clear_cookie());
+    r
+}
+
+async fn auth_settings(State(s): State<AdminState>) -> Response {
+    ok(auth_settings_value(&s))
+}
+
+#[derive(Deserialize)]
+struct SettingsBody {
+    api: Option<ApiAuthMode>,
+    portal: Option<PortalAuthMode>,
+    mcp: Option<McpAuthMode>,
+    mcp_accept_api_keys: Option<bool>,
+    mcp_open_admin: Option<bool>,
+    /// New portal password (Argon2id hashed; never stored in plaintext).
+    password: Option<String>,
+}
+
+async fn auth_settings_put(
+    State(s): State<AdminState>,
+    Json(body): Json<SettingsBody>,
+) -> Response {
+    if let Some(pw) = &body.password {
+        match hash_password(pw) {
+            Ok(h) => {
+                if s.auth.db.set_portal_password_hash(Some(&h)).is_err() {
+                    return err(ControlError::Internal("could not store password".into()));
+                }
+                // A new password ends every existing session.
+                if s.auth.logout_all().is_err() {
+                    return err(ControlError::Internal("could not end sessions".into()));
+                }
+            }
+            Err(e) => return err(ControlError::Invalid(e.to_string())),
+        }
+    }
+    if body.portal == Some(PortalAuthMode::Password)
+        && s.auth.db.portal_password_hash().ok().flatten().is_none()
+    {
+        return err(ControlError::Invalid(
+            "set a password before enabling portal sign-in".into(),
+        ));
+    }
+    let r = s.auth.config.update(|c| {
+        if let Some(v) = body.api {
+            c.auth.api = v;
+        }
+        if let Some(v) = body.portal {
+            c.auth.portal = v;
+        }
+        if let Some(v) = body.mcp {
+            c.auth.mcp = v;
+        }
+        if let Some(v) = body.mcp_accept_api_keys {
+            c.auth.mcp_accept_api_keys = v;
+        }
+        if let Some(v) = body.mcp_open_admin {
+            c.auth.mcp_open_admin = v;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(_) => ok(auth_settings_value(&s)),
+        Err(e) => err(e.into()),
+    }
+}
+
+async fn keys_list(State(s): State<AdminState>) -> Response {
+    match s.auth.db.list_api_keys() {
+        Ok(keys) => ok(json!({"keys": keys})),
+        Err(e) => err(e.into()),
+    }
+}
+
+async fn keys_create(State(s): State<AdminState>, Json(body): Json<NewApiKey>) -> Response {
+    if body.name.trim().is_empty() {
+        return err(ControlError::Invalid("name is required".into()));
+    }
+    match s.auth.db.create_api_key(&body) {
+        // The plaintext key is returned exactly once, to the operator who created it.
+        Ok((rec, plain)) => {
+            Json(json!({"key": rec, "secret_once": plain.expose()})).into_response()
+        }
+        Err(e) => err(e.into()),
+    }
+}
+
+async fn keys_delete(State(s): State<AdminState>, Path(id): Path<String>) -> Response {
+    match s.auth.db.delete_api_key(&id) {
+        Ok(true) => ok(json!({"deleted": id})),
+        Ok(false) => err(ControlError::NotFound(format!("key `{id}`"))),
+        Err(e) => err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct McpTokenBody {
+    name: String,
+    scope: McpScope,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn mcp_list(State(s): State<AdminState>) -> Response {
+    match s.auth.db.list_mcp_tokens() {
+        Ok(t) => ok(json!({"tokens": t})),
+        Err(e) => err(e.into()),
+    }
+}
+
+async fn mcp_create(State(s): State<AdminState>, Json(body): Json<McpTokenBody>) -> Response {
+    if body.name.trim().is_empty() {
+        return err(ControlError::Invalid("name is required".into()));
+    }
+    match s
+        .auth
+        .db
+        .create_mcp_token(&body.name, body.scope, body.expires_at)
+    {
+        Ok((rec, plain)) => {
+            Json(json!({"token": rec, "secret_once": plain.expose()})).into_response()
+        }
+        Err(e) => err(e.into()),
+    }
+}
+
+async fn mcp_delete(State(s): State<AdminState>, Path(id): Path<String>) -> Response {
+    match s.auth.db.delete_mcp_token(&id) {
+        Ok(true) => ok(json!({"deleted": id})),
+        Ok(false) => err(ControlError::NotFound(format!("token `{id}`"))),
+        Err(e) => err(e.into()),
+    }
+}

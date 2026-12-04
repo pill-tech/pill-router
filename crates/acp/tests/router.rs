@@ -1,0 +1,878 @@
+mod common;
+
+use common::{Client, chunk_texts, env};
+use pill_router_acp::ConnCtx;
+use pill_router_acp::protocol::codes;
+use pill_router_acp::{Message, PromptEvent, RequestId};
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::routing::LockKind;
+use pill_router_core::{CallerIdentity, CallerPolicy, SubscriptionProvider};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[tokio::test]
+async fn routes_through_pool_streams_updates_and_isolates_homes() {
+    let e = env("strict_priority");
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "access-a1");
+    let mut c = Client::new(e.router.clone());
+
+    let init = c
+        .call("initialize", json!({"protocolVersion": 1}))
+        .await
+        .unwrap();
+    assert_eq!(init["protocolVersion"], 1);
+    assert_eq!(init["agentInfo"]["name"], "pill-router");
+
+    let (sid, meta) = c.new_session().await;
+    assert!(sid.starts_with("pr-"));
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a1");
+    assert_eq!(meta["_meta"]["pillRouter"]["model"], "claude-opus-5-5");
+
+    let r = c.prompt(&sid, "hello").await.unwrap();
+    assert_eq!(r["stopReason"], "end_turn");
+    let msgs = c.drain();
+    assert!(
+        msgs.iter()
+            .all(|m| m["params"]["sessionId"] == sid.as_str())
+    );
+    let texts = chunk_texts(&msgs);
+    assert_eq!(texts[0], "echo: hello");
+    let home_a1 = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    assert_eq!(texts[1], format!("home: {}", home_a1.display()));
+
+    // The vault credential was materialized into the isolated home, owner-only.
+    let cred_file = home_a1.join(".claude/.credentials.json");
+    let v: Value = serde_json::from_slice(&std::fs::read(&cred_file).unwrap()).unwrap();
+    assert_eq!(v["claudeAiOauth"]["accessToken"], "access-a1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&cred_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&home_a1).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a1"));
+
+    // Same harness, second prompt on the same session.
+    let r = c.prompt(&sid, "again").await.unwrap();
+    assert_eq!(r["stopReason"], "end_turn");
+    assert_eq!(chunk_texts(&c.drain())[0], "echo: again");
+    assert_eq!(e.harness.running().await, vec!["a1".to_string()]);
+}
+
+#[tokio::test]
+async fn fails_over_on_quota_error_before_first_output() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota");
+    let mut c = Client::new(e.router.clone());
+    let (sid, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a1");
+
+    let r = c.prompt(&sid, "work").await.unwrap();
+    assert_eq!(r["stopReason"], "end_turn");
+    let texts = chunk_texts(&c.drain());
+    let home_a2 = e.home(SubscriptionProvider::ClaudeCode, "a2");
+    assert_eq!(
+        texts,
+        vec![
+            "echo: work".to_string(),
+            format!("home: {}", home_a2.display())
+        ]
+    );
+
+    let lock = e
+        .pool
+        .locks()
+        .get("acct:a1", e.pool.now())
+        .expect("a1 locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+    assert_eq!(lock.until.to_rfc3339(), "2030-01-01T00:00:00+00:00");
+    let errs = e.db.recent_errors(10).unwrap();
+    assert!(
+        errs.iter()
+            .any(|x| x.kind == "quota_exhausted" && x.target.as_deref() == Some("acct:a1"))
+    );
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+    assert_eq!(
+        e.harness.running().await,
+        vec!["a1".to_string(), "a2".to_string()]
+    );
+
+    // New sessions skip the locked account up front.
+    let (_, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+}
+
+#[tokio::test]
+async fn usage_limit_text_from_the_assistant_is_forwarded_and_never_locks() {
+    // Assistant prose that mentions a usage limit is not a quota signal.
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota_text");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "x").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    assert_eq!(
+        texts,
+        vec!["You've hit your usage limit. Resets at 5pm.".to_string()]
+    );
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a1"));
+}
+
+#[tokio::test]
+async fn error_frame_before_output_fails_over_with_a_transient_lock() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota_error_update");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "x").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    assert!(texts.iter().any(|t| t.ends_with("/a2")), "{texts:?}");
+    let lock = e
+        .pool
+        .locks()
+        .get("acct:a1", e.pool.now())
+        .expect("a1 locked");
+    assert_eq!(lock.kind, LockKind::Transient);
+}
+
+#[tokio::test]
+async fn quota_error_after_first_output_is_surfaced_not_retried() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota_after_output");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let err = c.prompt(&sid, "x").await.unwrap_err();
+    assert!(err.is_quota());
+    assert_eq!(chunk_texts(&c.drain()), vec!["partial".to_string()]);
+    // No replay on a2, but a1 is protected for future sessions.
+    assert_eq!(e.harness.running().await, vec!["a1".to_string()]);
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_some());
+}
+
+#[tokio::test]
+async fn session_new_quota_error_fails_over() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota_new");
+    let mut c = Client::new(e.router.clone());
+    let (_, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+}
+
+#[tokio::test]
+async fn all_accounts_exhausted_reports_quota_error() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota");
+    e.set_mode("a2", "quota");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let err = c.prompt(&sid, "x").await.unwrap_err();
+    assert_eq!(err.code, codes::QUOTA_EXHAUSTED);
+    assert!(chunk_texts(&c.drain()).is_empty());
+}
+
+#[tokio::test]
+async fn strategy_ordering_uses_quota_graph() {
+    let e = env("most_remaining");
+    let now = e.pool.now();
+    for (id, used) in [("a1", 80.0), ("a2", 10.0)] {
+        let mut q = AccountQuota::new(id, SubscriptionProvider::ClaudeCode, now);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            used,
+            None,
+        ));
+        e.pool.quotas().upsert(q);
+    }
+    let mut c = Client::new(e.router.clone());
+    let (_, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+
+    // An unknown model and a missing session are clean JSON-RPC errors.
+    let err = c
+        .call(
+            "session/new",
+            json!({"cwd": "/tmp", "mcpServers": [], "model": "nope"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::NO_CAPACITY);
+    let err = c.prompt("pr-missing", "x").await.unwrap_err();
+    assert_eq!(err.code, codes::SESSION_NOT_FOUND);
+    let err = c.call("bogus/method", json!({})).await.unwrap_err();
+    assert_eq!(err.code, codes::METHOD_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn agent_to_client_requests_round_trip() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "permission");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let router = e.router.clone();
+    let tx = c.tx.clone();
+    let sid2 = sid.clone();
+    let prompt = tokio::spawn(async move {
+        let msg = Message::request(
+            RequestId::Num(99),
+            "session/prompt",
+            json!({"sessionId": sid2, "prompt": [{"type": "text", "text": "edit"}]}),
+        );
+        router.handle(msg, Some(&tx)).await
+    });
+    let req = tokio::time::timeout(Duration::from_secs(10), c.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(req["method"], "session/request_permission");
+    assert_eq!(req["params"]["sessionId"], sid.as_str());
+    let id = req["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("pr-req-"));
+    let answer = Message::response(
+        RequestId::Str(id),
+        Ok(json!({"outcome": {"outcome": "selected", "optionId": "allow"}})),
+    );
+    assert!(e.router.handle(answer, Some(&c.tx)).await.is_none());
+    let resp = prompt.await.unwrap().unwrap();
+    match resp {
+        Message::Response { result, .. } => assert_eq!(result.unwrap()["stopReason"], "end_turn"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        chunk_texts(&c.drain()),
+        vec!["permission: allow".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn run_prompt_bridge_streams_and_fails_over() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota");
+    let mut rx = e
+        .router
+        .run_prompt(
+            "claude-opus-5-5",
+            Some("sess-hint"),
+            vec![json!({"type": "text", "text": "bridge"})],
+        )
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    let texts: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            PromptEvent::Update(u) => u
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts[0], "echo: bridge");
+    assert_eq!(
+        events.last().unwrap(),
+        &PromptEvent::Done {
+            stop_reason: "end_turn".into(),
+            account_id: "a2".into()
+        }
+    );
+    // The ephemeral session is cleaned up; the hint is now bound to a2.
+    assert!(e.router.sessions().is_empty());
+    let key = pill_router_core::routing::SessionKey {
+        value: "sess-hint".into(),
+        source: pill_router_core::routing::SessionKeySource::AcpSessionId,
+        field: "session_hint".into(),
+    };
+    let plan = e
+        .pool
+        .plan(&e.config.current(), "claude-opus-5-5", Some(&key))
+        .unwrap();
+    assert_eq!(plan.chain()[0], "acct:a2");
+}
+
+#[tokio::test]
+async fn run_prompt_on_account_is_pinned_and_never_fails_over() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota");
+
+    let collect = |mut rx: tokio::sync::mpsc::Receiver<PromptEvent>| async move {
+        let mut v = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            v.push(ev);
+        }
+        v
+    };
+
+    // Quota before first output: reported to the caller, no failover, no lock.
+    let rx = e
+        .router
+        .run_prompt_on_account(
+            "a1",
+            "claude-opus-5-5",
+            vec![json!({"type": "text", "text": "x"})],
+        )
+        .await
+        .unwrap();
+    let events = collect(rx).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(&events[0], PromptEvent::Error { quota: true, .. }));
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    assert_eq!(e.pool.active_sessions("acct:a1"), 0);
+    assert_eq!(e.harness.running().await, vec!["a1".to_string()]);
+
+    // A healthy pinned account streams updates then Done for exactly that account.
+    let rx = e
+        .router
+        .run_prompt_on_account(
+            "a2",
+            "claude-opus-5-5",
+            vec![json!({"type": "text", "text": "pinned"})],
+        )
+        .await
+        .unwrap();
+    let events = collect(rx).await;
+    match &events[0] {
+        PromptEvent::Update(u) => assert_eq!(u.pointer("/content/text").unwrap(), "echo: pinned"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        events.last().unwrap(),
+        &PromptEvent::Done {
+            stop_reason: "end_turn".into(),
+            account_id: "a2".into()
+        }
+    );
+    assert!(e.router.sessions().is_empty());
+    assert!(
+        e.router
+            .run_prompt_on_account("nope", "claude-opus-5-5", vec![])
+            .await
+            .is_err()
+    );
+}
+
+async fn collect(mut rx: tokio::sync::mpsc::Receiver<PromptEvent>) -> Vec<PromptEvent> {
+    let mut v = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        v.push(ev);
+    }
+    v
+}
+
+fn update_texts(events: &[PromptEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            PromptEvent::Update(u) => u
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text(t: &str) -> Vec<Value> {
+    vec![json!({"type": "text", "text": t})]
+}
+
+#[tokio::test]
+async fn sessions_run_in_a_scratch_dir_outside_the_data_dir() {
+    let e = env("strict_priority");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "__echo_cwd__").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    let cwd = texts
+        .iter()
+        .find_map(|t| t.strip_prefix("cwd="))
+        .expect("cwd echoed")
+        .to_string();
+    // The client-supplied "/tmp" is ignored by default.
+    assert_ne!(cwd, "/tmp");
+    let p = std::path::PathBuf::from(&cwd);
+    assert!(p.is_dir());
+    assert!(!p.starts_with(e.data_dir().canonicalize().unwrap()));
+    assert!(
+        p.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("sess-")
+    );
+    assert!(e.router.close_session(&sid));
+    assert!(!p.exists(), "scratch dir removed with the session");
+}
+
+#[tokio::test]
+async fn client_cwd_is_validated_when_allowed() {
+    let e = env("strict_priority");
+    e.config
+        .update(|c| {
+            c.acp.allow_client_cwd = true;
+            Ok(())
+        })
+        .unwrap();
+    let mut c = Client::new(e.router.clone());
+    let data = e.data_dir().display().to_string();
+    for bad in [
+        data.clone(),
+        format!("{data}/homes"),
+        "relative/dir".into(),
+        "/".into(),
+    ] {
+        let err = c
+            .call("session/new", json!({"cwd": bad, "mcpServers": []}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+    }
+    let ok = tempfile::tempdir().unwrap();
+    let r = c
+        .call(
+            "session/new",
+            json!({"cwd": ok.path().display().to_string(), "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    c.prompt(&sid, "__echo_cwd__").await.unwrap();
+    let want = format!("cwd={}", ok.path().canonicalize().unwrap().display());
+    assert!(chunk_texts(&c.drain()).contains(&want));
+}
+
+#[tokio::test]
+async fn headless_prompts_auto_cancel_permission_and_forward_the_model() {
+    let e = env("strict_priority");
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("__permission__"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        update_texts(&events),
+        vec!["permission:cancelled".to_string()]
+    );
+    assert!(matches!(events.last().unwrap(), PromptEvent::Done { .. }));
+    assert_eq!(e.router.pending_agent_requests(), 0);
+
+    let events = collect(
+        e.router
+            .run_prompt("claude-opus-5-5", None, text("__echo_model__"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(update_texts(&events).contains(&"model=claude-opus-5-5".to_string()));
+    // Headless bridge prompts are metered by the proxy, not here.
+    assert!(
+        e.db.usage_since(chrono::Utc::now() - chrono::Duration::hours(1))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn headless_prompt_times_out() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "hang");
+    e.config
+        .update(|c| {
+            c.acp.prompt_timeout_secs = 1;
+            Ok(())
+        })
+        .unwrap();
+    let started = std::time::Instant::now();
+    let events = tokio::time::timeout(
+        Duration::from_secs(20),
+        collect(
+            e.router
+                .run_prompt_on_account("a1", "claude-opus-5-5", text("x"))
+                .await
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("bounded");
+    assert!(started.elapsed() < Duration::from_secs(15));
+    match events.last().unwrap() {
+        PromptEvent::Error { quota, message, .. } => {
+            assert!(!quota);
+            assert!(message.contains("timed out"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(e.router.sessions().is_empty());
+}
+
+struct DenyAfter(std::sync::atomic::AtomicUsize, usize);
+
+impl CallerPolicy for DenyAfter {
+    fn admit_prompt(&self, _caller: &CallerIdentity, _model: &str) -> Result<(), String> {
+        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n >= self.1 {
+            Err("rate limit exceeded for this API key".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn caller(key: &str, models: &[&str]) -> ConnCtx {
+    ConnCtx::connection(
+        "ws",
+        CallerIdentity {
+            api_key_id: Some(key.into()),
+            allowed_models: models.iter().map(|m| m.to_string()).collect(),
+            private: false,
+        },
+    )
+}
+
+async fn call_as(
+    e: &common::Env,
+    ctx: &ConnCtx,
+    tx: &pill_router_acp::ClientSink,
+    method: &str,
+    params: Value,
+) -> Result<Value, pill_router_acp::RpcError> {
+    let msg = Message::request(RequestId::Num(1), method, params);
+    match e.router.handle_with(msg, Some(tx), ctx).await {
+        Some(Message::Response { result, .. }) => result,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn caller_policy_model_allowlist_and_session_ownership() {
+    let e = env("strict_priority");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    // Model allowlist on the key.
+    let narrow = caller("k-narrow", &["other-model"]);
+    let err = call_as(
+        &e,
+        &narrow,
+        &tx,
+        "session/new",
+        json!({"cwd": "/tmp", "mcpServers": []}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, codes::FORBIDDEN);
+
+    // Policy admits session/new and the first prompt, then rejects.
+    e.router
+        .set_caller_policy(Arc::new(DenyAfter(Default::default(), 2)));
+    let k1 = caller("k1", &[]);
+    let r = call_as(
+        &e,
+        &k1,
+        &tx,
+        "session/new",
+        json!({"cwd": "/tmp", "mcpServers": []}),
+    )
+    .await
+    .unwrap();
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    let prompt = json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]});
+    call_as(&e, &k1, &tx, "session/prompt", prompt.clone())
+        .await
+        .unwrap();
+    let err = call_as(&e, &k1, &tx, "session/prompt", prompt.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::FORBIDDEN);
+    assert!(err.message.contains("rate limit"));
+
+    // Another key cannot see or drive the session.
+    let k2 = caller("k2", &[]);
+    let err = call_as(&e, &k2, &tx, "session/prompt", prompt)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::SESSION_NOT_FOUND);
+    while rx.try_recv().is_ok() {}
+
+    // Interactive prompts are recorded in the usage ledger.
+    let usage =
+        e.db.usage_since(chrono::Utc::now() - chrono::Duration::hours(1))
+            .unwrap();
+    assert_eq!(usage.iter().map(|u| u.requests).sum::<u64>(), 1);
+    assert_eq!(usage[0].target, "acct:a1");
+    assert!(usage[0].input_tokens > 0 && usage[0].output_tokens > 0);
+}
+
+#[tokio::test]
+async fn agent_requests_are_bound_to_their_connection_and_purged_on_close() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "permission");
+    let owner = caller("k1", &[]);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let r = call_as(
+        &e,
+        &owner,
+        &tx,
+        "session/new",
+        json!({"cwd": "/tmp", "mcpServers": []}),
+    )
+    .await
+    .unwrap();
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    let router = e.router.clone();
+    let (tx2, owner2) = (tx.clone(), owner.clone());
+    let sid2 = sid.clone();
+    let prompt = tokio::spawn(async move {
+        let msg = Message::request(
+            RequestId::Num(7),
+            "session/prompt",
+            json!({"sessionId": sid2, "prompt": [{"type": "text", "text": "edit"}]}),
+        );
+        router.handle_with(msg, Some(&tx2), &owner2).await
+    });
+    let req = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(req["method"], "session/request_permission");
+    let id = RequestId::Str(req["id"].as_str().unwrap().to_string());
+    let allow = || Ok(json!({"outcome": {"outcome": "selected", "optionId": "allow"}}));
+
+    // Same key, different connection: ignored.
+    let other_conn = caller("k1", &[]);
+    e.router
+        .handle_client_response_from(&other_conn, &id, allow());
+    e.router.handle_client_response(&id, allow());
+    assert_eq!(e.router.pending_agent_requests(), 1);
+
+    // Closing the session answers the request (cancelled) so the harness is not stuck.
+    assert!(e.router.close_session(&sid));
+    assert_eq!(e.router.pending_agent_requests(), 0);
+    let resp = tokio::time::timeout(Duration::from_secs(10), prompt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(resp.is_some());
+}
+
+#[tokio::test]
+async fn prune_idle_skips_connected_sessions() {
+    let e = env("strict_priority");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(e.router.prune_idle(Duration::from_millis(1)), 0);
+    assert!(e.router.has_session(&sid));
+    // Once the client goes away the idle session is pruned.
+    drop(c);
+    assert_eq!(e.router.prune_idle(Duration::from_millis(1)), 1);
+    assert!(!e.router.has_session(&sid));
+}
+
+#[tokio::test]
+async fn failover_between_turns_replays_the_conversation() {
+    let e = env("strict_priority");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "first question").await.unwrap();
+    assert_eq!(chunk_texts(&c.drain())[0], "echo: first question");
+
+    // a1 runs out between turns: the next prompt moves to a2 with the history.
+    e.set_mode("a1", "quota");
+    c.prompt(&sid, "second question").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    let echo = &texts[0];
+    assert!(echo.contains("User: first question"), "{echo}");
+    assert!(echo.contains("Assistant: echo: first question"), "{echo}");
+    assert!(echo.ends_with("second question"), "{echo}");
+    assert!(texts[1].ends_with("/a2"));
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+
+    // The replay happens once: the following turn is plain.
+    c.prompt(&sid, "third").await.unwrap();
+    assert_eq!(chunk_texts(&c.drain())[0], "echo: third");
+}
+
+fn set_harness_model(e: &common::Env, model: Option<&str>) {
+    e.config
+        .update(|c| {
+            for m in &mut c.models {
+                for t in &mut m.tiers {
+                    if let pill_router_core::routing::TierTarget::SubscriptionPool {
+                        harness_model,
+                        ..
+                    } = &mut t.target
+                    {
+                        *harness_model = model.map(str::to_string);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn harness_model_is_selected_with_session_set_model() {
+    let e = env("strict_priority");
+    set_harness_model(&e, Some("sonnet-harness-1"));
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi __echo_model__"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let all = format!("{events:?}");
+    assert!(all.contains("model=sonnet-harness-1"), "{all}");
+}
+
+#[tokio::test]
+async fn rejected_harness_model_fails_over_without_locking() {
+    let e = env("strict_priority");
+    set_harness_model(&e, Some("bad-model"));
+    // Pinned (proxy) path: a non-quota error the proxy fails over on.
+    let err = e
+        .router
+        .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, pill_router_acp::AcpError::Unavailable(m) if m.contains("bad-model")),
+        "{err:?}"
+    );
+    // Pooled path: every account rejects the model; nobody is locked.
+    let err = e
+        .router
+        .run_prompt("claude-opus-5-5", None, text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, pill_router_acp::AcpError::Unavailable(_)),
+        "{err:?}"
+    );
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    assert!(e.pool.locks().get("acct:a2", e.pool.now()).is_none());
+}
+
+#[tokio::test]
+async fn missing_harness_binary_is_not_a_quota_error() {
+    let e = env("strict_priority");
+    e.config
+        .update(|c| {
+            c.harness.binaries.insert(
+                SubscriptionProvider::ClaudeCode,
+                pill_router_core::config::HarnessBinary {
+                    path: "/nonexistent/harness-binary".into(),
+                    args: vec![],
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    let err = e
+        .router
+        .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, pill_router_acp::AcpError::Unavailable(_)),
+        "{err:?}"
+    );
+    let err = e
+        .router
+        .run_prompt("claude-opus-5-5", None, text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, pill_router_acp::AcpError::Unavailable(_)),
+        "{err:?}"
+    );
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+}
+
+#[tokio::test]
+async fn quota_errors_carry_kind_and_exact_reset_time() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota");
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("x"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let want: chrono::DateTime<chrono::Utc> = "2030-01-01T00:00:00Z".parse().unwrap();
+    match events.last().unwrap() {
+        PromptEvent::Error {
+            quota,
+            lock_kind,
+            resets_at,
+            ..
+        } => {
+            assert!(quota);
+            assert_eq!(*lock_kind, Some(LockKind::Hard));
+            assert_eq!(*resets_at, Some(want));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Pooled path: both accounts exhausted, the lock keeps the provider reset time.
+    e.set_mode("a2", "quota");
+    let events = collect(
+        e.router
+            .run_prompt("claude-opus-5-5", None, text("x"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(events.last(), Some(PromptEvent::Error { quota: true, .. })),
+        "{events:?}"
+    );
+    for key in ["acct:a1", "acct:a2"] {
+        let lock = e.pool.locks().get(key, e.pool.now()).unwrap();
+        assert_eq!(lock.kind, LockKind::Hard);
+        assert_eq!(lock.until, want, "{key}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_scratch_root_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let data = d.path().join("data");
+    let real = d.path().join("real");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&real).unwrap();
+    let link = d.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let err = pill_router_acp::ScratchDir::create(&link, &data).unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    // A real per-user root works, is private and stays outside the data dir.
+    let s = pill_router_acp::ScratchDir::create(&real, &data).unwrap();
+    assert!(s.path().starts_with(real.canonicalize().unwrap()));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    // Inside the data dir: refused.
+    assert!(pill_router_acp::ScratchDir::create(&data.join("scratch"), &data).is_err());
+}
+
+#[test]
+fn default_scratch_root_is_per_user_and_outside_the_data_dir() {
+    let root = pill_router_core::config::AcpConfig::default().scratch_root();
+    let name = root.file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.starts_with("pill-router-sessions"), "{name}");
+    assert!(name != "pill-router-sessions" || std::env::var_os("XDG_RUNTIME_DIR").is_some());
+}

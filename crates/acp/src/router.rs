@@ -1,0 +1,1500 @@
+//! ACP-first subscription router.
+//!
+//! Clients talk ACP to pill-router; pill-router picks a subscription account
+//! with the shared model pool router (quota bucket graph, strategies, locks)
+//! and relays the session to that account's official harness process.
+//!
+//! Client-facing session ids are owned by the router and map onto
+//! `(account, harness process, harness session id)`. If the account reports a
+//! quota / usage-limit error before any user-visible output was forwarded, the
+//! router locks the account, re-creates the session on the next candidate and
+//! replays the prompt, so the client never sees the failed attempt.
+//!
+//! Security properties:
+//! - Harness sessions never run in a client-chosen directory by default: each
+//!   session gets a fresh `0700` scratch directory outside `data_dir`
+//!   (removed when the session closes). With `acp.allow_client_cwd = true` a
+//!   client `cwd` is canonicalized and refused if it is inside `data_dir`.
+//! - Agent->client requests are keyed by `(connection, request id)`, so one
+//!   connection can never answer another session's permission prompt, and they
+//!   are cancelled when their session or connection goes away.
+//! - Every prompt is admitted through the configured [`CallerPolicy`] (model
+//!   allowlist, per-key rate limit, monthly cap) and recorded in the usage ledger.
+
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
+use pill_router_core::config::AccountConfig;
+use pill_router_core::routing::{
+    Candidate, LockKind, ModelPoolRouter, PlannedTierKind, RouteError, SessionGuard, SessionKey,
+    SessionKeySource, TierTarget, account_key,
+};
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
+use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::error::{AcpError, AcpResult, quota_rpc};
+use crate::harness::{AcpChild, ChildEvent, HarnessManager};
+use crate::protocol::{
+    Message, PROTOCOL_VERSION, RequestId, RpcError, codes, is_visible_update, methods, quota_signal,
+};
+
+/// Outbound channel to one client connection (stdio, WebSocket, SSE).
+pub type ClientSink = mpsc::UnboundedSender<Value>;
+
+const BACKLOG_LIMIT: usize = 10_000;
+const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(60);
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+/// ACP session mode requested for headless (HTTP bridge) sessions.
+const HEADLESS_MODE: &str = "plan";
+/// Largest transcript replayed into a fresh harness session after failover.
+pub const MAX_REPLAY_BYTES: usize = 256 * 1024;
+/// Assistant text kept per turn for replay.
+const MAX_TURN_TEXT: usize = 64 * 1024;
+
+/// Identity of one client connection (stdio, WebSocket, HTTP caller).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnCtx {
+    /// Stable id of the connection: agent->client requests are only accepted
+    /// back from the connection they were sent to.
+    pub conn_id: String,
+    pub caller: CallerIdentity,
+}
+
+impl ConnCtx {
+    /// The in-process / stdio connection (no data-plane caller identity).
+    pub fn local() -> Self {
+        Self {
+            conn_id: "local".into(),
+            caller: CallerIdentity::default(),
+        }
+    }
+
+    /// A fresh connection id for a connection-oriented transport.
+    pub fn connection(prefix: &str, caller: CallerIdentity) -> Self {
+        Self {
+            conn_id: format!("{prefix}-{}", uuid::Uuid::new_v4().simple()),
+            caller,
+        }
+    }
+
+    /// Stateless HTTP requests of one caller share a connection id.
+    pub fn http(caller: CallerIdentity) -> Self {
+        let who = caller
+            .api_key_id
+            .clone()
+            .unwrap_or_else(|| "anonymous".into());
+        Self {
+            conn_id: format!("http:{who}"),
+            caller,
+        }
+    }
+}
+
+/// A per-session scratch working directory, removed on drop.
+#[derive(Debug)]
+pub struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    /// Create `<root>/sess-<uuid>` (both `0700`). Refuses a root inside
+    /// `data_dir`, a symlinked root and (on Unix) a root owned by another user.
+    pub fn create(root: &Path, data_dir: &Path) -> AcpResult<Self> {
+        let refuse = |why: &str| {
+            Err(AcpError::Config(format!(
+                "acp.scratch_dir {}: {why}",
+                root.display()
+            )))
+        };
+        if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+            return refuse("must not be a symlink");
+        }
+        crate::util::create_private_dir(root)?;
+        let meta = std::fs::symlink_metadata(root)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return refuse("must be a real directory");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(owner) = std::fs::metadata(data_dir).map(|m| m.uid()) {
+                if meta.uid() != owner {
+                    return refuse("is owned by another user");
+                }
+            }
+        }
+        let root_c = root.canonicalize()?;
+        if let Ok(data_c) = data_dir.canonicalize() {
+            if root_c.starts_with(&data_c) {
+                return Err(AcpError::Config(format!(
+                    "acp.scratch_dir {} must be outside the data directory",
+                    root.display()
+                )));
+            }
+        }
+        let path = root_c.join(format!("sess-{}", uuid::Uuid::new_v4().simple()));
+        crate::util::create_private_dir(&path)?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Validate a client-supplied working directory (only with `allow_client_cwd`).
+pub fn validate_client_cwd(cwd: &str, data_dir: &Path) -> AcpResult<PathBuf> {
+    let p = Path::new(cwd);
+    if !p.is_absolute() {
+        return Err(AcpError::Rpc(RpcError::invalid_params(
+            "cwd must be an absolute path",
+        )));
+    }
+    let c = p
+        .canonicalize()
+        .map_err(|_| AcpError::Rpc(RpcError::invalid_params("cwd does not exist")))?;
+    let data_c = data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    if c.starts_with(&data_c) || data_c.starts_with(&c) {
+        return Err(AcpError::Rpc(RpcError::invalid_params(
+            "cwd must not contain or be inside the router data directory",
+        )));
+    }
+    Ok(c)
+}
+
+/// Event stream produced by [`AcpRouter::run_prompt`] for the HTTP data-plane bridge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum PromptEvent {
+    /// A raw ACP `session/update` payload (`params.update`).
+    Update(Value),
+    Done {
+        stop_reason: String,
+        account_id: String,
+    },
+    Error {
+        quota: bool,
+        message: String,
+        /// How the caller should lock the account (`None` = not a limit).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock_kind: Option<LockKind>,
+        /// Provider-reported reset time of the limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<DateTime<Utc>>,
+    },
+}
+
+/// Why the last candidate of a session could not be used.
+#[derive(Debug, Clone)]
+enum Failure {
+    Quota {
+        message: String,
+        kind: LockKind,
+        resets_at: Option<DateTime<Utc>>,
+    },
+    Other(String),
+}
+
+#[derive(Default)]
+struct GateState {
+    /// A prompt is in flight.
+    active: bool,
+    /// User-visible output was forwarded: no more transparent failover.
+    committed: bool,
+    /// A limit-looking error frame arrived before commit (heuristic: transient).
+    quota_msg: Option<String>,
+}
+
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    quota: Notify,
+}
+
+#[derive(Default)]
+struct Outbox {
+    sink: Option<ClientSink>,
+    backlog: VecDeque<Value>,
+}
+
+struct Binding {
+    account: AccountConfig,
+    child: Arc<AcpChild>,
+    child_sid: String,
+    gate: Arc<Gate>,
+    forwarder: JoinHandle<()>,
+    _guard: Option<SessionGuard>,
+    /// Fresh harness session in the middle of a conversation: the next prompt
+    /// carries a transcript of the earlier turns.
+    needs_replay: bool,
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        self.forwarder.abort();
+        self.child.unsubscribe(&self.child_sid);
+    }
+}
+
+struct RoutedSession {
+    id: String,
+    model: String,
+    cwd: String,
+    mcp_servers: Value,
+    session_key: Option<SessionKey>,
+    /// Pinned to one account by the HTTP bridge: no failover, no locks, no pool bookkeeping
+    /// (the proxy's own failover loop owns those decisions).
+    pinned: bool,
+    candidates: Mutex<VecDeque<Candidate>>,
+    binding: tokio::sync::Mutex<Option<Binding>>,
+    /// `(harness, harness session id)` of the current binding, for cancellation.
+    current: Mutex<Option<(Arc<AcpChild>, String, String)>>,
+    outbox: Mutex<Outbox>,
+    last_used: Mutex<Instant>,
+    last_error: Mutex<Option<Failure>>,
+    /// Connection that receives this session's agent->client requests.
+    owner_conn: Mutex<String>,
+    /// Data-plane key that created the session (other keys cannot use it).
+    owner_key: Option<String>,
+    /// No interactive client (HTTP `/v1/*` bridge): agent->client requests are
+    /// answered (cancelled) immediately so a prompt can never hang.
+    headless: bool,
+    /// Completed turns (user text, assistant text) for failover replay.
+    history: Mutex<Vec<(String, String)>>,
+    /// Assistant text streamed during the current turn.
+    turn_text: Mutex<String>,
+    _scratch: Option<ScratchDir>,
+}
+
+impl RoutedSession {
+    fn emit(&self, v: Value) {
+        let mut ob = self.outbox.lock();
+        if let Some(sink) = &ob.sink {
+            match sink.send(v) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(v)) => {
+                    ob.sink = None;
+                    ob.backlog.push_back(v);
+                }
+            }
+        } else {
+            ob.backlog.push_back(v);
+        }
+        while ob.backlog.len() > BACKLOG_LIMIT {
+            ob.backlog.pop_front();
+        }
+    }
+
+    fn attach(&self, sink: ClientSink) {
+        let mut ob = self.outbox.lock();
+        while let Some(v) = ob.backlog.pop_front() {
+            if sink.send(v).is_err() {
+                return;
+            }
+        }
+        ob.sink = Some(sink);
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock() = Instant::now();
+    }
+
+    fn account_id(&self) -> Option<String> {
+        self.current.lock().as_ref().map(|(_, _, a)| a.clone())
+    }
+
+    /// Whether a client is connected (open sink) or a prompt is running.
+    fn is_active(&self) -> bool {
+        let connected = self
+            .outbox
+            .lock()
+            .sink
+            .as_ref()
+            .is_some_and(|s| !s.is_closed());
+        connected || self.binding.try_lock().is_err()
+    }
+
+    /// Transcript of earlier turns for replay into a fresh harness session.
+    fn transcript(&self) -> Option<String> {
+        let h = self.history.lock();
+        if h.is_empty() {
+            return None;
+        }
+        let mut out = String::from(
+            "[Context: this conversation moved to a new session. Earlier turns follow; continue from there.]\n",
+        );
+        for (u, a) in h.iter() {
+            out.push_str("\nUser: ");
+            out.push_str(u);
+            out.push_str("\nAssistant: ");
+            out.push_str(a);
+            out.push('\n');
+        }
+        Some(out)
+    }
+}
+
+struct PendingAgentRequest {
+    session_id: String,
+    child: Weak<AcpChild>,
+    child_id: RequestId,
+}
+
+/// Session summary for observability (no secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub model: String,
+    pub account_id: Option<String>,
+}
+
+pub struct AcpRouter {
+    config: ConfigStore,
+    pool: Arc<ModelPoolRouter>,
+    db: Database,
+    harness: Arc<HarnessManager>,
+    sessions: Mutex<HashMap<String, Arc<RoutedSession>>>,
+    /// `(connection id, client-facing request id)` -> harness request.
+    agent_requests: Mutex<HashMap<(String, String), PendingAgentRequest>>,
+    next_agent_req: AtomicU64,
+    policy: Mutex<Option<Arc<dyn CallerPolicy>>>,
+}
+
+impl AcpRouter {
+    pub fn new(
+        config: ConfigStore,
+        pool: Arc<ModelPoolRouter>,
+        db: Database,
+        harness: Arc<HarnessManager>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            pool,
+            db,
+            harness,
+            sessions: Mutex::new(HashMap::new()),
+            agent_requests: Mutex::new(HashMap::new()),
+            next_agent_req: AtomicU64::new(1),
+            policy: Mutex::new(None),
+        })
+    }
+
+    /// Admit every ACP prompt through `policy` (model allowlist, rate limit, cap).
+    pub fn set_caller_policy(&self, policy: Arc<dyn CallerPolicy>) {
+        *self.policy.lock() = Some(policy);
+    }
+
+    fn admit(&self, caller: &CallerIdentity, model: &str) -> Result<(), RpcError> {
+        if !caller.allows(model) {
+            return Err(RpcError::new(
+                codes::FORBIDDEN,
+                format!("this API key may not use model `{model}`"),
+            ));
+        }
+        let policy = self.policy.lock().clone();
+        if let Some(p) = policy {
+            p.admit_prompt(caller, model)
+                .map_err(|m| RpcError::new(codes::FORBIDDEN, m))?;
+        }
+        Ok(())
+    }
+
+    /// Working directory for a new harness session (see the module docs).
+    fn session_workdir(&self, requested: Option<&str>) -> AcpResult<(String, Option<ScratchDir>)> {
+        let cfg = self.config.current();
+        let data_dir = self.harness.data_dir();
+        if cfg.acp.allow_client_cwd {
+            if let Some(cwd) = requested {
+                let c = validate_client_cwd(cwd, data_dir)?;
+                return Ok((c.display().to_string(), None));
+            }
+        }
+        let scratch = ScratchDir::create(&cfg.acp.scratch_root(), data_dir)?;
+        Ok((scratch.path().display().to_string(), Some(scratch)))
+    }
+
+    pub fn pool(&self) -> &Arc<ModelPoolRouter> {
+        &self.pool
+    }
+
+    pub fn harness(&self) -> &Arc<HarnessManager> {
+        &self.harness
+    }
+
+    pub fn config(&self) -> &ConfigStore {
+        &self.config
+    }
+
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        let mut out: Vec<SessionInfo> = self
+            .sessions
+            .lock()
+            .values()
+            .map(|s| SessionInfo {
+                session_id: s.id.clone(),
+                model: s.model.clone(),
+                account_id: s.account_id(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        out
+    }
+
+    /// Handle one incoming client message on the local (stdio / in-process)
+    /// connection. Returns the response for requests.
+    pub async fn handle(
+        self: &Arc<Self>,
+        msg: Message,
+        sink: Option<&ClientSink>,
+    ) -> Option<Message> {
+        self.handle_with(msg, sink, &ConnCtx::local()).await
+    }
+
+    /// Handle one incoming client message from connection `ctx`.
+    /// Sessions created through this call send their notifications to `sink`.
+    pub async fn handle_with(
+        self: &Arc<Self>,
+        msg: Message,
+        sink: Option<&ClientSink>,
+        ctx: &ConnCtx,
+    ) -> Option<Message> {
+        match msg {
+            Message::Request { id, method, params } => {
+                let result = self.dispatch(&method, params, sink, ctx).await;
+                Some(Message::response(id, result))
+            }
+            Message::Notification { method, params } => {
+                if method == methods::SESSION_CANCEL {
+                    if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                        if self.owned_session(sid, ctx).is_some() {
+                            self.cancel(sid);
+                        }
+                    }
+                }
+                None
+            }
+            Message::Response { id, result } => {
+                self.handle_client_response_from(ctx, &id, result);
+                None
+            }
+        }
+    }
+
+    /// A session visible to `ctx` (created by the same data-plane key).
+    fn owned_session(&self, sid: &str, ctx: &ConnCtx) -> Option<Arc<RoutedSession>> {
+        self.sessions
+            .lock()
+            .get(sid)
+            .filter(|s| s.owner_key == ctx.caller.api_key_id)
+            .cloned()
+    }
+
+    async fn dispatch(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+        sink: Option<&ClientSink>,
+        ctx: &ConnCtx,
+    ) -> Result<Value, RpcError> {
+        match method {
+            methods::INITIALIZE => Ok(self.initialize(&params)),
+            methods::SESSION_NEW => {
+                let model = params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .or_else(|| params.pointer("/_meta/model").and_then(Value::as_str))
+                    .map(str::to_string);
+                let model = match model {
+                    Some(m) => m,
+                    None => self.default_model().ok_or_else(|| {
+                        AcpError::Config("no model route with a subscription tier".into()).to_rpc()
+                    })?,
+                };
+                self.admit(&ctx.caller, &model)?;
+                let (cwd, scratch) = self
+                    .session_workdir(params.get("cwd").and_then(Value::as_str))
+                    .map_err(|e| e.to_rpc())?;
+                let mcp = params
+                    .get("mcpServers")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let session = self
+                    .create_session(
+                        model,
+                        SessionOpts {
+                            cwd,
+                            scratch,
+                            mcp_servers: mcp,
+                            session_key: None,
+                            sink: sink.cloned(),
+                            owner_conn: ctx.conn_id.clone(),
+                            owner_key: ctx.caller.api_key_id.clone(),
+                            headless: false,
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_rpc())?;
+                Ok(json!({
+                    "sessionId": session.id,
+                    "_meta": {"pillRouter": {"model": session.model, "accountId": session.account_id()}}
+                }))
+            }
+            methods::SESSION_PROMPT => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("sessionId is required"))?;
+                let prompt = params
+                    .get("prompt")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("prompt must be an array of content blocks")
+                    })?;
+                let session = self
+                    .owned_session(sid, ctx)
+                    .ok_or_else(|| AcpError::SessionNotFound(sid.to_string()).to_rpc())?;
+                self.admit(&ctx.caller, &session.model)?;
+                if let Some(s) = sink {
+                    let attached = session
+                        .outbox
+                        .lock()
+                        .sink
+                        .as_ref()
+                        .is_some_and(|x| !x.is_closed());
+                    if !attached {
+                        session.attach(s.clone());
+                        *session.owner_conn.lock() = ctx.conn_id.clone();
+                    }
+                }
+                self.prompt_session(&session, prompt).await
+            }
+            "session/load" => Err(RpcError::new(
+                codes::METHOD_NOT_FOUND,
+                "session/load is not supported",
+            )),
+            other => Err(RpcError::method_not_found(other)),
+        }
+    }
+
+    fn initialize(&self, params: &Value) -> Value {
+        let requested = params
+            .get("protocolVersion")
+            .and_then(Value::as_u64)
+            .unwrap_or(PROTOCOL_VERSION);
+        json!({
+            "protocolVersion": requested.min(PROTOCOL_VERSION),
+            "agentCapabilities": {
+                "loadSession": false,
+                "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true}
+            },
+            "authMethods": [],
+            "agentInfo": {"name": "pill-router", "version": env!("CARGO_PKG_VERSION")}
+        })
+    }
+
+    /// Route an agent->client response from the local connection.
+    pub fn handle_client_response(&self, id: &RequestId, result: Result<Value, RpcError>) {
+        self.handle_client_response_from(&ConnCtx::local(), id, result);
+    }
+
+    /// Route an agent->client response back to the harness that asked, but only
+    /// when it comes from the connection the request was sent to.
+    pub fn handle_client_response_from(
+        &self,
+        ctx: &ConnCtx,
+        id: &RequestId,
+        result: Result<Value, RpcError>,
+    ) {
+        let key = (ctx.conn_id.clone(), id.to_string());
+        let pending = self.agent_requests.lock().remove(&key);
+        if let Some(p) = pending {
+            if let Some(child) = p.child.upgrade() {
+                child.respond(p.child_id, result);
+            }
+        }
+    }
+
+    /// Number of agent->client requests awaiting a client answer.
+    pub fn pending_agent_requests(&self) -> usize {
+        self.agent_requests.lock().len()
+    }
+
+    /// Cancel (answer) every pending agent request of `session_id`.
+    fn purge_agent_requests(&self, session_id: &str) {
+        let purged: Vec<PendingAgentRequest> = {
+            let mut g = self.agent_requests.lock();
+            let keys: Vec<_> = g
+                .iter()
+                .filter(|(_, p)| p.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| g.remove(&k)).collect()
+        };
+        for p in purged {
+            if let Some(child) = p.child.upgrade() {
+                child.respond(p.child_id, Ok(cancelled_outcome()));
+            }
+        }
+    }
+
+    /// Attach a client sink for a session owned by `ctx`'s caller; the session's
+    /// agent->client requests then go to `ctx`'s connection.
+    pub fn attach_owned(&self, session_id: &str, sink: ClientSink, ctx: &ConnCtx) -> bool {
+        match self.owned_session(session_id, ctx) {
+            Some(s) => {
+                s.attach(sink);
+                *s.owner_conn.lock() = ctx.conn_id.clone();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Attach a client sink (e.g. an SSE stream) to a session, flushing any backlog.
+    pub fn attach(&self, session_id: &str, sink: ClientSink) -> bool {
+        match self.sessions.lock().get(session_id).cloned() {
+            Some(s) => {
+                s.attach(sink);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn has_session(&self, session_id: &str) -> bool {
+        self.sessions.lock().contains_key(session_id)
+    }
+
+    /// Forward `session/cancel` to the session's current harness.
+    pub fn cancel(&self, session_id: &str) {
+        let cur = self
+            .sessions
+            .lock()
+            .get(session_id)
+            .and_then(|s| s.current.lock().clone());
+        if let Some((child, child_sid, _)) = cur {
+            child.notify(methods::SESSION_CANCEL, json!({"sessionId": child_sid}));
+        }
+    }
+
+    /// Drop a session (and its harness subscription, scratch dir and pending requests).
+    pub fn close_session(&self, session_id: &str) -> bool {
+        let removed = self.sessions.lock().remove(session_id);
+        self.purge_agent_requests(session_id);
+        removed.is_some()
+    }
+
+    /// Drop every session whose notifications go to `sink` (its connection closed).
+    pub fn close_sessions_for(&self, sink: &ClientSink) -> usize {
+        let ids: Vec<String> = self
+            .sessions
+            .lock()
+            .values()
+            .filter(|s| {
+                s.outbox
+                    .lock()
+                    .sink
+                    .as_ref()
+                    .is_some_and(|x| x.same_channel(sink))
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        ids.iter().filter(|id| self.close_session(id)).count()
+    }
+
+    /// Drop sessions idle for longer than `max_idle` that have no connected
+    /// client and no prompt running. Returns how many were removed.
+    pub fn prune_idle(&self, max_idle: Duration) -> usize {
+        let ids: Vec<String> = self
+            .sessions
+            .lock()
+            .values()
+            .filter(|s| s.last_used.lock().elapsed() > max_idle && !s.is_active())
+            .map(|s| s.id.clone())
+            .collect();
+        ids.iter().filter(|id| self.close_session(id)).count()
+    }
+
+    fn default_model(&self) -> Option<String> {
+        let cfg = self.config.current();
+        cfg.models
+            .iter()
+            .find(|m| {
+                m.tiers
+                    .iter()
+                    .any(|t| matches!(t.target, TierTarget::SubscriptionPool { .. }))
+            })
+            .map(|m| m.model.clone())
+    }
+
+    async fn create_session(
+        self: &Arc<Self>,
+        model: String,
+        opts: SessionOpts,
+    ) -> AcpResult<Arc<RoutedSession>> {
+        let cfg = self.config.current();
+        let plan = self
+            .pool
+            .plan(&cfg, &model, opts.session_key.as_ref())
+            .map_err(|e| match e {
+                RouteError::UnknownModel(m) => AcpError::UnknownModel(m),
+                RouteError::NoCapacity { model, .. } => AcpError::NoCapacity(model),
+            })?;
+        let mut candidates = VecDeque::new();
+        for tier in &plan.tiers {
+            // ACP sessions run on subscription harnesses only; API tiers are skipped.
+            if let PlannedTierKind::Subscription { candidates: c, .. } = &tier.kind {
+                for cand in c {
+                    if !candidates
+                        .iter()
+                        .any(|x: &Candidate| x.account_id == cand.account_id)
+                    {
+                        candidates.push_back(cand.clone());
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Err(AcpError::NoCapacity(plan.model));
+        }
+        self.open_session(plan.model.clone(), opts, candidates, false)
+            .await
+    }
+
+    async fn open_session(
+        self: &Arc<Self>,
+        model: String,
+        opts: SessionOpts,
+        candidates: VecDeque<Candidate>,
+        pinned: bool,
+    ) -> AcpResult<Arc<RoutedSession>> {
+        let session = Arc::new(RoutedSession {
+            id: format!("pr-{}", uuid::Uuid::new_v4().simple()),
+            model,
+            cwd: opts.cwd,
+            mcp_servers: opts.mcp_servers,
+            session_key: opts.session_key,
+            pinned,
+            candidates: Mutex::new(candidates),
+            binding: tokio::sync::Mutex::new(None),
+            current: Mutex::new(None),
+            outbox: Mutex::new(Outbox {
+                sink: opts.sink,
+                backlog: VecDeque::new(),
+            }),
+            last_used: Mutex::new(Instant::now()),
+            last_error: Mutex::new(None),
+            owner_conn: Mutex::new(opts.owner_conn),
+            owner_key: opts.owner_key,
+            headless: opts.headless,
+            history: Mutex::new(Vec::new()),
+            turn_text: Mutex::new(String::new()),
+            _scratch: opts.scratch,
+        });
+        {
+            let mut slot = session.binding.lock().await;
+            *slot = Some(self.bind_next(&session).await?);
+        }
+        self.sessions
+            .lock()
+            .insert(session.id.clone(), session.clone());
+        Ok(session)
+    }
+
+    fn record_error(
+        &self,
+        model: &str,
+        target: &str,
+        kind: &str,
+        provenance: ErrorProvenance,
+        message: &str,
+    ) {
+        let _ = self.db.record_error(&ErrorEvent {
+            ts: Utc::now(),
+            provenance,
+            model: Some(model.to_string()),
+            target: Some(target.to_string()),
+            status: None,
+            kind: kind.to_string(),
+            message: message.to_string(),
+        });
+    }
+
+    fn lock_account(
+        &self,
+        model: &str,
+        account_id: &str,
+        reason: &str,
+        resets_at: Option<DateTime<Utc>>,
+        kind: LockKind,
+    ) {
+        let key = account_key(account_id);
+        // A transient lock never inherits a far-future provider reset time.
+        let until = match kind {
+            LockKind::Hard => resets_at,
+            LockKind::Transient => None,
+        };
+        self.pool.observe_rejection(&key, kind, None, until, reason);
+        self.record_error(
+            model,
+            &key,
+            "quota_exhausted",
+            ErrorProvenance::Upstream,
+            reason,
+        );
+        tracing::info!(
+            account = account_id,
+            model,
+            ?kind,
+            "account limited; failing over"
+        );
+    }
+
+    /// Record why `account_id` could not open a harness session; a limit
+    /// error locks the account (unless the caller pinned it).
+    fn note_failure(&self, session: &RoutedSession, account_id: &str, what: &str, e: &RpcError) {
+        let failure = match e.lock_kind() {
+            Some(kind) => {
+                if !session.pinned {
+                    self.lock_account(&session.model, account_id, &e.message, e.resets_at(), kind);
+                }
+                Failure::Quota {
+                    message: e.message.clone(),
+                    kind,
+                    resets_at: e.resets_at(),
+                }
+            }
+            None => {
+                self.record_error(
+                    &session.model,
+                    &account_key(account_id),
+                    what,
+                    ErrorProvenance::Upstream,
+                    &e.message,
+                );
+                Failure::Other(e.message.clone())
+            }
+        };
+        *session.last_error.lock() = Some(failure);
+    }
+
+    /// Bind the session to the next usable candidate account.
+    async fn bind_next(self: &Arc<Self>, session: &Arc<RoutedSession>) -> AcpResult<Binding> {
+        loop {
+            let Some(cand) = session.candidates.lock().pop_front() else {
+                let last = session.last_error.lock().clone();
+                // Only a real limit is reported as a quota error: a missing
+                // binary or a crash must not lock accounts for hours.
+                return Err(match last {
+                    Some(Failure::Quota {
+                        message,
+                        kind,
+                        resets_at,
+                    }) => AcpError::Quota {
+                        message: format!(
+                            "every account for `{}` is exhausted ({message})",
+                            session.model
+                        ),
+                        kind,
+                        resets_at,
+                    },
+                    Some(Failure::Other(e)) => AcpError::Unavailable(format!(
+                        "no harness could serve `{}` ({e})",
+                        session.model
+                    )),
+                    None => AcpError::NoCapacity(session.model.clone()),
+                });
+            };
+            let key = account_key(&cand.account_id);
+            let now = self.pool.now();
+            if !session.pinned
+                && cand.wait_ms.is_none()
+                && self.pool.locks().get(&key, now).is_some()
+            {
+                continue;
+            }
+            if let Some(ms) = cand.wait_ms {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            let cfg = self.config.current();
+            let Some(account) = cfg.account(&cand.account_id).cloned() else {
+                continue;
+            };
+            if !account.enabled {
+                continue;
+            }
+            let child = match self.harness.child(&account).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.record_error(
+                        &session.model,
+                        &key,
+                        "harness_spawn",
+                        ErrorProvenance::Local,
+                        &msg,
+                    );
+                    *session.last_error.lock() = Some(Failure::Other(msg));
+                    continue;
+                }
+            };
+            let created = child
+                .request(
+                    methods::SESSION_NEW,
+                    json!({
+                        "cwd": session.cwd,
+                        "mcpServers": session.mcp_servers,
+                        "model": session.model,
+                        "_meta": {"model": session.model},
+                    }),
+                    Some(SESSION_NEW_TIMEOUT),
+                )
+                .await;
+            let child_sid = match created {
+                Ok(v) => match v.get("sessionId").and_then(Value::as_str) {
+                    Some(s) => s.to_string(),
+                    None => {
+                        let msg = "harness session/new returned no sessionId".to_string();
+                        self.record_error(
+                            &session.model,
+                            &key,
+                            "protocol",
+                            ErrorProvenance::Upstream,
+                            &msg,
+                        );
+                        *session.last_error.lock() = Some(Failure::Other(msg));
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    self.note_failure(session, &account.id, "session_new", &e);
+                    continue;
+                }
+            };
+            // Select the configured harness model; a harness that cannot
+            // serve it fails over instead of silently using its default.
+            if let Some(hm) = cfg.harness_model_for(&session.model, &account) {
+                let set = child
+                    .request(
+                        methods::SESSION_SET_MODEL,
+                        json!({"sessionId": child_sid, "modelId": hm}),
+                        Some(SESSION_NEW_TIMEOUT),
+                    )
+                    .await;
+                if let Err(mut e) = set {
+                    if !e.is_quota() {
+                        e.message = if e.code == codes::METHOD_NOT_FOUND {
+                            format!("harness cannot select model `{hm}` (no session/set_model)")
+                        } else {
+                            format!("harness rejected model `{hm}`: {}", e.message)
+                        };
+                    }
+                    self.note_failure(session, &account.id, "set_model", &e);
+                    continue;
+                }
+            }
+            if session.headless {
+                // No user to approve anything: ask for the read-only planning
+                // mode where the harness supports session modes (best effort).
+                let _ = child
+                    .request(
+                        methods::SESSION_SET_MODE,
+                        json!({"sessionId": child_sid, "modeId": HEADLESS_MODE}),
+                        Some(Duration::from_secs(10)),
+                    )
+                    .await;
+            }
+            let rx = child.subscribe(&child_sid);
+            let gate = Arc::new(Gate::default());
+            let forwarder = tokio::spawn(forward_events(
+                Arc::downgrade(self),
+                Arc::downgrade(session),
+                child.clone(),
+                rx,
+                gate.clone(),
+            ));
+            *session.current.lock() = Some((child.clone(), child_sid.clone(), account.id.clone()));
+            let guard = (!session.pinned).then(|| self.pool.session_started(&key));
+            let needs_replay = !session.history.lock().is_empty();
+            return Ok(Binding {
+                account,
+                child,
+                child_sid,
+                gate,
+                forwarder,
+                _guard: guard,
+                needs_replay,
+            });
+        }
+    }
+
+    /// Run one prompt with pre-first-output failover. Returns the `session/prompt` result.
+    async fn prompt_session(
+        self: &Arc<Self>,
+        session: &Arc<RoutedSession>,
+        prompt: Vec<Value>,
+    ) -> Result<Value, RpcError> {
+        session.touch();
+        let user_text = crate::protocol::content_text(&prompt);
+        let mut slot = session.binding.lock().await;
+        // A harness that died between turns is replaced (with history replay).
+        if slot.as_ref().is_some_and(|b| !b.child.is_alive()) {
+            *slot = None;
+            *session.current.lock() = None;
+        }
+        loop {
+            if slot.is_none() {
+                *slot = Some(self.bind_next(session).await.map_err(|e| e.to_rpc())?);
+            }
+            session.turn_text.lock().clear();
+            let (result, committed, quota_msg, account_id, key, sent_at) = {
+                let b = slot.as_ref().expect("binding present");
+                let mut blocks = prompt.clone();
+                if b.needs_replay {
+                    let Some(t) = session.transcript() else {
+                        return Err(RpcError::internal("lost conversation history"));
+                    };
+                    if t.len() > MAX_REPLAY_BYTES {
+                        return Err(RpcError::internal(
+                            "the conversation moved to a new account but its history is too large to replay; start a new session",
+                        ));
+                    }
+                    blocks.insert(0, json!({"type": "text", "text": t}));
+                }
+                {
+                    let mut st = b.gate.state.lock();
+                    *st = GateState {
+                        active: true,
+                        ..Default::default()
+                    };
+                }
+                let key = account_key(&b.account.id);
+                let sent_at = self.pool.now();
+                let req = b.child.request(
+                    methods::SESSION_PROMPT,
+                    json!({
+                        "sessionId": b.child_sid,
+                        "prompt": blocks,
+                        "_meta": {"model": session.model},
+                    }),
+                    None,
+                );
+                tokio::pin!(req);
+                let mut quota_early = false;
+                let result = tokio::select! {
+                    r = &mut req => Some(r),
+                    _ = b.gate.quota.notified() => { quota_early = true; None }
+                };
+                if quota_early {
+                    // Stop the doomed turn; its output was withheld from the client.
+                    b.child
+                        .notify(methods::SESSION_CANCEL, json!({"sessionId": b.child_sid}));
+                    let _ = tokio::time::timeout(CANCEL_GRACE, &mut req).await;
+                }
+                // Make sure every update sent before the response reached the client first.
+                let _ = b.child.flush(&b.child_sid).await;
+                let mut st = b.gate.state.lock();
+                st.active = false;
+                (
+                    result,
+                    st.committed,
+                    st.quota_msg.take(),
+                    b.account.id.clone(),
+                    key,
+                    sent_at,
+                )
+            };
+
+            if !committed {
+                // Error-frame text is a heuristic: at most a transient lock.
+                let quota_reason = match (&quota_msg, &result) {
+                    (Some(m), _) => Some((m.clone(), None, LockKind::Transient)),
+                    (None, Some(Err(e))) => {
+                        e.lock_kind().map(|k| (e.message.clone(), e.resets_at(), k))
+                    }
+                    _ => None,
+                };
+                if let Some((reason, resets_at, kind)) = quota_reason {
+                    if session.pinned {
+                        // The caller owns failover: report the quota error untouched.
+                        *slot = None;
+                        *session.current.lock() = None;
+                        return Err(quota_rpc(reason, kind, resets_at));
+                    }
+                    self.lock_account(&session.model, &account_id, &reason, resets_at, kind);
+                    *session.last_error.lock() = Some(Failure::Quota {
+                        message: reason,
+                        kind,
+                        resets_at,
+                    });
+                    *slot = None;
+                    *session.current.lock() = None;
+                    continue;
+                }
+            }
+
+            session.touch();
+            let Some(result) = result else {
+                return Err(RpcError::internal("prompt aborted"));
+            };
+            let assistant = std::mem::take(&mut *session.turn_text.lock());
+            if result.is_ok() {
+                if let Some(b) = slot.as_mut() {
+                    b.needs_replay = false;
+                }
+                session
+                    .history
+                    .lock()
+                    .push((user_text.clone(), assistant.clone()));
+            }
+            if !session.headless {
+                self.record_prompt_usage(&session.model, &account_id, &user_text, &assistant);
+            }
+            return match result {
+                Ok(v) if session.pinned => Ok(v),
+                Err(e) if session.pinned => Err(e),
+                Ok(v) => {
+                    self.pool.observe_success(&key, sent_at);
+                    if let Some(sk) = &session.session_key {
+                        self.pool.bind(&session.model, sk, &key);
+                    }
+                    Ok(v)
+                }
+                Err(e) => {
+                    if let Some(kind) = e.lock_kind() {
+                        // Output was already shown: surface the error, but protect future sessions.
+                        self.lock_account(
+                            &session.model,
+                            &account_id,
+                            &e.message,
+                            e.resets_at(),
+                            kind,
+                        );
+                    } else {
+                        self.record_error(
+                            &session.model,
+                            &key,
+                            "prompt",
+                            ErrorProvenance::Upstream,
+                            &e.message,
+                        );
+                    }
+                    Err(e)
+                }
+            };
+        }
+    }
+
+    /// Record one ACP prompt in the usage ledger (token counts estimated from text).
+    fn record_prompt_usage(&self, model: &str, account_id: &str, input: &str, output: &str) {
+        let est = |s: &str| (s.chars().count() as u64).div_ceil(4);
+        let _ = self.db.record_usage(&UsageRecord {
+            ts: Utc::now(),
+            model: model.to_string(),
+            target: account_key(account_id),
+            requests: 1,
+            input_tokens: est(input),
+            output_tokens: est(output),
+            reasoning_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            api_equiv_usd: 0.0,
+            actual_api_usd: 0.0,
+            bucket_delta_pct: 0.0,
+        });
+    }
+
+    /// One-shot prompt for the HTTP data-plane bridge: routes `model` through the
+    /// same pool (with affinity on `session_hint`), streams updates, then `Done`.
+    pub async fn run_prompt(
+        self: &Arc<Self>,
+        model: &str,
+        session_hint: Option<&str>,
+        prompt: Vec<Value>,
+    ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
+        let key = session_hint.map(|h| SessionKey {
+            value: h.to_string(),
+            source: SessionKeySource::AcpSessionId,
+            field: "session_hint".into(),
+        });
+        let (sink_tx, sink_rx) = mpsc::unbounded_channel::<Value>();
+        let (cwd, scratch) = self.session_workdir(None)?;
+        let session = self
+            .create_session(
+                model.to_string(),
+                SessionOpts {
+                    cwd,
+                    scratch,
+                    mcp_servers: json!([]),
+                    session_key: key,
+                    sink: Some(sink_tx),
+                    owner_conn: format!("bridge-{}", uuid::Uuid::new_v4().simple()),
+                    owner_key: None,
+                    headless: true,
+                },
+            )
+            .await?;
+        Ok(self.stream_session(session, sink_rx, prompt))
+    }
+
+    /// One-shot prompt on exactly `account_id` for the proxy's subscription backend.
+    ///
+    /// Unlike [`AcpRouter::run_prompt`] this never fails over and never touches the
+    /// pool's locks, affinity or session counters: a quota error before the first
+    /// output is reported as `PromptEvent::Error { quota: true, .. }` and the
+    /// proxy decides what to lock and where to go next.
+    ///
+    /// The session is headless: agent permission and `fs/*` requests are
+    /// answered (cancelled / refused) immediately, `model` is forwarded to the
+    /// harness, and the prompt is bounded by `acp.prompt_timeout_secs`.
+    pub async fn run_prompt_on_account(
+        self: &Arc<Self>,
+        account_id: &str,
+        model: &str,
+        prompt: Vec<Value>,
+    ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
+        let cfg = self.config.current();
+        let account = cfg
+            .account(account_id)
+            .ok_or_else(|| AcpError::Config(format!("unknown account `{account_id}`")))?;
+        if !account.enabled {
+            return Err(AcpError::NoCapacity(format!(
+                "{model} (account `{account_id}` is disabled)"
+            )));
+        }
+        let cand = Candidate {
+            account_id: account.id.clone(),
+            provider: account.provider,
+            wait_ms: None,
+            remaining_pct: 100.0,
+            hint_weight: 0.0,
+            reason: "pinned by caller".into(),
+        };
+        let (sink_tx, sink_rx) = mpsc::unbounded_channel::<Value>();
+        let (cwd, scratch) = self.session_workdir(None)?;
+        let session = self
+            .open_session(
+                model.to_string(),
+                SessionOpts {
+                    cwd,
+                    scratch,
+                    mcp_servers: json!([]),
+                    session_key: None,
+                    sink: Some(sink_tx),
+                    owner_conn: format!("bridge-{}", uuid::Uuid::new_v4().simple()),
+                    owner_key: None,
+                    headless: true,
+                },
+                VecDeque::from([cand]),
+                true,
+            )
+            .await?;
+        Ok(self.stream_session(session, sink_rx, prompt))
+    }
+
+    /// Drive one prompt on an ephemeral session, converting its notifications to events.
+    fn stream_session(
+        self: &Arc<Self>,
+        session: Arc<RoutedSession>,
+        mut sink_rx: mpsc::UnboundedReceiver<Value>,
+        prompt: Vec<Value>,
+    ) -> mpsc::Receiver<PromptEvent> {
+        let (tx, rx) = mpsc::channel(256);
+        let router = self.clone();
+        let limit = Duration::from_secs(self.config.current().acp.prompt_timeout_secs.max(1));
+        tokio::spawn(async move {
+            let fut = router.prompt_session(&session, prompt);
+            tokio::pin!(fut);
+            let deadline = tokio::time::sleep(limit);
+            tokio::pin!(deadline);
+            let result = loop {
+                tokio::select! {
+                    r = &mut fut => break r,
+                    _ = &mut deadline => {
+                        router.cancel(&session.id);
+                        break Err(RpcError::internal(format!(
+                            "prompt timed out after {}s",
+                            limit.as_secs()
+                        )));
+                    }
+                    Some(v) = sink_rx.recv() => {
+                        if let Some(u) = update_of(&v) {
+                            if tx.send(PromptEvent::Update(u)).await.is_err() {
+                                router.cancel(&session.id);
+                            }
+                        }
+                    }
+                }
+            };
+            while let Ok(v) = sink_rx.try_recv() {
+                if let Some(u) = update_of(&v) {
+                    let _ = tx.send(PromptEvent::Update(u)).await;
+                }
+            }
+            let ev = match result {
+                Ok(v) => PromptEvent::Done {
+                    stop_reason: v
+                        .get("stopReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("end_turn")
+                        .to_string(),
+                    account_id: session.account_id().unwrap_or_default(),
+                },
+                Err(e) => PromptEvent::Error {
+                    quota: e.is_quota(),
+                    lock_kind: e.lock_kind(),
+                    resets_at: e.resets_at(),
+                    message: e.message,
+                },
+            };
+            let _ = tx.send(ev).await;
+            router.close_session(&session.id);
+        });
+        rx
+    }
+
+    fn register_agent_request(
+        &self,
+        session: &RoutedSession,
+        child: &Arc<AcpChild>,
+        id: RequestId,
+    ) -> RequestId {
+        let n = self.next_agent_req.fetch_add(1, Ordering::SeqCst);
+        let client_id = format!("pr-req-{n}");
+        let conn = session.owner_conn.lock().clone();
+        self.agent_requests.lock().insert(
+            (conn, client_id.clone()),
+            PendingAgentRequest {
+                session_id: session.id.clone(),
+                child: Arc::downgrade(child),
+                child_id: id,
+            },
+        );
+        RequestId::Str(client_id)
+    }
+}
+
+/// Options for opening a routed session.
+struct SessionOpts {
+    cwd: String,
+    scratch: Option<ScratchDir>,
+    mcp_servers: Value,
+    session_key: Option<SessionKey>,
+    sink: Option<ClientSink>,
+    owner_conn: String,
+    owner_key: Option<String>,
+    headless: bool,
+}
+
+/// ACP `session/request_permission` result meaning "the user cancelled".
+fn cancelled_outcome() -> Value {
+    json!({"outcome": {"outcome": "cancelled"}})
+}
+
+/// Answer for an agent->client request on a headless session.
+fn headless_answer(method: &str) -> Result<Value, RpcError> {
+    if method == methods::REQUEST_PERMISSION {
+        Ok(cancelled_outcome())
+    } else if method.starts_with("fs/") {
+        Err(RpcError::new(
+            codes::FORBIDDEN,
+            "file system access is not available to headless sessions",
+        ))
+    } else {
+        Err(RpcError::method_not_found(method))
+    }
+}
+
+fn update_of(notification: &Value) -> Option<Value> {
+    (notification.get("method").and_then(Value::as_str) == Some(methods::SESSION_UPDATE))
+        .then(|| notification.pointer("/params/update").cloned())
+        .flatten()
+}
+
+/// Relay harness events for one binding to the client session, enforcing the
+/// pre-commit gate (quota signals before visible output are withheld).
+async fn forward_events(
+    router: Weak<AcpRouter>,
+    session: Weak<RoutedSession>,
+    child: Arc<AcpChild>,
+    mut rx: mpsc::Receiver<ChildEvent>,
+    gate: Arc<Gate>,
+) {
+    while let Some(ev) = rx.recv().await {
+        let Some(sess) = session.upgrade() else { break };
+        match ev {
+            ChildEvent::Flush(done) => {
+                let _ = done.send(());
+            }
+            ChildEvent::Notification { method, mut params } => {
+                if method == methods::SESSION_UPDATE {
+                    let update = params.get("update").cloned().unwrap_or(Value::Null);
+                    let mut st = gate.state.lock();
+                    if st.quota_msg.is_some() {
+                        continue;
+                    }
+                    if st.active && !st.committed {
+                        if let Some(q) = quota_signal(&update) {
+                            st.quota_msg = Some(q);
+                            drop(st);
+                            gate.quota.notify_one();
+                            continue;
+                        }
+                        if is_visible_update(&update) {
+                            st.committed = true;
+                        }
+                    }
+                    drop(st);
+                    if update.get("sessionUpdate").and_then(Value::as_str)
+                        == Some("agent_message_chunk")
+                    {
+                        if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
+                            let mut tt = sess.turn_text.lock();
+                            if tt.len() + t.len() <= MAX_TURN_TEXT {
+                                tt.push_str(t);
+                            }
+                        }
+                    }
+                }
+                params["sessionId"] = json!(sess.id);
+                sess.emit(Message::notification(&method, params).to_value());
+            }
+            ChildEvent::Request {
+                id,
+                method,
+                mut params,
+            } => {
+                if sess.headless {
+                    // Nobody can answer: refuse immediately so the turn can finish.
+                    child.respond(id, headless_answer(&method));
+                    continue;
+                }
+                // Agent->client interaction is user-visible: no replay after this.
+                gate.state.lock().committed = true;
+                let Some(router) = router.upgrade() else {
+                    break;
+                };
+                let client_id = router.register_agent_request(&sess, &child, id);
+                params["sessionId"] = json!(sess.id);
+                sess.emit(Message::request(client_id, &method, params).to_value());
+            }
+        }
+    }
+}

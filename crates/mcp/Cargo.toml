@@ -1,0 +1,32 @@
+[package]
+name = "pill-router-mcp"
+description = "Hosted MCP control plane and shared control-plane service for pill-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pill-router-core.workspace = true
+pill-router-planner.workspace = true
+pill-router-proxy.workspace = true
+pill-router-acp.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true
+http-body-util.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,440 @@
+//! Service assembly, HTTP router and the `serve` entrypoint.
+
+use anyhow::Context;
+use axum::Router;
+use axum::middleware::from_fn_with_state;
+use axum::routing::get;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+
+use pill_router_acp::{
+    AcpRouter, AnthropicRedeemer, HarnessManager, OAuthRefresher, OpenAiRedeemer, PollerLoop,
+    PostPollHook, SigninManager, SigninSettings, http_router,
+};
+use pill_router_core::grants::{BankedGrant, GrantStateProbe};
+use pill_router_core::quota::AccountQuota;
+use pill_router_core::routing::ModelPoolRouter;
+use pill_router_core::{
+    AccountConfig, ConfigStore, CredentialRefresher, Database, MasterKey, RouterConfig,
+    SharedClock, SubscriptionProvider, Vault,
+};
+use pill_router_mcp::{ControlPlane, McpServer};
+use pill_router_planner::{
+    AutoConsumeScheduler, PlannerInputSource, RedemptionExecutor, SharedCalibration,
+};
+use pill_router_proxy::{ProxyDeps, ProxyState};
+
+use crate::acp_backend::AcpBackend;
+use crate::admin::{self, AdminState};
+use crate::auth::{AuthState, api_gate, mcp_gate, portal_gate};
+use crate::guard;
+use crate::lifecycle::{shutdown_signal, spawn_config_watcher};
+use crate::ui;
+
+/// Every long-lived service, wired together.
+#[derive(Clone)]
+pub struct Services {
+    pub config: ConfigStore,
+    pub db: Database,
+    pub vault: Arc<Vault>,
+    pub clock: SharedClock,
+    pub pool: Arc<ModelPoolRouter>,
+    pub proxy: ProxyState,
+    pub harness: Arc<HarnessManager>,
+    pub acp: Arc<AcpRouter>,
+    pub poller: Arc<PollerLoop>,
+    pub signin: Arc<SigninManager>,
+    pub control: Arc<ControlPlane>,
+    pub scheduler: Arc<AutoConsumeScheduler>,
+    pub auth: AuthState,
+}
+
+/// Re-polls one account's grants (without the post-poll planner hook, which
+/// would re-enter the scheduler) and reports the grant as the provider sees it
+/// now. Lets the executor reconcile an ambiguous redemption without resending.
+struct PollerGrantProbe {
+    poller: Arc<PollerLoop>,
+}
+
+#[async_trait::async_trait]
+impl GrantStateProbe for PollerGrantProbe {
+    async fn current_grant(
+        &self,
+        account: &AccountConfig,
+        grant_id: &str,
+    ) -> pill_router_core::CoreResult<Option<BankedGrant>> {
+        let grants = self
+            .poller
+            .refresh_grants(&account.id)
+            .await
+            .map_err(|e| pill_router_core::CoreError::Invalid(e.to_string()))?;
+        Ok(grants.into_iter().find(|g| g.id == grant_id))
+    }
+}
+
+/// After each quota poll, re-plan and auto-consume (ON by default; the
+/// scheduler re-checks the live policy before every redemption).
+struct PlanAfterPoll {
+    scheduler: Arc<AutoConsumeScheduler>,
+    clock: SharedClock,
+}
+
+#[async_trait::async_trait]
+impl PostPollHook for PlanAfterPoll {
+    async fn after_poll(&self) {
+        if let Err(e) = self.scheduler.run_once(self.clock.now()).await {
+            tracing::warn!(error = %e, "planner pass after poll failed");
+        }
+    }
+}
+
+/// Import bootstrap secrets from the config file into the vault and make sure
+/// every configured account has a storage row.
+fn seed_storage(cfg: &RouterConfig, db: &Database, vault: &Vault) -> anyhow::Result<()> {
+    for p in &cfg.api_providers {
+        db.upsert_api_provider_meta(&p.id, p.dialect.as_str(), &p.base_url)?;
+        for key in &p.api_keys {
+            db.add_api_provider_key(vault, &p.id, key)?;
+        }
+    }
+    for a in &cfg.accounts {
+        if db.get_account(&a.id)?.is_none() {
+            db.upsert_account(&a.id, a.provider, &a.label, "pending")?;
+        }
+    }
+    for m in &cfg.models {
+        db.save_model_route(m)?;
+    }
+    Ok(())
+}
+
+/// Restore persisted quota buckets into the live graph so routing is informed
+/// before the first poll completes.
+fn restore_quotas(
+    cfg: &RouterConfig,
+    db: &Database,
+    pool: &ModelPoolRouter,
+    clock: &SharedClock,
+) -> anyhow::Result<()> {
+    for a in &cfg.accounts {
+        let buckets = db.load_buckets(&a.id)?;
+        let rec = db.get_account(&a.id)?;
+        let status = rec.as_ref().map(|r| r.status.as_str()).unwrap_or("pending");
+        if buckets.is_empty() && status != "needs_signin" && status != "validation_required" {
+            continue;
+        }
+        let mut q = AccountQuota::new(&a.id, a.provider, clock.now());
+        q.buckets = buckets;
+        q.needs_signin = status == "needs_signin";
+        q.validation_required = status == "validation_required";
+        pool.quotas().upsert(q);
+    }
+    Ok(())
+}
+
+/// Open storage + vault and construct every service.
+pub fn bootstrap(
+    config: ConfigStore,
+    clock: SharedClock,
+    key: Option<MasterKey>,
+) -> anyhow::Result<Services> {
+    let cfg = config.current();
+    let data_dir = cfg.server.data_dir.clone();
+    pill_router_core::layout::create_private_dir(&data_dir)
+        .with_context(|| format!("creating {}", data_dir.display()))?;
+    // Opening the DB prepares `<data_dir>/{private,homes}` (0700) and moves
+    // legacy root-level vault files into `private/`.
+    let db = Database::open(&data_dir)?;
+    let layout = pill_router_core::layout::DataLayout::of(&data_dir);
+    let key = match key {
+        Some(k) => k,
+        None => MasterKey::load_default(&layout.private, cfg.vault.use_keychain)?,
+    };
+    let vault = Arc::new(Vault::new(key));
+    // Fail closed when the master key no longer matches this data directory.
+    vault.verify_canary(&layout.private)?;
+    seed_storage(&cfg, &db, &vault)?;
+
+    let pool = Arc::new(ModelPoolRouter::new(clock.clone()));
+    restore_quotas(&cfg, &db, &pool, &clock)?;
+
+    // No redirects, no ambient proxy env: upstream calls go exactly where configured.
+    let http = pill_router_proxy::build_http_client(Duration::from_secs(10));
+
+    let harness = Arc::new(HarnessManager::new(
+        config.clone(),
+        db.clone(),
+        vault.clone(),
+        data_dir.clone(),
+    ));
+    let acp = AcpRouter::new(config.clone(), pool.clone(), db.clone(), harness.clone());
+    let pollers = PollerLoop::default_pollers(&config, &data_dir, http.clone());
+    let poller = Arc::new(PollerLoop::new(
+        config.clone(),
+        pool.clone(),
+        db.clone(),
+        vault.clone(),
+        pollers.clone(),
+    ));
+    // One single-flight token refresher shared by pollers, redeemers and the
+    // opt-in HTTP OAuth executors; rotated tokens are persisted to the vault.
+    let oauth_refresher = OAuthRefresher::new(
+        config.clone(),
+        db.clone(),
+        vault.clone(),
+        data_dir.clone(),
+        http.clone(),
+        SigninSettings::from_env(),
+    );
+    // A live harness rotates its own token: no proactive refresh under it.
+    let live = Arc::downgrade(&harness);
+    oauth_refresher.set_live_probe(Arc::new(move |id: &str| {
+        live.upgrade().is_some_and(|h| h.is_live(id))
+    }));
+    let refresher: Arc<dyn CredentialRefresher> = Arc::new(oauth_refresher);
+    poller.set_refresher(refresher.clone());
+    let signin = Arc::new(SigninManager::new(
+        config.clone(),
+        db.clone(),
+        vault.clone(),
+        pool.clone(),
+        data_dir.clone(),
+        http.clone(),
+        SigninSettings::from_env(),
+        pollers,
+    ));
+
+    let mut deps = ProxyDeps::new(
+        config.clone(),
+        pool.clone(),
+        db.clone(),
+        vault.clone(),
+        clock.clone(),
+    );
+    deps.backend = Some(Arc::new(AcpBackend::new(acp.clone())));
+    deps.http = Some(http.clone());
+    deps.refresher = Some(refresher.clone());
+    let proxy = ProxyState::new(deps);
+
+    let executor = Arc::new(
+        RedemptionExecutor::new(db.clone())
+            .with_probe(Arc::new(PollerGrantProbe {
+                poller: poller.clone(),
+            }))
+            .with_redeemer(
+                SubscriptionProvider::ClaudeCode,
+                Arc::new(
+                    AnthropicRedeemer::new(http.clone(), config.clone(), db.clone(), vault.clone())
+                        .with_refresher(refresher.clone()),
+                ),
+            )
+            .with_redeemer(
+                SubscriptionProvider::Codex,
+                Arc::new(
+                    OpenAiRedeemer::new(http, config.clone(), db.clone(), vault.clone())
+                        .with_refresher(refresher.clone()),
+                ),
+            ),
+    );
+
+    let calibration = SharedCalibration::new(32);
+    let control = Arc::new(ControlPlane {
+        config: config.clone(),
+        db: db.clone(),
+        vault: vault.clone(),
+        clock: clock.clone(),
+        router: pool.clone(),
+        ledger: proxy.ledger.clone(),
+        proxy: proxy.clone(),
+        executor: executor.clone(),
+        signin: signin.clone(),
+        poller: poller.clone(),
+        harness: harness.clone(),
+        data_dir,
+        calibration: calibration.clone(),
+        scheduler: std::sync::OnceLock::new(),
+    });
+    let source: Arc<dyn PlannerInputSource> = control.clone();
+    let scheduler = Arc::new(AutoConsumeScheduler::with_calibration(
+        source,
+        executor,
+        Some(pool.hints().clone()),
+        calibration,
+    ));
+    let _ = control.scheduler.set(Arc::downgrade(&scheduler));
+    poller.set_hook(Arc::new(PlanAfterPoll {
+        scheduler: scheduler.clone(),
+        clock: clock.clone(),
+    }));
+    let auth = AuthState::new(config.clone(), db.clone(), vault.clone(), clock.clone());
+    {
+        let auth = auth.clone();
+        proxy.set_subscription_gate(Arc::new(move || crate::guard::subscription_refusal(&auth)));
+    }
+    // Every ACP prompt (HTTP, WebSocket frame, stdio) is admitted per caller.
+    acp.set_caller_policy(Arc::new(auth.clone()));
+
+    Ok(Services {
+        config,
+        db,
+        vault,
+        clock,
+        pool,
+        proxy,
+        harness,
+        acp,
+        poller,
+        signin,
+        control,
+        scheduler,
+        auth,
+    })
+}
+
+/// Compose the full HTTP surface with the three independent auth gates.
+pub fn build_router(s: &Services) -> Router {
+    let max_body = s.config.current().server.max_body_bytes;
+    let data_plane = pill_router_proxy::router(s.proxy.clone())
+        .merge(http_router(s.acp.clone()))
+        .layer(from_fn_with_state(s.auth.clone(), api_gate))
+        .layer(axum::extract::DefaultBodyLimit::max(max_body));
+
+    let mcp = McpServer::new(s.control.clone())
+        .router()
+        .layer(from_fn_with_state(s.auth.clone(), mcp_gate))
+        .layer(axum::extract::DefaultBodyLimit::max(CONTROL_BODY_LIMIT));
+
+    let admin_state = AdminState {
+        control: s.control.clone(),
+        auth: s.auth.clone(),
+    };
+    let portal = admin::protected_routes(admin_state.clone())
+        .route("/api/{*rest}", get(api_not_found).post(api_not_found))
+        .layer(from_fn_with_state(s.auth.clone(), portal_gate))
+        .merge(admin::open_routes(admin_state))
+        .layer(axum::extract::DefaultBodyLimit::max(CONTROL_BODY_LIMIT));
+
+    let proxy = s.proxy.clone();
+    Router::new()
+        .route(
+            "/healthz",
+            get(move || {
+                let inflight = proxy.inflight.count();
+                async move { axum::Json(json!({"ok": true, "in_flight": inflight})) }
+            }),
+        )
+        .merge(data_plane)
+        .merge(mcp)
+        .merge(portal)
+        .fallback(ui::static_handler)
+        .layer(from_fn_with_state(s.auth.clone(), guard::browser_guard))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+}
+
+/// Body limit for `/api/*` and `/mcp` (control plane stays tight; the data
+/// plane uses `server.max_body_bytes`).
+pub const CONTROL_BODY_LIMIT: usize = 1024 * 1024;
+
+async fn api_not_found() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        axum::Json(json!({"error": {"type": "not_found", "message": "unknown admin endpoint"}})),
+    )
+        .into_response()
+}
+
+/// Resolve the config path: explicit flag, else `./pill-router.toml`.
+fn load_config(path: Option<&Path>) -> anyhow::Result<ConfigStore> {
+    let path: PathBuf = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("pill-router.toml"));
+    if path.exists() {
+        Ok(ConfigStore::load(&path)?)
+    } else {
+        tracing::info!(path = %path.display(), "no config file yet; starting with defaults (written on first change)");
+        Ok(ConfigStore::new(RouterConfig::default(), Some(path))?)
+    }
+}
+
+/// Persisted thought signatures older than this are pruned.
+pub const SIGNATURE_RETENTION_DAYS: i64 = 7;
+
+/// `pill-router serve`.
+pub async fn serve(
+    config_path: Option<&Path>,
+    bind_override: Option<String>,
+) -> anyhow::Result<()> {
+    let config = load_config(config_path)?;
+    let services = bootstrap(config.clone(), pill_router_core::system_clock(), None)?;
+    let cfg = config.current();
+    let bind = bind_override.unwrap_or_else(|| cfg.server.bind.clone());
+    services.auth.set_effective_bind(&bind);
+    for w in guard::exposure_warnings(&cfg, &bind) {
+        tracing::warn!("{w}");
+    }
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    if cfg.pollers.enabled {
+        services.poller.clone().spawn(stop_rx.clone());
+    }
+    services
+        .scheduler
+        .clone()
+        .spawn(Duration::from_secs(cfg.planner.interval_secs.max(30)));
+    spawn_config_watcher(config.clone(), Duration::from_secs(2));
+    {
+        let pool = services.pool.clone();
+        let acp = services.acp.clone();
+        let config = config.clone();
+        let signatures = services.proxy.signatures.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let ttl =
+                    chrono::Duration::seconds(config.current().affinity.session_ttl_secs as i64);
+                pool.affinity().prune(pool.now(), ttl);
+                // Persisted thought signatures are only useful for live conversations.
+                if let Err(e) = signatures
+                    .prune_persisted(pool.now() - chrono::Duration::days(SIGNATURE_RETENTION_DAYS))
+                {
+                    tracing::warn!(error = %e, "signature prune failed");
+                }
+                acp.prune_idle(Duration::from_secs(
+                    config.current().affinity.session_ttl_secs.max(60),
+                ));
+            }
+        });
+    }
+
+    let app = build_router(&services);
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .with_context(|| format!("binding {bind}"))?;
+    tracing::info!(addr = %bind, portal = if ui::portal_built() { "embedded" } else { "fallback" }, "pill-router listening");
+
+    let (sig_tx, mut sig_rx) = watch::channel(false);
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown requested; draining in-flight streams");
+        let _ = sig_tx.send(true);
+    });
+    let drain = Duration::from_secs(cfg.server.drain_timeout_secs);
+    tokio::select! {
+        r = server => r?,
+        _ = async {
+            let _ = sig_rx.changed().await;
+            tokio::time::sleep(drain).await;
+        } => tracing::warn!(in_flight = services.proxy.inflight.count(), "drain timeout reached; closing remaining streams"),
+    }
+    let _ = stop_tx.send(true);
+    services.harness.shutdown().await;
+    Ok(())
+}

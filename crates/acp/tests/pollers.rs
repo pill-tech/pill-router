@@ -1,0 +1,884 @@
+mod common;
+
+use async_trait::async_trait;
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use common::{base_config, env_with, mock_bin, serve};
+use parking_lot::Mutex;
+use pill_router_acp::pollers::OPENAI_REDEEM_PATH;
+use pill_router_acp::{
+    AnthropicPoller, AntigravityPoller, MusePoller, OpenAiPoller, OpenAiRedeemer, PollerLoop,
+    PostPollHook, QuotaPoller,
+};
+use pill_router_acp::{AnthropicRedeemer, harness::account_home};
+use pill_router_core::config::AccountConfig;
+use pill_router_core::config::HarnessBinary;
+use pill_router_core::grants::{
+    BankedGrant, GrantClears, GrantRedeemer, GrantScope, RedeemOutcome,
+};
+use pill_router_core::quota::BucketKind;
+use pill_router_core::{CredentialRefresher, OAuthCredential, SubscriptionProvider};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Default)]
+struct Seen {
+    headers: Mutex<Vec<(String, String)>>,
+    bodies: Mutex<Vec<Value>>,
+    redeem_posts: AtomicUsize,
+    profile_gets: AtomicUsize,
+    token_posts: AtomicUsize,
+}
+
+fn header(h: &HeaderMap, k: &str) -> String {
+    h.get(k)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+async fn mock(seen: Arc<Seen>) -> String {
+    let app = axum::Router::new()
+        .route(
+            "/api/oauth/usage",
+            get(|State(s): State<Arc<Seen>>, h: HeaderMap| async move {
+                let auth = header(&h, "authorization");
+                s.headers.lock().push(("anthropic-beta".into(), header(&h, "anthropic-beta")));
+                if auth == "Bearer expired" || auth == "Bearer stale" {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "token expired"}})));
+                }
+                if auth == "Bearer empty" {
+                    return (StatusCode::OK, Json(json!({"unrelated": true})));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "five_hour": {"utilization": 30, "resets_at": "2030-01-01T05:00:00Z"},
+                        "seven_day": {"utilization": 50, "resets_at": "2030-01-07T00:00:00Z"},
+                        "seven_day_opus": {"utilization": 70, "resets_at": "2030-01-07T00:00:00Z"},
+                        "cedar_ember": [{"id": "ce_9", "scope": "all", "expires_at": "2030-02-01T00:00:00Z"}]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/api/oauth/profile",
+            get(|State(s): State<Arc<Seen>>| async move {
+                s.profile_gets.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"organization": {"uuid": "org-uuid-1", "rate_limit_tier": "claude_pro"}}))
+            }),
+        )
+        .route(
+            "/backend-api/wham/usage",
+            get(|State(s): State<Arc<Seen>>, h: HeaderMap| async move {
+                s.headers.lock().push(("chatgpt-account-id".into(), header(&h, "chatgpt-account-id")));
+                Json(json!({"plan_type": "plus", "rate_limit": {
+                    "primary_window": {"used_percent": 10, "limit_window_seconds": 18000, "reset_after_seconds": 100},
+                    "secondary_window": {"used_percent": 60, "limit_window_seconds": 604800, "reset_at": 1893456000}
+                }}))
+            }),
+        )
+        .route(
+            "/backend-api/wham/rate-limit-reset-credits",
+            get(|| async { Json(json!({"credits": [{"id": "rc_1", "requires_limit": true}]})) }),
+        )
+        .route(
+            "/api/organizations/{org}/reset_rate_limits",
+            post(anthropic_redeem),
+        )
+        .route(OPENAI_REDEEM_PATH, post(openai_redeem))
+        .route("/oauth/token", post(token))
+        .with_state(seen);
+    serve(app).await
+}
+
+fn record(s: &Seen, h: &HeaderMap, body: &Value) -> String {
+    s.redeem_posts.fetch_add(1, Ordering::SeqCst);
+    for k in ["idempotency-key", "chatgpt-account-id", "authorization"] {
+        s.headers.lock().push((k.into(), header(h, k)));
+    }
+    s.bodies.lock().push(body.clone());
+    body.get("grant_id")
+        .or_else(|| body.get("credit_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+async fn anthropic_redeem(
+    State(s): State<Arc<Seen>>,
+    axum::extract::Path(org): axum::extract::Path<String>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    assert_eq!(org, "org-uuid-1");
+    let id = record(&s, &h, &body);
+    if header(&h, "authorization") == "Bearer stale" {
+        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+    }
+    match id.as_str() {
+        "limited" => (StatusCode::OK, Json(json!({"result": "not_limited"}))),
+        "gone" => (StatusCode::NOT_FOUND, Json(json!({}))),
+        "busy" => (StatusCode::CONFLICT, Json(json!({}))),
+        "unavail" => (StatusCode::OK, Json(json!({"result": "unavailable"}))),
+        _ => (StatusCode::OK, Json(json!({"result": "reset"}))),
+    }
+}
+
+async fn openai_redeem(
+    State(s): State<Arc<Seen>>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let id = record(&s, &h, &body);
+    match id.as_str() {
+        "used" => (StatusCode::OK, Json(json!({"code": "already_redeemed"}))),
+        "none" => (StatusCode::OK, Json(json!({"code": "nothing_to_reset"}))),
+        "boom" => (StatusCode::BAD_GATEWAY, Json(json!({}))),
+        "slow" => (StatusCode::TOO_MANY_REQUESTS, Json(json!({}))),
+        "gone" => (StatusCode::METHOD_NOT_ALLOWED, Json(json!({}))),
+        _ => (StatusCode::OK, Json(json!({"code": "reset"}))),
+    }
+}
+
+async fn token(State(s): State<Arc<Seen>>, body: String) -> (StatusCode, Json<Value>) {
+    s.token_posts.fetch_add(1, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    if body.contains("revoked") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        );
+    }
+    let n = s.token_posts.load(Ordering::SeqCst);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": format!("fresh-{n}"),
+            "refresh_token": format!("rotated-{n}"),
+            "expires_in": 3600
+        })),
+    )
+}
+
+fn account(id: &str, provider: SubscriptionProvider) -> AccountConfig {
+    AccountConfig {
+        id: id.into(),
+        provider,
+        label: id.into(),
+        enabled: true,
+        http_oauth_enabled: false,
+        plan_tier: String::new(),
+        priority: 0,
+        weight: 1,
+    }
+}
+
+fn cred(token: &str) -> OAuthCredential {
+    OAuthCredential {
+        access_token: token.into(),
+        account_ref: Some("acct-ref-1".into()),
+        ..Default::default()
+    }
+}
+
+fn grant(account_id: &str, raw: &str, provider: SubscriptionProvider) -> BankedGrant {
+    BankedGrant {
+        id: format!("{account_id}:{raw}"),
+        account_id: account_id.into(),
+        provider,
+        label: String::new(),
+        scope: GrantScope::AllModels,
+        clears: vec![GrantClears::SevenDay],
+        gives_back_weekly: false,
+        restarts_week: provider == SubscriptionProvider::Codex,
+        requires_limit: false,
+        starts_at: None,
+        expires_at: None,
+        cooldown_until: None,
+        usable_now: true,
+        paused: false,
+        unavailable_reason: None,
+        resets_left: 1,
+    }
+}
+
+async fn setup() -> (common::Env, Arc<Seen>) {
+    let seen = Arc::new(Seen::default());
+    let base = mock(seen.clone()).await;
+    let mut cfg = base_config("strict_priority");
+    cfg.pollers.anthropic_base_url = base.clone();
+    cfg.pollers.openai_base_url = base;
+    cfg.accounts
+        .push(account("cx1", SubscriptionProvider::Codex));
+    (env_with(cfg), seen)
+}
+
+#[tokio::test]
+async fn anthropic_poller_parses_and_handles_401() {
+    let (e, seen) = setup().await;
+    let p = AnthropicPoller::new(reqwest::Client::new(), e.config.clone());
+    let a = account("a1", SubscriptionProvider::ClaudeCode);
+    let r = p.poll(&a, Some(&cred("good"))).await.unwrap();
+    assert_eq!(r.buckets.len(), 3);
+    assert_eq!(r.grants[0].id, "a1:ce_9");
+    assert_eq!(r.plan_tier.as_deref(), Some("pro"));
+    assert!(
+        seen.headers
+            .lock()
+            .iter()
+            .any(|(k, v)| k == "anthropic-beta" && v == "oauth-2025-04-20")
+    );
+    assert_eq!(r.org_ref.as_deref(), Some("org-uuid-1"));
+    let r = p.poll(&a, Some(&cred("expired"))).await.unwrap();
+    assert!(r.needs_signin && r.unauthorized && r.buckets.is_empty());
+    // A payload without quota windows is an error, never "0 buckets, all clear".
+    assert!(matches!(
+        p.poll(&a, Some(&cred("empty"))).await,
+        Err(pill_router_acp::PollError::Parse(_))
+    ));
+    assert!(p.poll(&a, None).await.unwrap().needs_signin);
+}
+
+#[tokio::test]
+async fn openai_poller_sends_account_header_and_parses_credits() {
+    let (e, seen) = setup().await;
+    let p = OpenAiPoller::new(reqwest::Client::new(), e.config.clone());
+    let r = p
+        .poll(
+            &account("cx1", SubscriptionProvider::Codex),
+            Some(&cred("t")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.buckets.len(), 2);
+    assert_eq!(
+        r.buckets
+            .iter()
+            .find(|b| b.key.kind == BucketKind::SevenDay)
+            .unwrap()
+            .used_pct,
+        60.0
+    );
+    assert_eq!(r.grants.len(), 1);
+    assert!(r.grants[0].restarts_week && r.grants[0].requires_limit);
+    assert!(
+        seen.headers
+            .lock()
+            .iter()
+            .any(|(k, v)| k == "chatgpt-account-id" && v == "acct-ref-1")
+    );
+}
+
+#[tokio::test]
+async fn antigravity_poller_uses_only_the_harness_status_probe() {
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    // No probe configured: passive (harness-observed) state, no network at all.
+    let p = AntigravityPoller::new(e.config.clone(), e.data_dir());
+    let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
+    assert!(r.passive && r.buckets.is_empty());
+    assert!(p.poll(&a, None).await.unwrap().needs_signin);
+
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_status_command = Some(HarnessBinary {
+                path: mock_bin(),
+                args: vec!["ag-status".into()],
+            });
+            Ok(())
+        })
+        .unwrap();
+    let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
+    assert_eq!(r.buckets[0].key.to_string(), "family_five_hour:claude_gpt");
+    assert!(!r.passive);
+    let home = account_home(&e.data_dir(), SubscriptionProvider::Antigravity, "ag1");
+    std::fs::write(home.join("mock-ag-blocked"), "").unwrap();
+    let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
+    assert!(r.validation_required);
+}
+
+#[tokio::test]
+async fn passive_poll_keeps_harness_observed_buckets() {
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    let mut q = pill_router_core::quota::AccountQuota::new(
+        "ag1",
+        SubscriptionProvider::Antigravity,
+        e.pool.now(),
+    );
+    q.upsert_bucket(pill_router_core::quota::QuotaBucket::new(
+        pill_router_core::quota::BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+        42.0,
+        None,
+    ));
+    e.pool.quotas().upsert(q);
+    let r = pill_router_acp::PollResult {
+        passive: true,
+        ..Default::default()
+    };
+    let status = pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &a, &r).unwrap();
+    assert_eq!(status, "active");
+    assert_eq!(e.pool.quotas().get("ag1").unwrap().buckets.len(), 1);
+}
+
+#[tokio::test]
+async fn muse_poller_runs_cli_in_isolated_home() {
+    let (e, _) = setup().await;
+    let p = MusePoller::new(e.config.clone(), e.data_dir());
+    let a = account("m1", SubscriptionProvider::Muse);
+    let r = p.poll(&a, None).await.unwrap();
+    assert_eq!(r.buckets.len(), 2);
+    assert_eq!(r.plan_tier.as_deref(), Some("plus"));
+    // Custom usage written into that account's home is what gets reported.
+    let home = account_home(&e.data_dir(), SubscriptionProvider::Muse, "m1");
+    std::fs::write(
+        home.join("mock-usage.json"),
+        r#"{"five_hour": {"used_percent": 99}}"#,
+    )
+    .unwrap();
+    let r = p.poll(&a, None).await.unwrap();
+    assert_eq!(r.buckets[0].used_pct, 99.0);
+}
+
+#[tokio::test]
+async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
+    let (e, seen) = setup().await;
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "tok-a");
+    let ar = AnthropicRedeemer::new(
+        reqwest::Client::new(),
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+    );
+    let a1 = account("a1", SubscriptionProvider::ClaudeCode);
+    let g = |raw: &str| grant("a1", raw, SubscriptionProvider::ClaudeCode);
+
+    let o = ar.redeem(&a1, &g("ce_9"), "rdm_a1:ce_9_1").await;
+    assert!(matches!(o, RedeemOutcome::Redeemed { .. }), "{o:?}");
+    let body = seen.bodies.lock()[0].clone();
+    assert_eq!(
+        body,
+        json!({"program": "cedar_ember", "grant_id": "ce_9", "request_id": "rdm_a1:ce_9_1"})
+    );
+    // The org uuid is cached after the first profile lookup.
+    assert_eq!(
+        e.db.account_meta("a1", pill_router_acp::pollers::META_ORG_REF)
+            .unwrap()
+            .as_deref(),
+        Some("org-uuid-1")
+    );
+    ar.redeem(&a1, &g("ce_9"), "rdm_a1:ce_9_1").await;
+    assert_eq!(seen.profile_gets.load(Ordering::SeqCst), 1);
+
+    assert!(matches!(
+        ar.redeem(&a1, &g("limited"), "r2").await,
+        RedeemOutcome::Rejected { .. }
+    ));
+    assert!(matches!(
+        ar.redeem(&a1, &g("unavail"), "r3").await,
+        RedeemOutcome::Ambiguous { .. }
+    ));
+    // 409 is ambiguous (maybe applied): retry with the same id, never reject.
+    assert!(matches!(
+        ar.redeem(&a1, &g("busy"), "r4").await,
+        RedeemOutcome::Ambiguous { .. }
+    ));
+    // 404: rejected, then the provider cools down without further POSTs.
+    assert!(matches!(
+        ar.redeem(&a1, &g("gone"), "r5").await,
+        RedeemOutcome::Rejected { .. }
+    ));
+    let posts = seen.redeem_posts.load(Ordering::SeqCst);
+    assert!(matches!(
+        ar.redeem(&a1, &g("ce_9"), "r6").await,
+        RedeemOutcome::Rejected { .. }
+    ));
+    assert_eq!(seen.redeem_posts.load(Ordering::SeqCst), posts);
+
+    // No credential => rejected without a network call.
+    let o = ar
+        .redeem(
+            &account("a2", SubscriptionProvider::ClaudeCode),
+            &grant("a2", "x", SubscriptionProvider::ClaudeCode),
+            "req-5",
+        )
+        .await;
+    assert!(matches!(o, RedeemOutcome::Rejected { .. }));
+}
+
+#[tokio::test]
+async fn openai_redeemer_consumes_with_deterministic_uuid_and_maps_codes() {
+    let (e, seen) = setup().await;
+    e.store_credential("cx1", SubscriptionProvider::Codex, "tok-c");
+    let or = OpenAiRedeemer::new(
+        reqwest::Client::new(),
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+    );
+    let cx = account("cx1", SubscriptionProvider::Codex);
+    let g = |raw: &str| grant("cx1", raw, SubscriptionProvider::Codex);
+
+    assert!(matches!(
+        or.redeem(&cx, &g("rc_1"), "rdm_cx1:rc_1_1").await,
+        RedeemOutcome::Redeemed { .. }
+    ));
+    assert!(matches!(
+        or.redeem(&cx, &g("rc_1"), "rdm_cx1:rc_1_1").await,
+        RedeemOutcome::Redeemed { .. }
+    ));
+    let bodies = seen.bodies.lock().clone();
+    assert_eq!(bodies[0]["credit_id"], "rc_1");
+    let id0 = bodies[0]["redeem_request_id"].as_str().unwrap().to_string();
+    assert_eq!(bodies[1]["redeem_request_id"].as_str().unwrap(), id0);
+    assert_eq!(uuid::Uuid::parse_str(&id0).unwrap().get_version_num(), 5);
+    assert!(
+        seen.headers
+            .lock()
+            .iter()
+            .any(|(k, v)| k == "chatgpt-account-id" && v == "acct-ref-1")
+    );
+    for (raw, want) in [
+        ("used", "redeemed"),
+        ("none", "rejected"),
+        ("boom", "ambiguous"),
+        ("slow", "ambiguous"),
+        ("gone", "rejected"),
+    ] {
+        let got = match or.redeem(&cx, &g(raw), &format!("r-{raw}")).await {
+            RedeemOutcome::Redeemed { .. } => "redeemed",
+            RedeemOutcome::Rejected { .. } => "rejected",
+            RedeemOutcome::Ambiguous { .. } => "ambiguous",
+        };
+        assert_eq!(got, want, "{raw}");
+    }
+    // Unreachable endpoint => ambiguous (retry with the same request id).
+    let or2 = OpenAiRedeemer::new(
+        reqwest::Client::new(),
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+    );
+    e.config
+        .update(|c| {
+            c.pollers.openai_base_url = "http://127.0.0.1:9".into();
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        or2.redeem(&cx, &g("x"), "req-4").await,
+        RedeemOutcome::Ambiguous { .. }
+    ));
+}
+
+fn refresher(e: &common::Env, base: &str) -> Arc<pill_router_acp::OAuthRefresher> {
+    let mut s = pill_router_acp::SigninSettings::default();
+    for ep in [&mut s.claude_code, &mut s.codex] {
+        ep.token_url = format!("{base}/oauth/token");
+        ep.client_id = Some("cid".into());
+    }
+    Arc::new(pill_router_acp::OAuthRefresher::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        e.data_dir(),
+        reqwest::Client::new(),
+        s,
+    ))
+}
+
+fn store(e: &common::Env, id: &str, at: &str, rt: &str, expires_in_secs: i64) {
+    e.db.upsert_account(id, SubscriptionProvider::ClaudeCode, id, "active")
+        .unwrap();
+    let c = OAuthCredential {
+        access_token: at.into(),
+        refresh_token: Some(rt.into()),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(expires_in_secs)),
+        account_ref: Some("acct-ref-1".into()),
+        ..Default::default()
+    };
+    pill_router_acp::store_vault_credential(&e.db, &e.vault, id, &c).unwrap();
+}
+
+#[tokio::test]
+async fn refresher_is_single_flight_and_persists_rotated_tokens() {
+    let (e, seen) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    let rf = refresher(&e, &base);
+    store(&e, "a1", "old-at", "old-rt", 30);
+    // Two concurrent callers, one refresh.
+    let (x, y) = tokio::join!(rf.fresh("a1"), rf.fresh("a1"));
+    let (x, y) = (x.unwrap(), y.unwrap());
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 1);
+    assert_eq!(x.access_token.expose(), y.access_token.expose());
+    assert!(x.access_token.expose().starts_with("fresh-"));
+    let v = pill_router_acp::credentials::load_vault_credential(
+        &e.db,
+        &e.vault,
+        SubscriptionProvider::ClaudeCode,
+        "a1",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(v.access_token.expose(), x.access_token.expose());
+    assert!(v.refresh_token.unwrap().expose().starts_with("rotated-"));
+    assert_eq!(v.account_ref.as_deref(), Some("acct-ref-1"));
+
+    // Not expiring: no refresh.
+    rf.fresh("a1").await.unwrap();
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 1);
+    // A 401 for an already-rotated token returns the newer one without a POST.
+    let again = rf.refresh_after_unauthorized("a1", "old-at").await.unwrap();
+    assert_eq!(again.access_token.expose(), x.access_token.expose());
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 1);
+    // A 401 for the current token forces a refresh.
+    let forced = rf
+        .refresh_after_unauthorized("a1", x.access_token.expose())
+        .await
+        .unwrap();
+    assert_ne!(forced.access_token.expose(), x.access_token.expose());
+
+    // A revoked refresh token marks the account needs_signin.
+    store(&e, "a2", "dead-at", "revoked", 10);
+    assert!(rf.fresh("a2").await.is_err());
+    assert_eq!(
+        e.db.get_account("a2").unwrap().unwrap().status,
+        "needs_signin"
+    );
+}
+
+#[tokio::test]
+async fn redeemer_refreshes_once_after_401_and_retries_same_request_id() {
+    let (e, seen) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    store(&e, "a1", "stale", "rt", 3600);
+    let ar = AnthropicRedeemer::new(
+        reqwest::Client::new(),
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+    )
+    .with_refresher(refresher(&e, &base));
+    let o = ar
+        .redeem(
+            &account("a1", SubscriptionProvider::ClaudeCode),
+            &grant("a1", "ce_9", SubscriptionProvider::ClaudeCode),
+            "rdm_x",
+        )
+        .await;
+    assert!(matches!(o, RedeemOutcome::Redeemed { .. }), "{o:?}");
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 1);
+    let keys: Vec<String> = seen
+        .headers
+        .lock()
+        .iter()
+        .filter(|(k, _)| k == "idempotency-key")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(keys, vec!["rdm_x", "rdm_x"]);
+}
+
+struct CountHook(AtomicUsize);
+
+#[async_trait]
+impl PostPollHook for CountHook {
+    async fn after_poll(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn poller_loop_updates_graph_db_status_and_calls_hook() {
+    let (e, _) = setup().await;
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "good");
+    e.store_credential("a2", SubscriptionProvider::ClaudeCode, "expired");
+    e.store_credential("cx1", SubscriptionProvider::Codex, "good");
+    let http = reqwest::Client::new();
+    let pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), http);
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    );
+    let hook = Arc::new(CountHook(AtomicUsize::new(0)));
+    lp.set_hook(hook.clone());
+
+    let health = lp.poll_now(None).await;
+    assert_eq!(health.len(), 3);
+    assert_eq!(hook.0.load(Ordering::SeqCst), 1);
+
+    let a1 = health.iter().find(|h| h.account_id == "a1").unwrap();
+    assert_eq!(a1.status, "active");
+    assert_eq!(a1.grants, 1);
+    assert_eq!(e.pool.quotas().get("a1").unwrap().buckets.len(), 3);
+    assert_eq!(e.db.load_buckets("a1").unwrap().len(), 3);
+    assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
+    assert!(
+        e.db.list_grants()
+            .unwrap()
+            .iter()
+            .any(|g| g.id == "cx1:rc_1")
+    );
+
+    let a2 = health.iter().find(|h| h.account_id == "a2").unwrap();
+    assert_eq!(a2.status, "needs_signin");
+    assert!(e.pool.quotas().get("a2").unwrap().needs_signin);
+    assert_eq!(
+        e.db.get_account("a2").unwrap().unwrap().status,
+        "needs_signin"
+    );
+    // needs_signin accounts drop out of routing.
+    let plan = e
+        .pool
+        .plan(&e.config.current(), "claude-opus-5-5", None)
+        .unwrap();
+    assert_eq!(plan.chain(), vec!["acct:a1".to_string()]);
+
+    let h = lp.account_health_check("cx1").await.unwrap();
+    assert_eq!(h.plan_tier.as_deref(), Some("plus"));
+    // A health check never triggers the post-poll hook (auto-consume).
+    assert_eq!(hook.0.load(Ordering::SeqCst), 1);
+    lp.poll_accounts(None, false).await;
+    assert_eq!(hook.0.load(Ordering::SeqCst), 1);
+    lp.poll_accounts(Some("cx1"), true).await;
+    assert_eq!(hook.0.load(Ordering::SeqCst), 2);
+    assert!(lp.account_health_check("nope").await.is_err());
+    let json = serde_json::to_string(&health).unwrap();
+    assert!(!json.contains("good") && !json.contains("refresh-value"));
+
+    // Transport failures become error status + an error event.
+    e.config
+        .update(|c| {
+            c.pollers.openai_base_url = "http://127.0.0.1:9".into();
+            Ok(())
+        })
+        .unwrap();
+    let h = lp.account_health_check("cx1").await.unwrap();
+    assert_eq!(h.status, "error");
+    assert!(
+        e.db.recent_errors(5)
+            .unwrap()
+            .iter()
+            .any(|x| x.kind == "quota_poll")
+    );
+
+    // The background loop runs and stops on shutdown.
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let handle = Arc::new(lp).spawn(rx);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tx.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hook.0.load(Ordering::SeqCst) >= 3);
+}
+
+struct SlowPoller;
+
+#[async_trait]
+impl QuotaPoller for SlowPoller {
+    fn provider(&self) -> SubscriptionProvider {
+        SubscriptionProvider::ClaudeCode
+    }
+    async fn poll(
+        &self,
+        _account: &AccountConfig,
+        _credential: Option<&OAuthCredential>,
+    ) -> Result<pill_router_acp::PollResult, pill_router_acp::PollError> {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        Ok(Default::default())
+    }
+}
+
+#[tokio::test]
+async fn one_slow_account_cannot_stall_a_polling_pass() {
+    let (e, _) = setup().await;
+    e.store_credential("cx1", SubscriptionProvider::Codex, "good");
+    let mut pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), reqwest::Client::new());
+    pollers.insert(SubscriptionProvider::ClaudeCode, Arc::new(SlowPoller));
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    );
+    lp.set_poll_timeout(std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let health = lp.poll_accounts(None, false).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let a1 = health.iter().find(|h| h.account_id == "a1").unwrap();
+    assert_eq!(a1.status, "error");
+    assert!(a1.error.as_deref().unwrap().contains("timed out"));
+    let cx = health.iter().find(|h| h.account_id == "cx1").unwrap();
+    assert_eq!(cx.status, "active");
+}
+
+#[tokio::test]
+async fn poll_loop_refreshes_after_401_and_retries() {
+    let (e, seen) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    store(&e, "a1", "expired", "rt", 3600);
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        PollerLoop::default_pollers(&e.config, &e.data_dir(), reqwest::Client::new()),
+    );
+    lp.set_refresher(refresher(&e, &base));
+    let h = lp.account_health_check("a1").await.unwrap();
+    assert_eq!(h.status, "active", "{h:?}");
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 1);
+    // Fresh grants for executor reconciliation.
+    let grants = lp.refresh_grants("a1").await.unwrap();
+    assert_eq!(grants[0].id, "a1:ce_9");
+}
+
+fn store_for(
+    e: &common::Env,
+    id: &str,
+    provider: SubscriptionProvider,
+    at: &str,
+    rt: &str,
+    expires_in_secs: i64,
+) {
+    e.db.upsert_account(id, provider, id, "active").unwrap();
+    let c = OAuthCredential {
+        access_token: at.into(),
+        refresh_token: Some(rt.into()),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(expires_in_secs)),
+        ..Default::default()
+    };
+    pill_router_acp::store_vault_credential(&e.db, &e.vault, id, &c).unwrap();
+}
+
+#[tokio::test]
+async fn acp_only_accounts_never_refresh_over_http() {
+    let (e, seen) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    // Even if every endpoint pointed at the token mock, nothing may be posted.
+    let mut s = pill_router_acp::SigninSettings::default();
+    for ep in [&mut s.claude_code, &mut s.codex, &mut s.antigravity] {
+        ep.token_url = format!("{base}/oauth/token");
+        ep.client_id = Some("cid".into());
+    }
+    let rf = Arc::new(pill_router_acp::OAuthRefresher::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        e.data_dir(),
+        reqwest::Client::new(),
+        s,
+    ));
+    for (id, provider) in [
+        ("ag1", SubscriptionProvider::Antigravity),
+        ("mu1", SubscriptionProvider::Muse),
+    ] {
+        store_for(&e, id, provider, "expired-at", "rt", -3600);
+        let c = rf.fresh(id).await.unwrap();
+        assert_eq!(c.access_token.expose(), "expired-at", "returned as-is");
+        assert!(
+            rf.refresh_after_unauthorized(id, "expired-at")
+                .await
+                .is_err()
+        );
+        let lp = PollerLoop::new(
+            e.config.clone(),
+            e.pool.clone(),
+            e.db.clone(),
+            e.vault.clone(),
+            PollerLoop::default_pollers(&e.config, &e.data_dir(), reqwest::Client::new()),
+        );
+        lp.set_refresher(rf.clone());
+        let h = lp.check_account(&account(id, provider)).await;
+        assert!(!h.needs_signin, "{h:?}");
+        assert_ne!(
+            e.db.get_account(id).unwrap().unwrap().status,
+            "needs_signin"
+        );
+    }
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn rejected_refresh_adopts_a_harness_rotated_credential() {
+    let (e, seen) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    let rf = refresher(&e, &base);
+    let p = SubscriptionProvider::ClaudeCode;
+    store_for(&e, "a1", p, "old-at", "revoked-race", -10);
+    let task = {
+        let rf = rf.clone();
+        tokio::spawn(async move { rf.fresh("a1").await })
+    };
+    // While the token endpoint is still answering, the harness rotates on disk.
+    while seen.token_posts.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let home = e.home(p, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    pill_router_acp::harness::materialize_credential(
+        p,
+        &home,
+        &OAuthCredential {
+            access_token: "harness-at".into(),
+            refresh_token: Some("harness-rt".into()),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(8)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let c = task.await.unwrap().unwrap();
+    assert_eq!(c.access_token.expose(), "harness-at");
+    let v = pill_router_acp::credentials::load_vault_credential(&e.db, &e.vault, p, "a1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.refresh_token.unwrap().expose(), "harness-rt");
+    assert_ne!(
+        e.db.get_account("a1").unwrap().unwrap().status,
+        "needs_signin"
+    );
+}
+
+#[tokio::test]
+async fn live_harness_skips_proactive_refresh() {
+    let (e, seen) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    let rf = refresher(&e, &base);
+    rf.set_live_probe(Arc::new(|id: &str| id == "a1"));
+    store_for(
+        &e,
+        "a1",
+        SubscriptionProvider::ClaudeCode,
+        "soon-at",
+        "rt",
+        30,
+    );
+    assert_eq!(
+        rf.fresh("a1").await.unwrap().access_token.expose(),
+        "soon-at"
+    );
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 0);
+    // Already expired: refreshed even under a live harness.
+    store_for(
+        &e,
+        "a1",
+        SubscriptionProvider::ClaudeCode,
+        "dead-at",
+        "rt",
+        -5,
+    );
+    assert_ne!(
+        rf.fresh("a1").await.unwrap().access_token.expose(),
+        "dead-at"
+    );
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 1);
+}

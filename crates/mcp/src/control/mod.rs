@@ -1,0 +1,217 @@
+//! The control plane: one service behind both the hosted MCP tools and the
+//! Admin REST API, so the two surfaces are always in parity.
+
+mod catalog;
+mod error;
+mod planning;
+
+pub use error::ControlError;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, Weak};
+
+use pill_router_acp::{HarnessManager, PollerLoop, SigninManager, account_home};
+use pill_router_core::config::validate_resource_id;
+use pill_router_core::routing::ModelPoolRouter;
+use pill_router_core::usage::UsageLedger;
+use pill_router_core::{
+    ConfigStore, CoreResult, Database, SharedClock, SubscriptionProvider, Vault,
+};
+use pill_router_planner::{
+    AutoConsumeScheduler, PlannerInput, PlannerInputSource, RedemptionExecutor, SharedCalibration,
+};
+use pill_router_proxy::ProxyState;
+
+/// Shared control-plane service.
+pub struct ControlPlane {
+    pub config: ConfigStore,
+    pub db: Database,
+    pub vault: Arc<Vault>,
+    pub clock: SharedClock,
+    pub router: Arc<ModelPoolRouter>,
+    pub ledger: UsageLedger,
+    pub proxy: ProxyState,
+    pub executor: Arc<RedemptionExecutor>,
+    pub signin: Arc<SigninManager>,
+    pub poller: Arc<PollerLoop>,
+    pub harness: Arc<HarnessManager>,
+    pub data_dir: PathBuf,
+    /// Calibration state shared with the auto-consume scheduler, so
+    /// `resets_plan` / `quotas_*` and auto-consume see the same tiers.
+    pub calibration: SharedCalibration,
+    /// The auto-consume scheduler (set after construction; weak to avoid a
+    /// cycle, since the scheduler reads its input through this control plane).
+    pub scheduler: OnceLock<Weak<AutoConsumeScheduler>>,
+}
+
+/// Required argument.
+pub(crate) fn arg<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, ControlError> {
+    let v = args
+        .get(name)
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| ControlError::Invalid(format!("missing argument `{name}`")))?;
+    serde_json::from_value(v.clone())
+        .map_err(|e| ControlError::Invalid(format!("argument `{name}`: {e}")))
+}
+
+/// Optional argument (`null` counts as absent).
+pub(crate) fn opt_arg<T: DeserializeOwned>(
+    args: &Value,
+    name: &str,
+) -> Result<Option<T>, ControlError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| ControlError::Invalid(format!("argument `{name}`: {e}"))),
+    }
+}
+
+fn acp_err(e: pill_router_acp::AcpError) -> ControlError {
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not found") || lower.contains("unknown flow") {
+        ControlError::NotFound(msg)
+    } else if lower.contains("compliance") || lower.contains("acp-only") {
+        ControlError::Compliance(msg)
+    } else if lower.contains("expired")
+        || lower.contains("state")
+        || lower.contains("invalid")
+        || lower.contains("config")
+    {
+        ControlError::Invalid(msg)
+    } else {
+        ControlError::Upstream(msg)
+    }
+}
+
+impl ControlPlane {
+    /// Dispatch an MCP tool by name.
+    pub async fn call_tool(&self, name: &str, args: Value) -> Result<Value, ControlError> {
+        match name {
+            "accounts_list" => self.accounts_list().await,
+            "account_signin_start" => self.account_signin_start(args).await,
+            "account_signin_complete" => self.account_signin_complete(args).await,
+            "account_health_check" => self.account_health_check(args).await,
+            "account_toggle" => self.account_toggle(args).await,
+            "account_remove" => self.account_remove(args).await,
+            "quotas_summary" => self.quotas_summary().await,
+            "quotas_forecast" => self.quotas_forecast(args).await,
+            "resets_plan" => self.resets_plan().await,
+            "reset_spend" => self.reset_spend(args).await,
+            "reset_policy_set" => self.reset_policy_set(args).await,
+            "models_list" => self.models_list().await,
+            "model_route_get" => self.model_route_get(args).await,
+            "model_route_set" => self.model_route_set(args).await,
+            "model_route_delete" => self.model_route_delete(args).await,
+            "api_provider_list" => self.api_provider_list().await,
+            "api_provider_upsert" => self.api_provider_upsert(args).await,
+            "api_provider_delete" => self.api_provider_delete(args).await,
+            "route_test" => self.route_test(args).await,
+            "usage_stats" => self.usage_stats(args).await,
+            "errors_recent" => self.errors_recent(args).await,
+            other => Err(ControlError::NotFound(format!("tool `{other}`"))),
+        }
+    }
+
+    pub async fn account_signin_start(&self, args: Value) -> Result<Value, ControlError> {
+        let provider: SubscriptionProvider = arg(&args, "provider")?;
+        let label: String = opt_arg(&args, "label")?.unwrap_or_default();
+        let account_id: Option<String> = opt_arg(&args, "account_id")?;
+        if let Some(id) = &account_id {
+            validate_resource_id("account", id)?;
+        }
+        let start = self
+            .signin
+            .start(provider, &label, account_id.as_deref())
+            .await
+            .map_err(acp_err)?;
+        Ok(serde_json::to_value(start)?)
+    }
+
+    pub async fn account_signin_complete(&self, args: Value) -> Result<Value, ControlError> {
+        let flow_id: String = arg(&args, "flow_id")?;
+        let input: String = opt_arg(&args, "input")?.unwrap_or_default();
+        let result = self
+            .signin
+            .complete_signin(&flow_id, &input)
+            .await
+            .map_err(acp_err)?;
+        let account = self.account_view(&result.account_id).ok();
+        Ok(json!({ "result": result, "account": account }))
+    }
+
+    pub async fn account_health_check(&self, args: Value) -> Result<Value, ControlError> {
+        let id: Option<String> = opt_arg(&args, "account_id")?;
+        match id {
+            Some(id) => {
+                validate_resource_id("account", &id)?;
+                if self.config.current().account(&id).is_none() {
+                    return Err(ControlError::NotFound(format!("account `{id}`")));
+                }
+                let h = self
+                    .poller
+                    .account_health_check(&id)
+                    .await
+                    .map_err(acp_err)?;
+                Ok(json!({ "accounts": [h] }))
+            }
+            // A health check never spends grants as a side effect: the planner
+            // hook only runs when explicitly requested (or by the background poller).
+            None => {
+                let run_planner: bool = opt_arg(&args, "run_planner")?.unwrap_or(false);
+                Ok(json!({ "accounts": self.poller.poll_accounts(None, run_planner).await }))
+            }
+        }
+    }
+
+    pub async fn route_test(&self, args: Value) -> Result<Value, ControlError> {
+        let model: String = arg(&args, "model")?;
+        let session: Option<String> = opt_arg(&args, "session")?;
+        let report = pill_router_proxy::route_test(&self.proxy, &model, session.as_deref()).await;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    pub(crate) fn api_provider_health(&self) -> HashMap<String, Value> {
+        let cfg = self.config.current();
+        self.proxy
+            .pool
+            .status(&cfg)
+            .into_iter()
+            .map(|h| {
+                let id = h.id.clone();
+                (id, serde_json::to_value(h).unwrap_or(Value::Null))
+            })
+            .collect()
+    }
+
+    /// Stop the account's harness and delete its isolated home.
+    pub(crate) async fn remove_account_home(&self, id: &str) {
+        self.harness.stop(id).await;
+        for p in SubscriptionProvider::ALL {
+            let home = account_home(&self.data_dir, p, id);
+            if home.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&home) {
+                    tracing::warn!(account = %id, error = %e, "could not remove account home");
+                }
+            }
+        }
+    }
+}
+
+/// The planner's auto-consume scheduler reads live state through the control plane.
+#[async_trait]
+impl PlannerInputSource for ControlPlane {
+    async fn planner_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput> {
+        let mut input = self
+            .planner_input(None)
+            .map_err(|e| pill_router_core::CoreError::Invalid(e.to_string()))?;
+        input.now = now;
+        Ok(input)
+    }
+}

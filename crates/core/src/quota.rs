@@ -1,0 +1,520 @@
+//! Quota Bucket Graph: per-account live buckets and the `(account, model) -> buckets` resolver.
+
+use chrono::{DateTime, Utc};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use crate::error::CoreError;
+use crate::provider::{SubscriptionProvider, antigravity_family};
+
+/// Reason code used when the provider demands account re-validation.
+pub const VALIDATION_REQUIRED: &str = "VALIDATION_REQUIRED";
+pub const NEEDS_SIGNIN: &str = "NEEDS_SIGNIN";
+pub const DISABLED: &str = "DISABLED";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum BucketKind {
+    FiveHour,
+    SevenDay,
+    ScopedWeekly,
+    FamilyFiveHour,
+    FamilySevenDay,
+    SpendCap,
+}
+
+impl BucketKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            BucketKind::FiveHour => "five_hour",
+            BucketKind::SevenDay => "seven_day",
+            BucketKind::ScopedWeekly => "scoped_weekly",
+            BucketKind::FamilyFiveHour => "family_five_hour",
+            BucketKind::FamilySevenDay => "family_seven_day",
+            BucketKind::SpendCap => "spend_cap",
+        }
+    }
+
+    /// Nominal window length in hours (spend caps are monthly).
+    pub const fn window_hours(&self) -> i64 {
+        match self {
+            BucketKind::FiveHour | BucketKind::FamilyFiveHour => 5,
+            BucketKind::SevenDay | BucketKind::ScopedWeekly | BucketKind::FamilySevenDay => 168,
+            BucketKind::SpendCap => 720,
+        }
+    }
+
+    pub const fn is_short_window(&self) -> bool {
+        matches!(self, BucketKind::FiveHour | BucketKind::FamilyFiveHour)
+    }
+
+    pub const fn is_weekly(&self) -> bool {
+        matches!(
+            self,
+            BucketKind::SevenDay | BucketKind::ScopedWeekly | BucketKind::FamilySevenDay
+        )
+    }
+}
+
+/// `kind` or `kind:scope` (e.g. `scoped_weekly:fable`, `family_five_hour:gemini`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BucketKey {
+    pub kind: BucketKind,
+    pub scope: Option<String>,
+}
+
+impl BucketKey {
+    pub fn new(kind: BucketKind) -> Self {
+        Self { kind, scope: None }
+    }
+    pub fn scoped(kind: BucketKind, scope: impl Into<String>) -> Self {
+        Self {
+            kind,
+            scope: Some(scope.into()),
+        }
+    }
+}
+
+impl fmt::Display for BucketKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.scope {
+            Some(s) => write!(f, "{}:{}", self.kind.as_str(), s),
+            None => f.write_str(self.kind.as_str()),
+        }
+    }
+}
+
+impl FromStr for BucketKey {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (k, scope) = match s.split_once(':') {
+            Some((k, sc)) => (k, Some(sc.to_string())),
+            None => (s, None),
+        };
+        let kind = match k {
+            "five_hour" => BucketKind::FiveHour,
+            "seven_day" => BucketKind::SevenDay,
+            "scoped_weekly" => BucketKind::ScopedWeekly,
+            "family_five_hour" => BucketKind::FamilyFiveHour,
+            "family_seven_day" => BucketKind::FamilySevenDay,
+            "spend_cap" => BucketKind::SpendCap,
+            other => return Err(CoreError::Invalid(format!("unknown bucket kind `{other}`"))),
+        };
+        Ok(Self { kind, scope })
+    }
+}
+
+impl Serialize for BucketKey {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for BucketKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// One live quota window on an account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaBucket {
+    pub key: BucketKey,
+    /// 0..=100.
+    pub used_pct: f64,
+    pub resets_at: Option<DateTime<Utc>>,
+    /// For scoped weekly buckets: share of the all-model weekly allowance (0..1).
+    #[serde(default)]
+    pub allowance_of_weekly: Option<f64>,
+    /// Scoped bucket that does not also draw down the all-model weekly bucket.
+    #[serde(default)]
+    pub independent: bool,
+    #[serde(default = "default_true")]
+    pub eligible: bool,
+    #[serde(default)]
+    pub ineligible_reason: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl QuotaBucket {
+    pub fn new(key: BucketKey, used_pct: f64, resets_at: Option<DateTime<Utc>>) -> Self {
+        Self {
+            key,
+            used_pct,
+            resets_at,
+            allowance_of_weekly: None,
+            independent: false,
+            eligible: true,
+            ineligible_reason: None,
+        }
+    }
+
+    /// Usage as of `now`: a window whose reset has passed counts as fresh.
+    pub fn used_at(&self, now: DateTime<Utc>) -> f64 {
+        match self.resets_at {
+            Some(r) if r <= now => 0.0,
+            _ => self.used_pct.clamp(0.0, 100.0),
+        }
+    }
+
+    pub fn remaining_at(&self, now: DateTime<Utc>) -> f64 {
+        100.0 - self.used_at(now)
+    }
+
+    pub fn exhausted_at(&self, now: DateTime<Utc>) -> bool {
+        self.used_at(now) >= 100.0
+    }
+}
+
+/// Everything known about one account's quota.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountQuota {
+    pub account_id: String,
+    pub provider: SubscriptionProvider,
+    pub buckets: Vec<QuotaBucket>,
+    #[serde(default)]
+    pub validation_required: bool,
+    #[serde(default)]
+    pub needs_signin: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl AccountQuota {
+    pub fn new(
+        account_id: impl Into<String>,
+        provider: SubscriptionProvider,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            account_id: account_id.into(),
+            provider,
+            buckets: Vec::new(),
+            validation_required: false,
+            needs_signin: false,
+            updated_at: now,
+        }
+    }
+
+    pub fn bucket(&self, key: &BucketKey) -> Option<&QuotaBucket> {
+        self.buckets.iter().find(|b| &b.key == key)
+    }
+
+    pub fn bucket_mut(&mut self, key: &BucketKey) -> Option<&mut QuotaBucket> {
+        self.buckets.iter_mut().find(|b| &b.key == key)
+    }
+
+    pub fn upsert_bucket(&mut self, bucket: QuotaBucket) {
+        match self.bucket_mut(&bucket.key) {
+            Some(b) => *b = bucket,
+            None => self.buckets.push(bucket),
+        }
+    }
+
+    /// Resolve which buckets serving `model` on this account draws from.
+    pub fn buckets_for(&self, model: &str) -> Vec<BucketKey> {
+        resolve_buckets(self.provider, model, &self.buckets)
+    }
+
+    /// Eligibility of this account for `model` at `now`.
+    pub fn eligibility(&self, model: &str, now: DateTime<Utc>) -> Eligibility {
+        let keys = self.buckets_for(model);
+        let mut e = Eligibility {
+            eligible: true,
+            reason: None,
+            remaining_pct: 100.0,
+            five_hour_reset: None,
+            seven_day_reset: None,
+            family_reset: None,
+            exhausted_short_window_only: false,
+            buckets: keys.clone(),
+        };
+        if self.needs_signin {
+            e.eligible = false;
+            e.reason = Some(NEEDS_SIGNIN.to_string());
+        } else if self.validation_required {
+            e.eligible = false;
+            e.reason = Some(VALIDATION_REQUIRED.to_string());
+        }
+        let mut short_exhausted = false;
+        let mut long_exhausted = false;
+        for key in &keys {
+            let Some(b) = self.bucket(key) else { continue };
+            if !b.eligible && e.eligible {
+                e.eligible = false;
+                e.reason = Some(
+                    b.ineligible_reason
+                        .clone()
+                        .unwrap_or_else(|| format!("INELIGIBLE:{key}")),
+                );
+            }
+            e.remaining_pct = e.remaining_pct.min(b.remaining_at(now));
+            if b.exhausted_at(now) {
+                if key.kind.is_short_window() {
+                    short_exhausted = true;
+                } else {
+                    long_exhausted = true;
+                }
+                if e.eligible {
+                    e.eligible = false;
+                    e.reason = Some(format!("EXHAUSTED:{key}"));
+                }
+            }
+            let reset = b.resets_at.filter(|r| *r > now);
+            match key.kind {
+                BucketKind::FiveHour => e.five_hour_reset = min_opt(e.five_hour_reset, reset),
+                BucketKind::SevenDay => e.seven_day_reset = min_opt(e.seven_day_reset, reset),
+                BucketKind::FamilyFiveHour
+                | BucketKind::FamilySevenDay
+                | BucketKind::ScopedWeekly => e.family_reset = min_opt(e.family_reset, reset),
+                BucketKind::SpendCap => {}
+            }
+        }
+        e.exhausted_short_window_only = short_exhausted && !long_exhausted;
+        e
+    }
+}
+
+fn min_opt(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// Result of an eligibility check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Eligibility {
+    pub eligible: bool,
+    pub reason: Option<String>,
+    /// Minimum remaining percentage across the buckets the model draws from.
+    pub remaining_pct: f64,
+    pub five_hour_reset: Option<DateTime<Utc>>,
+    pub seven_day_reset: Option<DateTime<Utc>>,
+    pub family_reset: Option<DateTime<Utc>>,
+    /// Only a 5h window is exhausted (weekly capacity remains).
+    pub exhausted_short_window_only: bool,
+    pub buckets: Vec<BucketKey>,
+}
+
+/// `(provider, model, available buckets) -> buckets drawn`.
+pub fn resolve_buckets(
+    provider: SubscriptionProvider,
+    model: &str,
+    available: &[QuotaBucket],
+) -> Vec<BucketKey> {
+    let has = |k: &BucketKey| available.iter().any(|b| &b.key == k);
+    let model_l = model.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut push = |k: BucketKey| {
+        if has(&k) && !out.contains(&k) {
+            out.push(k);
+        }
+    };
+    match provider {
+        SubscriptionProvider::Antigravity => {
+            let fam = antigravity_family(model);
+            push(BucketKey::scoped(BucketKind::FamilyFiveHour, fam.clone()));
+            push(BucketKey::scoped(BucketKind::FamilySevenDay, fam));
+        }
+        _ => {
+            push(BucketKey::new(BucketKind::FiveHour));
+            push(BucketKey::new(BucketKind::SevenDay));
+            push(BucketKey::new(BucketKind::SpendCap));
+        }
+    }
+    // Scoped weekly allowances (e.g. a per-model weekly share) match by substring.
+    for b in available {
+        if b.key.kind == BucketKind::ScopedWeekly {
+            if let Some(scope) = &b.key.scope {
+                if model_l.contains(&scope.to_ascii_lowercase()) {
+                    push(b.key.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Thread-safe in-memory view of every account's quota.
+#[derive(Debug, Default)]
+pub struct QuotaGraph {
+    inner: RwLock<BTreeMap<String, AccountQuota>>,
+}
+
+impl QuotaGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn upsert(&self, q: AccountQuota) {
+        self.inner.write().insert(q.account_id.clone(), q);
+    }
+
+    pub fn get(&self, account_id: &str) -> Option<AccountQuota> {
+        self.inner.read().get(account_id).cloned()
+    }
+
+    pub fn remove(&self, account_id: &str) {
+        self.inner.write().remove(account_id);
+    }
+
+    pub fn snapshot(&self) -> Vec<AccountQuota> {
+        self.inner.read().values().cloned().collect()
+    }
+
+    /// Apply an estimated usage delta to the buckets a model draws from.
+    pub fn apply_delta(&self, account_id: &str, model: &str, delta_pct: f64) {
+        let mut g = self.inner.write();
+        if let Some(q) = g.get_mut(account_id) {
+            for key in q.buckets_for(model) {
+                if let Some(b) = q.bucket_mut(&key) {
+                    b.used_pct = (b.used_pct + delta_pct).clamp(0.0, 100.0);
+                }
+            }
+        }
+    }
+
+    /// Mark a bucket exhausted until `resets_at` (e.g. from a provider 429).
+    pub fn mark_exhausted(
+        &self,
+        account_id: &str,
+        key: &BucketKey,
+        resets_at: Option<DateTime<Utc>>,
+    ) {
+        let mut g = self.inner.write();
+        if let Some(q) = g.get_mut(account_id) {
+            match q.bucket_mut(key) {
+                Some(b) => {
+                    b.used_pct = 100.0;
+                    if resets_at.is_some() {
+                        b.resets_at = resets_at;
+                    }
+                }
+                None => q
+                    .buckets
+                    .push(QuotaBucket::new(key.clone(), 100.0, resets_at)),
+            }
+        }
+    }
+
+    pub fn set_flags(
+        &self,
+        account_id: &str,
+        needs_signin: Option<bool>,
+        validation_required: Option<bool>,
+    ) {
+        let mut g = self.inner.write();
+        if let Some(q) = g.get_mut(account_id) {
+            if let Some(v) = needs_signin {
+                q.needs_signin = v;
+            }
+            if let Some(v) = validation_required {
+                q.validation_required = v;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn bucket_key_roundtrip() {
+        for s in [
+            "five_hour",
+            "scoped_weekly:fable",
+            "family_seven_day:gemini_argon",
+        ] {
+            let k: BucketKey = s.parse().unwrap();
+            assert_eq!(k.to_string(), s);
+            let j = serde_json::to_string(&k).unwrap();
+            assert_eq!(serde_json::from_str::<BucketKey>(&j).unwrap(), k);
+        }
+    }
+
+    #[test]
+    fn claude_resolver_includes_scoped_weekly() {
+        let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, now());
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            10.0,
+            None,
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            20.0,
+            None,
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+            50.0,
+            None,
+        ));
+        let keys = q.buckets_for("claude-fable-5-2");
+        assert_eq!(keys.len(), 3);
+        assert_eq!(q.buckets_for("claude-opus-5-5").len(), 2);
+    }
+
+    #[test]
+    fn antigravity_family_resolution_and_validation_required() {
+        let mut q = AccountQuota::new("ag", SubscriptionProvider::Antigravity, now());
+        for fam in ["claude_gpt", "gemini_argon", "gemini"] {
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilyFiveHour, fam),
+                0.0,
+                None,
+            ));
+        }
+        assert_eq!(
+            q.buckets_for("claude-opus-5-5"),
+            vec![BucketKey::scoped(BucketKind::FamilyFiveHour, "claude_gpt")]
+        );
+        let mut b = QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini_argon"),
+            0.0,
+            None,
+        );
+        b.eligible = false;
+        b.ineligible_reason = Some(VALIDATION_REQUIRED.into());
+        q.upsert_bucket(b);
+        let e = q.eligibility("gemini-4-neon", now());
+        assert!(!e.eligible);
+        assert_eq!(e.reason.as_deref(), Some(VALIDATION_REQUIRED));
+        assert!(q.eligibility("claude-opus-5-5", now()).eligible);
+    }
+
+    #[test]
+    fn exhausted_window_resets_after_resets_at() {
+        let mut q = AccountQuota::new("a", SubscriptionProvider::Codex, now());
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            100.0,
+            Some(now() + Duration::hours(1)),
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            40.0,
+            None,
+        ));
+        let e = q.eligibility("gpt-6", now());
+        assert!(!e.eligible);
+        assert!(e.exhausted_short_window_only);
+        assert!(q.eligibility("gpt-6", now() + Duration::hours(2)).eligible);
+    }
+}

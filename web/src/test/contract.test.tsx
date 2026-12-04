@@ -1,0 +1,299 @@
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { demoFetch } from "../api/demo"
+import type { AuthSettings, Redemption } from "../api/types"
+import { Access, mcpState, spentThisMonth, utcMonth } from "../views/Access"
+import { Accounts, PROVIDER_ID, providerSlug, signinBody } from "../views/Accounts"
+import { Resets, policyScope } from "../views/Resets"
+import { deleteRoute } from "../views/Routes"
+import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
+
+const toastMock = vi.hoisted(() => {
+  const fn = Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() })
+  return fn
+})
+vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toast: toastMock }))
+
+let calls: Call[]
+beforeEach(() => {
+  window.history.replaceState(null, "", "/")
+  vi.clearAllMocks()
+})
+afterEach(() => vi.unstubAllGlobals())
+
+// Shaped like the router's `RedemptionRecord` from `POST /api/resets/{id}/spend`.
+const redemption = (status: Redemption["status"], detail: string): { redemption: Redemption } => ({
+  redemption: {
+    request_id: "rdm-0b9f2c41",
+    grant_id: "g-cc1-weekly",
+    account_id: "cc-max-1",
+    status,
+    detail,
+    attempts: 1,
+    trigger: "manual",
+    created_at: "2026-12-04T09:12:00Z",
+    updated_at: "2026-12-04T09:12:01Z",
+  },
+})
+
+function planRow(title: string): HTMLElement {
+  return screen.getByText(title).closest(".row") as HTMLElement
+}
+
+async function spendFirstGrant() {
+  const user = userEvent.setup()
+  render(<Resets />)
+  await screen.findByText("Weekly reset · Claude Max #1")
+  await user.click(within(planRow("Weekly reset · Claude Max #1")).getByRole("button", { name: /^Spend now/ }))
+  const dlg = await screen.findByRole("alertdialog")
+  await user.click(within(dlg).getByRole("button", { name: "Spend now" }))
+}
+
+describe("Spend now", () => {
+  test("redeemed is the only success", async () => {
+    calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("redeemed", "Weekly limit cleared") })
+    await spendFirstGrant()
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Reset spent", { description: "Weekly limit cleared" }))
+    expect(toastMock.error).not.toHaveBeenCalled()
+  })
+
+  test("rejected shows the provider's reason as an error", async () => {
+    calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("rejected", "account is not at its limit") })
+    await spendFirstGrant()
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Reset not spent", { description: "account is not at its limit" }))
+    expect(toastMock).not.toHaveBeenCalledWith("Reset spent", expect.anything())
+  })
+
+  test("ambiguous asks to retry after the next poll", async () => {
+    calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("ambiguous", "upstream timed out") })
+    await spendFirstGrant()
+    await waitFor(() => expect(toastMock.warning).toHaveBeenCalledWith("Checking with provider", { description: "Safe to retry after the next poll" }))
+  })
+
+  test("in_flight and a 409 conflict both say a spend is already running", async () => {
+    calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("in_flight", "") })
+    await spendFirstGrant()
+    await waitFor(() => expect(toastMock.info).toHaveBeenCalledWith("Spend already in progress", undefined))
+
+    vi.clearAllMocks()
+    cleanup()
+    vi.unstubAllGlobals()
+    calls = stubFetchWithDemo({
+      "POST /api/resets/g-cc1-weekly/spend": reply(409, { error: { type: "conflict", message: "redemption already running" } }),
+    })
+    await spendFirstGrant()
+    await waitFor(() => expect(toastMock.info).toHaveBeenCalledWith("Spend already in progress", undefined))
+  })
+
+  test("is disabled on hold or when the grant isn't usable now", async () => {
+    calls = stubFetchWithDemo()
+    render(<Resets />)
+    await screen.findByText("Fable reset · Claude Max #5")
+    expect(screen.getByRole("button", { name: "Spend now: Fable reset on Claude Max #5" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "Spend now: Week restart on OpenAI Pro #1" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "Spend now: Weekly reset on Claude Max #1" })).toBeEnabled()
+  })
+
+  test("pending and in-flight history rows are neutral, only rejected is critical", async () => {
+    const base = await demoFetch<Record<string, unknown>>("GET", "/api/resets")
+    const recent = (["in_flight", "pending", "ambiguous", "rejected"] as const).map((status, i) => ({
+      ...redemption(status, `detail ${status}`).redemption,
+      request_id: `rdm-${i}`,
+    }))
+    calls = stubFetchWithDemo({ "GET /api/resets": { ...base, recent_redemptions: recent } })
+    render(<Resets />)
+    for (const [text, cls] of [
+      ["In progress", "tag-line"],
+      ["Queued", "tag-line"],
+      ["Checking", "tag-line"],
+      ["Rejected", "tag-crit"],
+    ]) {
+      const tag = await screen.findByText(text!)
+      expect(tag).toHaveClass(cls!)
+      if (cls !== "tag-crit") expect(tag).not.toHaveClass("tag-crit")
+    }
+  })
+})
+
+describe("Reset policy", () => {
+  test("a provider policy posts { provider, mode } and shows as the grant's source", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo()
+    render(<Resets />)
+    const group = await screen.findByRole("radiogroup", { name: "Policy for Claude Code" })
+    await user.click(within(group).getByRole("radio", { name: "Suggest" }))
+    await waitFor(() =>
+      expect(calls.find((c) => c.url === "/api/resets/policy" && c.method === "POST")?.body).toEqual({ provider: "claude_code", mode: "suggest_only" })
+    )
+    await waitFor(() => expect(within(planRow("Weekly reset · Claude Max #1")).getByText("Suggest · Claude")).toBeInTheDocument())
+    await user.click(within(group).getByRole("radio", { name: "Default" }))
+    await waitFor(() => expect(calls.some((c) => (c.body as { mode?: string } | undefined)?.mode === "inherit" && (c.body as { provider?: string }).provider === "claude_code")).toBe(true))
+  })
+
+  test("a grant can go back to Default (inherit)", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo()
+    render(<Resets />)
+    const group = await screen.findByRole("radiogroup", { name: "Policy for Fable reset on Claude Max #5" })
+    expect(within(group).getByRole("radio", { name: "Hold" })).toBeChecked()
+    await user.click(within(group).getByRole("radio", { name: "Default" }))
+    await waitFor(() =>
+      expect(calls.some((c) => c.url === "/api/resets/policy" && JSON.stringify(c.body) === JSON.stringify({ grant_id: "g-cc5-fable", mode: "inherit" }))).toBe(true)
+    )
+    await waitFor(() => expect(within(planRow("Fable reset · Claude Max #5")).getByText("Auto · default")).toBeInTheDocument())
+  })
+
+  test("scope follows the router's resolution order", () => {
+    const p = { auto_consume_enabled: true, per_provider: { codex: "hold" as const }, per_grant: { g1: "suggest_only" as const, g2: "hold" as const } }
+    expect(policyScope(p, "claude_code", "g1")).toBe("grant")
+    expect(policyScope(p, "claude_code", "g3")).toBe("global")
+    expect(policyScope(p, "codex", "g3")).toBe("provider")
+    expect(policyScope(p, "codex", "g1")).toBe("grant")
+    expect(policyScope({ ...p, auto_consume_enabled: false }, "claude_code", "g1")).toBe("global")
+    expect(policyScope({ ...p, auto_consume_enabled: false }, "claude_code", "g2")).toBe("grant")
+  })
+})
+
+describe("Re-sign-in", () => {
+  test("an existing account signs in again in place, with account_id", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo()
+    render(<Accounts />)
+    await screen.findByText("Claude Max #4")
+    const before = calls.length
+    await user.click(screen.getByRole("button", { name: "Sign in" }))
+    const dlg = await screen.findByRole("dialog")
+    await user.click(within(dlg).getByRole("button", { name: "Continue" }))
+    await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/start")).toBe(true))
+    expect(calls.slice(before).find((c) => c.url === "/api/accounts/signin/start")!.body).toEqual({
+      provider: "claude_code",
+      label: "Claude Max #4",
+      account_id: "cc-max-4",
+    })
+    await user.type(await within(dlg).findByLabelText("Address or code you land on"), "https://example.test/cb?code=abc")
+    await user.click(within(dlg).getByRole("button", { name: "Finish" }))
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull())
+    const after = await demoFetch<{ accounts: Array<{ id: string; needs_signin: boolean }> }>("GET", "/api/accounts")
+    expect(after.accounts.filter((a) => a.id.startsWith("cc-") || a.id.startsWith("claude-"))).toHaveLength(5)
+    expect(after.accounts.find((a) => a.id === "cc-max-4")!.needs_signin).toBe(false)
+  })
+
+  test("the overview's sign-in link opens re-sign-in for that account", async () => {
+    calls = stubFetchWithDemo()
+    window.history.replaceState(null, "", "/accounts?signin=cc-max-4")
+    render(<Accounts />)
+    const dlg = await screen.findByRole("dialog")
+    expect(within(dlg).getByRole("heading")).toHaveTextContent("Sign in to Claude Max #4")
+    await userEvent.setup().click(within(dlg).getByRole("button", { name: "Continue" }))
+    await waitFor(() =>
+      expect(calls.find((c) => c.url === "/api/accounts/signin/start")?.body).toEqual({ provider: "claude_code", label: "Claude Max #4", account_id: "cc-max-4" })
+    )
+  })
+
+  test("adding a new account leaves account_id out", () => {
+    expect(signinBody({ provider: "codex", label: " Pro #3 " })).toEqual({ provider: "codex", label: "Pro #3" })
+    expect("account_id" in signinBody({ provider: "codex", label: "x" })).toBe(false)
+  })
+})
+
+describe("Custom API caps", () => {
+  test("clearing a cap sends an explicit null", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo()
+    render(<Accounts />)
+    await screen.findByText("Anthropic API")
+    await user.click(screen.getByRole("button", { name: "Edit Anthropic API" }))
+    const dlg = await screen.findByRole("dialog")
+    await user.clear(within(dlg).getByLabelText("Daily cap, USD"))
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT" && c.url === "/api/providers/anthropic-api")).toBe(true))
+    const body = calls.find((c) => c.method === "PUT")!.body as Record<string, unknown>
+    expect("daily_cap_usd" in body).toBe(true)
+    expect(body.daily_cap_usd).toBeNull()
+    expect(body.monthly_cap_usd).toBe(600)
+  })
+
+  test("the demo clears on null and keeps a cap that is left out", async () => {
+    const base = { name: "OpenAI API", dialect: "openai_responses", base_url: "https://api.openai.com/v1", api_keys: [], model_aliases: {} }
+    await demoFetch("PUT", "/api/providers/openai-api", { ...base, daily_cap_usd: null })
+    const list = await demoFetch<{ providers: Array<{ id: string; daily_cap_usd: number | null; monthly_cap_usd: number | null }> }>("GET", "/api/providers")
+    const p = list.providers.find((x) => x.id === "openai-api")!
+    expect(p.daily_cap_usd).toBeNull()
+    expect(p.monthly_cap_usd).toBe(400)
+  })
+
+  test("provider ids follow the router's pattern", () => {
+    expect(PROVIDER_ID.test("anthropic-api")).toBe(true)
+    expect(PROVIDER_ID.test("a_b-9")).toBe(true)
+    expect(PROVIDER_ID.test("-lead")).toBe(false)
+    expect(PROVIDER_ID.test("Upper")).toBe(false)
+    expect(PROVIDER_ID.test("x".repeat(65))).toBe(false)
+    expect(providerSlug("My API!")).toBe("my-api")
+    expect(providerSlug("y".repeat(80)).length).toBe(64)
+    expect(PROVIDER_ID.test(providerSlug("  --Fancy Name  "))).toBe(true)
+  })
+})
+
+describe("Access", () => {
+  const settings: AuthSettings = {
+    api: "api_keys",
+    portal: "password",
+    mcp: "none",
+    mcp_accept_api_keys: false,
+    mcp_open_admin: false,
+    portal_password_set: true,
+  }
+
+  test("open MCP behind a portal password reads as read-only, with an admin opt-in", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo({ "GET /api/auth/settings": settings, "PUT /api/auth/settings": { ...settings, mcp_open_admin: true } })
+    render(<Access />)
+    const gate = await screen.findByRole("region", { name: "MCP" })
+    expect(within(gate).getByText("Open (read-only)")).toBeInTheDocument()
+    await user.click(within(gate).getByRole("switch", { name: "Admin tools when open" }))
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ mcp_open_admin: true }))
+    expect(mcpState({ ...settings, mcp_open_admin: true })).toBe("Open (admin)")
+    expect(mcpState({ ...settings, portal: "none" })).toBe("Open")
+    expect(mcpState({ ...settings, mcp: "bearer_tokens" })).toBe("Protected")
+  })
+
+  test("Sign out everywhere posts logout-all", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo({ "GET /api/auth/settings": settings, "POST /api/auth/logout-all": { authenticated: false, all_sessions_ended: true } })
+    render(<Access />)
+    await user.click(await screen.findByRole("button", { name: "Sign out everywhere" }))
+    const dlg = await screen.findByRole("alertdialog")
+    await user.click(within(dlg).getByRole("button", { name: "End all sessions" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url === "/api/auth/logout-all")).toBe(true))
+  })
+
+  test("requiring MCP tokens with none warns like API keys do", async () => {
+    calls = stubFetchWithDemo({
+      "GET /api/auth/settings": { ...settings, portal: "none", mcp: "bearer_tokens" },
+      "GET /api/auth/mcp-tokens": { tokens: [] },
+    })
+    render(<Access />)
+    const gate = await screen.findByRole("region", { name: "MCP" })
+    expect(await within(gate).findByText("No tokens yet; every agent is refused")).toBeInTheDocument()
+  })
+
+  test("a key's spend from last month shows as zero", () => {
+    const now = Date.parse("2026-12-04T10:00:00Z")
+    expect(utcMonth(now)).toBe("2026-12")
+    expect(spentThisMonth({ spent_month: "2026-11", spent_usd: 42.5 }, now)).toBe(0)
+    expect(spentThisMonth({ spent_month: "2026-12", spent_usd: 6.4 }, now)).toBe(6.4)
+    expect(utcMonth(Date.parse("2026-12-31T23:30:00-05:00"))).toBe("2027-01")
+  })
+})
+
+describe("Delete route", () => {
+  test("200 deletes, 404 counts as already gone, 405 surfaces", async () => {
+    calls = stubFetchWithDemo()
+    await expect(deleteRoute("gemini-4-neon")).resolves.toBe(false)
+    await expect(deleteRoute("gemini-4-neon")).resolves.toBe(true)
+    vi.unstubAllGlobals()
+    stubFetchWithDemo({ "DELETE /api/models/x": reply(405, null) })
+    await expect(deleteRoute("x")).rejects.toMatchObject({ status: 405 })
+  })
+})

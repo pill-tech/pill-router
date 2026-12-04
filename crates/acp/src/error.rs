@@ -1,0 +1,76 @@
+//! Error type for the ACP crate.
+
+use chrono::{DateTime, Utc};
+use pill_router_core::CoreError;
+use pill_router_core::routing::LockKind;
+use serde_json::json;
+use thiserror::Error;
+
+use crate::protocol::{RpcError, codes};
+
+#[derive(Debug, Error)]
+pub enum AcpError {
+    #[error("no subscription capacity for `{0}`")]
+    NoCapacity(String),
+    #[error("unknown model `{0}`")]
+    UnknownModel(String),
+    #[error("unknown session `{0}`")]
+    SessionNotFound(String),
+    #[error("harness error: {0}")]
+    Harness(String),
+    /// The account hit a usage limit: `kind` says how long to lock it.
+    #[error("quota exhausted: {message}")]
+    Quota {
+        message: String,
+        kind: LockKind,
+        resets_at: Option<DateTime<Utc>>,
+    },
+    /// No harness could serve the session (missing binary, crash, transport
+    /// failure, rejected model). Never a reason to lock an account for hours.
+    #[error("harness unavailable: {0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Rpc(RpcError),
+    #[error("configuration error: {0}")]
+    Config(String),
+    #[error("sign-in error: {0}")]
+    Signin(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Core(#[from] CoreError),
+}
+
+impl AcpError {
+    pub fn to_rpc(&self) -> RpcError {
+        match self {
+            AcpError::NoCapacity(_) | AcpError::UnknownModel(_) => {
+                RpcError::new(codes::NO_CAPACITY, self.to_string())
+            }
+            AcpError::SessionNotFound(_) => {
+                RpcError::new(codes::SESSION_NOT_FOUND, self.to_string())
+            }
+            AcpError::Quota {
+                kind, resets_at, ..
+            } => quota_rpc(self.to_string(), *kind, *resets_at),
+            AcpError::Unavailable(_) => RpcError::new(codes::NO_CAPACITY, self.to_string()),
+            AcpError::Rpc(e) => e.clone(),
+            _ => RpcError::internal(self.to_string()),
+        }
+    }
+}
+
+/// A `QUOTA_EXHAUSTED` RPC error carrying the lock kind and reset time.
+pub fn quota_rpc(
+    message: impl Into<String>,
+    kind: LockKind,
+    resets_at: Option<DateTime<Utc>>,
+) -> RpcError {
+    let mut data = json!({"lockKind": kind});
+    if let Some(t) = resets_at {
+        data["resetsAt"] = json!(t);
+    }
+    RpcError::new(codes::QUOTA_EXHAUSTED, message).with_data(data)
+}
+
+pub type AcpResult<T> = Result<T, AcpError>;

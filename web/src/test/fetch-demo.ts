@@ -1,0 +1,45 @@
+import { vi } from "vitest"
+import { demoFetch } from "../api/demo"
+import { ApiError } from "../api/errors"
+
+export interface Call {
+  method: string
+  url: string
+  headers: Record<string, string>
+  body: unknown
+}
+
+/** An override with its own HTTP status, shaped like the router's JSON. */
+export class Reply {
+  constructor(
+    readonly status: number,
+    readonly body: unknown
+  ) {}
+}
+export const reply = (status: number, body: unknown) => new Reply(status, body)
+
+export function stubFetchWithDemo(overrides: Record<string, unknown> = {}) {
+  const calls: Call[] = []
+  const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = (init?.method ?? "GET").toUpperCase()
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ method, url, headers, body })
+    const key = `${method} ${url.split("?")[0]}`
+    if (key in overrides) {
+      const o = overrides[key]
+      if (o instanceof Reply) return new Response(JSON.stringify(o.body), { status: o.status })
+      return new Response(JSON.stringify(o), { status: 200 })
+    }
+    try {
+      const data = await demoFetch(method, url, body)
+      return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } })
+    } catch (e) {
+      const err = e as ApiError
+      return new Response(JSON.stringify({ error: { type: err.kind, message: err.message } }), { status: err.status || 500 })
+    }
+  })
+  vi.stubGlobal("fetch", fn)
+  return calls
+}

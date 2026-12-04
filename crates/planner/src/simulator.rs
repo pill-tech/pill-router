@@ -1,0 +1,1039 @@
+//! Multi-account hourly simulator.
+//!
+//! Every account is modelled as one or more *lanes* (the base all-model lane,
+//! scoped weekly allowances, or Antigravity quota families). A lane has a 5h
+//! and/or 7d window measured in API-equivalent USD. Each simulated hour:
+//! 1. windows whose reset time passed refill (natural resets),
+//! 2. grant redemptions scheduled for that hour are applied,
+//! 3. each demand stream is routed across eligible lanes (soonest weekly reset
+//!    first, the router's default) and anything left spills to the paid API
+//!    fallback (or is unmet when no fallback exists).
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use pill_router_core::config::AccountConfig;
+use pill_router_core::grants::{BankedGrant, GrantClears, GrantScope};
+use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
+
+use crate::calibration::{Calibration, WindowKind};
+use crate::demand::{DemandProfile, StreamKey};
+
+/// A window counts as "at limit" for `requires_limit` grants at this utilization.
+pub const LIMIT_FRAC: f64 = 0.95;
+/// A window counts as dry at this utilization.
+pub const DRY_FRAC: f64 = 0.99;
+pub const ANTIGRAVITY_DEFAULT_FAMILIES: [&str; 3] = ["claude_gpt", "gemini_argon", "gemini"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    pub cap_usd: f64,
+    pub used_usd: f64,
+    pub resets_at: DateTime<Utc>,
+    pub period_hours: i64,
+    pub eligible: bool,
+}
+
+impl Window {
+    pub fn fresh(cap_usd: f64, now: DateTime<Utc>, period_hours: i64) -> Self {
+        Self {
+            cap_usd,
+            used_usd: 0.0,
+            resets_at: now + Duration::hours(period_hours),
+            period_hours,
+            eligible: true,
+        }
+    }
+
+    pub fn from_bucket(
+        b: &QuotaBucket,
+        cap_usd: f64,
+        now: DateTime<Utc>,
+        period_hours: i64,
+    ) -> Self {
+        Self {
+            cap_usd,
+            used_usd: b.used_at(now) / 100.0 * cap_usd,
+            resets_at: b
+                .resets_at
+                .filter(|r| *r > now)
+                .unwrap_or(now + Duration::hours(period_hours)),
+            period_hours,
+            eligible: b.eligible,
+        }
+    }
+
+    /// Natural resets up to `t`.
+    pub fn roll(&mut self, t: DateTime<Utc>) {
+        if self.period_hours <= 0 {
+            return;
+        }
+        while t >= self.resets_at {
+            self.used_usd = 0.0;
+            self.resets_at += Duration::hours(self.period_hours);
+        }
+    }
+
+    pub fn avail(&self) -> f64 {
+        if self.eligible {
+            (self.cap_usd - self.used_usd).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn used_frac(&self) -> f64 {
+        if self.cap_usd <= 0.0 {
+            1.0
+        } else {
+            (self.used_usd / self.cap_usd).clamp(0.0, 1.0)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lane {
+    /// `None` = base all-model lane; otherwise scoped allowance or quota family.
+    pub scope: Option<String>,
+    pub five: Option<Window>,
+    pub week: Option<Window>,
+    /// Consumption also draws down the base lane (non-independent scoped allowance).
+    pub draws_base: bool,
+}
+
+impl Lane {
+    fn own_avail(&self) -> f64 {
+        let mut a = f64::INFINITY;
+        if let Some(w) = &self.five {
+            a = a.min(w.avail());
+        }
+        if let Some(w) = &self.week {
+            a = a.min(w.avail());
+        }
+        if a.is_infinite() { 0.0 } else { a }
+    }
+
+    fn consume(&mut self, x: f64) {
+        if let Some(w) = &mut self.five {
+            w.used_usd += x;
+        }
+        if let Some(w) = &mut self.week {
+            w.used_usd += x;
+        }
+    }
+
+    fn roll(&mut self, t: DateTime<Utc>) {
+        if let Some(w) = &mut self.five {
+            w.roll(t);
+        }
+        if let Some(w) = &mut self.week {
+            w.roll(t);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimAccount {
+    pub id: String,
+    pub provider: SubscriptionProvider,
+    pub active: bool,
+    pub cap_7d_usd: f64,
+    pub cap_5h_usd: f64,
+    pub lanes: Vec<Lane>,
+}
+
+impl SimAccount {
+    pub fn base_lane(&self) -> Option<usize> {
+        self.lanes.iter().position(|l| l.scope.is_none())
+    }
+
+    fn lane_for(&self, scope: &Option<String>) -> Option<usize> {
+        let exact = self.lanes.iter().position(|l| match (&l.scope, scope) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        });
+        match exact {
+            Some(i) => Some(i),
+            None if self.provider != SubscriptionProvider::Antigravity => self.base_lane(),
+            None => None,
+        }
+    }
+
+    pub fn lane_avail(&self, idx: usize) -> f64 {
+        if !self.active {
+            return 0.0;
+        }
+        let lane = &self.lanes[idx];
+        let mut a = lane.own_avail();
+        if lane.draws_base {
+            if let Some(b) = self.base_lane().filter(|b| *b != idx) {
+                a = a.min(self.lanes[b].own_avail());
+            }
+        }
+        a
+    }
+
+    fn consume(&mut self, idx: usize, x: f64) {
+        self.lanes[idx].consume(x);
+        if self.lanes[idx].draws_base {
+            if let Some(b) = self.base_lane().filter(|b| *b != idx) {
+                self.lanes[b].consume(x);
+            }
+        }
+    }
+
+    /// Weekly windows that represent this account's primary capacity.
+    pub fn primary_weeks(&self) -> impl Iterator<Item = &Window> {
+        let ag = self.provider == SubscriptionProvider::Antigravity;
+        self.lanes
+            .iter()
+            .filter(move |l| ag || l.scope.is_none())
+            .filter_map(|l| l.week.as_ref())
+    }
+
+    /// Soonest weekly reset across primary lanes.
+    pub fn week_reset(&self) -> Option<DateTime<Utc>> {
+        self.primary_weeks().map(|w| w.resets_at).min()
+    }
+}
+
+/// Which window of which lane a grant clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSel {
+    Five,
+    Week,
+}
+
+/// Windows a grant would clear on `acct`.
+pub fn clear_targets(acct: &SimAccount, grant: &BankedGrant) -> Vec<(usize, WindowSel)> {
+    let ag = acct.provider == SubscriptionProvider::Antigravity;
+    let mut out = Vec::new();
+    for (i, lane) in acct.lanes.iter().enumerate() {
+        let matches_scope = match &grant.scope {
+            GrantScope::AllModels => true,
+            GrantScope::Scoped(s) => lane
+                .scope
+                .as_deref()
+                .is_some_and(|ls| ls.eq_ignore_ascii_case(s)),
+        };
+        if !matches_scope {
+            continue;
+        }
+        let primary = lane.scope.is_none() || ag;
+        let scoped_grant = matches!(grant.scope, GrantScope::Scoped(_));
+        if lane.five.is_some() && grant.clears(GrantClears::FiveHour) && (primary || scoped_grant) {
+            out.push((i, WindowSel::Five));
+        }
+        if lane.week.is_some() {
+            let clears_week = if primary {
+                grant.clears(GrantClears::SevenDay)
+                    || (scoped_grant && grant.clears(GrantClears::ScopedWeekly))
+            } else {
+                grant.clears(GrantClears::ScopedWeekly)
+                    || (scoped_grant && grant.clears(GrantClears::SevenDay))
+            };
+            if clears_week {
+                out.push((i, WindowSel::Week));
+            }
+        }
+    }
+    out
+}
+
+fn window(acct: &SimAccount, lane: usize, sel: WindowSel) -> Option<&Window> {
+    match sel {
+        WindowSel::Five => acct.lanes[lane].five.as_ref(),
+        WindowSel::Week => acct.lanes[lane].week.as_ref(),
+    }
+}
+
+/// USD a redemption would clear right now, and whether `requires_limit` is met.
+pub fn recoverable(acct: &SimAccount, grant: &BankedGrant) -> (f64, bool) {
+    let targets = clear_targets(acct, grant);
+    let mut usd = 0.0;
+    let mut at_limit = false;
+    for (lane, sel) in &targets {
+        if let Some(w) = window(acct, *lane, *sel) {
+            usd += w.used_usd.min(w.cap_usd);
+            at_limit |= w.used_frac() >= LIMIT_FRAC;
+        }
+    }
+    if grant.gives_back_weekly {
+        // scoped consumption handed back to the base weekly window
+        for (lane, sel) in &targets {
+            if *sel == WindowSel::Week && acct.lanes[*lane].draws_base {
+                if let Some(w) = window(acct, *lane, *sel) {
+                    usd += w.used_usd.min(w.cap_usd);
+                }
+            }
+        }
+    }
+    (usd, at_limit)
+}
+
+/// Outcome of applying one redemption.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RedemptionEvent {
+    pub grant_index: usize,
+    pub hour: usize,
+    pub at: DateTime<Utc>,
+    pub applied: bool,
+    pub recovered_usd: f64,
+    /// Part of `recovered_usd` that simulated demand actually consumes before
+    /// each cleared window next refills (or the horizon ends), beyond the
+    /// headroom the window already had. Capacity that would have refilled for
+    /// free at the natural reset is not counted.
+    #[serde(default)]
+    pub usable_usd: f64,
+    /// OpenAI semantics: share of the upcoming natural weekly refill pushed out.
+    pub forfeited_usd: f64,
+    pub note: String,
+}
+
+/// A window cleared by a redemption, followed until it next refills.
+struct ClearedWindow {
+    event: usize,
+    account: usize,
+    lane: usize,
+    sel: WindowSel,
+    /// `used_usd` right after the redemption.
+    used_after: f64,
+    /// Headroom the window had before the redemption.
+    headroom: f64,
+    /// Capacity the redemption cleared.
+    cleared: f64,
+}
+
+impl ClearedWindow {
+    /// Cleared capacity that demand consumed, given the window's `used_usd`
+    /// when it refills, is cleared again, or the horizon ends.
+    fn usable(&self, used_now: f64) -> f64 {
+        ((used_now - self.used_after) - self.headroom).clamp(0.0, self.cleared)
+    }
+}
+
+/// `(lane, sel, used_usd)` of every window on `acct`.
+fn window_usage(acct: &SimAccount) -> Vec<(usize, WindowSel, f64)> {
+    let mut out = Vec::new();
+    for (i, l) in acct.lanes.iter().enumerate() {
+        if let Some(w) = &l.five {
+            out.push((i, WindowSel::Five, w.used_usd));
+        }
+        if let Some(w) = &l.week {
+            out.push((i, WindowSel::Week, w.used_usd));
+        }
+    }
+    out
+}
+
+/// Apply `grant` to `acct` at `t`. Returns the event (not applied when the
+/// provider would refuse: not redeemable or `requires_limit` unmet).
+pub fn apply_redemption(
+    acct: &mut SimAccount,
+    grant: &BankedGrant,
+    t: DateTime<Utc>,
+    first_hour: bool,
+) -> (bool, f64, f64, String) {
+    if !acct.active {
+        return (false, 0.0, 0.0, "account inactive".into());
+    }
+    if !grant.redeemable_at(t) || (first_hour && !grant.usable_now) {
+        return (false, 0.0, 0.0, "grant not redeemable at this time".into());
+    }
+    let (_, at_limit) = recoverable(acct, grant);
+    if grant.requires_limit && !at_limit {
+        return (false, 0.0, 0.0, "account not at limit yet".into());
+    }
+    let targets = clear_targets(acct, grant);
+    let base = acct.base_lane();
+    let mut recovered = 0.0;
+    let mut forfeited = 0.0;
+    for (lane, sel) in targets {
+        let draws_base = acct.lanes[lane].draws_base;
+        let w = match sel {
+            WindowSel::Five => acct.lanes[lane].five.as_mut(),
+            WindowSel::Week => acct.lanes[lane].week.as_mut(),
+        };
+        let Some(w) = w else { continue };
+        let cleared = w.used_usd.min(w.cap_usd);
+        recovered += cleared;
+        w.used_usd = 0.0;
+        if sel == WindowSel::Week && grant.restarts_week {
+            let week = Duration::hours(w.period_hours.max(1));
+            let ahead = (w.resets_at - t).num_minutes().max(0) as f64 / week.num_minutes() as f64;
+            forfeited += w.cap_usd * (1.0 - ahead.clamp(0.0, 1.0));
+            w.resets_at = t + week;
+        }
+        if sel == WindowSel::Week && grant.gives_back_weekly && draws_base {
+            if let Some(b) = base.filter(|b| *b != lane) {
+                if let Some(bw) = acct.lanes[b].week.as_mut() {
+                    let back = cleared.min(bw.used_usd);
+                    bw.used_usd -= back;
+                    recovered += back;
+                }
+            }
+        }
+    }
+    (true, recovered, forfeited, String::new())
+}
+
+/// Per-provider hourly series.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProviderSeries {
+    pub demand_usd: Vec<f64>,
+    pub spill_usd: Vec<f64>,
+    /// Pooled remaining weekly capacity (0..=100).
+    pub remaining_pct: Vec<f64>,
+    pub dry: Vec<bool>,
+}
+
+impl ProviderSeries {
+    pub fn first_dry(&self) -> Option<usize> {
+        self.dry.iter().position(|d| *d)
+    }
+    pub fn dry_hours(&self) -> usize {
+        self.dry.iter().filter(|d| **d).count()
+    }
+    pub fn spill_total(&self) -> f64 {
+        self.spill_usd.iter().sum()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimResult {
+    pub start: DateTime<Utc>,
+    pub hours: usize,
+    pub api_fallback_usd: f64,
+    pub unmet_usd: f64,
+    pub dry_hours: usize,
+    pub providers: BTreeMap<SubscriptionProvider, ProviderSeries>,
+    pub events: Vec<RedemptionEvent>,
+    /// Account state at the start of every hour (after natural resets), when traced.
+    #[serde(skip)]
+    pub trace: Option<Vec<Vec<SimAccount>>>,
+}
+
+impl SimResult {
+    pub fn shortfall_usd(&self) -> f64 {
+        self.api_fallback_usd + self.unmet_usd
+    }
+    pub fn forfeited_usd(&self) -> f64 {
+        self.events.iter().map(|e| e.forfeited_usd).sum()
+    }
+}
+
+/// Most uses of one multi-use grant the optimizer plans within a horizon.
+pub const MAX_SLOTS_PER_GRANT: u32 = 3;
+
+/// One planned *use* of a grant attached to a simulated account. A grant with
+/// `resets_left = n` contributes `min(n, MAX_SLOTS_PER_GRANT)` slots, in order;
+/// slot `k + 1` may only be scheduled strictly after slot `k`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimGrant {
+    pub grant: BankedGrant,
+    pub account_index: usize,
+    /// 0-based use index within the grant.
+    pub slot: u32,
+}
+
+/// Simulation world: accounts, grants and demand.
+#[derive(Debug, Clone)]
+pub struct World {
+    pub start: DateTime<Utc>,
+    pub hours: usize,
+    pub accounts: Vec<SimAccount>,
+    pub grants: Vec<SimGrant>,
+    pub demand: DemandProfile,
+    pub api_fallback_available: bool,
+    /// With a paid-API fallback, a provider-day whose total spill stays at or
+    /// below this (USD) does not count as lost working hours: the work kept
+    /// going on the fallback for less than the tolerated cost.
+    pub dry_spill_threshold_usd: f64,
+}
+
+/// `schedule[i]` = hour offset at which grant slot `i` is redeemed, if any.
+pub type Schedule = Vec<Option<usize>>;
+
+impl World {
+    pub fn t(&self, hour: usize) -> DateTime<Utc> {
+        self.start + Duration::hours(hour as i64)
+    }
+
+    pub fn empty_schedule(&self) -> Schedule {
+        vec![None; self.grants.len()]
+    }
+
+    /// Hours in which some provider was dry *and* the loss is real: either no
+    /// paid fallback exists, or that provider's spill over the day (24h block
+    /// from the simulation start) exceeds `dry_spill_threshold_usd`.
+    fn counted_dry_hours(
+        &self,
+        providers: &BTreeMap<SubscriptionProvider, ProviderSeries>,
+    ) -> usize {
+        (0..self.hours)
+            .filter(|h| {
+                providers.values().any(|s| {
+                    if !s.dry.get(*h).copied().unwrap_or(false) {
+                        return false;
+                    }
+                    if !self.api_fallback_available {
+                        return true;
+                    }
+                    let day = h / 24;
+                    let day_spill: f64 = s.spill_usd.iter().skip(day * 24).take(24).sum();
+                    day_spill > self.dry_spill_threshold_usd
+                })
+            })
+            .count()
+    }
+
+    pub fn simulate(&self, schedule: &Schedule, trace: bool) -> SimResult {
+        let mut accounts = self.accounts.clone();
+        let mut by_hour: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (gi, h) in schedule.iter().enumerate() {
+            if let Some(h) = h {
+                by_hour.entry(*h).or_default().push(gi);
+            }
+        }
+        let mut providers: BTreeMap<SubscriptionProvider, ProviderSeries> = BTreeMap::new();
+        for p in accounts
+            .iter()
+            .map(|a| a.provider)
+            .chain(self.demand.providers())
+        {
+            providers.entry(p).or_default();
+        }
+        let mut res = SimResult {
+            start: self.start,
+            hours: self.hours,
+            api_fallback_usd: 0.0,
+            unmet_usd: 0.0,
+            dry_hours: 0,
+            providers: BTreeMap::new(),
+            events: Vec::new(),
+            trace: trace.then(Vec::new),
+        };
+        let mut cleared: Vec<ClearedWindow> = Vec::new();
+        for h in 0..self.hours {
+            let t = self.t(h);
+            // A cleared window that refills now has had all the use it gets.
+            cleared.retain(|c| match window(&accounts[c.account], c.lane, c.sel) {
+                Some(w) if w.period_hours > 0 && t >= w.resets_at => {
+                    res.events[c.event].usable_usd += c.usable(w.used_usd);
+                    false
+                }
+                _ => true,
+            });
+            for a in &mut accounts {
+                for l in &mut a.lanes {
+                    l.roll(t);
+                }
+            }
+            if let Some(tr) = &mut res.trace {
+                tr.push(accounts.clone());
+            }
+            if let Some(gis) = by_hour.get(&h) {
+                for gi in gis {
+                    let g = &self.grants[*gi];
+                    let ai = g.account_index;
+                    let before = window_usage(&accounts[ai]);
+                    let (applied, rec, forf, note) =
+                        apply_redemption(&mut accounts[ai], &g.grant, t, h == 0);
+                    let event = res.events.len();
+                    res.events.push(RedemptionEvent {
+                        grant_index: *gi,
+                        hour: h,
+                        at: t,
+                        applied,
+                        recovered_usd: rec,
+                        usable_usd: 0.0,
+                        forfeited_usd: forf,
+                        note,
+                    });
+                    for (lane, sel, used_before) in before {
+                        let Some(w) = window(&accounts[ai], lane, sel) else {
+                            continue;
+                        };
+                        let freed = used_before.min(w.cap_usd) - w.used_usd.min(w.cap_usd);
+                        if freed <= 1e-12 {
+                            continue;
+                        }
+                        // Cleared again before it refilled: close the earlier tracking.
+                        cleared.retain(|c| {
+                            if c.account == ai && c.lane == lane && c.sel == sel {
+                                res.events[c.event].usable_usd += c.usable(used_before);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        cleared.push(ClearedWindow {
+                            event,
+                            account: ai,
+                            lane,
+                            sel,
+                            used_after: w.used_usd,
+                            headroom: (w.cap_usd - used_before).max(0.0),
+                            cleared: freed,
+                        });
+                    }
+                }
+            }
+            let mut demand_by_p: BTreeMap<SubscriptionProvider, f64> = BTreeMap::new();
+            let mut spill_by_p: BTreeMap<SubscriptionProvider, f64> = BTreeMap::new();
+            for key in self.demand.streams.keys() {
+                let d = self.demand.at(key, t);
+                *demand_by_p.entry(key.provider).or_default() += d;
+                let spill = serve(&mut accounts, key, d);
+                *spill_by_p.entry(key.provider).or_default() += spill;
+            }
+            for (p, series) in providers.iter_mut() {
+                let d = demand_by_p.get(p).copied().unwrap_or(0.0);
+                let s = spill_by_p.get(p).copied().unwrap_or(0.0);
+                let (cap, avail) = accounts
+                    .iter()
+                    .filter(|a| a.provider == *p && a.active)
+                    .flat_map(|a| a.primary_weeks())
+                    .fold((0.0, 0.0), |(c, v), w| (c + w.cap_usd, v + w.avail()));
+                let dry = d > 1e-9 && s > (0.01 * d).max(1e-9);
+                series.demand_usd.push(d);
+                series.spill_usd.push(s);
+                series
+                    .remaining_pct
+                    .push(if cap > 0.0 { 100.0 * avail / cap } else { 0.0 });
+                series.dry.push(dry);
+                if self.api_fallback_available {
+                    res.api_fallback_usd += s;
+                } else {
+                    res.unmet_usd += s;
+                }
+            }
+        }
+        // The horizon ends: only use seen inside it counts.
+        for c in cleared {
+            if let Some(w) = window(&accounts[c.account], c.lane, c.sel) {
+                res.events[c.event].usable_usd += c.usable(w.used_usd);
+            }
+        }
+        res.dry_hours = self.counted_dry_hours(&providers);
+        res.providers = providers;
+        res
+    }
+}
+
+/// Route one hour of demand for `key`; returns the spilled USD.
+fn serve(accounts: &mut [SimAccount], key: &StreamKey, demand: f64) -> f64 {
+    if demand <= 0.0 {
+        return 0.0;
+    }
+    let mut lanes: Vec<(usize, usize, DateTime<Utc>, f64)> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.provider == key.provider && a.active)
+        .filter_map(|(i, a)| {
+            let li = a.lane_for(&key.scope)?;
+            let avail = a.lane_avail(li);
+            let lane = &a.lanes[li];
+            let reset = lane
+                .week
+                .as_ref()
+                .or(lane.five.as_ref())
+                .map(|w| w.resets_at)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            (avail > 0.0).then_some((i, li, reset, avail))
+        })
+        .collect();
+    // Soonest weekly reset first (drain capacity that expires soonest), then most headroom.
+    lanes.sort_by(|a, b| {
+        a.2.cmp(&b.2)
+            .then(b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.0.cmp(&b.0))
+    });
+    let mut remaining = demand;
+    for (ai, li, _, _) in lanes {
+        if remaining <= 0.0 {
+            break;
+        }
+        let take = accounts[ai].lane_avail(li).min(remaining);
+        if take > 0.0 {
+            accounts[ai].consume(li, take);
+            remaining -= take;
+        }
+    }
+    remaining.max(0.0)
+}
+
+/// Build simulated accounts from config, live quota and calibration.
+pub fn build_accounts(
+    accounts: &[AccountConfig],
+    quotas: &[AccountQuota],
+    calibration: &Calibration,
+    now: DateTime<Utc>,
+) -> Vec<SimAccount> {
+    accounts
+        .iter()
+        .map(|a| {
+            let q = quotas.iter().find(|q| q.account_id == a.id);
+            let cap7 = calibration.account_capacity(a, WindowKind::SevenDay);
+            let cap5 = calibration.account_capacity(a, WindowKind::FiveHour);
+            let active = a.enabled && q.is_none_or(|q| !q.needs_signin && !q.validation_required);
+            let find = |kind: BucketKind, scope: Option<&str>| {
+                q.and_then(|q| {
+                    q.buckets
+                        .iter()
+                        .find(|b| b.key.kind == kind && b.key.scope.as_deref() == scope)
+                })
+            };
+            let win = |b: Option<&QuotaBucket>, cap: f64, period: i64| match b {
+                Some(b) => Window::from_bucket(b, cap, now, period),
+                None => Window::fresh(cap, now, period),
+            };
+            let mut lanes = Vec::new();
+            if a.provider == SubscriptionProvider::Antigravity {
+                let mut families: Vec<String> = q
+                    .map(|q| {
+                        q.buckets
+                            .iter()
+                            .filter(|b| {
+                                matches!(
+                                    b.key.kind,
+                                    BucketKind::FamilyFiveHour | BucketKind::FamilySevenDay
+                                )
+                            })
+                            .filter_map(|b| b.key.scope.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                families.sort();
+                families.dedup();
+                if families.is_empty() {
+                    families = ANTIGRAVITY_DEFAULT_FAMILIES
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                }
+                for f in families {
+                    lanes.push(Lane {
+                        five: Some(win(find(BucketKind::FamilyFiveHour, Some(&f)), cap5, 5)),
+                        week: Some(win(find(BucketKind::FamilySevenDay, Some(&f)), cap7, 168)),
+                        scope: Some(f),
+                        draws_base: false,
+                    });
+                }
+            } else {
+                lanes.push(Lane {
+                    scope: None,
+                    five: Some(win(find(BucketKind::FiveHour, None), cap5, 5)),
+                    week: Some(win(find(BucketKind::SevenDay, None), cap7, 168)),
+                    draws_base: false,
+                });
+                if let Some(q) = q {
+                    for b in q
+                        .buckets
+                        .iter()
+                        .filter(|b| b.key.kind == BucketKind::ScopedWeekly)
+                    {
+                        let cap = b.allowance_of_weekly.unwrap_or(1.0).clamp(0.0, 1.0) * cap7;
+                        lanes.push(Lane {
+                            scope: b.key.scope.clone(),
+                            five: None,
+                            week: Some(Window::from_bucket(b, cap, now, 168)),
+                            draws_base: !b.independent,
+                        });
+                    }
+                }
+            }
+            SimAccount {
+                id: a.id.clone(),
+                provider: a.provider,
+                active,
+                cap_7d_usd: cap7,
+                cap_5h_usd: cap5,
+                lanes,
+            }
+        })
+        .collect()
+}
+
+/// Attach grants to simulated accounts (grants for unknown accounts are
+/// dropped). Multi-use grants expand into consecutive slots.
+pub fn attach_grants(accounts: &[SimAccount], grants: &[BankedGrant]) -> Vec<SimGrant> {
+    let mut out = Vec::new();
+    for g in grants {
+        let Some(i) = accounts.iter().position(|a| a.id == g.account_id) else {
+            continue;
+        };
+        for slot in 0..g.resets_left.clamp(1, MAX_SLOTS_PER_GRANT) {
+            out.push(SimGrant {
+                grant: g.clone(),
+                account_index: i,
+                slot,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::demand::StreamDemand;
+
+    pub fn t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-07T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    pub fn flat_demand(streams: &[(StreamKey, f64)], hours: i64) -> DemandProfile {
+        DemandProfile {
+            start: t0(),
+            horizon_hours: hours,
+            streams: streams
+                .iter()
+                .map(|(k, r)| {
+                    (
+                        k.clone(),
+                        StreamDemand {
+                            rate_24h: *r,
+                            rate_7d: *r,
+                            base_usd_per_hour: *r,
+                            hour_shape: vec![1.0; 24],
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    pub fn account(
+        id: &str,
+        provider: SubscriptionProvider,
+        cap7: f64,
+        used7: f64,
+        reset7_h: i64,
+    ) -> SimAccount {
+        SimAccount {
+            id: id.into(),
+            provider,
+            active: true,
+            cap_7d_usd: cap7,
+            cap_5h_usd: cap7,
+            lanes: vec![Lane {
+                scope: None,
+                five: None,
+                week: Some(Window {
+                    cap_usd: cap7,
+                    used_usd: used7,
+                    resets_at: t0() + Duration::hours(reset7_h),
+                    period_hours: 168,
+                    eligible: true,
+                }),
+                draws_base: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn natural_reset_refills_and_spill_goes_to_api() {
+        let p = SubscriptionProvider::ClaudeCode;
+        let world = World {
+            start: t0(),
+            hours: 48,
+            accounts: vec![account("a", p, 100.0, 90.0, 24)],
+            grants: vec![],
+            demand: flat_demand(&[(StreamKey::base(p), 2.0)], 48),
+            api_fallback_available: true,
+            dry_spill_threshold_usd: 0.0,
+        };
+        let r = world.simulate(&world.empty_schedule(), true);
+        let s = &r.providers[&p];
+        // 10 USD of headroom lasts 5 hours, then spill until the reset at hour 24
+        assert_eq!(s.first_dry(), Some(5));
+        assert_eq!(s.dry_hours(), 19);
+        assert!((r.api_fallback_usd - 38.0).abs() < 1e-6);
+        assert!(!s.dry[24], "natural reset refills the window");
+        assert!(s.remaining_pct[24] > 95.0);
+        assert_eq!(r.trace.as_ref().unwrap().len(), 48);
+
+        let mut world2 = world.clone();
+        world2.api_fallback_available = false;
+        let r2 = world2.simulate(&world2.empty_schedule(), false);
+        assert_eq!(r2.api_fallback_usd, 0.0);
+        assert!((r2.unmet_usd - 38.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn routing_drains_soonest_reset_first_and_five_hour_limits() {
+        let p = SubscriptionProvider::Codex;
+        let mut a = account("a", p, 100.0, 0.0, 100);
+        let b = account("b", p, 100.0, 0.0, 10);
+        a.lanes[0].five = Some(Window {
+            cap_usd: 1.0,
+            used_usd: 0.0,
+            resets_at: t0() + Duration::hours(5),
+            period_hours: 5,
+            eligible: true,
+        });
+        let world = World {
+            start: t0(),
+            hours: 3,
+            accounts: vec![a, b],
+            grants: vec![],
+            demand: flat_demand(&[(StreamKey::base(p), 3.0)], 3),
+            api_fallback_available: true,
+            dry_spill_threshold_usd: 0.0,
+        };
+        let r = world.simulate(&world.empty_schedule(), true);
+        let tr = r.trace.unwrap();
+        // after hour 0, b (resets sooner) took all 3
+        assert_eq!(tr[1][1].lanes[0].week.as_ref().unwrap().used_usd, 3.0);
+        assert_eq!(tr[1][0].lanes[0].week.as_ref().unwrap().used_usd, 0.0);
+        assert_eq!(r.api_fallback_usd, 0.0);
+    }
+
+    #[test]
+    fn anthropic_keeps_clock_openai_restarts_week() {
+        let mk = |restarts: bool| BankedGrant {
+            id: "g".into(),
+            account_id: "a".into(),
+            provider: if restarts {
+                SubscriptionProvider::Codex
+            } else {
+                SubscriptionProvider::ClaudeCode
+            },
+            label: String::new(),
+            scope: GrantScope::AllModels,
+            clears: vec![GrantClears::SevenDay],
+            gives_back_weekly: false,
+            restarts_week: restarts,
+            requires_limit: false,
+            starts_at: None,
+            expires_at: None,
+            cooldown_until: None,
+            usable_now: true,
+            paused: false,
+            unavailable_reason: None,
+            resets_left: 1,
+        };
+        let now = t0();
+        let mut acct = account("a", SubscriptionProvider::ClaudeCode, 100.0, 100.0, 24);
+        let (ok, rec, forf, _) = apply_redemption(&mut acct, &mk(false), now, true);
+        assert!(ok && rec == 100.0 && forf == 0.0);
+        assert_eq!(
+            acct.lanes[0].week.as_ref().unwrap().resets_at,
+            now + Duration::hours(24)
+        );
+
+        let mut acct = account("a", SubscriptionProvider::Codex, 100.0, 100.0, 24);
+        let (ok, rec, forf, _) = apply_redemption(&mut acct, &mk(true), now, true);
+        assert!(ok && rec == 100.0);
+        assert!((forf - 100.0 * (1.0 - 24.0 / 168.0)).abs() < 1e-6);
+        assert_eq!(
+            acct.lanes[0].week.as_ref().unwrap().resets_at,
+            now + Duration::hours(168)
+        );
+    }
+
+    #[test]
+    fn usable_recovery_excludes_capacity_that_refills_anyway() {
+        let p = SubscriptionProvider::ClaudeCode;
+        let mut acct = account("a", p, 120.0, 84.0, 40);
+        acct.lanes[0].five = Some(Window {
+            cap_usd: 12.0,
+            used_usd: 12.0,
+            resets_at: t0() + Duration::hours(4),
+            period_hours: 5,
+            eligible: true,
+        });
+        let g = BankedGrant {
+            id: "g".into(),
+            account_id: "a".into(),
+            provider: p,
+            label: String::new(),
+            scope: GrantScope::AllModels,
+            clears: vec![GrantClears::FiveHour, GrantClears::SevenDay],
+            gives_back_weekly: false,
+            restarts_week: false,
+            requires_limit: false,
+            starts_at: None,
+            expires_at: None,
+            cooldown_until: None,
+            usable_now: true,
+            paused: false,
+            unavailable_reason: None,
+            resets_left: 1,
+        };
+        let mut world = World {
+            start: t0(),
+            hours: 72,
+            accounts: vec![acct.clone()],
+            grants: attach_grants(&[acct], &[g]),
+            demand: flat_demand(&[(StreamKey::base(p), 0.6)], 72),
+            api_fallback_available: true,
+            dry_spill_threshold_usd: 1.0,
+        };
+        let e = world.simulate(&vec![Some(0)], false).events[0].clone();
+        assert!((e.recovered_usd - 96.0).abs() < 1e-9, "{e:?}");
+        // 4h of the 5h window at $0.6/h; the week's $36 headroom covers the
+        // $24 used before its reset, so none of the cleared $84 is used.
+        assert!((e.usable_usd - 2.4).abs() < 1e-9, "{e:?}");
+
+        // Weekly drained: what demand uses before the reset counts, capped by
+        // the cleared amount.
+        world.accounts[0].lanes[0].week.as_mut().unwrap().used_usd = 120.0;
+        let e = world.simulate(&vec![Some(0)], false).events[0].clone();
+        assert!((e.usable_usd - (2.4 + 24.0)).abs() < 1e-9, "{e:?}");
+    }
+
+    #[test]
+    fn requires_limit_and_scoped_give_back() {
+        let p = SubscriptionProvider::ClaudeCode;
+        let mut acct = account("a", p, 100.0, 50.0, 100);
+        acct.lanes.push(Lane {
+            scope: Some("fable".into()),
+            five: None,
+            week: Some(Window {
+                cap_usd: 30.0,
+                used_usd: 30.0,
+                resets_at: t0() + Duration::hours(100),
+                period_hours: 168,
+                eligible: true,
+            }),
+            draws_base: true,
+        });
+        let mut g = BankedGrant {
+            id: "s".into(),
+            account_id: "a".into(),
+            provider: p,
+            label: String::new(),
+            scope: GrantScope::Scoped("fable".into()),
+            clears: vec![GrantClears::ScopedWeekly],
+            gives_back_weekly: true,
+            restarts_week: false,
+            requires_limit: true,
+            starts_at: None,
+            expires_at: None,
+            cooldown_until: None,
+            usable_now: true,
+            paused: false,
+            unavailable_reason: None,
+            resets_left: 1,
+        };
+        let (rec, at_limit) = recoverable(&acct, &g);
+        assert!(at_limit);
+        assert_eq!(rec, 60.0);
+        let (ok, rec, _, _) = apply_redemption(&mut acct, &g, t0(), true);
+        assert!(ok);
+        assert_eq!(rec, 60.0);
+        assert_eq!(acct.lanes[1].week.as_ref().unwrap().used_usd, 0.0);
+        assert_eq!(acct.lanes[0].week.as_ref().unwrap().used_usd, 20.0);
+        // now not at limit: a second requires_limit redemption is refused
+        g.id = "s2".into();
+        let (ok, ..) = apply_redemption(&mut acct, &g, t0(), true);
+        assert!(!ok);
+    }
+}

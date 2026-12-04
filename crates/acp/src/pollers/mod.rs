@@ -1,0 +1,177 @@
+//! Live quota pollers and grant redeemers for each subscription provider.
+//!
+//! Provider usage endpoints are not formally documented. Every parser here is
+//! deliberately lenient: it accepts the field names observed in practice plus
+//! common aliases, ignores unknown fields, and never fails the whole poll over
+//! one malformed window.
+
+mod anthropic;
+mod antigravity;
+mod muse;
+mod openai;
+mod poll_loop;
+mod redeem;
+
+pub use anthropic::{
+    AnthropicPoller, parse_anthropic_org_uuid, parse_anthropic_profile, parse_anthropic_usage,
+};
+pub use antigravity::{AntigravityPoller, parse_antigravity_quota};
+pub use muse::{MusePoller, parse_muse_usage_json, parse_muse_usage_text};
+pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
+pub use poll_loop::{
+    AccountHealth, DEFAULT_POLL_TIMEOUT, PollerLoop, PostPollHook, apply_poll_result,
+};
+pub use redeem::{
+    ANTHROPIC_PROFILE_PATH, AnthropicRedeemer, OPENAI_REDEEM_PATH, OpenAiRedeemer,
+    REDEEM_UNAVAILABLE_COOLDOWN, anthropic_redeem_path, map_anthropic_result, map_openai_code,
+    openai_redeem_request_id,
+};
+
+use async_trait::async_trait;
+use pill_router_core::config::AccountConfig;
+use pill_router_core::grants::BankedGrant;
+use pill_router_core::quota::QuotaBucket;
+use pill_router_core::{OAuthCredential, SubscriptionProvider};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use thiserror::Error;
+
+/// `anthropic-beta` value required by the OAuth-authenticated endpoints.
+pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// Normalized result of one quota poll.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PollResult {
+    pub buckets: Vec<QuotaBucket>,
+    pub grants: Vec<BankedGrant>,
+    pub needs_signin: bool,
+    pub validation_required: bool,
+    pub plan_tier: Option<String>,
+    /// The provider rejected the access token (401/403): the poll loop may
+    /// refresh the credential and retry once before reporting `needs_signin`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unauthorized: bool,
+    /// No live quota source: keep the last known (harness-observed) buckets
+    /// and grants instead of replacing them with this empty result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive: bool,
+    /// Non-secret provider organization / workspace id (cached in account meta).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_ref: Option<String>,
+}
+
+/// Account meta key holding the provider organization / workspace id.
+pub const META_ORG_REF: &str = "provider_org_ref";
+
+impl PollResult {
+    pub fn unauthorized() -> Self {
+        Self {
+            needs_signin: true,
+            unauthorized: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn signin_required() -> Self {
+        Self {
+            needs_signin: true,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Error, PartialEq)]
+pub enum PollError {
+    #[error("upstream returned HTTP {status}: {message}")]
+    Http { status: u16, message: String },
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("could not parse provider response: {0}")]
+    Parse(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl PollError {
+    /// Whether the provider (not pill-router) produced the failure.
+    pub fn is_upstream(&self) -> bool {
+        matches!(self, PollError::Http { .. } | PollError::Parse(_))
+    }
+}
+
+/// Polls one provider's live quota for an account.
+#[async_trait]
+pub trait QuotaPoller: Send + Sync {
+    fn provider(&self) -> SubscriptionProvider;
+    /// `credential` is the decrypted vault credential, when the account has one.
+    async fn poll(
+        &self,
+        account: &AccountConfig,
+        credential: Option<&OAuthCredential>,
+    ) -> Result<PollResult, PollError>;
+}
+
+/// Pollers keyed by provider.
+pub type PollerRegistry = HashMap<SubscriptionProvider, Arc<dyn QuotaPoller>>;
+
+/// Prefix provider grant ids with the account id so they are globally unique.
+pub fn scoped_grant_id(account_id: &str, raw: &str) -> String {
+    format!("{account_id}:{raw}")
+}
+
+/// The provider's own id for a grant created with [`scoped_grant_id`].
+pub fn raw_grant_id<'a>(account_id: &str, scoped: &'a str) -> &'a str {
+    scoped
+        .strip_prefix(account_id)
+        .and_then(|s| s.strip_prefix(':'))
+        .unwrap_or(scoped)
+}
+
+/// Short, secret-free description of an error response body.
+pub fn error_summary(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        for p in [
+            "/error/message",
+            "/error/type",
+            "/error",
+            "/message",
+            "/detail",
+        ] {
+            if let Some(s) = v.pointer(p).and_then(serde_json::Value::as_str) {
+                return s.chars().take(200).collect();
+            }
+        }
+    }
+    "unexpected response".to_string()
+}
+
+pub(crate) async fn read_json(resp: reqwest::Response) -> Result<serde_json::Value, PollError> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| PollError::Transport(e.to_string()))?;
+    if !status.is_success() {
+        return Err(PollError::Http {
+            status: status.as_u16(),
+            message: error_summary(&text),
+        });
+    }
+    serde_json::from_str(&text).map_err(|e| PollError::Parse(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_ids() {
+        let s = scoped_grant_id("acct-1", "g:9");
+        assert_eq!(s, "acct-1:g:9");
+        assert_eq!(raw_grant_id("acct-1", &s), "g:9");
+        assert_eq!(raw_grant_id("other", "x"), "x");
+        assert_eq!(error_summary("{\"error\":{\"message\":\"nope\"}}"), "nope");
+        assert_eq!(error_summary("<html>"), "unexpected response");
+    }
+}

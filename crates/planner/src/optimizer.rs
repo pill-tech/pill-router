@@ -1,0 +1,996 @@
+//! Horizon beam-search banked-reset optimizer.
+//!
+//! Each grant can be redeemed at one of a few candidate hours (or never). The
+//! search walks grants in expiry order, keeps the best `beam_width` partial
+//! schedules, and scores each by simulating the whole horizon:
+//!
+//! ```text
+//! NetValue = avoided_api_fallback_usd
+//!          + recovered_working_hours * value_per_hour_usd
+//!          - forfeited_natural_refill_usd
+//!          - unused_grant_opportunity_cost
+//! ```
+//!
+//! Working hours only carry a value when no paid fallback exists: with one,
+//! the work keeps going and its only cost is the spill, already counted in
+//! `avoided_api_fallback_usd`. A spent banked grant is credited only with the
+//! capacity demand actually uses before the cleared windows next refill, so
+//! clearing a window that would have refilled for free counts as waste.
+//!
+//! Candidate hours encode the three triggers: shortfall rescue (weekly window
+//! dry, or a 5h dip whose next-24h spill exceeds the per-day paid-API
+//! threshold, so plain 5h blips never qualify), expiry harvest (highest
+//! *usable* recoverable capacity before the grant lapses, preferring later
+//! hours on ties), and redemptions that are worth nothing are pruned.
+//!
+//! Multi-use grants (`resets_left > 1`) contribute one slot per use, and
+//! candidate hours are recomputed against each partial schedule's own
+//! simulation, so a second use (or another grant) can chain onto the next
+//! shortfall that only appears after the first redemption.
+//!
+//! Auto grants are searched first; suggest-only grants are then searched on
+//! top of the fixed auto schedule, so a suggestion can never displace a grant
+//! that would actually be spent.
+
+use chrono::{DateTime, Duration, Utc};
+use std::collections::BTreeSet;
+
+use pill_router_core::config::PlannerConfig;
+use pill_router_core::grants::{EffectiveConsume, ResetPolicyConfig};
+use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::routing::{RoutingHint, RoutingHintKind};
+
+use crate::calibration::{Calibration, WindowKind, derive_samples, tier_key};
+use crate::demand::DemandProfile;
+use crate::simulator::{
+    DRY_FRAC, Schedule, SimResult, WindowSel, World, attach_grants, build_accounts, clear_targets,
+    recoverable,
+};
+use crate::types::*;
+
+/// Weight on recoverable capacity for grants that lapse inside the horizon.
+pub const HARVEST_WEIGHT: f64 = 0.5;
+/// Option value kept by not spending a non-expiring grant (fraction of its size).
+pub const OPTION_FRACTION: f64 = 0.05;
+pub const MAX_RESCUE_CANDIDATES: usize = 6;
+pub const MAX_HARVEST_CANDIDATES: usize = 3;
+/// A redemption must add at least this much net value to be kept.
+pub const MIN_GAIN_USD: f64 = 0.5;
+/// Share of a non-expiring grant's capacity that is wasted (cleared while
+/// unused) counted as opportunity cost: that grant could instead have rescued
+/// a fully drained window later.
+pub const NONEXPIRING_WASTE_WEIGHT: f64 = 0.5;
+/// Recovered capacity only counts as harvestable up to the provider's
+/// forecast demand over this many following hours.
+pub const HARVEST_DEMAND_WINDOW_HOURS: usize = 168;
+/// Spill horizon used to judge a 5h dip against the per-day threshold.
+pub const DIP_SPILL_WINDOW_HOURS: usize = 24;
+/// `requires_limit` grants expiring within this window get a reach-limit hint.
+pub const REACH_LIMIT_WINDOW_HOURS: i64 = 72;
+/// An account is "freshly reset" when more than this share of its week is ahead.
+pub const FRESH_RESET_AHEAD: f64 = 0.75;
+
+pub fn provider_name(p: SubscriptionProvider) -> &'static str {
+    match p {
+        SubscriptionProvider::ClaudeCode => "Claude Code",
+        SubscriptionProvider::Codex => "Codex",
+        SubscriptionProvider::Antigravity => "Antigravity",
+        SubscriptionProvider::Muse => "Muse",
+    }
+}
+
+fn fmt_t(t: DateTime<Utc>) -> String {
+    t.format("%a %d %b %H:%M UTC").to_string()
+}
+
+fn fmt_hours(h: f64) -> String {
+    if h >= 48.0 {
+        format!("{:.1} days", h / 24.0)
+    } else {
+        format!("{h:.0}h")
+    }
+}
+
+/// Scores schedules against the do-nothing baseline.
+pub struct Objective<'a> {
+    pub world: &'a World,
+    pub baseline: &'a SimResult,
+    pub config: &'a PlannerConfig,
+    pub expiring: Vec<bool>,
+    pub best_recoverable: Vec<f64>,
+    pub grant_value: Vec<f64>,
+}
+
+impl<'a> Objective<'a> {
+    pub fn new(world: &'a World, baseline: &'a SimResult, config: &'a PlannerConfig) -> Self {
+        let end = world.t(world.hours);
+        let trace = baseline.trace.as_ref();
+        let mut expiring = Vec::new();
+        let mut best_recoverable = Vec::new();
+        let mut grant_value = Vec::new();
+        for g in &world.grants {
+            expiring.push(g.grant.expires_at.is_some_and(|e| e <= end));
+            let acct = &world.accounts[g.account_index];
+            grant_value.push(
+                clear_targets(acct, &g.grant)
+                    .iter()
+                    .filter_map(|(l, sel)| match sel {
+                        WindowSel::Five => acct.lanes[*l].five.as_ref(),
+                        WindowSel::Week => acct.lanes[*l].week.as_ref(),
+                    })
+                    .map(|w| w.cap_usd)
+                    .sum(),
+            );
+            let mut best: f64 = 0.0;
+            if let Some(tr) = trace {
+                let series = baseline.providers.get(&acct.provider);
+                for (h, state) in tr.iter().enumerate() {
+                    if let Some(rec) = usable_recoverable(world, g, &state[g.account_index], h) {
+                        best = best.max(harvestable(rec, series, h));
+                    }
+                }
+            }
+            best_recoverable.push(best);
+        }
+        Self {
+            world,
+            baseline,
+            config,
+            expiring,
+            best_recoverable,
+            grant_value,
+        }
+    }
+
+    /// Value of `hours` of recovered working time. With a paid fallback the
+    /// work never stops, so the spill cost alone is what a reset saves.
+    pub fn hours_value(&self, hours: f64) -> f64 {
+        if self.world.api_fallback_available {
+            0.0
+        } else {
+            hours * self.config.value_per_hour_usd
+        }
+    }
+
+    fn option_cost(&self, gi: usize) -> f64 {
+        OPTION_FRACTION * self.grant_value[gi]
+            / self.world.grants[gi].grant.resets_left.max(1) as f64
+    }
+
+    pub fn evaluate(&self, schedule: &Schedule) -> (ValueBreakdown, SimResult) {
+        let sim = self.world.simulate(schedule, false);
+        let v = self.score(&sim);
+        (v, sim)
+    }
+
+    pub fn score(&self, sim: &SimResult) -> ValueBreakdown {
+        let avoided = self.baseline.api_fallback_usd - sim.api_fallback_usd;
+        let hours = self.baseline.dry_hours as f64 - sim.dry_hours as f64;
+        let forfeited = sim
+            .events
+            .iter()
+            .filter(|e| e.applied)
+            .map(|e| e.forfeited_usd)
+            .sum::<f64>();
+        let mut opp = 0.0;
+        for gi in 0..self.world.grants.len() {
+            let applied = sim.events.iter().find(|e| e.grant_index == gi && e.applied);
+            opp += match (applied, self.expiring[gi]) {
+                (Some(e), true) => {
+                    HARVEST_WEIGHT * (self.best_recoverable[gi] - e.recovered_usd).max(0.0)
+                }
+                (Some(e), false) => self
+                    .option_cost(gi)
+                    .max(NONEXPIRING_WASTE_WEIGHT * (self.grant_value[gi] - e.usable_usd).max(0.0)),
+                (None, true) => HARVEST_WEIGHT * self.best_recoverable[gi],
+                (None, false) => 0.0,
+            };
+        }
+        let hours_value = self.hours_value(hours);
+        ValueBreakdown {
+            avoided_api_fallback_usd: avoided,
+            recovered_working_hours: hours,
+            recovered_hours_value_usd: hours_value,
+            forfeited_natural_refill_usd: forfeited,
+            unused_grant_opportunity_cost: opp,
+            net_value_usd: avoided + hours_value - forfeited - opp,
+        }
+    }
+}
+
+/// Recovered capacity that forecast demand can actually use: capped at the
+/// provider's demand over the following week.
+fn harvestable(rec: f64, series: Option<&crate::simulator::ProviderSeries>, h: usize) -> f64 {
+    let demand: f64 = series
+        .map(|s| {
+            s.demand_usd
+                .iter()
+                .skip(h)
+                .take(HARVEST_DEMAND_WINDOW_HOURS)
+                .sum()
+        })
+        .unwrap_or(0.0);
+    rec.min(demand)
+}
+
+/// Recoverable USD if grant `g` could be redeemed at hour `h` in `state`.
+fn usable_recoverable(
+    world: &World,
+    g: &crate::simulator::SimGrant,
+    state: &crate::simulator::SimAccount,
+    h: usize,
+) -> Option<f64> {
+    let t = world.t(h);
+    if !state.active || !g.grant.redeemable_at(t) || (h == 0 && !g.grant.usable_now) {
+        return None;
+    }
+    let (rec, at_limit) = recoverable(state, &g.grant);
+    if g.grant.requires_limit && !at_limit {
+        return None;
+    }
+    Some(rec)
+}
+
+/// Candidate redemption hours for grant slot `gi` from a traced simulation
+/// (the do-nothing baseline, or a partial schedule's own simulation).
+pub fn candidate_hours(
+    world: &World,
+    baseline: &SimResult,
+    obj: &Objective<'_>,
+    gi: usize,
+    config: &PlannerConfig,
+) -> Vec<usize> {
+    let Some(trace) = baseline.trace.as_ref() else {
+        return Vec::new();
+    };
+    let g = &world.grants[gi];
+    let provider = world.accounts[g.account_index].provider;
+    let series = baseline.providers.get(&provider);
+    let min_harvest = MIN_GAIN_USD.max(0.02 * obj.grant_value[gi]);
+    let mut rescue = Vec::new();
+    let mut harvest: Vec<(usize, f64)> = Vec::new();
+    let mut prev = false;
+    for (h, state) in trace.iter().enumerate() {
+        let acct = &state[g.account_index];
+        let Some(rec) = usable_recoverable(world, g, acct, h) else {
+            prev = false;
+            continue;
+        };
+        if rec < MIN_GAIN_USD {
+            prev = false;
+            continue;
+        }
+        let targets = clear_targets(acct, &g.grant);
+        let frac = |sel: WindowSel| {
+            targets
+                .iter()
+                .filter(|(_, s)| *s == sel)
+                .filter_map(|(l, s)| match s {
+                    WindowSel::Five => acct.lanes[*l].five.as_ref(),
+                    WindowSel::Week => acct.lanes[*l].week.as_ref(),
+                })
+                .map(|w| w.used_frac())
+                .fold(0.0f64, f64::max)
+        };
+        let week_dry = frac(WindowSel::Week) >= DRY_FRAC;
+        let five_dry = frac(WindowSel::Five) >= DRY_FRAC;
+        // 5h blips only count when they spill more onto paid API than tolerated:
+        // the spill over the next day is compared with the per-day threshold.
+        let dip_spill: f64 = series
+            .map(|s| {
+                s.spill_usd
+                    .iter()
+                    .skip(h)
+                    .take(DIP_SPILL_WINDOW_HOURS)
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        let rescue_now = week_dry || (five_dry && dip_spill > config.fallback_threshold_usd);
+        if rescue_now && !prev && rescue.len() < MAX_RESCUE_CANDIDATES {
+            rescue.push(h);
+        }
+        prev = rescue_now;
+        if obj.expiring[gi] {
+            let useful = harvestable(rec, series, h);
+            if useful >= min_harvest {
+                harvest.push((h, useful));
+            }
+        }
+    }
+    // Highest usable recovery first; ties go to the LATER hour (closest to
+    // expiry), so an idle grant is never harvested days early.
+    harvest.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.0.cmp(&a.0))
+    });
+    let mut out: BTreeSet<usize> = rescue.into_iter().collect();
+    out.extend(
+        harvest
+            .into_iter()
+            .take(MAX_HARVEST_CANDIDATES)
+            .map(|(h, _)| h),
+    );
+    out.into_iter().collect()
+}
+
+#[derive(Debug, Clone)]
+struct Node {
+    schedule: Schedule,
+    value: ValueBreakdown,
+}
+
+fn scheduled_count(s: &Schedule) -> usize {
+    s.iter().filter(|x| x.is_some()).count()
+}
+
+/// Index of the previous slot of the same grant, if `gi` is a later use.
+fn prev_slot(world: &World, gi: usize) -> Option<usize> {
+    (world.grants[gi].slot > 0 && gi > 0).then(|| gi - 1)
+}
+
+/// Clear slot `gi` and every later slot of the same grant.
+fn clear_from(world: &World, s: &mut Schedule, gi: usize) {
+    let id = &world.grants[gi].grant.id;
+    let mut i = gi;
+    while i < s.len()
+        && world.grants[i].grant.id == *id
+        && world.grants[i].slot >= world.grants[gi].slot
+    {
+        s[i] = None;
+        i += 1;
+    }
+}
+
+/// Bounded beam search over the `searchable` slots, starting from `initial`
+/// (other slots stay as in `initial`). Candidate hours for each slot are the
+/// static `candidates` plus those found in the partial schedule's own
+/// simulation (chaining). Returns the best schedule and its value.
+pub fn beam_search(
+    world: &World,
+    obj: &Objective<'_>,
+    candidates: &[Vec<usize>],
+    searchable: &[bool],
+    width: usize,
+    initial: Option<Schedule>,
+    config: &PlannerConfig,
+) -> (Schedule, ValueBreakdown) {
+    let width = width.max(1);
+    let start = initial.unwrap_or_else(|| world.empty_schedule());
+    let (v0, _) = obj.evaluate(&start);
+    let mut beam = vec![Node {
+        schedule: start,
+        value: v0,
+    }];
+    let mut order: Vec<usize> = (0..world.grants.len())
+        .filter(|gi| searchable[*gi])
+        .collect();
+    order.sort_by_key(|gi| {
+        (
+            world.grants[*gi]
+                .grant
+                .expires_at
+                .unwrap_or(DateTime::<Utc>::MAX_UTC),
+            *gi,
+        )
+    });
+    for gi in order.iter().copied() {
+        let mut next: Vec<Node> = Vec::with_capacity(beam.len() * (candidates[gi].len() + 2));
+        for node in &beam {
+            next.push(node.clone());
+            let min_hour = match prev_slot(world, gi) {
+                Some(p) => match node.schedule[p] {
+                    Some(h) => h + 1,
+                    // A later use needs the earlier one scheduled first.
+                    None => continue,
+                },
+                None => 0,
+            };
+            let sim = world.simulate(&node.schedule, true);
+            let mut hours: BTreeSet<usize> = candidates[gi].iter().copied().collect();
+            hours.extend(candidate_hours(world, &sim, obj, gi, config));
+            for h in hours.into_iter().filter(|h| *h >= min_hour) {
+                let mut s = node.schedule.clone();
+                s[gi] = Some(h);
+                let (v, _) = obj.evaluate(&s);
+                next.push(Node {
+                    schedule: s,
+                    value: v,
+                });
+            }
+        }
+        next.sort_by(|a, b| {
+            b.value
+                .net_value_usd
+                .partial_cmp(&a.value.net_value_usd)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(scheduled_count(&a.schedule).cmp(&scheduled_count(&b.schedule)))
+                .then(a.schedule.cmp(&b.schedule))
+        });
+        next.dedup_by(|a, b| a.schedule == b.schedule);
+        next.truncate(width);
+        beam = next;
+    }
+    let mut best = beam.swap_remove(0);
+    // Never keep a searched redemption that adds (almost) nothing. Dropping a
+    // use also drops the grant's later uses.
+    loop {
+        let mut changed = false;
+        for gi in 0..best.schedule.len() {
+            if best.schedule[gi].is_none() || !searchable[gi] {
+                continue;
+            }
+            let mut s = best.schedule.clone();
+            clear_from(world, &mut s, gi);
+            let (v, _) = obj.evaluate(&s);
+            if best.value.net_value_usd - v.net_value_usd < MIN_GAIN_USD {
+                best = Node {
+                    schedule: s,
+                    value: v,
+                };
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (best.schedule, best.value)
+}
+
+/// Calibrate, forecast demand and build the simulation world for `input`.
+pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
+    let now = input.now;
+    let mut samples = input.calibration_samples.clone();
+    for a in &input.accounts {
+        if let Some(q) = input.quotas.iter().find(|q| q.account_id == a.id) {
+            for s in derive_samples(a, q, &input.usage, now) {
+                // The same observation passed in as history must not count twice.
+                let dup = samples.iter().any(|x| {
+                    x.account_id == s.account_id
+                        && x.kind == s.kind
+                        && (x.utilization_frac - s.utilization_frac).abs() < 0.01
+                });
+                if !dup {
+                    samples.push(s);
+                }
+            }
+        }
+    }
+    let calibration = Calibration::from_samples(&samples);
+    let demand = DemandProfile::build(
+        now,
+        &input.usage,
+        &input.accounts,
+        &input.quotas,
+        input.config.horizon_days,
+    );
+    let hours = demand.horizon_hours.max(1) as usize;
+    let accounts = build_accounts(&input.accounts, &input.quotas, &calibration, now);
+    let grants = attach_grants(&accounts, &input.grants);
+    let world = World {
+        start: now,
+        hours,
+        accounts,
+        grants,
+        demand,
+        api_fallback_available: input.api_fallback_available,
+        dry_spill_threshold_usd: input.config.fallback_threshold_usd.max(0.0),
+    };
+    (world, calibration)
+}
+
+/// What-if scoring: value of redeeming the given `(grant_id, hour offset)` pairs.
+pub fn evaluate_schedule(input: &PlannerInput, redemptions: &[(&str, usize)]) -> ValueBreakdown {
+    let (world, _) = build_world(input);
+    let baseline = world.simulate(&world.empty_schedule(), true);
+    let obj = Objective::new(&world, &baseline, &input.config);
+    let mut s = world.empty_schedule();
+    for (id, h) in redemptions {
+        if let Some(gi) = world.grants.iter().position(|g| g.grant.id == *id) {
+            s[gi] = Some((*h).min(world.hours.saturating_sub(1)));
+        }
+    }
+    obj.evaluate(&s).0
+}
+
+/// Run the full planner.
+pub fn plan(input: &PlannerInput) -> ResetPlan {
+    let now = input.now;
+    let (world, calibration) = build_world(input);
+    let hours = world.hours;
+    let baseline = world.simulate(&world.empty_schedule(), true);
+    let obj = Objective::new(&world, &baseline, &input.config);
+    // 4. search
+    let modes: Vec<EffectiveConsume> = world
+        .grants
+        .iter()
+        .map(|g| input.policy.effective(g.grant.provider, &g.grant.id))
+        .collect();
+    let candidates: Vec<Vec<usize>> = (0..world.grants.len())
+        .map(|gi| candidate_hours(&world, &baseline, &obj, gi, &input.config))
+        .collect();
+    // Auto grants first, then suggestions on top of the fixed auto schedule:
+    // a suggest-only grant can never crowd out one that will really be spent.
+    let auto: Vec<bool> = modes.iter().map(|m| *m == EffectiveConsume::Auto).collect();
+    let suggest: Vec<bool> = modes
+        .iter()
+        .map(|m| *m == EffectiveConsume::SuggestOnly)
+        .collect();
+    let (auto_best, _) = beam_search(
+        &world,
+        &obj,
+        &candidates,
+        &auto,
+        input.config.beam_width,
+        None,
+        &input.config,
+    );
+    let (best, value) = beam_search(
+        &world,
+        &obj,
+        &candidates,
+        &suggest,
+        input.config.beam_width,
+        Some(auto_best),
+        &input.config,
+    );
+    let (_, best_sim) = obj.evaluate(&best);
+
+    // 5. outputs
+    let recommendations = recommendations(
+        input,
+        &world,
+        &obj,
+        &baseline,
+        &best,
+        &best_sim,
+        &candidates,
+    );
+    let routing_hints = routing_hints(input, &world, &baseline, &best, &modes);
+    let runway = runway(&world, &baseline, &best_sim, input);
+    let forecast = forecast(&world, &baseline, &best_sim);
+    let mut calibration_out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for a in &input.accounts {
+        let key = tier_key(a.provider, &a.plan_tier);
+        if seen.insert(key.clone()) {
+            for kind in [WindowKind::FiveHour, WindowKind::SevenDay] {
+                calibration_out.push(calibration.capacity(&key, kind));
+            }
+        }
+    }
+    let summary = summary(
+        &runway,
+        &recommendations,
+        &value,
+        input.api_fallback_available,
+    );
+    ResetPlan {
+        generated_at: now,
+        horizon_hours: hours as i64,
+        recommendations,
+        routing_hints,
+        runway,
+        forecast,
+        value,
+        calibration: calibration_out,
+        summary,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recommendations(
+    input: &PlannerInput,
+    world: &World,
+    obj: &Objective<'_>,
+    baseline: &SimResult,
+    best: &Schedule,
+    best_sim: &SimResult,
+    candidates: &[Vec<usize>],
+) -> Vec<GrantRecommendation> {
+    let now = input.now;
+    let best_value = obj.score(best_sim);
+    let mut out = Vec::new();
+    for g in &input.grants {
+        let mode = input.policy.effective(g.provider, &g.id);
+        let mut rec = GrantRecommendation {
+            grant_id: g.id.clone(),
+            account_id: g.account_id.clone(),
+            provider: g.provider,
+            label: g.label.clone(),
+            action: RecommendationAction::Wait,
+            effective_mode: mode,
+            scheduled_at: None,
+            expires_at: g.expires_at,
+            hours_gained: 0.0,
+            api_usd_saved: 0.0,
+            forfeited_refill_usd: 0.0,
+            net_value_usd: 0.0,
+            trigger: RecommendationTrigger::None,
+            reason: String::new(),
+            later_uses: Vec::new(),
+        };
+        let Some(gi) = world.grants.iter().position(|sg| sg.grant.id == g.id) else {
+            rec.reason = format!(
+                "Account `{}` is not configured; this grant cannot be planned.",
+                g.account_id
+            );
+            out.push(rec);
+            continue;
+        };
+        let acct = &world.accounts[world.grants[gi].account_index];
+        if mode == EffectiveConsume::Hold {
+            rec.action = RecommendationAction::Hold;
+            rec.reason = "Held by your reset policy, so it will not be spent.".into();
+            out.push(rec);
+            continue;
+        }
+        if !acct.active {
+            rec.reason = "The account is disabled or needs sign-in, so this grant waits.".into();
+            out.push(rec);
+            continue;
+        }
+        let horizon_end = world.t(world.hours);
+        if let Some(why) = unavailable_reason(g, now, horizon_end) {
+            rec.reason = why;
+            out.push(rec);
+            continue;
+        }
+        match best[gi] {
+            Some(h) => {
+                let mut without = best.clone();
+                clear_from(world, &mut without, gi);
+                rec.later_uses = (gi + 1..world.grants.len())
+                    .take_while(|i| world.grants[*i].grant.id == g.id)
+                    .filter_map(|i| best[i].map(|h| world.t(h)))
+                    .collect();
+                let (v_without, _) = obj.evaluate(&without);
+                let event = best_sim.events.iter().find(|e| e.grant_index == gi);
+                let recovered = event.map(|e| e.recovered_usd).unwrap_or(0.0);
+                let forfeited = event.map(|e| e.forfeited_usd).unwrap_or(0.0);
+                let hours = best_value.recovered_working_hours - v_without.recovered_working_hours;
+                let saved =
+                    best_value.avoided_api_fallback_usd - v_without.avoided_api_fallback_usd;
+                let sim_gain = saved + obj.hours_value(hours);
+                let trigger = if sim_gain > MIN_GAIN_USD * 0.5 || !obj.expiring[gi] {
+                    RecommendationTrigger::ShortfallRescue
+                } else {
+                    RecommendationTrigger::ExpiryHarvest
+                };
+                let at = world.t(h);
+                rec.scheduled_at = Some(at);
+                rec.hours_gained = hours;
+                rec.api_usd_saved = saved;
+                rec.forfeited_refill_usd = forfeited;
+                rec.net_value_usd = best_value.net_value_usd - v_without.net_value_usd;
+                rec.trigger = trigger;
+                rec.action = match (h, trigger) {
+                    (0, RecommendationTrigger::ExpiryHarvest) => RecommendationAction::Harvest,
+                    (0, _) => RecommendationAction::SpendNow,
+                    _ => RecommendationAction::ScheduleAt(at),
+                };
+                let when = if h == 0 {
+                    "now".to_string()
+                } else {
+                    format!("at {}", fmt_t(at))
+                };
+                rec.reason = match trigger {
+                    RecommendationTrigger::ExpiryHarvest => format!(
+                        "Expires {} before capacity runs short; redeeming {when} harvests about ${recovered:.0} of capacity instead of letting it lapse.",
+                        g.expires_at.map(fmt_t).unwrap_or_else(|| "soon".into())
+                    ),
+                    _ => {
+                        let mut s = format!(
+                            "{} account `{}` runs out of weekly capacity; redeeming {when} recovers about ${recovered:.0}",
+                            provider_name(g.provider),
+                            g.account_id
+                        );
+                        if hours > 0.0 {
+                            s.push_str(&format!(", adds {} of runway", fmt_hours(hours)));
+                        }
+                        if saved > 0.0 {
+                            s.push_str(&format!(" and avoids ${saved:.2} of paid API"));
+                        }
+                        if forfeited > 0.0 {
+                            s.push_str(&format!(
+                                " (moves the weekly reset, giving up ~${forfeited:.0} of the natural refill)"
+                            ));
+                        }
+                        s.push('.');
+                        s
+                    }
+                };
+            }
+            None => {
+                rec.reason = wait_reason(input, world, obj, baseline, gi, &candidates[gi]);
+            }
+        }
+        if !rec.later_uses.is_empty() {
+            let when: Vec<String> = rec.later_uses.iter().map(|t| fmt_t(*t)).collect();
+            rec.reason.push_str(&format!(
+                " Its next use is planned for {}.",
+                when.join(", ")
+            ));
+        }
+        if mode == EffectiveConsume::SuggestOnly && rec.action != RecommendationAction::Wait {
+            rec.reason
+                .push_str(" Auto-consume is off for this grant, so it is only a suggestion.");
+        }
+        out.push(rec);
+    }
+    out
+}
+
+fn unavailable_reason(
+    g: &pill_router_core::grants::BankedGrant,
+    now: DateTime<Utc>,
+    horizon_end: DateTime<Utc>,
+) -> Option<String> {
+    if g.paused {
+        return Some("Paused by the provider.".into());
+    }
+    if g.resets_left == 0 {
+        return Some("No resets left on this grant.".into());
+    }
+    if let Some(r) = &g.unavailable_reason {
+        return Some(format!("Unavailable: {r}."));
+    }
+    if g.expires_at.is_some_and(|e| e <= now) {
+        return Some("Already expired.".into());
+    }
+    if let Some(s) = g.starts_at.filter(|s| *s >= horizon_end) {
+        return Some(format!("Not usable until {}.", fmt_t(s)));
+    }
+    None
+}
+
+fn wait_reason(
+    input: &PlannerInput,
+    world: &World,
+    obj: &Objective<'_>,
+    baseline: &SimResult,
+    gi: usize,
+    candidates: &[usize],
+) -> String {
+    let g = &world.grants[gi].grant;
+    let acct = &world.accounts[world.grants[gi].account_index];
+    let series = baseline.providers.get(&acct.provider);
+    if g.requires_limit && obj.best_recoverable[gi] <= 0.0 {
+        return "Needs the account at its limit first, and the forecast never gets it there."
+            .into();
+    }
+    if g.restarts_week && !candidates.is_empty() {
+        if let Some(reset) = acct.week_reset() {
+            let hours = (reset - input.now).num_minutes() as f64 / 60.0;
+            return format!(
+                "Redeeming now would restart the week and give up the natural refill due in {}; waiting is worth more.",
+                fmt_hours(hours.max(0.0))
+            );
+        }
+    }
+    match series.and_then(|s| s.first_dry()) {
+        Some(h) => format!(
+            "Capacity holds for {} and redeeming would not recover enough; keeping it in reserve.",
+            fmt_hours(h as f64)
+        ),
+        None => format!(
+            "{} covers forecast demand for the full {}-day horizon; keeping this grant in reserve.",
+            provider_name(acct.provider),
+            world.hours / 24
+        ),
+    }
+}
+
+fn routing_hints(
+    input: &PlannerInput,
+    world: &World,
+    baseline: &SimResult,
+    best: &Schedule,
+    modes: &[EffectiveConsume],
+) -> Vec<RoutingHint> {
+    let now = input.now;
+    let ttl = Duration::seconds((input.config.interval_secs as i64 * 2).max(3600));
+    let Some(state) = baseline.trace.as_ref().and_then(|t| t.first()) else {
+        return Vec::new();
+    };
+    let mut hints = Vec::new();
+    for (gi, sg) in world.grants.iter().enumerate() {
+        if modes[gi] == EffectiveConsume::Hold || sg.slot > 0 {
+            continue;
+        }
+        let g = &sg.grant;
+        let acct = &state[sg.account_index];
+        if !acct.active || g.paused || g.resets_left == 0 || g.unavailable_reason.is_some() {
+            continue;
+        }
+        if g.restarts_week && (g.redeemable_at(now) || g.redeemable_at(now + Duration::hours(24))) {
+            if let Some(reset) = acct.week_reset() {
+                let ahead = (reset - now).num_minutes() as f64 / (168.0 * 60.0);
+                if ahead > FRESH_RESET_AHEAD {
+                    hints.push(RoutingHint {
+                        account_id: acct.id.clone(),
+                        kind: RoutingHintKind::DrainForRestartCredit,
+                        weight: 1.0,
+                        expires_at: now + ttl,
+                        reason: format!(
+                            "`{}` just reset and holds a week-restart credit: draining it first means the credit is redeemed at its limit and buys back a full week.",
+                            acct.id
+                        ),
+                    });
+                }
+            }
+        }
+        if g.requires_limit {
+            let (_, at_limit) = recoverable(acct, g);
+            let expiring_soon = g
+                .expires_at
+                .is_some_and(|e| e > now && e - now <= Duration::hours(REACH_LIMIT_WINDOW_HOURS));
+            let planned_later = best[gi].is_some_and(|h| h > 0);
+            if !at_limit && (expiring_soon || planned_later) && g.expires_at.is_none_or(|e| e > now)
+            {
+                hints.push(RoutingHint {
+                    account_id: acct.id.clone(),
+                    kind: RoutingHintKind::ReachLimitForExpiringGrant,
+                    weight: 2.0,
+                    expires_at: now + ttl,
+                    reason: format!(
+                        "A grant on `{}` only redeems at the limit and expires {}; concentrating traffic there gets it eligible in time.",
+                        acct.id,
+                        g.expires_at.map(fmt_t).unwrap_or_else(|| "soon".into())
+                    ),
+                });
+            }
+        }
+    }
+    hints
+}
+
+fn runway(
+    world: &World,
+    baseline: &SimResult,
+    best: &SimResult,
+    input: &PlannerInput,
+) -> Vec<RunwaySummary> {
+    let horizon_days = world.hours as f64 / 24.0;
+    let mut out = Vec::new();
+    for (p, base) in &baseline.providers {
+        let with = best.providers.get(p).cloned().unwrap_or_default();
+        let b = base.first_dry();
+        let w = with.first_dry();
+        let days = |h: Option<usize>| h.map(|h| h as f64 / 24.0).unwrap_or(horizon_days);
+        let at = |h: Option<usize>| h.map(|h| world.t(h));
+        let hours_gained = base.dry_hours() as f64 - with.dry_hours() as f64;
+        let api_saved = if input.api_fallback_available {
+            base.spill_total() - with.spill_total()
+        } else {
+            0.0
+        };
+        let name = provider_name(*p);
+        let total_demand: f64 = base.demand_usd.iter().sum();
+        let reason = if total_demand <= 0.0 {
+            format!("{name}: no recent demand recorded.")
+        } else {
+            match (b, w) {
+                (None, _) => format!(
+                    "{name} covers forecast demand for the full {horizon_days:.0}-day horizon."
+                ),
+                (Some(bh), Some(wh)) if wh > bh => format!(
+                    "{name} runs dry in {:.1} days ({}); smart resets push that to {:.1} days.",
+                    bh as f64 / 24.0,
+                    fmt_t(world.t(bh)),
+                    wh as f64 / 24.0
+                ),
+                (Some(bh), None) => format!(
+                    "{name} runs dry in {:.1} days ({}); smart resets cover the full {horizon_days:.0}-day horizon.",
+                    bh as f64 / 24.0,
+                    fmt_t(world.t(bh))
+                ),
+                (Some(bh), _) => format!(
+                    "{name} runs dry in {:.1} days ({}).",
+                    bh as f64 / 24.0,
+                    fmt_t(world.t(bh))
+                ),
+            }
+        };
+        out.push(RunwaySummary {
+            provider: *p,
+            days_runway: days(b),
+            runs_dry_at: at(b),
+            days_runway_with_resets: days(w),
+            runs_dry_at_with_resets: at(w),
+            hours_gained,
+            api_usd_saved: api_saved,
+            reason,
+        });
+    }
+    out
+}
+
+fn forecast(world: &World, baseline: &SimResult, best: &SimResult) -> Forecast {
+    let mut points = Vec::new();
+    for (p, base) in &baseline.providers {
+        let with = best.providers.get(p);
+        for h in 0..world.hours {
+            points.push(ForecastPoint {
+                t: world.t(h),
+                provider: *p,
+                remaining_pct_without: base.remaining_pct.get(h).copied().unwrap_or(0.0),
+                remaining_pct_with: with
+                    .and_then(|s| s.remaining_pct.get(h))
+                    .copied()
+                    .unwrap_or(0.0),
+                api_spill_usd_without: base.spill_usd.get(h).copied().unwrap_or(0.0),
+                api_spill_usd_with: with
+                    .and_then(|s| s.spill_usd.get(h))
+                    .copied()
+                    .unwrap_or(0.0),
+            });
+        }
+    }
+    Forecast { points }
+}
+
+fn summary(
+    runway: &[RunwaySummary],
+    recs: &[GrantRecommendation],
+    value: &ValueBreakdown,
+    api: bool,
+) -> String {
+    let mut parts: Vec<String> = runway
+        .iter()
+        .map(|r| {
+            format!(
+                "{:.1} days {}",
+                r.days_runway_with_resets,
+                provider_name(r.provider)
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        parts.push("No subscription accounts".into());
+    }
+    let mut s = parts.join(" · ");
+    let now = recs
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.action,
+                RecommendationAction::SpendNow | RecommendationAction::Harvest
+            )
+        })
+        .count();
+    let later = recs
+        .iter()
+        .filter(|r| matches!(r.action, RecommendationAction::ScheduleAt(_)))
+        .count();
+    if now + later == 0 {
+        s.push_str(". No resets needed right now.");
+    } else {
+        s.push_str(&format!(". {now} reset(s) to spend now, {later} scheduled"));
+        let saved = value.avoided_api_fallback_usd.max(0.0);
+        let hours = value.recovered_working_hours.max(0.0);
+        if api && saved > 0.0 {
+            s.push_str(&format!(", saving ${saved:.2} of paid API"));
+        }
+        if hours > 0.0 {
+            s.push_str(&format!(" and {} of runway", fmt_hours(hours)));
+        }
+        s.push('.');
+    }
+    s
+}
+
+/// Convenience used by schedulers: is the plan's recommendation due and auto-spendable?
+pub fn auto_due(rec: &GrantRecommendation, now: DateTime<Utc>) -> bool {
+    rec.effective_mode == EffectiveConsume::Auto && rec.due_at(now)
+}
+
+/// Effective mode shortcut re-exported for callers holding only a policy.
+pub fn effective_mode(
+    policy: &ResetPolicyConfig,
+    provider: SubscriptionProvider,
+    grant_id: &str,
+) -> EffectiveConsume {
+    policy.effective(provider, grant_id)
+}

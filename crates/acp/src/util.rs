@@ -1,0 +1,128 @@
+//! Small shared helpers: lenient time parsing and private file/dir creation.
+
+use chrono::{DateTime, TimeZone, Utc};
+use serde_json::Value;
+use std::path::Path;
+
+/// Parse a timestamp from RFC 3339 text, unix seconds or unix milliseconds.
+pub fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
+    match v {
+        Value::String(s) => parse_time_str(s),
+        Value::Number(n) => {
+            let f = n.as_f64()?;
+            unix_to_time(f)
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_time_str(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(d) = DateTime::parse_from_rfc3339(s) {
+        return Some(d.with_timezone(&Utc));
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        return unix_to_time(f);
+    }
+    None
+}
+
+fn unix_to_time(f: f64) -> Option<DateTime<Utc>> {
+    if !f.is_finite() || f <= 0.0 {
+        return None;
+    }
+    // Values beyond year ~2286 in seconds are milliseconds.
+    let secs = if f > 10_000_000_000.0 { f / 1000.0 } else { f };
+    Utc.timestamp_opt(secs as i64, 0).single()
+}
+
+/// Read a number field that may be a JSON number or numeric string.
+pub fn num(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().trim_end_matches('%').parse().ok(),
+        _ => None,
+    }
+}
+
+/// First present key among `keys`.
+pub fn first<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).filter(|v| !v.is_null()))
+}
+
+/// Create `dir` (and parents) with owner-only permissions on the leaf.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `path` with owner-only (0600) permissions, atomically.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    let tmp = path.with_extension("tmp-write");
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn times() {
+        let a = parse_time(&json!("2030-01-01T00:00:00Z")).unwrap();
+        let b = parse_time(&json!(1_893_456_000)).unwrap();
+        let c = parse_time(&json!(1_893_456_000_000u64)).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert!(parse_time(&json!(null)).is_none());
+        assert_eq!(num(Some(&json!("42%"))), Some(42.0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a/b/c.json");
+        write_private_file(&p, b"{}").unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(p.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+}

@@ -1,0 +1,83 @@
+# pill-router example configuration.
+# Copy to `pill-router.toml` (git-ignored) or pass `--config <path>`.
+# The file is hot-reloaded on change or SIGHUP; invalid edits are rejected
+# and the previous config stays live.
+
+[server]
+bind = "127.0.0.1:8317"
+data_dir = "data"
+# public_url = "https://router.example.com"   # used for OAuth callbacks and Secure cookies
+drain_timeout_secs = 30
+# allowed_hosts = ["router.lan:8317"]        # extra Host names served (DNS-rebinding protection)
+# max_body_bytes = 67108864                  # /v1/* request body limit (64 MiB)
+# allow_insecure_remote = false              # never expose /acp on a non-loopback bind without API keys
+
+# Three independent auth gates: each `none` or enabled.
+[auth]
+api = "none"          # or "api_keys"  (data plane: /v1/*, /acp*)
+portal = "none"       # or "password"  (web portal + /api/*)
+mcp = "none"          # or "bearer_tokens" (/mcp)
+mcp_accept_api_keys = false
+# mcp_open_admin = false  # with portal = "password" and mcp = "none", open MCP is read-only unless true
+
+[vault]
+use_keychain = false  # macOS Keychain for the master key (else PILL_ROUTER_MASTER_KEY or data/private/master.key)
+
+# ACP sessions run in a fresh scratch dir outside data_dir unless allow_client_cwd is on.
+[acp]
+allow_client_cwd = false
+# scratch_dir = "/var/tmp/pill-router-sessions"
+prompt_timeout_secs = 600
+
+[affinity]
+short_lock_wait_ms = 8000
+session_ttl_secs = 3600
+
+[planner]
+horizon_days = 14
+beam_width = 24
+value_per_hour_usd = 5.0
+fallback_threshold_usd = 1.0
+interval_secs = 300
+
+# Banked-reset auto-consume is ON by default.
+[reset_policy]
+auto_consume_enabled = true
+# per_provider = { codex = "suggest_only" }
+# per_grant = { "some-grant-id" = "hold" }
+
+[[accounts]]
+id = "claude-main"
+provider = "claude_code"
+label = "Main"
+plan_tier = "max_20x"
+
+[[accounts]]
+id = "codex-main"
+provider = "codex"
+plan_tier = "plus"
+
+[[api_providers]]
+id = "anthropic-api"
+name = "Anthropic API"
+dialect = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+# api_keys = ["..."]   # imported into the encrypted vault at startup; never written back
+monthly_cap_usd = 100.0
+[api_providers.pricing]
+input_per_mtok = 5.0
+output_per_mtok = 25.0
+cache_read_per_mtok = 0.5
+cache_write_per_mtok = 6.25
+
+[[models]]
+model = "claude-opus-5-5"
+aliases = ["opus"]
+
+[[models.tiers]]
+strategy = "soonest_7d_reset"
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models.tiers]]
+strategy = "strict_priority"
+target = { kind = "api_provider_pool", providers = ["anthropic-api"] }

@@ -1,0 +1,457 @@
+//! Wire dialects: request parsing/serialization, upstream stream decoders,
+//! client stream writers and non-stream assemblers.
+
+pub mod anthropic;
+pub mod gemini;
+pub mod openai_chat;
+pub mod openai_responses;
+
+use bytes::Bytes;
+use pill_router_core::ApiDialect;
+use serde_json::{Value, json};
+
+use crate::canonical::{CanonicalRequest, StreamEvent, Usage};
+use crate::sse::SseFrame;
+
+/// Decodes upstream SSE frames into neutral events.
+pub trait Decoder: Send {
+    fn frame(&mut self, frame: &SseFrame) -> Vec<StreamEvent>;
+}
+
+/// Encodes neutral events into a client-dialect SSE stream.
+pub trait Writer: Send {
+    fn write(&mut self, ev: &StreamEvent) -> Vec<Bytes>;
+    fn finish(&mut self) -> Vec<Bytes>;
+}
+
+pub fn decoder_for(dialect: ApiDialect) -> Box<dyn Decoder> {
+    match dialect {
+        ApiDialect::AnthropicMessages => Box::new(anthropic::AnthropicDecoder::default()),
+        ApiDialect::OpenaiChat => Box::new(openai_chat::ChatDecoder::default()),
+        ApiDialect::OpenaiResponses => Box::new(openai_responses::ResponsesDecoder::default()),
+        ApiDialect::GeminiNative => Box::new(gemini::GeminiDecoder::default()),
+    }
+}
+
+/// Decode a complete (non-stream) JSON body.
+pub fn decode_json(dialect: ApiDialect, body: &Value) -> Vec<StreamEvent> {
+    match dialect {
+        ApiDialect::AnthropicMessages => anthropic::decode_json(body),
+        ApiDialect::OpenaiChat => openai_chat::decode_json(body),
+        ApiDialect::OpenaiResponses => openai_responses::decode_json(body),
+        ApiDialect::GeminiNative => gemini::decode_json(body),
+    }
+}
+
+/// Writer for a client dialect (Gemini is never a client dialect here; it falls back to chat).
+pub fn writer_for(client: ApiDialect, model: &str) -> Box<dyn Writer> {
+    match client {
+        ApiDialect::AnthropicMessages => Box::new(anthropic::AnthropicWriter::new(model)),
+        ApiDialect::OpenaiResponses => Box::new(openai_responses::ResponsesWriter::new(model)),
+        ApiDialect::OpenaiChat | ApiDialect::GeminiNative => {
+            Box::new(openai_chat::ChatWriter::new(model))
+        }
+    }
+}
+
+/// Writer for a client dialect that forwards reasoning signatures only when the
+/// producing model family matches the client's own family (foreign signatures
+/// are stripped; the router keeps them server-side and re-injects them for the
+/// right family).
+pub fn writer_for_producer(
+    client: ApiDialect,
+    model: &str,
+    producer: pill_router_core::ModelFamily,
+) -> Box<dyn Writer> {
+    match client {
+        ApiDialect::AnthropicMessages => {
+            Box::new(anthropic::AnthropicWriter::for_producer(model, producer))
+        }
+        ApiDialect::OpenaiResponses => Box::new(openai_responses::ResponsesWriter::for_producer(
+            model, producer,
+        )),
+        ApiDialect::OpenaiChat | ApiDialect::GeminiNative => {
+            Box::new(openai_chat::ChatWriter::new(model))
+        }
+    }
+}
+
+/// Whether signatures produced by `producer` may be shown to a `client`-dialect client.
+pub fn client_keeps_signatures(
+    client: ApiDialect,
+    producer: pill_router_core::ModelFamily,
+) -> bool {
+    crate::thinking::dialect_family(client).compatible_with(&producer)
+}
+
+/// Parse a client request body.
+pub fn parse_request(client: ApiDialect, body: &Value) -> Result<CanonicalRequest, String> {
+    let mut req = match client {
+        ApiDialect::AnthropicMessages => anthropic::parse_request(body)?,
+        ApiDialect::OpenaiChat => openai_chat::parse_request(body)?,
+        ApiDialect::OpenaiResponses => openai_responses::parse_request(body)?,
+        ApiDialect::GeminiNative => return Err("gemini_native is not a client dialect".into()),
+    };
+    req.origin = Some(client);
+    Ok(req)
+}
+
+/// Serialize a request for an upstream dialect with the given upstream model id.
+pub fn build_request(upstream: ApiDialect, req: &CanonicalRequest, upstream_model: &str) -> Value {
+    let mut v = match upstream {
+        ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model),
+        ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model),
+        ApiDialect::OpenaiResponses => openai_responses::build_request(req, upstream_model),
+        ApiDialect::GeminiNative => gemini::build_request(req),
+    };
+    // Unknown fields only travel back to the dialect they came from.
+    if req.origin == Some(upstream) {
+        if let Some(obj) = v.as_object_mut() {
+            for (k, val) in &req.extra {
+                obj.entry(k.clone()).or_insert_with(|| val.clone());
+            }
+        }
+    }
+    v
+}
+
+/// Assemble a non-stream client response.
+pub fn assemble(client: ApiDialect, model: &str, events: &[StreamEvent]) -> Value {
+    assemble_parts(client, model, &Assembled::from_events(events))
+}
+
+/// Assemble, stripping signatures the client must not see (see [`writer_for_producer`]).
+pub fn assemble_for_producer(
+    client: ApiDialect,
+    model: &str,
+    events: &[StreamEvent],
+    producer: pill_router_core::ModelFamily,
+) -> Value {
+    assemble_parts(
+        client,
+        model,
+        &assembled_for_producer(client, events, producer),
+    )
+}
+
+/// Reduce events, dropping signatures `client` must not receive.
+pub fn assembled_for_producer(
+    client: ApiDialect,
+    events: &[StreamEvent],
+    producer: pill_router_core::ModelFamily,
+) -> Assembled {
+    let keep = client_keeps_signatures(client, producer);
+    let mut a = Assembled::default();
+    for ev in events {
+        if keep || !matches!(ev, StreamEvent::SignatureDelta { .. }) {
+            a.push(ev);
+        }
+    }
+    a
+}
+
+/// Render an already-reduced response for `client`.
+pub fn assemble_parts(client: ApiDialect, model: &str, a: &Assembled) -> Value {
+    match client {
+        ApiDialect::AnthropicMessages => anthropic::assemble(a, model),
+        ApiDialect::OpenaiResponses => openai_responses::assemble(a, model),
+        ApiDialect::OpenaiChat | ApiDialect::GeminiNative => openai_chat::assemble(a, model),
+    }
+}
+
+/// Client-dialect error body.
+pub fn error_body(client: ApiDialect, kind: &str, message: &str) -> Value {
+    match client {
+        ApiDialect::AnthropicMessages => {
+            json!({"type": "error", "error": {"type": kind, "message": message}})
+        }
+        _ => json!({"error": {"message": message, "type": kind, "code": kind}}),
+    }
+}
+
+/// One assembled output part.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutPart {
+    Text(String),
+    Thinking {
+        text: String,
+        signature: Option<String>,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+    Image {
+        media_type: String,
+        data: String,
+    },
+}
+
+/// Reduction of a full event sequence.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Assembled {
+    pub id: Option<String>,
+    pub model: Option<String>,
+    pub parts: Vec<OutPart>,
+    pub usage: Usage,
+    pub stop: Option<String>,
+    pub error: Option<(crate::canonical::ErrorKind, String)>,
+}
+
+impl Assembled {
+    pub fn from_events(events: &[StreamEvent]) -> Self {
+        let mut a = Assembled::default();
+        for ev in events {
+            a.push(ev);
+        }
+        a
+    }
+
+    pub fn push(&mut self, ev: &StreamEvent) {
+        match ev {
+            StreamEvent::MessageStart { id, model } => {
+                if self.id.is_none() {
+                    self.id = id.clone();
+                }
+                if self.model.is_none() {
+                    self.model = model.clone();
+                }
+            }
+            StreamEvent::TextDelta { text } => match self.parts.last_mut() {
+                Some(OutPart::Text(t)) => t.push_str(text),
+                _ => self.parts.push(OutPart::Text(text.clone())),
+            },
+            StreamEvent::ThinkingDelta { text } => match self.parts.last_mut() {
+                Some(OutPart::Thinking {
+                    text: t,
+                    signature: None,
+                }) => t.push_str(text),
+                _ => self.parts.push(OutPart::Thinking {
+                    text: text.clone(),
+                    signature: None,
+                }),
+            },
+            StreamEvent::SignatureDelta { signature } => {
+                let slot = self.parts.iter_mut().rev().find_map(|p| match p {
+                    OutPart::Thinking {
+                        signature: s @ None,
+                        ..
+                    } => Some(s),
+                    _ => None,
+                });
+                match slot {
+                    Some(s) => *s = Some(signature.clone()),
+                    None => self.parts.push(OutPart::Thinking {
+                        text: String::new(),
+                        signature: Some(signature.clone()),
+                    }),
+                }
+            }
+            StreamEvent::ToolCallStart { id, name } => self.parts.push(OutPart::ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments: String::new(),
+            }),
+            StreamEvent::ToolCallDelta { id, arguments } => {
+                if let Some(OutPart::ToolCall { arguments: a, .. }) = self
+                    .parts
+                    .iter_mut()
+                    .rev()
+                    .find(|p| matches!(p, OutPart::ToolCall { id: i, .. } if i == id))
+                {
+                    a.push_str(arguments);
+                }
+            }
+            StreamEvent::ImageOutput { media_type, data } => self.parts.push(OutPart::Image {
+                media_type: media_type.clone(),
+                data: data.clone(),
+            }),
+            StreamEvent::Usage { usage } => self.usage.merge(usage),
+            StreamEvent::Stop { reason } => self.stop = Some(reason.clone()),
+            StreamEvent::Error { kind, message } => self.error = Some((*kind, message.clone())),
+        }
+    }
+
+    pub fn has_tool_calls(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, OutPart::ToolCall { .. }))
+    }
+
+    pub fn has_output(&self) -> bool {
+        self.parts.iter().any(|p| match p {
+            OutPart::Text(t) => !t.is_empty(),
+            OutPart::Thinking { text, .. } => !text.is_empty(),
+            _ => true,
+        })
+    }
+}
+
+/// Canonical stop reasons: `end_turn`, `tool_use`, `max_tokens`, `stop_sequence`, `refusal`.
+pub fn norm_stop(reason: &str) -> String {
+    match reason {
+        "stop" | "STOP" | "end_turn" | "completed" => "end_turn",
+        "length" | "max_tokens" | "MAX_TOKENS" | "max_output_tokens" => "max_tokens",
+        "tool_calls" | "function_call" | "tool_use" => "tool_use",
+        "stop_sequence" => "stop_sequence",
+        "content_filter" | "SAFETY" | "refusal" => "refusal",
+        other => other,
+    }
+    .to_string()
+}
+
+pub(crate) fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
+}
+
+pub(crate) fn now_unix() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Text content of a tool result value (string or array of text blocks).
+pub(crate) fn flatten_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|i| {
+                i.get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| i.as_str().map(str::to_string))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Normalize a thinking config into `{effort?, budget_tokens?}`.
+pub(crate) fn effort_to_budget(effort: &str) -> u64 {
+    match effort {
+        "minimal" => 512,
+        "low" => 2048,
+        "high" => 16_000,
+        "xhigh" | "max" => 32_000,
+        _ => 6_000,
+    }
+}
+
+pub(crate) fn budget_to_effort(budget: u64) -> &'static str {
+    match budget {
+        0..=1024 => "minimal",
+        1025..=4096 => "low",
+        4097..=12_000 => "medium",
+        _ => "high",
+    }
+}
+
+pub(crate) fn thinking_effort(t: &Value) -> Option<String> {
+    if let Some(e) = t.get("effort").and_then(Value::as_str) {
+        return Some(e.to_string());
+    }
+    t.get("budget_tokens")
+        .and_then(Value::as_u64)
+        .map(|b| budget_to_effort(b).to_string())
+}
+
+pub(crate) fn thinking_budget(t: &Value) -> Option<u64> {
+    if let Some(b) = t.get("budget_tokens").and_then(Value::as_u64) {
+        return Some(b);
+    }
+    t.get("effort")
+        .and_then(Value::as_str)
+        .map(effort_to_budget)
+}
+
+/// Canonical tool_choice is Anthropic-shaped: `{type: auto|any|tool|none, name?}`.
+pub(crate) fn tool_choice_from_openai(v: &Value) -> Value {
+    match v {
+        Value::String(s) => match s.as_str() {
+            "required" => json!({"type": "any"}),
+            "none" => json!({"type": "none"}),
+            _ => json!({"type": "auto"}),
+        },
+        Value::Object(o) => {
+            let name = o
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| o.get("name"))
+                .and_then(Value::as_str);
+            match name {
+                Some(n) => json!({"type": "tool", "name": n}),
+                None => json!({"type": "auto"}),
+            }
+        }
+        _ => json!({"type": "auto"}),
+    }
+}
+
+pub(crate) fn tool_choice_to_openai(v: &Value, responses: bool) -> Value {
+    match v.get("type").and_then(Value::as_str) {
+        Some("any") => json!("required"),
+        Some("none") => json!("none"),
+        Some("tool") => {
+            let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
+            if responses {
+                json!({"type": "function", "name": name})
+            } else {
+                json!({"type": "function", "function": {"name": name}})
+            }
+        }
+        _ => json!("auto"),
+    }
+}
+
+/// Parse a JSON string of tool arguments; keep raw text if it is not JSON.
+pub(crate) fn parse_args(s: &str) -> Value {
+    if s.trim().is_empty() {
+        return json!({});
+    }
+    serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembled_reduces_events() {
+        let evs = vec![
+            StreamEvent::MessageStart {
+                id: Some("m1".into()),
+                model: Some("x".into()),
+            },
+            StreamEvent::ThinkingDelta { text: "hm".into() },
+            StreamEvent::SignatureDelta {
+                signature: "sig".into(),
+            },
+            StreamEvent::TextDelta { text: "he".into() },
+            StreamEvent::TextDelta { text: "llo".into() },
+            StreamEvent::ToolCallStart {
+                id: "t1".into(),
+                name: "f".into(),
+            },
+            StreamEvent::ToolCallDelta {
+                id: "t1".into(),
+                arguments: "{\"a\":1}".into(),
+            },
+            StreamEvent::Stop {
+                reason: "tool_use".into(),
+            },
+        ];
+        let a = Assembled::from_events(&evs);
+        assert_eq!(a.parts.len(), 3);
+        assert_eq!(
+            a.parts[0],
+            OutPart::Thinking {
+                text: "hm".into(),
+                signature: Some("sig".into())
+            }
+        );
+        assert_eq!(a.parts[1], OutPart::Text("hello".into()));
+        assert!(a.has_tool_calls());
+    }
+}

@@ -1,0 +1,2072 @@
+//! The failover engine: plan -> attempt each target -> pre-commit peek ->
+//! commit (passthrough or translate) with exact usage tracking.
+
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use pill_router_core::config::{ApiProviderConfig, Pricing};
+use pill_router_core::routing::{
+    LockKind, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey, TierTarget,
+    account_key, api_key,
+};
+use pill_router_core::signatures::SignatureNamespace;
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
+use pill_router_core::{
+    AccountConfig, ApiDialect, CallerIdentity, OAuthCredential, RouterConfig, SubscriptionProvider,
+};
+use serde_json::{Value, json};
+use std::time::Instant;
+
+use crate::backend::{CanonicalStream, ExecContext, ExecError};
+use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent, Usage};
+use crate::dialect::{self, Decoder, gemini};
+use crate::oauth::{oauth_target, parse_codex_headers, parse_unified_headers};
+use crate::pool::{Admission, InFlightGuard};
+use crate::sniff::{BodyKind, sniff_body};
+use crate::sse::SseParser;
+use crate::state::{ProxyState, RequestGuard};
+use crate::thinking::{
+    SignatureCapture, producing_family, sanitize_passthrough_json, sanitize_signatures,
+};
+
+const MAX_JSON_BODY: usize = 64 * 1024 * 1024;
+/// Max bytes buffered in the pre-commit peek window. A stream that has shown
+/// no error by then is committed instead of being buffered without bound.
+pub const PEEK_MAX_BYTES: usize = 256 * 1024;
+/// Max silence between upstream body chunks once a stream is flowing.
+pub const STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
+/// First-progress budget for harness (ACP) backends without an explicit setting.
+const BACKEND_FIRST_PROGRESS_SECS: u64 = 900;
+
+/// Upstream timing budget for one attempt.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timeouts {
+    /// From send until the first user-visible progress (headers, sniff and peek included).
+    pub first_progress: std::time::Duration,
+    /// Between body chunks.
+    pub idle: std::time::Duration,
+}
+
+impl Timeouts {
+    pub(crate) fn for_secs(timeout_secs: u64) -> Self {
+        let t = timeout_secs.max(1);
+        Self {
+            first_progress: std::time::Duration::from_secs(t),
+            idle: std::time::Duration::from_secs(t.min(STREAM_IDLE_TIMEOUT_SECS)),
+        }
+    }
+}
+
+/// Data-plane endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endpoint {
+    Messages,
+    ChatCompletions,
+    Responses,
+    Compact,
+}
+
+impl Endpoint {
+    pub fn client_dialect(&self) -> ApiDialect {
+        match self {
+            Endpoint::Messages => ApiDialect::AnthropicMessages,
+            Endpoint::ChatCompletions => ApiDialect::OpenaiChat,
+            Endpoint::Responses | Endpoint::Compact => ApiDialect::OpenaiResponses,
+        }
+    }
+}
+
+/// Everything known about an inbound request.
+pub struct RequestCtx {
+    pub endpoint: Endpoint,
+    pub body: Value,
+    /// Raw size of the client body (for spend-cap estimates).
+    pub body_len: usize,
+    pub model: String,
+    pub caller: Option<CallerIdentity>,
+    pub private: bool,
+    pub session: Option<SessionKey>,
+    pub client_stream: bool,
+    pub anthropic_beta: Option<String>,
+}
+
+impl RequestCtx {
+    pub fn ns(&self) -> SignatureNamespace {
+        if self.private {
+            SignatureNamespace::Private
+        } else {
+            SignatureNamespace::Captured
+        }
+    }
+}
+
+pub(crate) fn json_response(status: StatusCode, v: Value) -> Response {
+    (status, axum::Json(v)).into_response()
+}
+
+pub(crate) fn error_response(
+    client: ApiDialect,
+    status: StatusCode,
+    kind: &str,
+    message: &str,
+) -> Response {
+    json_response(status, dialect::error_body(client, kind, message))
+}
+
+/// USD cost of `usage` at `pricing`. Unpriced cache tokens fall back to the
+/// common convention (reads at 10% of input, writes at 125%).
+pub fn cost_usd(pricing: &Pricing, u: &Usage) -> f64 {
+    let cr = if pricing.cache_read_per_mtok > 0.0 {
+        pricing.cache_read_per_mtok
+    } else {
+        pricing.input_per_mtok * 0.1
+    };
+    let cw = if pricing.cache_write_per_mtok > 0.0 {
+        pricing.cache_write_per_mtok
+    } else {
+        pricing.input_per_mtok * 1.25
+    };
+    (u.input_tokens as f64 * pricing.input_per_mtok
+        + u.output_tokens as f64 * pricing.output_per_mtok
+        + u.cache_read_tokens as f64 * cr
+        + u.cache_write_tokens as f64 * cw)
+        / 1_000_000.0
+}
+
+/// Reference API pricing for a model: the first API provider in its route.
+pub fn reference_pricing(cfg: &RouterConfig, model: &str) -> Option<Pricing> {
+    let route = cfg.route(model)?;
+    route.tiers.iter().find_map(|t| match &t.target {
+        TierTarget::ApiProviderPool { providers } => providers
+            .iter()
+            .find_map(|p| cfg.api_provider(p))
+            .map(|p| p.pricing.clone()),
+        _ => None,
+    })
+}
+
+fn record_error(
+    state: &ProxyState,
+    prov: ErrorProvenance,
+    model: &str,
+    target: Option<&str>,
+    status: Option<u16>,
+    kind: &str,
+    msg: &str,
+) {
+    let ev = ErrorEvent {
+        ts: state.clock.now(),
+        provenance: prov,
+        model: Some(model.to_string()),
+        target: target.map(str::to_string),
+        status,
+        kind: kind.to_string(),
+        message: msg.chars().take(2000).collect(),
+    };
+    if let Err(e) = state.ledger.record_error(&ev) {
+        tracing::warn!(error = %e, "failed to record error event");
+    }
+}
+
+// ---------------------------------------------------------------- sources
+
+/// One unit read from an upstream: raw bytes (when the upstream is HTTP) and the
+/// neutral events they decode to.
+pub(crate) struct Chunk {
+    raw: Option<Bytes>,
+    events: Vec<StreamEvent>,
+}
+
+pub(crate) enum Source {
+    Sse {
+        body: BoxStream<'static, Result<Bytes, reqwest::Error>>,
+        parser: SseParser,
+        decoder: Box<dyn Decoder>,
+        done: bool,
+        idle: std::time::Duration,
+    },
+    Json {
+        body: Option<BoxStream<'static, Result<Bytes, reqwest::Error>>>,
+        dialect: ApiDialect,
+        idle: std::time::Duration,
+    },
+    Events(CanonicalStream),
+}
+
+impl Source {
+    async fn next(&mut self) -> Option<Result<Chunk, String>> {
+        match self {
+            Source::Sse {
+                body,
+                parser,
+                decoder,
+                done,
+                idle,
+            } => {
+                if *done {
+                    return None;
+                }
+                let next = match tokio::time::timeout(*idle, body.next()).await {
+                    Ok(n) => n,
+                    Err(_) => {
+                        *done = true;
+                        return Some(Err(format!("upstream stream idle for {}s", idle.as_secs())));
+                    }
+                };
+                match next {
+                    Some(Ok(bytes)) => {
+                        let events = parser
+                            .push(&bytes)
+                            .iter()
+                            .flat_map(|f| decoder.frame(f))
+                            .collect();
+                        if parser.overflowed() {
+                            *done = true;
+                            return Some(Err("upstream SSE frame too large".into()));
+                        }
+                        Some(Ok(Chunk {
+                            raw: Some(bytes),
+                            events,
+                        }))
+                    }
+                    Some(Err(e)) => {
+                        *done = true;
+                        Some(Err(format!("upstream stream error: {e}")))
+                    }
+                    None => {
+                        *done = true;
+                        let events: Vec<StreamEvent> = parser
+                            .finish()
+                            .map(|f| decoder.frame(&f))
+                            .unwrap_or_default();
+                        if events.is_empty() {
+                            None
+                        } else {
+                            Some(Ok(Chunk { raw: None, events }))
+                        }
+                    }
+                }
+            }
+            Source::Json {
+                body,
+                dialect,
+                idle,
+            } => {
+                let mut b = body.take()?;
+                let mut buf = Vec::new();
+                loop {
+                    let chunk = match tokio::time::timeout(*idle, b.next()).await {
+                        Ok(Some(c)) => c,
+                        Ok(None) => break,
+                        Err(_) => {
+                            return Some(Err(format!(
+                                "upstream body idle for {}s",
+                                idle.as_secs()
+                            )));
+                        }
+                    };
+                    match chunk {
+                        Ok(c) => {
+                            if buf.len() + c.len() > MAX_JSON_BODY {
+                                return Some(Err("upstream JSON body too large".into()));
+                            }
+                            buf.extend_from_slice(&c);
+                        }
+                        Err(e) => return Some(Err(format!("upstream body error: {e}"))),
+                    }
+                }
+                let v: Value = match serde_json::from_slice(&buf) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(format!("upstream returned invalid JSON: {e}"))),
+                };
+                Some(Ok(Chunk {
+                    raw: Some(Bytes::from(buf)),
+                    events: dialect::decode_json(*dialect, &v),
+                }))
+            }
+            Source::Events(s) => match s.next().await? {
+                Ok(ev) => Some(Ok(Chunk {
+                    raw: None,
+                    events: vec![ev],
+                })),
+                Err(e) => Some(Ok(Chunk {
+                    raw: None,
+                    events: vec![StreamEvent::Error {
+                        kind: e.kind(),
+                        message: e.to_string(),
+                    }],
+                })),
+            },
+        }
+    }
+
+    fn body_kind(&self) -> BodyKind {
+        match self {
+            Source::Sse { .. } => BodyKind::Sse,
+            Source::Json { .. } => BodyKind::Json,
+            Source::Events(_) => BodyKind::Unknown,
+        }
+    }
+}
+
+enum Peek {
+    Committed { buffered: Vec<Chunk>, ttft_ms: f64 },
+    Failed { kind: ErrorKind, message: String },
+    Empty,
+}
+
+async fn peek(
+    source: &mut Source,
+    require_progress: bool,
+    started: Instant,
+    deadline: tokio::time::Instant,
+) -> Peek {
+    let mut buffered = Vec::new();
+    let mut buffered_bytes = 0usize;
+    loop {
+        let next = match tokio::time::timeout_at(deadline, source.next()).await {
+            Ok(n) => n,
+            Err(_) => {
+                return Peek::Failed {
+                    kind: ErrorKind::Transient,
+                    message: "timed out waiting for upstream progress".into(),
+                };
+            }
+        };
+        match next {
+            None => {
+                let has_body = buffered.iter().any(|c: &Chunk| {
+                    c.raw
+                        .as_ref()
+                        .is_some_and(|r| !r.iter().all(u8::is_ascii_whitespace))
+                });
+                if !require_progress && has_body {
+                    return Peek::Committed {
+                        buffered,
+                        ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    };
+                }
+                return Peek::Empty;
+            }
+            Some(Err(e)) => {
+                return Peek::Failed {
+                    kind: ErrorKind::Transient,
+                    message: e,
+                };
+            }
+            Some(Ok(chunk)) => {
+                let mut progressed = false;
+                for ev in &chunk.events {
+                    if let StreamEvent::Error { kind, message } = ev {
+                        if !progressed {
+                            return Peek::Failed {
+                                kind: *kind,
+                                message: message.clone(),
+                            };
+                        }
+                    }
+                    if ev.is_progress() {
+                        progressed = true;
+                    }
+                }
+                // Compaction output has no "progress" deltas: any non-error body commits.
+                if !require_progress && !chunk.events.is_empty() {
+                    progressed = true;
+                }
+                buffered_bytes +=
+                    chunk.raw.as_ref().map(Bytes::len).unwrap_or(0) + chunk.events.len() * 64;
+                buffered.push(chunk);
+                // Bounded peek window: a long error-free preamble commits rather
+                // than being held in memory indefinitely.
+                if progressed || buffered_bytes > PEEK_MAX_BYTES {
+                    return Peek::Committed {
+                        buffered,
+                        ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    };
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tracker
+
+/// Records usage, captures signatures and releases guards when the response ends.
+struct Tracker {
+    state: ProxyState,
+    model: String,
+    target: String,
+    paid_pricing: Option<Pricing>,
+    equiv_pricing: Option<Pricing>,
+    caller_key: Option<String>,
+    ns: SignatureNamespace,
+    usage: Usage,
+    images: u64,
+    capture: SignatureCapture,
+    _session: Option<SessionGuard>,
+    _provider: Option<InFlightGuard>,
+    _request: Option<RequestGuard>,
+    /// Spend reservation + breaker probe; released only after `Drop` recorded
+    /// the actual cost (fields drop after the `Drop` body).
+    _admission: Option<Admission>,
+}
+
+impl Tracker {
+    fn observe(&mut self, ev: &StreamEvent) {
+        match ev {
+            StreamEvent::Usage { usage } => self.usage.merge(usage),
+            StreamEvent::ImageOutput { .. } => self.images += 1,
+            _ => {}
+        }
+        self.capture.observe(ev, self.ns, &self.state.signatures);
+    }
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        let actual = self
+            .paid_pricing
+            .as_ref()
+            .map(|p| cost_usd(p, &self.usage) + p.per_image * self.images as f64)
+            .unwrap_or(0.0);
+        let equiv = if self.paid_pricing.is_some() {
+            actual
+        } else {
+            self.equiv_pricing
+                .as_ref()
+                .map(|p| cost_usd(p, &self.usage) + p.per_image * self.images as f64)
+                .unwrap_or(0.0)
+        };
+        let rec = UsageRecord {
+            ts: self.state.clock.now(),
+            model: self.model.clone(),
+            target: self.target.clone(),
+            requests: 1,
+            input_tokens: self.usage.input_tokens,
+            output_tokens: self.usage.output_tokens,
+            reasoning_tokens: self.usage.reasoning_tokens,
+            cache_read_tokens: self.usage.cache_read_tokens,
+            cache_write_tokens: self.usage.cache_write_tokens,
+            api_equiv_usd: equiv,
+            actual_api_usd: actual,
+            bucket_delta_pct: 0.0,
+        };
+        if let Err(e) = self.state.ledger.record(&rec) {
+            tracing::warn!(error = %e, "failed to record usage");
+        }
+        if let Some(k) = &self.caller_key {
+            if actual > 0.0 {
+                let _ = self.state.db.add_api_key_spend(k, actual, rec.ts);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- attempts
+
+enum Outcome {
+    Done(Response),
+    Next(String),
+    Client(Response),
+}
+
+/// How the client response is produced from the upstream.
+enum Mode {
+    /// Forward upstream bytes verbatim.
+    Passthrough,
+    /// Re-encode events for the client dialect.
+    Translate,
+}
+
+struct Target<'a> {
+    key: String,
+    upstream_dialect: Option<ApiDialect>,
+    upstream_model: String,
+    api: Option<&'a ApiProviderConfig>,
+    account: Option<&'a AccountConfig>,
+}
+
+impl Target<'_> {
+    /// Expected producing family of this target's responses.
+    fn family(&self) -> pill_router_core::ModelFamily {
+        producing_family(
+            &self.upstream_model,
+            self.upstream_dialect,
+            self.account.map(|a| a.provider),
+        )
+    }
+}
+
+/// Result of a single HTTP send.
+enum Sent {
+    Ok(reqwest::Response),
+    Status(StatusCode, HeaderMap, String),
+    Network(String),
+}
+
+async fn send(
+    state: &ProxyState,
+    url: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Sent {
+    let mut rb = state
+        .http
+        .post(url)
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        rb = rb.header(k.as_str(), v.as_str());
+    }
+    let fut = rb.body(body).send();
+    let resp = match tokio::time::timeout_at(deadline, fut).await {
+        Err(_) => return Sent::Network("timed out waiting for upstream response headers".into()),
+        Ok(Err(e)) => return Sent::Network(e.to_string()),
+        Ok(Ok(r)) => r,
+    };
+    if resp.status().is_success() {
+        return Sent::Ok(resp);
+    }
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let headers = resp.headers().clone();
+    let text = read_error_body(resp, deadline).await;
+    Sent::Status(status, headers, text)
+}
+
+/// Largest upstream error body read (the rest is dropped).
+pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
+/// Longest wait for an upstream error body.
+const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Read an upstream error body, capped at [`MAX_ERROR_BODY`] bytes and bounded
+/// by `min(deadline, now + 10s)`: a stalled error body can never hang the
+/// request or pin a half-open breaker probe. Whatever arrived in time is kept.
+pub(crate) async fn read_error_body(
+    resp: reqwest::Response,
+    deadline: tokio::time::Instant,
+) -> String {
+    let limit = deadline.min(tokio::time::Instant::now() + ERROR_BODY_TIMEOUT);
+    let mut body = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < MAX_ERROR_BODY {
+        match tokio::time::timeout_at(limit, body.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                let take = chunk.len().min(MAX_ERROR_BODY - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Longest retry hint honoured (anything larger is clamped).
+const MAX_RETRY_HINT_SECS: f64 = 8.0 * 24.0 * 3600.0;
+
+fn secs_to_duration(secs: f64) -> Option<ChronoDuration> {
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some(ChronoDuration::milliseconds(
+        (secs.min(MAX_RETRY_HINT_SECS) * 1000.0).round() as i64,
+    ))
+}
+
+/// Parse `"13s"`, `"1.5s"`, `"500ms"`, `"2m"` or a bare number of seconds.
+fn parse_duration_str(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if let Some(v) = s.strip_suffix("ms") {
+        return v.trim().parse::<f64>().ok().map(|ms| ms / 1000.0);
+    }
+    if let Some(v) = s.strip_suffix('s') {
+        return v.trim().parse::<f64>().ok();
+    }
+    if let Some(v) = s.strip_suffix('m') {
+        return v.trim().parse::<f64>().ok().map(|m| m * 60.0);
+    }
+    s.parse::<f64>().ok()
+}
+
+fn find_key<'v>(v: &'v Value, key: &str, depth: usize) -> Option<&'v Value> {
+    if depth > 8 {
+        return None;
+    }
+    match v {
+        Value::Object(o) => o
+            .get(key)
+            .or_else(|| o.values().find_map(|x| find_key(x, key, depth + 1))),
+        Value::Array(a) => a.iter().find_map(|x| find_key(x, key, depth + 1)),
+        _ => None,
+    }
+}
+
+/// Retry hint from an upstream error: `retry-after-ms`, `retry-after`
+/// (seconds), Gemini `RetryInfo.retryDelay`, Codex `resets_in_seconds`.
+pub(crate) fn retry_hint(h: &HeaderMap, body: &str) -> Option<ChronoDuration> {
+    let hdr = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(str::trim);
+    if let Some(ms) = hdr("retry-after-ms").and_then(|v| v.parse::<f64>().ok()) {
+        return secs_to_duration(ms / 1000.0);
+    }
+    if let Some(secs) = hdr(header::RETRY_AFTER.as_str()).and_then(|v| v.parse::<f64>().ok()) {
+        return secs_to_duration(secs);
+    }
+    let v: Value = serde_json::from_str(body).ok()?;
+    if let Some(d) = find_key(&v, "retryDelay", 0) {
+        let secs = match d {
+            Value::String(s) => parse_duration_str(s),
+            Value::Number(n) => n.as_f64(),
+            Value::Object(o) => {
+                let secs = o.get("seconds").and_then(|x| {
+                    x.as_f64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                });
+                let nanos = o.get("nanos").and_then(Value::as_f64).unwrap_or(0.0);
+                secs.map(|s| s + nanos / 1e9)
+            }
+            _ => None,
+        };
+        if let Some(secs) = secs {
+            return secs_to_duration(secs);
+        }
+    }
+    for key in ["resets_in_seconds", "retry_after_seconds"] {
+        if let Some(n) = find_key(&v, key, 0).and_then(Value::as_f64) {
+            return secs_to_duration(n);
+        }
+    }
+    if let Some(n) = find_key(&v, "retry_after_ms", 0).and_then(Value::as_f64) {
+        return secs_to_duration(n / 1000.0);
+    }
+    None
+}
+
+/// Classify a non-2xx upstream status.
+fn classify_status(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+    retry_statuses: &[u16],
+) -> ErrorKind {
+    let code = status.as_u16();
+    if code == 401 || code == 403 {
+        return ErrorKind::Auth;
+    }
+    if code == 429 {
+        let unified_rejected = headers
+            .get("anthropic-ratelimit-unified-status")
+            .and_then(|v| v.to_str().ok())
+            == Some("rejected");
+        let quota_text =
+            crate::canonical::classify_error_text("", body) == ErrorKind::QuotaExhausted;
+        return if unified_rejected || quota_text {
+            ErrorKind::QuotaExhausted
+        } else {
+            ErrorKind::Transient
+        };
+    }
+    if matches!(code, 408 | 500 | 502 | 503 | 504 | 529)
+        || retry_statuses.contains(&code)
+        || status.is_server_error()
+    {
+        return ErrorKind::Transient;
+    }
+    ErrorKind::Invalid
+}
+
+fn apply_transforms(body: &mut Value, p: &ApiProviderConfig) {
+    let Some(o) = body.as_object_mut() else {
+        return;
+    };
+    let t = &p.transforms;
+    if t.strip_thinking_fields {
+        for k in ["thinking", "reasoning", "reasoning_effort", "include"] {
+            o.remove(k);
+        }
+        if let Some(gc) = o.get_mut("generationConfig").and_then(Value::as_object_mut) {
+            gc.remove("thinkingConfig");
+        }
+    }
+    if let Some(tier) = &t.enforce_service_tier {
+        if p.dialect != ApiDialect::GeminiNative {
+            o.insert("service_tier".into(), json!(tier));
+        }
+    }
+    for k in &t.drop_fields {
+        o.remove(k);
+    }
+}
+
+fn api_url(
+    p: &ApiProviderConfig,
+    endpoint: Endpoint,
+    upstream_model: &str,
+    stream: bool,
+) -> Option<String> {
+    let base = p.base_url.trim_end_matches('/');
+    Some(match (p.dialect, endpoint) {
+        (ApiDialect::OpenaiResponses, Endpoint::Compact) => format!("{base}/responses/compact"),
+        (_, Endpoint::Compact) => return None,
+        (ApiDialect::AnthropicMessages, _) => format!("{base}/v1/messages"),
+        (ApiDialect::OpenaiChat, _) => format!("{base}/chat/completions"),
+        (ApiDialect::OpenaiResponses, _) => format!("{base}/responses"),
+        (ApiDialect::GeminiNative, _) => format!("{base}{}", gemini::path(upstream_model, stream)),
+    })
+}
+
+/// Upstream headers for an API provider: dialect auth, then custom headers
+/// overriding any same-named header case-insensitively (no duplicates).
+pub(crate) fn auth_headers(
+    p: &ApiProviderConfig,
+    key: Option<&str>,
+    beta: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut h: Vec<(String, String)> = Vec::new();
+    if let Some(k) = key {
+        match p.dialect {
+            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => {
+                h.push(("authorization".into(), format!("Bearer {k}")))
+            }
+            ApiDialect::AnthropicMessages => h.push(("x-api-key".into(), k.to_string())),
+            ApiDialect::GeminiNative => h.push(("x-goog-api-key".into(), k.to_string())),
+        }
+    }
+    if p.dialect == ApiDialect::AnthropicMessages {
+        h.push(("anthropic-version".into(), "2023-06-01".into()));
+        if let Some(b) = beta.filter(|b| !b.is_empty()) {
+            h.push(("anthropic-beta".into(), b.to_string()));
+        }
+    }
+    for (k, v) in &p.headers {
+        h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
+        h.push((k.clone(), v.clone()));
+    }
+    h
+}
+
+/// Make a streaming OpenAI chat request report usage. Returns `true` when the
+/// router added it (the client did not ask), so the usage-only final chunk
+/// must be stripped from the client stream.
+pub(crate) fn ensure_stream_usage(body: &mut Value) -> bool {
+    let Some(o) = body.as_object_mut() else {
+        return false;
+    };
+    let already = o
+        .get("stream_options")
+        .and_then(|so| so.get("include_usage"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if already {
+        return false;
+    }
+    match o.get_mut("stream_options").and_then(Value::as_object_mut) {
+        Some(so) => {
+            so.insert("include_usage".into(), json!(true));
+        }
+        None => {
+            o.insert("stream_options".into(), json!({"include_usage": true}));
+        }
+    }
+    true
+}
+
+/// Drops usage-only chunks from passthrough SSE bytes (frame-aligned) when
+/// active; otherwise forwards bytes untouched.
+struct UsageStripper {
+    split: Option<crate::sse::FrameSplitter>,
+}
+
+impl UsageStripper {
+    fn new(active: bool) -> Self {
+        Self {
+            split: active.then(crate::sse::FrameSplitter::new),
+        }
+    }
+
+    fn filter(&mut self, raw: Bytes) -> Option<Bytes> {
+        let Some(sp) = self.split.as_mut() else {
+            return Some(raw);
+        };
+        let mut out = Vec::with_capacity(raw.len());
+        for (len, frame) in sp.push(&raw) {
+            let usage_only =
+                crate::sse::parse_frame(&frame[..len]).is_some_and(|f| is_usage_only_chunk(&f));
+            if !usage_only {
+                out.extend_from_slice(&frame);
+            }
+        }
+        (!out.is_empty()).then(|| Bytes::from(out))
+    }
+
+    fn finish(&mut self) -> Option<Bytes> {
+        let rest = self.split.as_mut()?.take_rest();
+        let usage_only = crate::sse::parse_frame(&rest).is_some_and(|f| is_usage_only_chunk(&f));
+        (!rest.is_empty() && !usage_only).then(|| Bytes::from(rest))
+    }
+}
+
+/// An OpenAI chat chunk carrying only usage (`choices: []`).
+fn is_usage_only_chunk(frame: &crate::sse::SseFrame) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(&frame.data) else {
+        return false;
+    };
+    v.get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+        && v.get("usage").is_some_and(|u| !u.is_null())
+}
+
+/// Rough upper-bound cost of a request (for spend-cap reservations): input at
+/// ~4 bytes per token plus the requested (or a default) output budget.
+pub fn estimate_cost_usd(pricing: &Pricing, body: &Value, body_len: usize) -> f64 {
+    if pricing.input_per_mtok <= 0.0 && pricing.output_per_mtok <= 0.0 {
+        return 0.0;
+    }
+    let max_out = ["max_tokens", "max_output_tokens", "max_completion_tokens"]
+        .iter()
+        .find_map(|k| body.get(*k).and_then(Value::as_u64))
+        .or_else(|| {
+            body.get("generationConfig")
+                .and_then(|g| g.get("maxOutputTokens"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(4096)
+        .min(256_000) as f64;
+    let input = body_len as f64 / 4.0;
+    (input * pricing.input_per_mtok + max_out * pricing.output_per_mtok) / 1_000_000.0
+}
+
+/// Family that produced a committed response: the target's upstream model,
+/// refined by the model the upstream reported in its first event.
+fn committed_family(t: &Target<'_>, buffered: &[Chunk]) -> pill_router_core::ModelFamily {
+    let reported = buffered
+        .iter()
+        .flat_map(|c| &c.events)
+        .find_map(|e| match e {
+            StreamEvent::MessageStart { model: Some(m), .. } => {
+                let f = pill_router_core::ModelFamily::classify(m);
+                (f != pill_router_core::ModelFamily::Other).then_some(f)
+            }
+            _ => None,
+        });
+    reported.unwrap_or_else(|| t.family())
+}
+
+/// HTTP status for an error that surfaced inside an upstream stream.
+fn stream_error_status(kind: ErrorKind) -> StatusCode {
+    match kind {
+        ErrorKind::QuotaExhausted => StatusCode::TOO_MANY_REQUESTS,
+        ErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        ErrorKind::Transient | ErrorKind::Auth | ErrorKind::Other => StatusCode::BAD_GATEWAY,
+    }
+}
+
+/// Non-stream client response for an assembled upstream reply. An upstream
+/// error inside the stream is returned as a client-dialect error with a
+/// matching status instead of a `200` with an empty `stop`.
+pub(crate) fn assembled_response(
+    client: ApiDialect,
+    model: &str,
+    a: &dialect::Assembled,
+) -> Response {
+    if let Some((kind, message)) = &a.error {
+        let ty = match kind {
+            ErrorKind::QuotaExhausted => "rate_limit_error",
+            ErrorKind::Invalid => "invalid_request_error",
+            ErrorKind::Auth => "authentication_error",
+            ErrorKind::Transient | ErrorKind::Other => "api_error",
+        };
+        return error_response(
+            client,
+            stream_error_status(*kind),
+            ty,
+            &format!("upstream error: {message}"),
+        );
+    }
+    let mut resp = Response::new(Body::from(
+        dialect::assemble_parts(client, model, a).to_string(),
+    ));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+/// Per-request engine context.
+struct Engine<'a> {
+    state: &'a ProxyState,
+    ctx: &'a RequestCtx,
+    cfg: &'a RouterConfig,
+    plan: &'a RoutePlan,
+    canonical: Option<Result<CanonicalRequest, String>>,
+    request_guard: Option<RequestGuard>,
+    /// The router injected `stream_options.include_usage` into a passthrough
+    /// chat stream: drop the usage-only final chunk before the client sees it.
+    strip_usage_chunk: bool,
+}
+
+impl<'a> Engine<'a> {
+    fn canonical(&mut self) -> Result<CanonicalRequest, String> {
+        if self.canonical.is_none() {
+            self.canonical = Some(dialect::parse_request(
+                self.ctx.endpoint.client_dialect(),
+                &self.ctx.body,
+            ));
+        }
+        self.canonical.clone().expect("set above")
+    }
+
+    fn client(&self) -> ApiDialect {
+        self.ctx.endpoint.client_dialect()
+    }
+
+    /// Build the upstream body for `dialect`: passthrough of the client body or a translation.
+    /// `producer` is the family of the upstream model that will answer.
+    async fn upstream_body(
+        &mut self,
+        dialect: ApiDialect,
+        upstream_model: &str,
+        producer: pill_router_core::ModelFamily,
+        passthrough: bool,
+        inline_images: bool,
+    ) -> Result<Value, String> {
+        self.strip_usage_chunk = false;
+        if passthrough {
+            let mut b = self.ctx.body.clone();
+            if let Some(o) = b.as_object_mut() {
+                o.insert("model".into(), json!(upstream_model));
+            }
+            // Same-dialect passthrough still never forwards a foreign signature.
+            sanitize_passthrough_json(
+                &mut b,
+                dialect,
+                producer,
+                self.ctx.ns(),
+                &self.state.signatures,
+            );
+            if dialect == ApiDialect::OpenaiChat && self.ctx.client_stream {
+                self.strip_usage_chunk = ensure_stream_usage(&mut b);
+            }
+            return Ok(b);
+        }
+        let mut c = self.canonical()?;
+        c.stream = self.ctx.client_stream;
+        sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures);
+        if inline_images || dialect == ApiDialect::GeminiNative {
+            self.state
+                .fetcher
+                .inline_images(&mut c)
+                .await
+                .map_err(|e| format!("image prefetch failed: {e}"))?;
+        }
+        Ok(dialect::build_request(dialect, &c, upstream_model))
+    }
+
+    /// Handle an upstream rejection for `target` (locks + breaker + error event).
+    fn reject(
+        &self,
+        t: &Target<'_>,
+        kind: ErrorKind,
+        status: Option<StatusCode>,
+        retry: Option<ChronoDuration>,
+        msg: &str,
+    ) {
+        let model = &self.plan.model;
+        record_error(
+            self.state,
+            ErrorProvenance::Upstream,
+            model,
+            Some(&t.key),
+            status.map(|s| s.as_u16()),
+            &format!("{kind:?}").to_lowercase(),
+            msg,
+        );
+        match kind {
+            ErrorKind::QuotaExhausted => {
+                self.state
+                    .router
+                    .observe_rejection(&t.key, LockKind::Hard, retry, None, msg);
+            }
+            ErrorKind::Transient => {
+                if let Some(p) = t.api {
+                    self.state.pool.record_failure(p);
+                }
+                let retry = retry.or(Some(ChronoDuration::seconds(10)));
+                self.state
+                    .router
+                    .observe_rejection(&t.key, LockKind::Transient, retry, None, msg);
+            }
+            ErrorKind::Auth => {
+                if let Some(a) = t.account {
+                    self.state
+                        .router
+                        .quotas()
+                        .set_flags(&a.id, Some(true), None);
+                    self.state.router.observe_rejection(
+                        &t.key,
+                        LockKind::Hard,
+                        Some(ChronoDuration::minutes(5)),
+                        None,
+                        msg,
+                    );
+                }
+            }
+            // The admission guard releases an undecided half-open probe.
+            ErrorKind::Invalid | ErrorKind::Other => {}
+        }
+    }
+
+    /// Turn a committed source into the client response.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit(
+        &mut self,
+        t: &Target<'_>,
+        mut source: Source,
+        buffered: Vec<Chunk>,
+        mode: Mode,
+        sent_at: DateTime<Utc>,
+        ttft_ms: f64,
+        provider_guard: Option<InFlightGuard>,
+        admission: Option<Admission>,
+    ) -> Response {
+        let state = self.state.clone();
+        state.router.observe_success(&t.key, sent_at);
+        state.router.record_latency(&t.key, ttft_ms);
+        if let Some(p) = t.api {
+            state.pool.record_success(&p.id, Some(ttft_ms));
+        }
+        if let Some(s) = &self.ctx.session {
+            state.router.bind(&self.plan.model, s, &t.key);
+        }
+        let producer = committed_family(t, &buffered);
+        let paid = t.api.map(|p| p.pricing.clone());
+        let mut tracker = Tracker {
+            state: state.clone(),
+            model: self.plan.model.clone(),
+            target: t.key.clone(),
+            equiv_pricing: if paid.is_none() {
+                reference_pricing(self.cfg, &self.plan.model)
+            } else {
+                None
+            },
+            paid_pricing: paid,
+            caller_key: self.ctx.caller.as_ref().and_then(|c| c.api_key_id.clone()),
+            ns: self.ctx.ns(),
+            usage: Usage::default(),
+            images: 0,
+            capture: SignatureCapture::new(producer),
+            _session: Some(state.router.session_started(&t.key)),
+            _provider: provider_guard,
+            _request: self.request_guard.take(),
+            _admission: admission,
+        };
+        let client = self.client();
+        let model = self.plan.model.clone();
+        let kind = source.body_kind();
+        match mode {
+            Mode::Passthrough => {
+                let content_type = kind.content_type();
+                let strip_usage = self.strip_usage_chunk && kind == BodyKind::Sse;
+                let body = async_stream::stream! {
+                    let mut strip = UsageStripper::new(strip_usage);
+                    for chunk in buffered {
+                        for ev in &chunk.events { tracker.observe(ev); }
+                        if let Some(raw) = chunk.raw.and_then(|r| strip.filter(r)) {
+                            yield Ok::<Bytes, std::io::Error>(raw);
+                        }
+                    }
+                    let mut failed = false;
+                    while let Some(next) = source.next().await {
+                        match next {
+                            Ok(chunk) => {
+                                for ev in &chunk.events { tracker.observe(ev); }
+                                if let Some(raw) = chunk.raw.and_then(|r| strip.filter(r)) { yield Ok(raw); }
+                            }
+                            Err(e) => { failed = true; yield Err(std::io::Error::other(e)); break; }
+                        }
+                    }
+                    if !failed {
+                        if let Some(rest) = strip.finish() { yield Ok(rest); }
+                    }
+                    drop(tracker);
+                };
+                let mut resp = Response::new(Body::from_stream(body));
+                resp.headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                resp
+            }
+            Mode::Translate if self.ctx.client_stream => {
+                let mut writer = dialect::writer_for_producer(client, &model, producer);
+                let body = async_stream::stream! {
+                    for chunk in buffered {
+                        for ev in &chunk.events {
+                            tracker.observe(ev);
+                            for b in writer.write(ev) { yield Ok::<Bytes, std::io::Error>(b); }
+                        }
+                    }
+                    while let Some(next) = source.next().await {
+                        match next {
+                            Ok(chunk) => for ev in &chunk.events {
+                                tracker.observe(ev);
+                                for b in writer.write(ev) { yield Ok(b); }
+                            },
+                            Err(e) => {
+                                let ev = StreamEvent::Error { kind: ErrorKind::Transient, message: e };
+                                for b in writer.write(&ev) { yield Ok(b); }
+                                break;
+                            }
+                        }
+                    }
+                    for b in writer.finish() { yield Ok(b); }
+                    drop(tracker);
+                };
+                let mut resp = Response::new(Body::from_stream(body));
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                resp
+            }
+            Mode::Translate => {
+                // Non-stream client: drain everything first so an upstream error
+                // becomes an error response, never a 200 with an empty `stop`.
+                let mut events: Vec<StreamEvent> = Vec::new();
+                for chunk in buffered {
+                    for ev in chunk.events {
+                        tracker.observe(&ev);
+                        events.push(ev);
+                    }
+                }
+                while let Some(next) = source.next().await {
+                    match next {
+                        Ok(chunk) => {
+                            for ev in chunk.events {
+                                tracker.observe(&ev);
+                                events.push(ev);
+                            }
+                        }
+                        Err(e) => {
+                            events.push(StreamEvent::Error {
+                                kind: ErrorKind::Transient,
+                                message: e,
+                            });
+                            break;
+                        }
+                    }
+                }
+                let a = dialect::assembled_for_producer(client, &events, producer);
+                drop(tracker);
+                assembled_response(client, &model, &a)
+            }
+        }
+    }
+
+    /// Wrap a successful HTTP response into a source (sniffing the body regardless of headers).
+    async fn http_source(
+        &self,
+        resp: reqwest::Response,
+        dialect: ApiDialect,
+        timeouts: Timeouts,
+        deadline: tokio::time::Instant,
+    ) -> Result<Source, String> {
+        let stream = resp.bytes_stream().boxed();
+        let (kind, body) = match tokio::time::timeout_at(deadline, sniff_body(stream)).await {
+            Err(_) => return Err("timed out waiting for the upstream body".into()),
+            Ok(r) => r.map_err(|e| format!("upstream body error: {e}"))?,
+        };
+        let idle = timeouts.idle;
+        Ok(match kind {
+            BodyKind::Sse => Source::Sse {
+                body,
+                parser: SseParser::new(),
+                decoder: dialect::decoder_for(dialect),
+                done: false,
+                idle,
+            },
+            BodyKind::Json => Source::Json {
+                body: Some(body),
+                dialect,
+                idle,
+            },
+            BodyKind::Unknown => {
+                // Empty or unrecognized: decode as SSE so an empty body reads as an empty stream.
+                Source::Sse {
+                    body,
+                    parser: SseParser::new(),
+                    decoder: dialect::decoder_for(dialect),
+                    done: false,
+                    idle,
+                }
+            }
+        })
+    }
+
+    fn mode_for(
+        &self,
+        upstream: ApiDialect,
+        kind: BodyKind,
+        passthrough_body: bool,
+        producer: pill_router_core::ModelFamily,
+    ) -> Mode {
+        if !passthrough_body || upstream != self.client() {
+            return Mode::Translate;
+        }
+        if self.ctx.endpoint == Endpoint::Compact {
+            return Mode::Passthrough;
+        }
+        // Raw bytes would carry foreign-family signatures to the client
+        // (e.g. a Gemini model behind an Anthropic-dialect API): re-encode.
+        if matches!(
+            self.client(),
+            ApiDialect::AnthropicMessages | ApiDialect::OpenaiResponses
+        ) && !dialect::client_keeps_signatures(self.client(), producer)
+        {
+            return Mode::Translate;
+        }
+        let upstream_streams = kind == BodyKind::Sse;
+        if upstream_streams == self.ctx.client_stream {
+            Mode::Passthrough
+        } else {
+            Mode::Translate
+        }
+    }
+
+    /// Shared tail of an HTTP attempt once headers are back.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_http(
+        &mut self,
+        t: &Target<'_>,
+        sent: Sent,
+        sent_at: DateTime<Utc>,
+        started: Instant,
+        passthrough_body: bool,
+        retry_statuses: &[u16],
+        provider_guard: Option<InFlightGuard>,
+        // Taken only when the response commits; otherwise it stays with the
+        // caller until the rejection has been recorded.
+        admission: &mut Option<Admission>,
+        timeouts: Timeouts,
+        deadline: tokio::time::Instant,
+    ) -> Result<Outcome, (ErrorKind, Option<StatusCode>, HeaderMap, String)> {
+        let dialect = t.upstream_dialect.expect("http target has a dialect");
+        match sent {
+            Sent::Network(e) => Err((ErrorKind::Transient, None, HeaderMap::new(), e)),
+            Sent::Status(status, headers, text) => {
+                let kind = classify_status(status, &headers, &text, retry_statuses);
+                Err((kind, Some(status), headers, text))
+            }
+            Sent::Ok(resp) => {
+                let mut source = self
+                    .http_source(resp, dialect, timeouts, deadline)
+                    .await
+                    .map_err(|e| (ErrorKind::Transient, None, HeaderMap::new(), e))?;
+                let require_progress = self.ctx.endpoint != Endpoint::Compact;
+                match peek(&mut source, require_progress, started, deadline).await {
+                    Peek::Committed { buffered, ttft_ms } => {
+                        let producer = committed_family(t, &buffered);
+                        let mode =
+                            self.mode_for(dialect, source.body_kind(), passthrough_body, producer);
+                        Ok(Outcome::Done(
+                            self.commit(
+                                t,
+                                source,
+                                buffered,
+                                mode,
+                                sent_at,
+                                ttft_ms,
+                                provider_guard,
+                                admission.take(),
+                            )
+                            .await,
+                        ))
+                    }
+                    Peek::Failed { kind, message } => Err((kind, None, HeaderMap::new(), message)),
+                    Peek::Empty => Err((
+                        ErrorKind::Transient,
+                        None,
+                        HeaderMap::new(),
+                        "empty completion from upstream".into(),
+                    )),
+                }
+            }
+        }
+    }
+
+    fn client_error(&self, status: StatusCode, text: &str, upstream: ApiDialect) -> Response {
+        if upstream == self.client() {
+            let mut resp = Response::new(Body::from(text.to_string()));
+            *resp.status_mut() = status;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            return resp;
+        }
+        error_response(self.client(), status, "invalid_request_error", text)
+    }
+
+    async fn attempt_api(&mut self, p: &'a ApiProviderConfig, admission: Admission) -> Outcome {
+        // `admission` (breaker probe + spend reservation) is released on every
+        // path out of here unless the committed response takes ownership.
+        let mut admission = Some(admission);
+        let upstream_model = p.upstream_model(&self.plan.model).to_string();
+        let Some(url) = api_url(
+            p,
+            self.ctx.endpoint,
+            &upstream_model,
+            self.ctx.client_stream,
+        ) else {
+            return Outcome::Next(format!(
+                "provider `{}` does not support this endpoint",
+                p.id
+            ));
+        };
+        let target = Target {
+            key: api_key(&p.id),
+            upstream_dialect: Some(p.dialect),
+            upstream_model: upstream_model.clone(),
+            api: Some(p),
+            account: None,
+        };
+        let passthrough = p.dialect == self.client() && !p.transforms.inline_remote_images;
+        let mut body = match self
+            .upstream_body(
+                p.dialect,
+                &upstream_model,
+                target.family(),
+                passthrough,
+                p.transforms.inline_remote_images,
+            )
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                record_error(
+                    self.state,
+                    ErrorProvenance::Local,
+                    &self.plan.model,
+                    Some(&api_key(&p.id)),
+                    None,
+                    "request_build",
+                    &e,
+                );
+                return Outcome::Client(error_response(
+                    self.client(),
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &e,
+                ));
+            }
+        };
+        apply_transforms(&mut body, p);
+        let body_bytes = body.to_string().into_bytes();
+        let timeouts = Timeouts::for_secs(p.timeout_secs);
+        let keys = self.state.pool.keys(&p.id);
+        let key_iter: Vec<Option<String>> = if keys.is_empty() {
+            vec![None]
+        } else {
+            keys.iter()
+                .map(|(_, k)| Some(k.expose().to_string()))
+                .collect()
+        };
+        let mut last = String::new();
+        for key in key_iter {
+            let headers = auth_headers(p, key.as_deref(), self.ctx.anthropic_beta.as_deref());
+            let guard = self.state.pool.start(&p.id);
+            let sent_at = self.state.router.now();
+            let started = Instant::now();
+            let deadline = tokio::time::Instant::now() + timeouts.first_progress;
+            let sent = send(self.state, &url, &headers, body_bytes.clone(), deadline).await;
+            match self
+                .finish_http(
+                    &target,
+                    sent,
+                    sent_at,
+                    started,
+                    passthrough,
+                    &p.retry_statuses,
+                    Some(guard),
+                    &mut admission,
+                    timeouts,
+                    deadline,
+                )
+                .await
+            {
+                Ok(o) => return o,
+                Err((ErrorKind::Auth, status, _, text)) => {
+                    // Try the next key of the same provider.
+                    record_error(
+                        self.state,
+                        ErrorProvenance::Upstream,
+                        &self.plan.model,
+                        Some(&target.key),
+                        status.map(|s| s.as_u16()),
+                        "auth",
+                        &text,
+                    );
+                    last = text;
+                    continue;
+                }
+                Err((ErrorKind::Invalid, Some(status), _, text)) => {
+                    self.reject(&target, ErrorKind::Invalid, Some(status), None, &text);
+                    return Outcome::Client(self.client_error(status, &text, p.dialect));
+                }
+                Err((kind, status, headers, text)) => {
+                    self.reject(&target, kind, status, retry_hint(&headers, &text), &text);
+                    return Outcome::Next(text);
+                }
+            }
+        }
+        drop(admission);
+        Outcome::Next(format!("all keys rejected: {last}"))
+    }
+
+    /// A usable credential for `acct`: the refresher's (refreshed when
+    /// expiring) when one is wired, else the vault copy.
+    async fn oauth_credential(&self, acct: &AccountConfig) -> Result<OAuthCredential, Outcome> {
+        let key = account_key(&acct.id);
+        if let Some(r) = self.state.refresher() {
+            match r.fresh(&acct.id).await {
+                Ok(c) => return Ok(c),
+                Err(e) => {
+                    tracing::warn!(account = %acct.id, error = %e, "credential refresh failed; using stored credential");
+                }
+            }
+        }
+        match self
+            .state
+            .db
+            .account_credential_secret(&self.state.vault, &acct.id)
+        {
+            Ok(Some(s)) => {
+                OAuthCredential::from_secret(&s).map_err(|e| Outcome::Next(e.to_string()))
+            }
+            Ok(None) => {
+                self.state
+                    .router
+                    .quotas()
+                    .set_flags(&acct.id, Some(true), None);
+                record_error(
+                    self.state,
+                    ErrorProvenance::Local,
+                    &self.plan.model,
+                    Some(&key),
+                    None,
+                    "needs_signin",
+                    "no stored credential",
+                );
+                Err(Outcome::Next("account has no stored credential".into()))
+            }
+            Err(e) => Err(Outcome::Next(e.to_string())),
+        }
+    }
+
+    async fn attempt_oauth(&mut self, acct: &'a AccountConfig) -> Outcome {
+        let key = account_key(&acct.id);
+        let mut cred = match self.oauth_credential(acct).await {
+            Ok(c) => c,
+            Err(o) => return o,
+        };
+        let compact = self.ctx.endpoint == Endpoint::Compact;
+        let build = |cred: &OAuthCredential| {
+            oauth_target(
+                acct,
+                cred,
+                &self.cfg.pollers,
+                self.ctx.anthropic_beta.as_deref(),
+                compact,
+            )
+        };
+        let mut ot = match build(&cred) {
+            Ok(t) => t,
+            Err(e) => return Outcome::Next(e.to_string()),
+        };
+        if compact && ot.dialect != ApiDialect::OpenaiResponses {
+            return Outcome::Next("compaction is not supported on this account type".into());
+        }
+        let target = Target {
+            key: key.clone(),
+            upstream_dialect: Some(ot.dialect),
+            upstream_model: self.plan.model.clone(),
+            api: None,
+            account: Some(acct),
+        };
+        let passthrough = ot.dialect == self.client();
+        let body = match self
+            .upstream_body(
+                ot.dialect,
+                &self.plan.model.clone(),
+                target.family(),
+                passthrough,
+                false,
+            )
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return Outcome::Client(error_response(
+                    self.client(),
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &e,
+                ));
+            }
+        };
+        let body_bytes = body.to_string().into_bytes();
+        let timeouts = Timeouts::for_secs(600);
+        let mut refreshed = false;
+        loop {
+            let sent_at = self.state.router.now();
+            let started = Instant::now();
+            let deadline = tokio::time::Instant::now() + timeouts.first_progress;
+            let sent = send(
+                self.state,
+                &ot.url,
+                &ot.headers,
+                body_bytes.clone(),
+                deadline,
+            )
+            .await;
+            // Provider usage headers update the quota graph (monotonic per account).
+            let hdrs = match &sent {
+                Sent::Ok(r) => Some(r.headers().clone()),
+                Sent::Status(_, h, _) => Some(h.clone()),
+                Sent::Network(_) => None,
+            };
+            if let Some(h) = hdrs {
+                let rl = match acct.provider {
+                    SubscriptionProvider::Codex => parse_codex_headers(&h, sent_at),
+                    _ => parse_unified_headers(&h),
+                };
+                self.state
+                    .rate_limits
+                    .apply(&self.state.router, acct, &rl, sent_at);
+            }
+            // A 401 gets exactly one single-flight refresh + resend.
+            if !refreshed {
+                if let (Sent::Status(st, _, _), Some(r)) = (&sent, self.state.refresher()) {
+                    if st.as_u16() == 401 {
+                        refreshed = true;
+                        match r
+                            .refresh_after_unauthorized(&acct.id, cred.access_token.expose())
+                            .await
+                        {
+                            Ok(fresh)
+                                if fresh.access_token.expose() != cred.access_token.expose() =>
+                            {
+                                cred = fresh;
+                                match build(&cred) {
+                                    Ok(t) => {
+                                        ot = t;
+                                        continue;
+                                    }
+                                    Err(e) => return Outcome::Next(e.to_string()),
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(account = %acct.id, error = %e, "token refresh after 401 failed");
+                            }
+                        }
+                    }
+                }
+            }
+            return match self
+                .finish_http(
+                    &target,
+                    sent,
+                    sent_at,
+                    started,
+                    passthrough,
+                    &[],
+                    None,
+                    &mut None,
+                    timeouts,
+                    deadline,
+                )
+                .await
+            {
+                Ok(o) => o,
+                Err((ErrorKind::Invalid, Some(status), _, text)) => {
+                    Outcome::Client(self.client_error(status, &text, ot.dialect))
+                }
+                Err((kind, status, headers, text)) => {
+                    self.reject(&target, kind, status, retry_hint(&headers, &text), &text);
+                    Outcome::Next(text)
+                }
+            };
+        }
+    }
+
+    async fn attempt_backend(&mut self, acct: &'a AccountConfig) -> Outcome {
+        let key = account_key(&acct.id);
+        let Some(backend) = self.state.backend.clone() else {
+            record_error(
+                self.state,
+                ErrorProvenance::Local,
+                &self.plan.model,
+                Some(&key),
+                None,
+                "no_backend",
+                "no subscription backend is configured for HTTP clients",
+            );
+            return Outcome::Next("no subscription backend configured".into());
+        };
+        if self.ctx.endpoint == Endpoint::Compact {
+            return Outcome::Next("compaction is not supported through the harness backend".into());
+        }
+        let mut req = match self.canonical() {
+            Ok(c) => c,
+            Err(e) => {
+                return Outcome::Client(error_response(
+                    self.client(),
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &e,
+                ));
+            }
+        };
+        req.model = self.plan.model.clone();
+        let sent_at = self.state.router.now();
+        let ctx = ExecContext {
+            private: self.ctx.private,
+            session: self.ctx.session.clone(),
+            sent_at,
+            model: self.plan.model.clone(),
+        };
+        let target = Target {
+            key: key.clone(),
+            upstream_dialect: None,
+            upstream_model: self.plan.model.clone(),
+            api: None,
+            account: Some(acct),
+        };
+        sanitize_signatures(
+            &mut req,
+            target.family(),
+            self.ctx.ns(),
+            &self.state.signatures,
+        );
+        let started = Instant::now();
+        let first_progress = std::time::Duration::from_secs(
+            self.cfg
+                .harness
+                .first_output_timeout_secs
+                .unwrap_or(BACKEND_FIRST_PROGRESS_SECS)
+                .max(1),
+        );
+        let deadline = tokio::time::Instant::now() + first_progress;
+        // Keep the typed backend error (lock kind, reset time) of a stream
+        // that fails before committing; the peek only sees its text.
+        let first_err: std::sync::Arc<std::sync::Mutex<Option<ExecError>>> = Default::default();
+        let slot = first_err.clone();
+        let stream =
+            match tokio::time::timeout_at(deadline, backend.execute(acct, &req, &ctx)).await {
+                Ok(Ok(s)) => s
+                    .inspect(move |r| {
+                        if let Err(e) = r {
+                            let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+                            g.get_or_insert_with(|| e.clone());
+                        }
+                    })
+                    .boxed(),
+                Ok(Err(e)) => return self.backend_error(&target, e),
+                Err(_) => {
+                    let msg = "timed out starting the harness session";
+                    self.reject(&target, ErrorKind::Transient, None, None, msg);
+                    return Outcome::Next(msg.into());
+                }
+            };
+        let mut source = Source::Events(stream);
+        match peek(&mut source, true, started, deadline).await {
+            Peek::Committed { buffered, ttft_ms } => Outcome::Done(
+                self.commit(
+                    &target,
+                    source,
+                    buffered,
+                    Mode::Translate,
+                    sent_at,
+                    ttft_ms,
+                    None,
+                    None,
+                )
+                .await,
+            ),
+            Peek::Failed { kind, message } => {
+                let typed = first_err.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(e) = typed {
+                    return self.backend_error(&target, e);
+                }
+                self.reject(&target, kind, None, None, &message);
+                Outcome::Next(message)
+            }
+            Peek::Empty => {
+                self.reject(
+                    &target,
+                    ErrorKind::Transient,
+                    None,
+                    None,
+                    "empty completion from harness",
+                );
+                Outcome::Next("empty completion from harness".into())
+            }
+        }
+    }
+
+    fn backend_error(&self, target: &Target<'_>, e: ExecError) -> Outcome {
+        match &e {
+            ExecError::QuotaExhausted { reset_at } => {
+                record_error(
+                    self.state,
+                    ErrorProvenance::Upstream,
+                    &self.plan.model,
+                    Some(&target.key),
+                    None,
+                    "quota_exhausted",
+                    &e.to_string(),
+                );
+                self.state.router.observe_rejection(
+                    &target.key,
+                    LockKind::Hard,
+                    None,
+                    *reset_at,
+                    "harness quota exhausted",
+                );
+                Outcome::Next(e.to_string())
+            }
+            ExecError::RateLimited { retry_at } => {
+                let retry = retry_at.map(|t| t - self.state.router.now());
+                let retry = retry.filter(|d| *d > ChronoDuration::zero());
+                self.reject(target, ErrorKind::Transient, None, retry, &e.to_string());
+                Outcome::Next(e.to_string())
+            }
+            // Not the target's fault: skip it without a lock.
+            ExecError::Unsupported(m) => Outcome::Next(m.clone()),
+            ExecError::Client(m) => Outcome::Client(error_response(
+                self.client(),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                m,
+            )),
+            _ => {
+                self.reject(target, e.kind(), None, None, &e.to_string());
+                Outcome::Next(e.to_string())
+            }
+        }
+    }
+}
+
+/// Run the full failover loop for one request.
+pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
+    let guard = state.inflight.enter();
+    let client = ctx.endpoint.client_dialect();
+    let cfg = state.config.current();
+    if let Some(c) = &ctx.caller {
+        if !c.allows(&ctx.model) {
+            record_error(
+                state,
+                ErrorProvenance::Local,
+                &ctx.model,
+                None,
+                Some(403),
+                "model_not_allowed",
+                "API key is not allowed to use this model",
+            );
+            return error_response(
+                client,
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                &format!("this API key is not allowed to use model `{}`", ctx.model),
+            );
+        }
+    }
+    let plan = match state.router.plan(&cfg, &ctx.model, ctx.session.as_ref()) {
+        Ok(p) => p,
+        Err(RouteError::UnknownModel(m)) => {
+            record_error(
+                state,
+                ErrorProvenance::Local,
+                &m,
+                None,
+                Some(404),
+                "unknown_model",
+                "model has no route",
+            );
+            return error_response(
+                client,
+                StatusCode::NOT_FOUND,
+                "not_found_error",
+                &format!("unknown model `{m}`"),
+            );
+        }
+        Err(e @ RouteError::NoCapacity { .. }) => {
+            record_error(
+                state,
+                ErrorProvenance::Local,
+                &ctx.model,
+                None,
+                Some(503),
+                "no_capacity",
+                &e.to_string(),
+            );
+            return error_response(
+                client,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                &e.to_string(),
+            );
+        }
+    };
+    if let Some(msg) = state.plan_subscription_refusal(&plan) {
+        return error_response(client, StatusCode::FORBIDDEN, "permission_error", &msg);
+    }
+    let mut engine = Engine {
+        state,
+        ctx: &ctx,
+        cfg: &cfg,
+        plan: &plan,
+        canonical: None,
+        request_guard: Some(guard),
+        strip_usage_chunk: false,
+    };
+    let mut last = String::from("no eligible target");
+    // Harness targets cannot run client-side tool schemas: such requests skip
+    // them (no lock) and answer 400 only when nothing else could serve them.
+    let client_tools =
+        ctx.body.get("tools").is_some() && engine.canonical().is_ok_and(|c| !c.tools.is_empty());
+    let (mut considered, mut tool_skips) = (0usize, 0usize);
+    for tier in &plan.tiers {
+        match &tier.kind {
+            PlannedTierKind::Subscription { candidates, .. } => {
+                for cand in candidates {
+                    let Some(acct) = cfg.account(&cand.account_id) else {
+                        continue;
+                    };
+                    considered += 1;
+                    let via_oauth = crate::oauth::http_oauth_allowed(acct).is_ok();
+                    if client_tools && !via_oauth {
+                        tool_skips += 1;
+                        last = crate::backend::CLIENT_TOOLS_UNSUPPORTED.to_string();
+                        continue;
+                    }
+                    if let Some(ms) = cand.wait_ms {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                    let outcome = if via_oauth {
+                        engine.attempt_oauth(acct).await
+                    } else {
+                        engine.attempt_backend(acct).await
+                    };
+                    match outcome {
+                        Outcome::Done(r) | Outcome::Client(r) => return r,
+                        Outcome::Next(e) => last = e,
+                    }
+                }
+            }
+            PlannedTierKind::Api { providers } => {
+                for id in state.pool.order(providers, tier.strategy, &cfg) {
+                    let Some(p) = cfg.api_provider(&id) else {
+                        continue;
+                    };
+                    considered += 1;
+                    let estimate = estimate_cost_usd(&p.pricing, &ctx.body, ctx.body_len);
+                    let admission = match state.pool.admit(p, estimate) {
+                        Ok(a) => a,
+                        Err(reason) => {
+                            last = format!("provider `{id}` skipped: {}", reason.as_str());
+                            continue;
+                        }
+                    };
+                    match engine.attempt_api(p, admission).await {
+                        Outcome::Done(r) | Outcome::Client(r) => return r,
+                        Outcome::Next(e) => last = e,
+                    }
+                }
+            }
+        }
+    }
+    if considered > 0 && tool_skips == considered {
+        let msg = "client-side `tools` are not supported on subscription (ACP harness) routes; \
+                   connect via ACP (/acp) or add an API provider tier to this model";
+        record_error(
+            state,
+            ErrorProvenance::Local,
+            &plan.model,
+            None,
+            Some(400),
+            "client_tools_unsupported",
+            msg,
+        );
+        return error_response(
+            client,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            msg,
+        );
+    }
+    record_error(
+        state,
+        ErrorProvenance::Upstream,
+        &plan.model,
+        None,
+        Some(503),
+        "all_targets_failed",
+        &last,
+    );
+    error_response(
+        client,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "overloaded_error",
+        &format!("every target failed; last error: {last}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn retry_hints_from_headers_and_bodies() {
+        assert_eq!(
+            retry_hint(&hdrs(&[("retry-after-ms", "1500")]), ""),
+            Some(ChronoDuration::milliseconds(1500))
+        );
+        assert_eq!(
+            retry_hint(&hdrs(&[("retry-after", "7")]), ""),
+            Some(ChronoDuration::seconds(7))
+        );
+        let gemini = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
+            {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"13.5s"}]}}"#;
+        assert_eq!(
+            retry_hint(&HeaderMap::new(), gemini),
+            Some(ChronoDuration::milliseconds(13_500))
+        );
+        let codex = r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#;
+        assert_eq!(
+            retry_hint(&HeaderMap::new(), codex),
+            Some(ChronoDuration::seconds(3600))
+        );
+        assert_eq!(retry_hint(&HeaderMap::new(), "not json"), None);
+        // Absurd values are clamped, negative ones ignored.
+        assert!(
+            retry_hint(&hdrs(&[("retry-after", "99999999")]), "").unwrap()
+                <= ChronoDuration::days(8)
+        );
+        assert_eq!(retry_hint(&hdrs(&[("retry-after", "-5")]), ""), None);
+    }
+
+    #[test]
+    fn stream_usage_injection_only_when_missing() {
+        let mut b = json!({"stream": true});
+        assert!(ensure_stream_usage(&mut b));
+        assert_eq!(b["stream_options"]["include_usage"], true);
+        let mut b = json!({"stream": true, "stream_options": {"include_usage": false, "x": 1}});
+        assert!(ensure_stream_usage(&mut b));
+        assert_eq!(b["stream_options"], json!({"include_usage": true, "x": 1}));
+        let mut b = json!({"stream": true, "stream_options": {"include_usage": true}});
+        assert!(!ensure_stream_usage(&mut b));
+    }
+
+    #[test]
+    fn usage_stripper_drops_only_the_usage_chunk() {
+        let mut s = UsageStripper::new(true);
+        let a = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n";
+        let u = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3}}\n\n";
+        let done = "data: [DONE]\n\n";
+        let mut out = Vec::new();
+        // Split across chunk boundaries on purpose.
+        let all = format!("{a}{u}{done}");
+        for piece in all.as_bytes().chunks(7) {
+            if let Some(b) = s.filter(Bytes::copy_from_slice(piece)) {
+                out.extend_from_slice(&b);
+            }
+        }
+        if let Some(b) = s.finish() {
+            out.extend_from_slice(&b);
+        }
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{a}{done}"));
+        let mut pass = UsageStripper::new(false);
+        assert_eq!(
+            pass.filter(Bytes::from(u.to_string())).unwrap(),
+            Bytes::from(u.to_string())
+        );
+    }
+
+    #[test]
+    fn estimate_uses_output_budget() {
+        let p = Pricing {
+            input_per_mtok: 1.0,
+            output_per_mtok: 10.0,
+            ..Default::default()
+        };
+        let e = estimate_cost_usd(&p, &json!({"max_tokens": 1000}), 4000);
+        assert!((e - (1000.0 * 1.0 + 1000.0 * 10.0) / 1e6).abs() < 1e-12);
+        assert_eq!(estimate_cost_usd(&Pricing::default(), &json!({}), 10), 0.0);
+    }
+
+    #[tokio::test]
+    async fn error_body_read_is_capped_and_time_bounded() {
+        let resp = |first: Bytes| {
+            let s = futures::stream::once(async move { Ok::<Bytes, std::io::Error>(first) })
+                .chain(futures::stream::pending());
+            reqwest::Response::from(
+                http::Response::builder()
+                    .status(500)
+                    .body(reqwest::Body::wrap_stream(s))
+                    .unwrap(),
+            )
+        };
+        let far = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let started = Instant::now();
+        let big = read_error_body(resp(Bytes::from(vec![b'x'; 200 * 1024])), far).await;
+        assert_eq!(big.len(), MAX_ERROR_BODY);
+        let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+        let partial = read_error_body(resp(Bytes::from_static(b"{\"err")), soon).await;
+        assert_eq!(partial, "{\"err");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn assembled_stream_error_is_not_a_200() {
+        let mut a = dialect::Assembled::default();
+        a.push(&StreamEvent::TextDelta {
+            text: "partial".into(),
+        });
+        a.push(&StreamEvent::Error {
+            kind: ErrorKind::Transient,
+            message: "connection reset".into(),
+        });
+        let r = assembled_response(ApiDialect::AnthropicMessages, "m", &a);
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        let mut q = dialect::Assembled::default();
+        q.push(&StreamEvent::Error {
+            kind: ErrorKind::QuotaExhausted,
+            message: "usage limit".into(),
+        });
+        let r = assembled_response(ApiDialect::OpenaiChat, "m", &q);
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        let mut ok = dialect::Assembled::default();
+        ok.push(&StreamEvent::TextDelta { text: "hi".into() });
+        assert_eq!(
+            assembled_response(ApiDialect::OpenaiChat, "m", &ok).status(),
+            StatusCode::OK
+        );
+    }
+}

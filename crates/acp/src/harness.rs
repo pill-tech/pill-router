@@ -1,0 +1,974 @@
+//! Per-account harness processes with isolated homes.
+//!
+//! Each subscription account gets its own home at
+//! `<data_dir>/homes/<provider>/<account_id>/` (mode 0700). The official harness
+//! binary (`claude`, `codex`, `antigravity`, `muse acp`, or a configured
+//! override) runs with `HOME` and the provider config-dir variables pointed at
+//! that home and a scrubbed environment, so accounts never share credentials,
+//! caches or session state. Before spawning, the account's vault credential is
+//! written into the home in the harness's own credential format (0600).
+
+use parking_lot::Mutex;
+use pill_router_core::config::AccountConfig;
+use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider, Vault};
+
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::error::{AcpError, AcpResult};
+use crate::protocol::{Message, PROTOCOL_VERSION, RequestId, RpcError, methods};
+use crate::util::{create_private_dir, write_private_file};
+
+/// Environment variables passed through to harness processes. Everything else is scrubbed.
+const ENV_PASSTHROUGH: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TERM",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+];
+
+/// Credential file written for Muse device sign-ins (relative to the account home).
+pub const MUSE_CREDENTIAL_FILE: &str = ".muse/credentials.json";
+
+/// Longest single JSON-RPC line accepted from a harness. Longer lines are
+/// discarded (and logged) instead of growing memory without bound.
+pub const MAX_HARNESS_LINE: usize = 32 * 1024 * 1024;
+
+/// Per-session buffer of harness events awaiting the router's forwarder.
+const SUBSCRIBER_CAPACITY: usize = 4096;
+
+/// A command for any harness / provider CLI child process: the environment is
+/// cleared and only [`ENV_PASSTHROUGH`] plus the isolated-home variables are
+/// set, so no router secret (master key, API keys, tokens) can leak into a
+/// child. Every child spawn in this crate goes through here.
+pub fn scrubbed_command(binary: &str, home: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(home).env_clear().kill_on_drop(true);
+    for k in ENV_PASSTHROUGH {
+        if let Ok(v) = std::env::var(k) {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CODEX_HOME", home.join(".codex"));
+    cmd
+}
+
+/// Read one `\n`-terminated line of at most `max` bytes into `buf` (without the
+/// newline). Returns `Ok(None)` at EOF, `Ok(Some(false))` when the line was
+/// longer than `max` (its bytes are discarded), `Ok(Some(true))` otherwise.
+pub async fn read_capped_line<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut overflow = false;
+    let mut any = false;
+    loop {
+        let chunk = r.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(if any { Some(!overflow) } else { None });
+        }
+        any = true;
+        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(i) => (i, true),
+            None => (chunk.len(), false),
+        };
+        if !overflow {
+            if buf.len() + take > max {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        let consumed = if done { take + 1 } else { take };
+        r.consume(consumed);
+        if done {
+            return Ok(Some(!overflow));
+        }
+    }
+}
+
+/// Make an id safe to use as a single path component.
+pub fn sanitize_component(id: &str) -> String {
+    let s: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() || s.chars().all(|c| c == '.') {
+        "_".to_string()
+    } else {
+        s
+    }
+}
+
+/// `<data_dir>/homes/<provider>/<account_id>/` (see [`pill_router_core::layout`]).
+pub fn account_home(data_dir: &Path, provider: SubscriptionProvider, account_id: &str) -> PathBuf {
+    pill_router_core::layout::DataLayout::of(data_dir)
+        .homes
+        .join(provider.as_str())
+        .join(sanitize_component(account_id))
+}
+
+/// Path of the harness-native credential file inside an account home.
+pub fn credential_path(provider: SubscriptionProvider, home: &Path) -> PathBuf {
+    match provider {
+        SubscriptionProvider::ClaudeCode => home.join(".claude/.credentials.json"),
+        SubscriptionProvider::Codex => home.join(".codex/auth.json"),
+        SubscriptionProvider::Muse => home.join(MUSE_CREDENTIAL_FILE),
+        SubscriptionProvider::Antigravity => home.join(".pill-router/credentials.json"),
+    }
+}
+
+fn jwt_exp(token: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use base64::Engine;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    crate::util::parse_time(v.get("exp")?)
+}
+
+/// Parse the harness-native credential file in `home` (the inverse of
+/// [`materialize_credential`]). `None` when missing or unreadable.
+pub fn read_home_credential(
+    provider: SubscriptionProvider,
+    home: &Path,
+) -> Option<(OAuthCredential, std::time::SystemTime)> {
+    use pill_router_core::SecretString;
+    let path = credential_path(provider, home);
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let s = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
+    let cred = match provider {
+        SubscriptionProvider::Muse => OAuthCredential {
+            access_token: SecretString::new(text),
+            ..Default::default()
+        },
+        SubscriptionProvider::ClaudeCode => {
+            let v: Value = serde_json::from_str(&text).ok()?;
+            let o = v.get("claudeAiOauth")?;
+            OAuthCredential {
+                access_token: SecretString::new(s(o.get("accessToken"))?),
+                refresh_token: s(o.get("refreshToken")).map(SecretString::new),
+                id_token: None,
+                expires_at: o.get("expiresAt").and_then(crate::util::parse_time),
+                account_ref: None,
+                plan_tier: s(o.get("subscriptionType")),
+            }
+        }
+        SubscriptionProvider::Codex => {
+            let v: Value = serde_json::from_str(&text).ok()?;
+            let t = v.get("tokens")?;
+            let access = s(t.get("access_token"))?;
+            OAuthCredential {
+                expires_at: jwt_exp(&access),
+                access_token: SecretString::new(access),
+                refresh_token: s(t.get("refresh_token")).map(SecretString::new),
+                id_token: s(t.get("id_token")).map(SecretString::new),
+                account_ref: s(t.get("account_id")),
+                plan_tier: None,
+            }
+        }
+        SubscriptionProvider::Antigravity => {
+            let v: Value = serde_json::from_str(&text).ok()?;
+            OAuthCredential {
+                access_token: SecretString::new(s(v.get("access_token"))?),
+                refresh_token: s(v.get("refresh_token")).map(SecretString::new),
+                id_token: None,
+                expires_at: v.get("expires_at").and_then(crate::util::parse_time),
+                account_ref: s(v.get("account_ref")),
+                plan_tier: None,
+            }
+        }
+    };
+    Some((cred, mtime))
+}
+
+/// Claude Code tools denied on the router's own files (vault key, sibling
+/// account homes and credentials) inside every isolated Claude Code home.
+const DENIED_TOOLS: &[&str] = &["Read", "Grep", "Glob", "Edit", "Write"];
+
+/// Deny rules for `data_dir` in Claude Code permission syntax (`//` = absolute path).
+pub fn claude_deny_rules(data_dir: &Path) -> Vec<String> {
+    let data = data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    let layout = pill_router_core::layout::DataLayout::of(&data);
+    let mut rules = Vec::new();
+    for dir in [
+        data.as_path(),
+        layout.private.as_path(),
+        layout.homes.as_path(),
+    ] {
+        let d = dir.display().to_string();
+        let d = d.trim_end_matches('/');
+        for tool in DENIED_TOOLS {
+            rules.push(format!("{tool}(/{d}/**)"));
+        }
+        // Shell commands naming the directory (best effort: a shell can always
+        // build a path at run time, see SECURITY.md).
+        rules.push(format!("Bash(*{d}*)"));
+    }
+    rules
+}
+
+/// Merge [`claude_deny_rules`] into `<home>/.claude/settings.json`, keeping
+/// every existing setting and rule. A malformed settings file is replaced.
+pub fn write_claude_settings(home: &Path, data_dir: &Path) -> std::io::Result<()> {
+    let path = home.join(".claude/settings.json");
+    let mut v: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if !v.get("permissions").is_some_and(Value::is_object) {
+        v["permissions"] = json!({});
+    }
+    let perms = &mut v["permissions"];
+    if !perms.get("deny").is_some_and(Value::is_array) {
+        perms["deny"] = json!([]);
+    }
+    let deny = perms["deny"].as_array_mut().expect("array");
+    let mut changed = !path.exists();
+    for rule in claude_deny_rules(data_dir) {
+        if !deny.iter().any(|r| r.as_str() == Some(rule.as_str())) {
+            deny.push(Value::String(rule));
+            changed = true;
+        }
+    }
+    if changed {
+        let body = serde_json::to_vec_pretty(&v).map_err(std::io::Error::other)?;
+        write_private_file(&path, &body)?;
+    }
+    Ok(())
+}
+
+/// Write `cred` into `home` in the harness's native credential format (0600 files).
+pub fn materialize_credential(
+    provider: SubscriptionProvider,
+    home: &Path,
+    cred: &OAuthCredential,
+) -> std::io::Result<PathBuf> {
+    let (path, body) = match provider {
+        SubscriptionProvider::ClaudeCode => (
+            home.join(".claude/.credentials.json"),
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": cred.access_token.expose(),
+                    "refreshToken": cred.refresh_token.as_ref().map(|s| s.expose()),
+                    "expiresAt": cred.expires_at.map(|t| t.timestamp_millis()),
+                    "subscriptionType": cred.plan_tier,
+                }
+            }),
+        ),
+        SubscriptionProvider::Codex => (
+            home.join(".codex/auth.json"),
+            json!({
+                "OPENAI_API_KEY": null,
+                "tokens": {
+                    "id_token": cred.id_token.as_ref().map(|s| s.expose()),
+                    "access_token": cred.access_token.expose(),
+                    "refresh_token": cred.refresh_token.as_ref().map(|s| s.expose()),
+                    "account_id": cred.account_ref,
+                },
+                "last_refresh": chrono::Utc::now(),
+            }),
+        ),
+        SubscriptionProvider::Muse => {
+            // Device sign-in stores the CLI-written credential file verbatim.
+            let path = home.join(MUSE_CREDENTIAL_FILE);
+            write_private_file(&path, cred.access_token.expose().as_bytes())?;
+            return Ok(path);
+        }
+        SubscriptionProvider::Antigravity => (
+            home.join(".pill-router/credentials.json"),
+            json!({
+                "access_token": cred.access_token.expose(),
+                "refresh_token": cred.refresh_token.as_ref().map(|s| s.expose()),
+                "expires_at": cred.expires_at,
+                "account_ref": cred.account_ref,
+            }),
+        ),
+    };
+    let text = serde_json::to_vec_pretty(&body).map_err(std::io::Error::other)?;
+    write_private_file(&path, &text)?;
+    Ok(path)
+}
+
+/// Something the harness sent that is addressed to a client session.
+#[derive(Debug)]
+pub enum ChildEvent {
+    Notification {
+        method: String,
+        params: Value,
+    },
+    /// Agent→client request (permission prompts, fs reads...). Answer with [`AcpChild::respond`].
+    Request {
+        id: RequestId,
+        method: String,
+        params: Value,
+    },
+    /// Ordering barrier: completes once every earlier event for the session was consumed.
+    Flush(oneshot::Sender<()>),
+}
+
+struct Shared {
+    pending: Mutex<HashMap<RequestId, oneshot::Sender<Result<Value, RpcError>>>>,
+    subscribers: Mutex<HashMap<String, mpsc::Sender<ChildEvent>>>,
+    alive: AtomicBool,
+    out_tx: mpsc::UnboundedSender<String>,
+}
+
+impl Shared {
+    fn fail_all(&self, why: &str) {
+        self.alive.store(false, Ordering::SeqCst);
+        let pending: Vec<_> = self.pending.lock().drain().collect();
+        for (_, tx) in pending {
+            let _ = tx.send(Err(RpcError::internal(why.to_string())));
+        }
+    }
+
+    async fn dispatch(&self, line: &str) {
+        let msg = match Message::parse_str(line) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!(error = %e, "harness emitted a non JSON-RPC line");
+                return;
+            }
+        };
+        match msg {
+            Message::Response { id, result } => {
+                if let Some(tx) = self.pending.lock().remove(&id) {
+                    let _ = tx.send(result);
+                }
+            }
+            Message::Notification { method, params } => {
+                let sub = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .and_then(|sid| self.subscribers.lock().get(sid).cloned());
+                if let Some(tx) = sub {
+                    // Bounded: a slow consumer applies backpressure to the harness.
+                    let _ = tx.send(ChildEvent::Notification { method, params }).await;
+                }
+            }
+            Message::Request { id, method, params } => {
+                let target = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .and_then(|sid| self.subscribers.lock().get(sid).cloned());
+                let undelivered = match target {
+                    Some(tx) => match tx.send(ChildEvent::Request { id, method, params }).await {
+                        Ok(()) => None,
+                        Err(mpsc::error::SendError(ChildEvent::Request { id, method, .. })) => {
+                            Some((id, method))
+                        }
+                        Err(_) => None,
+                    },
+                    None => Some((id, method)),
+                };
+                if let Some((id, method)) = undelivered {
+                    let resp = Message::response(
+                        id,
+                        Err(RpcError::method_not_found(&format!(
+                            "{method} (no client attached)"
+                        ))),
+                    );
+                    let _ = self.out_tx.send(resp.to_line());
+                }
+            }
+        }
+    }
+}
+
+/// A running harness process speaking ACP over stdio.
+pub struct AcpChild {
+    account_id: String,
+    provider: SubscriptionProvider,
+    home: PathBuf,
+    shared: Arc<Shared>,
+    next_id: AtomicI64,
+    agent_info: Mutex<Value>,
+    // Dropping the child kills the process (kill_on_drop).
+    _child: tokio::sync::Mutex<Child>,
+}
+
+impl std::fmt::Debug for AcpChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpChild")
+            .field("account_id", &self.account_id)
+            .field("provider", &self.provider)
+            .field("alive", &self.is_alive())
+            .finish()
+    }
+}
+
+impl AcpChild {
+    /// Spawn `binary args...` in `home` and wire up the JSON-RPC reader/writer tasks.
+    pub fn spawn(
+        account_id: &str,
+        provider: SubscriptionProvider,
+        home: &Path,
+        binary: &str,
+        args: &[String],
+    ) -> AcpResult<Self> {
+        let mut cmd = scrubbed_command(binary, home);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| AcpError::Harness(format!("failed to spawn `{binary}`: {e}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AcpError::Harness("no stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AcpError::Harness("no stdout".into()))?;
+        let stderr = child.stderr.take();
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let shared = Arc::new(Shared {
+            pending: Mutex::new(HashMap::new()),
+            subscribers: Mutex::new(HashMap::new()),
+            alive: AtomicBool::new(true),
+            out_tx,
+        });
+
+        // Writer: serialize every outgoing line through one task.
+        let writer_shared = shared.clone();
+        tokio::spawn(async move {
+            let mut stdin = stdin;
+            while let Some(line) = out_rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                    writer_shared.fail_all("harness stdin closed");
+                    break;
+                }
+            }
+        });
+
+        // Reader: dispatch responses, notifications and agent→client requests.
+        let reader_shared = shared.clone();
+        let acct = account_id.to_string();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            loop {
+                match read_capped_line(&mut reader, &mut buf, MAX_HARNESS_LINE).await {
+                    Ok(Some(true)) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        if !line.trim().is_empty() {
+                            reader_shared.dispatch(&line).await;
+                        }
+                    }
+                    Ok(Some(false)) => {
+                        tracing::warn!(account = %acct, max = MAX_HARNESS_LINE, "dropped an oversized harness line");
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            tracing::debug!(account = %acct, "harness stdout closed");
+            reader_shared.fail_all("harness exited");
+        });
+
+        if let Some(stderr) = stderr {
+            let acct = account_id.to_string();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::new();
+                while let Ok(Some(ok)) = read_capped_line(&mut reader, &mut buf, 64 * 1024).await {
+                    if ok {
+                        tracing::debug!(account = %acct, "harness stderr: {}", String::from_utf8_lossy(&buf));
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            account_id: account_id.to_string(),
+            provider,
+            home: home.to_path_buf(),
+            shared,
+            next_id: AtomicI64::new(1),
+            agent_info: Mutex::new(Value::Null),
+            _child: tokio::sync::Mutex::new(child),
+        })
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub fn provider(&self) -> SubscriptionProvider {
+        self.provider
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.shared.alive.load(Ordering::SeqCst)
+    }
+
+    /// The `initialize` result reported by the harness.
+    pub fn agent_info(&self) -> Value {
+        self.agent_info.lock().clone()
+    }
+
+    /// Send a request and await its response.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, RpcError> {
+        if !self.is_alive() {
+            return Err(RpcError::internal("harness is not running"));
+        }
+        let id = RequestId::Num(self.next_id.fetch_add(1, Ordering::SeqCst));
+        let (tx, rx) = oneshot::channel();
+        self.shared.pending.lock().insert(id.clone(), tx);
+        let line = Message::request(id.clone(), method, params).to_line();
+        if self.shared.out_tx.send(line).is_err() {
+            self.shared.pending.lock().remove(&id);
+            return Err(RpcError::internal("harness stdin closed"));
+        }
+        let fut = async {
+            rx.await
+                .unwrap_or_else(|_| Err(RpcError::internal("harness dropped the request")))
+        };
+        match timeout {
+            Some(t) => match tokio::time::timeout(t, fut).await {
+                Ok(r) => r,
+                Err(_) => {
+                    self.shared.pending.lock().remove(&id);
+                    Err(RpcError::internal(format!(
+                        "harness did not answer `{method}` within {t:?}"
+                    )))
+                }
+            },
+            None => fut.await,
+        }
+    }
+
+    pub fn notify(&self, method: &str, params: Value) {
+        let _ = self
+            .shared
+            .out_tx
+            .send(Message::notification(method, params).to_line());
+    }
+
+    /// Answer an agent→client request.
+    pub fn respond(&self, id: RequestId, result: Result<Value, RpcError>) {
+        let _ = self
+            .shared
+            .out_tx
+            .send(Message::response(id, result).to_line());
+    }
+
+    /// Receive every event addressed to `child_session_id` (bounded channel).
+    pub fn subscribe(&self, child_session_id: &str) -> mpsc::Receiver<ChildEvent> {
+        let (tx, rx) = mpsc::channel(SUBSCRIBER_CAPACITY);
+        self.shared
+            .subscribers
+            .lock()
+            .insert(child_session_id.to_string(), tx);
+        rx
+    }
+
+    /// Queue a barrier behind every event already dispatched to `child_session_id`.
+    /// Resolves once the subscriber has consumed them (or immediately if none).
+    pub fn flush(&self, child_session_id: &str) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let sub = self
+            .shared
+            .subscribers
+            .lock()
+            .get(child_session_id)
+            .cloned();
+        match sub {
+            Some(s) => match s.try_send(ChildEvent::Flush(tx)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(ev)) => {
+                    // Queue behind the backlog without blocking the caller.
+                    tokio::spawn(async move {
+                        if let Err(mpsc::error::SendError(ChildEvent::Flush(tx))) = s.send(ev).await
+                        {
+                            let _ = tx.send(());
+                        }
+                    });
+                }
+                Err(mpsc::error::TrySendError::Closed(ChildEvent::Flush(tx))) => {
+                    let _ = tx.send(());
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            },
+            None => {
+                let _ = tx.send(());
+            }
+        }
+        rx
+    }
+
+    pub fn unsubscribe(&self, child_session_id: &str) {
+        self.shared.subscribers.lock().remove(child_session_id);
+    }
+
+    async fn initialize(&self) -> AcpResult<()> {
+        let result = self
+            .request(
+                methods::INITIALIZE,
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": true, "writeTextFile": true},
+                        "terminal": false
+                    }
+                }),
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .map_err(|e| AcpError::Harness(format!("initialize failed: {e}")))?;
+        *self.agent_info.lock() = result;
+        Ok(())
+    }
+}
+
+/// Spawns and caches one harness process per account.
+pub struct HarnessManager {
+    config: ConfigStore,
+    db: Database,
+    vault: Arc<Vault>,
+    data_dir: PathBuf,
+    children: Mutex<HashMap<String, Arc<AcpChild>>>,
+    /// Per-account spawn/initialize lock: one slow harness never blocks others.
+    init_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl HarnessManager {
+    pub fn new(
+        config: ConfigStore,
+        db: Database,
+        vault: Arc<Vault>,
+        data_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            config,
+            db,
+            vault,
+            data_dir: data_dir.into(),
+            children: Mutex::new(HashMap::new()),
+            init_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn config(&self) -> &ConfigStore {
+        &self.config
+    }
+
+    pub fn home(&self, provider: SubscriptionProvider, account_id: &str) -> PathBuf {
+        account_home(&self.data_dir, provider, account_id)
+    }
+
+    /// Create the account home (0700) and reconcile its credential with the vault.
+    /// Claude Code homes also get deny rules for the router's data directory.
+    ///
+    /// The harness may rotate its own OAuth tokens while it runs. If the
+    /// credential file in the home is newer than the vault copy it is synced
+    /// back into the vault first; the vault copy is only written into the home
+    /// when the home copy is missing or strictly older.
+    pub fn prepare_home(&self, account: &AccountConfig) -> AcpResult<PathBuf> {
+        let home = self.home(account.provider, &account.id);
+        create_private_dir(&home)?;
+        if account.provider == SubscriptionProvider::ClaudeCode {
+            write_claude_settings(&home, &self.data_dir)?;
+        }
+        crate::credentials::reconcile_home_credential(
+            &self.db,
+            &self.vault,
+            account.provider,
+            &account.id,
+            &home,
+        )?;
+        Ok(home)
+    }
+
+    fn live(&self, account_id: &str) -> Option<Arc<AcpChild>> {
+        self.children
+            .lock()
+            .get(account_id)
+            .filter(|c| c.is_alive())
+            .cloned()
+    }
+
+    /// The live harness for `account`, spawning (or respawning) it when needed.
+    pub async fn child(&self, account: &AccountConfig) -> AcpResult<Arc<AcpChild>> {
+        if let Some(c) = self.live(&account.id) {
+            return Ok(c);
+        }
+        let lock = self
+            .init_locks
+            .lock()
+            .entry(account.id.clone())
+            .or_default()
+            .clone();
+        let _guard = lock.lock().await;
+        if let Some(c) = self.live(&account.id) {
+            return Ok(c);
+        }
+        let home = self.prepare_home(account)?;
+        let bin = self.config.current().harness.binary_for(account.provider);
+        let child = Arc::new(AcpChild::spawn(
+            &account.id,
+            account.provider,
+            &home,
+            &bin.path,
+            &bin.args,
+        )?);
+        child.initialize().await?;
+        self.children
+            .lock()
+            .insert(account.id.clone(), child.clone());
+        Ok(child)
+    }
+
+    /// Whether a harness process is live for `account_id` (non-blocking).
+    pub fn is_live(&self, account_id: &str) -> bool {
+        self.live(account_id).is_some()
+    }
+
+    /// Account ids with a live harness process.
+    pub async fn running(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .children
+            .lock()
+            .iter()
+            .filter(|(_, c)| c.is_alive())
+            .map(|(k, _)| k.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Stop one account's harness (e.g. after removal or sign-out).
+    pub async fn stop(&self, account_id: &str) {
+        self.children.lock().remove(account_id);
+    }
+
+    /// Stop every harness process.
+    pub async fn shutdown(&self) {
+        self.children.lock().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_settings_deny_the_data_dir_and_keep_existing_settings() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let home = data.join("homes/claude_code/a1");
+        let settings = home.join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings,
+            r#"{"model": "keep-me", "permissions": {"deny": ["Bash(rm *)"], "allow": ["Read(./x)"]}}"#,
+        )
+        .unwrap();
+        write_claude_settings(&home, &data).unwrap();
+        write_claude_settings(&home, &data).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(v["model"], "keep-me");
+        assert_eq!(v["permissions"]["allow"][0], "Read(./x)");
+        let deny: Vec<&str> = v["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(deny.contains(&"Bash(rm *)"));
+        let root = data.canonicalize().unwrap().display().to_string();
+        for tool in ["Read", "Grep", "Glob", "Edit", "Write"] {
+            let rule = format!("{tool}(/{root}/**)");
+            assert_eq!(deny.iter().filter(|r| **r == rule).count(), 1, "{rule}");
+            assert!(deny.contains(&format!("{tool}(/{root}/private/**)").as_str()));
+            assert!(deny.contains(&format!("{tool}(/{root}/homes/**)").as_str()));
+        }
+        assert!(deny.contains(&format!("Bash(*{root}*)").as_str()));
+    }
+
+    #[test]
+    fn sanitizes_ids() {
+        assert_eq!(sanitize_component("acct-1"), "acct-1");
+        assert_eq!(sanitize_component("../x"), ".._x");
+        assert_eq!(sanitize_component(".."), "_");
+        assert_eq!(sanitize_component("a/b c"), "a_b_c");
+        let p = account_home(Path::new("/d"), SubscriptionProvider::Codex, "x");
+        assert_eq!(p, PathBuf::from("/d/homes/codex/x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materializes_native_formats() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let cred = OAuthCredential {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            id_token: Some("it".into()),
+            expires_at: Some(chrono::Utc::now()),
+            account_ref: Some("acct-ref".into()),
+            plan_tier: None,
+        };
+        let p = materialize_credential(SubscriptionProvider::ClaudeCode, d.path(), &cred).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["claudeAiOauth"]["accessToken"], "at");
+        assert!(v["claudeAiOauth"]["expiresAt"].is_i64());
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let p = materialize_credential(SubscriptionProvider::Codex, d.path(), &cred).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["tokens"]["account_id"], "acct-ref");
+        assert_eq!(v["tokens"]["refresh_token"], "rt");
+    }
+
+    #[tokio::test]
+    async fn capped_lines() {
+        let data = b"short\n0123456789abcdef\nok\nlast".to_vec();
+        let mut r = tokio::io::BufReader::with_capacity(4, &data[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_capped_line(&mut r, &mut buf, 8).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(buf, b"short");
+        assert_eq!(
+            read_capped_line(&mut r, &mut buf, 8).await.unwrap(),
+            Some(false)
+        );
+        assert!(buf.is_empty());
+        assert_eq!(
+            read_capped_line(&mut r, &mut buf, 8).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(buf, b"ok");
+        assert_eq!(
+            read_capped_line(&mut r, &mut buf, 8).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(buf, b"last");
+        assert_eq!(read_capped_line(&mut r, &mut buf, 8).await.unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scrubbed_command_does_not_leak_router_env() {
+        // `cargo test` runs this process with CARGO_* variables set: they are
+        // the sentinel that must not reach the child.
+        let d = tempfile::tempdir().unwrap();
+        let mut cmd = scrubbed_command("/usr/bin/env", d.path());
+        let envs: Vec<String> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().to_string())
+            .collect();
+        for k in &envs {
+            assert!(
+                ENV_PASSTHROUGH.contains(&k.as_str())
+                    || [
+                        "HOME",
+                        "XDG_CONFIG_HOME",
+                        "XDG_DATA_HOME",
+                        "XDG_CACHE_HOME",
+                        "CLAUDE_CONFIG_DIR",
+                        "CODEX_HOME"
+                    ]
+                    .contains(&k.as_str()),
+                "unexpected env {k}"
+            );
+        }
+        let out = cmd.output().await.unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(&format!("HOME={}", d.path().display())));
+        assert!(!text.contains("PILL_ROUTER_MASTER_KEY"));
+        assert!(
+            !text.contains("CARGO_PKG_NAME"),
+            "cargo test env leaked: {text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_back_native_formats() {
+        let d = tempfile::tempdir().unwrap();
+        let cred = OAuthCredential {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            id_token: None,
+            expires_at: Some(
+                chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+            ),
+            account_ref: Some("r".into()),
+            plan_tier: Some("max".into()),
+        };
+        for p in [
+            SubscriptionProvider::ClaudeCode,
+            SubscriptionProvider::Antigravity,
+            SubscriptionProvider::Codex,
+        ] {
+            materialize_credential(p, d.path(), &cred).unwrap();
+            let (back, _) = read_home_credential(p, d.path()).unwrap();
+            assert_eq!(back.access_token.expose(), "at");
+            assert_eq!(back.refresh_token.unwrap().expose(), "rt");
+            if p != SubscriptionProvider::Codex {
+                assert_eq!(back.expires_at, cred.expires_at);
+            }
+        }
+    }
+}

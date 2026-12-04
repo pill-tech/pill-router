@@ -22,3 +22,6 @@
 .taste-skill/
 .DS_Store
 *.log
+
+# Live router config (may hold bootstrap keys)
+/pill-router.toml
