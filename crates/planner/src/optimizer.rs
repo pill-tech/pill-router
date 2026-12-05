@@ -416,8 +416,8 @@ pub fn beam_search(
     // use also drops the grant's later uses.
     loop {
         let mut changed = false;
-        for gi in 0..best.schedule.len() {
-            if best.schedule[gi].is_none() || !searchable[gi] {
+        for (gi, &search) in searchable.iter().enumerate().take(best.schedule.len()) {
+            if best.schedule[gi].is_none() || !search {
                 continue;
             }
             let mut s = best.schedule.clone();
