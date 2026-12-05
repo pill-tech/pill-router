@@ -18,6 +18,10 @@ pub enum AcpError {
     SessionNotFound(String),
     #[error("harness error: {0}")]
     Harness(String),
+    /// The account's credential was rejected and it needs a fresh sign-in;
+    /// routing skips it until then.
+    #[error("account `{account_id}` needs sign-in: {reason}")]
+    NeedsSignin { account_id: String, reason: String },
     /// The account hit a usage limit: `kind` says how long to lock it.
     #[error("quota exhausted: {message}")]
     Quota {
@@ -55,6 +59,7 @@ impl AcpError {
             } => quota_rpc(self.to_string(), *kind, *resets_at),
             AcpError::Unavailable(_) => RpcError::new(codes::NO_CAPACITY, self.to_string()),
             AcpError::Rpc(e) => e.clone(),
+            AcpError::NeedsSignin { .. } => RpcError::internal(self.to_string()),
             _ => RpcError::internal(self.to_string()),
         }
     }

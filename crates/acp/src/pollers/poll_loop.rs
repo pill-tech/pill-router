@@ -86,6 +86,21 @@ pub fn apply_poll_result(
             .quotas()
             .get(&account.id)
             .unwrap_or_else(|| AccountQuota::new(&account.id, account.provider, now));
+        if q.needs_signin {
+            // A passive poll cannot tell whether a rejected credential works
+            // again: keep the account out of routing (and its DB status and
+            // last error) until a sign-in clears the flag.
+            q.validation_required = r.validation_required;
+            q.updated_at = now;
+            pool.quotas().upsert(q);
+            db.upsert_account(
+                &account.id,
+                account.provider,
+                &account.label,
+                "needs_signin",
+            )?;
+            return Ok("needs_signin".to_string());
+        }
         q.needs_signin = false;
         q.validation_required = r.validation_required;
         q.updated_at = now;
@@ -288,8 +303,8 @@ impl PollerLoop {
         match result {
             Ok(r) => match apply_poll_result(&self.pool, &self.db, account, &r) {
                 Ok(status) => {
+                    health.needs_signin = r.needs_signin || status == "needs_signin";
                     health.status = status;
-                    health.needs_signin = r.needs_signin;
                     health.validation_required = r.validation_required;
                     health.buckets = r.buckets;
                     health.grants = r.grants.len();

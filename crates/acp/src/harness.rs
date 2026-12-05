@@ -765,6 +765,18 @@ impl Shared {
     }
 }
 
+/// Access-token expiry an Antigravity harness was started with.
+#[derive(Debug, Default)]
+struct TokenWatch {
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The harness started with a token valid beyond the refresh skew, so it
+    /// is retired (and its token renewed) once that token nears expiry. A
+    /// harness started with an already-expiring token (its renewal failed
+    /// softly) is left alone, so a token endpoint outage cannot make every
+    /// turn kill and respawn it.
+    renewable: bool,
+}
+
 /// A running harness process speaking ACP over stdio.
 pub struct AcpChild {
     account_id: String,
@@ -773,8 +785,11 @@ pub struct AcpChild {
     shared: Arc<Shared>,
     next_id: AtomicI64,
     agent_info: Mutex<Value>,
+    /// Retired by the manager while idle (see [`HarnessManager::retire_if_idle`]).
+    retired: AtomicBool,
+    token: Mutex<TokenWatch>,
     // Dropping the child kills the process (kill_on_drop).
-    _child: tokio::sync::Mutex<Child>,
+    process: tokio::sync::Mutex<Child>,
 }
 
 impl std::fmt::Debug for AcpChild {
@@ -878,7 +893,9 @@ impl AcpChild {
             shared,
             next_id: AtomicI64::new(1),
             agent_info: Mutex::new(Value::Null),
-            _child: tokio::sync::Mutex::new(child),
+            retired: AtomicBool::new(false),
+            token: Mutex::new(TokenWatch::default()),
+            process: tokio::sync::Mutex::new(child),
         })
     }
 
@@ -898,6 +915,82 @@ impl AcpChild {
         self.shared.alive.load(Ordering::SeqCst)
     }
 
+    /// Whether any request to the harness (e.g. a `session/prompt`) is
+    /// still waiting for its answer.
+    pub fn has_in_flight(&self) -> bool {
+        !self.shared.pending.lock().is_empty()
+    }
+
+    /// Whether the manager retired this harness while it was idle. A request
+    /// that lost the race against the retirement fails with "harness is not
+    /// running" before reaching the harness, so the caller may rebind.
+    pub fn was_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Mark an idle, live harness as no longer usable. Refused (`false`) while
+    /// a request is in flight. Atomic with [`AcpChild::request`]: once this
+    /// returns `true`, no new request can reach the harness.
+    fn try_retire(&self) -> bool {
+        let pending = self.shared.pending.lock();
+        if !pending.is_empty() || !self.is_alive() {
+            return false;
+        }
+        self.retired.store(true, Ordering::SeqCst);
+        self.shared.alive.store(false, Ordering::SeqCst);
+        true
+    }
+
+    /// Stop the harness process. Every holder of this child then sees
+    /// `!is_alive()` and rebinds; only call it on an idle harness (see
+    /// [`HarnessManager::retire_if_idle`]), since in-flight requests fail.
+    pub async fn terminate(&self) {
+        self.shared.alive.store(false, Ordering::SeqCst);
+        let _ = self.process.lock().await.start_kill();
+    }
+
+    /// Remember the access-token expiry the harness was started with.
+    fn watch_token(&self, expires_at: Option<chrono::DateTime<chrono::Utc>>) {
+        let skew = chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
+        let renewable = expires_at.is_some_and(|t| t > chrono::Utc::now() + skew);
+        *self.token.lock() = TokenWatch {
+            expires_at,
+            renewable,
+        };
+    }
+
+    /// Whether this Antigravity harness's access token is expired or within
+    /// the refresh skew, so it should be retired before its next turn (its
+    /// in-process refresh would stall on `invalid_scope`). Always `false` for
+    /// other providers.
+    ///
+    /// Cheap on the hot path: no I/O until the remembered expiry enters the
+    /// skew; only then the home `acp_token.json` is re-read, in case the
+    /// harness refreshed the token on disk itself.
+    pub fn token_expiring(&self) -> bool {
+        if self.provider != SubscriptionProvider::Antigravity {
+            return false;
+        }
+        let deadline =
+            chrono::Utc::now() + chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
+        {
+            let w = self.token.lock();
+            match w.expires_at {
+                Some(t) if w.renewable && t <= deadline => {}
+                _ => return false,
+            }
+        }
+        let on_disk =
+            read_home_credential(self.provider, &self.home).and_then(|(c, _)| c.expires_at);
+        match on_disk {
+            Some(t) if t > deadline => {
+                self.token.lock().expires_at = Some(t);
+                false
+            }
+            _ => true,
+        }
+    }
+
     /// The `initialize` result reported by the harness.
     pub fn agent_info(&self) -> Value {
         self.agent_info.lock().clone()
@@ -915,7 +1008,14 @@ impl AcpChild {
         }
         let id = RequestId::Num(self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
-        self.shared.pending.lock().insert(id.clone(), tx);
+        {
+            // Checked under the pending lock: see `try_retire`.
+            let mut pending = self.shared.pending.lock();
+            if !self.is_alive() {
+                return Err(RpcError::internal("harness is not running"));
+            }
+            pending.insert(id.clone(), tx);
+        }
         let line = Message::request(id.clone(), method, params).to_line();
         if self.shared.out_tx.send(line).is_err() {
             self.shared.pending.lock().remove(&id);
@@ -1047,6 +1147,12 @@ fn offers_auth_method(provider: SubscriptionProvider, init: &Value) -> bool {
 
 /// Connect and request timeout of the pre-spawn Antigravity token renewal.
 const ANTIGRAVITY_RENEW_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Lifetime assumed for a renewed access token whose response omits
+/// `expires_in` (Google access tokens last one hour).
+const DEFAULT_ACCESS_TOKEN_SECS: i64 = 3600;
+/// Upper bound on a reported `expires_in` (keeps the timestamp math in range).
+const MAX_ACCESS_TOKEN_SECS: f64 = 366.0 * 24.0 * 3600.0;
 
 /// OAuth client used to renew an Antigravity refresh token.
 struct RenewClient {
@@ -1225,6 +1331,7 @@ impl HarnessManager {
         let resp = match self
             .http
             .post(&client.token_url)
+            .timeout(ANTIGRAVITY_RENEW_TIMEOUT)
             .header("accept", "application/json")
             .form(&form)
             .send()
@@ -1248,10 +1355,10 @@ impl HarnessManager {
                 let _ = self
                     .db
                     .set_account_status(&account.id, "needs_signin", Some(&why));
-                return Err(AcpError::Harness(format!(
-                    "account `{}` needs sign-in: {why}",
-                    account.id
-                )));
+                return Err(AcpError::NeedsSignin {
+                    account_id: account.id.clone(),
+                    reason: why,
+                });
             }
             tracing::warn!(account = %account.id, status = status.as_u16(), %summary, "Antigravity token renewal failed; starting the harness anyway");
             return Ok(());
@@ -1275,10 +1382,20 @@ impl HarnessManager {
                 .map(SecretString::new)
                 .or_else(|| cred.refresh_token.clone()),
             id_token: cred.id_token.clone(),
-            // Without `expires_in` the old (past) expiry must not be kept: the
-            // harness would treat the new token as expired and refresh itself.
-            expires_at: crate::util::num(v.get("expires_in"))
-                .map(|secs| chrono::Utc::now() + chrono::Duration::seconds(secs as i64)),
+            // Without a usable `expires_in` the old (past) expiry must not be
+            // kept (the harness would treat the new token as expired and
+            // refresh itself), and no expiry at all would stop later renewals:
+            // assume Google's standard one-hour lifetime.
+            expires_at: Some(
+                chrono::Utc::now()
+                    + chrono::Duration::seconds(
+                        crate::util::num(v.get("expires_in"))
+                            .filter(|n| n.is_finite() && *n >= 1.0)
+                            .map_or(DEFAULT_ACCESS_TOKEN_SECS, |n| {
+                                n.min(MAX_ACCESS_TOKEN_SECS) as i64
+                            }),
+                    ),
+            ),
             account_ref: cred.account_ref.clone(),
             plan_tier: cred.plan_tier.clone(),
             scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str))
@@ -1314,20 +1431,35 @@ impl HarnessManager {
             .cloned()
     }
 
+    fn init_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.init_locks
+            .lock()
+            .entry(account_id.to_string())
+            .or_default()
+            .clone()
+    }
+
     /// The live harness for `account`, spawning (or respawning) it when needed.
+    ///
+    /// An idle Antigravity harness whose access token is expired or within the
+    /// refresh skew is retired first (see [`AcpChild::token_expiring`]) and
+    /// respawned with a renewed token; one serving a request is returned
+    /// untouched, so an active turn is never killed.
     pub async fn child(&self, account: &AccountConfig) -> AcpResult<Arc<AcpChild>> {
         if let Some(c) = self.live(&account.id) {
-            return Ok(c);
+            if !c.token_expiring() {
+                return Ok(c);
+            }
         }
-        let lock = self
-            .init_locks
-            .lock()
-            .entry(account.id.clone())
-            .or_default()
-            .clone();
+        let lock = self.init_lock(&account.id);
         let _guard = lock.lock().await;
         if let Some(c) = self.live(&account.id) {
-            return Ok(c);
+            if !c.token_expiring() || !c.try_retire() {
+                return Ok(c);
+            }
+            self.forget(&account.id, &c);
+            c.terminate().await;
+            tracing::info!(account = %account.id, "retired an idle Antigravity harness before its access token expires");
         }
         if account.provider == SubscriptionProvider::Antigravity {
             self.renew_expiring_antigravity_token(account).await?;
@@ -1341,11 +1473,43 @@ impl HarnessManager {
             &bin.path,
             &bin.args,
         )?);
+        if account.provider == SubscriptionProvider::Antigravity {
+            child.watch_token(
+                read_home_credential(account.provider, &home).and_then(|(c, _)| c.expires_at),
+            );
+        }
         child.initialize().await?;
         self.children
             .lock()
             .insert(account.id.clone(), child.clone());
         Ok(child)
+    }
+
+    /// Drop `child` from the cache if it is still the one cached for `account_id`.
+    fn forget(&self, account_id: &str, child: &Arc<AcpChild>) {
+        let mut children = self.children.lock();
+        if children
+            .get(account_id)
+            .is_some_and(|c| Arc::ptr_eq(c, child))
+        {
+            children.remove(account_id);
+        }
+    }
+
+    /// Retire `child` (the harness of `account_id`) if no request is in
+    /// flight on it: it leaves the cache and its process is stopped, so the
+    /// next [`HarnessManager::child`] call renews the token and respawns.
+    /// Returns `false`, leaving the harness alone, while it serves a request.
+    pub async fn retire_if_idle(&self, account_id: &str, child: &Arc<AcpChild>) -> bool {
+        let lock = self.init_lock(account_id);
+        let _guard = lock.lock().await;
+        if !child.try_retire() {
+            return false;
+        }
+        self.forget(account_id, child);
+        child.terminate().await;
+        tracing::info!(account = %account_id, "retired an idle harness");
+        true
     }
 
     /// Whether a harness process is live for `account_id` (non-blocking).

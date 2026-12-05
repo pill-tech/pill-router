@@ -3,6 +3,7 @@
 //! Session updates and agent→client requests are kept as raw [`Value`]s so
 //! unknown `sessionUpdate` kinds and future fields survive the round trip.
 
+use pill_router_core::SubscriptionProvider;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -360,6 +361,11 @@ const ANTIGRAVITY_QUOTA_BODY: &str = "you have reached your current quota";
 /// line is exactly "Usage Limit Reached" and it goes on to say "You have
 /// reached your current quota". Matched case-insensitively but anchored on
 /// both parts, so assistant prose about quotas or usage limits never matches.
+///
+/// `text` is one `agent_message_chunk`: captured Antigravity ACP server
+/// traces send the whole banner (title, body and reset time) in a single
+/// chunk, so chunks are not stitched together. A chunk holding only the title
+/// does not match.
 pub fn is_harness_quota_banner(text: &str) -> bool {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(first) = lines.next() else {
@@ -369,22 +375,19 @@ pub fn is_harness_quota_banner(text: &str) -> bool {
         && lines.any(|l| l.to_ascii_lowercase().starts_with(ANTIGRAVITY_QUOTA_BODY))
 }
 
-/// If a `session/update` is a harness limit signal, return its text: an
-/// explicit harness *error* frame that reads like a limit, or Antigravity's
-/// exact quota banner (see [`is_harness_quota_banner`]).
+/// If a `session/update` from a `provider` harness is a limit signal, return
+/// its text: an explicit harness *error* frame that reads like a limit (any
+/// provider), or, from an Antigravity harness only, its exact quota banner
+/// (see [`is_harness_quota_banner`]; one chunk carries the whole banner).
 ///
 /// Other assistant output (`agent_message_chunk`) is never inspected: the
 /// model may legitimately talk about quotas or rate limits, and text inside an
 /// answer must never lock an account. Error-frame text is a heuristic, so
 /// callers apply at most a transient lock for it.
-pub fn quota_signal(update: &Value) -> Option<String> {
+pub fn quota_signal(provider: SubscriptionProvider, update: &Value) -> Option<String> {
     let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
     if kind == "agent_message_chunk" {
-        return update
-            .pointer("/content/text")
-            .and_then(Value::as_str)
-            .filter(|t| is_harness_quota_banner(t))
-            .map(str::to_string);
+        return harness_quota_banner(provider, update);
     }
     if kind != "error" {
         return None;
@@ -399,6 +402,73 @@ pub fn quota_signal(update: &Value) -> Option<String> {
         })
         .unwrap_or_default();
     is_quota_text(&text).then_some(text)
+}
+
+/// The text of `update` when it is an `agent_message_chunk` holding the
+/// Antigravity quota banner and `provider` is Antigravity.
+pub fn harness_quota_banner(provider: SubscriptionProvider, update: &Value) -> Option<String> {
+    if provider != SubscriptionProvider::Antigravity
+        || update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk")
+    {
+        return None;
+    }
+    update
+        .pointer("/content/text")
+        .and_then(Value::as_str)
+        .filter(|t| is_harness_quota_banner(t))
+        .map(str::to_string)
+}
+
+/// When a quota banner says the limit resets "in 3 days, 59 minutes" (or
+/// "resets in 1 day, 2 hours, 5 minutes", "reset in 45 minutes", ...), the
+/// moment that happens counted from `now`. Units are days, hours, minutes and
+/// seconds (singular or plural, case-insensitive), separated by commas,
+/// "and" or whitespace. `None` when no such phrase is found, the duration is
+/// zero, or it overflows.
+pub fn parse_harness_quota_reset(
+    text: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let lower = text.to_ascii_lowercase();
+    let rest = lower.match_indices("reset").find_map(|(i, _)| {
+        let after = &lower[i + "reset".len()..];
+        let after = after.strip_prefix('s').unwrap_or(after);
+        let trimmed = after.trim_start();
+        if trimmed.len() == after.len() {
+            return None;
+        }
+        trimmed
+            .strip_prefix("in")
+            .filter(|r| r.starts_with(char::is_whitespace))
+    })?;
+    let mut words = rest
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty());
+    let mut total: i64 = 0;
+    while let Some(word) = words.next() {
+        if word == "and" {
+            continue;
+        }
+        let Ok(n) = word.parse::<u32>() else { break };
+        let Some(raw_unit) = words.next() else { break };
+        let unit = raw_unit.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        let secs: i64 = match unit {
+            "day" | "days" => 86_400,
+            "hour" | "hours" => 3_600,
+            "minute" | "minutes" => 60,
+            "second" | "seconds" => 1,
+            _ => break,
+        };
+        total = total.checked_add(i64::from(n).checked_mul(secs)?)?;
+        // A sentence ends the duration.
+        if raw_unit.ends_with('.') {
+            break;
+        }
+    }
+    if total <= 0 {
+        return None;
+    }
+    now.checked_add_signed(chrono::TimeDelta::try_seconds(total)?)
 }
 
 /// Extract plain text from ACP content blocks (used for logging and the HTTP bridge).
@@ -464,12 +534,16 @@ mod tests {
 
         // Assistant text never counts as a limit signal.
         let chunk = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "You've hit your usage limit"}});
-        assert!(quota_signal(&chunk).is_none());
+        for p in [
+            SubscriptionProvider::ClaudeCode,
+            SubscriptionProvider::Antigravity,
+        ] {
+            assert!(quota_signal(p, &chunk).is_none());
+        }
         let err = json!({"sessionUpdate": "error", "message": "You've hit your usage limit"});
-        assert!(quota_signal(&err).is_some());
+        assert!(quota_signal(SubscriptionProvider::ClaudeCode, &err).is_some());
         let ok = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello"}});
-        assert!(quota_signal(&ok).is_none());
-        assert!(quota_signal(&ok).is_none());
+        assert!(quota_signal(SubscriptionProvider::ClaudeCode, &ok).is_none());
         assert!(is_visible_update(&ok));
         assert!(!is_visible_update(
             &json!({"sessionUpdate": "available_commands_update"})
@@ -479,9 +553,24 @@ mod tests {
     #[test]
     fn antigravity_quota_banner_is_a_quota_signal() {
         let banner = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.";
+        const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
         let chunk = |t: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}});
-        assert_eq!(quota_signal(&chunk(banner)).as_deref(), Some(banner));
-        assert!(quota_signal(&chunk(&format!("\n  {}", banner.to_uppercase()))).is_some());
+        assert_eq!(quota_signal(AG, &chunk(banner)).as_deref(), Some(banner));
+        assert_eq!(
+            harness_quota_banner(AG, &chunk(banner)).as_deref(),
+            Some(banner)
+        );
+        assert!(quota_signal(AG, &chunk(&format!("\n  {}", banner.to_uppercase()))).is_some());
+
+        // The banner is Antigravity's own: other harnesses never match it.
+        for p in [
+            SubscriptionProvider::ClaudeCode,
+            SubscriptionProvider::Codex,
+            SubscriptionProvider::Muse,
+        ] {
+            assert!(quota_signal(p, &chunk(banner)).is_none(), "{p}");
+            assert!(harness_quota_banner(p, &chunk(banner)).is_none(), "{p}");
+        }
 
         // Ordinary assistant prose about limits and quotas never matches.
         for prose in [
@@ -493,13 +582,69 @@ mod tests {
             "Usage Limit Reached\n\nThis is a heading in my essay about API quotas.",
             "When you see usage limit reached, you have reached your current quota.",
         ] {
-            assert!(quota_signal(&chunk(prose)).is_none(), "{prose:?}");
+            assert!(quota_signal(AG, &chunk(prose)).is_none(), "{prose:?}");
         }
         // Only message chunks (and error frames) are inspected.
         let thought = json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": banner}});
-        assert!(quota_signal(&thought).is_none());
+        assert!(quota_signal(AG, &thought).is_none());
         let no_text = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "image"}});
-        assert!(quota_signal(&no_text).is_none());
+        assert!(quota_signal(AG, &no_text).is_none());
+    }
+
+    #[test]
+    fn banner_split_across_chunks_does_not_match() {
+        // Live traces send the banner as one chunk; a title-only chunk (or
+        // the body on its own) must never be taken for it.
+        const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+        let chunk = |t: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}});
+        for part in [
+            "Usage Limit Reached",
+            "Usage Limit Reached\n\n",
+            "\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.",
+        ] {
+            assert!(quota_signal(AG, &chunk(part)).is_none(), "{part:?}");
+        }
+    }
+
+    #[test]
+    fn quota_banner_reset_time_is_parsed() {
+        use chrono::{TimeZone, Utc};
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let at = |t: &str| parse_harness_quota_reset(t, now).map(|r| (r - now).num_seconds());
+        let d = 86_400;
+        let h = 3_600;
+        assert_eq!(
+            at(
+                "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes."
+            ),
+            Some(3 * d + 59 * 60)
+        );
+        assert_eq!(
+            at("Your limit resets in 1 day, 2 hours, 5 minutes"),
+            Some(d + 2 * h + 5 * 60)
+        );
+        assert_eq!(at("It will reset in 45 minutes."), Some(45 * 60));
+        assert_eq!(at("RESET IN 2 Hours"), Some(2 * h));
+        assert_eq!(at("resets in 2 hours, 30 seconds"), Some(2 * h + 30));
+        assert_eq!(at("resets in 1 hour and 1 second"), Some(h + 1));
+        assert_eq!(
+            at("reset in 10 minutes. Upgrade for 5 hours more"),
+            Some(600)
+        );
+        for bad in [
+            "",
+            "Usage Limit Reached",
+            "reset in soon",
+            "reset in 0 minutes",
+            "reset in -5 minutes",
+            "reset in 5 fortnights",
+            "reset in 5",
+            "resetting in 5 minutes",
+            "reset  5 minutes",
+            "reset in 4294967295 days, 4294967295 days, 4294967295 days",
+        ] {
+            assert_eq!(at(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

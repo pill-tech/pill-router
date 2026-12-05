@@ -16,6 +16,10 @@
 //! - `antigravity_quota_banner`: reports the limit the way Antigravity's ACP
 //!   server does, as a single "Usage Limit Reached" assistant message chunk,
 //!   then ends the turn normally.
+//! - `antigravity_quota_banner_after_output`: streams `partial answer`, then
+//!   the same banner chunk, then ends the turn normally.
+//! - `antigravity_quota_banner_split`: sends the banner title and body as two
+//!   separate chunks (not what Antigravity does), then ends the turn.
 //!
 //! Prompt-text markers (any mode that streams normally):
 //! - `__permission__`: sends `session/request_permission` to the client and only
@@ -286,6 +290,30 @@ fn main() {
                             &mut out,
                             &sid,
                             "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.",
+                        );
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "antigravity_quota_banner_after_output" => {
+                        chunk(&mut out, &sid, "partial answer");
+                        chunk(
+                            &mut out,
+                            &sid,
+                            "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.",
+                        );
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "antigravity_quota_banner_split" => {
+                        chunk(&mut out, &sid, "Usage Limit Reached");
+                        chunk(
+                            &mut out,
+                            &sid,
+                            "\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.",
                         );
                         send(
                             &mut out,

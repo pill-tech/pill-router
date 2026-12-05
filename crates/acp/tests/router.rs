@@ -143,12 +143,69 @@ async fn error_frame_before_output_fails_over_with_a_transient_lock() {
     assert_eq!(lock.kind, LockKind::Transient);
 }
 
+const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+const AG_MODEL: &str = "gemini-test";
+
+/// Two Antigravity accounts (`a1`, `a2`) behind `gemini-test`, served by the
+/// mock harness with valid (one hour) tokens.
+fn ag_env() -> common::Env {
+    let mut cfg = pill_router_core::RouterConfig::parse(&format!(
+        r#"
+        [[accounts]]
+        id = "a1"
+        provider = "antigravity"
+        [[accounts]]
+        id = "a2"
+        provider = "antigravity"
+
+        [[models]]
+        model = "{AG_MODEL}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "antigravity", accounts = ["a1", "a2"] }}
+        "#
+    ))
+    .unwrap();
+    cfg.harness.binaries.insert(
+        AG,
+        pill_router_core::config::HarnessBinary {
+            path: common::mock_bin(),
+            args: vec![],
+        },
+    );
+    let e = common::env_with(cfg);
+    for id in ["a1", "a2"] {
+        e.store_credential(id, AG, &format!("token-{id}"));
+    }
+    e
+}
+
+fn set_ag_mode(e: &common::Env, id: &str, mode: &str) {
+    let home = e.home(AG, id);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("mock-mode"), mode).unwrap();
+}
+
+/// A hard lock on `id` lasting until the banner's "3 days, 59 minutes".
+fn assert_banner_lock(e: &common::Env, id: &str) {
+    let now = e.pool.now();
+    let lock = e
+        .pool
+        .locks()
+        .get(&format!("acct:{id}"), now)
+        .unwrap_or_else(|| panic!("{id} locked"));
+    assert_eq!(lock.kind, LockKind::Hard);
+    let expected = now + chrono::Duration::days(3) + chrono::Duration::minutes(59);
+    let off = (lock.until - expected).num_seconds().abs();
+    assert!(off < 120, "lock until {} vs {expected}", lock.until);
+}
+
 #[tokio::test]
 async fn antigravity_quota_banner_is_withheld_and_fails_over() {
     // Antigravity reports quota exhaustion as a plain assistant message chunk
     // followed by a normal `end_turn`.
-    let e = env("strict_priority");
-    e.set_mode("a1", "antigravity_quota_banner");
+    let e = ag_env();
+    set_ag_mode(&e, "a1", "antigravity_quota_banner");
     let mut c = Client::new(e.router.clone());
     let (sid, _) = c.new_session().await;
     let res = c.prompt(&sid, "hello").await.unwrap();
@@ -160,26 +217,17 @@ async fn antigravity_quota_banner_is_withheld_and_fails_over() {
     );
     assert!(texts.iter().any(|t| t == "echo: hello"), "{texts:?}");
     assert!(texts.iter().any(|t| t.ends_with("/a2")), "{texts:?}");
-    let lock = e
-        .pool
-        .locks()
-        .get("acct:a1", e.pool.now())
-        .expect("a1 locked");
-    assert_eq!(lock.kind, LockKind::Hard);
+    assert_banner_lock(&e, "a1");
     assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
 }
 
 #[tokio::test]
 async fn antigravity_quota_banner_is_withheld_from_the_http_bridge() {
-    let e = env("strict_priority");
-    e.set_mode("a1", "antigravity_quota_banner");
+    let e = ag_env();
+    set_ag_mode(&e, "a1", "antigravity_quota_banner");
     let mut rx = e
         .router
-        .run_prompt(
-            "claude-opus-5-5",
-            None,
-            vec![json!({"type": "text", "text": "hi"})],
-        )
+        .run_prompt(AG_MODEL, None, vec![json!({"type": "text", "text": "hi"})])
         .await
         .unwrap();
     let mut texts = Vec::new();
@@ -201,7 +249,82 @@ async fn antigravity_quota_banner_is_withheld_from_the_http_bridge() {
         "{texts:?}"
     );
     assert!(texts.iter().any(|t| t == "echo: hi"), "{texts:?}");
-    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_some());
+    assert_banner_lock(&e, "a1");
+}
+
+#[tokio::test]
+async fn quota_banner_text_from_other_harnesses_is_forwarded_and_never_locks() {
+    // Only Antigravity's harness sends the banner; the same words from a
+    // Claude Code account are assistant output.
+    let e = env("strict_priority");
+    e.set_mode("a1", "antigravity_quota_banner");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let res = c.prompt(&sid, "hello").await.unwrap();
+    assert_eq!(res["stopReason"], "end_turn");
+    let texts = chunk_texts(&c.drain());
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].starts_with("Usage Limit Reached"), "{texts:?}");
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    assert!(e.pool.locks().get("acct:a2", e.pool.now()).is_none());
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a1"));
+    // The next turn stays on a1.
+    e.set_mode("a1", "ok");
+    c.prompt(&sid, "again").await.unwrap();
+    assert!(
+        chunk_texts(&c.drain())
+            .iter()
+            .any(|t| t.ends_with("/claude_code/a1")),
+    );
+}
+
+#[tokio::test]
+async fn quota_banner_split_across_chunks_is_not_detected() {
+    // Antigravity sends the banner as one chunk; a title-only chunk is output.
+    let e = ag_env();
+    set_ag_mode(&e, "a1", "antigravity_quota_banner_split");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "hello").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert_eq!(texts[0], "Usage Limit Reached");
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a1"));
+}
+
+#[tokio::test]
+async fn antigravity_quota_banner_after_output_locks_the_account_for_the_next_turn() {
+    let e = ag_env();
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "first question").await.unwrap();
+    assert_eq!(chunk_texts(&c.drain())[0], "echo: first question");
+
+    // The answer is already streaming when the harness reports its quota.
+    set_ag_mode(&e, "a1", "antigravity_quota_banner_after_output");
+    let res = c.prompt(&sid, "second question").await.unwrap();
+    assert_eq!(res["stopReason"], "end_turn");
+    let texts = chunk_texts(&c.drain());
+    assert_eq!(texts[0], "partial answer");
+    assert!(texts[1].starts_with("Usage Limit Reached"), "{texts:?}");
+    // Hard-locked until the parsed reset, and not undone by the turn's success.
+    assert_banner_lock(&e, "a1");
+
+    // The next turn fails over to a2 and replays history without the banner.
+    c.prompt(&sid, "third question").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    let echo = &texts[0];
+    assert!(echo.contains("User: first question"), "{echo}");
+    assert!(echo.contains("Assistant: echo: first question"), "{echo}");
+    assert!(echo.contains("User: second question"), "{echo}");
+    assert!(echo.contains("Assistant: partial answer"), "{echo}");
+    assert!(!echo.contains("Usage Limit Reached"), "{echo}");
+    assert!(!echo.contains("current quota"), "{echo}");
+    assert!(echo.ends_with("third question"), "{echo}");
+    assert!(texts[1].ends_with("/a2"), "{texts:?}");
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+    assert_banner_lock(&e, "a1");
 }
 
 #[tokio::test]

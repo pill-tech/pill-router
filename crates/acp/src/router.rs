@@ -24,6 +24,7 @@
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
+use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::{
     Candidate, LockKind, ModelPoolRouter, PlannedTierKind, RouteError, SessionGuard, SessionKey,
     SessionKeySource, TierTarget, account_key,
@@ -43,8 +44,8 @@ use tokio::task::JoinHandle;
 use crate::error::{AcpError, AcpResult, quota_rpc};
 use crate::harness::{AcpChild, ChildEvent, HarnessManager};
 use crate::protocol::{
-    Message, PROTOCOL_VERSION, RequestId, RpcError, codes, is_harness_quota_banner,
-    is_visible_update, methods, quota_signal,
+    Message, PROTOCOL_VERSION, RequestId, RpcError, codes, harness_quota_banner,
+    is_harness_quota_banner, is_visible_update, methods, parse_harness_quota_reset, quota_signal,
 };
 
 /// Outbound channel to one client connection (stdio, WebSocket, SSE).
@@ -357,6 +358,9 @@ struct GateState {
     committed: bool,
     /// A limit-looking error frame arrived before commit (heuristic: transient).
     quota_msg: Option<String>,
+    /// Antigravity's quota banner arrived after output was already shown:
+    /// the turn is delivered as is, but the account is locked afterwards.
+    post_commit_quota: Option<String>,
 }
 
 #[derive(Default)]
@@ -1080,6 +1084,28 @@ impl AcpRouter {
             }
             let child = match self.harness.child(&account).await {
                 Ok(c) => c,
+                Err(e @ AcpError::NeedsSignin { .. }) => {
+                    // The credential was rejected: keep every later session
+                    // off this account until it is signed in again (the
+                    // planner skips accounts flagged `needs_signin`).
+                    let mut q =
+                        self.pool.quotas().get(&account.id).unwrap_or_else(|| {
+                            AccountQuota::new(&account.id, account.provider, now)
+                        });
+                    q.needs_signin = true;
+                    q.updated_at = now;
+                    self.pool.quotas().upsert(q);
+                    let msg = e.to_string();
+                    self.record_error(
+                        &session.model,
+                        &key,
+                        "needs_signin",
+                        ErrorProvenance::Local,
+                        &msg,
+                    );
+                    *session.last_error.lock() = Some(Failure::Other(msg));
+                    continue;
+                }
                 Err(e) => {
                     let msg = e.to_string();
                     self.record_error(
@@ -1241,12 +1267,37 @@ impl AcpRouter {
             *slot = None;
             *session.current.lock() = None;
         }
+        // An idle Antigravity harness whose access token is about to expire
+        // is retired before this turn: the same account is bound again, which
+        // renews the token, respawns the harness and replays the history.
+        if let Some(b) = slot.as_ref().filter(|b| b.child.token_expiring()) {
+            if self.harness.retire_if_idle(&b.account.id, &b.child).await {
+                session
+                    .candidates
+                    .lock()
+                    .push_front(rebind_candidate(&b.account));
+                *slot = None;
+                *session.current.lock() = None;
+            }
+        }
+        // Retirements that lose the race against this turn's request (another
+        // session retired the shared harness) are retried once on a new one.
+        let mut retired_retry = true;
         loop {
             if slot.is_none() {
                 *slot = Some(self.bind_next(session).await.map_err(|e| e.to_rpc())?);
             }
             session.turn_text.lock().clear();
-            let (result, committed, quota_msg, account_id, key, sent_at) = {
+            let (
+                result,
+                committed,
+                quota_msg,
+                post_commit_quota,
+                account_id,
+                key,
+                sent_at,
+                retired,
+            ) = {
                 let b = slot.as_ref().expect("binding present");
                 let mut blocks = prompt.clone();
                 if b.needs_replay {
@@ -1298,25 +1349,41 @@ impl AcpRouter {
                     result,
                     st.committed,
                     st.quota_msg.take(),
+                    st.post_commit_quota.take(),
                     b.account.id.clone(),
                     key,
                     sent_at,
+                    b.child.was_retired(),
                 )
             };
+
+            if retired && !committed && retired_retry && matches!(result, Some(Err(_))) {
+                // The harness was retired before this prompt reached it.
+                retired_retry = false;
+                if let Some(b) = slot.take() {
+                    session
+                        .candidates
+                        .lock()
+                        .push_front(rebind_candidate(&b.account));
+                }
+                *session.current.lock() = None;
+                continue;
+            }
 
             if !committed {
                 // Error-frame text is a heuristic: at most a transient lock.
                 // Antigravity's exact quota banner is the harness's own
                 // period-quota notice, so it gets a hard lock.
                 let quota_reason = match (&quota_msg, &result) {
-                    (Some(m), _) => {
-                        let kind = if is_harness_quota_banner(m) {
-                            LockKind::Hard
-                        } else {
-                            LockKind::Transient
-                        };
-                        Some((m.clone(), None, kind))
-                    }
+                    (Some(m), _) => Some(if is_harness_quota_banner(m) {
+                        (
+                            m.clone(),
+                            parse_harness_quota_reset(m, self.pool.now()),
+                            LockKind::Hard,
+                        )
+                    } else {
+                        (m.clone(), None, LockKind::Transient)
+                    }),
                     (None, Some(Err(e))) => {
                         e.lock_kind().map(|k| (e.message.clone(), e.resets_at(), k))
                     }
@@ -1362,6 +1429,27 @@ impl AcpRouter {
                 Ok(v) if session.pinned => Ok(v),
                 Err(e) if session.pinned => Err(e),
                 Ok(v) => {
+                    if let Some(m) = post_commit_quota {
+                        // The turn reached the client, but the harness reported
+                        // its quota as spent: lock the account and move the
+                        // session elsewhere for the next turn.
+                        let resets_at = parse_harness_quota_reset(&m, self.pool.now());
+                        self.lock_account(
+                            &session.model,
+                            &account_id,
+                            &m,
+                            resets_at,
+                            LockKind::Hard,
+                        );
+                        *session.last_error.lock() = Some(Failure::Quota {
+                            message: m,
+                            kind: LockKind::Hard,
+                            resets_at,
+                        });
+                        *slot = None;
+                        *session.current.lock() = None;
+                        return Ok(v);
+                    }
                     self.pool.observe_success(&key, sent_at);
                     if let Some(sk) = &session.session_key {
                         self.pool.bind(&session.model, sk, &key);
@@ -1619,6 +1707,18 @@ fn update_of(notification: &Value) -> Option<Value> {
         .flatten()
 }
 
+/// A candidate that binds `account` again (after its harness was retired).
+fn rebind_candidate(account: &AccountConfig) -> Candidate {
+    Candidate {
+        account_id: account.id.clone(),
+        provider: account.provider,
+        wait_ms: None,
+        remaining_pct: 100.0,
+        hint_weight: 0.0,
+        reason: "harness retired before token expiry".into(),
+    }
+}
+
 /// Relay harness events for one binding to the client session, enforcing the
 /// pre-commit gate (quota signals before visible output are withheld).
 async fn forward_events(
@@ -1637,12 +1737,14 @@ async fn forward_events(
             ChildEvent::Notification { method, mut params } => {
                 if method == methods::SESSION_UPDATE {
                     let update = params.get("update").cloned().unwrap_or(Value::Null);
+                    let provider = child.provider();
                     let mut st = gate.state.lock();
                     if st.quota_msg.is_some() {
                         continue;
                     }
+                    let mut banner_after_commit = false;
                     if st.active && !st.committed {
-                        if let Some(q) = quota_signal(&update) {
+                        if let Some(q) = quota_signal(provider, &update) {
                             st.quota_msg = Some(q);
                             drop(st);
                             gate.quota.notify_one();
@@ -1651,10 +1753,20 @@ async fn forward_events(
                         if is_visible_update(&update) {
                             st.committed = true;
                         }
+                    } else if st.active && st.post_commit_quota.is_none() {
+                        // Output already reached the client, so the banner is
+                        // forwarded, but it locks the account after the turn.
+                        if let Some(q) = harness_quota_banner(provider, &update) {
+                            st.post_commit_quota = Some(q);
+                            banner_after_commit = true;
+                        }
                     }
                     drop(st);
-                    if update.get("sessionUpdate").and_then(Value::as_str)
-                        == Some("agent_message_chunk")
+                    // The banner is not assistant output: keep it out of the
+                    // replayed history.
+                    if !banner_after_commit
+                        && update.get("sessionUpdate").and_then(Value::as_str)
+                            == Some("agent_message_chunk")
                     {
                         if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
                             let mut tt = sess.turn_text.lock();

@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::routing::post;
-use common::{Env, env_with, mock_bin, serve};
+use common::{Client, Env, chunk_texts, env_with, mock_bin, serve};
 use parking_lot::Mutex;
 use pill_router_acp::credentials::load_vault_credential;
 use pill_router_acp::harness::{ANTIGRAVITY_TOKEN_FILE, account_home};
@@ -355,4 +355,354 @@ async fn unreachable_token_endpoint_falls_through_and_still_spawns() {
     assert!(e.harness.is_live("ag1"));
     assert_eq!(auth_token(&e), "expired-at");
     assert_eq!(status(&e), "active");
+}
+
+#[tokio::test]
+async fn token_response_without_expires_in_assumes_one_hour() {
+    for reply in [
+        json!({"access_token": "fresh-at"}),
+        json!({"access_token": "fresh-at", "expires_in": 0}),
+    ] {
+        let (base, mock) = token_mock().await;
+        let e = ag_env(&base);
+        *mock.reply.lock() = (200, reply.clone());
+        let exp = expiring_in(-600);
+        store(&e, "expired-at", "rt-1", exp);
+        write_token_file(&e, &base, "expired-at", "rt-1", exp);
+
+        e.harness.child(&account(&e)).await.unwrap();
+
+        assert_eq!(mock.posts.lock().len(), 1);
+        let v = vault(&e).expires_at.expect("vault expiry set");
+        assert!(
+            v > expiring_in(3500) && v < expiring_in(3700),
+            "{reply}: {v}"
+        );
+        let f = token_file(&e);
+        assert_eq!(f["token"], "fresh-at");
+        let file_exp = chrono::DateTime::parse_from_rfc3339(f["expiry"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!((file_exp - v).num_seconds().abs() <= 1, "{f}");
+        assert_eq!(auth_token(&e), "fresh-at");
+    }
+}
+
+// ---- Long-lived harnesses and rejected renewals inside the router ----
+
+const AG_MODEL: &str = "gemini-test";
+
+/// Antigravity accounts `ids` behind `gemini-test` (strict priority, in that
+/// order), with the configured client at `<base>/cfg/token`.
+fn ag_pool_env(base: &str, ids: &[&str]) -> Env {
+    let accounts: String = ids
+        .iter()
+        .map(|id| format!("[[accounts]]\nid = \"{id}\"\nprovider = \"antigravity\"\n"))
+        .collect();
+    let list = ids
+        .iter()
+        .map(|id| format!("\"{id}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut cfg = RouterConfig::parse(&format!(
+        r#"
+        {accounts}
+        [[models]]
+        model = "{AG_MODEL}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "antigravity", accounts = [{list}] }}
+
+        [signin.antigravity]
+        token_url = "{base}/cfg/token"
+        client_id = "cfg-id"
+        client_secret = "cfg-secret"
+        "#
+    ))
+    .unwrap();
+    cfg.harness.binaries.insert(
+        AG,
+        HarnessBinary {
+            path: mock_bin(),
+            args: vec![],
+        },
+    );
+    let e = env_with(cfg);
+    for id in ids {
+        e.db.upsert_account(id, AG, id, "active").unwrap();
+        let h = account_home(&e.data_dir(), AG, id);
+        std::fs::create_dir_all(&h).unwrap();
+        std::fs::write(
+            h.join("mock-auth-methods"),
+            r#"[{"id": "oauth-personal", "name": "Google"}]"#,
+        )
+        .unwrap();
+    }
+    e
+}
+
+fn store_for(e: &Env, id: &str, access: &str, expires_at: chrono::DateTime<chrono::Utc>) {
+    let cred = OAuthCredential {
+        access_token: access.into(),
+        refresh_token: Some(format!("rt-{id}").into()),
+        expires_at: Some(expires_at),
+        ..Default::default()
+    };
+    store_vault_credential(&e.db, &e.vault, id, &cred).unwrap();
+}
+
+fn account_of(e: &Env, id: &str) -> AccountConfig {
+    e.config.current().account(id).cloned().unwrap()
+}
+
+fn spawns(e: &Env, id: &str) -> usize {
+    std::fs::read_to_string(account_home(&e.data_dir(), AG, id).join("mock-methods.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.trim() == "initialize")
+        .count()
+}
+
+fn auth_token_of(e: &Env, id: &str) -> String {
+    std::fs::read_to_string(account_home(&e.data_dir(), AG, id).join("mock-auth-token")).unwrap()
+}
+
+/// Wait (bounded) until the vault token of `id` is inside the 300s refresh skew.
+async fn wait_until_expiring(e: &Env, id: &str) {
+    let skew = chrono::Duration::seconds(300);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let exp = load_vault_credential(&e.db, &e.vault, AG, id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .unwrap();
+        if exp <= chrono::Utc::now() + skew {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "token never expired");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Renewals answer with a token that enters the skew about two seconds later.
+fn short_lived(mock: &Mock, access: &str) {
+    *mock.reply.lock() = (200, json!({"access_token": access, "expires_in": 302}));
+}
+
+fn long_lived(mock: &Mock, access: &str) {
+    *mock.reply.lock() = (200, json!({"access_token": access, "expires_in": 3599}));
+}
+
+#[tokio::test]
+async fn rejected_renewal_takes_the_account_out_of_routing_until_signin() {
+    use pill_router_acp::pollers::{PollerLoop, apply_poll_result};
+    let (base, mock) = token_mock().await;
+    *mock.reply.lock() = (
+        400,
+        json!({"error": "invalid_grant", "error_description": "Token has been expired or revoked."}),
+    );
+    let e = ag_pool_env(&base, &["a1", "a2"]);
+    store_for(&e, "a1", "expired-at", expiring_in(-600));
+    store_for(&e, "a2", "valid-at", expiring_in(3600));
+
+    // The first session fails over to a2 after a single rejected renewal.
+    let mut c = Client::new(e.router.clone());
+    let (sid, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+    c.prompt(&sid, "hi").await.unwrap();
+    assert!(chunk_texts(&c.drain()).iter().any(|t| t.ends_with("/a2")));
+    assert_eq!(mock.posts.lock().len(), 1);
+    let row = e.db.get_account("a1").unwrap().unwrap();
+    assert_eq!(row.status, "needs_signin");
+    assert!(row.last_error.unwrap().contains("invalid_grant"));
+    assert!(e.pool.quotas().get("a1").unwrap().needs_signin);
+    assert!(!e.harness.is_live("a1"));
+
+    // A passive poll (no Antigravity status command) keeps the account out.
+    let r = pill_router_acp::PollResult {
+        passive: true,
+        ..Default::default()
+    };
+    let status = apply_poll_result(&e.pool, &e.db, &account_of(&e, "a1"), &r).unwrap();
+    assert_eq!(status, "needs_signin");
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        PollerLoop::default_pollers(&e.config, &e.data_dir(), reqwest::Client::new()),
+    );
+    let health = lp.check_account(&account_of(&e, "a1")).await;
+    assert_eq!(health.status, "needs_signin");
+    assert!(health.needs_signin);
+    let row = e.db.get_account("a1").unwrap().unwrap();
+    assert_eq!(row.status, "needs_signin");
+    assert!(row.last_error.unwrap().contains("invalid_grant"));
+    assert!(e.pool.quotas().get("a1").unwrap().needs_signin);
+
+    // Later sessions skip a1 without another renewal attempt.
+    let mut c2 = Client::new(e.router.clone());
+    let (_, meta) = c2.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+    assert_eq!(mock.posts.lock().len(), 1, "no second token request");
+
+    // A fresh sign-in clears the pool flag; the next passive poll is active.
+    e.pool.quotas().set_flags("a1", Some(false), None);
+    let status = apply_poll_result(&e.pool, &e.db, &account_of(&e, "a1"), &r).unwrap();
+    assert_eq!(status, "active");
+    assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
+    assert!(!e.pool.quotas().get("a1").unwrap().needs_signin);
+    let health = lp.check_account(&account_of(&e, "a1")).await;
+    assert_eq!(health.status, "active");
+    assert!(!health.needs_signin);
+}
+
+#[tokio::test]
+async fn idle_harness_is_retired_and_respawned_before_its_token_expires() {
+    let (base, mock) = token_mock().await;
+    let e = ag_env(&base);
+    short_lived(&mock, "fresh-at-1");
+    let exp = expiring_in(-600);
+    store(&e, "expired-at", "rt-1", exp);
+    write_token_file(&e, &base, "expired-at", "rt-1", exp);
+
+    let first = e.harness.child(&account(&e)).await.unwrap();
+    assert_eq!(auth_token(&e), "fresh-at-1");
+    assert!(!first.token_expiring());
+    // Still valid: the live harness is reused.
+    let again = e.harness.child(&account(&e)).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(mock.posts.lock().len(), 1);
+
+    wait_until_expiring(&e, "ag1").await;
+    assert!(first.token_expiring());
+    long_lived(&mock, "fresh-at-2");
+    let second = e.harness.child(&account(&e)).await.unwrap();
+
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(!first.is_alive());
+    assert!(first.was_retired());
+    assert!(second.is_alive());
+    assert!(!second.token_expiring());
+    assert_eq!(mock.posts.lock().len(), 2);
+    assert_eq!(auth_token(&e), "fresh-at-2");
+    assert_eq!(token_file(&e)["token"], "fresh-at-2");
+    assert_eq!(vault(&e).access_token.expose(), "fresh-at-2");
+    assert_eq!(spawns(&e, "ag1"), 2);
+}
+
+#[tokio::test]
+async fn harness_serving_a_request_is_never_retired() {
+    let (base, mock) = token_mock().await;
+    let e = ag_env(&base);
+    short_lived(&mock, "fresh-at-1");
+    let exp = expiring_in(-600);
+    store(&e, "expired-at", "rt-1", exp);
+    write_token_file(&e, &base, "expired-at", "rt-1", exp);
+    let child = e.harness.child(&account(&e)).await.unwrap();
+
+    // A prompt the harness never answers stays in flight.
+    std::fs::write(home(&e).join("mock-mode"), "hang").unwrap();
+    let busy = child.clone();
+    let task = tokio::spawn(async move {
+        busy.request(
+            "session/prompt",
+            json!({"sessionId": "s", "prompt": []}),
+            None,
+        )
+        .await
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !child.has_in_flight() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    wait_until_expiring(&e, "ag1").await;
+    assert!(child.token_expiring());
+    long_lived(&mock, "fresh-at-2");
+    let same = e.harness.child(&account(&e)).await.unwrap();
+    assert!(Arc::ptr_eq(&child, &same));
+    assert!(!e.harness.retire_if_idle("ag1", &child).await);
+    assert!(child.is_alive());
+    assert!(!child.was_retired());
+    assert!(!task.is_finished());
+    assert_eq!(mock.posts.lock().len(), 1);
+    assert_eq!(spawns(&e, "ag1"), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn router_renews_between_turns_and_replays_history() {
+    let (base, mock) = token_mock().await;
+    let e = ag_pool_env(&base, &["a1"]);
+    short_lived(&mock, "fresh-at-1");
+    store_for(&e, "a1", "expired-at", expiring_in(-600));
+
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "first question").await.unwrap();
+    assert_eq!(chunk_texts(&c.drain())[0], "echo: first question");
+    assert_eq!(auth_token_of(&e, "a1"), "fresh-at-1");
+
+    wait_until_expiring(&e, "a1").await;
+    long_lived(&mock, "fresh-at-2");
+    c.prompt(&sid, "second question").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    let echo = &texts[0];
+    assert!(echo.contains("User: first question"), "{echo}");
+    assert!(echo.contains("Assistant: echo: first question"), "{echo}");
+    assert!(echo.ends_with("second question"), "{echo}");
+    assert!(texts[1].ends_with("/a1"), "{texts:?}");
+    assert_eq!(mock.posts.lock().len(), 2);
+    assert_eq!(auth_token_of(&e, "a1"), "fresh-at-2");
+    assert_eq!(spawns(&e, "a1"), 2);
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a1"));
+
+    // The replay happens once.
+    c.prompt(&sid, "third").await.unwrap();
+    assert_eq!(chunk_texts(&c.drain())[0], "echo: third");
+    assert_eq!(mock.posts.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn router_keeps_a_shared_harness_while_another_turn_runs_on_it() {
+    let (base, mock) = token_mock().await;
+    let e = ag_pool_env(&base, &["a1"]);
+    short_lived(&mock, "fresh-at-1");
+    store_for(&e, "a1", "expired-at", expiring_in(-600));
+    let mode = account_home(&e.data_dir(), AG, "a1").join("mock-mode");
+
+    let mut c1 = Client::new(e.router.clone());
+    let mut c2 = Client::new(e.router.clone());
+    let (s1, _) = c1.new_session().await;
+    let (s2, _) = c2.new_session().await;
+    let child = e.harness.child(&account_of(&e, "a1")).await.unwrap();
+    assert_eq!(spawns(&e, "a1"), 1);
+
+    // s1's turn is in flight on the shared harness (still a valid token)...
+    std::fs::write(&mode, "hang").unwrap();
+    let t1 = tokio::spawn(async move { c1.prompt(&s1, "one").await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !child.has_in_flight() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    // ...when the token nears expiry and s2's turn starts on the same harness.
+    wait_until_expiring(&e, "a1").await;
+    assert!(child.token_expiring());
+    long_lived(&mock, "fresh-at-2");
+    std::fs::write(&mode, "ok").unwrap();
+    c2.prompt(&s2, "two").await.unwrap();
+    assert_eq!(chunk_texts(&c2.drain())[0], "echo: two");
+
+    // s1's turn was not cut off and the harness was not replaced.
+    assert!(!t1.is_finished());
+    assert!(child.is_alive());
+    assert!(!child.was_retired());
+    assert_eq!(mock.posts.lock().len(), 1);
+    assert_eq!(spawns(&e, "a1"), 1);
+    t1.abort();
 }
