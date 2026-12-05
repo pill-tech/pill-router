@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest"
-import { bucketLabel, httpOauthAllowed, skipReason, until, usd } from "../lib/format"
+import { bucketLabel, compareBuckets, httpOauthAllowed, skipReason, until, usd } from "../lib/format"
 
 describe("format", () => {
   test("bucket labels read in plain words", () => {
@@ -7,8 +7,40 @@ describe("format", () => {
     expect(bucketLabel("seven_day")).toBe("Weekly")
     expect(bucketLabel("seven_day", "muse")).toBe("Allowance")
     expect(bucketLabel("scoped_weekly:fable")).toBe("Fable weekly")
-    expect(bucketLabel("family_seven_day:gemini_argon")).toBe("Gemini Argon")
+    expect(bucketLabel("family_seven_day:gemini_argon")).toBe("Gemini Argon weekly")
+    expect(bucketLabel("family_seven_day:gemini")).toBe("Gemini weekly")
+    expect(bucketLabel("family_seven_day:claude_gpt")).toBe("Claude + GPT weekly")
     expect(bucketLabel("family_five_hour:claude_gpt")).toBe("Claude + GPT 5h")
+    expect(bucketLabel("family_seven_day:imagen_pro")).toBe("Imagen pro weekly")
+  })
+
+  test("bucket order keeps each family's 5h and weekly windows together", () => {
+    const keys = [
+      "spend_cap",
+      "family_seven_day:gemini",
+      "family_seven_day:imagen",
+      "family_five_hour:gemini",
+      "family_seven_day:claude_gpt",
+      "family_five_hour:imagen",
+      "family_five_hour:claude_gpt",
+      "family_five_hour:gemini_argon",
+      "seven_day",
+      "five_hour",
+    ]
+    const want = [
+      "five_hour",
+      "seven_day",
+      "family_five_hour:claude_gpt",
+      "family_seven_day:claude_gpt",
+      "family_five_hour:gemini_argon",
+      "family_five_hour:gemini",
+      "family_seven_day:gemini",
+      "family_five_hour:imagen",
+      "family_seven_day:imagen",
+      "spend_cap",
+    ]
+    expect([...keys].sort(compareBuckets)).toEqual(want)
+    expect([...keys].reverse().sort(compareBuckets)).toEqual(want)
   })
 
   test("countdowns", () => {

@@ -1,11 +1,17 @@
 //! Antigravity quota poller.
 //!
 //! Antigravity meters models in dynamic families (`claude_gpt`, `gemini_argon`,
-//! `gemini`, ...), each with a 5h and a 7d window. Three payload shapes are accepted:
+//! `gemini`, ...), each with a 5h and a 7d window. These payload shapes are accepted:
 //! - `{"families": {"<family>": {"five_hour": {...}, "seven_day": {...}, "status": "...", "models": {...}}}}`
 //! - `{"quotas": [{"family", "window": "5h"|"7d", "used_percent" | "remaining_fraction", "reset_time", "status"}]}`
+//! - Cloud Code quota summaries: `{"groups": [{"displayName", "buckets": [{"bucketId",
+//!   "window": "weekly"|"5h", "remainingFraction", "resetTime", "disabled"}]}]}`, a
+//!   top-level `{"buckets": [...]}`, or a bare array of groups or buckets. A disabled
+//!   5h bucket means the weekly limit is spent (the 5h window no longer applies):
+//!   it counts as exhausted until the weekly reset. A disabled weekly bucket is skipped.
 //! - `{"models": {"<model>": {"family"?, "quotaInfo": {"remainingFraction", "resetTime"}}}}`
-//!   (per-model entries are aggregated into their family's 5h bucket).
+//!   (per-model entries are aggregated into their family's 5h bucket; this
+//!   payload only carries whichever window currently limits the model).
 //!
 //! `VALIDATION_REQUIRED` anywhere in a family's status marks that family's
 //! buckets ineligible; at the top level it flags the whole account.
@@ -13,19 +19,25 @@
 //! Internal completion models (`tab_*`, and unrecommended models of no known
 //! family) are not agent quota and are skipped.
 //!
-//! **Compliance:** Antigravity is strictly ACP-only. pill-router never calls
-//! Google's internal quota endpoints itself. Quota comes from the official
-//! harness, in this order:
+//! **Compliance:** Antigravity completions are strictly ACP-only (never
+//! `http_oauth_enabled`). Quota is read, in this order:
 //! 1. an optional configured status command (`pollers.antigravity_status_command`,
 //!    run in the account's isolated home with a scrubbed environment, printing
-//!    one of the JSON shapes above);
-//! 2. an ACP probe of the configured Antigravity ACP server: started with
-//!    `--debug` in a short-lived private home holding only its settings and
-//!    token, it gets `initialize` and `session/new` (never a prompt) and is
-//!    stopped as soon as the session exists. The server logs the plan it loaded
-//!    (`loadCodeAssist response:`) and the model quota it fetched
-//!    (`CCPA fetchAvailableModels raw response:`) on stderr, which is read here;
-//! 3. otherwise passive harness-observed state.
+//!    one of the JSON shapes above). When set it is the only source;
+//! 2. the read-only Cloud Code quota summary
+//!    (`POST /v1internal:retrieveUserQuotaSummary`, plus `/v1internal:loadCodeAssist`
+//!    for the project and plan when they are not known), queried with the
+//!    account's own token on both of Google's endpoints (or only
+//!    `pollers.antigravity_quota_base_url`) and merged. This is the only source
+//!    of the weekly windows;
+//! 3. when the summary is unavailable or empty, an ACP probe of the configured
+//!    Antigravity ACP server: started with `--debug` in a short-lived private
+//!    home holding only its settings and token, it gets `initialize` and
+//!    `session/new` (never a prompt) and is stopped as soon as the session
+//!    exists. The server logs the plan it loaded (`loadCodeAssist response:`)
+//!    and the model quota it fetched (`CCPA fetchAvailableModels raw response:`)
+//!    on stderr, which is read here;
+//! 4. otherwise passive harness-observed state.
 
 use async_trait::async_trait;
 use pill_router_core::config::{AccountConfig, find_on_path};
@@ -40,12 +52,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
-use super::{PollError, PollResult, QuotaPoller};
+use super::{
+    ANTIGRAVITY_HUB_VERSION, PollError, PollResult, QuotaPoller, antigravity_user_agent,
+    error_summary,
+};
 use crate::error::AcpError;
 use crate::harness::{
     ANTIGRAVITY_ACP_DIR, ANTIGRAVITY_TOKEN_FILE, MAX_HARNESS_LINE, account_home,
     materialize_credential_with, provider_command, read_capped_line,
-    renew_expiring_antigravity_token, write_antigravity_settings,
+    renew_expiring_antigravity_token, renew_rejected_antigravity_token, write_antigravity_settings,
 };
 use crate::protocol::{PROTOCOL_VERSION, methods};
 use crate::signin::SigninSettings;
@@ -93,6 +108,241 @@ fn internal_model(model: &str, m: &Value, explicit_family: Option<&str>) -> bool
     explicit_family.is_none()
         && m.get("recommended").and_then(Value::as_bool) == Some(false)
         && antigravity_family(model) == "other"
+}
+
+/// Lowercase alphanumeric words of `t` (`gemini-weekly` -> `gemini`, `weekly`).
+fn words(t: &str) -> Vec<String> {
+    t.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The window a quota-summary label names (`gemini-weekly`, `Five Hour Limit Remaining`).
+fn window_in_text(t: &str) -> Option<BucketKind> {
+    let w = words(t);
+    let has = |x: &str| w.iter().any(|y| y == x);
+    if has("weekly") || has("week") || has("7d") || has("sevenday") || (has("seven") && has("day"))
+    {
+        Some(BucketKind::FamilySevenDay)
+    } else if has("5h") || has("fivehour") || has("hourly") || (has("five") && has("hour")) {
+        Some(BucketKind::FamilyFiveHour)
+    } else {
+        None
+    }
+}
+
+/// Words that only describe a window or the bucket itself, never a family.
+const WINDOW_WORDS: &[&str] = &[
+    "weekly",
+    "week",
+    "7d",
+    "sevenday",
+    "seven",
+    "day",
+    "days",
+    "5h",
+    "fivehour",
+    "five",
+    "hour",
+    "hours",
+    "hourly",
+    "limit",
+    "limits",
+    "remaining",
+    "quota",
+    "bucket",
+    "models",
+    "model",
+];
+
+/// A known Antigravity family named in `t`. `argon` is checked before
+/// `gemini` (`gemini-argon` is the flagship family, not plain `gemini`).
+fn known_family(t: &str) -> Option<&'static str> {
+    let w = words(t);
+    let any = |f: &dyn Fn(&str) -> bool| w.iter().any(|x| f(x));
+    if any(&|x| x.contains("argon")) {
+        Some("gemini_argon")
+    } else if any(&|x| x.contains("gemini")) {
+        Some("gemini")
+    } else if any(&|x| {
+        x == "3p" || x.contains("claude") || x.contains("gpt") || x == "anthropic" || x == "openai"
+    }) {
+        Some("claude_gpt")
+    } else {
+        None
+    }
+}
+
+/// `t` without window words, as a family slug (`[a-z0-9_]`), when anything is left.
+fn family_slug(t: &str) -> Option<String> {
+    let core: Vec<String> = words(t)
+        .into_iter()
+        .filter(|w| !WINDOW_WORDS.contains(&w.as_str()) && w != "and")
+        .collect();
+    (!core.is_empty()).then(|| core.join("_"))
+}
+
+/// The family of a quota-summary bucket: from its `bucketId`, else its group's
+/// name (never the group's model list, which may name other families' models).
+fn summary_family(bucket: &Value, group: Option<&Value>) -> Option<String> {
+    let id = first(bucket, &["bucketId", "bucket_id", "id"]).and_then(Value::as_str);
+    let group_name = group
+        .and_then(|g| {
+            first(
+                g,
+                &["displayName", "display_name", "name", "groupId", "group_id"],
+            )
+        })
+        .and_then(Value::as_str);
+    if let Some(f) = first(bucket, &["family", "quota_family"]).and_then(Value::as_str) {
+        return Some(f.to_string());
+    }
+    let id_core = id.and_then(family_slug);
+    id_core
+        .as_deref()
+        .and_then(known_family)
+        .or_else(|| group_name.and_then(known_family))
+        .map(str::to_string)
+        .or(id_core)
+        .or_else(|| group_name.and_then(family_slug))
+}
+
+/// The window of a quota-summary bucket: `window`, else its id, else its name.
+fn summary_window(bucket: &Value) -> Option<BucketKind> {
+    if let Some(k) = first(bucket, &["window", "period"])
+        .and_then(Value::as_str)
+        .and_then(|w| window_kind(w).or_else(|| window_in_text(w)))
+    {
+        return Some(k);
+    }
+    ["bucketId", "bucket_id", "id", "displayName", "display_name"]
+        .iter()
+        .filter_map(|k| bucket.get(*k).and_then(Value::as_str))
+        .find_map(window_in_text)
+}
+
+/// `(group, bucket)` pairs of a quota-summary payload: `groups[].buckets[]`,
+/// top-level `buckets[]`, or a bare array of groups / buckets.
+fn summary_entries(v: &Value) -> Vec<(Option<&Value>, &Value)> {
+    /// Each group's buckets; with `bare`, an item without buckets is a bucket.
+    fn groups<'a>(gs: &'a [Value], bare: bool, out: &mut Vec<(Option<&'a Value>, &'a Value)>) {
+        for g in gs {
+            match g.get("buckets") {
+                Some(Value::Array(bs)) => out.extend(bs.iter().map(|b| (Some(g), b))),
+                _ if bare && g.is_object() => out.push((None, g)),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    match v {
+        Value::Array(items) => groups(items, true, &mut out),
+        _ => {
+            if let Some(Value::Array(gs)) = v.get("groups") {
+                groups(gs, false, &mut out);
+            }
+            if let Some(Value::Array(bs)) = v.get("buckets") {
+                out.extend(bs.iter().map(|b| (None, b)));
+            }
+        }
+    }
+    out
+}
+
+/// Buckets of a quota-summary payload (see the module docs), with the
+/// families any `VALIDATION_REQUIRED` status blocks.
+fn summary_buckets(v: &Value, blocked: &mut BTreeMap<String, bool>) -> Vec<QuotaBucket> {
+    struct Entry {
+        key: BucketKey,
+        used: f64,
+        resets: Option<chrono::DateTime<chrono::Utc>>,
+        /// A disabled 5h window: blocked until the family's weekly reset.
+        until_weekly: bool,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    for (group, b) in summary_entries(v) {
+        let (Some(fam), Some(kind)) = (summary_family(b, group), summary_window(b)) else {
+            continue;
+        };
+        if mentions_validation(b) || group.is_some_and(mentions_validation) {
+            blocked.insert(fam.clone(), true);
+        }
+        let disabled = b.get("disabled").and_then(Value::as_bool) == Some(true);
+        let resets = resets_of(b);
+        let used = if disabled {
+            if kind.is_weekly() {
+                continue;
+            }
+            // Google: "You have hit your weekly limit, the 5-hour limit does
+            // not currently apply" (its remaining fraction then reads 1).
+            Some(100.0)
+        } else {
+            // A zero remaining fraction may be left out of the JSON: a bucket
+            // with a reset time and no fraction is exhausted.
+            used_of(b).or_else(|| resets.map(|_| 100.0))
+        };
+        let Some(used) = used else { continue };
+        entries.push(Entry {
+            key: BucketKey::scoped(kind, fam),
+            used,
+            resets,
+            until_weekly: disabled,
+        });
+    }
+    let weekly_reset = |fam: &Option<String>| {
+        entries
+            .iter()
+            .filter(|e| e.key.kind == BucketKind::FamilySevenDay && &e.key.scope == fam)
+            .filter_map(|e| e.resets)
+            .max()
+    };
+    let buckets: Vec<QuotaBucket> = entries
+        .iter()
+        .map(|e| {
+            let resets = if e.until_weekly {
+                e.resets.max(weekly_reset(&e.key.scope))
+            } else {
+                e.resets
+            };
+            QuotaBucket::new(e.key.clone(), e.used, resets)
+        })
+        .collect();
+    merge_antigravity_buckets([buckets])
+}
+
+/// Merge bucket lists (e.g. from several Cloud Code endpoints) into one list,
+/// ordered by key. Per key the most used bucket wins (its reset time with
+/// it; between equally used ones the later reset, so an answer never frees
+/// capacity early). A key any list marks ineligible stays ineligible.
+pub fn merge_antigravity_buckets(
+    lists: impl IntoIterator<Item = Vec<QuotaBucket>>,
+) -> Vec<QuotaBucket> {
+    let mut by: BTreeMap<BucketKey, QuotaBucket> = BTreeMap::new();
+    for b in lists.into_iter().flatten() {
+        let Some(cur) = by.get_mut(&b.key) else {
+            by.insert(b.key.clone(), b);
+            continue;
+        };
+        let blocked = [&*cur, &b]
+            .into_iter()
+            .find(|x| !x.eligible)
+            .map(|x| x.ineligible_reason.clone());
+        let later = match (b.resets_at, cur.resets_at) {
+            (Some(n), Some(c)) => n > c,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if b.used_pct > cur.used_pct || (b.used_pct == cur.used_pct && later) {
+            *cur = b;
+        }
+        if let Some(reason) = blocked {
+            cur.eligible = false;
+            cur.ineligible_reason = reason;
+        }
+    }
+    by.into_values().collect()
 }
 
 #[derive(Default)]
@@ -151,6 +401,16 @@ pub fn parse_antigravity_quota(v: &Value) -> PollResult {
                 push(&mut r, kind, fam, u, resets_of(q));
             }
         }
+    }
+
+    for b in summary_buckets(v, &mut blocked) {
+        push(
+            &mut r,
+            b.key.kind,
+            b.key.scope.as_deref().unwrap_or_default(),
+            b.used_pct,
+            b.resets_at,
+        );
     }
 
     if let Some(Value::Object(models)) = v.get("models") {
@@ -221,6 +481,18 @@ pub fn parse_antigravity_quota(v: &Value) -> PollResult {
     r
 }
 
+/// Google's Cloud Code endpoints Antigravity quota is read from; their
+/// answers are merged.
+pub const ANTIGRAVITY_QUOTA_ENDPOINTS: &[&str] = &[
+    "https://daily-cloudcode-pa.googleapis.com",
+    "https://cloudcode-pa.googleapis.com",
+];
+const QUOTA_SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
+const LOAD_CODE_ASSIST_PATH: &str = "/v1internal:loadCodeAssist";
+/// Per-request budget of a Cloud Code quota call (the ACP probe fallback
+/// must still fit in the poll loop's Antigravity budget).
+const QUOTA_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Most Antigravity ACP probes running at once (each starts a server process).
 pub const ANTIGRAVITY_PROBE_CONCURRENCY: usize = 2;
 /// How long one ACP probe may take: the packaged server unpacks itself on a
@@ -273,6 +545,10 @@ struct Renewal {
 pub struct AntigravityPoller {
     config: ConfigStore,
     data_dir: PathBuf,
+    http: reqwest::Client,
+    /// Cloud Code base URLs (`None`: `pollers.antigravity_quota_base_url`,
+    /// else [`ANTIGRAVITY_QUOTA_ENDPOINTS`]; empty: no quota summary).
+    quota_endpoints: Option<Vec<String>>,
     timeout: Duration,
     probe_timeout: Duration,
     renewal: Option<Renewal>,
@@ -301,6 +577,8 @@ impl AntigravityPoller {
         Self {
             config,
             data_dir,
+            http: reqwest::Client::new(),
+            quota_endpoints: None,
             timeout: Duration::from_secs(30),
             probe_timeout: ANTIGRAVITY_PROBE_TIMEOUT,
             renewal: None,
@@ -359,8 +637,39 @@ impl AntigravityPoller {
         vault: Arc<Vault>,
         http: reqwest::Client,
     ) -> Self {
+        self.http = http.clone();
         self.renewal = Some(Renewal { db, vault, http });
         self
+    }
+
+    /// Query only these Cloud Code base URLs for the quota summary (tests).
+    /// An empty list skips the summary and goes straight to the ACP probe.
+    pub fn with_quota_endpoints(mut self, endpoints: Vec<String>) -> Self {
+        self.quota_endpoints = Some(endpoints);
+        self
+    }
+
+    /// The Cloud Code base URLs to query, without trailing slashes.
+    fn quota_endpoints(&self) -> Vec<String> {
+        let configured = self
+            .config
+            .current()
+            .pollers
+            .antigravity_quota_base_url
+            .clone();
+        let list: Vec<String> = match (&self.quota_endpoints, configured.as_deref().map(str::trim))
+        {
+            (Some(e), _) => e.clone(),
+            (None, Some(u)) if !u.is_empty() => vec![u.to_string()],
+            (None, _) => ANTIGRAVITY_QUOTA_ENDPOINTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        list.into_iter()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect()
     }
 
     /// Override the ACP probe timeout (tests).
@@ -413,11 +722,268 @@ impl AntigravityPoller {
         Ok(parse_antigravity_quota(&v))
     }
 
-    /// Quota from an ACP probe of the configured Antigravity server.
-    async fn acp_probe(
+    /// Renew an expiring token first (see [`Self::with_token_renewal`]).
+    /// `Err(result)`: the poll is over (the credential needs a sign-in).
+    async fn effective_credential(
         &self,
         account: &AccountConfig,
         credential: &OAuthCredential,
+    ) -> Result<Result<OAuthCredential, PollResult>, PollError> {
+        let Some(r) = &self.renewal else {
+            return Ok(Ok(credential.clone()));
+        };
+        // A credential the token endpoint itself rejected stays out until a
+        // new credential (a sign-in) clears the marker: polling again would
+        // only spend another request on a revoked grant. A `needs_signin`
+        // status from weaker evidence (server stderr) is polled again.
+        if r.db
+            .account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(Err(PollResult::signin_required()));
+        }
+        match renew_expiring_antigravity_token(
+            &self.config,
+            &r.db,
+            &r.vault,
+            &r.http,
+            &self.data_dir,
+            &account.id,
+        )
+        .await
+        {
+            Ok(Some(c)) => Ok(Ok(c)),
+            Ok(None) | Err(AcpError::NeedsSignin { .. }) => Ok(Err(PollResult::signin_required())),
+            Err(e) => Err(PollError::Other(e.to_string())),
+        }
+    }
+
+    /// Quota from the Cloud Code quota summary. `Err` (logged by the caller)
+    /// means no usable answer: the ACP probe runs instead.
+    async fn quota_summary(
+        &self,
+        account: &AccountConfig,
+        credential: &OAuthCredential,
+    ) -> Result<PollResult, String> {
+        let endpoints = self.quota_endpoints();
+        if endpoints.is_empty() {
+            return Err("no quota endpoint configured".into());
+        }
+        let home = account_home(
+            &self.data_dir,
+            SubscriptionProvider::Antigravity,
+            &account.id,
+        );
+        let mut project = token_file_project(&home);
+        let mut token = credential.access_token.expose().to_string();
+        let mut renewed = false;
+        let mut plan_tier = None;
+        let mut validation = false;
+        // A plan the account already has is kept; `loadCodeAssist` only fills gaps.
+        let plan_known = !account.plan_tier.trim().is_empty();
+        loop {
+            let mut unauthorized = false;
+            if !plan_known || project.is_none() {
+                match self.load_code_assist(&endpoints, &token).await {
+                    CodeAssist::Loaded { project: p, tier } => {
+                        project = project.or(p);
+                        if !plan_known {
+                            plan_tier = tier;
+                        }
+                    }
+                    CodeAssist::ValidationRequired => validation = true,
+                    CodeAssist::Unauthorized => unauthorized = true,
+                    CodeAssist::Failed(why) => {
+                        tracing::debug!(account = %account.id, %why, "antigravity loadCodeAssist failed");
+                    }
+                }
+            }
+            let mut answers = Vec::new();
+            let mut failures = Vec::new();
+            if !unauthorized {
+                let body = match &project {
+                    Some(p) => json!({"project": p}),
+                    None => json!({}),
+                };
+                let calls = endpoints
+                    .iter()
+                    .map(|e| self.cloud_code_post(e, QUOTA_SUMMARY_PATH, &token, &body));
+                for (endpoint, res) in endpoints.iter().zip(futures::future::join_all(calls).await)
+                {
+                    match res {
+                        CloudCodeAnswer::Ok(v) => answers.push(v),
+                        CloudCodeAnswer::ValidationRequired => validation = true,
+                        CloudCodeAnswer::Unauthorized => unauthorized = true,
+                        CloudCodeAnswer::Failed(why) => failures.push(format!("{endpoint}: {why}")),
+                    }
+                }
+            }
+            if answers.is_empty() && !validation && unauthorized {
+                if renewed {
+                    return Err("quota summary rejected the renewed token".into());
+                }
+                let Some(r) = &self.renewal else {
+                    return Err("quota summary rejected the token".into());
+                };
+                renewed = true;
+                match renew_rejected_antigravity_token(
+                    &self.config,
+                    &r.db,
+                    &r.vault,
+                    &r.http,
+                    &self.data_dir,
+                    &account.id,
+                    &token,
+                )
+                .await
+                {
+                    Ok(Some(c)) if c.access_token.expose() != token => {
+                        token = c.access_token.expose().to_string();
+                        continue;
+                    }
+                    Ok(Some(_)) => {
+                        return Err(
+                            "quota summary rejected the token and it could not be renewed".into(),
+                        );
+                    }
+                    Ok(None) | Err(AcpError::NeedsSignin { .. }) => {
+                        return Ok(PollResult::signin_required());
+                    }
+                    Err(e) => return Err(format!("token renewal failed: {e}")),
+                }
+            }
+            let mut blocked = false;
+            let mut tier = None;
+            let lists: Vec<Vec<QuotaBucket>> = answers
+                .iter()
+                .map(|v| {
+                    let r = parse_antigravity_quota(v);
+                    blocked |= r.validation_required;
+                    tier = tier.take().or(r.plan_tier);
+                    r.buckets
+                })
+                .collect();
+            let buckets = merge_antigravity_buckets(lists);
+            let validation_required = validation || blocked;
+            let plan_tier = plan_tier.or(tier);
+            if buckets.is_empty() {
+                if validation_required {
+                    return Ok(PollResult {
+                        validation_required,
+                        plan_tier,
+                        passive: true,
+                        ..Default::default()
+                    });
+                }
+                return Err(if failures.is_empty() {
+                    "quota summary returned no buckets".into()
+                } else {
+                    failures.join("; ")
+                });
+            }
+            if !failures.is_empty() {
+                tracing::debug!(account = %account.id, failures = %failures.join("; "), "an antigravity quota endpoint failed; using the others");
+            }
+            return Ok(PollResult {
+                buckets,
+                validation_required,
+                plan_tier,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// The project and plan from `loadCodeAssist` (first endpoint that answers).
+    async fn load_code_assist(&self, endpoints: &[String], token: &str) -> CodeAssist {
+        let body = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
+        let mut last = CodeAssist::Failed("no endpoint answered".into());
+        for e in endpoints {
+            match self
+                .cloud_code_post(e, LOAD_CODE_ASSIST_PATH, token, &body)
+                .await
+            {
+                CloudCodeAnswer::Ok(v) => {
+                    let tier = ["paidTier", "currentTier"]
+                        .iter()
+                        .find_map(|k| v.pointer(&format!("/{k}/id")).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string);
+                    if tier.is_none()
+                        && v.to_string()
+                            .to_ascii_uppercase()
+                            .contains(VALIDATION_REQUIRED)
+                    {
+                        return CodeAssist::ValidationRequired;
+                    }
+                    let project = match v.get("cloudaicompanionProject") {
+                        Some(Value::String(p)) => Some(p.clone()),
+                        Some(o) => o.get("id").and_then(Value::as_str).map(str::to_string),
+                        None => None,
+                    }
+                    .filter(|p| !p.trim().is_empty());
+                    return CodeAssist::Loaded { project, tier };
+                }
+                CloudCodeAnswer::ValidationRequired => return CodeAssist::ValidationRequired,
+                CloudCodeAnswer::Unauthorized => last = CodeAssist::Unauthorized,
+                CloudCodeAnswer::Failed(why) => {
+                    if !matches!(last, CodeAssist::Unauthorized) {
+                        last = CodeAssist::Failed(why);
+                    }
+                }
+            }
+        }
+        last
+    }
+
+    /// One read-only Cloud Code call with the Antigravity hub headers.
+    async fn cloud_code_post(
+        &self,
+        base: &str,
+        path: &str,
+        token: &str,
+        body: &Value,
+    ) -> CloudCodeAnswer {
+        let ua = antigravity_user_agent(&self.config.current().pollers);
+        let resp = match self
+            .http
+            .post(format!("{base}{path}"))
+            .timeout(QUOTA_HTTP_TIMEOUT)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, ua)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header("x-client-name", "antigravity")
+            .header("x-client-version", ANTIGRAVITY_HUB_VERSION)
+            .json(body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return CloudCodeAnswer::Failed(format!("transport: {}", e.without_url())),
+        };
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        match status {
+            200..=299 => match serde_json::from_str::<Value>(&text) {
+                Ok(v) => CloudCodeAnswer::Ok(v),
+                Err(e) => CloudCodeAnswer::Failed(format!("invalid JSON: {e}")),
+            },
+            401 => CloudCodeAnswer::Unauthorized,
+            403 if text.to_ascii_uppercase().contains(VALIDATION_REQUIRED) => {
+                CloudCodeAnswer::ValidationRequired
+            }
+            _ => CloudCodeAnswer::Failed(format!("HTTP {status}: {}", error_summary(&text))),
+        }
+    }
+
+    /// Quota from an ACP probe of the configured Antigravity server, run
+    /// with the (already renewed) `effective` credential.
+    async fn acp_probe(
+        &self,
+        account: &AccountConfig,
+        effective: &OAuthCredential,
     ) -> Result<PollResult, PollError> {
         let provider = SubscriptionProvider::Antigravity;
         let cfg = self.config.current();
@@ -426,40 +992,7 @@ impl AntigravityPoller {
             // No Antigravity server installed: keep harness-observed state.
             return Ok(passive());
         };
-        if let Some(r) = &self.renewal {
-            // A credential the token endpoint itself rejected stays out until a
-            // new credential (a sign-in) clears the marker: probing again would
-            // only spend another request on a revoked grant. A `needs_signin`
-            // status from weaker evidence (server stderr) is probed again.
-            if r.db
-                .account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                return Ok(PollResult::signin_required());
-            }
-        }
-        let effective = match &self.renewal {
-            Some(r) => match renew_expiring_antigravity_token(
-                &self.config,
-                &r.db,
-                &r.vault,
-                &r.http,
-                &self.data_dir,
-                &account.id,
-            )
-            .await
-            {
-                Ok(Some(c)) => c,
-                Ok(None) | Err(AcpError::NeedsSignin { .. }) => {
-                    return Ok(PollResult::signin_required());
-                }
-                Err(e) => return Err(PollError::Other(e.to_string())),
-            },
-            None => credential.clone(),
-        };
-        let fresh = token_is_fresh(&effective);
+        let fresh = token_is_fresh(effective);
         let _permit = self
             .probes
             .acquire()
@@ -475,7 +1008,7 @@ impl AntigravityPoller {
         prepare_probe_home(
             dir.path(),
             &account_home(&self.data_dir, provider, &account.id),
-            &effective,
+            effective,
             settings.endpoints(provider),
         )
         .map_err(|e| PollError::Other(format!("cannot prepare the probe home: {e}")))?;
@@ -513,6 +1046,39 @@ impl AntigravityPoller {
         })??;
         probe_result(&outcome, fresh)
     }
+}
+
+/// One Cloud Code call's outcome.
+enum CloudCodeAnswer {
+    Ok(Value),
+    /// HTTP 403 naming `VALIDATION_REQUIRED`.
+    ValidationRequired,
+    /// HTTP 401: the access token was refused.
+    Unauthorized,
+    /// Transport error or any other status (logged, never fatal).
+    Failed(String),
+}
+
+/// What `loadCodeAssist` said.
+enum CodeAssist {
+    Loaded {
+        project: Option<String>,
+        tier: Option<String>,
+    },
+    ValidationRequired,
+    Unauthorized,
+    Failed(String),
+}
+
+/// The Cloud Code project recorded in the account's `acp_token.json`.
+fn token_file_project(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(home.join(ANTIGRAVITY_TOKEN_FILE)).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    first(&v, &["project_id", "project", "quota_project_id"])
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
 }
 
 /// Create `dir` and every missing directory between `base` (left as is) and
@@ -990,10 +1556,20 @@ impl QuotaPoller for AntigravityPoller {
             .pollers
             .antigravity_status_command
             .clone();
-        match status {
-            Some(probe) => self.status_command(account, &probe).await,
-            None => self.acp_probe(account, credential).await,
+        if let Some(probe) = status {
+            return self.status_command(account, &probe).await;
         }
+        let effective = match self.effective_credential(account, credential).await? {
+            Ok(c) => c,
+            Err(done) => return Ok(done),
+        };
+        match self.quota_summary(account, &effective).await {
+            Ok(r) => return Ok(r),
+            Err(why) => {
+                tracing::warn!(account = %account.id, %why, "antigravity quota summary unavailable; falling back to the ACP probe");
+            }
+        }
+        self.acp_probe(account, &effective).await
     }
 }
 
@@ -1044,6 +1620,208 @@ mod tests {
         assert!((get("family_five_hour:gemini_argon").used_pct - 90.0).abs() < 1e-9);
         assert!(!get("family_five_hour:claude_gpt").eligible);
         assert!(!get("family_seven_day:claude_gpt").eligible);
+    }
+
+    /// A live-shaped `retrieveUserQuotaSummary` answer: the Gemini weekly
+    /// limit is spent, so Google disables its 5h bucket (fraction 1).
+    fn weekly_spent_summary() -> Value {
+        json!({"groups": [
+            {
+                "displayName": "Gemini Models",
+                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
+                "buckets": [
+                    {"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining",
+                     "window": "weekly", "resetTime": "2030-12-08T07:11:18Z", "remainingFraction": 0},
+                    {"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining",
+                     "window": "5h", "resetTime": "2030-12-05T19:56:20Z", "disabled": true,
+                     "remainingFraction": 1}
+                ]
+            },
+            {
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                    {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1},
+                    {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.75,
+                     "resetTime": "2030-12-05T18:00:00Z"}
+                ]
+            }
+        ]})
+    }
+
+    fn time(s: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap().into()
+    }
+
+    #[test]
+    fn quota_summary_groups_give_weekly_and_five_hour_buckets() {
+        let r = parse_antigravity_quota(&weekly_spent_summary());
+        let keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "family_five_hour:claude_gpt",
+                "family_five_hour:gemini",
+                "family_seven_day:claude_gpt",
+                "family_seven_day:gemini",
+            ]
+        );
+        let get = |k: &str| r.buckets.iter().find(|b| b.key.to_string() == k).unwrap();
+        let week = get("family_seven_day:gemini");
+        assert_eq!(week.used_pct, 100.0);
+        assert_eq!(week.resets_at, Some(time("2030-12-08T07:11:18Z")));
+        // The disabled 5h bucket is exhausted until the weekly reset, not its own.
+        let five = get("family_five_hour:gemini");
+        assert_eq!(five.used_pct, 100.0);
+        assert_eq!(five.resets_at, Some(time("2030-12-08T07:11:18Z")));
+        assert_eq!(get("family_seven_day:claude_gpt").used_pct, 0.0);
+        assert_eq!(get("family_five_hour:claude_gpt").used_pct, 25.0);
+        assert!(r.buckets.iter().all(|b| b.eligible));
+        assert!(!r.validation_required);
+    }
+
+    #[test]
+    fn disabled_weekly_bucket_is_skipped() {
+        let r = parse_antigravity_quota(&json!({"buckets": [
+            {"bucketId": "gemini-weekly", "window": "weekly", "disabled": true, "remainingFraction": 0},
+            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.5}
+        ]}));
+        assert_eq!(r.buckets.len(), 1);
+        assert_eq!(r.buckets[0].key.to_string(), "family_five_hour:gemini");
+        assert_eq!(r.buckets[0].used_pct, 50.0);
+    }
+
+    #[test]
+    fn summary_families_windows_and_shapes() {
+        // Top-level buckets; argon before gemini; window from the id or name;
+        // a zero fraction left out of the JSON (with a reset) is exhausted.
+        let r = parse_antigravity_quota(&json!({"buckets": [
+            {"bucketId": "gemini-argon-weekly", "remainingFraction": 0.5},
+            {"bucketId": "gemini_5h", "remainingFraction": 0.9},
+            {"bucketId": "claude-gpt", "displayName": "Five Hour Limit Remaining",
+             "resetTime": "2030-01-01T00:00:00Z"},
+            {"bucketId": "Imagen Pro-7d", "remainingFraction": 1},
+            {"bucketId": "mystery", "remainingFraction": 1},
+            {"window": "weekly", "remainingFraction": 1}
+        ]}));
+        let get = |k: &str| r.buckets.iter().find(|b| b.key.to_string() == k);
+        assert_eq!(get("family_seven_day:gemini_argon").unwrap().used_pct, 50.0);
+        assert!((get("family_five_hour:gemini").unwrap().used_pct - 10.0).abs() < 1e-9);
+        assert_eq!(get("family_five_hour:claude_gpt").unwrap().used_pct, 100.0);
+        assert!(
+            get("family_seven_day:imagen_pro").is_some(),
+            "{:?}",
+            r.buckets
+        );
+        assert_eq!(r.buckets.len(), 4, "no window or no family: skipped");
+
+        // The group name decides when the id names no known family.
+        let r = parse_antigravity_quota(&json!({"groups": [
+            {"displayName": "Claude and GPT models", "buckets": [{"bucketId": "b1-weekly", "remainingFraction": 1}]},
+            {"displayName": "Gemini Models", "description": "Gemini 4 Argon", "buckets": [{"window": "5h", "remainingFraction": 1}]}
+        ]}));
+        let keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec!["family_five_hour:gemini", "family_seven_day:claude_gpt"]
+        );
+
+        // A bare array of groups or of buckets.
+        let groups = Value::Array(weekly_spent_summary()["groups"].as_array().unwrap().clone());
+        assert_eq!(parse_antigravity_quota(&groups).buckets.len(), 4);
+        let bare = json!([{"bucketId": "3p-weekly", "remainingFraction": 0.2}]);
+        assert_eq!(parse_antigravity_quota(&bare).buckets[0].used_pct, 80.0);
+    }
+
+    #[test]
+    fn summary_validation_required_blocks_the_family() {
+        let r = parse_antigravity_quota(&json!({"groups": [
+            {"displayName": "Gemini Models", "status": "VALIDATION_REQUIRED",
+             "buckets": [{"bucketId": "gemini-weekly", "remainingFraction": 1}]},
+            {"displayName": "Claude and GPT models",
+             "buckets": [{"bucketId": "3p-weekly", "remainingFraction": 1}]}
+        ]}));
+        let get = |k: &str| r.buckets.iter().find(|b| b.key.to_string() == k).unwrap();
+        assert!(!get("family_seven_day:gemini").eligible);
+        assert!(get("family_seven_day:claude_gpt").eligible);
+    }
+
+    #[test]
+    fn summary_and_models_payloads_still_mix() {
+        // Old shapes keep working next to a summary; the first shape wins a key.
+        let mut v = weekly_spent_summary();
+        v["models"] = json!({"gemini-4-flash": {"quotaInfo": {"remainingFraction": 0.9}}});
+        let r = parse_antigravity_quota(&v);
+        let five = r
+            .buckets
+            .iter()
+            .find(|b| b.key.to_string() == "family_five_hour:gemini")
+            .unwrap();
+        assert_eq!(five.used_pct, 100.0);
+    }
+
+    #[test]
+    fn merging_endpoints_keeps_the_most_used_window() {
+        let b = |k: &str, used: f64, reset: Option<&str>| {
+            QuotaBucket::new(k.parse().unwrap(), used, reset.map(time))
+        };
+        let mut blocked = b("family_five_hour:gemini", 10.0, None);
+        blocked.eligible = false;
+        blocked.ineligible_reason = Some(VALIDATION_REQUIRED.into());
+        let a = vec![
+            b(
+                "family_seven_day:gemini",
+                40.0,
+                Some("2030-01-02T00:00:00Z"),
+            ),
+            b(
+                "family_seven_day:claude_gpt",
+                0.0,
+                Some("2030-01-01T00:00:00Z"),
+            ),
+            blocked,
+        ];
+        let c = vec![
+            b(
+                "family_seven_day:gemini",
+                60.0,
+                Some("2030-01-03T00:00:00Z"),
+            ),
+            b(
+                "family_seven_day:claude_gpt",
+                0.0,
+                Some("2030-01-05T00:00:00Z"),
+            ),
+            b("family_five_hour:gemini", 30.0, None),
+            b("family_five_hour:claude_gpt", 5.0, None),
+        ];
+        for m in [
+            merge_antigravity_buckets([a.clone(), c.clone()]),
+            merge_antigravity_buckets([c, a]),
+        ] {
+            let keys: Vec<String> = m.iter().map(|b| b.key.to_string()).collect();
+            assert_eq!(
+                keys,
+                vec![
+                    "family_five_hour:claude_gpt",
+                    "family_five_hour:gemini",
+                    "family_seven_day:claude_gpt",
+                    "family_seven_day:gemini",
+                ]
+            );
+            let get = |k: &str| m.iter().find(|b| b.key.to_string() == k).unwrap();
+            let g = get("family_seven_day:gemini");
+            assert_eq!(g.used_pct, 60.0);
+            assert_eq!(g.resets_at, Some(time("2030-01-03T00:00:00Z")));
+            // Equal use: the later reset, whichever list came first.
+            assert_eq!(
+                get("family_seven_day:claude_gpt").resets_at,
+                Some(time("2030-01-05T00:00:00Z"))
+            );
+            let five = get("family_five_hour:gemini");
+            assert_eq!(five.used_pct, 30.0);
+            assert!(!five.eligible, "ineligible anywhere stays ineligible");
+            assert_eq!(five.ineligible_reason.as_deref(), Some(VALIDATION_REQUIRED));
+        }
     }
 
     #[test]

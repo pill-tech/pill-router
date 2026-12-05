@@ -333,8 +333,8 @@ async fn openai_poller_sends_account_header_and_parses_credits() {
 async fn antigravity_poller_uses_only_the_harness_status_probe() {
     let (e, _) = setup().await;
     let a = account("ag1", SubscriptionProvider::Antigravity);
-    // No probe configured: passive (harness-observed) state, no network at all.
-    let p = AntigravityPoller::new(e.config.clone(), e.data_dir());
+    // No probe and no quota summary: passive (harness-observed) state, no network at all.
+    let p = AntigravityPoller::new(e.config.clone(), e.data_dir()).with_quota_endpoints(vec![]);
     let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
     assert!(r.passive && r.buckets.is_empty());
     assert!(p.poll(&a, None).await.unwrap().needs_signin);
@@ -393,7 +393,7 @@ async fn antigravity_poller_reads_quota_from_an_acp_debug_probe() {
         &e,
         vec!["--mock-ag-debug".into(), log.display().to_string()],
     );
-    let p = AntigravityPoller::new(e.config.clone(), e.data_dir());
+    let p = AntigravityPoller::new(e.config.clone(), e.data_dir()).with_quota_endpoints(vec![]);
     let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
     assert!(!r.passive && !r.needs_signin, "{r:?}");
     assert_eq!(r.plan_tier.as_deref(), Some("g1-pro-tier"));
@@ -434,6 +434,7 @@ async fn antigravity_poller_reads_quota_from_an_acp_debug_probe() {
         vec!["--mock-ag-debug".into(), log.display().to_string()],
     );
     let quick = AntigravityPoller::new(e.config.clone(), e.data_dir())
+        .with_quota_endpoints(vec![])
         .with_probe_timeout(std::time::Duration::from_secs(2));
     assert!(matches!(
         quick.poll(&a, Some(&cred("ok"))).await,

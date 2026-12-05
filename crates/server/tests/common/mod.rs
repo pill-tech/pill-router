@@ -70,6 +70,7 @@ data_dir = {data:?}
 enabled = false
 anthropic_base_url = "http://127.0.0.1:9"
 openai_base_url = "http://127.0.0.1:9"
+antigravity_quota_base_url = "http://127.0.0.1:9"
 
 [[accounts]]
 id = "cc-1"

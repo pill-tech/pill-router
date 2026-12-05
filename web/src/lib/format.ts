@@ -63,7 +63,7 @@ export function bucketLabel(key: string, provider?: Provider): string {
     case "family_five_hour":
       return `${scopeName(scope ?? "")} 5h`
     case "family_seven_day":
-      return scopeName(scope ?? "")
+      return `${scopeName(scope ?? "")} weekly`
     case "spend_cap":
       return "Spend cap"
     default:
@@ -71,9 +71,35 @@ export function bucketLabel(key: string, provider?: Provider): string {
   }
 }
 
+const KIND_ORDER = ["five_hour", "seven_day", "scoped_weekly", "family", "spend_cap"]
+const FAMILY_ORDER = ["claude_gpt", "gemini_argon", "gemini"]
+
+const kindGroup = (kind: string) => (kind.startsWith("family_") ? "family" : kind)
+const rank = (list: string[], v: string) => {
+  const i = list.indexOf(v)
+  return i < 0 ? list.length : i
+}
+
+/** Rank of a bucket kind; families share one rank (see `compareBuckets`). */
 export function bucketOrder(key: string): number {
-  const kind = key.split(":")[0]
-  return ["five_hour", "seven_day", "scoped_weekly", "family_five_hour", "family_seven_day", "spend_cap"].indexOf(kind ?? "")
+  return rank(KIND_ORDER, kindGroup(key.split(":")[0] ?? ""))
+}
+
+/**
+ * Display order of bucket keys: by kind, Antigravity families together
+ * (known families first, then by name), each family's 5h window before its
+ * weekly one.
+ */
+export function compareBuckets(a: string, b: string): number {
+  const [ka = "", sa = ""] = a.split(":")
+  const [kb = "", sb = ""] = b.split(":")
+  return (
+    bucketOrder(a) - bucketOrder(b) ||
+    rank(FAMILY_ORDER, sa) - rank(FAMILY_ORDER, sb) ||
+    sa.localeCompare(sb) ||
+    Number(ka === "family_seven_day") - Number(kb === "family_seven_day") ||
+    a.localeCompare(b)
+  )
 }
 
 export const clamp = (n: number, lo = 0, hi = 100) => Math.min(hi, Math.max(lo, n))

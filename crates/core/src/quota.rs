@@ -14,6 +14,10 @@ use crate::provider::{SubscriptionProvider, antigravity_family};
 pub const VALIDATION_REQUIRED: &str = "VALIDATION_REQUIRED";
 pub const NEEDS_SIGNIN: &str = "NEEDS_SIGNIN";
 pub const DISABLED: &str = "DISABLED";
+/// Antigravity's flagship Gemini quota family.
+pub const ANTIGRAVITY_GEMINI_ARGON: &str = "gemini_argon";
+/// Antigravity's general Gemini quota family (the `gemini_argon` fallback).
+pub const ANTIGRAVITY_GEMINI: &str = "gemini";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -320,7 +324,20 @@ pub fn resolve_buckets(
     };
     match provider {
         SubscriptionProvider::Antigravity => {
-            let fam = antigravity_family(model);
+            let mut fam = antigravity_family(model);
+            // Google currently meters every Gemini model in one `gemini` group;
+            // an account that reports no `gemini_argon` window draws flagship
+            // Gemini models from `gemini` instead.
+            if fam == ANTIGRAVITY_GEMINI_ARGON
+                && !available.iter().any(|b| {
+                    matches!(
+                        b.key.kind,
+                        BucketKind::FamilyFiveHour | BucketKind::FamilySevenDay
+                    ) && b.key.scope.as_deref() == Some(ANTIGRAVITY_GEMINI_ARGON)
+                })
+            {
+                fam = ANTIGRAVITY_GEMINI.to_string();
+            }
             push(BucketKey::scoped(BucketKind::FamilyFiveHour, fam.clone()));
             push(BucketKey::scoped(BucketKind::FamilySevenDay, fam));
         }
@@ -497,6 +514,65 @@ mod tests {
         assert!(!e.eligible);
         assert_eq!(e.reason.as_deref(), Some(VALIDATION_REQUIRED));
         assert!(q.eligibility("claude-opus-5-5", now()).eligible);
+    }
+
+    #[test]
+    fn antigravity_gemini_argon_falls_back_to_gemini() {
+        let mut q = AccountQuota::new("ag", SubscriptionProvider::Antigravity, now());
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+            100.0,
+            Some(now() + Duration::days(3)),
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            100.0,
+            Some(now() + Duration::days(3)),
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+            0.0,
+            None,
+        ));
+        // gemini-4-neon maps to `gemini_argon`, which this account does not report.
+        assert_eq!(
+            q.buckets_for("gemini-4-neon-high"),
+            vec![
+                BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+                BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            ]
+        );
+        let e = q.eligibility("gemini-4-neon-high", now());
+        assert!(!e.eligible, "an exhausted weekly gemini bucket blocks neon");
+        assert!(!e.exhausted_short_window_only);
+        assert!(q.eligibility("claude-opus-5-5", now()).eligible);
+
+        // With its own windows, `gemini_argon` keeps them (no fallback).
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini_argon"),
+            10.0,
+            None,
+        ));
+        assert_eq!(
+            q.buckets_for("gemini-4-neon-high"),
+            vec![BucketKey::scoped(
+                BucketKind::FamilySevenDay,
+                "gemini_argon"
+            )]
+        );
+        // Other providers never fall back.
+        assert!(
+            resolve_buckets(
+                SubscriptionProvider::Codex,
+                "gemini-4-neon",
+                &[QuotaBucket::new(
+                    BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+                    0.0,
+                    None
+                )]
+            )
+            .is_empty()
+        );
     }
 
     #[test]

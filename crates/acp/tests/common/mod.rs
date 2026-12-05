@@ -88,7 +88,16 @@ pub fn base_config(strategy: &str) -> RouterConfig {
     cfg
 }
 
-pub fn env_with(cfg: RouterConfig) -> Env {
+/// A local URL nothing listens on.
+pub const CLOSED_PORT_URL: &str = "http://127.0.0.1:9";
+
+pub fn env_with(mut cfg: RouterConfig) -> Env {
+    // Tests never reach Google: unless a test points it at a mock, the
+    // Antigravity quota summary goes to a closed local port (and the poller
+    // falls back to its ACP probe).
+    if cfg.pollers.antigravity_quota_base_url.is_none() {
+        cfg.pollers.antigravity_quota_base_url = Some(CLOSED_PORT_URL.into());
+    }
     let dir = tempfile::tempdir().unwrap();
     let config = ConfigStore::new(cfg, None).unwrap();
     let pool = Arc::new(ModelPoolRouter::new(system_clock()));

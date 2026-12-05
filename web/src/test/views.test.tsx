@@ -80,9 +80,13 @@ describe("Accounts", () => {
     const acct = await screen.findByRole("button", { name: /^Antigravity Ultra #1/ })
     await user.click(acct)
     const panel = document.getElementById(acct.getAttribute("aria-controls")!)!
-    expect(within(panel).getByText("Claude + GPT 5h")).toBeInTheDocument()
-    expect(within(panel).getByText("Gemini Argon 5h")).toBeInTheDocument()
+    const labels = ["Claude + GPT 5h", "Claude + GPT weekly", "Gemini 5h", "Gemini weekly"]
+    const rows = labels.map((l) => within(panel).getByText(l))
+    // Each family's 5h window sits right above its weekly one.
+    rows.slice(1).forEach((row, i) => expect(rows[i]!.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy())
     expect(within(panel).getByText("40% left")).toBeInTheDocument()
+    expect(within(panel).getByText("65% left")).toBeInTheDocument()
+    expect(within(panel).getByText("52% left")).toBeInTheDocument()
   })
 
   test("API keys are write-only: the form never echoes a saved key", async () => {

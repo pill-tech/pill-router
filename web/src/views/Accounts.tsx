@@ -27,7 +27,7 @@ import {
   PROVIDERS,
   ago,
   bucketLabel,
-  bucketOrder,
+  compareBuckets,
   clamp,
   compact,
   dialectName,
@@ -378,7 +378,7 @@ function usageLine(usage: UsageTotals | undefined, usageFailed: boolean): string
 }
 
 function AccountUsage({ a, usage, usageFailed, now }: { a: Account; usage: UsageTotals | undefined; usageFailed: boolean; now: number }) {
-  const buckets = [...a.buckets].sort((x, y) => bucketOrder(x.key) - bucketOrder(y.key))
+  const buckets = [...a.buckets].sort((x, y) => compareBuckets(x.key, y.key))
   return (
     <div className="use">
       <div className="use-q">

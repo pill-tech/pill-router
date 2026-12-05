@@ -6,7 +6,7 @@ import { Bar, BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components
 import {
   PROVIDERS,
   bucketLabel,
-  bucketOrder,
+  compareBuckets,
   clamp,
   isLive,
   pct,
@@ -28,7 +28,7 @@ interface Pooled {
 
 export function pooledBuckets(accounts: Account[]): Pooled[] {
   const live = accounts.filter(isLive)
-  const keys = [...new Set(live.flatMap((a) => a.buckets.map((b) => b.key)))].sort((a, b) => bucketOrder(a) - bucketOrder(b))
+  const keys = [...new Set(live.flatMap((a) => a.buckets.map((b) => b.key)))].sort(compareBuckets)
   return keys.map((key) => {
     const bs = live.flatMap((a) => a.buckets.filter((b) => b.key === key))
     const used = bs.reduce((s, b) => s + b.used_pct, 0) / bs.length
@@ -114,7 +114,7 @@ function ProviderGroup({
                 ) : (
                   <span className="figs">
                     {[...a.buckets]
-                      .sort((x, y) => bucketOrder(x.key) - bucketOrder(y.key))
+                      .sort((x, y) => compareBuckets(x.key, y.key))
                       .map((b) => (
                         <span key={b.key}>
                           {bucketLabel(b.key, provider)} <b>{pct(clamp(100 - b.used_pct))}</b>

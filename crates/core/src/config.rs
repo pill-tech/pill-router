@@ -393,10 +393,20 @@ pub struct PollerConfig {
     pub anthropic_base_url: String,
     pub openai_base_url: String,
     /// Optional official Antigravity status probe (e.g. a CLI subcommand that
-    /// prints quota JSON). Antigravity is ACP-only: pill-router never calls
-    /// Google internal quota endpoints directly. Without a probe, quota comes
-    /// from harness-observed state only.
+    /// prints quota JSON). When set it is the only Antigravity quota source.
+    /// Antigravity completions are ACP-only; quota is otherwise read from the
+    /// read-only Cloud Code quota summary, then from an ACP probe.
     pub antigravity_status_command: Option<HarnessBinary>,
+    /// Base URL of the Cloud Code endpoint Antigravity quota is read from
+    /// (`/v1internal:retrieveUserQuotaSummary`, `/v1internal:loadCodeAssist`).
+    /// Unset queries both of Google's endpoints and merges their answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_quota_base_url: Option<String>,
+    /// `user-agent` sent with Antigravity quota requests. Unset or blank uses
+    /// the built-in Antigravity hub user agent (older hub versions are not
+    /// shown every quota group).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_user_agent: Option<String>,
     /// `user-agent` sent to Anthropic's OAuth usage, profile and reset
     /// endpoints. Unset or blank uses the built-in Claude CLI user agent;
     /// override it when Anthropic starts gating banked resets on a newer CLI
@@ -414,6 +424,8 @@ impl Default for PollerConfig {
             openai_base_url: "https://chatgpt.com".to_string(),
             antigravity_status_command: None,
             anthropic_user_agent: None,
+            antigravity_quota_base_url: None,
+            antigravity_user_agent: None,
         }
     }
 }
@@ -694,14 +706,32 @@ impl RouterConfig {
                 )));
             }
         }
-        if let Some(ua) = &self.pollers.anthropic_user_agent {
+        for (name, ua) in [
+            (
+                "pollers.anthropic_user_agent",
+                &self.pollers.anthropic_user_agent,
+            ),
+            (
+                "pollers.antigravity_user_agent",
+                &self.pollers.antigravity_user_agent,
+            ),
+        ] {
             // Sent as an HTTP header value: printable ASCII only, so it can
             // never fail `HeaderValue::from_str` (or split a header) at runtime.
-            if ua.bytes().any(|b| b < 0x20 || b == 0x7f || !b.is_ascii()) {
+            if ua
+                .as_deref()
+                .is_some_and(|ua| ua.bytes().any(|b| b < 0x20 || b == 0x7f || !b.is_ascii()))
+            {
+                return Err(CoreError::Config(format!(
+                    "{name} must be printable ASCII (no control or non-ASCII characters)"
+                )));
+            }
+        }
+        if let Some(url) = &self.pollers.antigravity_quota_base_url {
+            let url = url.trim();
+            if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
                 return Err(CoreError::Config(
-                    "pollers.anthropic_user_agent must be printable ASCII \
-                     (no control or non-ASCII characters)"
-                        .into(),
+                    "pollers.antigravity_quota_base_url must be http(s)".into(),
                 ));
             }
         }
@@ -1032,6 +1062,36 @@ mod tests {
                 .is_err()
         );
         assert!(store.current().pollers.anthropic_user_agent.is_none());
+    }
+
+    #[test]
+    fn validates_antigravity_quota_settings() {
+        let mut cfg = sample();
+        cfg.pollers.antigravity_user_agent = Some("antigravity/hub/2.24.0\r\nx: 1".into());
+        assert!(cfg.validate().is_err());
+        cfg.pollers.antigravity_user_agent = Some("antigravity/hub/2.24.0 linux/x64".into());
+        assert!(cfg.validate().is_ok());
+        cfg.pollers.antigravity_quota_base_url = Some("ftp://example.invalid".into());
+        assert!(cfg.validate().is_err());
+        for ok in ["https://quota.example.invalid", "http://127.0.0.1:9", "  "] {
+            cfg.pollers.antigravity_quota_base_url = Some(ok.into());
+            assert!(cfg.validate().is_ok(), "{ok:?} rejected");
+        }
+        let parsed: PollerConfig = toml::from_str(
+            "antigravity_quota_base_url = \"http://127.0.0.1:9\"\nantigravity_user_agent = \"ua\"",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.antigravity_quota_base_url.as_deref(),
+            Some("http://127.0.0.1:9")
+        );
+        assert_eq!(parsed.antigravity_user_agent.as_deref(), Some("ua"));
+        assert!(
+            toml::from_str::<PollerConfig>("")
+                .unwrap()
+                .antigravity_quota_base_url
+                .is_none()
+        );
     }
 
     #[test]

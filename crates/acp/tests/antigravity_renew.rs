@@ -737,11 +737,9 @@ fn probe_poller(e: &Env) -> AntigravityPoller {
             Ok(())
         })
         .unwrap();
-    AntigravityPoller::new(e.config.clone(), e.data_dir()).with_token_renewal(
-        e.db.clone(),
-        e.vault.clone(),
-        reqwest::Client::new(),
-    )
+    AntigravityPoller::new(e.config.clone(), e.data_dir())
+        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_quota_endpoints(vec![])
 }
 
 #[tokio::test]
@@ -993,11 +991,9 @@ fn walkdir_files(dir: &std::path::Path) -> Vec<PathBuf> {
 
 /// An Antigravity poller with token renewal, using the binary as configured.
 fn probe_poller_keep_args(e: &Env) -> AntigravityPoller {
-    AntigravityPoller::new(e.config.clone(), e.data_dir()).with_token_renewal(
-        e.db.clone(),
-        e.vault.clone(),
-        reqwest::Client::new(),
-    )
+    AntigravityPoller::new(e.config.clone(), e.data_dir())
+        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_quota_endpoints(vec![])
 }
 
 #[cfg(unix)]
@@ -1146,4 +1142,377 @@ async fn resignin_clears_a_rejected_renewal_and_resumes_probing() {
     let h = lp.check_account(&account(&e)).await;
     assert_eq!(h.status, "active", "{h:?}");
     assert!(!h.buckets.is_empty());
+}
+
+// ---- Cloud Code quota summary (`retrieveUserQuotaSummary`) ----
+
+const SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
+const LOAD_PATH: &str = "/v1internal:loadCodeAssist";
+
+/// One recorded Cloud Code call.
+#[derive(Clone, Debug)]
+struct CcCall {
+    path: String,
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+#[derive(Clone, Default)]
+struct CloudCode {
+    calls: Arc<Mutex<Vec<CcCall>>>,
+    /// Reply per path (default: 404).
+    replies: Arc<Mutex<HashMap<String, (u16, Value)>>>,
+    /// Access tokens answered with 401.
+    rejected: Arc<Mutex<Vec<String>>>,
+}
+
+impl CloudCode {
+    fn reply(&self, path: &str, status: u16, body: Value) {
+        self.replies.lock().insert(path.into(), (status, body));
+    }
+    fn calls_to(&self, path: &str) -> Vec<CcCall> {
+        self.calls
+            .lock()
+            .iter()
+            .filter(|c| c.path == path)
+            .cloned()
+            .collect()
+    }
+}
+
+/// A mock Cloud Code endpoint (base URL, handle).
+async fn cloud_code_mock() -> (String, CloudCode) {
+    let cc = CloudCode::default();
+    let app = axum::Router::new()
+        .route(
+            "/{*path}",
+            post(
+                |State(cc): State<CloudCode>,
+                 uri: Uri,
+                 headers: axum::http::HeaderMap,
+                 body: String| async move {
+                    let headers: HashMap<String, String> = headers
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+                        .collect();
+                    let token = headers
+                        .get("authorization")
+                        .and_then(|a| a.strip_prefix("Bearer "))
+                        .unwrap_or("")
+                        .to_string();
+                    cc.calls.lock().push(CcCall {
+                        path: uri.path().to_string(),
+                        headers,
+                        body: serde_json::from_str(&body).unwrap_or(Value::Null),
+                    });
+                    if cc.rejected.lock().contains(&token) {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error": {"code": 401, "status": "UNAUTHENTICATED"}})),
+                        );
+                    }
+                    let (status, v) = cc
+                        .replies
+                        .lock()
+                        .get(uri.path())
+                        .cloned()
+                        .unwrap_or((404, json!({"error": {"message": "not found"}})));
+                    (StatusCode::from_u16(status).unwrap(), Json(v))
+                },
+            ),
+        )
+        .with_state(cc.clone());
+    (serve(app).await, cc)
+}
+
+/// Google's answer once the Gemini weekly limit is spent: the 5h bucket is
+/// disabled (and reads fully remaining).
+fn weekly_spent_summary(claude_weekly_left: f64) -> Value {
+    json!({"groups": [
+        {
+            "displayName": "Gemini Models",
+            "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
+            "buckets": [
+                {"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly",
+                 "resetTime": "2030-12-08T07:11:18Z", "remainingFraction": 0},
+                {"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "window": "5h",
+                 "resetTime": "2030-12-05T19:56:20Z", "disabled": true, "remainingFraction": 1}
+            ]
+        },
+        {
+            "displayName": "Claude and GPT models",
+            "buckets": [
+                {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": claude_weekly_left},
+                {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}
+            ]
+        }
+    ]})
+}
+
+fn summary_poller(e: &Env, endpoints: &[&str]) -> AntigravityPoller {
+    AntigravityPoller::new(e.config.clone(), e.data_dir())
+        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_quota_endpoints(endpoints.iter().map(|s| s.to_string()).collect())
+}
+
+fn bucket_keys(r: &pill_router_acp::PollResult) -> Vec<String> {
+    r.buckets.iter().map(|b| b.key.to_string()).collect()
+}
+
+fn used(r: &pill_router_acp::PollResult, key: &str) -> f64 {
+    r.buckets
+        .iter()
+        .find(|b| b.key.to_string() == key)
+        .unwrap_or_else(|| panic!("no {key} in {r:?}"))
+        .used_pct
+}
+
+fn set_token_project(e: &Env, project: &str) {
+    let mut v = token_file(e);
+    v["project_id"] = json!(project);
+    std::fs::write(
+        home(e).join(ANTIGRAVITY_TOKEN_FILE),
+        serde_json::to_vec_pretty(&v).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn quota_summary_reports_weekly_and_five_hour_windows_without_a_probe() {
+    let (base, token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-discovered",
+               "currentTier": {"id": "standard-tier"}, "paidTier": {"id": "g1-ultra-tier"}}),
+    );
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(
+        !r.passive && !r.needs_signin && !r.validation_required,
+        "{r:?}"
+    );
+    assert_eq!(
+        bucket_keys(&r),
+        vec![
+            "family_five_hour:claude_gpt",
+            "family_five_hour:gemini",
+            "family_seven_day:claude_gpt",
+            "family_seven_day:gemini",
+        ]
+    );
+    assert_eq!(used(&r, "family_seven_day:gemini"), 100.0);
+    assert_eq!(used(&r, "family_five_hour:gemini"), 100.0);
+    let weekly_reset: chrono::DateTime<chrono::Utc> =
+        chrono::DateTime::parse_from_rfc3339("2030-12-08T07:11:18Z")
+            .unwrap()
+            .into();
+    let five = r
+        .buckets
+        .iter()
+        .find(|b| b.key.to_string() == "family_five_hour:gemini")
+        .unwrap();
+    assert_eq!(five.resets_at, Some(weekly_reset));
+    assert_eq!(used(&r, "family_seven_day:claude_gpt"), 0.0);
+    assert_eq!(r.plan_tier.as_deref(), Some("g1-ultra-tier"));
+
+    // Read-only calls with the account's token and the hub headers.
+    let load = cc.calls_to(LOAD_PATH);
+    assert_eq!(load.len(), 1);
+    assert_eq!(
+        load[0].body,
+        json!({"metadata": {"ideType": "ANTIGRAVITY"}})
+    );
+    let summary = cc.calls_to(SUMMARY_PATH);
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].body, json!({"project": "p-discovered"}));
+    for c in [&load[0], &summary[0]] {
+        assert_eq!(c.headers["authorization"], "Bearer valid-at");
+        assert_eq!(
+            c.headers["user-agent"],
+            "antigravity/hub/2.24.0 darwin/arm64"
+        );
+        assert_eq!(c.headers["x-client-name"], "antigravity");
+        assert_eq!(c.headers["x-client-version"], "2.24.0");
+    }
+    assert!(
+        token.posts.lock().is_empty(),
+        "a valid token is not renewed"
+    );
+
+    // A known plan is kept even when loadCodeAssist runs for the project.
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "standard-tier".into();
+            Ok(())
+        })
+        .unwrap();
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.plan_tier, None, "{r:?}");
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 2);
+    assert_eq!(
+        cc.calls_to(SUMMARY_PATH)[1].body,
+        json!({"project": "p-discovered"})
+    );
+
+    // A known plan and a project in acp_token.json skip loadCodeAssist.
+    set_token_project(&e, "p-file");
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.buckets.len(), 4);
+    assert_eq!(r.plan_tier, None, "the known plan is kept");
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 2);
+    assert_eq!(
+        cc.calls_to(SUMMARY_PATH)[2].body,
+        json!({"project": "p-file"})
+    );
+
+    // A configured user agent and base URL are used (without the override).
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_user_agent = Some("antigravity/hub/9.9.9 linux/x64".into());
+            c.pollers.antigravity_quota_base_url = Some(format!("{cc_base}/"));
+            Ok(())
+        })
+        .unwrap();
+    let plain = AntigravityPoller::new(e.config.clone(), e.data_dir());
+    let r = plain.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.buckets.len(), 4);
+    let last = cc.calls_to(SUMMARY_PATH).pop().unwrap();
+    assert_eq!(
+        last.headers["user-agent"],
+        "antigravity/hub/9.9.9 linux/x64"
+    );
+}
+
+#[tokio::test]
+async fn quota_summary_merges_endpoints_and_survives_one_failing() {
+    let (base, _token) = token_mock().await;
+    let (a_base, a) = cloud_code_mock().await;
+    let (b_base, b) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "standard-tier".into();
+            Ok(())
+        })
+        .unwrap();
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-1");
+    a.reply(SUMMARY_PATH, 200, weekly_spent_summary(0.7));
+    b.reply(SUMMARY_PATH, 200, weekly_spent_summary(0.4));
+
+    let p = summary_poller(&e, &[&a_base, &b_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!((used(&r, "family_seven_day:claude_gpt") - 60.0).abs() < 1e-9);
+    assert_eq!(r.buckets.len(), 4);
+
+    // One endpoint down: the other one's answer is used.
+    b.reply(SUMMARY_PATH, 503, json!({"error": {"message": "backend"}}));
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(!r.passive);
+    assert!((used(&r, "family_seven_day:claude_gpt") - 30.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn quota_summary_unauthorized_renews_once_and_retries() {
+    let (base, token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "standard-tier".into();
+            Ok(())
+        })
+        .unwrap();
+    // Not expiring, so only the 401 makes pill-router renew it.
+    store(&e, "stale-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "stale-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-1");
+    cc.rejected.lock().push("stale-at".into());
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(!r.needs_signin && r.buckets.len() == 4, "{r:?}");
+    let posts = token.posts.lock().clone();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_refresh_form(&posts[0].1, "rt-1", "issuer-id", "issuer-secret");
+    let calls = cc.calls_to(SUMMARY_PATH);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].headers["authorization"], "Bearer stale-at");
+    assert_eq!(calls[1].headers["authorization"], "Bearer fresh-at");
+    assert_eq!(vault(&e).access_token.expose(), "fresh-at");
+
+    // A token that stays refused is renewed once per poll, then the ACP probe decides.
+    cc.rejected.lock().push("fresh-at".into());
+    *token.reply.lock() = (
+        200,
+        json!({"access_token": "fresh-at-2", "expires_in": 3599}),
+    );
+    cc.rejected.lock().push("fresh-at-2".into());
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(r.passive && !r.needs_signin, "{r:?}");
+    assert_eq!(token.posts.lock().len(), 2);
+
+    // A revoked grant is a sign-in.
+    cc.rejected.lock().push("fresh-at-3".into());
+    *token.reply.lock() = (400, json!({"error": "invalid_grant"}));
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(r.needs_signin, "{r:?}");
+    assert!(
+        rejected_marker(&e, "ag1")
+            .unwrap()
+            .contains("invalid_grant")
+    );
+}
+
+#[tokio::test]
+async fn quota_summary_validation_required_flags_the_account() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    let blocked = json!({"error": {"code": 403, "status": "PERMISSION_DENIED",
+        "message": "VALIDATION_REQUIRED: verify your account"}});
+    cc.reply(LOAD_PATH, 403, blocked.clone());
+    cc.reply(SUMMARY_PATH, 403, blocked);
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(
+        r.validation_required && r.passive && !r.needs_signin,
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn quota_summary_failures_fall_back_to_the_acp_probe() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    use_probe_log(&e, QUOTA_LOG, &[]);
+    let probe_keys = vec!["family_five_hour:gemini".to_string()];
+
+    // A server error, an empty summary and an unreachable endpoint all fall back.
+    cc.reply(SUMMARY_PATH, 500, json!({"error": {"message": "boom"}}));
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(bucket_keys(&r), probe_keys, "{r:?}");
+
+    cc.reply(SUMMARY_PATH, 200, json!({"groups": []}));
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(bucket_keys(&r), probe_keys, "{r:?}");
+
+    let down = summary_poller(&e, &[common::CLOSED_PORT_URL]);
+    let r = down.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(bucket_keys(&r), probe_keys, "{r:?}");
 }

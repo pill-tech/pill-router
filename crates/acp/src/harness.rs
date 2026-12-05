@@ -1250,6 +1250,43 @@ pub(crate) async fn renew_expiring_antigravity_token(
     data_dir: &Path,
     account_id: &str,
 ) -> AcpResult<Option<OAuthCredential>> {
+    renew_antigravity_token_inner(config, db, vault, http, data_dir, account_id, None).await
+}
+
+/// Renew the access token `rejected` (the provider just refused it), even if
+/// it has not expired yet. When the effective credential no longer carries
+/// `rejected` (another caller renewed it meanwhile), that credential is
+/// returned without spending the refresh token again.
+pub(crate) async fn renew_rejected_antigravity_token(
+    config: &ConfigStore,
+    db: &Database,
+    vault: &Vault,
+    http: &reqwest::Client,
+    data_dir: &Path,
+    account_id: &str,
+    rejected: &str,
+) -> AcpResult<Option<OAuthCredential>> {
+    renew_antigravity_token_inner(
+        config,
+        db,
+        vault,
+        http,
+        data_dir,
+        account_id,
+        Some(rejected),
+    )
+    .await
+}
+
+async fn renew_antigravity_token_inner(
+    config: &ConfigStore,
+    db: &Database,
+    vault: &Vault,
+    http: &reqwest::Client,
+    data_dir: &Path,
+    account_id: &str,
+    rejected: Option<&str>,
+) -> AcpResult<Option<OAuthCredential>> {
     let provider = SubscriptionProvider::Antigravity;
     let home = account_home(data_dir, provider, account_id);
     create_private_dir(&home)?;
@@ -1266,12 +1303,22 @@ pub(crate) async fn renew_expiring_antigravity_token(
     else {
         return Ok(None);
     };
-    let (Some(refresh), Some(expires_at)) = (cred.refresh_token.as_ref(), cred.expires_at) else {
+    let Some(refresh) = cred.refresh_token.as_ref() else {
         return Ok(Some(cred));
     };
-    let skew = chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
-    if expires_at > chrono::Utc::now() + skew {
-        return Ok(Some(cred));
+    if let Some(rejected) = rejected {
+        // Someone else already replaced the rejected token: use theirs.
+        if cred.access_token.expose() != rejected {
+            return Ok(Some(cred));
+        }
+    } else {
+        let Some(expires_at) = cred.expires_at else {
+            return Ok(Some(cred));
+        };
+        let skew = chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
+        if expires_at > chrono::Utc::now() + skew {
+            return Ok(Some(cred));
+        }
     }
     let Some(client) = antigravity_issuing_client(&home, refresh.expose(), configured) else {
         tracing::warn!(

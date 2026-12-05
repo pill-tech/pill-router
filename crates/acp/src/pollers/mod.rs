@@ -16,8 +16,8 @@ pub use anthropic::{
     AnthropicPoller, parse_anthropic_org_uuid, parse_anthropic_profile, parse_anthropic_usage,
 };
 pub use antigravity::{
-    ANTIGRAVITY_PROBE_CONCURRENCY, ANTIGRAVITY_PROBE_TIMEOUT, AntigravityPoller,
-    parse_antigravity_quota,
+    ANTIGRAVITY_PROBE_CONCURRENCY, ANTIGRAVITY_PROBE_TIMEOUT, ANTIGRAVITY_QUOTA_ENDPOINTS,
+    AntigravityPoller, merge_antigravity_buckets, parse_antigravity_quota,
 };
 pub use muse::{MusePoller, parse_muse_usage_json, parse_muse_usage_text};
 pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
@@ -59,6 +59,25 @@ pub fn anthropic_user_agent(cfg: &pill_router_core::config::PollerConfig) -> Str
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(ANTHROPIC_CLI_USER_AGENT)
+        .to_string()
+}
+
+/// Antigravity hub version reported with quota requests. Google hides some
+/// quota groups (e.g. `Gemini Models`) from older hub versions.
+pub const ANTIGRAVITY_HUB_VERSION: &str = "2.24.0";
+
+/// Default `user-agent` for Antigravity quota requests.
+pub const ANTIGRAVITY_HUB_USER_AGENT: &str = "antigravity/hub/2.24.0 darwin/arm64";
+
+/// The `user-agent` for Antigravity quota requests: the configured
+/// `pollers.antigravity_user_agent` when set and non-blank, else
+/// [`ANTIGRAVITY_HUB_USER_AGENT`].
+pub fn antigravity_user_agent(cfg: &pill_router_core::config::PollerConfig) -> String {
+    cfg.antigravity_user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ANTIGRAVITY_HUB_USER_AGENT)
         .to_string()
 }
 
@@ -197,6 +216,20 @@ mod tests {
         assert_eq!(
             anthropic_user_agent(&cfg),
             "claude-cli/9.9.9 (external, cli)"
+        );
+    }
+
+    #[test]
+    fn antigravity_user_agent_defaults_and_overrides() {
+        let mut cfg = pill_router_core::config::PollerConfig::default();
+        assert_eq!(antigravity_user_agent(&cfg), ANTIGRAVITY_HUB_USER_AGENT);
+        assert!(ANTIGRAVITY_HUB_USER_AGENT.starts_with("antigravity/hub/2.24.0"));
+        cfg.antigravity_user_agent = Some(" ".into());
+        assert_eq!(antigravity_user_agent(&cfg), ANTIGRAVITY_HUB_USER_AGENT);
+        cfg.antigravity_user_agent = Some(" antigravity/hub/9.9.9 linux/x64 ".into());
+        assert_eq!(
+            antigravity_user_agent(&cfg),
+            "antigravity/hub/9.9.9 linux/x64"
         );
     }
 

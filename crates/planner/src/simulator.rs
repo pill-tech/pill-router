@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{BankedGrant, GrantClears, GrantScope};
 use pill_router_core::provider::SubscriptionProvider;
-use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
+use pill_router_core::quota::{
+    ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON, AccountQuota, BucketKind, QuotaBucket,
+};
 
 use crate::calibration::{Calibration, WindowKind};
 use crate::demand::{DemandProfile, StreamKey};
@@ -158,6 +160,14 @@ impl SimAccount {
         match exact {
             Some(i) => Some(i),
             None if self.provider != SubscriptionProvider::Antigravity => self.base_lane(),
+            // Google meters every Gemini model in one `gemini` group today: an
+            // account without a `gemini_argon` lane serves that demand from `gemini`.
+            None if scope
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI_ARGON)) =>
+            {
+                self.lane_for(&Some(ANTIGRAVITY_GEMINI.to_string()))
+            }
             None => None,
         }
     }
@@ -1113,6 +1123,39 @@ pub(crate) mod tests {
 
     /// A Claude-shaped account: shared 5h + base week, plus `opus` and
     /// `fable` scoped weekly lanes that draw on the base week.
+    #[test]
+    fn antigravity_gemini_argon_demand_falls_back_to_the_gemini_lane() {
+        let mut acct = account("ag", SubscriptionProvider::Antigravity, 100.0, 0.0, 100);
+        acct.lanes.clear();
+        for scope in ["claude_gpt", "gemini"] {
+            acct.lanes.push(Lane {
+                scope: Some(scope.into()),
+                five: None,
+                week: Some(Window::fresh(50.0, t0(), 168)),
+                draws_base: false,
+            });
+        }
+        assert_eq!(acct.lane_for(&Some("gemini_argon".into())), Some(1));
+        assert_eq!(acct.lane_for(&Some("GEMINI_ARGON".into())), Some(1));
+        assert_eq!(acct.lane_for(&Some("gemini".into())), Some(1));
+        assert_eq!(acct.lane_for(&Some("other".into())), None);
+        assert_eq!(acct.lane_for(&None), None);
+        acct.lanes.push(Lane {
+            scope: Some("gemini_argon".into()),
+            five: None,
+            week: Some(Window::fresh(50.0, t0(), 168)),
+            draws_base: false,
+        });
+        assert_eq!(
+            acct.lane_for(&Some("gemini_argon".into())),
+            Some(2),
+            "an exact lane wins"
+        );
+        // Only Antigravity falls back between families.
+        let codex = account("cx", SubscriptionProvider::Codex, 100.0, 0.0, 100);
+        assert_eq!(codex.lane_for(&Some("gemini_argon".into())), Some(0));
+    }
+
     fn scoped_lanes_account(p: SubscriptionProvider) -> SimAccount {
         let mut acct = account("a", p, 100.0, 50.0, 100);
         let win = |used: f64, period_hours: i64| Window {
