@@ -53,21 +53,139 @@ const BACKLOG_LIMIT: usize = 10_000;
 const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// ACP session modes preferred for headless (HTTP bridge) sessions, in order:
-/// the read-only planning mode where advertised, else the asking default.
-const HEADLESS_MODES: [&str; 2] = ["plan", "default"];
+/// the read-only planning mode where advertised, else a read-only mode
+/// (`codex-acp`), else the asking default.
+const HEADLESS_MODES: [&str; 3] = ["plan", "read-only", "default"];
+
+/// The `configOptions` entry of a `session/new` result for `category`
+/// (matched on `category`, else on `id`).
+fn config_option<'a>(session_new: &'a Value, category: &str) -> Option<&'a Value> {
+    let opts = session_new.get("configOptions")?.as_array()?;
+    opts.iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some(category))
+        .or_else(|| {
+            opts.iter()
+                .find(|o| o.get("id").and_then(Value::as_str) == Some(category))
+        })
+}
+
+/// Values a select config option offers (flat or grouped `options`).
+fn config_option_values(opt: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    for o in opt
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(v) = o.get("value").and_then(Value::as_str) {
+            out.push(v);
+        }
+        for g in o
+            .get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(v) = g.get("value").and_then(Value::as_str) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// How to select the harness model on a new child session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelSelect {
+    /// The session already uses it: send nothing.
+    AlreadySet,
+    /// `session/set_config_option` on the advertised model option.
+    ConfigOption { config_id: String },
+    /// Legacy `session/set_model` (no model option advertised).
+    SetModel,
+}
+
+/// Pick how to select `model` from a `session/new` result: through its
+/// `configOptions` model option when advertised, else `session/set_model`.
+pub fn model_select(session_new: &Value, model: &str) -> ModelSelect {
+    let Some(opt) = config_option(session_new, "model") else {
+        return ModelSelect::SetModel;
+    };
+    let Some(config_id) = opt.get("id").and_then(Value::as_str) else {
+        return ModelSelect::SetModel;
+    };
+    if opt.get("currentValue").and_then(Value::as_str) == Some(model) {
+        return ModelSelect::AlreadySet;
+    }
+    ModelSelect::ConfigOption {
+        config_id: config_id.to_string(),
+    }
+}
+
+/// How to select the headless mode on a new child session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadlessModeSelect {
+    /// Legacy `session/set_mode` with this mode id.
+    SetMode(&'static str),
+    /// `session/set_config_option` on the advertised mode option.
+    SetConfigOption {
+        config_id: String,
+        value: &'static str,
+    },
+}
+
+impl HeadlessModeSelect {
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Self::SetMode(m) => m,
+            Self::SetConfigOption { value, .. } => value,
+        }
+    }
+}
 
 /// The headless mode to request from a `session/new` result: the first of
-/// [`HEADLESS_MODES`] listed in `modes.availableModes`, or `None` (skip
-/// `session/set_mode`) when the harness advertises neither or no modes.
-pub fn headless_mode(session_new: &Value) -> Option<&'static str> {
+/// [`HEADLESS_MODES`] offered by a `configOptions` mode option, else listed
+/// in `modes.availableModes`. `None` (send nothing) when neither offers one
+/// or the harness already uses it.
+pub fn headless_mode_select(session_new: &Value) -> Option<HeadlessModeSelect> {
+    if let Some(opt) = config_option(session_new, "mode") {
+        let values = config_option_values(opt);
+        if let (Some(config_id), Some(want)) = (
+            opt.get("id").and_then(Value::as_str),
+            HEADLESS_MODES.into_iter().find(|w| values.contains(w)),
+        ) {
+            if opt.get("currentValue").and_then(Value::as_str) == Some(want) {
+                return None;
+            }
+            return Some(HeadlessModeSelect::SetConfigOption {
+                config_id: config_id.to_string(),
+                value: want,
+            });
+        }
+    }
     let modes = session_new
         .pointer("/modes/availableModes")
         .and_then(Value::as_array)?;
-    HEADLESS_MODES.into_iter().find(|want| {
+    let want = HEADLESS_MODES.into_iter().find(|want| {
         modes
             .iter()
             .any(|m| m.get("id").and_then(Value::as_str) == Some(*want))
-    })
+    })?;
+    if session_new
+        .pointer("/modes/currentModeId")
+        .and_then(Value::as_str)
+        == Some(want)
+    {
+        return None;
+    }
+    Some(HeadlessModeSelect::SetMode(want))
+}
+
+/// The headless mode a `session/new` result leads to requesting (see
+/// [`headless_mode_select`]).
+pub fn headless_mode(session_new: &Value) -> Option<&'static str> {
+    headless_mode_select(session_new).map(|m| m.mode())
 }
 /// Largest transcript replayed into a fresh harness session after failover.
 pub const MAX_REPLAY_BYTES: usize = 256 * 1024;
@@ -982,9 +1100,9 @@ impl AcpRouter {
                     Some(SESSION_NEW_TIMEOUT),
                 )
                 .await;
-            let (child_sid, mode) = match created {
+            let (child_sid, created) = match created {
                 Ok(v) => match v.get("sessionId").and_then(Value::as_str) {
-                    Some(s) => (s.to_string(), headless_mode(&v)),
+                    Some(s) => (s.to_string(), v.clone()),
                     None => {
                         let msg = "harness session/new returned no sessionId".to_string();
                         self.record_error(
@@ -1006,17 +1124,31 @@ impl AcpRouter {
             // Select the configured harness model; a harness that cannot
             // serve it fails over instead of silently using its default.
             if let Some(hm) = cfg.harness_model_for(&session.model, &account) {
-                let set = child
-                    .request(
-                        methods::SESSION_SET_MODEL,
+                let (method, params) = match model_select(&created, &hm) {
+                    ModelSelect::AlreadySet => (None, Value::Null),
+                    ModelSelect::ConfigOption { config_id } => (
+                        Some(methods::SESSION_SET_CONFIG_OPTION),
+                        json!({"sessionId": child_sid, "configId": config_id, "value": hm}),
+                    ),
+                    ModelSelect::SetModel => (
+                        Some(methods::SESSION_SET_MODEL),
                         json!({"sessionId": child_sid, "modelId": hm}),
-                        Some(SESSION_NEW_TIMEOUT),
-                    )
-                    .await;
+                    ),
+                };
+                let set = match method {
+                    Some(m) => child
+                        .request(m, params, Some(SESSION_NEW_TIMEOUT))
+                        .await
+                        .map(drop),
+                    None => Ok(()),
+                };
                 if let Err(mut e) = set {
                     if !e.is_quota() {
                         e.message = if e.code == codes::METHOD_NOT_FOUND {
-                            format!("harness cannot select model `{hm}` (no session/set_model)")
+                            format!(
+                                "harness cannot select model `{hm}` (no {})",
+                                method.unwrap_or(methods::SESSION_SET_MODEL)
+                            )
                         } else {
                             format!("harness rejected model `{hm}`: {}", e.message)
                         };
@@ -1025,15 +1157,21 @@ impl AcpRouter {
                     continue;
                 }
             }
-            if let Some(mode) = mode.filter(|_| session.headless) {
+            if let Some(mode) = headless_mode_select(&created).filter(|_| session.headless) {
                 // No user to approve anything: pick the read-only planning mode
                 // (or the asking default) only when the harness advertises it.
-                let _ = child
-                    .request(
+                let (method, params) = match mode {
+                    HeadlessModeSelect::SetMode(m) => (
                         methods::SESSION_SET_MODE,
-                        json!({"sessionId": child_sid, "modeId": mode}),
-                        Some(Duration::from_secs(10)),
-                    )
+                        json!({"sessionId": child_sid, "modeId": m}),
+                    ),
+                    HeadlessModeSelect::SetConfigOption { config_id, value } => (
+                        methods::SESSION_SET_CONFIG_OPTION,
+                        json!({"sessionId": child_sid, "configId": config_id, "value": value}),
+                    ),
+                };
+                let _ = child
+                    .request(method, params, Some(Duration::from_secs(10)))
                     .await;
             }
             let rx = child.subscribe(&child_sid);
@@ -1531,5 +1669,86 @@ mod tests {
         );
         assert_eq!(headless_mode(&with(&["yolo"])), None);
         assert_eq!(headless_mode(&json!({"sessionId": "s"})), None);
+    }
+
+    #[test]
+    fn headless_mode_selects_read_only_for_codex_acp() {
+        // codex-acp style: modes and a matching configOptions mode option.
+        let v = json!({"sessionId": "s",
+            "modes": {"currentModeId": "auto", "availableModes": [
+                {"id": "read-only", "name": "Read Only"},
+                {"id": "auto", "name": "Default"},
+                {"id": "full-access", "name": "Full Access"}]},
+            "configOptions": [{"id": "mode", "name": "Approval Preset", "category": "mode",
+                "type": "select", "currentValue": "auto", "options": [
+                    {"value": "read-only", "name": "Read Only"},
+                    {"value": "auto", "name": "Default"},
+                    {"value": "full-access", "name": "Full Access"}]}]});
+        assert_eq!(
+            headless_mode_select(&v),
+            Some(HeadlessModeSelect::SetConfigOption {
+                config_id: "mode".into(),
+                value: "read-only"
+            })
+        );
+        // Legacy modes only.
+        let legacy = json!({"sessionId": "s", "modes": {"currentModeId": "auto",
+            "availableModes": [{"id": "read-only"}, {"id": "auto"}]}});
+        assert_eq!(
+            headless_mode_select(&legacy),
+            Some(HeadlessModeSelect::SetMode("read-only"))
+        );
+        // Already in the wanted mode: nothing to send.
+        let current = json!({"sessionId": "s", "modes": {"currentModeId": "read-only",
+            "availableModes": [{"id": "read-only"}, {"id": "auto"}]}});
+        assert_eq!(headless_mode_select(&current), None);
+        let current = json!({"sessionId": "s", "configOptions": [{"id": "approval",
+            "category": "mode", "currentValue": "plan",
+            "options": [{"group": "g", "name": "G", "options": [{"value": "plan"}]}]}]});
+        assert_eq!(headless_mode_select(&current), None);
+        // Grouped config options and an id-only match.
+        let grouped = json!({"sessionId": "s", "configOptions": [{"id": "mode",
+            "currentValue": "yolo",
+            "options": [{"group": "g", "name": "G", "options": [{"value": "default"}, {"value": "yolo"}]}]}]});
+        assert_eq!(
+            headless_mode_select(&grouped),
+            Some(HeadlessModeSelect::SetConfigOption {
+                config_id: "mode".into(),
+                value: "default"
+            })
+        );
+    }
+
+    #[test]
+    fn model_is_selected_through_config_options_when_advertised() {
+        let v = |current: &str| {
+            json!({"sessionId": "s", "configOptions": [
+                {"id": "mode", "category": "mode", "currentValue": "auto", "options": []},
+                {"id": "model-pick", "category": "model", "currentValue": current,
+                 "options": [{"value": "m1"}, {"value": "m2"}]}]})
+        };
+        assert_eq!(
+            model_select(&v("m1"), "m2"),
+            ModelSelect::ConfigOption {
+                config_id: "model-pick".into()
+            }
+        );
+        assert_eq!(model_select(&v("m2"), "m2"), ModelSelect::AlreadySet);
+        let by_id =
+            json!({"sessionId": "s", "configOptions": [{"id": "model", "currentValue": "x"}]});
+        assert_eq!(
+            model_select(&by_id, "y"),
+            ModelSelect::ConfigOption {
+                config_id: "model".into()
+            }
+        );
+        assert_eq!(
+            model_select(&json!({"sessionId": "s"}), "m2"),
+            ModelSelect::SetModel
+        );
+        assert_eq!(
+            model_select(&json!({"sessionId": "s", "configOptions": []}), "m2"),
+            ModelSelect::SetModel
+        );
     }
 }

@@ -613,7 +613,7 @@ function signinProviders(): SigninProviderStatus[] {
     missing,
     env_vars: vars,
     config_section: `signin.${provider}`,
-    hint: missing.length ? `Set ${missing.join(" and ")} or add them to [signin.${provider}] in config.toml, then reload.` : null,
+    hint: missing.length ? `Set ${missing.join(" and ")} (restart required) or add them to [signin.${provider}] in config.toml and reload.` : null,
   })
   const ag = ["PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_ID", "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_SECRET"]
   return [

@@ -21,6 +21,10 @@ pub struct OAuthCredential {
     pub account_ref: Option<String>,
     /// Plan tier reported by the provider profile, when known.
     pub plan_tier: Option<String>,
+    /// OAuth scopes the provider actually granted (the token response's
+    /// space-separated `scope`), when known. Harness credential files that
+    /// carry scopes are written from this.
+    pub scopes: Option<Vec<String>>,
 }
 
 impl OAuthCredential {
@@ -30,7 +34,7 @@ impl OAuthCredential {
 
     /// Plaintext JSON for sealing. Only ever passed straight into `Vault::seal`.
     pub fn to_secret(&self) -> SecretString {
-        let v = json!({
+        let mut v = json!({
             "access_token": self.access_token.expose(),
             "refresh_token": self.refresh_token.as_ref().map(|s| s.expose().to_string()),
             "id_token": self.id_token.as_ref().map(|s| s.expose().to_string()),
@@ -38,6 +42,9 @@ impl OAuthCredential {
             "account_ref": self.account_ref,
             "plan_tier": self.plan_tier,
         });
+        if let Some(scopes) = &self.scopes {
+            v["scopes"] = json!(scopes);
+        }
         SecretString::new(v.to_string())
     }
 
@@ -57,7 +64,24 @@ impl OAuthCredential {
                 .and_then(|x| serde_json::from_value(x.clone()).ok()),
             account_ref: s("account_ref"),
             plan_tier: s("plan_tier"),
+            scopes: v.get("scopes").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            }),
         })
+    }
+
+    /// Parse an OAuth `scope` response field (space-separated) into a list.
+    /// `None` when absent or empty.
+    pub fn parse_scope(scope: Option<&str>) -> Option<Vec<String>> {
+        let v: Vec<String> = scope?
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!v.is_empty()).then_some(v)
     }
 }
 
@@ -122,6 +146,7 @@ mod tests {
             expires_at: Some(Utc::now()),
             account_ref: Some("org-1".into()),
             plan_tier: Some("max_20x".into()),
+            scopes: Some(vec!["user:inference".into(), "user:profile".into()]),
         };
         let dbg = format!("{c:?}");
         assert!(!dbg.contains("at-secret-1") && !dbg.contains("rt-secret-2"));
@@ -129,6 +154,32 @@ mod tests {
         assert_eq!(back.access_token.expose(), "at-secret-1");
         assert_eq!(back.refresh_token.unwrap().expose(), "rt-secret-2");
         assert_eq!(back.account_ref.as_deref(), Some("org-1"));
+        assert_eq!(
+            back.scopes.as_deref(),
+            Some(&["user:inference".to_string(), "user:profile".to_string()][..])
+        );
+        // Older vault entries have no scopes.
+        let none = OAuthCredential {
+            access_token: "a".into(),
+            ..Default::default()
+        };
+        assert!(!none.to_secret().expose().contains("scopes"));
+        assert_eq!(
+            OAuthCredential::from_secret(&none.to_secret())
+                .unwrap()
+                .scopes,
+            None
+        );
+    }
+
+    #[test]
+    fn parse_scope_splits_whitespace() {
+        assert_eq!(
+            OAuthCredential::parse_scope(Some(" a  b\tc ")),
+            Some(vec!["a".into(), "b".into(), "c".into()])
+        );
+        assert_eq!(OAuthCredential::parse_scope(Some("  ")), None);
+        assert_eq!(OAuthCredential::parse_scope(None), None);
     }
 
     #[test]

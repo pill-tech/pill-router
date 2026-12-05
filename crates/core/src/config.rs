@@ -1102,6 +1102,44 @@ mod tests {
     }
 
     #[test]
+    fn example_config_with_a_signin_secret_round_trips_through_its_file() {
+        let example = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../pill-router.example.toml"
+        ));
+        let mut cfg = RouterConfig::parse(example).unwrap();
+        cfg.signin.antigravity = Some(SigninProviderConfig {
+            client_id: Some("ag-client.example".into()),
+            client_secret: Some(SecretString::new("ag-round-trip-secret".to_string())),
+            ..Default::default()
+        });
+        for ext in ["toml", "json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("c.{ext}"));
+            let store = ConfigStore::new(cfg.clone(), Some(path.clone())).unwrap();
+            store.update(|_| Ok(())).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("ag-round-trip-secret"), "{ext}");
+            assert!(!text.contains(crate::secret::REDACTED), "{ext}: {text}");
+            let back = RouterConfig::load(&path).unwrap();
+            assert_eq!(back, cfg, "{ext}");
+            assert_eq!(
+                back.signin
+                    .antigravity
+                    .as_ref()
+                    .and_then(|a| a.secret())
+                    .map(|s| s.expose().to_string())
+                    .as_deref(),
+                Some("ag-round-trip-secret")
+            );
+            // A second save of the reloaded file is stable.
+            let store = ConfigStore::load(&path).unwrap();
+            store.update(|_| Ok(())).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{ext}");
+        }
+    }
+
+    #[test]
     fn redaction_marker_is_not_a_secret_and_empty_signin_is_omitted() {
         let cfg =
             RouterConfig::parse("[signin.antigravity]\nclient_secret = \"[REDACTED]\"\n").unwrap();

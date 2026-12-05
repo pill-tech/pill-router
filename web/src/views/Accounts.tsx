@@ -537,6 +537,13 @@ export function Accounts() {
     }
   }, [signinParam, addParam, accounts.data])
 
+  // Readiness can change with a config reload: refresh it whenever the dialog opens.
+  const signinOpen = signin !== null
+  const reloadSigninProviders = signinProviders.reload
+  useEffect(() => {
+    if (signinOpen) reloadSigninProviders()
+  }, [signinOpen, reloadSigninProviders])
+
   const groups = PROVIDERS.filter((p) => list.some((a) => a.provider === p))
 
   return (

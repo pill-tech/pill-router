@@ -128,6 +128,9 @@ impl Default for SigninSettings {
                     "https://www.googleapis.com/auth/cloud-platform".into(),
                     "https://www.googleapis.com/auth/userinfo.email".into(),
                     "https://www.googleapis.com/auth/userinfo.profile".into(),
+                    "https://www.googleapis.com/auth/cclog".into(),
+                    "https://www.googleapis.com/auth/experimentsandconfigs".into(),
+                    "https://www.googleapis.com/auth/aicode".into(),
                 ],
                 token_format: TokenFormat::Form,
                 extra_authorize_params: vec![
@@ -245,6 +248,9 @@ pub enum SigninSettingsSource {
     /// Recomputed on every use from the live `[signin]` config and the
     /// environment, so config hot reloads apply without a restart.
     ConfigAndEnv,
+    /// Recomputed on every use from the live `[signin]` config alone, ignoring
+    /// the environment (tests and embedders that must not inherit it).
+    ConfigOnly,
 }
 
 impl From<SigninSettings> for SigninSettingsSource {
@@ -258,6 +264,9 @@ impl SigninSettingsSource {
         match self {
             Self::Fixed(s) => (**s).clone(),
             Self::ConfigAndEnv => SigninSettings::from_config_and_env(&config.current().signin),
+            Self::ConfigOnly => {
+                SigninSettings::from_config_and_lookup(&config.current().signin, |_| None)
+            }
         }
     }
 }
@@ -300,7 +309,7 @@ impl SigninSettings {
             let section = format!("signin.{}", provider.as_str());
             let hint = (!missing.is_empty()).then(|| {
                 format!(
-                    "Set {} or add them to [{section}] in config.toml, then reload.",
+                    "Set {} (restart required) or add them to [{section}] in config.toml and reload.",
                     missing.join(" and ")
                 )
             });
@@ -994,6 +1003,7 @@ impl SigninManager {
                 .map(|secs| Utc::now() + Duration::seconds(secs as i64)),
             account_ref,
             plan_tier,
+            scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str)),
         })
     }
 

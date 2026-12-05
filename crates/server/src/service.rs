@@ -64,6 +64,33 @@ pub struct UnitSpec {
 }
 
 impl UnitSpec {
+    /// Refuse values a unit file cannot carry safely: a newline (or carriage
+    /// return) in any path or `PATH` would start a new directive.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let mut fields: Vec<(&str, String)> = vec![
+            ("binary", self.binary.display().to_string()),
+            ("working directory", self.working_dir.display().to_string()),
+        ];
+        if let Some(c) = &self.config {
+            fields.push(("config path", c.display().to_string()));
+        }
+        if let Some(l) = &self.log_path {
+            fields.push(("log path", l.display().to_string()));
+        }
+        if let Some(e) = &self.env_file {
+            fields.push(("env file", e.display().to_string()));
+        }
+        if let Some(p) = &self.path_env {
+            fields.push(("PATH", p.clone()));
+        }
+        for (what, v) in fields {
+            if v.contains(['\n', '\r']) {
+                bail!("the {what} contains a newline, which a service unit cannot hold: {v:?}");
+            }
+        }
+        Ok(())
+    }
+
     /// `binary [--config <path>] serve`.
     pub fn command(&self) -> Vec<String> {
         let mut args = vec![self.binary.display().to_string()];
@@ -147,7 +174,24 @@ pub fn render_launchd(spec: &UnitSpec) -> String {
     x
 }
 
-/// Quote one systemd `ExecStart` / `Environment` word.
+/// A path for systemd settings that take the rest of the line as one path
+/// (`WorkingDirectory=`, `EnvironmentFile=`, `StandardOutput=append:`): only
+/// `%` specifiers need escaping; quotes would become part of the path.
+fn systemd_path(s: &str) -> String {
+    s.replace('%', "%%")
+}
+
+/// One quoted `Environment=` assignment. systemd does not expand `$` there.
+fn systemd_env(s: &str) -> String {
+    format!(
+        "\"{}\"",
+        s.replace('\\', r"\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+    )
+}
+
+/// Quote one systemd `ExecStart` word (`$` is expanded there, so it is doubled).
 fn systemd_quote(s: &str) -> String {
     let escaped = s
         .replace('\\', r"\\")
@@ -175,24 +219,24 @@ pub fn render_systemd(spec: &UnitSpec) -> String {
     u.push_str(&format!("ExecStart={}\n", exec.join(" ")));
     u.push_str(&format!(
         "WorkingDirectory={}\n",
-        systemd_quote(&spec.working_dir.display().to_string())
+        systemd_path(&spec.working_dir.display().to_string())
     ));
     if let Some(p) = &spec.path_env {
         u.push_str(&format!(
             "Environment={}\n",
-            systemd_quote(&format!("PATH={p}"))
+            systemd_env(&format!("PATH={p}"))
         ));
     }
     if let Some(env) = &spec.env_file {
         u.push_str(&format!(
             "EnvironmentFile={}\n",
-            systemd_quote(&env.display().to_string())
+            systemd_path(&env.display().to_string())
         ));
     }
     u.push_str("Restart=on-failure\n");
     u.push_str("RestartSec=5\n");
     if let Some(log) = &spec.log_path {
-        let log = systemd_quote(&log.display().to_string());
+        let log = systemd_path(&log.display().to_string());
         u.push_str(&format!("StandardOutput=append:{log}\n"));
         u.push_str(&format!("StandardError=append:{log}\n"));
     }
@@ -264,14 +308,53 @@ pub fn build_spec(target: Target, opts: &SpecOptions) -> anyhow::Result<UnitSpec
         (None, Target::Linux) => None,
     };
     let env_file = opts.env_file.as_deref().map(absolute).transpose()?;
-    Ok(UnitSpec {
+    let spec = UnitSpec {
         binary,
         config,
         working_dir,
         log_path,
         env_file,
         path_env: std::env::var("PATH").ok().filter(|p| !p.is_empty()),
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// A warning when `env_file` is readable by group or others (it usually
+/// holds OAuth client secrets).
+#[cfg(unix)]
+fn env_file_permission_warning(env_file: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(env_file).ok()?.permissions().mode();
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "warning: {} is readable by other users (mode {:o}); run `chmod 600` on it",
+            env_file.display(),
+            mode & 0o777
+        )
     })
+}
+
+#[cfg(not(unix))]
+fn env_file_permission_warning(_: &Path) -> Option<String> {
+    None
+}
+
+/// `launchctl bootstrap`, retried briefly: right after `bootout` launchd may
+/// still be tearing the old job down and refuse the new one.
+fn launchd_bootstrap(domain: &str, plist: &str) -> anyhow::Result<()> {
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 1;
+    loop {
+        match run_checked("launchctl", &["bootstrap", domain, plist]) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt >= ATTEMPTS => return Err(e),
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
 }
 
 fn home_dir() -> anyhow::Result<PathBuf> {
@@ -334,6 +417,13 @@ pub fn print(target: Option<Target>, opts: &SpecOptions) -> anyhow::Result<()> {
 pub fn install(opts: &SpecOptions, load: bool) -> anyhow::Result<()> {
     let target = host_target()?;
     let spec = build_spec(target, opts)?;
+    if let Some(w) = spec
+        .env_file
+        .as_deref()
+        .and_then(env_file_permission_warning)
+    {
+        eprintln!("{w}");
+    }
     let path = target.unit_path(&home_dir()?);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -355,7 +445,7 @@ pub fn install(opts: &SpecOptions, load: bool) -> anyhow::Result<()> {
             let domain = format!("gui/{}", uid()?);
             // Replace a previously loaded copy; a missing one is fine.
             let _ = run("launchctl", &["bootout", &domain, &p]);
-            run_checked("launchctl", &["bootstrap", &domain, &p])?;
+            launchd_bootstrap(&domain, &p)?;
         }
         Target::Linux => {
             run_checked("systemctl", &["--user", "daemon-reload"])?;
@@ -499,7 +589,7 @@ mod tests {
         ), "{u}");
         assert!(u.contains("WorkingDirectory=/srv/pr\n"));
         assert!(u.contains("EnvironmentFile=/srv/pr/router.env\n"));
-        assert!(u.contains("Environment=PATH=/usr/local/bin:/usr/bin:/bin\n"));
+        assert!(u.contains("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\"\n"));
         assert!(u.contains("Restart=on-failure\nRestartSec=5\n"));
         assert!(u.contains("StandardOutput=append:/srv/pr/data/logs/pill-router.log\n"));
         assert!(u.contains("[Install]\nWantedBy=default.target\n"));
@@ -520,6 +610,97 @@ mod tests {
         assert_eq!(systemd_quote("50%"), "50%%");
         assert_eq!(systemd_quote("$HOME"), "$$HOME");
         assert_eq!(systemd_quote("a\"b"), "a\\\"b");
+        assert_eq!(systemd_path("/a b/50%/$x"), "/a b/50%%/$x");
+        assert_eq!(systemd_env("PATH=/a b:$x%"), "\"PATH=/a b:$x%%\"");
+        assert_eq!(systemd_env(r#"K=a"b\c"#), r#""K=a\"b\\c""#);
+    }
+
+    #[test]
+    fn systemd_paths_with_spaces_percent_and_dollar_stay_literal() {
+        let s = UnitSpec {
+            binary: PathBuf::from("/opt/pr $x/bin/pill-router"),
+            config: Some(PathBuf::from("/srv/my pr/100%/c.toml")),
+            working_dir: PathBuf::from("/srv/my pr/100%"),
+            log_path: Some(PathBuf::from("/srv/my pr/100%/$logs/r.log")),
+            env_file: Some(PathBuf::from("/srv/my pr/100%/r $1.env")),
+            path_env: Some("/opt/my bin:/usr/bin:$HOME%".into()),
+        };
+        s.validate().unwrap();
+        let u = render_systemd(&s);
+        assert!(u.contains("WorkingDirectory=/srv/my pr/100%%\n"), "{u}");
+        assert!(
+            u.contains("EnvironmentFile=/srv/my pr/100%%/r $1.env\n"),
+            "{u}"
+        );
+        assert!(
+            u.contains("StandardOutput=append:/srv/my pr/100%%/$logs/r.log\n"),
+            "{u}"
+        );
+        assert!(
+            u.contains("StandardError=append:/srv/my pr/100%%/$logs/r.log\n"),
+            "{u}"
+        );
+        assert!(
+            u.contains("Environment=\"PATH=/opt/my bin:/usr/bin:$HOME%%\"\n"),
+            "{u}"
+        );
+        assert!(u.contains(
+            "ExecStart=\"/opt/pr $$x/bin/pill-router\" --config \"/srv/my pr/100%%/c.toml\" serve\n"
+        ), "{u}");
+    }
+
+    #[test]
+    fn newlines_in_unit_values_are_rejected() {
+        let base = spec();
+        base.validate().unwrap();
+        let cases: Vec<UnitSpec> = vec![
+            UnitSpec {
+                binary: PathBuf::from("/bin/x\nExecStartPre=/bin/evil"),
+                ..base.clone()
+            },
+            UnitSpec {
+                working_dir: PathBuf::from("/srv/a\rb"),
+                ..base.clone()
+            },
+            UnitSpec {
+                config: Some(PathBuf::from("/c\n.toml")),
+                ..base.clone()
+            },
+            UnitSpec {
+                log_path: Some(PathBuf::from("/l\n.log")),
+                ..base.clone()
+            },
+            UnitSpec {
+                env_file: Some(PathBuf::from("/e\n.env")),
+                ..base.clone()
+            },
+            UnitSpec {
+                path_env: Some("/usr/bin\nExecStartPre=/bin/evil".into()),
+                ..base.clone()
+            },
+        ];
+        for c in cases {
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("newline"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_readable_by_others_warns() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("r.env");
+        std::fs::write(&f, "A=1\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            env_file_permission_warning(&f)
+                .unwrap()
+                .contains("chmod 600")
+        );
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(env_file_permission_warning(&f).is_none());
+        assert!(env_file_permission_warning(&d.path().join("missing")).is_none());
     }
 
     #[test]

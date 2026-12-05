@@ -28,8 +28,12 @@
 //! `authMethods` from `initialize`, and `authenticate` records its `methodId`
 //! in `mock-authenticated`. `mock-modes` (JSON array of mode ids) is advertised
 //! as `modes.availableModes` from `session/new`, and `session/set_mode` records
-//! its `modeId` in `mock-set-mode`. Every request method is appended to
-//! `mock-methods.log`.
+//! its `modeId` in `mock-set-mode`. `mock-config-options` (JSON array) is
+//! returned verbatim as `configOptions` from `session/new`;
+//! `session/set_config_option` appends `<configId>=<value>` lines to
+//! `mock-set-config-option`, switches the session's model when the option is
+//! the model option (`category`/`id` `model`), and rejects values starting
+//! with `bad-`. Every request method is appended to `mock-methods.log`.
 //!
 //! Subcommands: `login --device` (prints a verification URL + user code, writes
 //! `$HOME/.muse/credentials.json`, exits 0), `usage [--json]` (prints usage
@@ -51,6 +55,13 @@ fn mode() -> String {
     std::fs::read_to_string(home().join("mock-mode"))
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "ok".into())
+}
+
+fn config_options() -> Option<Value> {
+    std::fs::read_to_string(home().join("mock-config-options"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(Value::is_array)
 }
 
 fn send(out: &mut impl Write, v: Value) {
@@ -208,6 +219,9 @@ fn main() {
                     result["modes"] =
                         json!({"currentModeId": ids.first(), "availableModes": modes});
                 }
+                if let Some(opts) = config_options() {
+                    result["configOptions"] = opts;
+                }
                 send(
                     &mut out,
                     json!({"jsonrpc": "2.0", "id": id, "result": result}),
@@ -347,6 +361,52 @@ fn main() {
                     s.0 = Some(model);
                 }
                 send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+            }
+            "session/set_config_option" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let config_id = params
+                    .get("configId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let value = params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if value.starts_with("bad-") {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": format!("invalid value: {value}")}}),
+                    );
+                    continue;
+                }
+                let log = home().join("mock-set-config-option");
+                let mut prev = std::fs::read_to_string(&log).unwrap_or_default();
+                prev.push_str(&format!("{config_id}={value}\n"));
+                let _ = std::fs::write(&log, prev);
+                let is_model = config_options()
+                    .and_then(|o| o.as_array().cloned())
+                    .into_iter()
+                    .flatten()
+                    .any(|o| {
+                        o.get("id").and_then(Value::as_str) == Some(config_id.as_str())
+                            && (o.get("category").and_then(Value::as_str) == Some("model")
+                                || config_id == "model")
+                    });
+                if is_model {
+                    if let Some(s) = sessions.get_mut(&sid) {
+                        s.0 = Some(value);
+                    }
+                }
+                send(
+                    &mut out,
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"configOptions": config_options().unwrap_or(json!([]))}}),
+                );
             }
             "session/cancel" => {}
             _ if !id.is_null() && msg.get("method").is_some() => send(

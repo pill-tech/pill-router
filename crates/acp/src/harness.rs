@@ -55,6 +55,18 @@ pub const ANTIGRAVITY_ACP_DIR: &str = ".gemini/antigravity-acp";
 /// Antigravity OAuth credential, Google authorized-user JSON (relative to the home).
 pub const ANTIGRAVITY_TOKEN_FILE: &str = ".gemini/antigravity-acp/acp_token.json";
 
+/// Antigravity's private temp directory (relative to the account home).
+pub const ANTIGRAVITY_TMP_DIR: &str = "tmp";
+
+/// How long a harness may take to answer `initialize`. Antigravity's
+/// packaged server unpacks itself on a cold start, which can take a while.
+fn initialize_timeout(provider: SubscriptionProvider) -> Duration {
+    match provider {
+        SubscriptionProvider::Antigravity => Duration::from_secs(60),
+        _ => Duration::from_secs(30),
+    }
+}
+
 /// ACP `authenticate` method of Antigravity's personal Google OAuth sign-in.
 pub const ANTIGRAVITY_AUTH_METHOD: &str = "oauth-personal";
 
@@ -110,7 +122,9 @@ pub fn provider_env(provider: SubscriptionProvider, home: &Path) -> Vec<(&'stati
             // Headless: never try to open a local browser.
             ("SSH_CONNECTION", one("127.0.0.1 0 127.0.0.1 0")),
             // The packaged server unpacks itself here, inside the isolated home.
-            ("TMPDIR", p(&format!("{ANTIGRAVITY_ACP_DIR}/tmp"))),
+            // Kept short: it also holds Unix sockets, and macOS caps socket
+            // paths at 104 bytes.
+            ("TMPDIR", p(ANTIGRAVITY_TMP_DIR)),
         ],
         SubscriptionProvider::Muse => vec![
             ("MUSE_EXPERIMENTAL_ACP", one("on")),
@@ -127,7 +141,7 @@ pub fn provider_command(
     home: &Path,
 ) -> std::io::Result<Command> {
     if provider == SubscriptionProvider::Antigravity {
-        create_private_dir(&home.join(ANTIGRAVITY_ACP_DIR).join("tmp"))?;
+        create_private_dir(&home.join(ANTIGRAVITY_TMP_DIR))?;
     }
     let mut cmd = scrubbed_command(binary, home);
     for (k, v) in provider_env(provider, home) {
@@ -230,6 +244,17 @@ fn parse_expiry(v: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
     })
 }
 
+/// A JSON array of strings (`None` when absent, not an array or empty).
+fn string_list(v: Option<&Value>) -> Option<Vec<String>> {
+    let out: Vec<String> = v?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
 /// Parse the harness-native credential file in `home` (the inverse of
 /// [`materialize_credential`]). `None` when missing or unreadable.
 pub fn read_home_credential(
@@ -256,6 +281,7 @@ pub fn read_home_credential(
                 expires_at: o.get("expiresAt").and_then(crate::util::parse_time),
                 account_ref: None,
                 plan_tier: s(o.get("subscriptionType")),
+                scopes: string_list(o.get("scopes")),
             }
         }
         SubscriptionProvider::Codex => {
@@ -269,6 +295,7 @@ pub fn read_home_credential(
                 id_token: s(t.get("id_token")).map(SecretString::new),
                 account_ref: s(t.get("account_id")),
                 plan_tier: None,
+                scopes: None,
             }
         }
         SubscriptionProvider::Antigravity => {
@@ -285,6 +312,7 @@ pub fn read_home_credential(
                     .and_then(parse_expiry),
                 account_ref: s(v.get("account")).filter(|a| !a.is_empty()),
                 plan_tier: None,
+                scopes: string_list(v.get("scopes")),
             }
         }
     };
@@ -360,8 +388,10 @@ pub fn materialize_credential(
 }
 
 /// [`materialize_credential`] with the effective OAuth client for `provider`.
-/// Antigravity's token file names the client the harness refreshes with; when
-/// `oauth` is `None` (or lacks a field) the values already in the file are kept.
+/// Antigravity's token file names the client the harness refreshes with: the
+/// file's own client is kept while its refresh token is unchanged, otherwise
+/// `oauth` is used (falling back to the file's values when `oauth` is `None`
+/// or lacks a field).
 pub fn materialize_credential_with(
     provider: SubscriptionProvider,
     home: &Path,
@@ -376,23 +406,18 @@ pub fn materialize_credential_with(
                     "accessToken": cred.access_token.expose(),
                     "refreshToken": cred.refresh_token.as_ref().map(|s| s.expose()),
                     "expiresAt": cred.expires_at.map(|t| t.timestamp_millis()),
+                    // Claude Code only treats a login carrying `user:inference`
+                    // as a subscription login.
+                    "scopes": claude_scopes(cred, oauth),
                     "subscriptionType": cred.plan_tier,
                 }
             }),
         ),
-        SubscriptionProvider::Codex => (
-            home.join(".codex/auth.json"),
-            json!({
-                "OPENAI_API_KEY": null,
-                "tokens": {
-                    "id_token": cred.id_token.as_ref().map(|s| s.expose()),
-                    "access_token": cred.access_token.expose(),
-                    "refresh_token": cred.refresh_token.as_ref().map(|s| s.expose()),
-                    "account_id": cred.account_ref,
-                },
-                "last_refresh": chrono::Utc::now(),
-            }),
-        ),
+        SubscriptionProvider::Codex => {
+            let path = home.join(".codex/auth.json");
+            let body = codex_auth_json(&path, cred);
+            (path, body)
+        }
         SubscriptionProvider::Muse => {
             // Device sign-in stores the CLI-written credential file verbatim.
             let path = home.join(MUSE_CREDENTIAL_FILE);
@@ -410,48 +435,135 @@ pub fn materialize_credential_with(
     Ok(path)
 }
 
+/// Scopes written into Claude Code's credential file: the granted scopes,
+/// else the configured sign-in scopes, else the defaults; `user:inference`
+/// is always present.
+fn claude_scopes(cred: &OAuthCredential, oauth: Option<&SigninEndpoints>) -> Vec<String> {
+    let mut scopes = cred
+        .scopes
+        .clone()
+        .filter(|v| !v.is_empty())
+        .or_else(|| oauth.map(|e| e.scopes.clone()).filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| SigninSettings::default().claude_code.scopes);
+    if !scopes.iter().any(|s| s == CLAUDE_INFERENCE_SCOPE) {
+        scopes.push(CLAUDE_INFERENCE_SCOPE.to_string());
+    }
+    scopes
+}
+
+/// Scope that marks a Claude Code OAuth login as a subscription login.
+pub const CLAUDE_INFERENCE_SCOPE: &str = "user:inference";
+
+fn read_json(path: &Path) -> Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Codex `auth.json`. `id_token` is never written as `null`: an existing
+/// non-null one for the same refresh token is kept, otherwise it is omitted.
+fn codex_auth_json(path: &Path, cred: &OAuthCredential) -> Value {
+    let existing = read_json(path);
+    let old = existing.get("tokens");
+    let same_refresh = cred.refresh_token.as_ref().is_some_and(|r| {
+        old.and_then(|t| t.get("refresh_token"))
+            .and_then(Value::as_str)
+            == Some(r.expose())
+    });
+    let mut tokens = serde_json::Map::new();
+    let id_token = cred
+        .id_token
+        .as_ref()
+        .map(|s| json!(s.expose()))
+        .or_else(|| {
+            same_refresh
+                .then(|| old.and_then(|t| t.get("id_token")))
+                .flatten()
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .cloned()
+        });
+    if let Some(id) = id_token {
+        tokens.insert("id_token".into(), id);
+    }
+    tokens.insert("access_token".into(), json!(cred.access_token.expose()));
+    tokens.insert(
+        "refresh_token".into(),
+        json!(cred.refresh_token.as_ref().map(|s| s.expose())),
+    );
+    tokens.insert("account_id".into(), json!(cred.account_ref));
+    json!({
+        "OPENAI_API_KEY": null,
+        "tokens": tokens,
+        "last_refresh": chrono::Utc::now(),
+    })
+}
+
 /// Google authorized-user JSON for Antigravity's ACP server.
 fn antigravity_token_json(
     path: &Path,
     cred: &OAuthCredential,
     oauth: Option<&SigninEndpoints>,
 ) -> Value {
-    let existing: Value = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or(Value::Null);
-    let kept = |k: &str| existing.get(k).filter(|v| !v.is_null()).cloned();
+    let existing = read_json(path);
+    // The file was written for this same grant: its client and scopes are the
+    // ones the refresh token was issued to, so they win over live config
+    // (rotating `[signin.antigravity]` must not break existing refresh tokens).
+    let same_grant = cred
+        .refresh_token
+        .as_ref()
+        .is_some_and(|r| existing.get("refresh_token").and_then(Value::as_str) == Some(r.expose()));
+    let kept = |k: &str| {
+        same_grant
+            .then(|| existing.get(k))
+            .flatten()
+            .filter(|v| !v.is_null())
+            .cloned()
+    };
+    // Last resort when no live client is known (`oauth` is `None` or lacks a field).
+    let any_kept = |k: &str| existing.get(k).filter(|v| !v.is_null()).cloned();
     let defaults = SigninSettings::default().antigravity;
     let mut o = serde_json::Map::new();
     o.insert("type".into(), json!("authorized_user"));
     o.insert("token".into(), json!(cred.access_token.expose()));
+    o.insert("access_token".into(), json!(cred.access_token.expose()));
+    o.insert("token_type".into(), json!("Bearer"));
     if let Some(r) = &cred.refresh_token {
         o.insert("refresh_token".into(), json!(r.expose()));
     }
-    let token_uri = oauth
-        .map(|e| json!(e.token_url))
-        .or_else(|| kept("token_uri"))
+    let token_uri = kept("token_uri")
+        .or_else(|| oauth.map(|e| json!(e.token_url)))
+        .or_else(|| any_kept("token_uri"))
         .unwrap_or_else(|| json!(defaults.token_url));
     o.insert("token_uri".into(), token_uri);
-    if let Some(v) = oauth
-        .and_then(|e| e.client_id.as_ref())
-        .map(|id| json!(id))
-        .or_else(|| kept("client_id"))
-    {
+    if let Some(v) = kept("client_id").or_else(|| {
+        oauth
+            .and_then(|e| e.client_id.as_ref())
+            .map(|id| json!(id))
+            .or_else(|| any_kept("client_id"))
+    }) {
         o.insert("client_id".into(), v);
     }
-    if let Some(v) = oauth
-        .and_then(|e| e.client_secret.as_ref())
-        .map(|s| json!(s.expose()))
-        .or_else(|| kept("client_secret"))
-    {
+    if let Some(v) = kept("client_secret").or_else(|| {
+        oauth
+            .and_then(|e| e.client_secret.as_ref())
+            .map(|s| json!(s.expose()))
+            .or_else(|| any_kept("client_secret"))
+    }) {
         o.insert("client_secret".into(), v);
     }
-    let scopes = oauth
-        .map(|e| json!(e.scopes))
+    // Only scopes actually granted to this refresh token: asking Google to
+    // renew with scopes it never granted fails with `invalid_scope`, so
+    // unknown scopes are left out entirely.
+    if let Some(scopes) = cred
+        .scopes
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .map(|v| json!(v))
         .or_else(|| kept("scopes"))
-        .unwrap_or_else(|| json!(defaults.scopes));
-    o.insert("scopes".into(), scopes);
+    {
+        o.insert("scopes".into(), scopes);
+    }
     if let Some(t) = cred.expires_at {
         o.insert(
             "expiry".into(),
@@ -867,7 +979,7 @@ impl AcpChild {
                         "terminal": false
                     }
                 }),
-                Some(Duration::from_secs(30)),
+                Some(initialize_timeout(self.provider)),
             )
             .await
             .map_err(|e| AcpError::Harness(format!("initialize failed: {e}")))?;
@@ -954,7 +1066,7 @@ impl HarnessManager {
             SubscriptionProvider::Codex => write_codex_config(&home)?,
             SubscriptionProvider::Antigravity => {
                 write_antigravity_settings(&home)?;
-                create_private_dir(&home.join(ANTIGRAVITY_ACP_DIR).join("tmp"))?;
+                create_private_dir(&home.join(ANTIGRAVITY_TMP_DIR))?;
             }
             SubscriptionProvider::Muse => {}
         }
@@ -1100,10 +1212,15 @@ mod tests {
             expires_at: Some(chrono::Utc::now()),
             account_ref: Some("acct-ref".into()),
             plan_tier: None,
+            scopes: None,
         };
         let p = materialize_credential(SubscriptionProvider::ClaudeCode, d.path(), &cred).unwrap();
         let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(v["claudeAiOauth"]["accessToken"], "at");
+        assert_eq!(
+            v["claudeAiOauth"]["scopes"],
+            json!(SigninSettings::default().claude_code.scopes)
+        );
         assert!(v["claudeAiOauth"]["expiresAt"].is_i64());
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
@@ -1215,7 +1332,7 @@ mod tests {
         assert_eq!(e["AGY_CLI_DISABLE_AUTO_UPDATE"], "1");
         assert_eq!(e["PYTHONUNBUFFERED"], "1");
         assert_eq!(e["SSH_CONNECTION"], "127.0.0.1 0 127.0.0.1 0");
-        let tmp = h.join(".gemini/antigravity-acp/tmp");
+        let tmp = h.join("tmp");
         assert_eq!(e["TMPDIR"], tmp.display().to_string());
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
@@ -1307,7 +1424,10 @@ mod tests {
         assert_eq!(v["token_uri"], ep.token_url.as_str());
         assert_eq!(v["client_id"], "cid");
         assert_eq!(v["client_secret"], "csecret");
-        assert_eq!(v["scopes"], json!(ep.scopes));
+        assert_eq!(v["access_token"], "at");
+        assert_eq!(v["token_type"], "Bearer");
+        // Granted scopes are unknown: never send configured ones to Google.
+        assert!(v.get("scopes").is_none(), "{v}");
         assert_eq!(v["expiry"], "2030-01-01T00:00:00.000000Z");
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
@@ -1376,6 +1496,7 @@ mod tests {
             ),
             account_ref: Some("r".into()),
             plan_tier: Some("max".into()),
+            scopes: None,
         };
         for p in [
             SubscriptionProvider::ClaudeCode,
@@ -1390,5 +1511,185 @@ mod tests {
                 assert_eq!(back.expires_at, cred.expires_at);
             }
         }
+    }
+
+    fn read(p: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn claude_credentials_always_carry_user_inference() {
+        let d = tempfile::tempdir().unwrap();
+        let p = SubscriptionProvider::ClaudeCode;
+        let scopes_of = |v: &Value| -> Vec<String> {
+            v["claudeAiOauth"]["scopes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap().to_string())
+                .collect()
+        };
+        // Granted scopes are written verbatim (plus user:inference if missing).
+        let granted = OAuthCredential {
+            access_token: "at".into(),
+            scopes: Some(vec!["user:profile".into(), "user:inference".into()]),
+            ..Default::default()
+        };
+        let path = materialize_credential(p, d.path(), &granted).unwrap();
+        assert_eq!(
+            scopes_of(&read(&path)),
+            vec!["user:profile", "user:inference"]
+        );
+        let narrow = OAuthCredential {
+            scopes: Some(vec!["user:profile".into()]),
+            ..granted.clone()
+        };
+        materialize_credential(p, d.path(), &narrow).unwrap();
+        assert_eq!(
+            scopes_of(&read(&path)),
+            vec!["user:profile", "user:inference"]
+        );
+        // Unknown scopes fall back to the configured, then the default, scopes.
+        let unknown = OAuthCredential {
+            scopes: None,
+            ..granted.clone()
+        };
+        let mut ep = SigninSettings::default().claude_code;
+        ep.scopes = vec!["user:sessions:claude_code".into()];
+        materialize_credential_with(p, d.path(), &unknown, Some(&ep)).unwrap();
+        assert_eq!(
+            scopes_of(&read(&path)),
+            vec!["user:sessions:claude_code", "user:inference"]
+        );
+        materialize_credential(p, d.path(), &unknown).unwrap();
+        let s = scopes_of(&read(&path));
+        assert!(s.iter().any(|x| x == "user:inference"), "{s:?}");
+        // And they read back.
+        let (back, _) = read_home_credential(p, d.path()).unwrap();
+        assert_eq!(back.scopes, Some(s));
+    }
+
+    #[test]
+    fn antigravity_scopes_are_only_the_granted_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let p = SubscriptionProvider::Antigravity;
+        let path = d.path().join(ANTIGRAVITY_TOKEN_FILE);
+        let unknown = OAuthCredential {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            ..Default::default()
+        };
+        let ep = SigninSettings::default().antigravity;
+        materialize_credential_with(p, d.path(), &unknown, Some(&ep)).unwrap();
+        assert!(read(&path).get("scopes").is_none());
+
+        let granted = OAuthCredential {
+            scopes: Some(vec![
+                "https://www.googleapis.com/auth/cloud-platform".into(),
+            ]),
+            ..unknown.clone()
+        };
+        materialize_credential_with(p, d.path(), &granted, Some(&ep)).unwrap();
+        assert_eq!(
+            read(&path)["scopes"],
+            json!(["https://www.googleapis.com/auth/cloud-platform"])
+        );
+        let (back, _) = read_home_credential(p, d.path()).unwrap();
+        assert_eq!(back.scopes, granted.scopes);
+
+        // A refresh (same grant) that lost the scopes keeps the file's.
+        let rotated = OAuthCredential {
+            access_token: "at2".into(),
+            ..unknown.clone()
+        };
+        materialize_credential_with(p, d.path(), &rotated, Some(&ep)).unwrap();
+        assert_eq!(
+            read(&path)["scopes"],
+            json!(["https://www.googleapis.com/auth/cloud-platform"])
+        );
+        // A new grant with unknown scopes drops them.
+        let resigned = OAuthCredential {
+            refresh_token: Some("rt-new".into()),
+            ..unknown.clone()
+        };
+        materialize_credential_with(p, d.path(), &resigned, Some(&ep)).unwrap();
+        assert!(read(&path).get("scopes").is_none());
+    }
+
+    #[test]
+    fn antigravity_keeps_the_issuing_client_for_the_same_refresh_token() {
+        let d = tempfile::tempdir().unwrap();
+        let p = SubscriptionProvider::Antigravity;
+        let path = d.path().join(ANTIGRAVITY_TOKEN_FILE);
+        let cred = OAuthCredential {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            ..Default::default()
+        };
+        let mut old = SigninSettings::default().antigravity;
+        old.client_id = Some("old-id".into());
+        old.client_secret = Some("old-secret".into());
+        old.token_url = "https://token.example/old".into();
+        materialize_credential_with(p, d.path(), &cred, Some(&old)).unwrap();
+
+        // `[signin.antigravity]` rotated to a new client.
+        let mut new = old.clone();
+        new.client_id = Some("new-id".into());
+        new.client_secret = Some("new-secret".into());
+        new.token_url = "https://token.example/new".into();
+        let refreshed = OAuthCredential {
+            access_token: "at2".into(),
+            ..cred.clone()
+        };
+        materialize_credential_with(p, d.path(), &refreshed, Some(&new)).unwrap();
+        let v = read(&path);
+        assert_eq!(v["token"], "at2");
+        assert_eq!(v["client_id"], "old-id");
+        assert_eq!(v["client_secret"], "old-secret");
+        assert_eq!(v["token_uri"], "https://token.example/old");
+
+        // A re-sign-in (new refresh token) was issued by the new client.
+        let resigned = OAuthCredential {
+            access_token: "at3".into(),
+            refresh_token: Some("rt3".into()),
+            ..Default::default()
+        };
+        materialize_credential_with(p, d.path(), &resigned, Some(&new)).unwrap();
+        let v = read(&path);
+        assert_eq!(v["client_id"], "new-id");
+        assert_eq!(v["client_secret"], "new-secret");
+        assert_eq!(v["token_uri"], "https://token.example/new");
+    }
+
+    #[test]
+    fn codex_auth_never_writes_a_null_id_token() {
+        let d = tempfile::tempdir().unwrap();
+        let p = SubscriptionProvider::Codex;
+        let path = d.path().join(".codex/auth.json");
+        let with_id = OAuthCredential {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            id_token: Some("it".into()),
+            ..Default::default()
+        };
+        materialize_credential(p, d.path(), &with_id).unwrap();
+        assert_eq!(read(&path)["tokens"]["id_token"], "it");
+        // Same grant without an id token keeps the file's.
+        let without = OAuthCredential {
+            access_token: "at2".into(),
+            id_token: None,
+            ..with_id.clone()
+        };
+        materialize_credential(p, d.path(), &without).unwrap();
+        assert_eq!(read(&path)["tokens"]["id_token"], "it");
+        // A new grant without one omits it.
+        let other = OAuthCredential {
+            refresh_token: Some("rt2".into()),
+            ..without.clone()
+        };
+        materialize_credential(p, d.path(), &other).unwrap();
+        let v = read(&path);
+        assert!(v["tokens"].get("id_token").is_none(), "{v}");
+        assert_eq!(v["tokens"]["access_token"], "at2");
     }
 }

@@ -77,7 +77,7 @@ pill-router service print --target linux                           # render with
 pill-router service uninstall                                      # unload and remove
 ```
 
-On macOS this writes a launchd agent at `~/Library/LaunchAgents/dev.pill.router.plist` (`RunAtLoad`, `KeepAlive`, logs in `<data_dir>/logs/pill-router.log`). On Linux it writes a systemd user unit at `~/.config/systemd/user/pill-router.service` (`Restart=on-failure`, logs in the journal). `--binary`, `--log-path` and `--env-file` (a file of `KEY=value` lines, e.g. the `PILL_ROUTER_*_OAUTH_*` variables) adjust the unit; `install --no-load` only writes it. The unit keeps the `PATH` it was installed with, so harness binaries resolve as they do in your shell.
+On macOS this writes a launchd agent at `~/Library/LaunchAgents/dev.pill.router.plist` (`RunAtLoad`, `KeepAlive`, logs in `<data_dir>/logs/pill-router.log`). On Linux it writes a systemd user unit at `~/.config/systemd/user/pill-router.service` (`Restart=on-failure`, logs in the journal). `--binary`, `--log-path` and `--env-file` (a file of `KEY=value` lines, e.g. the `PILL_ROUTER_*_OAUTH_*` variables; macOS sources it with `/bin/sh`, so use POSIX shell quoting there, while systemd reads plain `KEY=VALUE` lines; keep it `chmod 600`) adjust the unit; `install --no-load` only writes it. The unit keeps the `PATH` it was installed with, so harness binaries resolve as they do in your shell.
 
 See [`SPEC.md`](SPEC.md) for the full technical architecture.
 

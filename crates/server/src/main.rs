@@ -68,7 +68,9 @@ struct UnitArgs {
     #[arg(long)]
     log_path: Option<PathBuf>,
     /// File of KEY=value lines loaded into the router's environment
-    /// (e.g. PILL_ROUTER_* OAuth client settings).
+    /// (e.g. PILL_ROUTER_* OAuth client settings). On macOS it is sourced by
+    /// /bin/sh (POSIX shell syntax: quote values with spaces or `$`); on Linux
+    /// systemd reads it as plain KEY=VALUE lines. Keep it private (chmod 600).
     #[arg(long)]
     env_file: Option<PathBuf>,
 }

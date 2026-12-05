@@ -736,6 +736,114 @@ async fn harness_model_is_selected_with_session_set_model() {
     assert!(all.contains("model=sonnet-harness-1"), "{all}");
 }
 
+fn model_config_options(current: &str) -> String {
+    serde_json::json!([
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+         "currentValue": "auto", "options": [{"value": "auto", "name": "Auto"}]},
+        {"id": "model-choice", "name": "Model", "category": "model", "type": "select",
+         "currentValue": current,
+         "options": [{"value": "harness-default", "name": "Default"},
+                     {"value": "sonnet-harness-1", "name": "Sonnet"}]}
+    ])
+    .to_string()
+}
+
+#[tokio::test]
+async fn harness_model_is_selected_with_set_config_option_when_advertised() {
+    let e = env("strict_priority");
+    set_harness_model(&e, Some("sonnet-harness-1"));
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("mock-config-options"),
+        model_config_options("harness-default"),
+    )
+    .unwrap();
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi __echo_model__"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let all = format!("{events:?}");
+    assert!(all.contains("model=sonnet-harness-1"), "{all}");
+    assert_eq!(
+        std::fs::read_to_string(home.join("mock-set-config-option")).unwrap(),
+        "model-choice=sonnet-harness-1\n"
+    );
+    let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
+    assert!(log.contains("session/set_config_option"), "{log}");
+    assert!(!log.contains("session/set_model"), "{log}");
+}
+
+#[tokio::test]
+async fn advertised_current_model_is_not_reselected() {
+    let e = env("strict_priority");
+    set_harness_model(&e, Some("sonnet-harness-1"));
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("mock-config-options"),
+        model_config_options("sonnet-harness-1"),
+    )
+    .unwrap();
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(events.last().unwrap(), PromptEvent::Done { .. }),
+        "{events:?}"
+    );
+    assert!(!home.join("mock-set-config-option").exists());
+    let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
+    assert!(!log.contains("session/set_model"), "{log}");
+    assert!(!log.contains("session/set_config_option"), "{log}");
+}
+
+#[tokio::test]
+async fn harness_without_config_options_still_gets_session_set_model() {
+    let e = env("strict_priority");
+    set_harness_model(&e, Some("sonnet-harness-1"));
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
+    assert!(log.contains("session/set_model"), "{log}");
+    assert!(!log.contains("session/set_config_option"), "{log}");
+}
+
+#[tokio::test]
+async fn rejected_config_option_model_fails_over_with_a_clear_error() {
+    let e = env("strict_priority");
+    set_harness_model(&e, Some("bad-model"));
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("mock-config-options"),
+        model_config_options("harness-default"),
+    )
+    .unwrap();
+    let err = e
+        .router
+        .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, pill_router_acp::AcpError::Unavailable(m) if m.contains("bad-model")),
+        "{err:?}"
+    );
+}
+
 #[tokio::test]
 async fn rejected_harness_model_fails_over_without_locking() {
     let e = env("strict_priority");
@@ -903,15 +1011,63 @@ async fn headless_sessions_only_request_advertised_modes() {
             .as_deref(),
         Some("plan")
     );
-    // Antigravity / Codex style: no plan mode advertised.
+    // Antigravity style: no plan mode advertised.
     assert_eq!(
-        headless_mode_requested(Some(r#"["default","auto_edit","yolo"]"#))
+        headless_mode_requested(Some(r#"["auto_edit","default","yolo"]"#))
             .await
             .as_deref(),
         Some("default")
     );
+    // Already in the wanted mode (the mock's first mode is current): no request.
+    assert_eq!(
+        headless_mode_requested(Some(r#"["default","auto_edit","yolo"]"#)).await,
+        None
+    );
+    // codex-acp style: read-only preferred over the asking default.
+    assert_eq!(
+        headless_mode_requested(Some(r#"["auto","read-only","full-access"]"#))
+            .await
+            .as_deref(),
+        Some("read-only")
+    );
     assert_eq!(headless_mode_requested(Some(r#"["yolo"]"#)).await, None);
     assert_eq!(headless_mode_requested(None).await, None);
+}
+
+#[tokio::test]
+async fn headless_sessions_select_read_only_through_config_options() {
+    let e = env("strict_priority");
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    // codex-acp style: both legacy modes and a mode config option.
+    std::fs::write(
+        home.join("mock-modes"),
+        r#"["auto","read-only","full-access"]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("mock-config-options"),
+        serde_json::json!([{"id": "mode", "name": "Approval Preset", "category": "mode",
+            "type": "select", "currentValue": "auto", "options": [
+                {"value": "read-only", "name": "Read Only"},
+                {"value": "auto", "name": "Default"},
+                {"value": "full-access", "name": "Full Access"}]}])
+        .to_string(),
+    )
+    .unwrap();
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(matches!(events.last().unwrap(), PromptEvent::Done { .. }));
+    assert_eq!(
+        std::fs::read_to_string(home.join("mock-set-config-option")).unwrap(),
+        "mode=read-only\n"
+    );
+    assert!(!home.join("mock-set-mode").exists());
 }
 
 #[tokio::test]
@@ -963,7 +1119,7 @@ async fn antigravity_authenticates_with_oauth_personal_when_offered() {
     assert_eq!(token["token"], "ag-token");
     assert_eq!(token["client_id"], "test-client");
     assert_eq!(token["client_secret"], "test-client-secret");
-    assert!(ag_home.join(".gemini/antigravity-acp/tmp").is_dir());
+    assert!(ag_home.join("tmp").is_dir());
 
     // Other providers never authenticate, even when a method is offered.
     let cc_home = e.home(SubscriptionProvider::ClaudeCode, "a1");

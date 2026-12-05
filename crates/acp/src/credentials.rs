@@ -176,6 +176,7 @@ pub fn reconcile_home_credential_with(
                     id_token: h.id_token.clone().or(v.id_token.clone()),
                     account_ref: h.account_ref.clone().or(v.account_ref.clone()),
                     plan_tier: h.plan_tier.clone().or(v.plan_tier.clone()),
+                    scopes: h.scopes.clone().or(v.scopes.clone()),
                     ..h
                 };
                 tracing::info!(
@@ -409,6 +410,9 @@ impl OAuthRefresher {
                 .map(|secs| Utc::now() + Duration::seconds(secs as i64)),
             account_ref: old.account_ref.clone(),
             plan_tier: old.plan_tier.clone(),
+            // A refresh response may narrow the grant; otherwise keep what we had.
+            scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str))
+                .or_else(|| old.scopes.clone()),
         }))
     }
 

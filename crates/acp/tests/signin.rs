@@ -375,7 +375,8 @@ async fn live_signin_settings_follow_config_reloads() {
         e.pool.clone(),
         e.data_dir(),
         http,
-        SigninSettingsSource::ConfigAndEnv,
+        // Config only: OAuth variables in the outer environment must not leak in.
+        SigninSettingsSource::ConfigOnly,
         pollers,
     );
     assert!(m.settings().antigravity.client_id.is_none());
