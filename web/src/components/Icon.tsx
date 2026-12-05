@@ -42,7 +42,13 @@ const SHAPES = {
       <path d="M8 11V8a4 4 0 0 1 8 0v3" />
     </>
   ),
-  menu: <path d="M4 7h16M4 12h16M4 17h16" />,
+  more: (
+    <>
+      <circle cx="5.5" cy="12" r="1" />
+      <circle cx="12" cy="12" r="1" />
+      <circle cx="18.5" cy="12" r="1" />
+    </>
+  ),
   close: <path d="M6 6l12 12M18 6L6 18" />,
   down: <path d="M7 10l5 5 5-5" />,
   play: <path d="M8 6l10 6-10 6z" />,

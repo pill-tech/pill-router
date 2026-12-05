@@ -84,6 +84,7 @@ body {
 }
 
 body {
+  min-height: 100vh; /* taste-skill-ignore: fallback before dvh */
   min-height: 100dvh;
 }
 
@@ -203,6 +204,7 @@ svg.ic.sm {
 
 .shell {
   display: flex;
+  min-height: 100vh; /* taste-skill-ignore: fallback before dvh */
   min-height: 100dvh;
 }
 
@@ -210,6 +212,7 @@ svg.ic.sm {
   position: sticky;
   top: 0;
   align-self: flex-start;
+  height: 100vh; /* taste-skill-ignore: fallback before dvh */
   height: 100dvh;
   width: var(--side-w);
   flex: none;
@@ -288,8 +291,33 @@ svg.ic.sm {
   gap: 2px;
 }
 
-.topbar {
+.topbar,
+.tabbar {
   display: none;
+}
+
+.pwa-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pwa-status:empty {
+  display: none;
+}
+.pwa-status .update {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font: 500 13px/1 var(--sans);
+  color: var(--tx);
+}
+.side .pwa-status {
+  margin-top: auto;
+  padding-top: 18px;
+}
+.side .pwa-status:not(:empty) + .side-foot {
+  margin-top: 0;
 }
 
 .main {
@@ -886,8 +914,14 @@ textarea.input {
 
 [data-slot="dialog-content"],
 [data-slot="alert-dialog-content"] {
+  /* ui-sdk resets popover placement (inset: auto; margin: 0), so centring is ours to do. */
+  position: fixed;
+  inset: 0;
+  height: fit-content;
+  margin: auto;
   overscroll-behavior: contain;
   width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px); /* taste-skill-ignore: fallback before dvh */
   max-height: calc(100dvh - 48px);
   overflow-y: auto;
   padding: 24px;
@@ -949,31 +983,39 @@ textarea.input {
   margin-left: auto;
 }
 
-/* Full-screen nav sheet (phone) */
-.navsheet[data-slot="dialog-content"] {
-  width: 100vw;
-  max-width: 100vw;
-  height: 100dvh;
-  max-height: 100dvh;
-  margin: 0;
-  padding: 0 16px 24px;
-  border-radius: 0;
-  box-shadow: none;
-  display: flex;
-  flex-direction: column;
+/* More sheet (phone) */
+[data-slot="drawer-backdrop"] {
+  background: var(--scrim);
 }
-.navsheet .sheet-top {
-  display: flex;
-  align-items: center;
+.more-sheet[data-slot="drawer-content"] {
+  width: 100%;
+  max-height: calc(100vh - 24px); /* taste-skill-ignore: fallback before dvh */
+  max-height: calc(100dvh - 24px - env(safe-area-inset-top));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px max(16px, env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  border-radius: var(--r-md) var(--r-md) 0 0;
+  background: var(--g);
+  color: var(--tx);
+  box-shadow: inset 0 1px 0 var(--edge-strong), var(--overlay-shadow);
+  outline: none;
+}
+.more-sheet .grip {
+  width: 36px;
+  height: 4px;
+  margin: 2px auto 14px;
+  border-radius: var(--r-pill);
+  background: var(--edge-strong);
+}
+.more-sheet .nav a {
   height: 48px;
-  margin-bottom: 8px;
-}
-.navsheet .nav a {
-  height: 44px;
   font-size: 16px;
 }
-.navsheet .side-foot {
-  padding-left: 0;
+.more-sheet .side-foot {
+  margin-top: 0;
+  padding-top: 28px;
+  gap: 16px;
+  font-size: 13px;
 }
 
 /* Toast */
@@ -1364,6 +1406,23 @@ textarea.input {
   fill: var(--g);
   stroke: var(--sig);
   stroke-width: 2;
+}
+.chart svg {
+  touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.chart .scrub line {
+  stroke: var(--tx);
+  stroke-width: 1;
+}
+.chart .scrub circle {
+  fill: var(--g);
+  stroke: var(--tx);
+  stroke-width: 2;
+}
+.chart .scrub text {
+  font-variant-numeric: tabular-nums;
 }
 .legend {
   display: flex;
@@ -1926,10 +1985,11 @@ pre.snippet {
 /* ------------------------------------------------------------------ sign-in */
 
 .signin {
+  min-height: 100vh; /* taste-skill-ignore: fallback before dvh */
   min-height: 100dvh;
   display: grid;
   place-items: center;
-  padding: 24px 16px;
+  padding: max(24px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
 .signin-card {
   width: min(380px, 100%);
@@ -2007,7 +2067,11 @@ pre.snippet {
     display: none;
   }
   html {
-    scroll-padding-top: 64px;
+    scroll-padding-top: calc(64px + env(safe-area-inset-top));
+    scroll-padding-bottom: calc(var(--tabbar-h) + 16px + env(safe-area-inset-bottom));
+  }
+  :root {
+    --tabbar-h: 58px;
   }
   .topbar {
     position: sticky;
@@ -2016,14 +2080,102 @@ pre.snippet {
     display: flex;
     align-items: center;
     gap: 12px;
-    height: calc(48px + env(safe-area-inset-top));
-    padding: env(safe-area-inset-top) max(8px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left));
+    height: calc(52px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left));
     background: var(--g);
     border-bottom: 1px solid var(--edge);
+    -webkit-user-select: none;
+    user-select: none;
   }
   .topbar .brand {
-    height: 28px;
+    align-self: center;
+    height: 26px;
     margin: 0;
+  }
+  .topbar .pwa-status {
+    flex: none;
+    flex-wrap: nowrap;
+    margin-inline-start: auto;
+  }
+  .topbar:has(.update) .screen {
+    display: none;
+  }
+
+  .tabbar {
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 20;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 0 max(4px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(4px, env(safe-area-inset-left));
+    background: var(--g);
+    border-top: 1px solid var(--edge); /* taste-skill-ignore: sticky bar edge, mirrors the topbar rule */
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .tab {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 44px;
+    min-height: var(--tabbar-h);
+    padding: 6px 0 4px;
+    border: 0;
+    background: transparent;
+    color: var(--mu);
+    font: 500 12px/16px var(--sans);
+    text-decoration: none;
+  }
+  .tab-ic {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 52px;
+    height: 30px;
+    border-radius: var(--r-pill);
+    transition: background-color 0.16s ease;
+  }
+  .tab-lbl {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tab[aria-current="page"],
+  .tab[data-active] {
+    color: var(--tx);
+  }
+  .tab[aria-current="page"] .tab-ic,
+  .tab[data-active] .tab-ic {
+    background: var(--s1);
+  }
+  .tab:active .tab-ic {
+    background: var(--s2);
+  }
+  .tab:focus-visible {
+    outline: none;
+  }
+  .tab:focus-visible .tab-ic {
+    outline: 2px solid var(--sig);
+    outline-offset: 2px;
+  }
+  .tab .count {
+    position: absolute;
+    top: 2px;
+    left: calc(50% + 6px);
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--r-pill);
+    background: var(--sig);
+    color: var(--onsig);
+    font: 600 11px/18px var(--sans);
+    text-align: center;
+    outline: 2px solid var(--g);
   }
   .topbar .screen {
     flex: 1 1 auto;
@@ -2035,21 +2187,89 @@ pre.snippet {
     white-space: nowrap;
   }
   .guides [data-slot="tabs-tab"] {
+    min-width: 44px;
     height: 44px;
     padding: 0 16px;
   }
-  .topbar .menu-btn {
-    width: 44px;
-    height: 44px;
-    border: 0;
-    border-radius: var(--r-pill);
-    background: transparent;
-    color: var(--tx);
-    display: inline-grid;
-    place-items: center;
-  }
   .main {
-    padding: 20px max(16px, env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    padding: 20px max(16px, env(safe-area-inset-right)) calc(var(--tabbar-h) + 40px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  }
+
+  /* Touch: 44px targets, 16px fields so iOS never zooms on focus. */
+  .btn,
+  .btn-sm,
+  .btn-lg {
+    height: 44px;
+    padding: 0 16px;
+    font-size: 14px;
+  }
+  .btn-icon {
+    width: 44px;
+    padding: 0;
+  }
+  .btn:active {
+    background: var(--s3);
+  }
+  .btn-inv:active {
+    opacity: 0.8;
+  }
+  .btn-ghost:active,
+  .btn-line:active,
+  .btn-danger:active {
+    background: var(--s2);
+  }
+  [data-slot="segmented-control"] {
+    padding: 2px;
+  }
+  [data-slot="segmented-control-item"],
+  [data-slot="segmented-control"].sm [data-slot="segmented-control-item"] {
+    height: 44px;
+    padding: 0 14px;
+    font-size: 14px;
+  }
+  .switch-row {
+    min-height: 44px;
+    font-size: 14px;
+  }
+  [data-slot="select-trigger"],
+  [data-slot="select-trigger"].sm {
+    height: 44px;
+    font-size: 14px;
+    padding: 0 14px 0 16px;
+  }
+  [data-slot="select-item"] {
+    min-height: 44px;
+    font-size: 15px;
+  }
+  [data-slot="collapsible-trigger"] {
+    height: 44px;
+    padding: 0 14px 0 16px;
+    font-size: 14px;
+  }
+  .nav a {
+    height: 44px;
+  }
+  input,
+  select,
+  textarea,
+  [data-slot="input"],
+  [data-slot="input"].mono,
+  [data-slot="password-input-control"],
+  [data-slot="number-input-control"],
+  [data-slot="textarea"],
+  textarea.input {
+    font-size: 16px;
+  }
+  [data-slot="input"],
+  [data-slot="password-input-control"],
+  [data-slot="number-input-control"] {
+    height: 44px;
+  }
+  [data-slot="password-input-toggle"] {
+    top: 0;
+    right: 0;
+    height: 44px;
+    padding: 0 16px;
   }
   .tbar h1 {
     position: absolute;
@@ -2109,10 +2329,20 @@ pre.snippet {
   }
   .m {
     grid-template-columns: minmax(0, 1fr) auto;
-    gap: 12px;
+    gap: 2px 12px;
+    padding-block: 10px;
   }
-  .m .bar {
+  .m .bar,
+  .m > span:nth-child(2):empty {
     display: none;
+  }
+  .m > .r {
+    grid-row: 1;
+    grid-column: 2;
+  }
+  .m > .mu {
+    grid-row: 2;
+    grid-column: 1;
   }
   .hide-phone {
     display: none !important;
@@ -2177,8 +2407,51 @@ pre.snippet {
     grid-template-columns: 72px minmax(0, 1fr);
   }
   [data-slot="toast-region"] {
-    right: 16px;
-    bottom: 16px;
+    left: max(16px, env(safe-area-inset-left));
+    right: max(16px, env(safe-area-inset-right));
+    bottom: calc(var(--tabbar-h) + 12px + env(safe-area-inset-bottom));
+    width: auto;
+  }
+}
+
+/* Phones: dialogs rise as inset sheets with thumb-sized actions. */
+@media (max-width: 640px) {
+  [data-slot="dialog-content"]:not(.more-sheet),
+  [data-slot="alert-dialog-content"],
+  .dlg-wide {
+    width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    max-width: none;
+    margin: auto auto calc(8px + env(safe-area-inset-bottom));
+    max-height: calc(100vh - 24px); /* taste-skill-ignore: fallback before dvh */
+    max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    padding: 20px 20px 16px;
+  }
+  .dlg-actions > .btn {
+    flex: 1 1 auto;
+  }
+  .dlg-actions .push {
+    margin-left: 0;
+  }
+}
+
+/* Coarse pointers at desktop widths keep the desktop look but get full-size hit areas. */
+@media (pointer: coarse) and (min-width: 769px) {
+  .btn,
+  [data-slot="segmented-control-item"],
+  [data-slot="select-trigger"],
+  [data-slot="collapsible-trigger"]:not(.disc) {
+    position: relative;
+  }
+  .btn::after,
+  [data-slot="segmented-control-item"]::after,
+  [data-slot="select-trigger"]::after,
+  [data-slot="collapsible-trigger"]:not(.disc)::after {
+    content: "";
+    position: absolute;
+    inset: -8px -2px;
+  }
+  .switch-row {
+    min-height: 44px;
   }
 }
 

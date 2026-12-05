@@ -189,6 +189,24 @@ describe("App", () => {
     expect(await screen.findByText("3.8 days")).toBeInTheDocument()
     await act(async () => {})
   })
+
+  test("the phone tab bar holds the four main screens and More holds the rest", async () => {
+    const user = userEvent.setup()
+    window.history.replaceState(null, "", "/usage")
+    render(<App />)
+    const bar = await screen.findByRole("navigation", { name: "Primary" })
+    expect(within(bar).getAllByRole("link").map((a) => a.textContent)).toEqual(["Overview", "Resets", expect.stringMatching(/^Accounts/), "Routes"])
+    const more = within(bar).getByRole("button", { name: "More" })
+    expect(more).toHaveAttribute("data-active")
+    await user.click(more)
+    const sheet = await screen.findByRole("dialog", { name: "More" })
+    expect(within(sheet).getByRole("link", { name: "Usage" })).toHaveAttribute("aria-current", "page")
+    expect(within(sheet).getByRole("radiogroup", { name: "Theme" })).toBeInTheDocument()
+    await user.click(within(sheet).getByRole("link", { name: "Access" }))
+    expect(window.location.pathname).toBe("/access")
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "More" })).toBeNull())
+    await act(async () => {})
+  })
 })
 
 describe("Rename account", () => {

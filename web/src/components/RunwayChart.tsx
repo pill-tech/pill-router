@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState, type PointerEvent } from "react"
 import type { ForecastPoint } from "../api/types"
 import { clock, weekday } from "../lib/format"
 
@@ -43,6 +43,7 @@ export function RunwayChart({
   now: number
 }) {
   const [ref, measured] = useWidth<HTMLElement>(900)
+  const [scrubT, setScrubT] = useState<number | null>(null)
   const W = Math.max(300, measured)
   const narrow = W < 560
   const H = narrow ? 210 : 260
@@ -108,9 +109,36 @@ export function RunwayChart({
   const anchor = (px: number) => (px > W - edge ? "end" : "start")
   const off = (px: number) => (px > W - edge ? -6 : 6)
 
+  const scrubAt = (e: PointerEvent<SVGSVGElement>) => {
+    const box = e.currentTarget.getBoundingClientRect()
+    if (!box.width || active.length === 0) return
+    const px = ((e.clientX - box.left) / box.width) * W
+    const t = t0 + ((Math.max(M.l, Math.min(W - M.r, px)) - M.l) / IW) * (t1 - t0)
+    let best = active[0]!
+    for (const p of active) if (Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p
+    setScrubT(best[0])
+  }
+  const scrub = scrubT === null ? undefined : active.find(([t]) => t === scrubT)
+  const scrubX = scrub ? x(scrub[0]) : 0
+  const scrubLabel = scrub ? `${weekday(new Date(scrub[0]))} ${clock(new Date(scrub[0]))} · ${Math.round(scrub[1])}%` : ""
+
   return (
     <figure className="chart" style={{ margin: 0 }} ref={ref}>
-      <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} role="img" aria-label={title}>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        width={W}
+        height={H}
+        role="img"
+        aria-label={title}
+        onPointerDown={scrubAt}
+        onPointerMove={(e) => {
+          if (e.pointerType === "mouse" || e.buttons || scrubT !== null) scrubAt(e)
+        }}
+        onPointerLeave={(e) => {
+          if (e.pointerType === "mouse") setScrubT(null)
+        }}
+        onPointerCancel={() => setScrubT(null)}
+      >
         {[0, 25, 50, 75, 100].map((v) => (
           <g key={v}>
             {v > 0 ? <line className="grid" x1={M.l} x2={W - M.r} y1={y(v)} y2={y(v)} /> : null}
@@ -137,18 +165,31 @@ export function RunwayChart({
         {placed.map((m) => (
           <g key={`${m.t}-${m.label}`}>
             <line className="mark" x1={m.mx} x2={m.mx} y1={m.ly + 6} y2={y(0)} />
-            <text className="mark-lbl" x={m.mx + off(m.mx)} y={m.ly} textAnchor={anchor(m.mx)}>
-              {m.label}
-            </text>
+            {scrub ? null : (
+              <text className="mark-lbl" x={m.mx + off(m.mx)} y={m.ly} textAnchor={anchor(m.mx)}>
+                {m.label}
+              </text>
+            )}
           </g>
         ))}
         {dry && dryX !== null ? (
           <g>
             <line className="ghost" x1={dryX} x2={dryX} y1={dryLabelRow + 6} y2={y(0)} />
-            <text className="mark-lbl" x={dryX + off(dryX)} y={dryLabelRow} textAnchor={anchor(dryX)}>
-              {dryLabel}
-            </text>
+            {scrub ? null : (
+              <text className="mark-lbl" x={dryX + off(dryX)} y={dryLabelRow} textAnchor={anchor(dryX)}>
+                {dryLabel}
+              </text>
+            )}
             <circle className="dry" cx={dryX} cy={y(0)} r={4} />
+          </g>
+        ) : null}
+        {scrub ? (
+          <g className="scrub">
+            <line x1={scrubX} x2={scrubX} y1={18} y2={y(0)} />
+            <circle cx={scrubX} cy={y(scrub[1])} r={4} />
+            <text className="mark-lbl" x={scrubX + off(scrubX)} y={12} textAnchor={anchor(scrubX)}>
+              {scrubLabel}
+            </text>
           </g>
         ) : null}
       </svg>

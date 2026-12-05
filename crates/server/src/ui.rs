@@ -13,23 +13,49 @@ struct Dist;
 
 const FALLBACK_HTML: &str = include_str!("fallback.html");
 
-fn respond(path: &str, bytes: std::borrow::Cow<'static, [u8]>) -> Response {
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let cache = if path.starts_with("assets/") {
+fn content_type(path: &str) -> std::borrow::Cow<'static, str> {
+    match path.rsplit('.').next() {
+        Some("webmanifest") => "application/manifest+json; charset=utf-8".into(),
+        Some("js" | "mjs") => "application/javascript; charset=utf-8".into(),
+        Some("html") => "text/html; charset=utf-8".into(),
+        Some("css") => "text/css; charset=utf-8".into(),
+        Some("svg") => "image/svg+xml".into(),
+        _ => mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_owned()
+            .into(),
+    }
+}
+
+fn cache_control(path: &str) -> &'static str {
+    if path == "sw.js" {
+        // Browsers must always see the newest worker, or an update can never land.
+        "no-cache, no-store, must-revalidate"
+    } else if path.starts_with("assets/") || path.starts_with("fonts/") {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
-    };
+    }
+}
+
+fn respond(path: &str, bytes: std::borrow::Cow<'static, [u8]>) -> Response {
     let mut r = Response::new(Body::from(bytes.into_owned()));
-    if let Ok(v) = HeaderValue::from_str(mime.as_ref()) {
+    if let Ok(v) = HeaderValue::from_str(&content_type(path)) {
         r.headers_mut().insert(header::CONTENT_TYPE, v);
     }
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control(path)),
+    );
     r.headers_mut().insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
+    if path == "sw.js" {
+        r.headers_mut()
+            .insert("service-worker-allowed", HeaderValue::from_static("/"));
+    }
     r
 }
 
@@ -65,5 +91,100 @@ pub async fn static_handler(uri: Uri) -> Response {
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             r
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header<'a>(r: &'a Response, name: &str) -> Option<&'a str> {
+        r.headers().get(name).and_then(|v| v.to_str().ok())
+    }
+
+    fn served(path: &str) -> Response {
+        respond(path, std::borrow::Cow::Borrowed(b"x"))
+    }
+
+    #[test]
+    fn manifest_is_served_as_a_web_manifest() {
+        let r = served("manifest.webmanifest");
+        assert_eq!(
+            header(&r, "content-type"),
+            Some("application/manifest+json; charset=utf-8")
+        );
+        assert_eq!(header(&r, "cache-control"), Some("no-cache"));
+        assert_eq!(header(&r, "service-worker-allowed"), None);
+    }
+
+    #[test]
+    fn service_worker_is_never_cached_and_may_control_the_whole_origin() {
+        let r = served("sw.js");
+        assert_eq!(
+            header(&r, "content-type"),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            header(&r, "cache-control"),
+            Some("no-cache, no-store, must-revalidate")
+        );
+        assert_eq!(header(&r, "service-worker-allowed"), Some("/"));
+        assert_eq!(header(&r, "x-content-type-options"), Some("nosniff"));
+    }
+
+    #[test]
+    fn hashed_assets_and_fonts_are_immutable() {
+        for (path, mime) in [
+            (
+                "assets/index-abc123.js",
+                "application/javascript; charset=utf-8",
+            ),
+            ("assets/index-abc123.css", "text/css; charset=utf-8"),
+            ("fonts/InstrumentSans-latin.woff2", "font/woff2"),
+        ] {
+            let r = served(path);
+            assert_eq!(header(&r, "content-type"), Some(mime), "{path}");
+            assert_eq!(
+                header(&r, "cache-control"),
+                Some("public, max-age=31536000, immutable"),
+                "{path}"
+            );
+            assert_eq!(header(&r, "service-worker-allowed"), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn icons_and_the_shell_revalidate() {
+        for (path, mime) in [
+            ("index.html", "text/html; charset=utf-8"),
+            ("icon-512.png", "image/png"),
+            ("favicon.svg", "image/svg+xml"),
+        ] {
+            let r = served(path);
+            assert_eq!(header(&r, "content-type"), Some(mime), "{path}");
+            assert_eq!(header(&r, "cache-control"), Some("no-cache"), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_routes_fall_back_to_the_html_shell() {
+        for route in ["/", "/resets", "/accounts", "/access"] {
+            let r = static_handler(route.parse().unwrap()).await;
+            assert_eq!(r.status(), StatusCode::OK, "{route}");
+            assert_eq!(
+                header(&r, "content-type"),
+                Some("text/html; charset=utf-8"),
+                "{route}"
+            );
+            assert_eq!(header(&r, "cache-control"), Some("no-cache"), "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_files_404_and_traversal_is_refused() {
+        let r = static_handler("/assets/missing-0000.js".parse().unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = static_handler("/../secret".parse().unwrap()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 }

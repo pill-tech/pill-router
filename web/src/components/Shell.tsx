@@ -1,9 +1,10 @@
 import { Suspense, lazy, useState, type ReactNode } from "react"
-import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@ui-sdk/react/dialog"
+import { Drawer, DrawerBackdrop, DrawerContent, DrawerTitle, DrawerTrigger } from "@ui-sdk/react/drawer"
 import { isDemo, post } from "../api/client"
 import type { Account } from "../api/types"
 import { plural } from "../lib/format"
 import { useResource } from "../lib/resource"
+import { pwa, usePwa } from "../lib/pwa"
 import { Link, usePath } from "../lib/router"
 import type { Theme } from "../lib/theme"
 import { Brand } from "./Brand"
@@ -36,23 +37,30 @@ const SETUP: NavItem[] = [
   { to: "/access", label: "Access", icon: "access", view: () => <Access /> },
 ]
 const ALL = [...PRIMARY, ...SETUP]
+// The phone tab bar keeps the four screens people check most within thumb reach; the rest sit under More.
+const TABS = ["/", "/resets", "/accounts", "/routes"].map((to) => ALL.find((n) => n.to === to)!)
+const MORE = ALL.filter((n) => !TABS.includes(n))
 
 function current(path: string): NavItem {
   const clean = path.replace(/\/+$/, "") || "/"
   return ALL.find((n) => n.to === clean) ?? PRIMARY[0]!
 }
 
-function NavList({ path, attention, onNavigate }: { path: string; attention: number; onNavigate?: () => void }) {
+function AttentionCount({ n }: { n: number }) {
+  return n > 0 ? (
+    <span className="count" aria-label={`${plural(n, "account")} need attention`}>
+      {n}
+    </span>
+  ) : null
+}
+
+function NavList({ path, attention }: { path: string; attention: number }) {
   const active = current(path).to
   const item = (n: NavItem) => (
-    <Link key={n.to} to={n.to} aria-current={active === n.to ? "page" : undefined} onClick={onNavigate}>
+    <Link key={n.to} to={n.to} aria-current={active === n.to ? "page" : undefined}>
       <Icon name={n.icon} />
       {n.label}
-      {n.to === "/accounts" && attention > 0 ? (
-        <span className="count" aria-label={`${plural(attention, "account")} need attention`}>
-          {attention}
-        </span>
-      ) : null}
+      {n.to === "/accounts" ? <AttentionCount n={attention} /> : null}
     </Link>
   )
   return (
@@ -115,6 +123,85 @@ function Foot({
   )
 }
 
+function PwaStatus() {
+  const { offline, updateReady } = usePwa()
+  return (
+    <div className="pwa-status" role="status">
+      {offline ? (
+        <span className="tag tag-line">
+          <span className="dot" />
+          Offline
+        </span>
+      ) : null}
+      {updateReady ? (
+        <span className="update">
+          Update ready
+          <Button className="btn btn-sm btn-inv" onClick={() => pwa().applyUpdate()}>
+            Reload
+          </Button>
+        </span>
+      ) : null}
+    </div>
+  )
+}
+
+function TabBar({
+  path,
+  attention,
+  theme,
+  setTheme,
+  accounts,
+  passwordMode,
+  onSignedOut,
+}: {
+  path: string
+  attention: number
+  theme: Theme
+  setTheme: (t: Theme) => void
+  accounts: Account[] | undefined
+  passwordMode: boolean
+  onSignedOut: (why?: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const active = current(path).to
+  const inMore = MORE.some((n) => n.to === active)
+  return (
+    <nav className="tabbar" aria-label="Primary">
+      {TABS.map((n) => (
+        <Link key={n.to} to={n.to} className="tab" aria-current={active === n.to ? "page" : undefined}>
+          <span className="tab-ic">
+            <Icon name={n.icon} />
+          </span>
+          <span className="tab-lbl">{n.label}</span>
+          {n.to === "/accounts" ? <AttentionCount n={attention} /> : null}
+        </Link>
+      ))}
+      <Drawer side="bottom" open={open} onOpenChange={setOpen}>
+        <DrawerTrigger className="tab" data-active={inMore ? "" : undefined}>
+          <span className="tab-ic">
+            <Icon name="more" />
+          </span>
+          <span className="tab-lbl">More</span>
+        </DrawerTrigger>
+        <DrawerBackdrop className="more-backdrop" />
+        <DrawerContent className="more-sheet">
+          <div className="grip" aria-hidden="true" />
+          <DrawerTitle className="sr-only">More</DrawerTitle>
+          <nav className="nav" aria-label="More">
+            {MORE.map((n) => (
+              <Link key={n.to} to={n.to} aria-current={active === n.to ? "page" : undefined} onClick={() => setOpen(false)}>
+                <Icon name={n.icon} />
+                {n.label}
+              </Link>
+            ))}
+          </nav>
+          <Foot theme={theme} setTheme={setTheme} accounts={accounts} passwordMode={passwordMode} onSignedOut={onSignedOut} />
+        </DrawerContent>
+      </Drawer>
+    </nav>
+  )
+}
+
 export function Shell({
   theme,
   setTheme,
@@ -131,7 +218,6 @@ export function Shell({
   const accounts = useResource<{ accounts: Account[] }>("/api/accounts")
   const list = accounts.data?.accounts
   const attention = list?.filter((a) => a.enabled && (a.needs_signin || a.validation_required)).length ?? 0
-  const [menuOpen, setMenuOpen] = useState(false)
 
   return (
     <div className="shell">
@@ -141,6 +227,7 @@ export function Shell({
       <aside className="side" aria-label="Sidebar">
         <Brand theme={theme} />
         <NavList path={path} attention={attention} />
+        <PwaStatus />
         <Foot theme={theme} setTheme={setTheme} accounts={list} passwordMode={passwordMode} onSignedOut={onSignedOut} />
       </aside>
 
@@ -149,23 +236,7 @@ export function Shell({
         <span className="screen" aria-hidden="true">
           {page.label}
         </span>
-        <Dialog open={menuOpen} onOpenChange={setMenuOpen}>
-          <DialogTrigger className="menu-btn" aria-label="Menu">
-            <Icon name="menu" />
-          </DialogTrigger>
-          <DialogBackdrop />
-          <DialogContent className="navsheet">
-            <div className="sheet-top">
-              <DialogTitle className="sr-only">Menu</DialogTitle>
-              <Brand theme={theme} />
-              <DialogClose className="btn btn-icon btn-ghost" aria-label="Close menu" style={{ marginLeft: "auto" }}>
-                <Icon name="close" />
-              </DialogClose>
-            </div>
-            <NavList path={path} attention={attention} onNavigate={() => setMenuOpen(false)} />
-            <Foot theme={theme} setTheme={setTheme} accounts={list} passwordMode={passwordMode} onSignedOut={onSignedOut} />
-          </DialogContent>
-        </Dialog>
+        <PwaStatus />
       </header>
 
       <main className="main" id="main" tabIndex={-1}>
@@ -173,6 +244,16 @@ export function Shell({
           <Suspense fallback={<Loading label={`Loading ${page.label}`} />}>{page.view()}</Suspense>
         </div>
       </main>
+
+      <TabBar
+        path={path}
+        attention={attention}
+        theme={theme}
+        setTheme={setTheme}
+        accounts={list}
+        passwordMode={passwordMode}
+        onSignedOut={onSignedOut}
+      />
     </div>
   )
 }
