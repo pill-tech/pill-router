@@ -258,4 +258,16 @@ describe("service worker caching rules", () => {
     await Promise.all(h.waits)
     expect(await (await answer(h.fetchEvent("/icon-192.png"))).text()).toBe("fresh 1")
   })
+
+  test("a failed cache write does not break an online navigation", async () => {
+    const h = harness(async () => html("online shell"))
+    const shell = await h.scope.caches.open(SHELL)
+    shell.put = async () => {
+      throw new Error("quota exceeded")
+    }
+    const res = await answer(h.fetchEvent("/overview", { mode: "navigate" }))
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe("online shell")
+    await Promise.all(h.waits)
+  })
 })

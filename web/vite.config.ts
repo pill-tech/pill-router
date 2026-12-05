@@ -43,15 +43,24 @@ function serviceWorkerManifest(): Plugin {
       // Public files keep their names across builds, so their bytes go into the hash too:
       // a new icon, logo, font or manifest must still ship a new worker.
       if (!publicDir) this.error("the public directory is needed to version the service worker")
+      let hashedPublic = 0
       for (const path of [...PUBLIC_PRECACHE].sort()) {
-        const bytes = await this.fs.readFile(`${publicDir}${path}`).catch(() => null)
-        if (bytes) parts.push(enc.encode(path), bytes)
+        const bytes = await this.fs.readFile(`${publicDir}${path}`).catch((err: unknown) => {
+          const code = (err as { code?: unknown } | null)?.code
+          if (code === "ENOENT") return null
+          throw err
+        })
+        if (bytes) {
+          hashedPublic++
+          parts.push(enc.encode(path), bytes)
+        }
       }
+      if (hashedPublic === 0) this.error("no public precache files were read for service worker versioning")
       const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
       parts.reduce((at, p) => (all.set(p, at), at + p.length), 0)
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", all))
       const version = [...digest.slice(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join("")
-      sw.code = sw.code.replaceAll("__SW_VERSION__", version).replaceAll("__SW_PRECACHE__", JSON.stringify(precache))
+      sw.code = sw.code.replaceAll("__SW_VERSION__", () => version).replaceAll("__SW_PRECACHE__", () => JSON.stringify(precache))
       if (/^\s*import[\s{*"']/m.test(sw.code) || /\bimport\s*\(/.test(sw.code)) this.error("the service worker must build to a single classic script")
     },
   }

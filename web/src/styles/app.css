@@ -1414,7 +1414,7 @@ textarea.input {
   stroke-width: 2;
 }
 .chart svg {
-  touch-action: pan-y;
+  touch-action: pan-y pinch-zoom;
   -webkit-user-select: none;
   user-select: none;
 }
@@ -2107,6 +2107,9 @@ pre.snippet {
     display: none;
   }
 
+  .shell:has(input:focus, textarea:focus) .tabbar {
+    display: none;
+  }
   .tabbar {
     position: fixed;
     inset: auto 0 0;

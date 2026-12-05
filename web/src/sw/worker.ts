@@ -65,12 +65,15 @@ export function registerWorker(scope: WorkerScope, cfg: WorkerConfig) {
   })
 
   async function cacheFirst(req: Request): Promise<Response> {
-    const hit = await scope.caches.match(req, { ignoreVary: true })
+    const hit = await scope.caches.match(req, { ignoreVary: true }).catch(() => undefined)
     if (hit) return hit
     const res = await scope.fetch(req)
     if (keep(res)) {
       const copy = res.clone()
-      void scope.caches.open(runtime).then((c) => c.put(req, copy))
+      void scope.caches
+        .open(runtime)
+        .then((c) => c.put(req, copy))
+        .catch(() => undefined)
     }
     return res
   }
@@ -78,16 +81,27 @@ export function registerWorker(scope: WorkerScope, cfg: WorkerConfig) {
   const isShell = (res: Response) => keep(res) && res.status === 200 && (res.headers.get("content-type") ?? "").includes("text/html")
 
   async function cachedShell(): Promise<Response | undefined> {
-    return (await scope.caches.open(shell)).match(shellUrl)
+    return scope.caches
+      .open(shell)
+      .then((c) => c.match(shellUrl))
+      .catch(() => undefined)
   }
 
   async function networkFirstShell(req: Request, e: WaitEvent): Promise<Response> {
-    const net = scope.fetch(req).then(async (res) => {
-      if (isShell(res)) await (await scope.caches.open(shell)).put(shellUrl, res.clone())
+    let save: Promise<void> | undefined
+    const net = scope.fetch(req).then((res) => {
+      if (isShell(res)) {
+        const copy = res.clone()
+        save = scope.caches
+          .open(shell)
+          .then((c) => c.put(shellUrl, copy))
+          .catch(() => undefined)
+      }
       return res
     })
-    // Keep the shell refresh alive even when a cached copy answers first.
-    e.waitUntil(net.catch(() => undefined))
+    // Keep the shell refresh alive even when a cached copy answers first,
+    // without letting a failed cache write turn an online navigation into an error.
+    e.waitUntil(net.then(() => save).catch(() => undefined))
     let timer: ReturnType<typeof setTimeout> | undefined
     const slow = new Promise<"timeout">((resolve) => {
       timer = setTimeout(() => resolve("timeout"), navTimeoutMs)
@@ -113,12 +127,12 @@ export function registerWorker(scope: WorkerScope, cfg: WorkerConfig) {
 
   async function staleWhileRevalidate(req: Request, e: WaitEvent): Promise<Response> {
     // Icons, logos and the manifest live in the shell cache; revalidating overwrites that same copy.
-    const cache = await scope.caches.open(shell)
-    const cached = await cache.match(req, { ignoreVary: true })
+    const cache = await scope.caches.open(shell).catch(() => undefined)
+    const cached = await cache?.match(req, { ignoreVary: true }).catch(() => undefined)
     const fresh = scope
       .fetch(req)
       .then(async (res) => {
-        if (keep(res)) await cache.put(req, res.clone())
+        if (keep(res) && cache) await cache.put(req, res.clone()).catch(() => undefined)
         return res
       })
       .catch(() => undefined)
