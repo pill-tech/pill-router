@@ -586,9 +586,6 @@ fn default_retry_statuses() -> Vec<u16> {
     vec![408, 429, 500, 502, 503, 504, 529]
 }
 
-/// Validate an id that is used as a filesystem path component (account homes)
-/// or a stable key: `^[a-z0-9][a-z0-9_-]{0,63}$`. Lowercase-only so ids can
-/// never collide on case-insensitive filesystems.
 /// `pollers.antigravity_quota_base_url` (blank = unset): the account's
 /// OAuth token is sent there, so it must be `https://`, or `http://` to a
 /// loopback host only (local mocks), with no query string or fragment.
@@ -623,6 +620,9 @@ fn validate_quota_base_url(raw: &str) -> CoreResult<()> {
     Ok(())
 }
 
+/// Validate an id that is used as a filesystem path component (account homes)
+/// or a stable key: `^[a-z0-9][a-z0-9_-]{0,63}$`. Lowercase-only so ids can
+/// never collide on case-insensitive filesystems.
 pub fn validate_resource_id(kind: &str, id: &str) -> CoreResult<()> {
     let b = id.as_bytes();
     let ok = !b.is_empty()
