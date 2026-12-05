@@ -2,8 +2,10 @@ import { act, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { App } from "../App"
-import { Accounts } from "../views/Accounts"
-import { Resets } from "../views/Resets"
+import { demoFetch } from "../api/demo"
+import type { Account, Provider, Recommendation } from "../api/types"
+import { Accounts, criticalBadge } from "../views/Accounts"
+import { Resets, plannedAt } from "../views/Resets"
 import { openGroups, reply, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 let calls: Call[]
@@ -219,5 +221,112 @@ describe("Rename account", () => {
     expect(call.headers["X-Pill-Router-CSRF"]).toBe("1")
     expect(await screen.findByText("Work Claude")).toBeInTheDocument()
     expect(screen.queryByText("Claude Max #2")).toBeNull()
+  })
+})
+
+describe("Accounts edge cases", () => {
+  async function demoAccounts(): Promise<Account[]> {
+    return structuredClone((await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")).accounts)
+  }
+
+  test("a failed usage request says usage is unavailable, not that there were none", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo({ "GET /api/usage": reply(500, { error: { type: "internal", message: "boom" } }) })
+    render(<Accounts />)
+    await user.click(await screen.findByRole("button", { name: /^Claude Code/ }))
+    const acct = await screen.findByRole("button", { name: /^Claude Max #1/ })
+    await user.click(acct)
+    const panel = document.getElementById(acct.getAttribute("aria-controls")!)!
+    expect(await within(panel).findByText("Usage unavailable")).toBeInTheDocument()
+    expect(within(panel).queryByText("No requests")).toBeNull()
+  })
+
+  test("accounts without a label are named by id in every control", async () => {
+    const list = await demoAccounts()
+    const target = list.find((a) => a.id === "cc-max-1")!
+    target.label = ""
+    calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: list } })
+    render(<Accounts />)
+    await openGroups()
+    for (const name of ["Check cc-max-1", "Rename cc-max-1", "Remove cc-max-1"]) {
+      expect(await screen.findByRole("button", { name })).toBeInTheDocument()
+    }
+    expect(screen.getByRole("switch", { name: "Enable cc-max-1" })).toBeInTheDocument()
+    expect(screen.getByRole("switch", { name: "HTTP OAuth for cc-max-1" })).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Check " })).toBeNull()
+  })
+
+  test("a collapsed provider flags accounts that need a sign-in or verification", async () => {
+    const list = await demoAccounts()
+    for (const a of list) {
+      a.needs_signin = false
+      a.validation_required = false
+    }
+    const codex = list.filter((a) => a.provider === "codex")
+    codex[0]!.needs_signin = true
+    const ag = list.find((a) => a.provider === "antigravity")!
+    ag.validation_required = true
+    calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: list } })
+    render(<Accounts />)
+    const codexGroup = await screen.findByRole("button", { name: /^Codex/ })
+    expect(codexGroup).toHaveAttribute("aria-expanded", "false")
+    expect(within(codexGroup).getByText("1 needs sign-in")).toHaveClass("tag-crit")
+    const agGroup = screen.getByRole("button", { name: /^Antigravity/ })
+    expect(agGroup).toHaveAttribute("aria-expanded", "false")
+    expect(within(agGroup).getByText("1 to verify")).toHaveClass("tag-crit")
+    const muse = screen.getByRole("button", { name: /^Muse/ })
+    expect(within(muse).queryByText(/sign-in|verify|need action/)).toBeNull()
+    // Every group still starts collapsed.
+    for (const h of screen.getAllByRole("heading", { level: 3 })) {
+      expect(within(h).getByRole("button")).toHaveAttribute("aria-expanded", "false")
+    }
+  })
+
+  test("accounts of a provider the portal does not know yet are still listed", async () => {
+    const list = await demoAccounts()
+    const extra = { ...list[0], id: "zeta-1", label: "Zeta #1", provider: "zeta" as Provider, grants: [], buckets: [] }
+    calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: [...list, extra] } })
+    render(<Accounts />)
+    const groups = await screen.findAllByRole("heading", { level: 3 })
+    expect(groups[groups.length - 1]).toHaveTextContent(/^zeta/)
+    await openGroups()
+    expect(await screen.findByText("Zeta #1")).toBeInTheDocument()
+  })
+
+  test("criticalBadge ignores disabled accounts and summarises mixes", () => {
+    const base = { enabled: true, needs_signin: false, validation_required: false } as Account
+    expect(criticalBadge([base])).toBeNull()
+    expect(criticalBadge([{ ...base, needs_signin: true }, { ...base, needs_signin: true }])).toBe("2 need sign-in")
+    expect(criticalBadge([{ ...base, needs_signin: true }, { ...base, validation_required: true }])).toBe("2 need action")
+    expect(criticalBadge([{ ...base, needs_signin: true, enabled: false }])).toBeNull()
+  })
+})
+
+describe("Reset plan agreement", () => {
+  const rec = (over: Partial<Recommendation>): Recommendation =>
+    ({
+      grant_id: "g",
+      account_id: "a",
+      provider: "claude_code",
+      label: "Reset",
+      action: { type: "schedule_at", at: "2030-01-01T00:00:00Z" },
+      effective_mode: "auto",
+      scheduled_at: "2030-01-01T00:00:00Z",
+      expires_at: null,
+      hours_gained: 0,
+      api_usd_saved: 0,
+      forfeited_refill_usd: 0,
+      net_value_usd: 0,
+      trigger: "none",
+      reason: "",
+      ...over,
+    }) as Recommendation
+
+  test("the plan's own mode wins over the grant's", () => {
+    expect(plannedAt(rec({}), "hold")).toBe("2030-01-01T00:00:00Z")
+    expect(plannedAt(rec({ effective_mode: "hold" }), "auto")).toBeNull()
+    expect(plannedAt(rec({ action: { type: "hold" } as Recommendation["action"] }))).toBeNull()
+    expect(plannedAt(rec({ scheduled_at: null, action: { type: "spend_now" } as Recommendation["action"] }))).toBeNull()
+    expect(plannedAt(undefined, "auto")).toBeNull()
   })
 })

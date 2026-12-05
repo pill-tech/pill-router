@@ -1588,14 +1588,14 @@ textarea.input {
   background: transparent;
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 [data-slot="collapsible-trigger"].disc:hover {
   background: transparent;
 }
 .disc > svg.ic {
-  margin-top: 2px;
+  margin-block-start: 2px;
   color: var(--mu);
 }
 .disc:hover > svg.ic,
@@ -1615,7 +1615,8 @@ textarea.input {
   padding: 14px 0;
 }
 .pgroup-h .disc > svg.ic {
-  margin: 0 -2px 0 0;
+  margin: 0;
+  margin-inline-end: -2px;
 }
 .pgroup-h .mu,
 .pgroup-h .figs {
@@ -1626,7 +1627,7 @@ textarea.input {
   display: flex;
   flex-wrap: wrap;
   gap: 2px 14px;
-  margin-left: auto;
+  margin-inline-start: auto;
   color: var(--mu);
 }
 .pgroup-h .figs b {
@@ -1634,7 +1635,8 @@ textarea.input {
   font-weight: 600;
 }
 .pgroup > .rows {
-  margin: 0 0 16px var(--disc-in);
+  margin-block: 0 16px;
+  margin-inline: var(--disc-in) 0;
 }
 .pgroup > .rows:last-child {
   border-bottom: 0;
@@ -1657,18 +1659,19 @@ textarea.input {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
   gap: 4px 40px;
-  padding: 0 0 16px var(--disc-in);
+  padding-block: 0 16px;
+  padding-inline: var(--disc-in) 0;
 }
 .use-q .lrow:first-child {
   border-top: 0;
-  padding-top: 2px;
+  padding-block-start: 2px;
 }
 .use-kv {
   display: grid;
   align-content: start;
   gap: 10px;
   margin: 0;
-  padding-top: 2px;
+  padding-block-start: 2px;
   font-size: 13px;
 }
 .use-kv > div {
@@ -1688,7 +1691,7 @@ textarea.input {
   display: block;
 }
 .use-kv .ln + .ln {
-  margin-top: 2px;
+  margin-block-start: 2px;
 }
 
 .code {
@@ -2164,8 +2167,8 @@ pre.snippet {
   }
   .pgroup-h .figs {
     flex-basis: 100%;
-    margin-left: 0;
-    padding-left: var(--disc-in);
+    margin-inline-start: 0;
+    padding-inline-start: var(--disc-in);
   }
   .use {
     grid-template-columns: minmax(0, 1fr);

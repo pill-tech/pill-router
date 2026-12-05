@@ -43,9 +43,22 @@ function scheduledAt(r: Recommendation | undefined): string | null {
   return r?.scheduled_at ?? (r?.action.type === "schedule_at" ? r.action.at : null)
 }
 
+/**
+ * When a recommendation will spend its reset, or null when it is not
+ * planned (no time, or on hold). The chart marks and the group summary both
+ * use this, so they never disagree. The plan's own mode wins over the
+ * grant's (`fallbackMode`), which only applies without one.
+ */
+export function plannedAt(r: Recommendation | undefined, fallbackMode?: EffectiveConsume): string | null {
+  const at = scheduledAt(r)
+  if (!at || !r) return null
+  const mode = r.effective_mode ?? fallbackMode
+  return mode === "hold" || r.action.type === "hold" ? null : at
+}
+
 /** `3 resets · 1 scheduled`, or `· 2 ready` when none is scheduled. */
 export function resetSummary(rows: GrantRow[]): string {
-  const scheduled = rows.filter((r) => scheduledAt(r.rec) && r.grant.effective_mode !== "hold" && r.rec?.action.type !== "hold").length
+  const scheduled = rows.filter((r) => plannedAt(r.rec, r.grant.effective_mode)).length
   const ready = rows.filter((r) => r.grant.usable_now).length
   const tail = scheduled ? `${scheduled} scheduled` : ready ? `${ready} ready` : null
   return [plural(rows.length, "reset"), tail].filter(Boolean).join(" · ")
@@ -224,8 +237,11 @@ export function Resets() {
     })
   const marks = leadProvider
     ? recs
-        .filter((r) => r.provider === leadProvider && r.scheduled_at && r.effective_mode !== "hold" && r.action.type !== "hold")
-        .map((r) => ({ t: r.scheduled_at!, label: `Reset · ${accountName(r.account_id, accts)}` }))
+        .filter((r) => r.provider === leadProvider)
+        .flatMap((r) => {
+          const t = plannedAt(r)
+          return t ? [{ t, label: `Reset · ${accountName(r.account_id, accts)}` }] : []
+        })
     : []
   const shown = scenario === "without" ? [] : marks
   const grantProviders = PROVIDERS.filter((p) => accts.some((a) => a.provider === p && a.grants.length > 0))
