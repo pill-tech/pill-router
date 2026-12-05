@@ -461,8 +461,12 @@ fn read_json(path: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Codex `auth.json`. `id_token` is never written as `null`: an existing
-/// non-null one for the same refresh token is kept, otherwise it is omitted.
+/// Codex `auth.json`. Codex needs `id_token` to be a JWT whose payload
+/// decodes to claims and `refresh_token` to be a string, so neither is ever
+/// written as `null` or left out: the credential's `id_token` wins, then an
+/// existing one written for the same refresh token, then an unsigned token
+/// carrying the access token's claims ([`synthetic_id_token`]). A missing
+/// refresh token is written as `""`.
 fn codex_auth_json(path: &Path, cred: &OAuthCredential) -> Value {
     let existing = read_json(path);
     let old = existing.get("tokens");
@@ -471,25 +475,26 @@ fn codex_auth_json(path: &Path, cred: &OAuthCredential) -> Value {
             .and_then(Value::as_str)
             == Some(r.expose())
     });
-    let mut tokens = serde_json::Map::new();
     let id_token = cred
         .id_token
         .as_ref()
-        .map(|s| json!(s.expose()))
+        .map(|s| s.expose().to_string())
+        .filter(|s| !s.is_empty())
         .or_else(|| {
             same_refresh
                 .then(|| old.and_then(|t| t.get("id_token")))
                 .flatten()
-                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-                .cloned()
-        });
-    if let Some(id) = id_token {
-        tokens.insert("id_token".into(), id);
-    }
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| synthetic_id_token(cred.access_token.expose()));
+    let mut tokens = serde_json::Map::new();
+    tokens.insert("id_token".into(), json!(id_token));
     tokens.insert("access_token".into(), json!(cred.access_token.expose()));
     tokens.insert(
         "refresh_token".into(),
-        json!(cred.refresh_token.as_ref().map(|s| s.expose())),
+        json!(cred.refresh_token.as_ref().map_or("", |s| s.expose())),
     );
     tokens.insert("account_id".into(), json!(cred.account_ref));
     json!({
@@ -497,6 +502,35 @@ fn codex_auth_json(path: &Path, cred: &OAuthCredential) -> Value {
         "tokens": tokens,
         "last_refresh": chrono::Utc::now(),
     })
+}
+
+/// An unsigned (`alg: none`) JWT for Codex's `id_token` when the provider
+/// returned none. Its payload is the access token's JWT claims when the access
+/// token is a JWT with a JSON object payload (email, account and plan claims
+/// carry over), else `{}`. Codex only decodes the payload; it never verifies
+/// the signature.
+fn synthetic_id_token(access_token: &str) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let claims = {
+        let mut parts = access_token.split('.');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(_), Some(p), Some(_), None) => b64
+                .decode(p.trim_end_matches('='))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(Value::is_object),
+            _ => None,
+        }
+    }
+    .unwrap_or_else(|| json!({}));
+    let header = json!({"alg": "none", "typ": "JWT"});
+    format!(
+        "{}.{}.{}",
+        b64.encode(header.to_string()),
+        b64.encode(claims.to_string()),
+        b64.encode("unsigned")
+    )
 }
 
 /// Google authorized-user JSON for Antigravity's ACP server.
@@ -1682,14 +1716,65 @@ mod tests {
         };
         materialize_credential(p, d.path(), &without).unwrap();
         assert_eq!(read(&path)["tokens"]["id_token"], "it");
-        // A new grant without one omits it.
+        // A new grant without one gets a synthetic one, never null.
         let other = OAuthCredential {
             refresh_token: Some("rt2".into()),
             ..without.clone()
         };
         materialize_credential(p, d.path(), &other).unwrap();
         let v = read(&path);
-        assert!(v["tokens"].get("id_token").is_none(), "{v}");
+        assert_eq!(jwt_claims(&v["tokens"]["id_token"]), json!({}), "{v}");
         assert_eq!(v["tokens"]["access_token"], "at2");
+    }
+
+    /// The decoded payload of a 3-part base64url JWT string (header and
+    /// payload must both be JSON).
+    fn jwt_claims(v: &Value) -> Value {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let t = v.as_str().expect("id_token is a string");
+        let parts: Vec<&str> = t.split('.').collect();
+        assert_eq!(parts.len(), 3, "{t}");
+        assert!(parts.iter().all(|p| !p.is_empty()), "{t}");
+        let header: Value = serde_json::from_slice(&b64.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "none");
+        serde_json::from_slice(&b64.decode(parts[1]).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn codex_auth_writes_string_tokens_when_the_grant_has_neither() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let d = tempfile::tempdir().unwrap();
+        let p = SubscriptionProvider::Codex;
+        let path = d.path().join(".codex/auth.json");
+        let bare = OAuthCredential {
+            access_token: "opaque-access".into(),
+            refresh_token: None,
+            id_token: None,
+            ..Default::default()
+        };
+        materialize_credential(p, d.path(), &bare).unwrap();
+        let v = read(&path);
+        assert_eq!(v["tokens"]["refresh_token"], "", "{v}");
+        assert_eq!(jwt_claims(&v["tokens"]["id_token"]), json!({}));
+
+        // A JWT access token's claims carry over into the synthetic id token.
+        let claims = json!({"email": "user@example.com", "sub": "user-1",
+            "https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}});
+        let access = format!(
+            "{}.{}.sig",
+            b64.encode(r#"{"alg":"RS256"}"#),
+            b64.encode(claims.to_string())
+        );
+        let jwt = OAuthCredential {
+            access_token: access.as_str().into(),
+            ..bare.clone()
+        };
+        materialize_credential(p, d.path(), &jwt).unwrap();
+        let v = read(&path);
+        assert_eq!(v["tokens"]["refresh_token"], "");
+        assert_eq!(jwt_claims(&v["tokens"]["id_token"]), claims);
+        assert_eq!(v["tokens"]["access_token"], access.as_str());
     }
 }

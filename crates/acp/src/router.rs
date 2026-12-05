@@ -100,26 +100,30 @@ fn config_option_values(opt: &Value) -> Vec<&str> {
 pub enum ModelSelect {
     /// The session already uses it: send nothing.
     AlreadySet,
-    /// `session/set_config_option` on the advertised model option.
+    /// `session/set_config_option` on the model option that offers it.
     ConfigOption { config_id: String },
-    /// Legacy `session/set_model` (no model option advertised).
+    /// `session/set_model`: no model option, or the model is not one of its
+    /// advertised values (aliases, unlisted model ids).
     SetModel,
 }
 
 /// Pick how to select `model` from a `session/new` result: through its
-/// `configOptions` model option when advertised, else `session/set_model`.
+/// `configOptions` model option only when that option offers `model` as a
+/// value, else `session/set_model`.
 pub fn model_select(session_new: &Value, model: &str) -> ModelSelect {
     let Some(opt) = config_option(session_new, "model") else {
-        return ModelSelect::SetModel;
-    };
-    let Some(config_id) = opt.get("id").and_then(Value::as_str) else {
         return ModelSelect::SetModel;
     };
     if opt.get("currentValue").and_then(Value::as_str) == Some(model) {
         return ModelSelect::AlreadySet;
     }
-    ModelSelect::ConfigOption {
-        config_id: config_id.to_string(),
+    match opt.get("id").and_then(Value::as_str) {
+        Some(config_id) if config_option_values(opt).contains(&model) => {
+            ModelSelect::ConfigOption {
+                config_id: config_id.to_string(),
+            }
+        }
+        _ => ModelSelect::SetModel,
     }
 }
 
@@ -1100,7 +1104,7 @@ impl AcpRouter {
                     Some(SESSION_NEW_TIMEOUT),
                 )
                 .await;
-            let (child_sid, created) = match created {
+            let (child_sid, mut created) = match created {
                 Ok(v) => match v.get("sessionId").and_then(Value::as_str) {
                     Some(s) => (s.to_string(), v.clone()),
                     None => {
@@ -1124,31 +1128,55 @@ impl AcpRouter {
             // Select the configured harness model; a harness that cannot
             // serve it fails over instead of silently using its default.
             if let Some(hm) = cfg.harness_model_for(&session.model, &account) {
-                let (method, params) = match model_select(&created, &hm) {
-                    ModelSelect::AlreadySet => (None, Value::Null),
-                    ModelSelect::ConfigOption { config_id } => (
-                        Some(methods::SESSION_SET_CONFIG_OPTION),
-                        json!({"sessionId": child_sid, "configId": config_id, "value": hm}),
-                    ),
-                    ModelSelect::SetModel => (
-                        Some(methods::SESSION_SET_MODEL),
+                let set_model = || {
+                    child.request(
+                        methods::SESSION_SET_MODEL,
                         json!({"sessionId": child_sid, "modelId": hm}),
-                    ),
+                        Some(SESSION_NEW_TIMEOUT),
+                    )
                 };
-                let set = match method {
-                    Some(m) => child
-                        .request(m, params, Some(SESSION_NEW_TIMEOUT))
-                        .await
-                        .map(drop),
-                    None => Ok(()),
+                let mut method = methods::SESSION_SET_MODEL;
+                let set = match model_select(&created, &hm) {
+                    ModelSelect::AlreadySet => Ok(()),
+                    ModelSelect::ConfigOption { config_id } => {
+                        let r = child
+                            .request(
+                                methods::SESSION_SET_CONFIG_OPTION,
+                                json!({"sessionId": child_sid, "configId": config_id, "value": hm}),
+                                Some(SESSION_NEW_TIMEOUT),
+                            )
+                            .await;
+                        match r {
+                            Ok(v) => {
+                                // Later selections read the options as they
+                                // stand after the model change.
+                                if let Some(opts) = v.get("configOptions").filter(|o| o.is_array())
+                                {
+                                    created["configOptions"] = opts.clone();
+                                }
+                                Ok(())
+                            }
+                            // The harness refused the option call itself:
+                            // try the legacy method once.
+                            Err(e)
+                                if !e.is_quota()
+                                    && (e.code == codes::INVALID_PARAMS
+                                        || e.code == codes::METHOD_NOT_FOUND) =>
+                            {
+                                set_model().await.map(drop)
+                            }
+                            Err(e) => {
+                                method = methods::SESSION_SET_CONFIG_OPTION;
+                                Err(e)
+                            }
+                        }
+                    }
+                    ModelSelect::SetModel => set_model().await.map(drop),
                 };
                 if let Err(mut e) = set {
                     if !e.is_quota() {
                         e.message = if e.code == codes::METHOD_NOT_FOUND {
-                            format!(
-                                "harness cannot select model `{hm}` (no {})",
-                                method.unwrap_or(methods::SESSION_SET_MODEL)
-                            )
+                            format!("harness cannot select model `{hm}` (no {method})")
                         } else {
                             format!("harness rejected model `{hm}`: {}", e.message)
                         };
@@ -1734,14 +1762,20 @@ mod tests {
             }
         );
         assert_eq!(model_select(&v("m2"), "m2"), ModelSelect::AlreadySet);
-        let by_id =
-            json!({"sessionId": "s", "configOptions": [{"id": "model", "currentValue": "x"}]});
+        // Not among the advertised values (an alias, an unlisted id).
+        assert_eq!(model_select(&v("m1"), "opus"), ModelSelect::SetModel);
+        let by_id = json!({"sessionId": "s", "configOptions": [{"id": "model",
+            "currentValue": "x", "options": [{"group": "g", "options": [{"value": "y"}]}]}]});
         assert_eq!(
             model_select(&by_id, "y"),
             ModelSelect::ConfigOption {
                 config_id: "model".into()
             }
         );
+        let no_values =
+            json!({"sessionId": "s", "configOptions": [{"id": "model", "currentValue": "x"}]});
+        assert_eq!(model_select(&no_values, "y"), ModelSelect::SetModel);
+        assert_eq!(model_select(&no_values, "x"), ModelSelect::AlreadySet);
         assert_eq!(
             model_select(&json!({"sessionId": "s"}), "m2"),
             ModelSelect::SetModel

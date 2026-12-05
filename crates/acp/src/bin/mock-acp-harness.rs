@@ -33,7 +33,11 @@
 //! `session/set_config_option` appends `<configId>=<value>` lines to
 //! `mock-set-config-option`, switches the session's model when the option is
 //! the model option (`category`/`id` `model`), and rejects values starting
-//! with `bad-`. Every request method is appended to `mock-methods.log`.
+//! with `bad-`. On the model option, `mock-set-config-option-error` (a JSON-RPC
+//! error code) makes it fail with that code instead, and
+//! `mock-config-options-after-model` (JSON array) is returned as the
+//! result's `configOptions` in place of `mock-config-options`. Every request
+//! method is appended to `mock-methods.log`.
 //!
 //! Subcommands: `login --device` (prints a verification URL + user code, writes
 //! `$HOME/.muse/credentials.json`, exits 0), `usage [--json]` (prints usage
@@ -385,10 +389,6 @@ fn main() {
                     );
                     continue;
                 }
-                let log = home().join("mock-set-config-option");
-                let mut prev = std::fs::read_to_string(&log).unwrap_or_default();
-                prev.push_str(&format!("{config_id}={value}\n"));
-                let _ = std::fs::write(&log, prev);
                 let is_model = config_options()
                     .and_then(|o| o.as_array().cloned())
                     .into_iter()
@@ -398,14 +398,37 @@ fn main() {
                             && (o.get("category").and_then(Value::as_str) == Some("model")
                                 || config_id == "model")
                     });
+                let forced = std::fs::read_to_string(home().join("mock-set-config-option-error"))
+                    .ok()
+                    .and_then(|t| t.trim().parse::<i64>().ok());
+                if let Some(code) = forced.filter(|_| is_model) {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": "set_config_option refused"}}),
+                    );
+                    continue;
+                }
+                let log = home().join("mock-set-config-option");
+                let mut prev = std::fs::read_to_string(&log).unwrap_or_default();
+                prev.push_str(&format!("{config_id}={value}\n"));
+                let _ = std::fs::write(&log, prev);
+                let after = is_model
+                    .then(|| {
+                        std::fs::read_to_string(home().join("mock-config-options-after-model"))
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                            .filter(Value::is_array)
+                    })
+                    .flatten();
                 if is_model {
                     if let Some(s) = sessions.get_mut(&sid) {
                         s.0 = Some(value);
                     }
                 }
+                let opts = after.or_else(config_options).unwrap_or(json!([]));
                 send(
                     &mut out,
-                    json!({"jsonrpc": "2.0", "id": id, "result": {"configOptions": config_options().unwrap_or(json!([]))}}),
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"configOptions": opts}}),
                 );
             }
             "session/cancel" => {}

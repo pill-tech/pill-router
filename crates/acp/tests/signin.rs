@@ -203,6 +203,38 @@ async fn pkce_flow_with_callback_url_seals_credential_and_adds_account() {
 }
 
 #[tokio::test]
+async fn pasted_platform_claude_callback_url_sends_its_code_and_state() {
+    let (e, _base, seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    let start = m
+        .start_signin(SubscriptionProvider::ClaudeCode, "Platform")
+        .await
+        .unwrap();
+    let state = query(&start.auth_url, "state");
+    // The full URL the platform.claude.com callback page shows, pasted as is.
+    let pasted = format!(
+        "  https://platform.claude.com/oauth/code/callback?code=plat-code-1&state={state}\n"
+    );
+    let res = m.complete_signin(&start.flow_id, &pasted).await.unwrap();
+    assert_eq!(res.account_id, "cc-platform");
+    let sent = seen.lock()[0].clone();
+    assert_eq!(sent["code"], "plat-code-1");
+    assert_eq!(sent["state"], state.as_str());
+    assert_eq!(
+        sent["redirect_uri"],
+        "https://platform.claude.com/oauth/code/callback"
+    );
+    let cred = OAuthCredential::from_secret(
+        &e.db
+            .account_credential_secret(&e.vault, "cc-platform")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cred.access_token.expose(), "at-plat-code-1");
+}
+
+#[tokio::test]
 async fn bare_code_and_code_hash_state_with_form_exchange() {
     let (e, _base, seen, settings) = setup().await;
     let m = manager(&e, settings);

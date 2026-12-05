@@ -842,6 +842,106 @@ async fn rejected_config_option_model_fails_over_with_a_clear_error() {
         matches!(&err, pill_router_acp::AcpError::Unavailable(m) if m.contains("bad-model")),
         "{err:?}"
     );
+    // Not an advertised value: selected (and rejected) through set_model.
+    let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
+    assert!(log.contains("session/set_model"), "{log}");
+    assert!(!log.contains("session/set_config_option"), "{log}");
+}
+
+#[tokio::test]
+async fn unadvertised_model_alias_falls_back_to_session_set_model() {
+    let e = env("strict_priority");
+    set_harness_model(&e, Some("opus-alias"));
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("mock-config-options"),
+        model_config_options("harness-default"),
+    )
+    .unwrap();
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi __echo_model__"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let all = format!("{events:?}");
+    assert!(all.contains("model=opus-alias"), "{all}");
+    let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
+    assert!(log.contains("session/set_model"), "{log}");
+    assert!(!log.contains("session/set_config_option"), "{log}");
+}
+
+#[tokio::test]
+async fn refused_model_config_option_call_retries_with_session_set_model() {
+    for code in [codes::INVALID_PARAMS, codes::METHOD_NOT_FOUND] {
+        let e = env("strict_priority");
+        set_harness_model(&e, Some("sonnet-harness-1"));
+        let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("mock-config-options"),
+            model_config_options("harness-default"),
+        )
+        .unwrap();
+        std::fs::write(home.join("mock-set-config-option-error"), code.to_string()).unwrap();
+        let events = collect(
+            e.router
+                .run_prompt_on_account("a1", "claude-opus-5-5", text("hi __echo_model__"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let all = format!("{events:?}");
+        assert!(all.contains("model=sonnet-harness-1"), "{code}: {all}");
+        let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
+        let opt = log.find("session/set_config_option").expect("option tried");
+        let legacy = log.find("session/set_model").expect("set_model retried");
+        assert!(opt < legacy, "{code}: {log}");
+        assert_eq!(log.matches("session/set_model").count(), 1, "{log}");
+    }
+}
+
+#[tokio::test]
+async fn headless_mode_reads_config_options_returned_by_model_selection() {
+    let e = env("strict_priority");
+    set_harness_model(&e, Some("sonnet-harness-1"));
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    // session/new advertises no mode option; it appears once the model changes.
+    std::fs::write(
+        home.join("mock-config-options"),
+        serde_json::json!([{"id": "model-choice", "category": "model", "type": "select",
+            "currentValue": "harness-default", "options": [
+                {"value": "harness-default"}, {"value": "sonnet-harness-1"}]}])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("mock-config-options-after-model"),
+        serde_json::json!([
+            {"id": "model-choice", "category": "model", "type": "select",
+             "currentValue": "sonnet-harness-1", "options": [
+                {"value": "harness-default"}, {"value": "sonnet-harness-1"}]},
+            {"id": "approval", "category": "mode", "type": "select",
+             "currentValue": "auto", "options": [
+                {"value": "auto"}, {"value": "read-only"}]}])
+        .to_string(),
+    )
+    .unwrap();
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(matches!(events.last().unwrap(), PromptEvent::Done { .. }));
+    assert_eq!(
+        std::fs::read_to_string(home.join("mock-set-config-option")).unwrap(),
+        "model-choice=sonnet-harness-1\napproval=read-only\n"
+    );
 }
 
 #[tokio::test]
