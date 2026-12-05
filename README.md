@@ -16,6 +16,16 @@ Part of [pill.dev](https://pill.dev).
 
 ## Quick start
 
+Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and ARM64, glibc 2.35+ / Ubuntu 22.04+) are on [GitHub Releases](https://github.com/pill-tech/pill-router/releases/latest), with checksums in `SHA256SUMS.txt`. Each archive holds the `pill-router` binary, with the Web Portal built in, and `pill-router.example.toml`; run the commands below with `pill-router` in place of `cargo run --release -p pill-router --`.
+
+The macOS binaries are unsigned. If you downloaded the archive in a browser, clear the quarantine attribute before running it:
+
+```bash
+xattr -d com.apple.quarantine ./pill-router
+```
+
+To build from source:
+
 ```bash
 cp pill-router.example.toml pill-router.toml   # edit accounts, providers, models
 cargo run --release -p pill-router -- doctor    # check config, vault key, harness binaries

@@ -68,3 +68,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

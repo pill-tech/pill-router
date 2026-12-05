@@ -1,0 +1,307 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v0.1.0). Required to publish; optional with dry_run, which then builds the dispatched branch.
+        required: false
+        type: string
+      dry_run:
+        description: Build and smoke test every target without creating or updating a GitHub Release.
+        required: false
+        type: boolean
+        default: false
+      replace_assets:
+        description: Allow replacing the assets of an already published release.
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && format('dry-run-{0}', inputs.tag != '' && inputs.tag || github.ref_name) || inputs.tag) || github.ref_name }}
+  cancel-in-progress: false
+
+# Restrict default token to read-only; only the release job requests contents: write.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare (tag, version, web portal)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      sha: ${{ steps.meta.outputs.sha }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      REF_NAME: ${{ github.ref_name }}
+      INPUT_TAG: ${{ inputs.tag }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+    steps:
+      - name: Validate tag format
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then TAG="$INPUT_TAG"; else TAG="$REF_NAME"; fi
+          if [[ "$DRY_RUN" != "true" && -z "$TAG" ]]; then
+            echo "::error::A tag is required to publish a release; set dry_run to build without one"
+            exit 1
+          fi
+          if [[ "$DRY_RUN" != "true" || -n "$TAG" ]]; then
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Tag '$TAG' does not match vMAJOR.MINOR.PATCH[-PRERELEASE]"
+              exit 1
+            fi
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - name: Resolve tag and version
+        id: meta
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then TAG="$INPUT_TAG"; else TAG="$REF_NAME"; fi
+          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "$DRY_RUN" == "true" && -z "$TAG" ]]; then
+            VERSION="$CARGO_VERSION"
+            TAG="v${CARGO_VERSION}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Cargo.toml version '$CARGO_VERSION' does not give a valid vMAJOR.MINOR.PATCH[-PRERELEASE] tag"
+              exit 1
+            fi
+          else
+            if ! git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}" >/dev/null; then
+              echo "::error::Tag '$TAG' does not exist"
+              exit 1
+            fi
+            if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/${TAG}^{commit}")" ]]; then
+              echo "::error::Checked-out commit is not the commit tagged '$TAG'"
+              exit 1
+            fi
+            VERSION="${TAG#v}"
+            if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
+              echo "::error::Tag version '$VERSION' does not match Cargo.toml [workspace.package] version '$CARGO_VERSION'"
+              exit 1
+            fi
+          fi
+          if [[ "$VERSION" == *-* ]]; then PRERELEASE=true; else PRERELEASE=false; fi
+          SHA="$(git rev-parse HEAD)"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "prerelease=$PRERELEASE"
+            echo "sha=$SHA"
+            echo "dry_run=$DRY_RUN"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building $TAG (version $VERSION, prerelease $PRERELEASE, commit $SHA, dry run $DRY_RUN)"
+
+      # setup-node v4 caches only when `cache:` is set, and it is not set here.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0 # zizmor: ignore[cache-poisoning]
+        with:
+          node-version: 22
+
+      - name: Build and test web portal
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Check web portal build
+        run: |
+          if [[ ! -s web/dist/index.html ]]; then
+            echo "::error::web/dist/index.html is missing or empty"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Check embedded portal assets
+        run: |
+          if [[ ! -s web/dist/index.html ]]; then
+            echo "::error::web/dist/index.html is missing; the binary would embed the fallback page"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --bin pill-router --target "$TARGET"
+
+      - name: Smoke test
+        run: |
+          BIN_PATH="target/${TARGET}/release/pill-router"
+          "$BIN_PATH" --help >/dev/null
+          OUT="$("$BIN_PATH" version)"
+          echo "$OUT"
+          if [[ "$OUT" != "pill-router ${VERSION}" ]]; then
+            echo "::error::Expected 'pill-router ${VERSION}', got '$OUT'"
+            exit 1
+          fi
+
+      - name: Package (tar.gz)
+        env:
+          COPYFILE_DISABLE: '1'
+        run: |
+          NAME="pill-router-${TAG}-${TARGET}"
+          mkdir -p "staging/${NAME}"
+          cp "target/${TARGET}/release/pill-router" README.md LICENSE THIRD_PARTY_NOTICES.md pill-router.example.toml "staging/${NAME}/"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            owner_args=(--uid 0 --gid 0)
+          else
+            owner_args=(--owner=0 --group=0 --numeric-owner)
+          fi
+          tar "${owner_args[@]}" -C staging -czf "${NAME}.tar.gz" "${NAME}"
+          tar -tvzf "${NAME}.tar.gz"
+          echo "ASSET=${NAME}.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub release
+    needs: [prepare, build]
+    if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload its assets
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      REPLACE_ASSETS: ${{ github.event_name == 'workflow_dispatch' && inputs.replace_assets && 'true' || 'false' }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check archives
+        run: |
+          missing=0
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            f="dist/pill-router-${TAG}-${target}.tar.gz"
+            [[ -s "$f" ]] || { echo "::error::Missing $f"; missing=1; }
+          done
+          shopt -s nullglob dotglob
+          files=(dist/*)
+          if [[ "${#files[@]}" -ne 4 ]]; then
+            echo "::error::Expected exactly 4 archives in dist/, found ${#files[@]}: ${files[*]}"
+            missing=1
+          fi
+          exit "$missing"
+
+      - name: Checksums
+        run: |
+          cd dist
+          LC_ALL=C sha256sum pill-router-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Verify tag still points at the built commit
+        run: |
+          if ! ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')"; then
+            echo "::error::Tag ${TAG} no longer exists on ${GH_REPO}; refusing to publish"
+            exit 1
+          fi
+          type="${ref%% *}"
+          obj="${ref#* }"
+          # Annotated tags point at a tag object; follow it (and any nested tags) to the commit.
+          for _ in 1 2 3 4 5; do
+            [[ "$type" == "tag" ]] || break
+            ref="$(gh api "repos/${GH_REPO}/git/tags/${obj}" --jq '.object.type + " " + .object.sha')"
+            type="${ref%% *}"
+            obj="${ref#* }"
+          done
+          if [[ "$type" != "commit" || "$obj" != "$SHA" ]]; then
+            echo "::error::Tag ${TAG} moved during the run (now ${type} ${obj}, built ${SHA}); refusing to publish"
+            exit 1
+          fi
+          echo "Tag ${TAG} -> ${SHA}"
+
+      - name: Publish
+        run: |
+          set +e
+          is_draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>view-err.txt)"
+          rc=$?
+          set -e
+          if [[ "$rc" -ne 0 ]]; then
+            if grep -qi 'release not found' view-err.txt; then
+              echo "Creating release $TAG"
+              args=(--verify-tag --title "pill-router $TAG" --generate-notes)
+              if [[ "$PRERELEASE" == "true" ]]; then
+                args+=(--prerelease)
+              fi
+              gh release create "$TAG" dist/* "${args[@]}"
+              exit 0
+            fi
+            cat view-err.txt >&2
+            echo "::error::Could not read release ${TAG}"
+            exit 1
+          fi
+          if [[ "$is_draft" == "true" ]]; then
+            echo "Release $TAG is a draft; uploading assets and publishing"
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --verify-tag --draft=false --prerelease="$PRERELEASE"
+          elif [[ "$REPLACE_ASSETS" == "true" ]]; then
+            echo "Release $TAG is published; replacing assets (replace_assets=true)"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            echo "::error::Release ${TAG} is already published. Re-run via workflow_dispatch with replace_assets=true to replace its assets."
+            exit 1
+          fi
