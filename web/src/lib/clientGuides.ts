@@ -46,6 +46,7 @@ export const DEFAULT_ORIGIN = "http://127.0.0.1:8317"
 export const FALLBACK_MODEL: Record<ModelFamily, string> = { openai: "gpt-5.4", anthropic: "claude-sonnet-4-6" }
 export const API_KEY_PLACEHOLDER = "<api-key>"
 export const MCP_TOKEN_PLACEHOLDER = "<mcp-token>"
+export const NODE_PLACEHOLDER = "<node-id>"
 /** Any non-empty key satisfies clients that insist on one while the data plane is open. */
 export const OPEN_KEY = "pill-router"
 
@@ -61,8 +62,8 @@ export const CLIENT_ORDER: ReadonlyArray<{ id: ClientId; name: string }> = [
 ]
 
 const FAMILY_PATTERN: Record<ModelFamily, RegExp> = {
-  openai: /^(gpt|o\d|codex)/i,
-  anthropic: /^claude/i,
+  openai: /(?:^|\/)(gpt|o\d|codex)/i,
+  anthropic: /(?:^|\/)claude/i,
 }
 
 /** A routed model to show in examples: the first of the client's family, else the first text route, else a fallback. */
@@ -92,6 +93,18 @@ export function liveOrigin(): string {
 }
 
 const json = (v: unknown) => JSON.stringify(v, null, 2)
+
+/** A POSIX shell word: as-is when it holds only safe characters, else single-quoted so nothing expands. */
+export function shQuote(s: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`
+}
+
+/** A TOML basic string. JSON's escapes are valid TOML; DEL is the one control character JSON leaves bare. */
+export function tomlString(s: string): string {
+  return JSON.stringify(s).replace(/\x7f/g, "\\u007F")
+}
+
+const shArgs = (args: string[]) => args.map(shQuote).join(" ")
 const lines = (...ls: Array<string | false | null | undefined>) => ls.filter((l): l is string => typeof l === "string").join("\n")
 
 interface Parts {
@@ -120,12 +133,14 @@ function parts(ctx: GuideContext): Parts {
   }
 }
 
-const exportMcpToken = `export PILL_ROUTER_MCP_TOKEN="${MCP_TOKEN_PLACEHOLDER}"`
+const exportVar = (name: string, value: string) => `export ${name}=${shQuote(value)}`
+const envArg = (name: string, value: string) => `${name}=${shQuote(value)}`
+const exportMcpToken = exportVar("PILL_ROUTER_MCP_TOKEN", MCP_TOKEN_PLACEHOLDER)
 
 function claude(p: Parts, platform: Platform): ClientGuide {
   const mcpCmd = p.http
-    ? `claude mcp add --transport http pill-router ${p.origin}/mcp${p.mcpOn ? ` --header "Authorization: Bearer ${MCP_TOKEN_PLACEHOLDER}"` : ""}`
-    : `claude mcp add pill-router${p.mcpOn ? ` -e PILL_ROUTER_MCP_TOKEN="${MCP_TOKEN_PLACEHOLDER}"` : ""} -- pill-router ${p.stdioArgs.join(" ")}`
+    ? `claude mcp add -s user --transport http pill-router ${shQuote(`${p.origin}/mcp`)}${p.mcpOn ? ` --header ${shQuote(`Authorization: Bearer ${MCP_TOKEN_PLACEHOLDER}`)}` : ""}`
+    : `claude mcp add -s user pill-router${p.mcpOn ? ` -e ${envArg("PILL_ROUTER_MCP_TOKEN", MCP_TOKEN_PLACEHOLDER)}` : ""} -- pill-router ${shArgs(p.stdioArgs)}`
   const desktop = {
     mcpServers: {
       "pill-router": {
@@ -146,9 +161,10 @@ function claude(p: Parts, platform: Platform): ClientGuide {
             id: "claude-code-env",
             label: "Claude Code environment",
             code: lines(
-              `export ANTHROPIC_BASE_URL="${p.origin}"`,
-              `export ANTHROPIC_AUTH_TOKEN="${p.apiKey}"`,
-              `export ANTHROPIC_MODEL="${p.claude}"`
+              exportVar("ANTHROPIC_BASE_URL", p.origin),
+              exportVar("ANTHROPIC_AUTH_TOKEN", p.apiKey),
+              exportVar("ANTHROPIC_MODEL", p.claude),
+              exportVar("ANTHROPIC_DEFAULT_HAIKU_MODEL", p.claude)
             ),
           },
         ],
@@ -167,19 +183,19 @@ function claude(p: Parts, platform: Platform): ClientGuide {
 function codex(p: Parts): ClientGuide {
   const toml = lines(
     `model_provider = "pill-router"`,
-    `model = "${p.gpt}"`,
+    `model = ${tomlString(p.gpt)}`,
     "",
     "[model_providers.pill-router]",
     `name = "pill-router"`,
-    `base_url = "${p.origin}/v1"`,
+    `base_url = ${tomlString(`${p.origin}/v1`)}`,
     `env_key = "PILL_ROUTER_API_KEY"`,
     `wire_api = "responses"`
   )
   const mcp = p.http
     ? p.mcpOn
-      ? lines(exportMcpToken, `codex mcp add pill-router --url ${p.origin}/mcp --bearer-token-env-var PILL_ROUTER_MCP_TOKEN`)
-      : `codex mcp add pill-router --url ${p.origin}/mcp`
-    : `codex mcp add pill-router${p.mcpOn ? ` --env PILL_ROUTER_MCP_TOKEN="${MCP_TOKEN_PLACEHOLDER}"` : ""} -- pill-router ${p.stdioArgs.join(" ")}`
+      ? lines(exportMcpToken, `codex mcp add pill-router --url ${shQuote(`${p.origin}/mcp`)} --bearer-token-env-var PILL_ROUTER_MCP_TOKEN`)
+      : `codex mcp add pill-router --url ${shQuote(`${p.origin}/mcp`)}`
+    : `codex mcp add pill-router${p.mcpOn ? ` --env ${envArg("PILL_ROUTER_MCP_TOKEN", MCP_TOKEN_PLACEHOLDER)}` : ""} -- pill-router ${shArgs(p.stdioArgs)}`
   return {
     id: "codex",
     name: "Codex",
@@ -188,7 +204,7 @@ function codex(p: Parts): ClientGuide {
         title: "Models",
         snippets: [
           { id: "codex-config", label: "Codex config.toml", where: "~/.codex/config.toml", code: toml },
-          { id: "codex-env", label: "Codex API key", code: `export PILL_ROUTER_API_KEY="${p.apiKey}"` },
+          { id: "codex-env", label: "Codex API key", code: exportVar("PILL_ROUTER_API_KEY", p.apiKey) },
         ],
       },
       { title: "MCP", snippets: [{ id: "codex-mcp", label: "Codex MCP command", code: mcp }] },
@@ -208,9 +224,9 @@ function antigravity(p: Parts): ClientGuide {
         title: "Models",
         snippets: [],
         note: [
-          "Antigravity takes no custom model endpoint. To route its models to other clients, add Antigravity accounts under ",
+          "Antigravity can't use a custom OpenAI or Anthropic endpoint. Add Antigravity accounts under ",
           { to: "/accounts", text: "Accounts" },
-          ".",
+          " to use its models elsewhere.",
         ],
       },
       {
@@ -256,7 +272,7 @@ function opencode(p: Parts): ClientGuide {
         title: "Models",
         snippets: [
           { id: "opencode-models", label: "OpenCode provider", where, code: json(models) },
-          ...(p.apiOn ? [{ id: "opencode-env", label: "OpenCode API key", code: `export PILL_ROUTER_API_KEY="${API_KEY_PLACEHOLDER}"` }] : []),
+          ...(p.apiOn ? [{ id: "opencode-env", label: "OpenCode API key", code: exportVar("PILL_ROUTER_API_KEY", API_KEY_PLACEHOLDER) }] : []),
         ],
       },
       {
@@ -283,9 +299,9 @@ function pi(p: Parts): ClientGuide {
   }
   const mcp = p.http
     ? p.mcpOn
-      ? lines(exportMcpToken, `pi mcp add pill-router --url ${p.origin}/mcp --bearer-token-env-var PILL_ROUTER_MCP_TOKEN`)
-      : `pi mcp add pill-router --url ${p.origin}/mcp`
-    : `pi mcp add pill-router${p.mcpOn ? ` --env PILL_ROUTER_MCP_TOKEN="${MCP_TOKEN_PLACEHOLDER}"` : ""} -- pill-router ${p.stdioArgs.join(" ")}`
+      ? lines(exportMcpToken, `pi mcp add pill-router --url ${shQuote(`${p.origin}/mcp`)} --bearer-token-env-var PILL_ROUTER_MCP_TOKEN`)
+      : `pi mcp add pill-router --url ${shQuote(`${p.origin}/mcp`)}`
+    : `pi mcp add pill-router${p.mcpOn ? ` --env ${envArg("PILL_ROUTER_MCP_TOKEN", MCP_TOKEN_PLACEHOLDER)}` : ""} -- pill-router ${shArgs(p.stdioArgs)}`
   return {
     id: "pi",
     name: "pi",
@@ -294,13 +310,15 @@ function pi(p: Parts): ClientGuide {
         title: "Models",
         snippets: [
           { id: "pi-models", label: "pi models.json", where: "~/.pi/agent/models.json", code: json(models) },
-          ...(p.apiOn ? [{ id: "pi-env", label: "pi API key", code: `export PILL_ROUTER_API_KEY="${API_KEY_PLACEHOLDER}"` }] : []),
+          ...(p.apiOn ? [{ id: "pi-env", label: "pi API key", code: exportVar("PILL_ROUTER_API_KEY", API_KEY_PLACEHOLDER) }] : []),
         ],
       },
       { title: "MCP", snippets: [{ id: "pi-mcp", label: "pi MCP command", code: mcp }] },
     ],
   }
 }
+
+const T3CODE_SETTINGS = "~/.t3/userdata/settings.json"
 
 function t3code(p: Parts): ClientGuide {
   const transport = p.http
@@ -333,7 +351,7 @@ function t3code(p: Parts): ClientGuide {
             where: "Settings → Providers → Claude → Environment",
             code: lines(`ANTHROPIC_BASE_URL=${p.origin}`, `ANTHROPIC_AUTH_TOKEN=${p.apiKey}`),
           },
-          { id: "t3code-text-generator", label: "t3code text generator", where: "settings.json", code: json(generator) },
+          { id: "t3code-text-generator", label: "t3code text generator", where: T3CODE_SETTINGS, code: json(generator) },
         ],
         note: ["Codex, OpenCode and pi instances read their own CLI configs."],
       },
@@ -343,7 +361,7 @@ function t3code(p: Parts): ClientGuide {
           {
             id: "t3code-mcp",
             label: "t3code MCP server",
-            where: "settings.json",
+            where: T3CODE_SETTINGS,
             code: json({ mcpServers: { "pill-router": { enabled: true, transport } } }),
           },
         ],
@@ -370,7 +388,7 @@ function pill(p: Parts): ClientGuide {
   const target =
     p.http && !p.mcpOn
       ? `${p.origin}/mcp`
-      : `pill-router ${p.stdioArgs.join(" ")}${p.mcpOn ? ` --token ${MCP_TOKEN_PLACEHOLDER}` : ""}`
+      : `pill-router ${shArgs(p.stdioArgs)}${p.mcpOn ? ` --token ${shQuote(MCP_TOKEN_PLACEHOLDER)}` : ""}`
   return {
     id: "pill",
     name: "pill",
@@ -382,10 +400,10 @@ function pill(p: Parts): ClientGuide {
           {
             id: "pill-mcp",
             label: "pill node MCP servers",
-            code: pillHub("node.set_mcp_servers", { servers: [{ name: "pill-router", target, on: true }] }),
+            code: pillHub("node.set_mcp_servers", { node: NODE_PLACEHOLDER, servers: [{ name: "pill-router", target, on: true }] }),
           },
         ],
-        note: ["This replaces the node's whole server list. Keep its existing entries in servers."],
+        note: ["This replaces the node's whole server list, so include its current servers."],
       },
     ],
   }
@@ -400,8 +418,8 @@ function other(p: Parts): ClientGuide {
     p.apiOn && `Authorization: Bearer ${API_KEY_PLACEHOLDER}`
   )
   const acp = p.apiOn
-    ? `PILL_ROUTER_API_KEY="${API_KEY_PLACEHOLDER}" pill-router acp-stdio --url ${p.origin}`
-    : `pill-router acp-stdio --url ${p.origin}`
+    ? `${envArg("PILL_ROUTER_API_KEY", API_KEY_PLACEHOLDER)} pill-router acp-stdio --url ${shQuote(p.origin)}`
+    : `pill-router acp-stdio --url ${shQuote(p.origin)}`
   const server = p.http
     ? { type: "http", url: `${p.origin}/mcp`, ...(p.mcpOn ? { headers: { Authorization: `Bearer ${MCP_TOKEN_PLACEHOLDER}` } } : {}) }
     : { command: "pill-router", args: p.stdioArgs, ...(p.mcpOn ? { env: { PILL_ROUTER_MCP_TOKEN: MCP_TOKEN_PLACEHOLDER } } : {}) }

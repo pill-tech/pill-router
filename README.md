@@ -46,7 +46,7 @@ Point any client at the router for models, MCP or both. [`docs/clients.md`](docs
 | [Antigravity](docs/clients.md#antigravity) | Via router accounts | `mcp_config.json` |
 | [OpenCode](docs/clients.md#opencode) | `opencode.json` | `opencode.json` |
 | [pi](docs/clients.md#pi) | `~/.pi/agent/models.json` | `pi mcp add` |
-| [t3code](docs/clients.md#t3code) | Provider environment, text generators | MCP servers |
+| [t3code](docs/clients.md#t3code) | Settings → Providers | `~/.t3/userdata/settings.json` |
 | [pill](docs/clients.md#pill) | `pill-hub cmd account.add` | `pill-hub cmd node.set_mcp_servers` |
 | [Anything else](docs/clients.md#other) | `/v1/responses`, `/v1/chat/completions`, `/v1/messages`, `acp-stdio` | `/mcp`, `mcp-stdio` |
 

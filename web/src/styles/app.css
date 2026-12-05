@@ -1618,7 +1618,7 @@ textarea.input {
   gap: 4px;
   margin-bottom: 20px;
 }
-[data-slot="tabs-tab"] {
+.guides [data-slot="tabs-tab"] {
   height: 32px;
   padding: 0 14px;
   border: 0;
@@ -1629,16 +1629,21 @@ textarea.input {
   white-space: nowrap;
   cursor: pointer;
 }
-[data-slot="tabs-tab"]:hover {
+.guides [data-slot="tabs-tab"]:hover {
   color: var(--tx);
 }
-[data-slot="tabs-tab"][data-selected] {
+.guides [data-slot="tabs-tab"][data-selected] {
   background: var(--s1);
   color: var(--tx);
 }
-[data-slot="tabs-panel"]:focus-visible {
+.guides [data-slot="tabs-panel"]:focus-visible {
   outline-offset: 4px;
   border-radius: var(--r-md);
+}
+.guides-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
 }
 .guide {
   display: flex;
@@ -1900,7 +1905,7 @@ pre.snippet {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  [data-slot="tabs-tab"] {
+  .guides [data-slot="tabs-tab"] {
     height: 44px;
     padding: 0 16px;
   }

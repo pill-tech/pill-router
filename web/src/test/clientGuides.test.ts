@@ -4,12 +4,15 @@ import {
   CLIENT_ORDER,
   FALLBACK_MODEL,
   MCP_TOKEN_PLACEHOLDER,
+  NODE_PLACEHOLDER,
   OPEN_KEY,
   buildGuide,
   buildGuides,
   claudeDesktopConfigPath,
   detectPlatform,
   exampleModel,
+  shQuote,
+  tomlString,
   type ClientGuide,
   type GuideContext,
   type McpTransport,
@@ -30,6 +33,39 @@ function jsonBodies(text: string): unknown[] {
   return hub ? [JSON.parse(hub[1]!.replace(/'\\''/g, "'"))] : []
 }
 
+/**
+ * Splits a shell line the way a POSIX shell would, failing on anything a shell would expand,
+ * redirect or treat as syntax outside single quotes. Only bare words, '...' and \x are accepted.
+ */
+function shWords(line: string): string[] {
+  const words: string[] = []
+  let cur: string | null = null
+  for (let i = 0; i < line.length; ) {
+    const c = line[i]!
+    if (c === " ") {
+      if (cur !== null) words.push(cur)
+      cur = null
+      i++
+    } else if (c === "'") {
+      const end = line.indexOf("'", i + 1)
+      if (end < 0) throw new Error(`unclosed quote in ${line}`)
+      cur = (cur ?? "") + line.slice(i + 1, end)
+      i = end + 1
+    } else if (c === "\\") {
+      if (i + 1 >= line.length) throw new Error(`trailing backslash in ${line}`)
+      cur = (cur ?? "") + line[i + 1]
+      i += 2
+    } else if (/[$`"<>|;&()*?!#~{}[\]\s]/.test(c)) {
+      throw new Error(`unquoted ${JSON.stringify(c)} in ${line}`)
+    } else {
+      cur = (cur ?? "") + c
+      i++
+    }
+  }
+  if (cur !== null) words.push(cur)
+  return words
+}
+
 describe("exampleModel", () => {
   const routes = [
     { model: "flux-image", image_generation: true },
@@ -45,6 +81,12 @@ describe("exampleModel", () => {
     const only = [{ model: "flux-image", image_generation: true }, { model: "gemini-4-neon" }]
     expect(exampleModel(only, "openai")).toBe("gemini-4-neon")
     expect(exampleModel(only, "anthropic")).toBe("gemini-4-neon")
+  })
+  test("matches a family behind a provider prefix", () => {
+    const prefixed = [{ model: "gemini-4-neon" }, { model: "anthropic/claude-opus-5-5" }, { model: "openai/gpt-6-astra" }]
+    expect(exampleModel(prefixed, "openai")).toBe("openai/gpt-6-astra")
+    expect(exampleModel(prefixed, "anthropic")).toBe("anthropic/claude-opus-5-5")
+    expect(exampleModel([{ model: "my-claude-ish" }, { model: "x" }], "anthropic")).toBe("my-claude-ish")
   })
   test("uses the fixed fallback with no routes", () => {
     expect(exampleModel(undefined, "openai")).toBe(FALLBACK_MODEL.openai)
@@ -121,25 +163,30 @@ describe("every client, every auth state", () => {
 })
 
 describe("Claude", () => {
-  test("Claude Code reads the router through its env vars", () => {
+  test("Claude Code reads the router through its env vars, Haiku included", () => {
     const open = buildGuide("claude", ctx({ routes: [{ model: "claude-opus-5-5" }] }))
     expect(snippet(open, "claude-code-env")).toBe(
-      [`export ANTHROPIC_BASE_URL="${ORIGIN}"`, `export ANTHROPIC_AUTH_TOKEN="${OPEN_KEY}"`, `export ANTHROPIC_MODEL="claude-opus-5-5"`].join("\n")
+      [
+        `export ANTHROPIC_BASE_URL=${ORIGIN}`,
+        `export ANTHROPIC_AUTH_TOKEN=${OPEN_KEY}`,
+        `export ANTHROPIC_MODEL=claude-opus-5-5`,
+        `export ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-opus-5-5`,
+      ].join("\n")
     )
-    expect(snippet(buildGuide("claude", ctx({ api: "api_keys" })), "claude-code-env")).toContain(`ANTHROPIC_AUTH_TOKEN="<api-key>"`)
+    expect(snippet(buildGuide("claude", ctx({ api: "api_keys" })), "claude-code-env")).toContain(`ANTHROPIC_AUTH_TOKEN='<api-key>'`)
   })
-  test("MCP over HTTP adds the bearer header only when protected", () => {
-    expect(snippet(buildGuide("claude", ctx()), "claude-code-mcp")).toBe(`claude mcp add --transport http pill-router ${ORIGIN}/mcp`)
+  test("MCP over HTTP adds the bearer header only when protected, at user scope", () => {
+    expect(snippet(buildGuide("claude", ctx()), "claude-code-mcp")).toBe(`claude mcp add -s user --transport http pill-router ${ORIGIN}/mcp`)
     expect(snippet(buildGuide("claude", ctx({ mcp: "bearer_tokens" })), "claude-code-mcp")).toBe(
-      `claude mcp add --transport http pill-router ${ORIGIN}/mcp --header "Authorization: Bearer <mcp-token>"`
+      `claude mcp add -s user --transport http pill-router ${ORIGIN}/mcp --header 'Authorization: Bearer <mcp-token>'`
     )
   })
   test("stdio puts -e after the name, so the variadic flag can't swallow it", () => {
     expect(snippet(buildGuide("claude", ctx({ transport: "stdio" })), "claude-code-mcp")).toBe(
-      `claude mcp add pill-router -- pill-router mcp-stdio --url ${ORIGIN}`
+      `claude mcp add -s user pill-router -- pill-router mcp-stdio --url ${ORIGIN}`
     )
     expect(snippet(buildGuide("claude", ctx({ transport: "stdio", mcp: "bearer_tokens" })), "claude-code-mcp")).toBe(
-      `claude mcp add pill-router -e PILL_ROUTER_MCP_TOKEN="<mcp-token>" -- pill-router mcp-stdio --url ${ORIGIN}`
+      `claude mcp add -s user pill-router -e PILL_ROUTER_MCP_TOKEN='<mcp-token>' -- pill-router mcp-stdio --url ${ORIGIN}`
     )
   })
   test("Claude Desktop runs mcp-stdio, with the token in env when protected", () => {
@@ -167,16 +214,16 @@ describe("Codex", () => {
         `wire_api = "responses"`,
       ].join("\n")
     )
-    expect(snippet(g, "codex-env")).toBe(`export PILL_ROUTER_API_KEY="${OPEN_KEY}"`)
-    expect(snippet(buildGuide("codex", ctx({ api: "api_keys" })), "codex-env")).toBe(`export PILL_ROUTER_API_KEY="<api-key>"`)
+    expect(snippet(g, "codex-env")).toBe(`export PILL_ROUTER_API_KEY=${OPEN_KEY}`)
+    expect(snippet(buildGuide("codex", ctx({ api: "api_keys" })), "codex-env")).toBe(`export PILL_ROUTER_API_KEY='<api-key>'`)
   })
   test("MCP uses --bearer-token-env-var over HTTP and --env over stdio", () => {
     expect(snippet(buildGuide("codex", ctx()), "codex-mcp")).toBe(`codex mcp add pill-router --url ${ORIGIN}/mcp`)
     expect(snippet(buildGuide("codex", ctx({ mcp: "bearer_tokens" })), "codex-mcp")).toBe(
-      `export PILL_ROUTER_MCP_TOKEN="<mcp-token>"\ncodex mcp add pill-router --url ${ORIGIN}/mcp --bearer-token-env-var PILL_ROUTER_MCP_TOKEN`
+      `export PILL_ROUTER_MCP_TOKEN='<mcp-token>'\ncodex mcp add pill-router --url ${ORIGIN}/mcp --bearer-token-env-var PILL_ROUTER_MCP_TOKEN`
     )
     expect(snippet(buildGuide("codex", ctx({ mcp: "bearer_tokens", transport: "stdio" })), "codex-mcp")).toBe(
-      `codex mcp add pill-router --env PILL_ROUTER_MCP_TOKEN="<mcp-token>" -- pill-router mcp-stdio --url ${ORIGIN}`
+      `codex mcp add pill-router --env PILL_ROUTER_MCP_TOKEN='<mcp-token>' -- pill-router mcp-stdio --url ${ORIGIN}`
     )
   })
 })
@@ -208,7 +255,7 @@ describe("OpenCode", () => {
     })
     const prot = buildGuide("opencode", ctx({ api: "api_keys" }))
     expect(JSON.parse(snippet(prot, "opencode-models")).provider["pill-router"].options.apiKey).toBe("{env:PILL_ROUTER_API_KEY}")
-    expect(snippet(prot, "opencode-env")).toBe(`export PILL_ROUTER_API_KEY="<api-key>"`)
+    expect(snippet(prot, "opencode-env")).toBe(`export PILL_ROUTER_API_KEY='<api-key>'`)
   })
   test("remote and local MCP", () => {
     expect(JSON.parse(snippet(buildGuide("opencode", ctx({ mcp: "bearer_tokens" })), "opencode-mcp")).mcp["pill-router"]).toEqual({
@@ -237,8 +284,11 @@ describe("pi", () => {
 })
 
 describe("t3code", () => {
-  test("settings.json shapes match t3code's schema", () => {
+  test("produces valid JSON for t3code textGenerators and mcpServers, in its userdata settings.json", () => {
     const g = buildGuide("t3code", ctx({ api: "api_keys", mcp: "bearer_tokens" }))
+    const where = (id: string) => g.groups.flatMap((x) => x.snippets).find((s) => s.id === id)!.where
+    expect(where("t3code-text-generator")).toBe("~/.t3/userdata/settings.json")
+    expect(where("t3code-mcp")).toBe("~/.t3/userdata/settings.json")
     expect(snippet(g, "t3code-claude-env")).toBe(`ANTHROPIC_BASE_URL=${ORIGIN}\nANTHROPIC_AUTH_TOKEN=<api-key>`)
     expect(JSON.parse(snippet(g, "t3code-text-generator"))).toEqual({
       textGenerators: { "pill-router": { kind: "openaiCompatible", label: "pill-router", baseUrl: `${ORIGIN}/v1`, apiKey: "<api-key>" } },
@@ -273,12 +323,23 @@ describe("pill", () => {
       models: { "gpt-6-astra": "gpt-6-astra" },
     })
   })
+  type McpBody = { node?: string; place?: string; servers: Array<{ name: string; target: string; on: boolean }> }
+  const mcpBody = (c: GuideContext) => jsonBodies(snippet(buildGuide("pill", c), "pill-mcp"))[0] as McpBody
+  test("node.set_mcp_servers names the node pill requires", () => {
+    for (const c of [ctx(), ctx({ mcp: "bearer_tokens" }), ctx({ transport: "stdio" })]) {
+      const body = mcpBody(c)
+      expect(body.node).toBe(NODE_PLACEHOLDER)
+      expect(body.node).toBe("<node-id>")
+      expect(body.place).toBeUndefined()
+      expect(body.servers).toHaveLength(1)
+    }
+  })
   test("open MCP over HTTP targets /mcp; protected MCP runs mcp-stdio with the token", () => {
-    const target = (c: GuideContext) => (jsonBodies(snippet(buildGuide("pill", c), "pill-mcp"))[0] as { servers: Array<{ target: string }> }).servers[0]!.target
+    const target = (c: GuideContext) => mcpBody(c).servers[0]!.target
     expect(target(ctx())).toBe(`${ORIGIN}/mcp`)
-    expect(target(ctx({ mcp: "bearer_tokens" }))).toBe(`pill-router mcp-stdio --url ${ORIGIN} --token <mcp-token>`)
+    expect(target(ctx({ mcp: "bearer_tokens" }))).toBe(`pill-router mcp-stdio --url ${ORIGIN} --token '<mcp-token>'`)
     expect(target(ctx({ transport: "stdio" }))).toBe(`pill-router mcp-stdio --url ${ORIGIN}`)
-    expect(group(buildGuide("pill", ctx()), "MCP")!.note!.join("")).toMatch(/whole server list/)
+    expect(group(buildGuide("pill", ctx()), "MCP")!.note).toEqual(["This replaces the node's whole server list, so include its current servers."])
   })
 })
 
@@ -288,11 +349,77 @@ describe("Other", () => {
     const http = snippet(g, "other-http")
     for (const p of ["/v1/responses", "/v1/chat/completions", "/v1/messages"]) expect(http).toContain(`${ORIGIN}${p}`)
     expect(http).toContain("Authorization: Bearer <api-key>")
-    expect(snippet(g, "other-acp")).toBe(`PILL_ROUTER_API_KEY="<api-key>" pill-router acp-stdio --url ${ORIGIN}`)
+    expect(snippet(g, "other-acp")).toBe(`PILL_ROUTER_API_KEY='<api-key>' pill-router acp-stdio --url ${ORIGIN}`)
     expect(snippet(buildGuide("other", ctx()), "other-acp")).toBe(`pill-router acp-stdio --url ${ORIGIN}`)
     expect(JSON.parse(snippet(buildGuide("other", ctx()), "other-mcp"))).toEqual({ mcpServers: { "pill-router": { type: "http", url: `${ORIGIN}/mcp` } } })
     expect(JSON.parse(snippet(buildGuide("other", ctx({ transport: "stdio", mcp: "bearer_tokens" })), "other-mcp"))).toEqual({
       mcpServers: { "pill-router": { command: "pill-router", args: ["mcp-stdio", "--url", ORIGIN], env: { PILL_ROUTER_MCP_TOKEN: "<mcp-token>" } } },
     })
+  })
+})
+
+describe("escaping", () => {
+  const TRICKY = "my\"model$1`x'\\y z"
+  const ODD_ORIGIN = "https://r.example.com/a b$`'"
+  const tricky = (over: Partial<GuideContext> = {}) => ctx({ origin: ODD_ORIGIN, routes: [{ model: TRICKY }], ...over })
+
+  test("shQuote leaves safe words bare and single-quotes the rest", () => {
+    expect(shQuote("http://127.0.0.1:8317/mcp")).toBe("http://127.0.0.1:8317/mcp")
+    expect(shQuote("pill-router")).toBe("pill-router")
+    expect(shQuote("<api-key>")).toBe("'<api-key>'")
+    expect(shQuote("it's")).toBe("'it'\\''s'")
+    expect(shQuote("")).toBe("''")
+    expect(shWords(shQuote(TRICKY))).toEqual([TRICKY])
+  })
+
+  test("tomlString escapes quotes, backslashes and control characters", () => {
+    expect(tomlString(TRICKY)).toBe('"my\\"model$1`x\'\\\\y z"')
+    expect(tomlString("a\x7fb\nc\u0001")).toBe('"a\\u007Fb\\nc\\u0001"')
+    expect(tomlString("a\x7fb\nc\u0001")).not.toMatch(/[\u0000-\u0008\u000a-\u001f\u007f]/)
+  })
+
+  test("Codex config.toml keeps tricky route names and origins as one TOML string", () => {
+    const toml = snippet(buildGuide("codex", tricky()), "codex-config")
+    const value = (key: string) => JSON.parse(new RegExp(`^${key} = (.*)$`, "m").exec(toml)![1]!)
+    expect(value("model")).toBe(TRICKY)
+    expect(value("base_url")).toBe(`${ODD_ORIGIN}/v1`)
+  })
+
+  const shellSnippets = ["claude-code-env", "claude-code-mcp", "codex-env", "codex-mcp", "opencode-env", "opencode-mcp-env", "pi-env", "pi-mcp", "other-acp"]
+  for (const transport of ["http", "stdio"] as McpTransport[])
+    for (const auth of [{ api: "none", mcp: "none" }, { api: "api_keys", mcp: "bearer_tokens" }] as const)
+      test(`shell snippets stay one word per value (${transport}, api=${auth.api})`, () => {
+        const ids = new Set(shellSnippets)
+        const snippets = buildGuides(tricky({ transport, ...auth })).flatMap((g) => g.groups.flatMap((x) => x.snippets)).filter((s) => ids.has(s.id))
+        expect(snippets.length).toBeGreaterThan(4)
+        for (const sn of snippets) for (const line of sn.code.split("\n")) expect(() => shWords(line), `${sn.id}: ${line}`).not.toThrow()
+      })
+
+  test("tricky values come back exactly from a shell parse", () => {
+    const env = snippet(buildGuide("claude", tricky({ api: "api_keys" })), "claude-code-env").split("\n").map(shWords)
+    expect(env).toEqual([
+      ["export", `ANTHROPIC_BASE_URL=${ODD_ORIGIN}`],
+      ["export", "ANTHROPIC_AUTH_TOKEN=<api-key>"],
+      ["export", `ANTHROPIC_MODEL=${TRICKY}`],
+      ["export", `ANTHROPIC_DEFAULT_HAIKU_MODEL=${TRICKY}`],
+    ])
+    expect(shWords(snippet(buildGuide("claude", tricky({ mcp: "bearer_tokens" })), "claude-code-mcp"))).toEqual([
+      "claude", "mcp", "add", "-s", "user", "--transport", "http", "pill-router", `${ODD_ORIGIN}/mcp`, "--header", "Authorization: Bearer <mcp-token>",
+    ])
+    expect(shWords(snippet(buildGuide("codex", tricky({ transport: "stdio", mcp: "bearer_tokens" })), "codex-mcp"))).toEqual([
+      "codex", "mcp", "add", "pill-router", "--env", "PILL_ROUTER_MCP_TOKEN=<mcp-token>", "--", "pill-router", "mcp-stdio", "--url", ODD_ORIGIN,
+    ])
+    expect(shWords(snippet(buildGuide("other", tricky({ api: "api_keys" })), "other-acp"))).toEqual([
+      "PILL_ROUTER_API_KEY=<api-key>", "pill-router", "acp-stdio", "--url", ODD_ORIGIN,
+    ])
+    const target = (jsonBodies(snippet(buildGuide("pill", tricky({ mcp: "bearer_tokens" })), "pill-mcp"))[0] as { servers: Array<{ target: string }> }).servers[0]!.target
+    expect(shWords(target)).toEqual(["pill-router", "mcp-stdio", "--url", ODD_ORIGIN, "--token", "<mcp-token>"])
+  })
+
+  test("JSON snippets carry tricky values intact", () => {
+    for (const g of buildGuides(tricky({ api: "api_keys", mcp: "bearer_tokens" })))
+      for (const sn of g.groups.flatMap((x) => x.snippets)) expect(() => jsonBodies(sn.code), sn.id).not.toThrow()
+    const [account] = jsonBodies(snippet(buildGuide("pill", tricky()), "pill-account")) as Array<{ models: Record<string, string> }>
+    expect(account!.models).toEqual({ [TRICKY]: TRICKY })
   })
 })

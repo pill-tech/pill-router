@@ -430,7 +430,7 @@ export function Access() {
         )}
       </section>
 
-      <ClientGuides settings={s} />
+      <ClientGuides settings={s} loading={!s && !settings.error} />
 
       <SecretOnce secret={secret?.value ?? null} title={secret?.title ?? ""} onClose={() => setSecret(null)} />
     </>

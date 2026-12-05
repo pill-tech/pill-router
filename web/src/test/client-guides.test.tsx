@@ -79,7 +79,8 @@ describe("Connect a client", () => {
   test("example models come from the live routes", async () => {
     const user = userEvent.setup()
     render(<ClientGuides settings={open} />)
-    await waitFor(() => expect(block("claude-code-env")).toContain(`ANTHROPIC_MODEL="claude-opus-5-5"`))
+    await waitFor(() => expect(block("claude-code-env")).toContain(`ANTHROPIC_MODEL=claude-opus-5-5`))
+    expect(block("claude-code-env")).toContain(`ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-opus-5-5`)
     await user.click(screen.getByRole("tab", { name: "Codex" }))
     expect(block("codex-config")).toContain(`model = "gpt-6-astra"`)
   })
@@ -92,15 +93,15 @@ describe("Connect a client", () => {
     await user.click(screen.getByRole("tab", { name: "pi" }))
     await waitFor(() => expect(block("pi-models")).toContain(`"id": "gpt-5.4"`))
     await user.click(screen.getByRole("tab", { name: "Claude" }))
-    expect(block("claude-code-env")).toContain(`ANTHROPIC_MODEL="claude-sonnet-4-6"`)
+    expect(block("claude-code-env")).toContain(`ANTHROPIC_MODEL=claude-sonnet-4-6`)
   })
 
   test("the transport switch swaps HTTP for stdio", async () => {
     const user = userEvent.setup()
     render(<ClientGuides settings={open} />)
-    expect(block("claude-code-mcp")).toBe(`claude mcp add --transport http pill-router ${origin()}/mcp`)
+    expect(block("claude-code-mcp")).toBe(`claude mcp add -s user --transport http pill-router ${origin()}/mcp`)
     await user.click(screen.getByRole("radio", { name: "Local stdio" }))
-    expect(block("claude-code-mcp")).toBe(`claude mcp add pill-router -- pill-router mcp-stdio --url ${origin()}`)
+    expect(block("claude-code-mcp")).toBe(`claude mcp add -s user pill-router -- pill-router mcp-stdio --url ${origin()}`)
     await user.click(screen.getByRole("tab", { name: "Antigravity" }))
     expect(block("antigravity-mcp")).toContain(`"command": "pill-router"`)
     await user.click(screen.getByRole("radio", { name: "Streamable HTTP" }))
@@ -115,7 +116,7 @@ describe("Connect a client", () => {
     await user.click(screen.getByRole("tab", { name: "Codex" }))
     await user.click(screen.getByRole("button", { name: "Copy Codex MCP command" }))
     expect(writeText).toHaveBeenCalledWith(
-      `export PILL_ROUTER_MCP_TOKEN="<mcp-token>"\ncodex mcp add pill-router --url ${origin()}/mcp --bearer-token-env-var PILL_ROUTER_MCP_TOKEN`
+      `export PILL_ROUTER_MCP_TOKEN='<mcp-token>'\ncodex mcp add pill-router --url ${origin()}/mcp --bearer-token-env-var PILL_ROUTER_MCP_TOKEN`
     )
   })
 
@@ -130,11 +131,64 @@ describe("Connect a client", () => {
     }
   })
 
+  test("groups are headed, not landmarks", async () => {
+    render(<ClientGuides settings={open} />)
+    expect(within(panel()).queryAllByRole("region")).toHaveLength(0)
+    expect(panel().querySelectorAll(".guide-group")).toHaveLength(2)
+  })
+
+  test("a loading placeholder keeps the heading and shows no snippets", () => {
+    render(<ClientGuides loading />)
+    expect(screen.getByRole("heading", { name: "Connect a client" })).toBeInTheDocument()
+    expect(screen.getByRole("status", { name: "Loading client guides" })).toBeInTheDocument()
+    expect(screen.queryByRole("tablist")).toBeNull()
+    expect(document.querySelector("pre")).toBeNull()
+  })
+
+  test("without settings, snippets assume both gates are on", () => {
+    render(<ClientGuides />)
+    expect(block("claude-code-env")).toContain("<api-key>")
+    expect(block("claude-code-mcp")).toContain("<mcp-token>")
+  })
+
   test("Antigravity's models note links to Accounts", async () => {
     const user = userEvent.setup()
     render(<ClientGuides settings={open} />)
     await user.click(screen.getByRole("tab", { name: "Antigravity" }))
     expect(within(panel()).getByRole("link", { name: "Accounts" })).toHaveAttribute("href", "/accounts")
+  })
+})
+
+describe("auth settings loading on the Access screen", () => {
+  test("shows a placeholder, never open snippets, while settings load", async () => {
+    vi.unstubAllGlobals()
+    stubFetchWithDemo()
+    const demo = globalThis.fetch
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).split("?")[0] === "/api/auth/settings" ? new Promise<Response>(() => {}) : demo(input, init)
+    )
+    render(<Access />)
+    expect(screen.getByRole("heading", { name: "Connect a client" })).toBeInTheDocument()
+    expect(await screen.findByRole("status", { name: "Loading client guides" })).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole("status", { name: "Loading API keys" })).toBeNull())
+    expect(screen.queryByRole("tablist", { name: "Client" })).toBeNull()
+    expect(document.querySelector("[data-snippet]")).toBeNull()
+  })
+
+  test("falls back to protected snippets when settings fail to load", async () => {
+    vi.unstubAllGlobals()
+    stubFetchWithDemo({ "GET /api/auth/settings": reply(500, { error: { type: "internal", message: "down" } }) })
+    const user = userEvent.setup()
+    render(<Access />)
+    await screen.findByRole("tablist", { name: "Client" })
+    expect(screen.queryByRole("status", { name: "Loading client guides" })).toBeNull()
+    for (const t of CLIENT_ORDER) {
+      await user.click(screen.getByRole("tab", { name: t.name }))
+      const text = [...panel().querySelectorAll("pre")].map((p) => p.textContent).join("\n")
+      if (t.id !== "antigravity") expect(text, `${t.name} key`).toContain("<api-key>")
+      expect(text, `${t.name} token`).toContain("<mcp-token>")
+      expect(text, `${t.name} open key`).not.toMatch(/AUTH_TOKEN=pill-router|API_KEY=pill-router|"apiKey": "pill-router"|"key": "pill-router"/)
+    }
   })
 })
 
