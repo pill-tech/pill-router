@@ -44,6 +44,8 @@ export function RunwayChart({
 }) {
   const [ref, measured] = useWidth<HTMLElement>(900)
   const [scrubT, setScrubT] = useState<number | null>(null)
+  // A finger only scrubs once it clearly moves sideways, so scrolling the page past the chart never flashes it.
+  const touch = useRef<{ id: number; x: number; y: number; on: boolean } | null>(null)
   const W = Math.max(300, measured)
   const narrow = W < 560
   const H = narrow ? 210 : 260
@@ -130,14 +132,34 @@ export function RunwayChart({
         height={H}
         role="img"
         aria-label={title}
-        onPointerDown={scrubAt}
+        onPointerDown={(e) => {
+          if (e.pointerType === "mouse") return scrubAt(e)
+          touch.current = { id: e.pointerId, x: e.clientX, y: e.clientY, on: false }
+        }}
         onPointerMove={(e) => {
-          if (e.pointerType === "mouse" || e.buttons || scrubT !== null) scrubAt(e)
+          if (e.pointerType === "mouse") return scrubAt(e)
+          const t = touch.current
+          if (!t || t.id !== e.pointerId) return
+          if (!t.on) {
+            const dx = e.clientX - t.x
+            const dy = e.clientY - t.y
+            if (Math.abs(dx) <= 6 || Math.abs(dx) < Math.abs(dy)) return
+            t.on = true
+          }
+          scrubAt(e)
+        }}
+        onPointerUp={(e) => {
+          if (e.pointerType === "mouse") return
+          touch.current = null
+          setScrubT(null)
         }}
         onPointerLeave={(e) => {
           if (e.pointerType === "mouse") setScrubT(null)
         }}
-        onPointerCancel={() => setScrubT(null)}
+        onPointerCancel={() => {
+          touch.current = null
+          setScrubT(null)
+        }}
       >
         {[0, 25, 50, 75, 100].map((v) => (
           <g key={v}>

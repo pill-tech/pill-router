@@ -23,6 +23,8 @@ export interface WorkerScope {
 export interface WorkerConfig {
   version: string
   precache: string[]
+  /** How long a navigation waits on the network before a cached shell answers instead. */
+  navTimeoutMs?: number
 }
 
 const PREFIX = "pill-router-"
@@ -32,6 +34,7 @@ export function registerWorker(scope: WorkerScope, cfg: WorkerConfig) {
   const runtime = `${PREFIX}runtime-${cfg.version}`
   const abs = (u: string) => new URL(u, scope.location.origin).href
   const shellUrl = abs("/")
+  const navTimeoutMs = cfg.navTimeoutMs ?? 4000
 
   const keep = (res: Response | undefined): res is Response => !!res && res.ok && (res.type === "basic" || res.type === "default")
 
@@ -72,26 +75,50 @@ export function registerWorker(scope: WorkerScope, cfg: WorkerConfig) {
     return res
   }
 
-  async function networkFirstShell(req: Request): Promise<Response> {
+  const isShell = (res: Response) => keep(res) && res.status === 200 && (res.headers.get("content-type") ?? "").includes("text/html")
+
+  async function cachedShell(): Promise<Response | undefined> {
+    return (await scope.caches.open(shell)).match(shellUrl)
+  }
+
+  async function networkFirstShell(req: Request, e: WaitEvent): Promise<Response> {
+    const net = scope.fetch(req).then(async (res) => {
+      if (isShell(res)) await (await scope.caches.open(shell)).put(shellUrl, res.clone())
+      return res
+    })
+    // Keep the shell refresh alive even when a cached copy answers first.
+    e.waitUntil(net.catch(() => undefined))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const slow = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), navTimeoutMs)
+    })
     try {
-      const res = await scope.fetch(req)
-      if (keep(res) && res.status === 200 && (res.headers.get("content-type") ?? "").includes("text/html")) {
-        const copy = res.clone()
-        void scope.caches.open(shell).then((c) => c.put(shellUrl, copy))
+      const first = await Promise.race([net, slow])
+      if (first !== "timeout") {
+        if (first.status >= 500) return (await cachedShell()) ?? first
+        return first
       }
+      // A slow network on a phone: answer from the cached shell if there is one, else keep waiting.
+      const cached = await cachedShell()
+      if (cached) return cached
+      const res = await net
+      if (res.status >= 500) return (await cachedShell()) ?? res
       return res
     } catch {
-      const cached = await (await scope.caches.open(shell)).match(shellUrl)
-      return cached ?? Response.error()
+      return (await cachedShell()) ?? Response.error()
+    } finally {
+      clearTimeout(timer)
     }
   }
 
   async function staleWhileRevalidate(req: Request, e: WaitEvent): Promise<Response> {
-    const cached = await scope.caches.match(req, { ignoreVary: true })
+    // Icons, logos and the manifest live in the shell cache; revalidating overwrites that same copy.
+    const cache = await scope.caches.open(shell)
+    const cached = await cache.match(req, { ignoreVary: true })
     const fresh = scope
       .fetch(req)
       .then(async (res) => {
-        if (keep(res)) await (await scope.caches.open(runtime)).put(req, res.clone())
+        if (keep(res)) await cache.put(req, res.clone())
         return res
       })
       .catch(() => undefined)
@@ -103,7 +130,7 @@ export function registerWorker(scope: WorkerScope, cfg: WorkerConfig) {
     const s = strategyFor(e.request, scope.location.origin)
     if (s === null) return
     if (s === "asset") e.respondWith(cacheFirst(e.request))
-    else if (s === "navigate") e.respondWith(networkFirstShell(e.request))
+    else if (s === "navigate") e.respondWith(networkFirstShell(e.request, e))
     else e.respondWith(staleWhileRevalidate(e.request, e))
   })
 }

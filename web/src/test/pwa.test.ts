@@ -1,5 +1,7 @@
 import { describe, expect, test, vi } from "vitest"
-import { createPwa } from "../lib/pwa"
+import indexHtml from "../../index.html?raw"
+import { createPwa, pwa as sharedPwa, startPwa } from "../lib/pwa"
+import { THEME_COLOR } from "../lib/theme"
 
 class FakeWorker extends EventTarget {
   state: ServiceWorkerState = "installing"
@@ -51,8 +53,6 @@ describe("PWA helper", () => {
     await pwa.register()
     expect(pwa.getState().updateReady).toBe(true)
     expect(seen).toHaveBeenCalled()
-
-    container.dispatchEvent(new Event("controllerchange"))
     expect(reload).not.toHaveBeenCalled()
 
     pwa.applyUpdate()
@@ -109,4 +109,83 @@ describe("PWA helper", () => {
     win.document.dispatchEvent(new Event("visibilitychange"))
     expect(reg.update).toHaveBeenCalledOnce()
   })
+})
+
+describe("PWA updates across tabs", () => {
+  async function offered() {
+    const waiting = new FakeWorker()
+    waiting.state = "installed"
+    const { reg, container } = fakeServiceWorker({ waiting })
+    const env = envWith(container)
+    await env.pwa.register()
+    expect(env.pwa.getState().updateReady).toBe(true)
+    return { ...env, reg, container, waiting }
+  }
+
+  test("another tab activating the update keeps this tab's offer, and Reload just reloads", async () => {
+    const { pwa, reload, container, waiting } = await offered()
+    waiting.become("activated")
+    container.dispatchEvent(new Event("controllerchange"))
+    expect(reload).not.toHaveBeenCalled()
+    expect(pwa.getState().updateReady).toBe(true)
+    pwa.applyUpdate()
+    expect(waiting.postMessage).not.toHaveBeenCalled()
+    expect(reload).toHaveBeenCalledOnce()
+    pwa.applyUpdate()
+    expect(reload).toHaveBeenCalledOnce()
+  })
+
+  test("a worker that already activated is not asked again", async () => {
+    const { pwa, reload, waiting } = await offered()
+    waiting.state = "activated"
+    pwa.applyUpdate()
+    expect(waiting.postMessage).not.toHaveBeenCalled()
+    expect(reload).toHaveBeenCalledOnce()
+  })
+
+  test("a waiting worker that's gone from the registration means a plain reload", async () => {
+    const { pwa, reload, reg, waiting } = await offered()
+    reg.waiting = null
+    waiting.state = "redundant"
+    pwa.applyUpdate()
+    expect(waiting.postMessage).not.toHaveBeenCalled()
+    expect(reload).toHaveBeenCalledOnce()
+  })
+})
+
+describe("startPwa", () => {
+  test("waits for the page to finish loading before registering the worker", () => {
+    const register = vi.spyOn(sharedPwa(), "register").mockResolvedValue(null)
+    Object.defineProperty(document, "readyState", { configurable: true, get: () => "loading" })
+    try {
+      startPwa(true)
+      expect(register).not.toHaveBeenCalled()
+      window.dispatchEvent(new Event("load"))
+      expect(register).toHaveBeenCalledOnce()
+      window.dispatchEvent(new Event("load"))
+      expect(register).toHaveBeenCalledOnce()
+    } finally {
+      delete (document as { readyState?: unknown }).readyState
+      register.mockRestore()
+    }
+  })
+
+  test("registers at once on a loaded page, and never in development", () => {
+    const register = vi.spyOn(sharedPwa(), "register").mockResolvedValue(null)
+    try {
+      expect(document.readyState).toBe("complete")
+      startPwa(false)
+      expect(register).not.toHaveBeenCalled()
+      startPwa(true)
+      expect(register).toHaveBeenCalledOnce()
+    } finally {
+      register.mockRestore()
+    }
+  })
+})
+
+test("the pre-paint theme colours match THEME_COLOR", () => {
+  const script = indexHtml.match(/t === "light" \? "(#[0-9A-Fa-f]{6})" : "(#[0-9A-Fa-f]{6})"/)
+  expect(script?.slice(1)).toEqual([THEME_COLOR.light, THEME_COLOR.dark])
+  expect(indexHtml).toContain(`<meta name="theme-color" content="${THEME_COLOR.dark}" />`)
 })

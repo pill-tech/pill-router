@@ -1,4 +1,4 @@
-import { Suspense, lazy, useState, type ReactNode } from "react"
+import { Component, Suspense, lazy, useState, type ReactNode } from "react"
 import { Drawer, DrawerBackdrop, DrawerContent, DrawerTitle, DrawerTrigger } from "@ui-sdk/react/drawer"
 import { isDemo, post } from "../api/client"
 import type { Account } from "../api/types"
@@ -18,6 +18,29 @@ const Routes = lazy(() => import("../views/Routes").then((m) => ({ default: m.Ro
 const Accounts = lazy(() => import("../views/Accounts").then((m) => ({ default: m.Accounts })))
 const Usage = lazy(() => import("../views/Usage").then((m) => ({ default: m.Usage })))
 const Access = lazy(() => import("../views/Access").then((m) => ({ default: m.Access })))
+
+// A screen chunk that can't load (offline, or a newer build replaced it) gets a way back instead of a blank page.
+export class RouteErrorBoundary extends Component<{ label: string; children: ReactNode; onReload?: () => void }, { failed: boolean }> {
+  state = { failed: false }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children
+    const reload = this.props.onReload ?? (() => window.location.reload())
+    return (
+      <div className="err" role="alert">
+        <span className="dot" />
+        <span className="msg">Couldn't load {this.props.label}.</span>
+        <Button className="btn btn-sm" onClick={reload}>
+          Reload
+        </Button>
+      </div>
+    )
+  }
+}
 
 interface NavItem {
   to: string
@@ -241,7 +264,9 @@ export function Shell({
 
       <main className="main" id="main" tabIndex={-1}>
         <div className="col">
-          <Suspense fallback={<Loading label={`Loading ${page.label}`} />}>{page.view()}</Suspense>
+          <RouteErrorBoundary key={path} label={page.label}>
+            <Suspense fallback={<Loading label={`Loading ${page.label}`} />}>{page.view()}</Suspense>
+          </RouteErrorBoundary>
         </div>
       </main>
 

@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from "vitest"
 import { isBypassed, strategyFor } from "../sw/strategy"
-import { registerWorker, type FetchLikeEvent, type WaitEvent, type WorkerScope } from "../sw/worker"
+import { registerWorker, type FetchLikeEvent, type WaitEvent, type WorkerConfig, type WorkerScope } from "../sw/worker"
 
 const ORIGIN = "https://router.example"
 const at = (path: string) => `${ORIGIN}${path}`
@@ -17,6 +17,8 @@ describe("service worker routing", () => {
       "/v1beta/models/gemini:generateContent",
       "/mcp",
       "/mcp/",
+      "/acp",
+      "/acp/events/1",
       "/oauth/token",
       "/healthz",
       "/.well-known/oauth-authorization-server",
@@ -62,7 +64,7 @@ class FakeCache {
   }
 }
 
-function harness(fetchImpl: (req: Request) => Promise<Response>) {
+function harness(fetchImpl: (req: Request) => Promise<Response>, cfg: Partial<WorkerConfig> = {}) {
   const caches = new Map<string, FakeCache>()
   const listeners: Record<string, (e: never) => void> = {}
   const scope = {
@@ -89,7 +91,7 @@ function harness(fetchImpl: (req: Request) => Promise<Response>) {
       listeners[type] = fn
     },
   }
-  registerWorker(scope as unknown as WorkerScope, { version: "v2", precache: ["/", "/assets/index-abc.js", "/icon-192.png"] })
+  registerWorker(scope as unknown as WorkerScope, { version: "v2", precache: ["/", "/assets/index-abc.js", "/icon-192.png"], ...cfg })
   const waits: Promise<unknown>[] = []
   const waitEvent = (): WaitEvent => ({ waitUntil: (p) => void waits.push(p) })
   const dispatch = (type: string, e: unknown) => (listeners[type] as (e: unknown) => void)(e)
@@ -171,5 +173,89 @@ describe("service worker", () => {
     expect(h.scope.skipWaiting).not.toHaveBeenCalled()
     h.dispatch("message", { data: { type: "SKIP_WAITING" } })
     expect(h.scope.skipWaiting).toHaveBeenCalledOnce()
+  })
+})
+
+const SHELL = "pill-router-shell-v2"
+const RUNTIME = "pill-router-runtime-v2"
+const html = (body: string, status = 200) => new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8" } })
+const opaque = () => Object.defineProperty(new Response("x"), "type", { value: "opaque" })
+const answer = async (respond: ReturnType<typeof vi.fn>) => (await respond.mock.calls[0]![0]) as Response
+
+describe("service worker caching rules", () => {
+  test("errors and opaque responses are never cached by any strategy", async () => {
+    for (const make of [() => new Response("missing", { status: 404 }), () => new Response("boom", { status: 500 }), opaque]) {
+      const h = harness(async () => make())
+      for (const [path, init] of [
+        ["/assets/index-new.js", {}],
+        ["/icon-512.png", {}],
+        ["/resets", { mode: "navigate" }],
+      ] as const) {
+        const res = await answer(h.fetchEvent(path, init))
+        expect(res.ok && res.type !== "opaque", path).toBe(false)
+      }
+      await Promise.all(h.waits)
+      await new Promise((r) => setTimeout(r, 0))
+      for (const name of [SHELL, RUNTIME]) {
+        const cache = await h.scope.caches.open(name)
+        for (const path of ["/assets/index-new.js", "/icon-512.png", "/resets", "/"]) {
+          expect(await cache.match(at(path)), `${name} ${path}`).toBeUndefined()
+        }
+      }
+    }
+  })
+
+  test("a 200 navigation that isn't HTML leaves the cached shell alone", async () => {
+    const h = harness(async () => new Response("{}", { headers: { "content-type": "application/json" } }))
+    await (await h.scope.caches.open(SHELL)).put(at("/"), html("shell"))
+    expect(await (await answer(h.fetchEvent("/resets", { mode: "navigate" }))).text()).toBe("{}")
+    await Promise.all(h.waits)
+    expect(await (await (await h.scope.caches.open(SHELL)).match(at("/")))!.text()).toBe("shell")
+  })
+
+  test("a failing server falls back to the cached shell", async () => {
+    for (const status of [502, 503]) {
+      const h = harness(async () => html("bad gateway", status))
+      await (await h.scope.caches.open(SHELL)).put(at("/"), html("shell"))
+      const res = await answer(h.fetchEvent("/accounts", { mode: "navigate" }))
+      expect(res.status, `${status}`).toBe(200)
+      expect(await res.text()).toBe("shell")
+    }
+    const bare = harness(async () => html("bad gateway", 503))
+    expect((await answer(bare.fetchEvent("/accounts", { mode: "navigate" }))).status).toBe(503)
+  })
+
+  test("a slow network answers from the cached shell, then still refreshes it", async () => {
+    let finish: (r: Response) => void = () => {}
+    const h = harness(() => new Promise<Response>((r) => (finish = r)), { navTimeoutMs: 30 })
+    await (await h.scope.caches.open(SHELL)).put(at("/"), html("old shell"))
+    const res = await answer(h.fetchEvent("/routes", { mode: "navigate" }))
+    expect(await res.text()).toBe("old shell")
+    finish(html("new shell"))
+    await Promise.all(h.waits)
+    expect(await (await (await h.scope.caches.open(SHELL)).match(at("/")))!.text()).toBe("new shell")
+  })
+
+  test("a slow network with nothing cached waits for the real answer", async () => {
+    const h = harness(() => new Promise<Response>((r) => setTimeout(() => r(html("late")), 80)), { navTimeoutMs: 30 })
+    expect(await (await answer(h.fetchEvent("/routes", { mode: "navigate" }))).text()).toBe("late")
+  })
+
+  test("offline with no cached shell returns a network error", async () => {
+    const h = harness(async () => {
+      throw new TypeError("offline")
+    })
+    const res = await answer(h.fetchEvent("/", { mode: "navigate" }))
+    expect(res.type).toBe("error")
+  })
+
+  test("revalidated icons replace the installed copy on the next request", async () => {
+    let n = 0
+    const h = harness(async () => new Response(`fresh ${++n}`, { headers: { "content-type": "image/png" } }))
+    h.dispatch("install", h.waitEvent())
+    await Promise.all(h.waits)
+    expect(await (await answer(h.fetchEvent("/icon-192.png"))).text()).toBe(`cached ${at("/icon-192.png")}`)
+    await Promise.all(h.waits)
+    expect(await (await answer(h.fetchEvent("/icon-192.png"))).text()).toBe("fresh 1")
   })
 })

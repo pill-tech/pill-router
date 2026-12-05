@@ -25,9 +25,18 @@ export function createPwa(env: PwaEnv = {}): Pwa {
   const reload = env.reload ?? (() => win?.location.reload())
   const subs = new Set<() => void>()
   let state: PwaState = { offline: nav?.onLine === false, updateReady: false }
+  let reg: ServiceWorkerRegistration | null = null
   let waiting: ServiceWorker | null = null
   let asked = false
   let reloading = false
+  // Another tab can activate the new worker; this tab then runs old code under it until it reloads.
+  let controllerChanged = false
+
+  const reloadOnce = () => {
+    if (reloading) return
+    reloading = true
+    reload()
+  }
 
   const set = (patch: Partial<PwaState>) => {
     const next = { ...state, ...patch }
@@ -63,7 +72,8 @@ export function createPwa(env: PwaEnv = {}): Pwa {
       const sw = nav?.serviceWorker
       if (!sw || typeof sw.register !== "function") return null
       try {
-        const reg = await sw.register(url, { scope: "/" })
+        const r = await sw.register(url, { scope: "/" })
+        reg = r
         // A worker that installs while another controls the page waits for the person to say when.
         const track = (w: ServiceWorker | null) => {
           if (!w) return
@@ -73,26 +83,31 @@ export function createPwa(env: PwaEnv = {}): Pwa {
           check()
           w.addEventListener("statechange", check)
         }
-        if (reg.waiting && sw.controller) offer(reg.waiting)
-        track(reg.installing)
-        reg.addEventListener("updatefound", () => track(reg.installing))
+        if (r.waiting && sw.controller) offer(r.waiting)
+        track(r.installing)
+        r.addEventListener("updatefound", () => track(r.installing))
         sw.addEventListener("controllerchange", () => {
-          if (!asked || reloading) return
-          reloading = true
-          reload()
+          if (asked) return reloadOnce()
+          // Never yank a tab someone may be typing in; keep the offer up so Reload finishes the switch.
+          if (state.updateReady) controllerChanged = true
         })
         win?.document.addEventListener("visibilitychange", () => {
-          if (win.document.visibilityState === "visible") reg.update().catch(() => {})
+          if (win.document.visibilityState === "visible") r.update().catch(() => {})
         })
-        return reg
+        return r
       } catch {
         return null
       }
     },
     applyUpdate() {
-      if (!waiting) return
+      if (!state.updateReady) return
+      const w = reg?.waiting ?? waiting
+      if (controllerChanged || !w || w.state === "activating" || w.state === "activated" || w.state === "redundant") {
+        // The new worker already took over (or is gone): only this page is stale.
+        return reloadOnce()
+      }
       asked = true
-      waiting.postMessage({ type: "SKIP_WAITING" })
+      w.postMessage({ type: "SKIP_WAITING" })
     },
   }
 }
@@ -107,7 +122,11 @@ export function pwa(): Pwa {
 export function startPwa(prod: boolean) {
   const p = pwa()
   p.watchConnection()
-  if (prod) void p.register()
+  if (!prod) return
+  // Install-time precaching waits for the page itself to finish loading.
+  const register = () => void p.register()
+  if (typeof document === "undefined" || document.readyState === "complete") register()
+  else window.addEventListener("load", register, { once: true })
 }
 
 export function usePwa(): PwaState {

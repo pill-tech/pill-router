@@ -6,7 +6,10 @@ const SW_ENTRY = "sw"
 const PUBLIC_PRECACHE = [
   "/manifest.webmanifest",
   "/favicon.svg",
+  "/favicon-32x32.png",
   "/apple-touch-icon.png",
+  "/brand/pill-router-lockup-on-dark.svg",
+  "/brand/pill-router-lockup-on-light.svg",
   "/icon-192.png",
   "/icon-512.png",
   "/icon-maskable-512.png",
@@ -16,9 +19,13 @@ const PUBLIC_PRECACHE = [
 
 // Stamps the service worker with this build's hash and the files it should keep for offline use.
 function serviceWorkerManifest(): Plugin {
+  let publicDir = ""
   return {
     name: "pill-router-sw-manifest",
     apply: "build",
+    configResolved(config) {
+      publicDir = config.publicDir
+    },
     async generateBundle(_options, bundle) {
       const sw = Object.values(bundle).find((f) => f.type === "chunk" && f.isEntry && f.name === SW_ENTRY)
       if (!sw || sw.type !== "chunk") return
@@ -33,12 +40,18 @@ function serviceWorkerManifest(): Plugin {
         const f = bundle[name]!
         parts.push(enc.encode(name), f.type === "chunk" ? enc.encode(f.code) : typeof f.source === "string" ? enc.encode(f.source) : f.source)
       }
+      // Public files keep their names across builds, so their bytes go into the hash too:
+      // a new icon, logo, font or manifest must still ship a new worker.
+      if (!publicDir) this.error("the public directory is needed to version the service worker")
+      for (const path of [...PUBLIC_PRECACHE].sort()) {
+        const bytes = await this.fs.readFile(`${publicDir}${path}`).catch(() => null)
+        if (bytes) parts.push(enc.encode(path), bytes)
+      }
       const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
       parts.reduce((at, p) => (all.set(p, at), at + p.length), 0)
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", all))
       const version = [...digest.slice(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join("")
-      const list = JSON.stringify(JSON.stringify(precache)).slice(1, -1)
-      sw.code = sw.code.replaceAll("__SW_VERSION__", version).replaceAll("__SW_PRECACHE__", list)
+      sw.code = sw.code.replaceAll("__SW_VERSION__", version).replaceAll("__SW_PRECACHE__", JSON.stringify(precache))
       if (/^\s*import[\s{*"']/m.test(sw.code) || /\bimport\s*\(/.test(sw.code)) this.error("the service worker must build to a single classic script")
     },
   }

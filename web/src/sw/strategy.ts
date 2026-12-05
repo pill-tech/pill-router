@@ -8,7 +8,7 @@ export interface RequestLike {
 }
 
 // Router, model and control endpoints always go straight to the network: never cached, never answered by the worker.
-const BYPASS = ["/api", "/v1", "/v1beta", "/mcp", "/oauth", "/healthz", "/.well-known"]
+const BYPASS = ["/api", "/v1", "/v1beta", "/mcp", "/acp", "/oauth", "/healthz", "/.well-known"]
 
 const STATIC = /^\/(?:manifest\.webmanifest|favicon\.svg|favicon\.ico|favicon-\d+x\d+\.png|apple-touch-icon\.png|icon-[\w-]+\.png|brand\/[\w.-]+\.svg)$/
 

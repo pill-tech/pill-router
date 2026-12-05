@@ -32,9 +32,11 @@ fn cache_control(path: &str) -> &'static str {
     if path == "sw.js" {
         // Browsers must always see the newest worker, or an update can never land.
         "no-cache, no-store, must-revalidate"
-    } else if path.starts_with("assets/") || path.starts_with("fonts/") {
+    } else if path.starts_with("assets/") {
+        // Hashed names: a new build gets a new URL.
         "public, max-age=31536000, immutable"
     } else {
+        // Fonts, icons and the shell keep their names across builds, so they revalidate.
         "no-cache"
     }
 }
@@ -133,14 +135,13 @@ mod tests {
     }
 
     #[test]
-    fn hashed_assets_and_fonts_are_immutable() {
+    fn hashed_assets_are_immutable() {
         for (path, mime) in [
             (
                 "assets/index-abc123.js",
                 "application/javascript; charset=utf-8",
             ),
             ("assets/index-abc123.css", "text/css; charset=utf-8"),
-            ("fonts/InstrumentSans-latin.woff2", "font/woff2"),
         ] {
             let r = served(path);
             assert_eq!(header(&r, "content-type"), Some(mime), "{path}");
@@ -159,6 +160,7 @@ mod tests {
             ("index.html", "text/html; charset=utf-8"),
             ("icon-512.png", "image/png"),
             ("favicon.svg", "image/svg+xml"),
+            ("fonts/InstrumentSans-latin.woff2", "font/woff2"),
         ] {
             let r = served(path);
             assert_eq!(header(&r, "content-type"), Some(mime), "{path}");
@@ -178,6 +180,51 @@ mod tests {
             );
             assert_eq!(header(&r, "cache-control"), Some("no-cache"), "{route}");
         }
+    }
+
+    #[tokio::test]
+    async fn handler_404s_missing_scripts_and_serves_routes_as_html() {
+        let r = static_handler("/assets/index-missing.js".parse().unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(header(&r, "cache-control"), None);
+        let r = static_handler("/missing.js".parse().unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = static_handler("/routes?demo=1".parse().unwrap()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(header(&r, "content-type"), Some("text/html; charset=utf-8"));
+    }
+
+    /// Runs against the embedded portal when `web/dist` was built before the crate.
+    #[tokio::test]
+    async fn handler_serves_the_worker_and_manifest_with_their_headers() {
+        if !portal_built() {
+            return;
+        }
+        let r = static_handler("/sw.js".parse().unwrap()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            header(&r, "content-type"),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            header(&r, "cache-control"),
+            Some("no-cache, no-store, must-revalidate")
+        );
+        assert_eq!(header(&r, "service-worker-allowed"), Some("/"));
+        assert_eq!(header(&r, "x-content-type-options"), Some("nosniff"));
+
+        let r = static_handler("/manifest.webmanifest".parse().unwrap()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            header(&r, "content-type"),
+            Some("application/manifest+json; charset=utf-8")
+        );
+        assert_eq!(header(&r, "cache-control"), Some("no-cache"));
+        assert_eq!(header(&r, "service-worker-allowed"), None);
+
+        let r = static_handler("/fonts/InstrumentSans-latin.woff2".parse().unwrap()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(header(&r, "cache-control"), Some("no-cache"));
     }
 
     #[tokio::test]

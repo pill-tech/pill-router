@@ -218,7 +218,8 @@ svg.ic.sm {
   flex: none;
   display: flex;
   flex-direction: column;
-  padding: 22px 14px 18px;
+  /* Landscape phones and standalone iPads keep the rail clear of the notch, status bar and home indicator. */
+  padding: max(22px, env(safe-area-inset-top)) 14px max(18px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
   overflow-y: auto;
 }
 
@@ -302,8 +303,13 @@ svg.ic.sm {
   align-items: center;
   gap: 8px;
 }
+/* Stays in the tree so screen readers hear "Offline" or "Update ready" the moment it appears. */
 .pwa-status:empty {
-  display: none;
+  width: 0;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
 }
 .pwa-status .update {
   display: inline-flex;
@@ -312,7 +318,7 @@ svg.ic.sm {
   font: 500 13px/1 var(--sans);
   color: var(--tx);
 }
-.side .pwa-status {
+.side .pwa-status:not(:empty) {
   margin-top: auto;
   padding-top: 18px;
 }
@@ -323,7 +329,7 @@ svg.ic.sm {
 .main {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 34px 40px 64px;
+  padding: max(34px, env(safe-area-inset-top)) max(40px, env(safe-area-inset-right)) max(64px, env(safe-area-inset-bottom));
 }
 
 .col {
@@ -1022,8 +1028,8 @@ textarea.input {
 [data-slot="toast-region"] {
   position: fixed;
   z-index: 50;
-  right: 20px;
-  bottom: 20px;
+  right: max(20px, env(safe-area-inset-right));
+  bottom: max(20px, env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2016,7 +2022,7 @@ pre.snippet {
 
 @media (max-width: 1100px) {
   .main {
-    padding: 30px 28px 56px;
+    padding: max(30px, env(safe-area-inset-top)) max(28px, env(safe-area-inset-right)) max(56px, env(safe-area-inset-bottom));
   }
   .gates {
     grid-template-columns: 1fr;
@@ -2266,9 +2272,9 @@ pre.snippet {
     height: 44px;
   }
   [data-slot="password-input-toggle"] {
-    top: 0;
-    right: 0;
-    height: 44px;
+    top: 1px;
+    right: 1px;
+    height: 42px;
     padding: 0 16px;
   }
   .tbar h1 {
@@ -2416,7 +2422,7 @@ pre.snippet {
 
 /* Phones: dialogs rise as inset sheets with thumb-sized actions. */
 @media (max-width: 640px) {
-  [data-slot="dialog-content"]:not(.more-sheet),
+  [data-slot="dialog-content"],
   [data-slot="alert-dialog-content"],
   .dlg-wide {
     width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
@@ -2425,6 +2431,12 @@ pre.snippet {
     max-height: calc(100vh - 24px); /* taste-skill-ignore: fallback before dvh */
     max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     padding: 20px 20px 16px;
+  }
+  /* Typing lifts the sheet to the top so the keyboard never hides the field or its actions. */
+  [data-slot="dialog-content"]:has(input:focus, textarea:focus, select:focus),
+  [data-slot="alert-dialog-content"]:has(input:focus, textarea:focus, select:focus),
+  .dlg-wide:has(input:focus, textarea:focus, select:focus) {
+    margin: max(12px, env(safe-area-inset-top)) auto auto;
   }
   .dlg-actions > .btn {
     flex: 1 1 auto;
