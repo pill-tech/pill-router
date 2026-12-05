@@ -1,4 +1,6 @@
-import { vi } from "vitest"
+import { screen, waitFor, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
+import { expect, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import { ApiError } from "../api/errors"
 
@@ -42,4 +44,17 @@ export function stubFetchWithDemo(overrides: Record<string, unknown> = {}) {
   })
   vi.stubGlobal("fetch", fn)
   return calls
+}
+
+function groupTriggers(): HTMLElement[] {
+  return screen.queryAllByRole("heading", { level: 3 }).flatMap((h) => within(h).queryAllByRole("button"))
+}
+
+/** Open every collapsed provider group (Accounts, banked resets): they start closed. */
+export async function openGroups() {
+  const user = userEvent.setup()
+  await waitFor(() => expect(groupTriggers().length).toBeGreaterThan(0))
+  for (const b of groupTriggers()) {
+    if (b.getAttribute("aria-expanded") === "false") await user.click(b)
+  }
 }

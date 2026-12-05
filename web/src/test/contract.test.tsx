@@ -7,7 +7,7 @@ import { Access, mcpState, spentThisMonth, utcMonth } from "../views/Access"
 import { Accounts, PROVIDER_ID, configKey, providerSlug, signinBody } from "../views/Accounts"
 import { Resets, policyScope } from "../views/Resets"
 import { deleteRoute } from "../views/Routes"
-import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openGroups, reply, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 const toastMock = vi.hoisted(() => {
   const fn = Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() })
@@ -44,6 +44,7 @@ function planRow(title: string): HTMLElement {
 async function spendFirstGrant() {
   const user = userEvent.setup()
   render(<Resets />)
+  await openGroups()
   await screen.findByText("Weekly reset · Claude Max #1")
   await user.click(within(planRow("Weekly reset · Claude Max #1")).getByRole("button", { name: /^Spend now/ }))
   const dlg = await screen.findByRole("alertdialog")
@@ -89,6 +90,7 @@ describe("Spend now", () => {
   test("is disabled on hold or when the grant isn't usable now", async () => {
     calls = stubFetchWithDemo()
     render(<Resets />)
+    await openGroups()
     await screen.findByText("Fable reset · Claude Max #5")
     expect(screen.getByRole("button", { name: "Spend now: Fable reset on Claude Max #5" })).toBeDisabled()
     expect(screen.getByRole("button", { name: "Spend now: Week restart on OpenAI Pro #1" })).toBeDisabled()
@@ -121,6 +123,7 @@ describe("Reset policy", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Resets />)
+    await openGroups()
     const group = await screen.findByRole("radiogroup", { name: "Policy for Claude Code" })
     await user.click(within(group).getByRole("radio", { name: "Suggest" }))
     await waitFor(() =>
@@ -135,6 +138,7 @@ describe("Reset policy", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Resets />)
+    await openGroups()
     const group = await screen.findByRole("radiogroup", { name: "Policy for Fable reset on Claude Max #5" })
     expect(within(group).getByRole("radio", { name: "Hold" })).toBeChecked()
     await user.click(within(group).getByRole("radio", { name: "Default" }))
@@ -160,6 +164,7 @@ describe("Re-sign-in", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Accounts />)
+    await openGroups()
     await screen.findByText("Claude Max #4")
     const before = calls.length
     await user.click(screen.getByRole("button", { name: "Sign in" }))
@@ -222,6 +227,7 @@ describe("Sign-in readiness", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Accounts />)
+    await openGroups()
     await screen.findByText("Claude Max #4")
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
     await user.click(screen.getByRole("button", { name: "Add account" }))
@@ -237,6 +243,7 @@ describe("Sign-in readiness", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Accounts />)
+    await openGroups()
     await screen.findByText("Claude Max #4")
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
     await user.click(screen.getByRole("button", { name: "Add account" }))
@@ -283,6 +290,7 @@ describe("Sign-in readiness", () => {
       },
     })
     render(<Accounts />)
+    await openGroups()
     await screen.findByText("Claude Max #4")
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
     await user.click(screen.getByRole("button", { name: "Add account" }))

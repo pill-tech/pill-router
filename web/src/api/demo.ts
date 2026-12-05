@@ -58,7 +58,7 @@ const SEEDS: Seed[] = [
   { id: "cc-max-5", provider: "claude_code", label: "Claude Max #5", plan: "max_20x", buckets: [bucket("five_hour", 64, 1.08), bucket("seven_day", 35, 160), bucket("scoped_weekly:fable", 75, 160, { allowance_of_weekly: 0.5 })] },
   { id: "codex-pro-1", provider: "codex", label: "OpenAI Pro #1", plan: "pro", buckets: [bucket("five_hour", 22, 3.33), bucket("seven_day", 63, 139)] },
   { id: "codex-pro-2", provider: "codex", label: "OpenAI Pro #2", plan: "pro", buckets: [bucket("five_hour", 14, 4.5), bucket("seven_day", 47, 150)] },
-  { id: "ag-ultra-1", provider: "antigravity", label: "Antigravity Ultra #1", plan: "ultra", buckets: [bucket("family_five_hour:claude_gpt", 70, 2.67), bucket("family_seven_day:gemini_argon", 31, 26), bucket("family_seven_day:gemini", 12, 26)] },
+  { id: "ag-ultra-1", provider: "antigravity", label: "Antigravity Ultra #1", plan: "ultra", buckets: [bucket("family_five_hour:claude_gpt", 60, 2.67), bucket("family_five_hour:gemini_argon", 25, 3.4), bucket("family_five_hour:gemini", 4, 4.9)] },
   { id: "ag-ultra-2", provider: "antigravity", label: "Antigravity Ultra #2", plan: "ultra", verify: true },
   { id: "muse-1", provider: "muse", label: "Muse #1", plan: "standard", buckets: [bucket("seven_day", 24, 98)] },
 ]

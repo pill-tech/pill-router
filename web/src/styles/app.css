@@ -1565,6 +1565,132 @@ textarea.input {
   gap: 8px;
 }
 
+/* Disclosure: a provider or account header that opens in place. The trigger is
+   the full start-aligned header; its chevron sits on the start edge and nested
+   content lines up with the text after it. */
+.pgroups {
+  --disc-in: 24px;
+  border-bottom: 1px solid var(--edge); /* taste-skill-ignore: the portal's ledger rule, same as .rows */
+}
+.pgroup {
+  border-top: 1px solid var(--edge); /* taste-skill-ignore: the portal's ledger rule, same as .row */
+}
+[data-slot="collapsible-trigger"].disc {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+[data-slot="collapsible-trigger"].disc:hover {
+  background: transparent;
+}
+.disc > svg.ic {
+  margin-top: 2px;
+  color: var(--mu);
+}
+.disc:hover > svg.ic,
+.disc[data-open] > svg.ic {
+  color: var(--tx);
+}
+.pgroup-h {
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+}
+.pgroup-h .disc {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-height: 52px;
+  padding: 14px 0;
+}
+.pgroup-h .disc > svg.ic {
+  margin: 0 -2px 0 0;
+}
+.pgroup-h .mu,
+.pgroup-h .figs {
+  font-size: 13px;
+  font-weight: 400;
+}
+.pgroup-h .figs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin-left: auto;
+  color: var(--mu);
+}
+.pgroup-h .figs b {
+  color: var(--tx);
+  font-weight: 600;
+}
+.pgroup > .rows {
+  margin: 0 0 16px var(--disc-in);
+}
+.pgroup > .rows:last-child {
+  border-bottom: 0;
+}
+.disc-t {
+  display: block;
+  min-width: 0;
+}
+.disc .nm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.row .t .disc .nm b {
+  display: inline;
+}
+.use {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 4px 40px;
+  padding: 0 0 16px var(--disc-in);
+}
+.use-q .lrow:first-child {
+  border-top: 0;
+  padding-top: 2px;
+}
+.use-kv {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  margin: 0;
+  padding-top: 2px;
+  font-size: 13px;
+}
+.use-kv > div {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  gap: 12px;
+}
+.use-kv dt {
+  color: var(--mu);
+}
+.use-kv dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.use-kv .ln {
+  display: block;
+}
+.use-kv .ln + .ln {
+  margin-top: 2px;
+}
+
 .code {
   display: flex;
   align-items: center;
@@ -2035,6 +2161,17 @@ pre.snippet {
   }
   .row.head {
     display: none;
+  }
+  .pgroup-h .figs {
+    flex-basis: 100%;
+    margin-left: 0;
+    padding-left: var(--disc-in);
+  }
+  .use {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .use-kv > div {
+    grid-template-columns: 72px minmax(0, 1fr);
   }
   [data-slot="toast-region"] {
     right: 16px;

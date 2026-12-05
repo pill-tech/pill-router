@@ -8,7 +8,7 @@ import { portalAgent } from "../lib/agent"
 import { Access } from "../views/Access"
 import { Accounts } from "../views/Accounts"
 import { Resets } from "../views/Resets"
-import { stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openGroups, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 let approve = false
 const agent = createAgent({ allow: (step) => !step.confirm || approve })
@@ -21,6 +21,7 @@ afterEach(() => vi.unstubAllGlobals())
 
 test("an agent can find and change every reset control", async () => {
   render(<Resets />)
+  await openGroups()
   await screen.findByText("Fable reset · Claude Max #5")
   const entries = agent.snapshot().filter((e) => !e.offPage && e.component !== "more")
   for (const e of entries) expect(e.label, `${e.component} ${e.ref} has no name`).toBeTruthy()
@@ -42,6 +43,7 @@ test("an agent can find and change every reset control", async () => {
 
 test("spending a reset needs the person's approval", async () => {
   render(<Resets />)
+  await openGroups()
   await screen.findByText("Fable reset · Claude Max #5")
   const spend = agent.snapshot().find((e) => !e.offPage && e.label === "Spend now: Weekly reset on Claude Max #1")
   expect(spend, "Spend now is missing from the snapshot").toBeTruthy()
@@ -115,6 +117,7 @@ test("an agent can't change access switches without the person", async () => {
 test("the HTTP OAuth switch needs the person", async () => {
   window.history.replaceState(null, "", "/accounts")
   render(<Accounts />)
+  await openGroups()
   await screen.findByRole("switch", { name: "HTTP OAuth for Claude Max #1" })
   const e = agent.snapshot().find((x) => !x.offPage && x.label === "HTTP OAuth for Claude Max #1")
   expect(e?.confirm).toBeTruthy()

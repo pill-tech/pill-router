@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
 import { toast } from "@ui-sdk/react/toast"
 import { ApiError, isDemo, post } from "../api/client"
 import type {
@@ -16,9 +17,10 @@ import type {
   ResetsResponse,
   SpendResponse,
 } from "../api/types"
+import { Icon } from "../components/Icon"
 import { RunwayChart } from "../components/RunwayChart"
 import { BlockError, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, notifyInfo, notifyOk, notifyWarn, run } from "../components/ui"
-import { PROVIDERS, accountName, ago, hours, providerName, providerShort, scopeName, usd, when } from "../lib/format"
+import { PROVIDERS, accountName, ago, hours, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
 import { invalidate, useNow, useResource } from "../lib/resource"
 
 interface GrantRow {
@@ -35,6 +37,18 @@ function whenNote(r: Recommendation | undefined, provider: Provider): string {
   if (r.trigger === "expiry_harvest") return "Before it expires"
   if (r.action.type === "wait") return "Waiting"
   return ""
+}
+
+function scheduledAt(r: Recommendation | undefined): string | null {
+  return r?.scheduled_at ?? (r?.action.type === "schedule_at" ? r.action.at : null)
+}
+
+/** `3 resets · 1 scheduled`, or `· 2 ready` when none is scheduled. */
+export function resetSummary(rows: GrantRow[]): string {
+  const scheduled = rows.filter((r) => scheduledAt(r.rec) && r.grant.effective_mode !== "hold" && r.rec?.action.type !== "hold").length
+  const ready = rows.filter((r) => r.grant.usable_now).length
+  const tail = scheduled ? `${scheduled} scheduled` : ready ? `${ready} ready` : null
+  return [plural(rows.length, "reset"), tail].filter(Boolean).join(" · ")
 }
 
 export type PolicyScope = "grant" | "provider" | "global"
@@ -111,7 +125,7 @@ function PlanRow({
   setPolicy: (b: ResetPolicyBody) => void
 }) {
   const { grant: g, account: a, rec } = row
-  const scheduled = rec?.scheduled_at ?? (rec?.action.type === "schedule_at" ? rec.action.at : null)
+  const scheduled = scheduledAt(rec)
   const expSoon = !!g.expires_at && Date.parse(g.expires_at) - now < 48 * 3_600_000
   const mode = g.effective_mode
   const scope = g.scope.type === "all_models" ? "All models" : `${scopeName(g.scope.value)} only`
@@ -343,10 +357,26 @@ export function Resets() {
         ) : rows.length === 0 ? (
           <Empty>No banked resets on any account.</Empty>
         ) : (
-          <div className="rows">
-            {rows.map((r) => (
-              <PlanRow key={r.grant.id} row={r} now={now} autoConsume={autoConsume} policy={policy} setPolicy={setPolicy} />
-            ))}
+          <div className="pgroups">
+            {grantProviders.map((p) => {
+              const mine = rows.filter((r) => r.account.provider === p)
+              return (
+                <Collapsible className="pgroup" key={p}>
+                  <h3 className="pgroup-h">
+                    <CollapsibleTrigger className="disc">
+                      <Icon name="down" size="sm" />
+                      <span className="nm">{providerName[p]}</span>
+                      <span className="mu num">{resetSummary(mine)}</span>
+                    </CollapsibleTrigger>
+                  </h3>
+                  <CollapsiblePanel className="rows">
+                    {mine.map((r) => (
+                      <PlanRow key={r.grant.id} row={r} now={now} autoConsume={autoConsume} policy={policy} setPolicy={setPolicy} />
+                    ))}
+                  </CollapsiblePanel>
+                </Collapsible>
+              )
+            })}
           </div>
         )}
       </section>

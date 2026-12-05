@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@ui-sdk/react/dialog"
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
@@ -6,12 +7,45 @@ import { NumberInput, NumberInputControl, NumberInputGroup } from "@ui-sdk/react
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from "@ui-sdk/react/password-input"
 import { Textarea } from "@ui-sdk/react/textarea"
 import { del, errorMessage, isDemo, patch, post, put } from "../api/client"
-import type { Account, ApiProvider, Dialect, Provider, ProviderBody, SigninComplete, SigninProviderStatus, SigninProviders, SigninStart, SigninStartBody } from "../api/types"
+import type {
+  Account,
+  ApiProvider,
+  Dialect,
+  Provider,
+  ProviderBody,
+  SigninComplete,
+  SigninProviderStatus,
+  SigninProviders,
+  SigninStart,
+  SigninStartBody,
+  UsageResponse,
+  UsageTotals,
+} from "../api/types"
 import { Icon } from "../components/Icon"
-import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk, run } from "../components/ui"
-import { PROVIDERS, ago, dialectName, httpOauthAllowed, providerName, skipReason, statusLabel, usd } from "../lib/format"
+import { Bar, BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk, run } from "../components/ui"
+import {
+  PROVIDERS,
+  ago,
+  bucketLabel,
+  bucketOrder,
+  clamp,
+  compact,
+  dialectName,
+  httpOauthAllowed,
+  pct,
+  plural,
+  providerName,
+  ratioPct,
+  scopeName,
+  skipReason,
+  statusLabel,
+  until,
+  usd,
+  when,
+} from "../lib/format"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { navigate, useQuery } from "../lib/router"
+import { pooledBuckets } from "./Overview"
 
 // ------------------------------------------------------------------ sign-in
 
@@ -295,7 +329,110 @@ function RenameDialog({ account, onClose }: { account: Account | null; onClose: 
   )
 }
 
-function AccountRow({ a, now, onSignin, onRename }: { a: Account; now: number; onSignin: (a: Account) => void; onRename: (a: Account) => void }) {
+/** `39 accounts`, or `39 · 2 issues` when some are not serving. */
+export function groupSummary(accounts: Account[]): string {
+  const issues = accounts.filter((a) => statusLabel(a) !== "Active").length
+  return issues ? `${accounts.length} · ${plural(issues, "issue")}` : plural(accounts.length, "account")
+}
+
+function tokensOf(u: UsageTotals): number {
+  return u.input_tokens + u.output_tokens + u.reasoning_tokens + u.cache_read_tokens + u.cache_write_tokens
+}
+
+function bucketNote(eligible: boolean | undefined, reason: string | null | undefined, resetsAt: string | null, now: number): string {
+  if (eligible === false) return !reason || reason === "VALIDATION_REQUIRED" ? "Verify" : reason
+  return `resets in ${until(resetsAt, now)}`
+}
+
+function AccountUsage({ a, usage, now }: { a: Account; usage: UsageTotals | undefined; now: number }) {
+  const buckets = [...a.buckets].sort((x, y) => bucketOrder(x.key) - bucketOrder(y.key))
+  return (
+    <div className="use">
+      <div className="use-q">
+        {buckets.length === 0 ? (
+          <div className="lrow">
+            <span className="n mu">No live quota</span>
+          </div>
+        ) : (
+          buckets.map((b) => {
+            const left = clamp(100 - b.used_pct)
+            return (
+              <div className="lrow" key={b.key}>
+                <span className="n">
+                  {bucketLabel(b.key, a.provider)}
+                  <span>{bucketNote(b.eligible, b.ineligible_reason, b.resets_at, now)}</span>
+                </span>
+                <span className="v">{pct(left)} left</span>
+                <Bar value={left} low={left < 20} />
+              </div>
+            )
+          })
+        )}
+      </div>
+      <dl className="use-kv">
+        <div>
+          <dt>24h</dt>
+          <dd className="num">
+            {usage && usage.requests > 0
+              ? [
+                  plural(usage.requests, "request"),
+                  `${compact(tokensOf(usage))} tokens`,
+                  usage.cache_read_tokens > 0 ? `${ratioPct(usage.cache_hit_rate)} cached` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              : "No requests"}
+          </dd>
+        </div>
+        {a.grants.length > 0 ? (
+          <div>
+            <dt>Resets</dt>
+            <dd>
+              {a.grants.map((g) => (
+                <span className="ln" key={g.id}>
+                  {g.label || "Reset"}
+                  {g.scope.type === "scoped" ? ` · ${scopeName(g.scope.value)}` : ""}
+                  {g.resets_left > 1 ? ` ×${g.resets_left}` : ""}
+                  {g.expires_at ? ` · expires ${when(g.expires_at, now)}` : ""}
+                  {g.usable_now ? "" : " · not ready"}
+                </span>
+              ))}
+            </dd>
+          </div>
+        ) : null}
+        {a.lock ? (
+          <div>
+            <dt>{a.lock.kind === "hard" ? "Out of quota" : "Cooling down"}</dt>
+            <dd>
+              <span className="num">{until(a.lock.until, now)}</span>
+              {a.lock.reason ? <span className="ln mu">{a.lock.reason}</span> : null}
+            </dd>
+          </div>
+        ) : null}
+        {a.last_error ? (
+          <div>
+            <dt>Last error</dt>
+            <dd className="err-txt">{a.last_error}</dd>
+          </div>
+        ) : null}
+      </dl>
+    </div>
+  )
+}
+
+function AccountRow({
+  a,
+  now,
+  usage,
+  onSignin,
+  onRename,
+}: {
+  a: Account
+  now: number
+  usage: UsageTotals | undefined
+  onSignin: (a: Account) => void
+  onRename: (a: Account) => void
+}) {
   const status = statusLabel(a)
   const critical = a.enabled && (a.needs_signin || a.validation_required)
   const toggle = (body: Record<string, boolean>, ok: string) =>
@@ -304,68 +441,122 @@ function AccountRow({ a, now, onSignin, onRename }: { a: Account; now: number; o
       invalidate()
     }, ok)
   return (
-    <div className="row acct">
-      <div className="t">
-        <b>{a.label || a.id}</b>
-        <span className="sub">
-          {[a.plan_tier, a.last_checked_at ? `Checked ${ago(a.last_checked_at, now)}` : null].filter(Boolean).join(" · ")}
-        </span>
-      </div>
-      <div className="c2">
-        <span className={critical ? "tag tag-crit" : status === "Active" ? "tag tag-mu" : "tag tag-line"}>{status}</span>
-      </div>
-      <div className="c3 mode">
-        {httpOauthAllowed(a.provider) && a.http_oauth_supported ? (
-          <SwitchRow
-            label={`HTTP OAuth for ${a.label}`}
-            checked={a.http_oauth_enabled}
-            agentConfirm={`Switches ${a.label} between HTTP OAuth and ACP`}
-            onChange={(v) => toggle({ http_oauth_enabled: v }, v ? "HTTP OAuth on" : "Back to ACP")}
+    <Collapsible className="acct-item">
+      <div className="row acct">
+        <div className="t">
+          <CollapsibleTrigger className="disc">
+            <Icon name="down" size="sm" />
+            <span className="disc-t">
+              <span className="nm">
+                <b>{a.label || a.id}</b>
+                {a.plan_tier ? <span className="tag tag-mu">{a.plan_tier}</span> : null}
+              </span>
+              {a.last_checked_at ? <span className="sub">Checked {ago(a.last_checked_at, now)}</span> : null}
+            </span>
+          </CollapsibleTrigger>
+        </div>
+        <div className="c2">
+          <span className={critical ? "tag tag-crit" : status === "Active" ? "tag tag-mu" : "tag tag-line"}>{status}</span>
+        </div>
+        <div className="c3 mode">
+          {httpOauthAllowed(a.provider) && a.http_oauth_supported ? (
+            <SwitchRow
+              label={`HTTP OAuth for ${a.label}`}
+              checked={a.http_oauth_enabled}
+              agentConfirm={`Switches ${a.label} between HTTP OAuth and ACP`}
+              onChange={(v) => toggle({ http_oauth_enabled: v }, v ? "HTTP OAuth on" : "Back to ACP")}
+            >
+              <span>{a.http_oauth_enabled ? "HTTP OAuth" : "ACP"}</span>
+            </SwitchRow>
+          ) : (
+            <span className="tag tag-mu">ACP only</span>
+          )}
+        </div>
+        <div className="acts">
+          {a.needs_signin ? (
+            <Button className="btn btn-sm btn-inv" onClick={() => onSignin(a)}>
+              Sign in
+            </Button>
+          ) : null}
+          <Button
+            className="btn btn-sm"
+            aria-label={`Check ${a.label}`}
+            onClick={() =>
+              run(async () => {
+                await post(`/api/accounts/${encodeURIComponent(a.id)}/health`)
+                invalidate()
+              }, `${a.label} checked`)
+            }
           >
-            <span>{a.http_oauth_enabled ? "HTTP OAuth" : "ACP"}</span>
-          </SwitchRow>
-        ) : (
-          <span className="tag tag-mu">ACP only</span>
-        )}
-      </div>
-      <div className="acts">
-        {a.needs_signin ? (
-          <Button className="btn btn-sm btn-inv" onClick={() => onSignin(a)}>
-            Sign in
+            Check
           </Button>
-        ) : null}
-        <Button
-          className="btn btn-sm"
-          aria-label={`Check ${a.label}`}
-          onClick={() =>
-            run(async () => {
-              await post(`/api/accounts/${encodeURIComponent(a.id)}/health`)
+          <Button className="btn btn-sm" aria-label={`Rename ${a.label || a.id}`} onClick={() => onRename(a)}>
+            Rename
+          </Button>
+          <SwitchRow label={`Enable ${a.label}`} checked={a.enabled} onChange={(v) => toggle({ enabled: v }, v ? `${a.label} enabled` : `${a.label} disabled`)}>
+            {a.enabled ? "On" : "Off"}
+          </SwitchRow>
+          <Confirm
+            trigger="Remove"
+            triggerClass="btn btn-sm btn-ghost"
+            title={`Remove ${a.label}?`}
+            description="Its tokens are wiped from the vault and it leaves every route."
+            confirmLabel="Remove"
+            onConfirm={async () => {
+              await del(`/api/accounts/${encodeURIComponent(a.id)}`)
               invalidate()
-            }, `${a.label} checked`)
-          }
-        >
-          Check
-        </Button>
-        <Button className="btn btn-sm" aria-label={`Rename ${a.label || a.id}`} onClick={() => onRename(a)}>
-          Rename
-        </Button>
-        <SwitchRow label={`Enable ${a.label}`} checked={a.enabled} onChange={(v) => toggle({ enabled: v }, v ? `${a.label} enabled` : `${a.label} disabled`)}>
-          {a.enabled ? "On" : "Off"}
-        </SwitchRow>
-        <Confirm
-          trigger="Remove"
-          triggerClass="btn btn-sm btn-ghost"
-          title={`Remove ${a.label}?`}
-          description="Its tokens are wiped from the vault and it leaves every route."
-          confirmLabel="Remove"
-          onConfirm={async () => {
-            await del(`/api/accounts/${encodeURIComponent(a.id)}`)
-            invalidate()
-            notifyOk(`${a.label} removed`)
-          }}
-        />
+              notifyOk(`${a.label} removed`)
+            }}
+          />
+        </div>
       </div>
-    </div>
+      <CollapsiblePanel>
+        <AccountUsage a={a} usage={usage} now={now} />
+      </CollapsiblePanel>
+    </Collapsible>
+  )
+}
+
+function ProviderAccounts({
+  provider,
+  accounts,
+  usage,
+  now,
+  onSignin,
+  onRename,
+}: {
+  provider: Provider
+  accounts: Account[]
+  usage: UsageResponse | undefined
+  now: number
+  onSignin: (a: Account) => void
+  onRename: (a: Account) => void
+}) {
+  const pooled = pooledBuckets(accounts)
+  return (
+    <Collapsible className="pgroup">
+      <h3 className="pgroup-h">
+        <CollapsibleTrigger className="disc">
+          <Icon name="down" size="sm" />
+          <span className="nm">{providerName[provider]}</span>
+          <span className="mu num">{groupSummary(accounts)}</span>
+          {pooled.length > 0 ? (
+            <span className="figs num">
+              {pooled.map((b) => (
+                <span key={b.key}>
+                  {bucketLabel(b.key, provider)} <b>{pct(b.remaining)}</b>
+                </span>
+              ))}
+            </span>
+          ) : null}
+        </CollapsibleTrigger>
+      </h3>
+      <CollapsiblePanel className="rows">
+        {accounts.map((a) => (
+          <AccountRow key={a.id} a={a} now={now} usage={usage?.by_target[`acct:${a.id}`]} onSignin={onSignin} onRename={onRename} />
+        ))}
+      </CollapsiblePanel>
+    </Collapsible>
   )
 }
 
@@ -606,6 +797,7 @@ export function Accounts() {
   const accounts = useResource<{ accounts: Account[] }>("/api/accounts")
   const providers = useResource<{ providers: ApiProvider[] }>("/api/providers")
   const signinProviders = useResource<SigninProviders>("/api/accounts/signin/providers")
+  const usage = useResource<UsageResponse>("/api/usage?hours=24")
   const [signin, setSignin] = useState<SigninSeed | null>(null)
   const [renaming, setRenaming] = useState<Account | null>(null)
   const [provDialog, setProvDialog] = useState<{ open: boolean; editing: ApiProvider | null }>({ open: false, editing: null })
@@ -641,7 +833,7 @@ export function Accounts() {
         <Stamp at={accounts.updatedAt} />
       </div>
 
-      <ReloadNotice resources={[accounts, providers]} />
+      <ReloadNotice resources={[accounts, providers, usage]} />
 
       <section aria-labelledby="subs-h">
         <div className="sec-h">
@@ -658,27 +850,19 @@ export function Accounts() {
         ) : list.length === 0 ? (
           <Empty>No subscription accounts yet.</Empty>
         ) : (
-          groups.map((p) => (
-            <div key={p} style={{ marginTop: 16 }}>
-              <div className="group-h">
-                <h3>{providerName[p]}</h3>
-                <span className="mu">{httpOauthAllowed(p) ? "ACP by default" : "ACP only"}</span>
-              </div>
-              <div className="rows">
-                {list
-                  .filter((a) => a.provider === p)
-                  .map((a) => (
-                    <AccountRow
-                      key={a.id}
-                      a={a}
-                      now={now}
-                      onSignin={(x) => setSignin({ provider: x.provider, label: x.label, accountId: x.id })}
-                      onRename={setRenaming}
-                    />
-                  ))}
-              </div>
-            </div>
-          ))
+          <div className="pgroups">
+            {groups.map((p) => (
+              <ProviderAccounts
+                key={p}
+                provider={p}
+                accounts={list.filter((a) => a.provider === p)}
+                usage={usage.data}
+                now={now}
+                onSignin={(x) => setSignin({ provider: x.provider, label: x.label, accountId: x.id })}
+                onRename={setRenaming}
+              />
+            ))}
+          </div>
         )}
       </section>
 
