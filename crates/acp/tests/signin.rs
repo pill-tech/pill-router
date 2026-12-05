@@ -87,7 +87,8 @@ async fn mock_provider() -> (String, Seen) {
 
 fn manager(e: &Env, settings: SigninSettings) -> SigninManager {
     let http = reqwest::Client::new();
-    let pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), http.clone());
+    let pollers =
+        PollerLoop::default_pollers(&e.config, &e.data_dir(), http.clone(), &e.db, &e.vault);
     SigninManager::new(
         e.config.clone(),
         e.db.clone(),
@@ -399,7 +400,8 @@ async fn live_signin_settings_follow_config_reloads() {
     use pill_router_acp::SigninSettingsSource;
     let (e, _base, _seen, _) = setup().await;
     let http = reqwest::Client::new();
-    let pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), http.clone());
+    let pollers =
+        PollerLoop::default_pollers(&e.config, &e.data_dir(), http.clone(), &e.db, &e.vault);
     let m = SigninManager::new(
         e.config.clone(),
         e.db.clone(),

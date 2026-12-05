@@ -318,6 +318,104 @@ async fn antigravity_poller_uses_only_the_harness_status_probe() {
     assert!(r.validation_required);
 }
 
+const AG_DEBUG_LOG: &str = r#"DEBUG agy: loadCodeAssist response: {'currentTier': {'id': 'free-tier'}, 'paidTier': {'id': 'g1-pro-tier'}}
+DEBUG agy: CCPA fetchAvailableModels raw response:
+{
+  "models": {
+    "claude-opus-5-5": {"quotaInfo": {"remainingFraction": 0.25, "resetTime": "2030-01-01T05:00:00Z"}},
+    "gemini-4-argon": {"quotaInfo": {"remainingFraction": 0.5}},
+    "tab_flash_lite_preview": {"quotaInfo": {"remainingFraction": 0.0}}
+  }
+}
+"#;
+
+fn use_ag_probe(e: &common::Env, args: Vec<String>) {
+    e.config
+        .update(|c| {
+            c.harness.binaries.insert(
+                SubscriptionProvider::Antigravity,
+                HarnessBinary {
+                    path: mock_bin(),
+                    args: args.clone(),
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_poller_reads_quota_from_an_acp_debug_probe() {
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    let log = e.data_dir().join("ag-debug.log");
+    std::fs::write(&log, AG_DEBUG_LOG).unwrap();
+    use_ag_probe(
+        &e,
+        vec!["--mock-ag-debug".into(), log.display().to_string()],
+    );
+    let p = AntigravityPoller::new(e.config.clone(), e.data_dir());
+    let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
+    assert!(!r.passive && !r.needs_signin, "{r:?}");
+    assert_eq!(r.plan_tier.as_deref(), Some("g1-pro-tier"));
+    let mut keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "family_five_hour:claude_gpt",
+            "family_five_hour:gemini_argon"
+        ]
+    );
+    // The probe ran in its own short-lived home: the account home is untouched.
+    let home = account_home(&e.data_dir(), SubscriptionProvider::Antigravity, "ag1");
+    assert!(!home.join("mock-methods.log").exists());
+    assert!(!home.join("tmp").exists());
+
+    // A server that falls back to a browser login is stopped at once.
+    std::fs::write(
+        &log,
+        "DEBUG agy: RefreshError('invalid_scope')\nDEBUG agy: Launching browser login flow\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
+    assert!(r.needs_signin, "{r:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+
+    // A server without quota in its debug log: keep harness-observed state.
+    use_ag_probe(&e, vec![]);
+    let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
+    assert!(r.passive && r.buckets.is_empty());
+
+    // A server that never answers is bounded by the probe timeout.
+    std::fs::write(&log, "still starting __hang__\n").unwrap();
+    use_ag_probe(
+        &e,
+        vec!["--mock-ag-debug".into(), log.display().to_string()],
+    );
+    let quick = AntigravityPoller::new(e.config.clone(), e.data_dir())
+        .with_probe_timeout(std::time::Duration::from_secs(2));
+    assert!(matches!(
+        quick.poll(&a, Some(&cred("ok"))).await,
+        Err(pill_router_acp::PollError::Transport(_))
+    ));
+
+    // The configured status command still takes precedence over the probe.
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_status_command = Some(HarnessBinary {
+                path: mock_bin(),
+                args: vec!["ag-status".into()],
+            });
+            Ok(())
+        })
+        .unwrap();
+    let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
+    assert_eq!(r.buckets.len(), 1);
+    assert_eq!(r.buckets[0].key.to_string(), "family_five_hour:claude_gpt");
+}
+
 #[tokio::test]
 async fn passive_poll_keeps_harness_observed_buckets() {
     let (e, _) = setup().await;
@@ -627,7 +725,7 @@ async fn poller_loop_updates_graph_db_status_and_calls_hook() {
     e.store_credential("a2", SubscriptionProvider::ClaudeCode, "expired");
     e.store_credential("cx1", SubscriptionProvider::Codex, "good");
     let http = reqwest::Client::new();
-    let pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), http);
+    let pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), http, &e.db, &e.vault);
     let lp = PollerLoop::new(
         e.config.clone(),
         e.pool.clone(),
@@ -730,7 +828,13 @@ impl QuotaPoller for SlowPoller {
 async fn one_slow_account_cannot_stall_a_polling_pass() {
     let (e, _) = setup().await;
     e.store_credential("cx1", SubscriptionProvider::Codex, "good");
-    let mut pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), reqwest::Client::new());
+    let mut pollers = PollerLoop::default_pollers(
+        &e.config,
+        &e.data_dir(),
+        reqwest::Client::new(),
+        &e.db,
+        &e.vault,
+    );
     pollers.insert(SubscriptionProvider::ClaudeCode, Arc::new(SlowPoller));
     let lp = PollerLoop::new(
         e.config.clone(),
@@ -760,7 +864,13 @@ async fn poll_loop_refreshes_after_401_and_retries() {
         e.pool.clone(),
         e.db.clone(),
         e.vault.clone(),
-        PollerLoop::default_pollers(&e.config, &e.data_dir(), reqwest::Client::new()),
+        PollerLoop::default_pollers(
+            &e.config,
+            &e.data_dir(),
+            reqwest::Client::new(),
+            &e.db,
+            &e.vault,
+        ),
     );
     lp.set_refresher(refresher(&e, &base));
     let h = lp.account_health_check("a1").await.unwrap();
@@ -824,7 +934,13 @@ async fn acp_only_accounts_never_refresh_over_http() {
             e.pool.clone(),
             e.db.clone(),
             e.vault.clone(),
-            PollerLoop::default_pollers(&e.config, &e.data_dir(), reqwest::Client::new()),
+            PollerLoop::default_pollers(
+                &e.config,
+                &e.data_dir(),
+                reqwest::Client::new(),
+                &e.db,
+                &e.vault,
+            ),
         );
         lp.set_refresher(rf.clone());
         let h = lp.check_account(&account(id, provider)).await;

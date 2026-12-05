@@ -29,6 +29,10 @@ use super::{
 
 /// Default per-account poll budget: one slow upstream cannot stall a pass.
 pub const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(25);
+/// Least per-account budget for Antigravity: its ACP probe may cold-start the
+/// server (up to [`super::antigravity::ANTIGRAVITY_PROBE_TIMEOUT`]) and wait
+/// for one of the few probe slots first.
+pub const ANTIGRAVITY_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 use crate::error::{AcpError, AcpResult};
 
 /// Called after every polling pass.
@@ -199,11 +203,24 @@ impl PollerLoop {
         *self.poll_timeout.lock() = timeout;
     }
 
-    /// The standard pollers for all four providers.
+    /// The budget for one account of `provider`: Antigravity gets at least
+    /// [`ANTIGRAVITY_POLL_TIMEOUT`] for its ACP probe.
+    fn timeout_for(&self, provider: SubscriptionProvider) -> Duration {
+        let t = *self.poll_timeout.lock();
+        match provider {
+            SubscriptionProvider::Antigravity => t.max(ANTIGRAVITY_POLL_TIMEOUT),
+            _ => t,
+        }
+    }
+
+    /// The standard pollers for all four providers. `db` and `vault` let the
+    /// Antigravity poller renew an expiring token before its ACP probe.
     pub fn default_pollers(
         config: &ConfigStore,
         data_dir: &Path,
         http: reqwest::Client,
+        db: &Database,
+        vault: &Arc<Vault>,
     ) -> PollerRegistry {
         let mut reg: PollerRegistry = PollerRegistry::new();
         reg.insert(
@@ -212,11 +229,17 @@ impl PollerLoop {
         );
         reg.insert(
             SubscriptionProvider::Codex,
-            Arc::new(OpenAiPoller::new(http, config.clone())),
+            Arc::new(OpenAiPoller::new(http.clone(), config.clone())),
         );
         reg.insert(
             SubscriptionProvider::Antigravity,
-            Arc::new(AntigravityPoller::new(config.clone(), data_dir)),
+            Arc::new(
+                AntigravityPoller::new(config.clone(), data_dir).with_token_renewal(
+                    db.clone(),
+                    vault.clone(),
+                    http,
+                ),
+            ),
         );
         reg.insert(
             SubscriptionProvider::Muse,
@@ -298,7 +321,7 @@ impl PollerLoop {
         let poller = self
             .poller(account.provider)
             .ok_or_else(|| AcpError::Config(format!("no poller for {}", account.provider)))?;
-        let timeout = *self.poll_timeout.lock();
+        let timeout = self.timeout_for(account.provider);
         let r = tokio::time::timeout(timeout, self.run_poller(&poller, &account))
             .await
             .map_err(|_| AcpError::Harness(format!("poll of `{account_id}` timed out")))?
@@ -385,7 +408,7 @@ impl PollerLoop {
 
     /// Poll one account with the per-account budget.
     async fn check_account_bounded(&self, account: &AccountConfig) -> AccountHealth {
-        let timeout = *self.poll_timeout.lock();
+        let timeout = self.timeout_for(account.provider);
         match tokio::time::timeout(timeout, self.check_account(account)).await {
             Ok(h) => h,
             Err(_) => {

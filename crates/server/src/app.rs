@@ -171,7 +171,7 @@ pub fn bootstrap(
         data_dir.clone(),
     ));
     let acp = AcpRouter::new(config.clone(), pool.clone(), db.clone(), harness.clone());
-    let pollers = PollerLoop::default_pollers(&config, &data_dir, http.clone());
+    let pollers = PollerLoop::default_pollers(&config, &data_dir, http.clone(), &db, &vault);
     let poller = Arc::new(PollerLoop::new(
         config.clone(),
         pool.clone(),

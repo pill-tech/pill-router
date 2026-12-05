@@ -56,6 +56,12 @@
 //! quota JSON from `$HOME/mock-ag.json` or a default; exits 3 with
 //! `VALIDATION_REQUIRED` on stderr when `$HOME/mock-ag-blocked` exists) and
 //! `env` (prints its environment, for isolation tests).
+//!
+//! Antigravity probe flags: with `--debug` and `--mock-ag-debug <file>`, the
+//! file's contents are written to stderr when `session/new` arrives (the
+//! server's debug log). If they contain `Launching browser login flow`,
+//! `session/new` is never answered (the server waits for a browser login);
+//! the same for `__hang__` (a server that never finishes starting).
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -163,6 +169,17 @@ fn main() {
         _ => {}
     }
 
+    let debug_log = args
+        .iter()
+        .any(|a| a == "--debug")
+        .then(|| {
+            args.iter()
+                .position(|a| a == "--mock-ag-debug")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|p| std::fs::read_to_string(p).ok())
+        })
+        .flatten();
+
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     let mut lines = stdin.lock().lines();
@@ -217,6 +234,14 @@ fn main() {
                 send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
             }
             "session/new" => {
+                if let Some(log) = &debug_log {
+                    let mut err = std::io::stderr();
+                    let _ = err.write_all(log.as_bytes());
+                    let _ = err.flush();
+                    if log.contains("Launching browser login flow") || log.contains("__hang__") {
+                        continue;
+                    }
+                }
                 if mode() == "quota_new" {
                     quota_error(&mut out, &id);
                     continue;

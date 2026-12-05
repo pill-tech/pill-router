@@ -15,11 +15,15 @@ mod redeem;
 pub use anthropic::{
     AnthropicPoller, parse_anthropic_org_uuid, parse_anthropic_profile, parse_anthropic_usage,
 };
-pub use antigravity::{AntigravityPoller, parse_antigravity_quota};
+pub use antigravity::{
+    ANTIGRAVITY_PROBE_CONCURRENCY, ANTIGRAVITY_PROBE_TIMEOUT, AntigravityPoller,
+    parse_antigravity_quota,
+};
 pub use muse::{MusePoller, parse_muse_usage_json, parse_muse_usage_text};
 pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
 pub use poll_loop::{
-    AccountHealth, DEFAULT_POLL_TIMEOUT, PollerLoop, PostPollHook, apply_poll_result,
+    ANTIGRAVITY_POLL_TIMEOUT, AccountHealth, DEFAULT_POLL_TIMEOUT, PollerLoop, PostPollHook,
+    apply_poll_result,
 };
 pub(crate) use poll_loop::{persist_plan_tiers, plan_tier_change};
 pub use redeem::{

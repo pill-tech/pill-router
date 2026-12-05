@@ -11,7 +11,7 @@ use common::{Client, Env, chunk_texts, env_with, mock_bin, serve};
 use parking_lot::Mutex;
 use pill_router_acp::credentials::load_vault_credential;
 use pill_router_acp::harness::{ANTIGRAVITY_TOKEN_FILE, account_home};
-use pill_router_acp::store_vault_credential;
+use pill_router_acp::{AntigravityPoller, QuotaPoller, store_vault_credential};
 use pill_router_core::config::{AccountConfig, HarnessBinary};
 use pill_router_core::{OAuthCredential, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
@@ -531,7 +531,13 @@ async fn rejected_renewal_takes_the_account_out_of_routing_until_signin() {
         e.pool.clone(),
         e.db.clone(),
         e.vault.clone(),
-        PollerLoop::default_pollers(&e.config, &e.data_dir(), reqwest::Client::new()),
+        PollerLoop::default_pollers(
+            &e.config,
+            &e.data_dir(),
+            reqwest::Client::new(),
+            &e.db,
+            &e.vault,
+        ),
     );
     let health = lp.check_account(&account_of(&e, "a1")).await;
     assert_eq!(health.status, "needs_signin");
@@ -547,7 +553,9 @@ async fn rejected_renewal_takes_the_account_out_of_routing_until_signin() {
     assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
     assert_eq!(mock.posts.lock().len(), 1, "no second token request");
 
-    // A fresh sign-in clears the pool flag; the next passive poll is active.
+    // A fresh sign-in stores a new credential and clears the pool flag; the
+    // next passive poll is active.
+    store_for(&e, "a1", "signed-in-at", expiring_in(3600));
     e.pool.quotas().set_flags("a1", Some(false), None);
     let status = apply_poll_result(&e.pool, &e.db, &account_of(&e, "a1"), &r).unwrap();
     assert_eq!(status, "active");
@@ -556,6 +564,7 @@ async fn rejected_renewal_takes_the_account_out_of_routing_until_signin() {
     let health = lp.check_account(&account_of(&e, "a1")).await;
     assert_eq!(health.status, "active");
     assert!(!health.needs_signin);
+    assert_eq!(mock.posts.lock().len(), 1, "a valid token is not renewed");
 }
 
 #[tokio::test]
@@ -705,4 +714,81 @@ async fn router_keeps_a_shared_harness_while_another_turn_runs_on_it() {
     assert_eq!(mock.posts.lock().len(), 1);
     assert_eq!(spawns(&e, "a1"), 1);
     t1.abort();
+}
+
+/// An Antigravity poller probing the mock server, which logs quota on `--debug`.
+fn probe_poller(e: &Env) -> AntigravityPoller {
+    let log = e.data_dir().join("ag-debug.log");
+    std::fs::write(
+        &log,
+        "loadCodeAssist response: {'currentTier': {'id': 'free-tier'}}\n\
+         CCPA fetchAvailableModels raw response: {\"models\": {\"gemini-4-flash\": {\"quotaInfo\": {\"remainingFraction\": 0.5}}}}\n",
+    )
+    .unwrap();
+    e.config
+        .update(|c| {
+            c.harness.binaries.insert(
+                AG,
+                HarnessBinary {
+                    path: mock_bin(),
+                    args: vec!["--mock-ag-debug".into(), log.display().to_string()],
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    AntigravityPoller::new(e.config.clone(), e.data_dir()).with_token_renewal(
+        e.db.clone(),
+        e.vault.clone(),
+        reqwest::Client::new(),
+    )
+}
+
+#[tokio::test]
+async fn quota_probe_renews_an_expiring_token_first() {
+    let (base, mock) = token_mock().await;
+    let e = ag_env(&base);
+    let exp = expiring_in(-600);
+    store(&e, "expired-at", "rt-1", exp);
+    write_token_file(&e, &base, "expired-at", "rt-1", exp);
+    let p = probe_poller(&e);
+
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(!r.passive && !r.needs_signin, "{r:?}");
+    assert_eq!(r.buckets[0].key.to_string(), "family_five_hour:gemini");
+    assert_eq!(r.plan_tier.as_deref(), Some("free-tier"));
+
+    let posts = mock.posts.lock().clone();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0].0, "/issuer/token");
+    assert_refresh_form(&posts[0].1, "rt-1", "issuer-id", "issuer-secret");
+    assert_eq!(vault(&e).access_token.expose(), "fresh-at");
+    assert_eq!(token_file(&e)["token"], "fresh-at");
+    // The probe never ran the server inside the account home.
+    assert!(!home(&e).join("mock-methods.log").exists());
+
+    // A valid token is not renewed again.
+    p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(mock.posts.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn quota_probe_with_a_rejected_renewal_needs_signin() {
+    let (base, mock) = token_mock().await;
+    let e = ag_env(&base);
+    *mock.reply.lock() = (400, json!({"error": "invalid_grant"}));
+    let exp = expiring_in(-600);
+    store(&e, "expired-at", "rt-1", exp);
+    write_token_file(&e, &base, "expired-at", "rt-1", exp);
+
+    let p = probe_poller(&e);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(r.needs_signin && r.buckets.is_empty(), "{r:?}");
+    assert_eq!(status(&e), "needs_signin");
+    assert_eq!(vault(&e).access_token.expose(), "expired-at");
+
+    // Later polls keep the account out without spending another request.
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(r.passive, "{r:?}");
+    assert_eq!(mock.posts.lock().len(), 1);
 }
