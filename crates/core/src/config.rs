@@ -694,6 +694,17 @@ impl RouterConfig {
                 )));
             }
         }
+        if let Some(ua) = &self.pollers.anthropic_user_agent {
+            // Sent as an HTTP header value: printable ASCII only, so it can
+            // never fail `HeaderValue::from_str` (or split a header) at runtime.
+            if ua.bytes().any(|b| b < 0x20 || b == 0x7f || !b.is_ascii()) {
+                return Err(CoreError::Config(
+                    "pollers.anthropic_user_agent must be printable ASCII \
+                     (no control or non-ASCII characters)"
+                        .into(),
+                ));
+            }
+        }
         if self.server.max_body_bytes < 1024 {
             return Err(CoreError::Config(
                 "server.max_body_bytes must be at least 1024".into(),
@@ -991,6 +1002,36 @@ mod tests {
         assert_eq!(store.current().models[0].tiers.len(), 3);
         assert!(rx.has_changed().unwrap());
         assert_eq!(rx.borrow_and_update().models[0].tiers.len(), 3);
+    }
+
+    #[test]
+    fn rejects_anthropic_user_agent_that_is_not_a_header_value() {
+        for bad in [
+            "claude-cli/1.0\r\nx-evil: 1",
+            "claude-cli/1.0\n",
+            "ua\u{7f}",
+            "ua-é",
+            "a\tb",
+        ] {
+            let mut cfg = sample();
+            cfg.pollers.anthropic_user_agent = Some(bad.into());
+            assert!(cfg.validate().is_err(), "{bad:?} accepted");
+        }
+        for ok in ["claude-cli/9.9.9 (external, cli)", "  "] {
+            let mut cfg = sample();
+            cfg.pollers.anthropic_user_agent = Some(ok.into());
+            assert!(cfg.validate().is_ok(), "{ok:?} rejected");
+        }
+        let store = ConfigStore::new(sample(), None).unwrap();
+        assert!(
+            store
+                .update(|c| {
+                    c.pollers.anthropic_user_agent = Some("x\r\ny".into());
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(store.current().pollers.anthropic_user_agent.is_none());
     }
 
     #[test]

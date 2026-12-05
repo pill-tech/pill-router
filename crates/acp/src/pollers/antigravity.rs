@@ -253,11 +253,14 @@ const WEAK_SIGNIN_MARKERS: &[&str] = &["RefreshError"];
 /// removed when the poller starts.
 const PROBE_HOMES_DIR: &str = "tmp/ag-probes";
 const PROBE_HOME_PREFIX: &str = "agq";
-/// One persistent unpack directory per probe slot (`TMPDIR` of the probe):
-/// the packaged server unpacks itself here once instead of on every probe.
-/// It never holds credentials (those stay in the probe home). Kept short: the
-/// server also puts Unix sockets in `TMPDIR`, and macOS caps socket paths at
-/// 104 bytes; this is shorter than an account home's own `tmp`.
+/// One private scratch directory per probe slot, used as the probe's
+/// `TMPDIR`. The packaged server writes throwaway files here (a fresh,
+/// randomly named copy of its bundled resources on every start) and its Unix
+/// sockets; none of it is reusable and none of it is a credential (those stay
+/// in the probe home). Probes are stopped with SIGKILL, so the server never
+/// cleans up: the slot is wiped when the poller starts, before each probe and
+/// right after each probe exits. Kept short because macOS caps Unix socket
+/// paths at 104 bytes; this is shorter than an account home's own `tmp`.
 const PROBE_UNPACK_DIR: &str = "tmp/ag-unpack";
 
 /// Token renewal before a probe (the same path the harness manager uses).
@@ -294,6 +297,7 @@ impl AntigravityPoller {
     pub fn new(config: ConfigStore, data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         sweep_stale_probe_homes(&data_dir.join(PROBE_HOMES_DIR));
+        clear_dir_contents(&data_dir.join(PROBE_UNPACK_DIR));
         Self {
             config,
             data_dir,
@@ -312,8 +316,9 @@ impl AntigravityPoller {
         self.data_dir.join(PROBE_HOMES_DIR)
     }
 
-    /// Take a free unpack slot (one exists for every probe permit) and make
-    /// sure its private directory exists.
+    /// Take a free unpack slot (one exists for every probe permit), make sure
+    /// its private directory exists and empty it (a probe whose future was
+    /// dropped mid-flight leaves its files behind).
     fn unpack_slot(&self) -> std::io::Result<(UnpackSlot, PathBuf)> {
         let slot = self
             .unpack_slots
@@ -328,6 +333,7 @@ impl AntigravityPoller {
         create_private_tree(&self.data_dir, &root)?;
         let dir = root.join(slot.slot.to_string());
         crate::util::create_private_dir(&dir)?;
+        clear_dir_contents(&dir);
         Ok((slot, dir))
     }
 
@@ -480,8 +486,8 @@ impl AntigravityPoller {
         let mut cmd = provider_command(provider, &path.display().to_string(), dir.path())
             .map_err(|e| PollError::Other(e.to_string()))?;
         // HOME, GEMINI_HOME and the XDG dirs stay on the throwaway probe home
-        // (the token lives there); only the unpack/temp dir is the slot's
-        // persistent one, so the packaged server unpacks itself once.
+        // (the token lives there); TMPDIR is the slot's short scratch dir, so
+        // its socket paths stay under the macOS limit.
         cmd.env("TMPDIR", &unpack);
         cmd.args(&args)
             .stdin(Stdio::piped())
@@ -497,6 +503,7 @@ impl AntigravityPoller {
         .await;
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        clear_dir_contents(&unpack);
         drop(dir);
         let outcome = outcome.map_err(|_| {
             PollError::Transport(format!(
@@ -536,6 +543,29 @@ fn sweep_stale_probe_homes(parent: &Path) {
         if stale {
             if let Err(err) = std::fs::remove_dir_all(e.path()) {
                 tracing::warn!(error = %err, "could not remove a stale Antigravity probe home");
+            }
+        }
+    }
+}
+
+/// Remove everything inside `dir`, keeping `dir` itself. Symlinks are removed,
+/// never followed. Best effort: a missing `dir` is fine, other failures are
+/// logged (the next clear tries again).
+fn clear_dir_contents(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+        let removed = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(err) = removed {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %err, "could not clear the Antigravity probe scratch dir");
             }
         }
     }
@@ -1279,8 +1309,43 @@ mod tests {
         assert_eq!(mode(&a), 0o700);
         assert!(p.unpack_slot().is_err(), "one slot per probe permit");
         drop(slot_a);
+        std::fs::write(a.join("leftover.txt"), "x").unwrap();
         let (_again, c) = p.unpack_slot().unwrap();
-        assert_eq!(a, c, "a freed slot reuses its unpacked server");
+        assert_eq!(a, c, "a freed slot is reused");
+        assert_eq!(
+            std::fs::read_dir(&c).unwrap().count(),
+            0,
+            "a slot is emptied before the next probe uses it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_wipes_slot_dirs_without_following_symlinks() {
+        let data = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "x").unwrap();
+        let slot = data.path().join(PROBE_UNPACK_DIR).join("0");
+        std::fs::create_dir_all(slot.join("unpacked_1/lib")).unwrap();
+        std::fs::write(slot.join("cacerts_resource_1.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), slot.join("link")).unwrap();
+
+        let cfg = ConfigStore::new(Default::default(), None).unwrap();
+        let p = AntigravityPoller::new(cfg, data.path());
+        assert_eq!(
+            std::fs::read_dir(data.path().join(PROBE_UNPACK_DIR))
+                .unwrap()
+                .count(),
+            0,
+            "leftovers from an earlier run are removed"
+        );
+        assert!(
+            outside.path().join("keep.txt").exists(),
+            "symlink not followed"
+        );
+        let (_slot, dir) = p.unpack_slot().unwrap();
+        assert_eq!(dir, slot, "the slot dir is recreated on use");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[test]

@@ -65,7 +65,10 @@
 //! `--mock-ag-delay-ms <n>` waits that long on `session/new` before logging
 //! and answering (a slow server). `--mock-ag-pidfile <file>` writes the
 //! process id there at start-up, and `--mock-ag-env <file>` writes `TMPDIR`
-//! and `HOME` there (one `KEY=value` per line).
+//! and `HOME` there (one `KEY=value` per line). `--mock-ag-litter` writes a
+//! uniquely named file and a directory into `$TMPDIR` at start-up and never
+//! removes them (like the real server, which is killed before it cleans up);
+//! with `--mock-ag-env`, the file's path is added as `LITTER=`.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -195,11 +198,31 @@ fn main() {
     if let Some(p) = flag("--mock-ag-pidfile") {
         let _ = std::fs::write(p, std::process::id().to_string());
     }
+    let mut litter = String::new();
+    if args.iter().any(|a| a == "--mock-ag-litter") {
+        if let Some(tmp) = std::env::var_os("TMPDIR") {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let tag = format!("{}_{nanos}", std::process::id());
+            let tmp = PathBuf::from(tmp);
+            let file = tmp.join(format!("cacerts_resource_{tag}.txt"));
+            let _ = std::fs::create_dir_all(tmp.join(format!("unpacked_{tag}/lib")));
+            if std::fs::write(&file, vec![b'x'; 4096]).is_ok() {
+                litter = file.display().to_string();
+            }
+        }
+    }
     if let Some(p) = flag("--mock-ag-env") {
         let get = |k: &str| std::env::var(k).unwrap_or_default();
         let _ = std::fs::write(
             p,
-            format!("TMPDIR={}\nHOME={}\n", get("TMPDIR"), get("HOME")),
+            format!(
+                "TMPDIR={}\nHOME={}\nLITTER={litter}\n",
+                get("TMPDIR"),
+                get("HOME")
+            ),
         );
     }
 

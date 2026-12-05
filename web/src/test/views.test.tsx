@@ -133,6 +133,28 @@ describe("Resets", () => {
     expect(screen.queryByText("Week restart · OpenAI Pro #1")).toBeNull()
   })
 
+  test("banked resets of a provider the portal does not know yet come after the known ones", async () => {
+    const user = userEvent.setup()
+    const list = structuredClone((await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")).accounts)
+    const donor = list.find((a) => a.grants.length > 0)!
+    const extra: Account = {
+      ...donor,
+      id: "zeta-1",
+      label: "Zeta #1",
+      provider: "zeta" as Provider,
+      grants: [{ ...donor.grants[0]!, id: "zeta-grant-1" }],
+    }
+    calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: [...list, extra] } })
+    render(<Resets />)
+    const zeta = await screen.findByRole("button", { name: /^zeta/ })
+    const groups = screen.getAllByRole("heading", { level: 3 })
+    expect(groups[groups.length - 1]).toContainElement(zeta)
+    expect(screen.getByRole("button", { name: /^Claude Code/ })).toBeInTheDocument()
+    expect(screen.getByRole("radiogroup", { name: "Policy for zeta" })).toBeInTheDocument()
+    await user.click(zeta)
+    expect(await screen.findByText(/· Zeta #1$/)).toBeInTheDocument()
+  })
+
   test("auto-consume is on by default and the switch posts the policy", async () => {
     const user = userEvent.setup()
     render(<Resets />)

@@ -20,8 +20,9 @@ import type {
 import { Icon } from "../components/Icon"
 import { RunwayChart } from "../components/RunwayChart"
 import { BlockError, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, notifyInfo, notifyOk, notifyWarn, run } from "../components/ui"
-import { PROVIDERS, accountName, ago, hours, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
+import { accountName, ago, hours, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
 import { invalidate, useNow, useResource } from "../lib/resource"
+import { providerGroups } from "./Accounts"
 
 interface GrantRow {
   grant: AccountGrant
@@ -33,7 +34,7 @@ function whenNote(r: Recommendation | undefined, provider: Provider): string {
   if (!r) return "Not planned"
   if (r.effective_mode === "hold" || r.action.type === "hold") return "On hold"
   if (r.action.type === "spend_now") return "Due now"
-  if (r.trigger === "shortfall_rescue") return `When ${providerShort[provider]} runs dry`
+  if (r.trigger === "shortfall_rescue") return `When ${providerShort[provider] ?? provider} runs dry`
   if (r.trigger === "expiry_harvest") return "Before it expires"
   if (r.action.type === "wait") return "Waiting"
   return ""
@@ -143,7 +144,7 @@ function PlanRow({
   const mode = g.effective_mode
   const scope = g.scope.type === "all_models" ? "All models" : `${scopeName(g.scope.value)} only`
   const source = policy ? policyScope(policy, a.provider, g.id) : null
-  const sourceName = source === "provider" ? providerShort[a.provider] : source === "global" ? "default" : null
+  const sourceName = source === "provider" ? (providerShort[a.provider] ?? a.provider) : source === "global" ? "default" : null
   const pinned = policy ? (policy.per_grant[g.id] ?? "inherit") : null
   const blocked = mode === "hold" || !g.usable_now
   return (
@@ -244,7 +245,8 @@ export function Resets() {
         })
     : []
   const shown = scenario === "without" ? [] : marks
-  const grantProviders = PROVIDERS.filter((p) => accts.some((a) => a.provider === p && a.grants.length > 0))
+  // Known providers first, then any others the router reports (as on Accounts).
+  const grantProviders = providerGroups(accts.filter((a) => a.grants.length > 0))
   const providersWithSeries = (Object.keys(forecast.data?.series ?? {}) as Provider[]).filter((p) => (forecast.data?.series[p]?.length ?? 0) > 0)
 
   return (
@@ -381,7 +383,7 @@ export function Resets() {
                   <h3 className="pgroup-h">
                     <CollapsibleTrigger className="disc">
                       <Icon name="down" size="sm" />
-                      <span className="nm">{providerName[p]}</span>
+                      <span className="nm">{providerName[p] ?? p}</span>
                       <span className="mu num">{resetSummary(mine)}</span>
                     </CollapsibleTrigger>
                   </h3>
@@ -406,11 +408,11 @@ export function Resets() {
             {grantProviders.map((p) => (
               <div className="row pol" key={p}>
                 <span className="t">
-                  <b>{providerName[p]}</b>
+                  <b>{providerName[p] ?? p}</b>
                 </span>
                 <span className="acts">
                   <Seg
-                    label={`Policy for ${providerName[p]}`}
+                    label={`Policy for ${providerName[p] ?? p}`}
                     size="sm"
                     value={policy ? (policy.per_provider[p] ?? "inherit") : null}
                     onChange={(m) => setPolicy({ provider: p, mode: m })}

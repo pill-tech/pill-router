@@ -856,7 +856,15 @@ async fn queued_accounts_do_not_time_out_waiting_for_a_probe_slot() {
     for id in &refs {
         store_for(&e, id, "valid-at", expiring_in(3600));
     }
-    use_probe_log(&e, QUOTA_LOG, &["--mock-ag-delay-ms".into(), "500".into()]);
+    use_probe_log(
+        &e,
+        QUOTA_LOG,
+        &[
+            "--mock-ag-delay-ms".into(),
+            "500".into(),
+            "--mock-ag-litter".into(),
+        ],
+    );
     let lp = poll_loop(&e);
     lp.set_poll_timeout(std::time::Duration::from_millis(100));
     lp.set_antigravity_poll_timeout(std::time::Duration::from_secs(2));
@@ -875,15 +883,23 @@ async fn queued_accounts_do_not_time_out_waiting_for_a_probe_slot() {
         "probes ran {took:?}, faster than two at a time allows"
     );
     assert!(mock.posts.lock().is_empty(), "valid tokens are not renewed");
-    // Probe homes are gone; the two unpack dirs stay for the next pass.
+    // Probe homes are gone; the two slot dirs stay, emptied: ten probes
+    // each left files in their TMPDIR and none of them remain.
     let homes = e.data_dir().join("tmp/ag-probes");
     assert_eq!(std::fs::read_dir(&homes).unwrap().count(), 0);
     let unpack = e.data_dir().join("tmp/ag-unpack");
-    assert_eq!(std::fs::read_dir(&unpack).unwrap().count(), 2);
+    let slots: Vec<PathBuf> = std::fs::read_dir(&unpack)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .collect();
+    assert_eq!(slots.len(), 2, "{slots:?}");
+    for slot in &slots {
+        assert_eq!(std::fs::read_dir(slot).unwrap().count(), 0, "{slot:?}");
+    }
 }
 
 #[tokio::test]
-async fn probes_reuse_a_private_unpack_dir_and_keep_the_isolated_home() {
+async fn probes_wipe_their_private_tmpdir_and_keep_the_isolated_home() {
     let (base, _mock) = token_mock().await;
     let e = ag_env(&base);
     store(&e, "valid-at", "rt-1", expiring_in(3600));
@@ -891,11 +907,16 @@ async fn probes_reuse_a_private_unpack_dir_and_keep_the_isolated_home() {
     use_probe_log(
         &e,
         QUOTA_LOG,
-        &["--mock-ag-env".into(), env_file.display().to_string()],
+        &[
+            "--mock-ag-env".into(),
+            env_file.display().to_string(),
+            "--mock-ag-litter".into(),
+        ],
     );
     let p = probe_poller_keep_args(&e);
     let mut seen = Vec::new();
-    for _ in 0..2 {
+    let mut litter = Vec::new();
+    for _ in 0..3 {
         let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
         assert!(!r.buckets.is_empty(), "{r:?}");
         let text = std::fs::read_to_string(&env_file).unwrap();
@@ -906,7 +927,22 @@ async fn probes_reuse_a_private_unpack_dir_and_keep_the_isolated_home() {
                 .to_string()
         };
         seen.push((get("TMPDIR"), get("HOME")));
+        litter.push(get("LITTER"));
+        // Every probe leaves a uniquely named file in its TMPDIR (the server
+        // is killed before it cleans up); the slot is empty once it returns.
+        let tmp = PathBuf::from(get("TMPDIR"));
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "leaked files in {tmp:?}"
+        );
     }
+    for (i, f) in litter.iter().enumerate() {
+        assert!(!f.is_empty(), "probe {i} wrote no file into its TMPDIR");
+        assert!(PathBuf::from(f).starts_with(&seen[i].0), "{f}");
+        assert!(!PathBuf::from(f).exists(), "{f} leaked");
+    }
+    assert_ne!(litter[0], litter[1], "each probe writes a new file");
     let unpack = e.data_dir().join("tmp/ag-unpack");
     for (tmp, home) in &seen {
         assert!(PathBuf::from(tmp).starts_with(&unpack), "{tmp}");
@@ -918,9 +954,14 @@ async fn probes_reuse_a_private_unpack_dir_and_keep_the_isolated_home() {
     }
     assert_eq!(
         seen[0].0, seen[1].0,
-        "a sequential probe reuses its unpack dir"
+        "a sequential probe reuses its slot dir"
     );
     assert_ne!(seen[0].1, seen[1].1, "every probe gets a fresh home");
+    assert!(
+        walkdir_files(&unpack).is_empty(),
+        "{:?}",
+        walkdir_files(&unpack)
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
