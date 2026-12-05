@@ -577,7 +577,15 @@ async fn resignin_updates_the_existing_account_in_place() {
         },
     )
     .unwrap();
+    // The plan is already known, so the sign-in must not rewrite the config.
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "max_20x".into();
+            Ok(())
+        })
+        .unwrap();
     let accounts_before = e.config.current().accounts.clone();
+    let revision_before = e.config.revision();
 
     // Unknown accounts and provider mismatches are refused up front.
     let err = m
@@ -612,6 +620,7 @@ async fn resignin_updates_the_existing_account_in_place() {
 
     // No duplicate account: same config entries, same storage rows.
     assert_eq!(e.config.current().accounts, accounts_before);
+    assert_eq!(e.config.revision(), revision_before);
     assert!(e.db.get_account("a1-2").unwrap().is_none());
     assert_eq!(e.db.list_accounts().unwrap().len(), 1);
 
@@ -637,4 +646,68 @@ async fn resignin_updates_the_existing_account_in_place() {
     assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
     assert!(!e.pool.quotas().get("a1").unwrap().needs_signin);
     assert!(e.pool.locks().get(&account_key("a1"), now).is_none());
+}
+
+#[tokio::test]
+async fn first_signin_persists_the_plan_the_probe_reads() {
+    let (e, _base, _seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    let start = m
+        .start_signin(SubscriptionProvider::ClaudeCode, "Plan")
+        .await
+        .unwrap();
+    let state = query(&start.auth_url, "state");
+    // An `ag…` code gets plain OIDC claims: the token carries no plan tier.
+    let res = m
+        .complete_signin(&start.flow_id, &format!("agplan#{state}"))
+        .await
+        .unwrap();
+    let secret =
+        e.db.account_credential_secret(&e.vault, &res.account_id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        OAuthCredential::from_secret(&secret)
+            .unwrap()
+            .plan_tier
+            .is_none()
+    );
+    assert_eq!(res.plan_tier.as_deref(), Some("max_20x"));
+    assert_eq!(
+        e.config
+            .current()
+            .account(&res.account_id)
+            .unwrap()
+            .plan_tier,
+        "max_20x"
+    );
+}
+
+#[tokio::test]
+async fn resignin_records_an_upgraded_plan() {
+    let (e, _base, _seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "old-token");
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "max_5x".into();
+            Ok(())
+        })
+        .unwrap();
+    let start = m
+        .start(SubscriptionProvider::ClaudeCode, "", Some("a1"))
+        .await
+        .unwrap();
+    let state = query(&start.auth_url, "state");
+    let res = m
+        .complete_signin(&start.flow_id, &format!("agup#{state}"))
+        .await
+        .unwrap();
+    assert_eq!(res.account_id, "a1");
+    assert_eq!(res.plan_tier.as_deref(), Some("max_20x"));
+    let cfg = e.config.current();
+    assert_eq!(cfg.account("a1").unwrap().plan_tier, "max_20x");
+    // Nothing else about the account changed.
+    assert_eq!(cfg.account("a1").unwrap().label, "");
+    assert_eq!(cfg.accounts.len(), 2);
 }

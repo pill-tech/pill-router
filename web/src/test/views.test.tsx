@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { App } from "../App"
 import { Accounts } from "../views/Accounts"
 import { Resets } from "../views/Resets"
-import { stubFetchWithDemo, type Call } from "./fetch-demo"
+import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 let calls: Call[]
 beforeEach(() => {
@@ -96,5 +96,57 @@ describe("App", () => {
     }
     expect(await screen.findByText("3.8 days")).toBeInTheDocument()
     await act(async () => {})
+  })
+})
+
+describe("Rename account", () => {
+  test("a blank label cannot be saved", async () => {
+    const user = userEvent.setup()
+    render(<Accounts />)
+    await screen.findByText("Claude Max #1")
+    await user.click(screen.getByRole("button", { name: "Rename Claude Max #1" }))
+    const dialog = await screen.findByRole("dialog")
+    const input = within(dialog).getByLabelText("Label")
+    await user.clear(input)
+    await user.type(input, "   ")
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled()
+    await user.keyboard("{Enter}")
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false)
+  })
+
+  test("a rejected label keeps the dialog open with the error", async () => {
+    const user = userEvent.setup()
+    calls = stubFetchWithDemo({
+      "PATCH /api/accounts/cc-max-1": reply(400, { error: { type: "invalid_request", message: "`label` cannot contain control characters" } }),
+    })
+    render(<Accounts />)
+    await screen.findByText("Claude Max #1")
+    await user.click(screen.getByRole("button", { name: "Rename Claude Max #1" }))
+    const dialog = await screen.findByRole("dialog")
+    const input = within(dialog).getByLabelText("Label")
+    await user.clear(input)
+    await user.type(input, "Other{Enter}")
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("control characters")
+    expect(screen.getByText("Claude Max #1")).toBeInTheDocument()
+  })
+
+  // Demo state persists within this file, so the rename runs last on its own account.
+  test("sends the trimmed label and shows it in the list", async () => {
+    const user = userEvent.setup()
+    render(<Accounts />)
+    await screen.findByText("Claude Max #2")
+    await user.click(screen.getByRole("button", { name: "Rename Claude Max #2" }))
+    const dialog = await screen.findByRole("dialog")
+    const input = within(dialog).getByLabelText("Label") as HTMLInputElement
+    expect(input.value).toBe("Claude Max #2")
+    await user.clear(input)
+    await user.type(input, "  Work Claude  {Enter}")
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    const call = calls.find((c) => c.method === "PATCH" && c.url === "/api/accounts/cc-max-2")!
+    expect(call.body).toEqual({ label: "Work Claude" })
+    expect(call.headers["X-Pill-Router-CSRF"]).toBe("1")
+    expect(await screen.findByText("Work Claude")).toBeInTheDocument()
+    expect(screen.queryByText("Claude Max #2")).toBeNull()
   })
 })

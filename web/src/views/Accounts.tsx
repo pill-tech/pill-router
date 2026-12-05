@@ -212,7 +212,90 @@ function SigninDialog({ seed, readiness, onClose }: { seed: SigninSeed | null; r
 
 // ------------------------------------------------------------------ accounts
 
-function AccountRow({ a, now, onSignin }: { a: Account; now: number; onSignin: (a: Account) => void }) {
+/** Matches the router's limit on account labels. */
+export const LABEL_MAX = 128
+
+function RenameDialog({ account, onClose }: { account: Account | null; onClose: () => void }) {
+  const [label, setLabel] = useState("")
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (account) {
+      setLabel(account.label || account.id)
+      setError(null)
+      setBusy(false)
+    }
+  }, [account])
+
+  const next = label.trim()
+  const canSave = !!account && !!next && next !== account.label && !busy
+
+  const save = async () => {
+    if (!account || !canSave) return
+    setError(null)
+    setBusy(true)
+    try {
+      const r = await patch<Account>(`/api/accounts/${encodeURIComponent(account.id)}`, { label: next })
+      invalidate()
+      notifyOk(`Renamed to ${r.label || next}`)
+      onClose()
+    } catch (e) {
+      setError(errorMessage(e))
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog
+      open={account !== null}
+      onOpenChange={(o) => {
+        if (!o) onClose()
+      }}
+    >
+      <DialogBackdrop />
+      <DialogContent>
+        <div className="dlg-head">
+          <div>
+            <DialogTitle>Rename {account?.label || account?.id}</DialogTitle>
+          </div>
+        </div>
+        <form
+          className="form"
+          onSubmit={(e) => {
+            e.preventDefault()
+            void save()
+          }}
+        >
+          <Field invalid={!!error}>
+            <FieldLabel>Label</FieldLabel>
+            <Input
+              value={label}
+              onValueChange={(v) => setLabel(v)}
+              maxLength={LABEL_MAX}
+              autoComplete="off"
+              spellCheck={false}
+              onFocus={(e) => e.currentTarget.select()}
+            />
+          </Field>
+          {error ? (
+            <p className="inline-err" role="alert">
+              {error}
+            </p>
+          ) : null}
+          <div className="dlg-actions">
+            <Button type="submit" className="btn btn-inv" disabled={!canSave}>
+              Save
+            </Button>
+            <DialogClose className="btn btn-ghost">Cancel</DialogClose>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function AccountRow({ a, now, onSignin, onRename }: { a: Account; now: number; onSignin: (a: Account) => void; onRename: (a: Account) => void }) {
   const status = statusLabel(a)
   const critical = a.enabled && (a.needs_signin || a.validation_required)
   const toggle = (body: Record<string, boolean>, ok: string) =>
@@ -262,6 +345,9 @@ function AccountRow({ a, now, onSignin }: { a: Account; now: number; onSignin: (
           }
         >
           Check
+        </Button>
+        <Button className="btn btn-sm" aria-label={`Rename ${a.label || a.id}`} onClick={() => onRename(a)}>
+          Rename
         </Button>
         <SwitchRow label={`Enable ${a.label}`} checked={a.enabled} onChange={(v) => toggle({ enabled: v }, v ? `${a.label} enabled` : `${a.label} disabled`)}>
           {a.enabled ? "On" : "Off"}
@@ -521,6 +607,7 @@ export function Accounts() {
   const providers = useResource<{ providers: ApiProvider[] }>("/api/providers")
   const signinProviders = useResource<SigninProviders>("/api/accounts/signin/providers")
   const [signin, setSignin] = useState<SigninSeed | null>(null)
+  const [renaming, setRenaming] = useState<Account | null>(null)
   const [provDialog, setProvDialog] = useState<{ open: boolean; editing: ApiProvider | null }>({ open: false, editing: null })
   const list = accounts.data?.accounts ?? []
 
@@ -581,7 +668,13 @@ export function Accounts() {
                 {list
                   .filter((a) => a.provider === p)
                   .map((a) => (
-                    <AccountRow key={a.id} a={a} now={now} onSignin={(x) => setSignin({ provider: x.provider, label: x.label, accountId: x.id })} />
+                    <AccountRow
+                      key={a.id}
+                      a={a}
+                      now={now}
+                      onSignin={(x) => setSignin({ provider: x.provider, label: x.label, accountId: x.id })}
+                      onRename={setRenaming}
+                    />
                   ))}
               </div>
             </div>
@@ -619,6 +712,7 @@ export function Accounts() {
       </section>
 
       <SigninDialog seed={signin} readiness={signinProviders.data?.providers ?? []} onClose={() => setSignin(null)} />
+      <RenameDialog account={renaming} onClose={() => setRenaming(null)} />
       <ProviderDialog open={provDialog.open} editing={provDialog.editing} onClose={() => setProvDialog({ open: false, editing: null })} />
     </>
   )

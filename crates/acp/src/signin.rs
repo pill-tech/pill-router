@@ -38,7 +38,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use crate::credentials::META_HOME_WRITTEN;
 use crate::error::{AcpError, AcpResult};
 use crate::harness::{MUSE_CREDENTIAL_FILE, account_home, materialize_credential_with};
-use crate::pollers::{PollerRegistry, apply_poll_result};
+use crate::pollers::{PollerRegistry, apply_poll_result, persist_plan_tiers, plan_tier_change};
 use crate::util::create_private_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1108,6 +1108,11 @@ impl SigninManager {
         if probe_error.is_some() || !self.pollers.contains_key(&provider) {
             self.db
                 .set_account_status(account_id, &status, probe_error.as_deref())?;
+        }
+        // The account was created (or kept) before the probe read the plan:
+        // record it now so the account list shows it straight away.
+        if let Some(p) = plan_tier_change(&account, plan.as_deref()) {
+            persist_plan_tiers(&self.config, vec![(account_id.to_string(), p)]);
         }
         Ok(SigninResult {
             account_id: account_id.to_string(),

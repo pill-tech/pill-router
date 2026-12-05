@@ -106,11 +106,12 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "account_toggle",
-        description: "Enable/disable an account or toggle opt-in http_oauth_enabled (rejected for Antigravity and Muse).",
+        description: "Rename an account, enable/disable it, or toggle opt-in http_oauth_enabled (rejected for Antigravity and Muse). Pass any combination; status and credentials are kept.",
         admin: true,
         schema: || {
             json!({"type": "object", "required": ["account_id"], "properties": {
                 "account_id": {"type": "string"},
+                "label": {"type": "string", "maxLength": 128, "description": "New display label (trimmed; no control characters)."},
                 "enabled": {"type": "boolean"},
                 "http_oauth_enabled": {"type": "boolean"}
             }})

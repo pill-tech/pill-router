@@ -882,3 +882,109 @@ async fn live_harness_skips_proactive_refresh() {
     );
     assert_eq!(seen.token_posts.load(Ordering::SeqCst), 1);
 }
+
+/// Reports a scripted plan tier per account, with one live bucket.
+#[derive(Default)]
+struct PlanPoller(Mutex<std::collections::HashMap<String, Option<String>>>);
+
+impl PlanPoller {
+    fn set(&self, id: &str, plan: Option<&str>) {
+        self.0.lock().insert(id.into(), plan.map(str::to_string));
+    }
+}
+
+#[async_trait]
+impl QuotaPoller for PlanPoller {
+    fn provider(&self) -> SubscriptionProvider {
+        SubscriptionProvider::ClaudeCode
+    }
+    async fn poll(
+        &self,
+        account: &AccountConfig,
+        _credential: Option<&OAuthCredential>,
+    ) -> Result<pill_router_acp::PollResult, pill_router_acp::PollError> {
+        Ok(pill_router_acp::PollResult {
+            plan_tier: self.0.lock().get(&account.id).cloned().flatten(),
+            ..Default::default()
+        })
+    }
+}
+
+fn plan_loop(e: &common::Env) -> (PollerLoop, Arc<PlanPoller>) {
+    let poller = Arc::new(PlanPoller::default());
+    let mut pollers = pill_router_acp::PollerRegistry::new();
+    pollers.insert(SubscriptionProvider::ClaudeCode, poller.clone());
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    );
+    (lp, poller)
+}
+
+fn plan(e: &common::Env, id: &str) -> String {
+    e.config.current().account(id).unwrap().plan_tier.clone()
+}
+
+#[tokio::test]
+async fn a_polling_pass_persists_plan_tiers_in_one_config_write() {
+    let e = env_with(base_config("strict_priority"));
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "t1");
+    e.store_credential("a2", SubscriptionProvider::ClaudeCode, "t2");
+    let (lp, poller) = plan_loop(&e);
+    poller.set("a1", Some("max_5x"));
+    poller.set("a2", Some(" max_20x "));
+
+    let rev = e.config.revision();
+    lp.poll_now(None).await;
+    assert_eq!(e.config.revision(), rev + 1, "one write for the whole pass");
+    assert_eq!(plan(&e, "a1"), "max_5x");
+    assert_eq!(plan(&e, "a2"), "max_20x");
+
+    // Same plans again: nothing to write.
+    lp.poll_now(None).await;
+    assert_eq!(e.config.revision(), rev + 1);
+
+    // A poll that cannot read the plan never clears a known one.
+    poller.set("a1", None);
+    poller.set("a2", Some("  "));
+    lp.poll_accounts(None, false).await;
+    assert_eq!(e.config.revision(), rev + 1);
+    assert_eq!(plan(&e, "a1"), "max_5x");
+    assert_eq!(plan(&e, "a2"), "max_20x");
+
+    // Only the changed account is written.
+    poller.set("a1", Some("max_20x"));
+    poller.set("a2", Some("max_20x"));
+    lp.poll_accounts(None, false).await;
+    assert_eq!(e.config.revision(), rev + 2);
+    assert_eq!(plan(&e, "a1"), "max_20x");
+}
+
+#[tokio::test]
+async fn health_checks_and_grant_refreshes_persist_plan_tiers() {
+    let e = env_with(base_config("strict_priority"));
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "t1");
+    e.store_credential("a2", SubscriptionProvider::ClaudeCode, "t2");
+    let (lp, poller) = plan_loop(&e);
+
+    poller.set("a1", Some("max_5x"));
+    let h = lp.account_health_check("a1").await.unwrap();
+    assert_eq!(h.plan_tier.as_deref(), Some("max_5x"));
+    assert_eq!(plan(&e, "a1"), "max_5x");
+    assert_eq!(plan(&e, "a2"), "");
+
+    poller.set("a1", None);
+    let rev = e.config.revision();
+    let h = lp.account_health_check("a1").await.unwrap();
+    assert!(h.plan_tier.is_none());
+    assert_eq!(plan(&e, "a1"), "max_5x");
+    assert_eq!(e.config.revision(), rev);
+
+    poller.set("a2", Some("pro"));
+    lp.refresh_grants("a2").await.unwrap();
+    assert_eq!(plan(&e, "a2"), "pro");
+    assert_eq!(plan(&e, "a1"), "max_5x");
+}

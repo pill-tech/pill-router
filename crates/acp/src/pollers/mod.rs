@@ -21,6 +21,7 @@ pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
 pub use poll_loop::{
     AccountHealth, DEFAULT_POLL_TIMEOUT, PollerLoop, PostPollHook, apply_poll_result,
 };
+pub(crate) use poll_loop::{persist_plan_tiers, plan_tier_change};
 pub use redeem::{
     ANTHROPIC_PROFILE_PATH, AnthropicRedeemer, OPENAI_REDEEM_PATH, OpenAiRedeemer,
     REDEEM_UNAVAILABLE_COOLDOWN, anthropic_redeem_path, map_anthropic_result, map_openai_code,

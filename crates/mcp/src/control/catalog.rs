@@ -28,6 +28,28 @@ where
     Option::<T>::deserialize(d).map(Some)
 }
 
+/// Longest account label accepted, in characters.
+pub const MAX_ACCOUNT_LABEL_CHARS: usize = 128;
+
+/// Trim a new account label and reject blank, over-long or control-character values.
+fn validate_account_label(raw: &str) -> Result<String, ControlError> {
+    let label = raw.trim();
+    if label.is_empty() {
+        return Err(ControlError::Invalid("`label` cannot be empty".into()));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(ControlError::Invalid(
+            "`label` cannot contain control characters".into(),
+        ));
+    }
+    if label.chars().count() > MAX_ACCOUNT_LABEL_CHARS {
+        return Err(ControlError::Invalid(format!(
+            "`label` is longer than {MAX_ACCOUNT_LABEL_CHARS} characters"
+        )));
+    }
+    Ok(label.to_string())
+}
+
 impl ControlPlane {
     pub(crate) fn account_view(&self, id: &str) -> Result<Value, ControlError> {
         let cfg = self.config.current();
@@ -105,9 +127,12 @@ impl ControlPlane {
         validate_resource_id("account", &id)?;
         let enabled: Option<bool> = opt_arg(&args, "enabled")?;
         let http: Option<bool> = opt_arg(&args, "http_oauth_enabled")?;
-        if enabled.is_none() && http.is_none() {
+        let label = opt_arg::<String>(&args, "label")?
+            .map(|l| validate_account_label(&l))
+            .transpose()?;
+        if enabled.is_none() && http.is_none() && label.is_none() {
             return Err(ControlError::Invalid(
-                "pass `enabled` and/or `http_oauth_enabled`".into(),
+                "pass `label`, `enabled` and/or `http_oauth_enabled`".into(),
             ));
         }
         self.config.update(|c| {
@@ -122,8 +147,14 @@ impl ControlPlane {
             if let Some(e) = enabled {
                 a.enabled = e;
             }
+            if let Some(l) = &label {
+                a.label.clone_from(l);
+            }
             Ok(())
         })?;
+        if let Some(l) = &label {
+            self.db.set_account_label(&id, l)?;
+        }
         if let Some(e) = enabled {
             let status = if e { "active" } else { "disabled" };
             let _ = self.db.set_account_status(&id, status, None);

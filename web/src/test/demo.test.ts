@@ -45,4 +45,17 @@ describe("demo data adds up", () => {
     await expect(demoFetch("PATCH", "/api/accounts/ag-ultra-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
     await expect(demoFetch("PATCH", "/api/accounts/muse-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
   })
+
+  test("renames validate like the router", async () => {
+    for (const label of ["", "   ", "a\nb", "x".repeat(129)]) {
+      await expect(demoFetch("PATCH", "/api/accounts/codex-pro-2", { label })).rejects.toMatchObject({ status: 400 })
+    }
+    await expect(demoFetch("PATCH", "/api/accounts/codex-pro-2", {})).rejects.toMatchObject({ status: 400 })
+    // A refused field refuses the whole patch.
+    await expect(demoFetch("PATCH", "/api/accounts/ag-ultra-1", { label: "Other", http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
+    const ag = await demoFetch<{ accounts: { id: string; label: string }[] }>("GET", "/api/accounts")
+    expect(ag.accounts.find((a) => a.id === "ag-ultra-1")?.label).toBe("Antigravity Ultra #1")
+    const r = await demoFetch<{ label: string }>("PATCH", "/api/accounts/codex-pro-2", { label: "  Spare  " })
+    expect(r.label).toBe("Spare")
+  })
 })

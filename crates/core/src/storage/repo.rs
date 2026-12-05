@@ -306,6 +306,20 @@ impl Database {
         Ok(())
     }
 
+    /// Rename an account's stored row, leaving its status, last error,
+    /// credential and check time alone. Returns `false` when no row exists yet
+    /// (the config entry is the source of truth for the label).
+    pub fn set_account_label(&self, id: &str, label: &str) -> CoreResult<bool> {
+        let now = ts(Utc::now());
+        let n = self.with(|c| {
+            c.execute(
+                "UPDATE accounts SET label=?2, updated_at=?3 WHERE id=?1",
+                params![id, label, now],
+            )
+        })?;
+        Ok(n > 0)
+    }
+
     pub fn set_account_credential(
         &self,
         vault: &Vault,

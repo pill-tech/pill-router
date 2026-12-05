@@ -755,6 +755,7 @@ pub struct ConfigStore {
     tx: Arc<watch::Sender<Arc<RouterConfig>>>,
     path: Option<PathBuf>,
     write_lock: Arc<parking_lot::Mutex<()>>,
+    revision: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ConfigStore {
@@ -765,6 +766,7 @@ impl ConfigStore {
             tx: Arc::new(tx),
             path,
             write_lock: Arc::new(parking_lot::Mutex::new(())),
+            revision: Arc::default(),
         })
     }
 
@@ -786,11 +788,22 @@ impl ConfigStore {
         self.path.as_deref()
     }
 
+    /// Number of configurations published since this store was created.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn publish_locked(&self, config: Arc<RouterConfig>) {
+        self.tx.send_replace(config);
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Validate and publish a full replacement (in-memory only).
     pub fn replace(&self, config: RouterConfig) -> CoreResult<()> {
         let _g = self.write_lock.lock();
         config.validate()?;
-        self.tx.send_replace(Arc::new(config));
+        self.publish_locked(Arc::new(config));
         Ok(())
     }
 
@@ -806,7 +819,7 @@ impl ConfigStore {
         next.validate()?;
         let next = Arc::new(next);
         self.persist_locked(&next)?;
-        self.tx.send_replace(next.clone());
+        self.publish_locked(next.clone());
         Ok(next)
     }
 
@@ -819,7 +832,7 @@ impl ConfigStore {
             .as_ref()
             .ok_or_else(|| CoreError::Config("config store has no backing file".into()))?;
         let cfg = Arc::new(RouterConfig::load(path)?);
-        self.tx.send_replace(cfg.clone());
+        self.publish_locked(cfg.clone());
         Ok(cfg)
     }
 

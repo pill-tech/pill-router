@@ -122,6 +122,42 @@ pub fn apply_poll_result(
     Ok(status.to_string())
 }
 
+/// The trimmed plan tier a poll reported, when it is non-empty and differs
+/// from what `account` has configured. A poll that could not read the plan
+/// (`None` or blank) never clears a known one.
+pub(crate) fn plan_tier_change(account: &AccountConfig, polled: Option<&str>) -> Option<String> {
+    let p = polled.map(str::trim).filter(|p| !p.is_empty())?;
+    (account.plan_tier != p).then(|| p.to_string())
+}
+
+/// Write polled plan tiers back to the config in one update. Entries that are
+/// already current (or whose account was removed meanwhile) are skipped, and
+/// nothing is written when no entry changes anything.
+pub(crate) fn persist_plan_tiers(config: &ConfigStore, polled: Vec<(String, String)>) {
+    let cfg = config.current();
+    let changes: Vec<(String, String)> = polled
+        .into_iter()
+        .filter_map(|(id, p)| {
+            let account = cfg.account(&id)?;
+            plan_tier_change(account, Some(&p)).map(|p| (id, p))
+        })
+        .collect();
+    if changes.is_empty() {
+        return;
+    }
+    let res = config.update(|c| {
+        for (id, p) in &changes {
+            if let Some(a) = c.accounts.iter_mut().find(|a| &a.id == id) {
+                a.plan_tier.clone_from(p);
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = res {
+        tracing::warn!(error = %e, "could not persist polled plan tiers");
+    }
+}
+
 pub struct PollerLoop {
     config: ConfigStore,
     pool: Arc<ModelPoolRouter>,
@@ -273,6 +309,9 @@ impl PollerLoop {
             )));
         }
         apply_poll_result(&self.pool, &self.db, &account, &r)?;
+        if let Some(p) = plan_tier_change(&account, r.plan_tier.as_deref()) {
+            persist_plan_tiers(&self.config, vec![(account.id.clone(), p)]);
+        }
         Ok(r.grants)
     }
 
@@ -393,6 +432,15 @@ impl PollerLoop {
             .collect();
         let results =
             futures::future::join_all(accounts.iter().map(|a| self.check_account_bounded(a))).await;
+        // One config write for the whole pass, however many plans changed.
+        let plans = accounts
+            .iter()
+            .zip(&results)
+            .filter_map(|(a, h)| {
+                plan_tier_change(a, h.plan_tier.as_deref()).map(|p| (a.id.clone(), p))
+            })
+            .collect();
+        persist_plan_tiers(&self.config, plans);
         if run_hook {
             let hook = self.hook.lock().clone();
             if let Some(h) = hook {

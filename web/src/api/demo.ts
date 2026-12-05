@@ -803,10 +803,22 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     const a = state.accounts.find((x) => x.id === seg[2])
     if (!a) throw notFound(`account \`${seg[2]}\``)
     if (method === "PATCH") {
+      let label: string | undefined
+      if (b.label !== undefined && b.label !== null) {
+        if (typeof b.label !== "string") throw invalid("argument `label`: expected a string")
+        label = b.label.trim()
+        if (!label) throw invalid("`label` cannot be empty")
+        if (/[\u0000-\u001f\u007f-\u009f]/.test(label)) throw invalid("`label` cannot contain control characters")
+        if ([...label].length > 128) throw invalid("`label` is longer than 128 characters")
+      }
+      if (label === undefined && typeof b.enabled !== "boolean" && typeof b.http_oauth_enabled !== "boolean") {
+        throw invalid("pass `label`, `enabled` and/or `http_oauth_enabled`")
+      }
       if (typeof b.http_oauth_enabled === "boolean") {
         if (!a.http_oauth_supported) throw new ApiError(422, "compliance_violation", `${a.provider} is ACP-only`)
         a.http_oauth_enabled = b.http_oauth_enabled
       }
+      if (label !== undefined) a.label = label
       if (typeof b.enabled === "boolean") {
         a.enabled = b.enabled
         a.status = b.enabled ? (a.needs_signin ? "needs_signin" : a.validation_required ? "validation_required" : "active") : "disabled"
