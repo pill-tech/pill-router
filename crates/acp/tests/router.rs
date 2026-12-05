@@ -144,6 +144,67 @@ async fn error_frame_before_output_fails_over_with_a_transient_lock() {
 }
 
 #[tokio::test]
+async fn antigravity_quota_banner_is_withheld_and_fails_over() {
+    // Antigravity reports quota exhaustion as a plain assistant message chunk
+    // followed by a normal `end_turn`.
+    let e = env("strict_priority");
+    e.set_mode("a1", "antigravity_quota_banner");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let res = c.prompt(&sid, "hello").await.unwrap();
+    assert_eq!(res["stopReason"], "end_turn");
+    let texts = chunk_texts(&c.drain());
+    assert!(
+        texts.iter().all(|t| !t.contains("Usage Limit Reached")),
+        "banner leaked: {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "echo: hello"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.ends_with("/a2")), "{texts:?}");
+    let lock = e
+        .pool
+        .locks()
+        .get("acct:a1", e.pool.now())
+        .expect("a1 locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+}
+
+#[tokio::test]
+async fn antigravity_quota_banner_is_withheld_from_the_http_bridge() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "antigravity_quota_banner");
+    let mut rx = e
+        .router
+        .run_prompt(
+            "claude-opus-5-5",
+            None,
+            vec![json!({"type": "text", "text": "hi"})],
+        )
+        .await
+        .unwrap();
+    let mut texts = Vec::new();
+    let mut done = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            PromptEvent::Update(u) => {
+                if let Some(t) = u.pointer("/content/text").and_then(Value::as_str) {
+                    texts.push(t.to_string());
+                }
+            }
+            PromptEvent::Done { account_id, .. } => done = Some(account_id),
+            PromptEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+        }
+    }
+    assert_eq!(done.as_deref(), Some("a2"));
+    assert!(
+        texts.iter().all(|t| !t.contains("Usage Limit Reached")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "echo: hi"), "{texts:?}");
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_some());
+}
+
+#[tokio::test]
 async fn quota_error_after_first_output_is_surfaced_not_retried() {
     let e = env("strict_priority");
     e.set_mode("a1", "quota_after_output");

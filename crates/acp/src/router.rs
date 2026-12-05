@@ -43,7 +43,8 @@ use tokio::task::JoinHandle;
 use crate::error::{AcpError, AcpResult, quota_rpc};
 use crate::harness::{AcpChild, ChildEvent, HarnessManager};
 use crate::protocol::{
-    Message, PROTOCOL_VERSION, RequestId, RpcError, codes, is_visible_update, methods, quota_signal,
+    Message, PROTOCOL_VERSION, RequestId, RpcError, codes, is_harness_quota_banner,
+    is_visible_update, methods, quota_signal,
 };
 
 /// Outbound channel to one client connection (stdio, WebSocket, SSE).
@@ -1305,8 +1306,17 @@ impl AcpRouter {
 
             if !committed {
                 // Error-frame text is a heuristic: at most a transient lock.
+                // Antigravity's exact quota banner is the harness's own
+                // period-quota notice, so it gets a hard lock.
                 let quota_reason = match (&quota_msg, &result) {
-                    (Some(m), _) => Some((m.clone(), None, LockKind::Transient)),
+                    (Some(m), _) => {
+                        let kind = if is_harness_quota_banner(m) {
+                            LockKind::Hard
+                        } else {
+                            LockKind::Transient
+                        };
+                        Some((m.clone(), None, kind))
+                    }
                     (None, Some(Err(e))) => {
                         e.lock_kind().map(|k| (e.message.clone(), e.resets_at(), k))
                     }

@@ -1045,12 +1045,56 @@ fn offers_auth_method(provider: SubscriptionProvider, init: &Value) -> bool {
             })
 }
 
+/// Connect and request timeout of the pre-spawn Antigravity token renewal.
+const ANTIGRAVITY_RENEW_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// OAuth client used to renew an Antigravity refresh token.
+struct RenewClient {
+    token_url: String,
+    client_id: String,
+    client_secret: Option<pill_router_core::SecretString>,
+}
+
+/// The client that issued `refresh_token`: the one named in the home's
+/// `acp_token.json` when that file holds the same refresh token, else the
+/// configured `[signin.antigravity]` client. `None` without a client id.
+fn antigravity_issuing_client(
+    home: &Path,
+    refresh_token: &str,
+    configured: Option<&SigninEndpoints>,
+) -> Option<RenewClient> {
+    let file = read_json(&home.join(ANTIGRAVITY_TOKEN_FILE));
+    let field = |k: &str| {
+        file.get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    if field("refresh_token").as_deref() == Some(refresh_token) {
+        if let (Some(token_url), Some(client_id)) = (field("token_uri"), field("client_id")) {
+            return Some(RenewClient {
+                token_url,
+                client_id,
+                client_secret: field("client_secret").map(pill_router_core::SecretString::new),
+            });
+        }
+    }
+    let ep = configured?;
+    Some(RenewClient {
+        token_url: ep.token_url.clone(),
+        client_id: ep.client_id.clone().filter(|id| !id.is_empty())?,
+        client_secret: ep.client_secret.clone(),
+    })
+}
+
 /// Spawns and caches one harness process per account.
 pub struct HarnessManager {
     config: ConfigStore,
     db: Database,
     vault: Arc<Vault>,
     data_dir: PathBuf,
+    /// Pre-spawn Antigravity access-token renewal (see [`HarnessManager::child`]).
+    http: reqwest::Client,
     children: Mutex<HashMap<String, Arc<AcpChild>>>,
     /// Per-account spawn/initialize lock: one slow harness never blocks others.
     init_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1063,11 +1107,17 @@ impl HarnessManager {
         vault: Arc<Vault>,
         data_dir: impl Into<PathBuf>,
     ) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(ANTIGRAVITY_RENEW_TIMEOUT)
+            .timeout(ANTIGRAVITY_RENEW_TIMEOUT)
+            .build()
+            .unwrap_or_default();
         Self {
             config,
             db,
             vault,
             data_dir: data_dir.into(),
+            http,
             children: Mutex::new(HashMap::new()),
             init_locks: Mutex::new(HashMap::new()),
         }
@@ -1117,6 +1167,145 @@ impl HarnessManager {
         Ok(home)
     }
 
+    /// Renew an expired (or nearly expired) Antigravity access token before
+    /// its harness starts.
+    ///
+    /// Given an expired `acp_token.json`, Antigravity's ACP server refreshes
+    /// it itself and asks for every scope it knows about; Google refuses that
+    /// (`invalid_scope`) for refresh tokens granted before a scope was added,
+    /// and the server then waits for an interactive browser login until
+    /// `authenticate` times out. Renewing here first, with the client that
+    /// issued the refresh token and no `scope` parameter (so Google keeps the
+    /// original grant), hands the harness a valid token instead.
+    ///
+    /// A rejected renewal (HTTP 400/401/403) marks the account `needs_signin`
+    /// and fails at once. Network errors and other statuses only log: the
+    /// harness is still started and may manage on its own.
+    async fn renew_expiring_antigravity_token(&self, account: &AccountConfig) -> AcpResult<()> {
+        let provider = SubscriptionProvider::Antigravity;
+        let home = self.home(provider, &account.id);
+        create_private_dir(&home)?;
+        let settings = SigninSettings::from_config_and_env(&self.config.current().signin);
+        let configured = settings.endpoints(provider);
+        // Same reconciliation `prepare_home` runs: the newest of vault and home.
+        let Some(cred) = crate::credentials::reconcile_home_credential_with(
+            &self.db,
+            &self.vault,
+            provider,
+            &account.id,
+            &home,
+            configured,
+        )?
+        else {
+            return Ok(());
+        };
+        let (Some(refresh), Some(expires_at)) = (cred.refresh_token.as_ref(), cred.expires_at)
+        else {
+            return Ok(());
+        };
+        let skew = chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
+        if expires_at > chrono::Utc::now() + skew {
+            return Ok(());
+        }
+        let Some(client) = antigravity_issuing_client(&home, refresh.expose(), configured) else {
+            tracing::warn!(
+                account = %account.id,
+                "Antigravity access token is expired but no OAuth client is known to renew it"
+            );
+            return Ok(());
+        };
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.expose()),
+            ("client_id", client.client_id.as_str()),
+        ];
+        if let Some(secret) = &client.client_secret {
+            form.push(("client_secret", secret.expose()));
+        }
+        let resp = match self
+            .http
+            .post(&client.token_url)
+            .header("accept", "application/json")
+            .form(&form)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(account = %account.id, error = %e, "Antigravity token renewal failed; starting the harness anyway");
+                return Ok(());
+            }
+        };
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let summary = crate::pollers::error_summary(&text);
+            if matches!(status.as_u16(), 400 | 401 | 403) {
+                let why = format!(
+                    "Antigravity token renewal rejected (HTTP {}): {summary}",
+                    status.as_u16()
+                );
+                let _ = self
+                    .db
+                    .set_account_status(&account.id, "needs_signin", Some(&why));
+                return Err(AcpError::Harness(format!(
+                    "account `{}` needs sign-in: {why}",
+                    account.id
+                )));
+            }
+            tracing::warn!(account = %account.id, status = status.as_u16(), %summary, "Antigravity token renewal failed; starting the harness anyway");
+            return Ok(());
+        }
+        let v: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                tracing::warn!(account = %account.id, "Antigravity token endpoint returned invalid JSON; starting the harness anyway");
+                return Ok(());
+            }
+        };
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let Some(access) = s("access_token") else {
+            tracing::warn!(account = %account.id, "Antigravity token renewal returned no access_token; starting the harness anyway");
+            return Ok(());
+        };
+        use pill_router_core::SecretString;
+        let fresh = OAuthCredential {
+            access_token: SecretString::new(access),
+            refresh_token: s("refresh_token")
+                .map(SecretString::new)
+                .or_else(|| cred.refresh_token.clone()),
+            id_token: cred.id_token.clone(),
+            // Without `expires_in` the old (past) expiry must not be kept: the
+            // harness would treat the new token as expired and refresh itself.
+            expires_at: crate::util::num(v.get("expires_in"))
+                .map(|secs| chrono::Utc::now() + chrono::Duration::seconds(secs as i64)),
+            account_ref: cred.account_ref.clone(),
+            plan_tier: cred.plan_tier.clone(),
+            scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str))
+                .or_else(|| cred.scopes.clone()),
+        };
+        crate::credentials::store_vault_credential(&self.db, &self.vault, &account.id, &fresh)?;
+        // Written straight into the home so the harness sees the new token
+        // (and keeps the client that issued the grant, even if Google rotated
+        // the refresh token); `prepare_home` then finds both copies equal.
+        let mut issuer = configured
+            .cloned()
+            .unwrap_or_else(|| SigninSettings::default().antigravity);
+        issuer.token_url = client.token_url;
+        issuer.client_id = Some(client.client_id);
+        issuer.client_secret = client.client_secret;
+        crate::credentials::write_home(
+            &self.db,
+            provider,
+            &account.id,
+            &home,
+            &fresh,
+            Some(&issuer),
+        )?;
+        tracing::info!(account = %account.id, "renewed the Antigravity access token before starting its harness");
+        Ok(())
+    }
+
     fn live(&self, account_id: &str) -> Option<Arc<AcpChild>> {
         self.children
             .lock()
@@ -1139,6 +1328,9 @@ impl HarnessManager {
         let _guard = lock.lock().await;
         if let Some(c) = self.live(&account.id) {
             return Ok(c);
+        }
+        if account.provider == SubscriptionProvider::Antigravity {
+            self.renew_expiring_antigravity_token(account).await?;
         }
         let home = self.prepare_home(account)?;
         let bin = self.config.current().harness.binary_for(account.provider);

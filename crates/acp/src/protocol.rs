@@ -349,15 +349,43 @@ pub fn is_visible_update(update: &Value) -> bool {
     )
 }
 
-/// If a `session/update` is an explicit harness *error* frame that reads like
-/// a limit, return its text.
+/// First line of the banner Antigravity's ACP server sends, as a plain
+/// `agent_message_chunk`, when its account hit its quota (instead of an
+/// error frame or a JSON-RPC error).
+const ANTIGRAVITY_QUOTA_TITLE: &str = "usage limit reached";
+/// Phrase the body of that banner must contain.
+const ANTIGRAVITY_QUOTA_BODY: &str = "you have reached your current quota";
+
+/// Whether `text` is Antigravity's harness quota banner: its first non-empty
+/// line is exactly "Usage Limit Reached" and it goes on to say "You have
+/// reached your current quota". Matched case-insensitively but anchored on
+/// both parts, so assistant prose about quotas or usage limits never matches.
+pub fn is_harness_quota_banner(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case(ANTIGRAVITY_QUOTA_TITLE)
+        && lines.any(|l| l.to_ascii_lowercase().starts_with(ANTIGRAVITY_QUOTA_BODY))
+}
+
+/// If a `session/update` is a harness limit signal, return its text: an
+/// explicit harness *error* frame that reads like a limit, or Antigravity's
+/// exact quota banner (see [`is_harness_quota_banner`]).
 ///
-/// Assistant output (`agent_message_chunk`) is never inspected: the model may
-/// legitimately talk about quotas or rate limits, and text inside an answer
-/// must never lock an account. Error-frame text is a heuristic, so callers
-/// apply at most a transient lock for it.
+/// Other assistant output (`agent_message_chunk`) is never inspected: the
+/// model may legitimately talk about quotas or rate limits, and text inside an
+/// answer must never lock an account. Error-frame text is a heuristic, so
+/// callers apply at most a transient lock for it.
 pub fn quota_signal(update: &Value) -> Option<String> {
     let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
+    if kind == "agent_message_chunk" {
+        return update
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .filter(|t| is_harness_quota_banner(t))
+            .map(str::to_string);
+    }
     if kind != "error" {
         return None;
     }
@@ -441,10 +469,37 @@ mod tests {
         assert!(quota_signal(&err).is_some());
         let ok = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello"}});
         assert!(quota_signal(&ok).is_none());
+        assert!(quota_signal(&ok).is_none());
         assert!(is_visible_update(&ok));
         assert!(!is_visible_update(
             &json!({"sessionUpdate": "available_commands_update"})
         ));
+    }
+
+    #[test]
+    fn antigravity_quota_banner_is_a_quota_signal() {
+        let banner = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.";
+        let chunk = |t: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}});
+        assert_eq!(quota_signal(&chunk(banner)).as_deref(), Some(banner));
+        assert!(quota_signal(&chunk(&format!("\n  {}", banner.to_uppercase()))).is_some());
+
+        // Ordinary assistant prose about limits and quotas never matches.
+        for prose in [
+            "Usage limit reached? Here is how quotas work.",
+            "You have reached your current quota for this period.",
+            "Usage Limit Reached",
+            "The banner says \"Usage Limit Reached\nYou have reached your current quota\".",
+            "Here is an example:\nUsage Limit Reached\n\nYou have reached your current quota.",
+            "Usage Limit Reached\n\nThis is a heading in my essay about API quotas.",
+            "When you see usage limit reached, you have reached your current quota.",
+        ] {
+            assert!(quota_signal(&chunk(prose)).is_none(), "{prose:?}");
+        }
+        // Only message chunks (and error frames) are inspected.
+        let thought = json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": banner}});
+        assert!(quota_signal(&thought).is_none());
+        let no_text = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "image"}});
+        assert!(quota_signal(&no_text).is_none());
     }
 
     #[test]

@@ -16,7 +16,10 @@
 //!
 //! Antigravity and Muse are strictly ACP-only: the refresher never contacts an
 //! OAuth token endpoint for them and never marks them `needs_signin` (their
-//! harness rotates its own credential and reports auth state over ACP).
+//! harness rotates its own credential and reports auth state over ACP). The
+//! one exception lives in the harness manager, which renews an expired
+//! Antigravity access token right before spawning its harness (see
+//! `HarnessManager::child`).
 //!
 //! A refresh rejected with `invalid_grant` first re-reads the harness home: a
 //! harness that rotated the single-use refresh token on disk wins the race,
@@ -88,7 +91,7 @@ pub fn store_vault_credential(
     Ok(())
 }
 
-fn write_home(
+pub(crate) fn write_home(
     db: &Database,
     provider: SubscriptionProvider,
     account_id: &str,

@@ -13,6 +13,9 @@
 //! - `hang`: never answers `session/prompt` (timeout tests).
 //! - `quota_error_update`: reports a limit as a `sessionUpdate: "error"` frame
 //!   before any output, then ends the turn.
+//! - `antigravity_quota_banner`: reports the limit the way Antigravity's ACP
+//!   server does, as a single "Usage Limit Reached" assistant message chunk,
+//!   then ends the turn normally.
 //!
 //! Prompt-text markers (any mode that streams normally):
 //! - `__permission__`: sends `session/request_permission` to the client and only
@@ -26,7 +29,8 @@
 //!
 //! Handshake files in `$HOME`: `mock-auth-methods` (JSON array) is returned as
 //! `authMethods` from `initialize`, and `authenticate` records its `methodId`
-//! in `mock-authenticated`. `mock-modes` (JSON array of mode ids) is advertised
+//! in `mock-authenticated` (plus, when an Antigravity `acp_token.json` exists,
+//! its `token` in `mock-auth-token`). `mock-modes` (JSON array of mode ids) is advertised
 //! as `modes.availableModes` from `session/new`, and `session/set_mode` records
 //! its `modeId` in `mock-set-mode`. `mock-config-options` (JSON array) is
 //! returned verbatim as `configOptions` from `session/new`;
@@ -188,6 +192,15 @@ fn main() {
             "authenticate" => {
                 let m = params.get("methodId").and_then(Value::as_str).unwrap_or("");
                 let _ = std::fs::write(home().join("mock-authenticated"), m);
+                // Record the Antigravity access token the harness would use.
+                if let Some(t) =
+                    std::fs::read_to_string(home().join(".gemini/antigravity-acp/acp_token.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                        .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_string))
+                {
+                    let _ = std::fs::write(home().join("mock-auth-token"), t);
+                }
                 send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
             }
             "session/set_mode" => {
@@ -262,6 +275,17 @@ fn main() {
                                 "sessionId": sid,
                                 "update": {"sessionUpdate": "error", "message": "Usage limit reached for this account"}
                             }}),
+                        );
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "antigravity_quota_banner" => {
+                        chunk(
+                            &mut out,
+                            &sid,
+                            "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.",
                         );
                         send(
                             &mut out,
