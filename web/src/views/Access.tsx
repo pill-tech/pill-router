@@ -5,8 +5,9 @@ import { Input } from "@ui-sdk/react/input"
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from "@ui-sdk/react/password-input"
 import { del, errorMessage, isDemo, post, put, requireSignIn } from "../api/client"
 import type { ApiKeyRecord, AuthSettings, AuthSettingsBody, McpTokenRecord } from "../api/types"
+import { ClientGuides } from "../components/ClientGuides"
 import { Icon } from "../components/Icon"
-import { BlockError, Button, Confirm, CopyButton, Empty, Loading, ReloadNotice, SecretOnce, Seg, Skel, SwitchRow, notifyOk, run } from "../components/ui"
+import { BlockError, Button, Confirm, Empty, Loading, ReloadNotice, SecretOnce, Seg, Skel, SwitchRow, notifyOk, run } from "../components/ui"
 import { ago, dayMonth, usd } from "../lib/format"
 import { invalidate, useNow, useResource } from "../lib/resource"
 
@@ -244,7 +245,6 @@ export function Access() {
   const tokens = useResource<{ tokens: McpTokenRecord[] }>("/api/auth/mcp-tokens")
   const [secret, setSecret] = useState<{ value: string; title: string } | null>(null)
   const s = settings.data
-  const origin = typeof window === "undefined" ? "http://127.0.0.1:8317" : window.location.origin
   const protectedCount = s ? [s.api !== "none", s.portal !== "none", s.mcp !== "none"].filter(Boolean).length : 0
   const tokenCount = tokens.data?.tokens.length
   const keysAccepted = !!s?.mcp_accept_api_keys && (keys.data?.keys.length ?? 0) > 0
@@ -254,33 +254,6 @@ export function Access() {
         ? "No tokens yet; every agent is refused"
         : `${tokenCount} token${tokenCount === 1 ? "" : "s"}`
       : "\u00a0"
-
-  const httpSnippet = JSON.stringify(
-    {
-      mcpServers: {
-        "pill-router": {
-          type: "http",
-          url: `${origin}/mcp`,
-          ...(s?.mcp === "bearer_tokens" ? { headers: { Authorization: "Bearer <MCP token>" } } : {}),
-        },
-      },
-    },
-    null,
-    2
-  )
-  const stdioSnippet = JSON.stringify(
-    {
-      mcpServers: {
-        "pill-router": {
-          command: "pill-router",
-          args: ["mcp-stdio", "--url", origin],
-          ...(s?.mcp === "bearer_tokens" ? { env: { PILL_ROUTER_MCP_TOKEN: "<MCP token>" } } : {}),
-        },
-      },
-    },
-    null,
-    2
-  )
 
   return (
     <>
@@ -457,27 +430,7 @@ export function Access() {
         )}
       </section>
 
-      <section className="sec" aria-labelledby="cfg-h">
-        <div className="sec-h">
-          <h2 id="cfg-h">MCP client config</h2>
-        </div>
-        <div className="form" style={{ gap: 20 }}>
-          <div className="form" style={{ gap: 8 }}>
-            <span className="lbl">Streamable HTTP</span>
-            <div className="snippet-wrap">
-              <pre className="snippet" translate="no">{httpSnippet}</pre>
-              <CopyButton text={httpSnippet} what="HTTP config" />
-            </div>
-          </div>
-          <div className="form" style={{ gap: 8 }}>
-            <span className="lbl">Local stdio</span>
-            <div className="snippet-wrap">
-              <pre className="snippet" translate="no">{stdioSnippet}</pre>
-              <CopyButton text={stdioSnippet} what="stdio config" />
-            </div>
-          </div>
-        </div>
-      </section>
+      <ClientGuides settings={s} />
 
       <SecretOnce secret={secret?.value ?? null} title={secret?.title ?? ""} onClose={() => setSecret(null)} />
     </>

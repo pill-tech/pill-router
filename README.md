@@ -35,6 +35,21 @@ The master key comes from `PILL_ROUTER_MASTER_KEY` (base64 or hex, 32 bytes), th
 
 > **Subscription routes execute tools.** `/acp` and `/v1/*` requests routed to subscription accounts drive real agent harnesses that can read and write files and run commands as the router's user, so a data-plane key that reaches them is owner access to harness-readable files. Keep the router on loopback, or enable auth before binding to another address: on non-loopback binds, `/acp`, `/v1` subscription routes, an open admin API and open MCP are refused until their auth is on (or `server.allow_insecure_remote = true`). See [`SECURITY.md`](SECURITY.md).
 
+## Connecting clients
+
+Point any client at the router for models, MCP or both. [`docs/clients.md`](docs/clients.md) has every config, for open and protected auth; the portal's **Access → Connect a client** fills in your origin, auth and models.
+
+| Client | Models | MCP |
+| --- | --- | --- |
+| [Claude Code & Claude Desktop](docs/clients.md#claude) | `ANTHROPIC_BASE_URL` | `claude mcp add`, `claude_desktop_config.json` |
+| [Codex](docs/clients.md#codex) | `~/.codex/config.toml` | `codex mcp add` |
+| [Antigravity](docs/clients.md#antigravity) | Via router accounts | `mcp_config.json` |
+| [OpenCode](docs/clients.md#opencode) | `opencode.json` | `opencode.json` |
+| [pi](docs/clients.md#pi) | `~/.pi/agent/models.json` | `pi mcp add` |
+| [t3code](docs/clients.md#t3code) | Provider environment, text generators | MCP servers |
+| [pill](docs/clients.md#pill) | `pill-hub cmd account.add` | `pill-hub cmd node.set_mcp_servers` |
+| [Anything else](docs/clients.md#other) | `/v1/responses`, `/v1/chat/completions`, `/v1/messages`, `acp-stdio` | `/mcp`, `mcp-stdio` |
+
 ## Harnesses
 
 Each subscription account runs the provider's ACP server in its own home under `<data_dir>/homes/`, with the provider's config directory, credential file and telemetry switches pointed there. With no `[harness.binaries.<provider>]` entry, pill-router searches `PATH`:

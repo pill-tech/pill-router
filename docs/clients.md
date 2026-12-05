@@ -1,0 +1,516 @@
+# Connecting clients
+
+Every example uses the router's default address, `http://127.0.0.1:8317`. Replace it with your
+router's origin. The portal's **Access → Connect a client** section shows the same snippets with
+your origin, your auth settings and one of your routed models already filled in.
+
+- [At a glance](#at-a-glance)
+- [Auth: open or protected](#auth-open-or-protected)
+- [Claude Code and Claude Desktop](#claude)
+- [Codex](#codex)
+- [Antigravity](#antigravity)
+- [OpenCode](#opencode)
+- [pi](#pi)
+- [t3code](#t3code)
+- [pill](#pill)
+- [Any other client](#other)
+
+## At a glance
+
+| Surface | Endpoint | Auth when protected |
+| --- | --- | --- |
+| OpenAI Responses | `http://127.0.0.1:8317/v1/responses` | API key |
+| OpenAI Chat Completions | `http://127.0.0.1:8317/v1/chat/completions` | API key |
+| Anthropic Messages | `http://127.0.0.1:8317/v1/messages` | API key |
+| ACP over stdio | `pill-router acp-stdio --url http://127.0.0.1:8317` | API key (`--token` or `PILL_ROUTER_API_KEY`) |
+| MCP, Streamable HTTP | `http://127.0.0.1:8317/mcp` | MCP token |
+| MCP over stdio | `pill-router mcp-stdio --url http://127.0.0.1:8317` | MCP token (`--token` or `PILL_ROUTER_MCP_TOKEN`) |
+
+OpenAI-style clients take `http://127.0.0.1:8317/v1` as their base URL. Anthropic-style clients
+take the bare origin, `http://127.0.0.1:8317`, and add `/v1/messages` themselves.
+
+| Client | Models | MCP |
+| --- | --- | --- |
+| [Claude Code](#claude-code-models) | `ANTHROPIC_BASE_URL` | `claude mcp add` |
+| [Claude Desktop](#claude-desktop-mcp) | — | `claude_desktop_config.json` |
+| [Codex](#codex) | `~/.codex/config.toml` | `codex mcp add` |
+| [Antigravity](#antigravity) | Not supported; add Antigravity accounts to the router instead | `mcp_config.json` |
+| [OpenCode](#opencode) | `opencode.json` | `opencode.json` |
+| [pi](#pi) | `~/.pi/agent/models.json` | `pi mcp add` |
+| [t3code](#t3code) | Settings → Providers, Text generators | Settings → MCP servers |
+| [pill](#pill) | `pill-hub cmd account.add` | `pill-hub cmd node.set_mcp_servers` |
+
+## Auth: open or protected
+
+The data plane (`/v1/*`, `/acp`) and MCP (`/mcp`) are switched separately under **Access** in the
+portal.
+
+- **Data plane open.** No key is checked. Clients that refuse to start without one accept any
+  non-empty value; the examples use `pill-router`.
+- **Data plane protected.** Create a key under **Access → API keys** and send it as
+  `Authorization: Bearer <api-key>`, `x-api-key: <api-key>` or `x-goog-api-key: <api-key>`.
+- **MCP open.** No token is checked. Leave out every header, `env` entry and token flag below.
+- **MCP protected.** Create a token under **Access → MCP tokens** and send it as
+  `Authorization: Bearer <mcp-token>`. With **Accept API keys** on, a data-plane key works too.
+  `pill-router mcp-stdio` sends it for you from `--token` or `PILL_ROUTER_MCP_TOKEN`.
+
+Examples marked *protected* show the extra header, variable or flag. Drop it when that surface is
+open.
+
+<a id="claude"></a>
+
+## Claude Code and Claude Desktop
+
+<a id="claude-code-models"></a>
+
+### Claude Code: models
+
+Claude Code speaks Anthropic Messages, so it takes the bare origin:
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8317"
+export ANTHROPIC_AUTH_TOKEN="<api-key>"        # any non-empty value, e.g. pill-router, when open
+export ANTHROPIC_MODEL="claude-sonnet-4-6"     # optional: a model or alias the router routes
+```
+
+To keep it for every session, put the same variables in `~/.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8317",
+    "ANTHROPIC_AUTH_TOKEN": "<api-key>",
+    "ANTHROPIC_MODEL": "claude-sonnet-4-6"
+  }
+}
+```
+
+### Claude Code: MCP
+
+Streamable HTTP:
+
+```bash
+# open
+claude mcp add --transport http pill-router http://127.0.0.1:8317/mcp
+
+# protected
+claude mcp add --transport http pill-router http://127.0.0.1:8317/mcp --header "Authorization: Bearer <mcp-token>"
+```
+
+Local stdio:
+
+```bash
+# open
+claude mcp add pill-router -- pill-router mcp-stdio --url http://127.0.0.1:8317
+
+# protected
+claude mcp add pill-router -e PILL_ROUTER_MCP_TOKEN="<mcp-token>" -- pill-router mcp-stdio --url http://127.0.0.1:8317
+```
+
+`-e` takes several values, so it goes after the server name and before `--`.
+
+<a id="claude-desktop-mcp"></a>
+
+### Claude Desktop: MCP
+
+| OS | Config file |
+| --- | --- |
+| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
+| Linux | `~/.config/Claude/claude_desktop_config.json` |
+
+```json
+{
+  "mcpServers": {
+    "pill-router": {
+      "command": "pill-router",
+      "args": ["mcp-stdio", "--url", "http://127.0.0.1:8317"],
+      "env": { "PILL_ROUTER_MCP_TOKEN": "<mcp-token>" }
+    }
+  }
+}
+```
+
+Leave out `env` when MCP is open. Restart Claude Desktop after saving.
+
+Claude Desktop's config file only starts local servers, so `pill-router mcp-stdio` bridges it to
+the router's `/mcp`. A router reachable over HTTPS can instead be added by URL
+(`https://<router>/mcp`) as a custom connector in Claude Desktop's settings.
+
+## Codex
+
+### Models
+
+`~/.codex/config.toml`:
+
+```toml
+model_provider = "pill-router"
+model = "gpt-5.4"                      # a model or alias the router routes
+
+[model_providers.pill-router]
+name = "pill-router"
+base_url = "http://127.0.0.1:8317/v1"
+env_key = "PILL_ROUTER_API_KEY"
+wire_api = "responses"
+```
+
+Codex reads the key from the variable named in `env_key` and needs it set, even when the data
+plane is open:
+
+```bash
+export PILL_ROUTER_API_KEY="<api-key>"   # or pill-router when open
+```
+
+### MCP
+
+Streamable HTTP:
+
+```bash
+# open
+codex mcp add pill-router --url http://127.0.0.1:8317/mcp
+
+# protected: Codex reads the token from the variable at startup
+export PILL_ROUTER_MCP_TOKEN="<mcp-token>"
+codex mcp add pill-router --url http://127.0.0.1:8317/mcp --bearer-token-env-var PILL_ROUTER_MCP_TOKEN
+```
+
+Local stdio:
+
+```bash
+# open
+codex mcp add pill-router -- pill-router mcp-stdio --url http://127.0.0.1:8317
+
+# protected
+codex mcp add pill-router --env PILL_ROUTER_MCP_TOKEN="<mcp-token>" -- pill-router mcp-stdio --url http://127.0.0.1:8317
+```
+
+## Antigravity
+
+### Models
+
+Antigravity has no setting for a custom OpenAI or Anthropic base URL, so it can't send its
+requests through pill-router. Go the other way: add your Antigravity accounts to the router under
+**Accounts**, and its models become available to every other client here.
+
+### MCP
+
+Global config: `~/.gemini/config/mcp_config.json`. Per workspace:
+`<workspace>/.agents/mcp_config.json`.
+
+Streamable HTTP (the key is `serverUrl`):
+
+```json
+{
+  "mcpServers": {
+    "pill-router": {
+      "serverUrl": "http://127.0.0.1:8317/mcp",
+      "headers": { "Authorization": "Bearer <mcp-token>" }
+    }
+  }
+}
+```
+
+Local stdio:
+
+```json
+{
+  "mcpServers": {
+    "pill-router": {
+      "command": "pill-router",
+      "args": ["mcp-stdio", "--url", "http://127.0.0.1:8317"],
+      "env": { "PILL_ROUTER_MCP_TOKEN": "<mcp-token>" }
+    }
+  }
+}
+```
+
+Leave out `headers` or `env` when MCP is open.
+
+## OpenCode
+
+`~/.config/opencode/opencode.json`, or `opencode.json` in a project:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "pill-router": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "pill-router",
+      "options": {
+        "baseURL": "http://127.0.0.1:8317/v1",
+        "apiKey": "{env:PILL_ROUTER_API_KEY}"
+      },
+      "models": {
+        "gpt-5.4": { "name": "gpt-5.4" }
+      }
+    }
+  },
+  "mcp": {
+    "pill-router": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8317/mcp",
+      "headers": { "Authorization": "Bearer {env:PILL_ROUTER_MCP_TOKEN}" }
+    }
+  }
+}
+```
+
+```bash
+export PILL_ROUTER_API_KEY="<api-key>"
+export PILL_ROUTER_MCP_TOKEN="<mcp-token>"   # protected MCP only
+```
+
+- When the data plane is open, set `"apiKey": "pill-router"` and skip the export.
+- Leave out `headers` when MCP is open.
+- List each routed model you want to pick in OpenCode under `models`.
+- For Claude models over Anthropic Messages, add a second provider with
+  `"npm": "@ai-sdk/anthropic"` and `"baseURL": "http://127.0.0.1:8317/v1"`.
+
+Local stdio MCP instead of remote:
+
+```json
+{
+  "mcp": {
+    "pill-router": {
+      "type": "local",
+      "command": ["pill-router", "mcp-stdio", "--url", "http://127.0.0.1:8317"],
+      "environment": { "PILL_ROUTER_MCP_TOKEN": "{env:PILL_ROUTER_MCP_TOKEN}" }
+    }
+  }
+}
+```
+
+## pi
+
+For [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent).
+
+### Models
+
+`~/.pi/agent/models.json`:
+
+```json
+{
+  "providers": {
+    "pill-router": {
+      "baseUrl": "http://127.0.0.1:8317/v1",
+      "api": "openai-responses",
+      "apiKey": "$PILL_ROUTER_API_KEY",
+      "models": [{ "id": "gpt-5.4" }]
+    }
+  }
+}
+```
+
+```bash
+export PILL_ROUTER_API_KEY="<api-key>"
+```
+
+- When the data plane is open, set `"apiKey": "pill-router"` and skip the export.
+- `api` can also be `"openai-completions"` (same `baseUrl`) or `"anthropic-messages"` with
+  `"baseUrl": "http://127.0.0.1:8317"`, per model or per provider.
+
+### MCP
+
+```bash
+# Streamable HTTP, open
+pi mcp add pill-router --url http://127.0.0.1:8317/mcp
+
+# Streamable HTTP, protected
+export PILL_ROUTER_MCP_TOKEN="<mcp-token>"
+pi mcp add pill-router --url http://127.0.0.1:8317/mcp --bearer-token-env-var PILL_ROUTER_MCP_TOKEN
+
+# Local stdio (add --env PILL_ROUTER_MCP_TOKEN="<mcp-token>" before -- when protected)
+pi mcp add pill-router -- pill-router mcp-stdio --url http://127.0.0.1:8317
+```
+
+`pi mcp add` writes `~/.pi/agent/mcp.json`; add `-l` to write the project's `.pi/mcp.json`.
+
+## t3code
+
+For [t3code](https://github.com/pingdotgg/t3code). Every setting below can be made in its
+Settings screen or in `settings.json`.
+
+### Models
+
+- **Claude provider.** Under **Settings → Providers → Claude → Environment**, add
+  `ANTHROPIC_BASE_URL=http://127.0.0.1:8317` and `ANTHROPIC_AUTH_TOKEN=<api-key>` (or
+  `pill-router` when open). In `settings.json`:
+
+  ```json
+  {
+    "providerInstances": {
+      "claudeAgent": {
+        "driver": "claudeAgent",
+        "environment": [
+          { "name": "ANTHROPIC_BASE_URL", "value": "http://127.0.0.1:8317", "sensitive": false },
+          { "name": "ANTHROPIC_AUTH_TOKEN", "value": "<api-key>", "sensitive": true }
+        ]
+      }
+    }
+  }
+  ```
+
+- **Codex, OpenCode and pi providers** read their own CLI configs, so the sections above cover
+  them.
+- **Text generators.** Under **Settings → Text generators**, add an OpenAI-compatible generator:
+
+  ```json
+  {
+    "textGenerators": {
+      "pill-router": {
+        "kind": "openaiCompatible",
+        "label": "pill-router",
+        "baseUrl": "http://127.0.0.1:8317/v1",
+        "apiKey": "<api-key>"
+      }
+    }
+  }
+  ```
+
+  For an Anthropic generator use `"kind": "anthropic"` and `"baseUrl": "http://127.0.0.1:8317"`.
+
+### MCP
+
+**Settings → MCP servers**, or `mcpServers` in `settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "pill-router": {
+      "enabled": true,
+      "transport": {
+        "type": "http",
+        "url": "http://127.0.0.1:8317/mcp",
+        "headers": [{ "name": "Authorization", "value": "Bearer <mcp-token>", "sensitive": true }]
+      }
+    }
+  }
+}
+```
+
+Local stdio:
+
+```json
+{
+  "mcpServers": {
+    "pill-router": {
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "pill-router",
+        "args": ["mcp-stdio", "--url", "http://127.0.0.1:8317"],
+        "env": [{ "name": "PILL_ROUTER_MCP_TOKEN", "value": "<mcp-token>", "sensitive": true }]
+      }
+    }
+  }
+}
+```
+
+Leave out `headers` or `env` when MCP is open. Values marked `sensitive` move to t3code's secret
+store when saved.
+
+## pill
+
+For [pill](https://pill.dev).
+
+### Models
+
+```bash
+pill-hub cmd account.add '{
+  "name": "pill-router",
+  "provider": "pill-router",
+  "kind": "key",
+  "format": "responses",
+  "address": "http://127.0.0.1:8317",
+  "key": "<api-key>",
+  "models": { "gpt-5.4": "gpt-5.4" }
+}'
+```
+
+- Use `"format": "messages"` for Anthropic Messages models.
+- `address` can end in `/v1` or not; pill normalizes it.
+- When the data plane is open, `key` still needs a non-empty value, e.g. `pill-router`.
+
+### MCP
+
+```bash
+# open
+pill-hub cmd node.set_mcp_servers '{
+  "servers": [{ "name": "pill-router", "target": "http://127.0.0.1:8317/mcp", "on": true }]
+}'
+
+# protected: the stdio bridge sends the token
+pill-hub cmd node.set_mcp_servers '{
+  "servers": [{ "name": "pill-router", "target": "pill-router mcp-stdio --url http://127.0.0.1:8317 --token <mcp-token>", "on": true }]
+}'
+```
+
+`node.set_mcp_servers` sets the node's whole server list. Keep the node's existing entries in
+`servers` alongside `pill-router`.
+
+<a id="other"></a>
+
+## Any other client
+
+### Models over HTTP
+
+| API | Base URL | Path |
+| --- | --- | --- |
+| OpenAI Responses | `http://127.0.0.1:8317/v1` | `/responses` |
+| OpenAI Chat Completions | `http://127.0.0.1:8317/v1` | `/chat/completions` |
+| Anthropic Messages | `http://127.0.0.1:8317` | `/v1/messages` |
+
+When the data plane is protected, send `Authorization: Bearer <api-key>`, `x-api-key` or
+`x-goog-api-key`.
+
+```bash
+curl http://127.0.0.1:8317/v1/chat/completions \
+  -H "Authorization: Bearer <api-key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-5.4","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+### ACP
+
+ACP clients launch the stdio bridge:
+
+```bash
+pill-router acp-stdio --url http://127.0.0.1:8317
+# protected
+PILL_ROUTER_API_KEY="<api-key>" pill-router acp-stdio --url http://127.0.0.1:8317
+```
+
+### MCP
+
+Most MCP clients take one of these two shapes.
+
+Streamable HTTP:
+
+```json
+{
+  "mcpServers": {
+    "pill-router": {
+      "type": "http",
+      "url": "http://127.0.0.1:8317/mcp",
+      "headers": { "Authorization": "Bearer <mcp-token>" }
+    }
+  }
+}
+```
+
+Local stdio:
+
+```json
+{
+  "mcpServers": {
+    "pill-router": {
+      "command": "pill-router",
+      "args": ["mcp-stdio", "--url", "http://127.0.0.1:8317"],
+      "env": { "PILL_ROUTER_MCP_TOKEN": "<mcp-token>" }
+    }
+  }
+}
+```
+
+Leave out `headers` or `env` when MCP is open.

@@ -1610,22 +1610,109 @@ textarea.input {
   overflow-wrap: anywhere;
 }
 
-pre.snippet {
-  margin: 0;
-  padding: 14px 16px;
+/* ------------------------------------------------------------------ client guides */
+
+.guide-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 20px;
+}
+[data-slot="tabs-tab"] {
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--mu);
+  font: 500 13px/1 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+[data-slot="tabs-tab"]:hover {
+  color: var(--tx);
+}
+[data-slot="tabs-tab"][data-selected] {
+  background: var(--s1);
+  color: var(--tx);
+}
+[data-slot="tabs-panel"]:focus-visible {
+  outline-offset: 4px;
+  border-radius: var(--r-md);
+}
+.guide {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+.guide-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.guide-group h3 {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.guide-block {
+  min-width: 0;
   border-radius: var(--r-md);
   background: var(--s1);
+}
+.guide-block-h {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 8px 8px 0 16px;
+}
+.guide-block-h .btn {
+  margin-inline-start: auto;
+}
+@media (min-width: 769px) {
+  .guide-block.bare {
+    display: flex;
+    flex-direction: row-reverse;
+    align-items: flex-start;
+  }
+  .guide-block.bare .guide-block-h {
+    flex: none;
+    min-height: 0;
+    padding: 8px 8px 0 0;
+  }
+  .guide-block.bare pre.snippet {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 12px 16px;
+  }
+}
+.guide-where {
+  min-width: 0;
+  font: 400 12px/16px var(--mono);
+  color: var(--mu);
+  overflow-wrap: anywhere;
+}
+.guide-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--mu);
+}
+.guide-note a {
+  color: var(--tx);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+pre.snippet {
+  margin: 0;
+  padding: 8px 16px 16px;
   font: 400 13px/20px var(--mono);
-  overflow-x: auto;
-  white-space: pre;
-}
-.snippet-wrap {
-  position: relative;
-}
-.snippet-wrap .btn {
-  position: absolute;
-  top: 8px;
-  right: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
 }
 
 /* ------------------------------------------------------------------ usage */
@@ -1813,6 +1900,10 @@ pre.snippet {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  [data-slot="tabs-tab"] {
+    height: 44px;
+    padding: 0 16px;
+  }
   .topbar .menu-btn {
     width: 44px;
     height: 44px;
@@ -1920,11 +2011,6 @@ pre.snippet {
   }
   .key-row {
     grid-template-columns: minmax(0, 1fr) auto;
-  }
-  pre.snippet {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    padding-right: 96px;
   }
   .hitcell {
     grid-template-columns: 44px;
