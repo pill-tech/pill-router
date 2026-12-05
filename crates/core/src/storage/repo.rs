@@ -454,6 +454,17 @@ impl Database {
         })
     }
 
+    /// Remove one per-account value (a no-op when it is not set).
+    pub fn delete_account_meta(&self, account_id: &str, key: &str) -> CoreResult<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM account_meta WHERE account_id=?1 AND meta_key=?2",
+                params![account_id, key],
+            )
+        })?;
+        Ok(())
+    }
+
     // ------------------------------------------------------------ api providers
 
     pub fn upsert_api_provider_meta(

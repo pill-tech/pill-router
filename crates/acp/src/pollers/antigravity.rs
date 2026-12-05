@@ -236,9 +236,29 @@ const MODELS_MARKERS: &[&str] = &[
     "CCPA fetchAvailableModels raw response:",
     "CCPA fetchAvailableModels (business) raw response:",
 ];
+/// Common stem of [`MODELS_MARKERS`]: stderr is only parsed for quota JSON
+/// once it has been seen.
+const MODELS_MARKER_STEM: &str = "fetchAvailableModels";
 const CODE_ASSIST_MARKER: &str = "loadCodeAssist response:";
-/// The server lost its credential and wants an interactive login.
-const SIGNIN_MARKERS: &[&str] = &["Launching browser login flow", "RefreshError"];
+/// Clear evidence the credential is gone: the server wants an interactive
+/// login, or Google revoked the grant.
+const SIGNIN_MARKERS: &[&str] = &["Launching browser login flow", "invalid_grant"];
+/// Weak evidence: the server's own token refresh failed. With a token
+/// pill-router just renewed or confirmed valid this is usually a transient
+/// upstream error (e.g. a 5xx), so it only means a sign-in when the token was
+/// not known to be fresh.
+const WEAK_SIGNIN_MARKERS: &[&str] = &["RefreshError"];
+/// Probe homes (`agq*`, holding a copy of the token) live here, inside the
+/// data directory and private to its owner; leftovers from a crash are
+/// removed when the poller starts.
+const PROBE_HOMES_DIR: &str = "tmp/ag-probes";
+const PROBE_HOME_PREFIX: &str = "agq";
+/// One persistent unpack directory per probe slot (`TMPDIR` of the probe):
+/// the packaged server unpacks itself here once instead of on every probe.
+/// It never holds credentials (those stay in the probe home). Kept short: the
+/// server also puts Unix sockets in `TMPDIR`, and macOS caps socket paths at
+/// 104 bytes; this is shorter than an account home's own `tmp`.
+const PROBE_UNPACK_DIR: &str = "tmp/ag-unpack";
 
 /// Token renewal before a probe (the same path the harness manager uses).
 struct Renewal {
@@ -254,18 +274,75 @@ pub struct AntigravityPoller {
     probe_timeout: Duration,
     renewal: Option<Renewal>,
     probes: Arc<tokio::sync::Semaphore>,
+    /// Free unpack-directory slots (one per probe permit).
+    unpack_slots: Arc<parking_lot::Mutex<Vec<usize>>>,
+}
+
+/// An unpack-directory slot, returned to the pool on drop.
+struct UnpackSlot {
+    slot: usize,
+    pool: Arc<parking_lot::Mutex<Vec<usize>>>,
+}
+
+impl Drop for UnpackSlot {
+    fn drop(&mut self) {
+        self.pool.lock().push(self.slot);
+    }
 }
 
 impl AntigravityPoller {
     pub fn new(config: ConfigStore, data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir = data_dir.into();
+        sweep_stale_probe_homes(&data_dir.join(PROBE_HOMES_DIR));
         Self {
             config,
-            data_dir: data_dir.into(),
+            data_dir,
             timeout: Duration::from_secs(30),
             probe_timeout: ANTIGRAVITY_PROBE_TIMEOUT,
             renewal: None,
             probes: Arc::new(tokio::sync::Semaphore::new(ANTIGRAVITY_PROBE_CONCURRENCY)),
+            unpack_slots: Arc::new(parking_lot::Mutex::new(
+                (0..ANTIGRAVITY_PROBE_CONCURRENCY).rev().collect(),
+            )),
         }
+    }
+
+    /// The parent of this poller's probe homes.
+    fn probe_homes(&self) -> PathBuf {
+        self.data_dir.join(PROBE_HOMES_DIR)
+    }
+
+    /// Take a free unpack slot (one exists for every probe permit) and make
+    /// sure its private directory exists.
+    fn unpack_slot(&self) -> std::io::Result<(UnpackSlot, PathBuf)> {
+        let slot = self
+            .unpack_slots
+            .lock()
+            .pop()
+            .ok_or_else(|| std::io::Error::other("no free probe unpack slot"))?;
+        let slot = UnpackSlot {
+            slot,
+            pool: self.unpack_slots.clone(),
+        };
+        let root = self.data_dir.join(PROBE_UNPACK_DIR);
+        create_private_tree(&self.data_dir, &root)?;
+        let dir = root.join(slot.slot.to_string());
+        crate::util::create_private_dir(&dir)?;
+        Ok((slot, dir))
+    }
+
+    /// A fresh owner-only probe home under the data directory.
+    fn probe_home(&self) -> std::io::Result<tempfile::TempDir> {
+        let parent = self.probe_homes();
+        create_private_tree(&self.data_dir, &parent)?;
+        let mut b = tempfile::Builder::new();
+        b.prefix(PROBE_HOME_PREFIX);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            b.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        b.tempdir_in(&parent)
     }
 
     /// Renew an expiring access token (vault + account home) before each ACP
@@ -344,16 +421,17 @@ impl AntigravityPoller {
             return Ok(passive());
         };
         if let Some(r) = &self.renewal {
-            // A credential the token endpoint already rejected stays out until
-            // a sign-in replaces it (which resets the status): probing again
-            // would only spend another request on a revoked grant.
+            // A credential the token endpoint itself rejected stays out until a
+            // new credential (a sign-in) clears the marker: probing again would
+            // only spend another request on a revoked grant. A `needs_signin`
+            // status from weaker evidence (server stderr) is probed again.
             if r.db
-                .get_account(&account.id)
+                .account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)
                 .ok()
                 .flatten()
-                .is_some_and(|row| row.status == "needs_signin")
+                .is_some()
             {
-                return Ok(passive());
+                return Ok(PollResult::signin_required());
             }
         }
         let effective = match &self.renewal {
@@ -375,14 +453,17 @@ impl AntigravityPoller {
             },
             None => credential.clone(),
         };
+        let fresh = token_is_fresh(&effective);
         let _permit = self
             .probes
             .acquire()
             .await
             .map_err(|e| PollError::Other(e.to_string()))?;
-        let dir = tempfile::Builder::new()
-            .prefix("agq")
-            .tempdir()
+        let (_slot, unpack) = self
+            .unpack_slot()
+            .map_err(|e| PollError::Other(format!("cannot prepare the probe unpack dir: {e}")))?;
+        let dir = self
+            .probe_home()
             .map_err(|e| PollError::Other(format!("cannot create a probe home: {e}")))?;
         let settings = SigninSettings::from_config_and_env(&cfg.signin);
         prepare_probe_home(
@@ -398,6 +479,10 @@ impl AntigravityPoller {
         }
         let mut cmd = provider_command(provider, &path.display().to_string(), dir.path())
             .map_err(|e| PollError::Other(e.to_string()))?;
+        // HOME, GEMINI_HOME and the XDG dirs stay on the throwaway probe home
+        // (the token lives there); only the unpack/temp dir is the slot's
+        // persistent one, so the packaged server unpacks itself once.
+        cmd.env("TMPDIR", &unpack);
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -419,8 +504,48 @@ impl AntigravityPoller {
                 self.probe_timeout.as_secs()
             ))
         })??;
-        Ok(probe_result(&outcome))
+        probe_result(&outcome, fresh)
     }
+}
+
+/// Create `dir` and every missing directory between `base` (left as is) and
+/// it, each owner-only.
+fn create_private_tree(base: &Path, dir: &Path) -> std::io::Result<()> {
+    let rel = dir.strip_prefix(base).unwrap_or(dir);
+    let mut at = base.to_path_buf();
+    for part in rel.components() {
+        at.push(part);
+        crate::util::create_private_dir(&at)?;
+    }
+    Ok(())
+}
+
+/// Remove probe homes a crashed earlier run left behind (each may hold a
+/// copy of a refresh token). Runs when the poller is built, before any probe
+/// of this process starts; one poller serves a data directory.
+fn sweep_stale_probe_homes(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let stale = e
+            .file_name()
+            .to_string_lossy()
+            .starts_with(PROBE_HOME_PREFIX)
+            && e.file_type().is_ok_and(|t| t.is_dir());
+        if stale {
+            if let Err(err) = std::fs::remove_dir_all(e.path()) {
+                tracing::warn!(error = %err, "could not remove a stale Antigravity probe home");
+            }
+        }
+    }
+}
+
+/// Whether `cred` is known to stay valid for a while: renewed just now, or
+/// confirmed unexpired. A token without an expiry is not known to be fresh.
+fn token_is_fresh(cred: &OAuthCredential) -> bool {
+    cred.expires_at
+        .is_some_and(|e| e > chrono::Utc::now() + chrono::Duration::seconds(60))
 }
 
 fn passive() -> PollResult {
@@ -516,17 +641,28 @@ async fn drive_probe(
     let mut stdout_open = true;
     let mut grace: Option<tokio::time::Instant> = None;
     let mut scanned = 0usize;
+    // Quota JSON is only looked for once a models marker was seen, and only
+    // again after new stderr arrived (never a full re-parse per wake-up).
+    let mut models_seen = false;
+    let mut quota_checked = 0usize;
     loop {
         // Only the newly read stderr (plus a marker-sized overlap) is scanned.
         let from = scanned.saturating_sub(64);
         scanned = err_bytes.len();
-        if signin_marker(&String::from_utf8_lossy(&err_bytes[from..])) {
-            out.signin = true;
-            break;
+        if from < scanned {
+            let fresh = String::from_utf8_lossy(&err_bytes[from..]);
+            if signin_marker(&fresh) {
+                out.signin = true;
+                break;
+            }
+            models_seen |= fresh.contains(MODELS_MARKER_STEM);
         }
         if let Some(deadline) = grace {
-            let s = String::from_utf8_lossy(&err_bytes);
-            if !stderr_open || has_quota_json(&s) || tokio::time::Instant::now() >= deadline {
+            let complete = models_seen && quota_checked != err_bytes.len() && {
+                quota_checked = err_bytes.len();
+                has_quota_json(&String::from_utf8_lossy(&err_bytes))
+            };
+            if !stderr_open || complete || tokio::time::Instant::now() >= deadline {
                 break;
             }
         }
@@ -617,10 +753,13 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-/// Turn what a probe saw into a poll result.
-fn probe_result(o: &ProbeOutcome) -> PollResult {
+/// Turn what a probe saw into a poll result. `token_fresh`: the probe ran
+/// with a token pill-router just renewed or confirmed unexpired, so weak
+/// sign-in evidence is treated as a transient failure (retried next poll)
+/// instead of locking the account out.
+fn probe_result(o: &ProbeOutcome, token_fresh: bool) -> Result<PollResult, PollError> {
     if o.signin || signin_marker(&o.stderr) {
-        return PollResult::signin_required();
+        return Ok(PollResult::signin_required());
     }
     let tier = extract_plan_tier(&o.stderr);
     if let Some(v) = extract_models_json(&o.stderr) {
@@ -629,38 +768,57 @@ fn probe_result(o: &ProbeOutcome) -> PollResult {
             if tier.is_some() {
                 r.plan_tier = tier;
             }
-            return r;
+            return Ok(r);
         }
     }
     let blocked = o.stderr.to_ascii_uppercase().contains(VALIDATION_REQUIRED)
         || o.rpc_error
             .as_deref()
             .is_some_and(|e| e.to_ascii_uppercase().contains(VALIDATION_REQUIRED));
-    if let Some(e) = o.rpc_error.as_deref().filter(|e| signin_text(e)) {
-        tracing::debug!(error = %e, "antigravity probe needs a sign-in");
-        return PollResult::signin_required();
+    let weak = WEAK_SIGNIN_MARKERS.iter().any(|m| o.stderr.contains(m));
+    let rpc_signin = o.rpc_error.as_deref().is_some_and(signin_text);
+    if weak || rpc_signin {
+        if token_fresh {
+            tracing::warn!(
+                refresh_error = weak,
+                rpc_error = rpc_signin,
+                "antigravity probe failed to authenticate with a fresh token; retrying next poll"
+            );
+            return Err(PollError::Other(
+                "antigravity probe could not authenticate with a fresh token (likely transient); \
+                 retrying next poll"
+                    .into(),
+            ));
+        }
+        tracing::debug!("antigravity probe needs a sign-in");
+        return Ok(PollResult::signin_required());
     }
     // No quota in the logs (an older server, or no `--debug` output): keep
     // harness-observed buckets and only refresh the flags and the plan.
-    PollResult {
+    Ok(PollResult {
         passive: true,
         validation_required: blocked,
         plan_tier: tier,
         ..Default::default()
-    }
+    })
 }
 
 /// The JSON object logged after a `CCPA fetchAvailableModels ... raw response:`
 /// marker (the last complete one, when the server fetched more than once).
+/// Only whitespace may separate a marker from its `{`: a marker followed by
+/// anything else (an interleaved log line, possibly with its own braces) is
+/// skipped, and a later marker is tried instead.
 fn extract_models_json(stderr: &str) -> Option<Value> {
     let mut best: Option<(usize, Value)> = None;
     for marker in MODELS_MARKERS {
         for (i, _) in stderr.match_indices(marker) {
             let at = i + marker.len();
-            let Some(brace) = stderr[at..].find('{') else {
+            let after = &stderr[at..];
+            let body = after.trim_start();
+            if !body.starts_with('{') {
                 continue;
-            };
-            let start = at + brace;
+            }
+            let start = at + (after.len() - body.len());
             let mut it = serde_json::Deserializer::from_str(&stderr[start..]).into_iter::<Value>();
             if let Some(Ok(v)) = it.next() {
                 if v.is_object() && best.as_ref().is_none_or(|(b, _)| start > *b) {
@@ -676,58 +834,97 @@ fn extract_models_json(stderr: &str) -> Option<Value> {
 /// `paidTier.id` when present, else `currentTier.id`.
 fn extract_plan_tier(stderr: &str) -> Option<String> {
     let at = stderr.rfind(CODE_ASSIST_MARKER)? + CODE_ASSIST_MARKER.len();
-    let line = stderr[at..].lines().next().unwrap_or("");
+    let line = stderr[at..].lines().next().unwrap_or("").trim_start();
+    let top = dict_entries(line)?;
     ["paidTier", "currentTier"]
         .iter()
-        .find_map(|k| tier_id(line, k))
+        .find_map(|k| tier_id(&top, k))
 }
 
-/// `id` inside the `{...}` value of `key` in a dict repr / JSON text.
-fn tier_id(text: &str, key: &str) -> Option<String> {
-    let k = [format!("'{key}'"), format!("\"{key}\"")]
-        .into_iter()
-        .find_map(|k| text.find(&k).map(|i| i + k.len()))?;
-    let rest = text[k..].trim_start().strip_prefix(':')?.trim_start();
-    let body = rest.strip_prefix('{')?;
-    // The tier object up to its matching brace.
-    let mut depth = 1usize;
-    let mut end = body.len();
-    for (i, c) in body.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = i;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let obj = &body[..end];
-    for q in ['\'', '"'] {
-        let pat = format!("{q}id{q}");
-        let mut from = 0;
-        while let Some(i) = obj[from..].find(&pat) {
-            let after = obj[from + i + pat.len()..].trim_start();
-            from += i + pat.len();
-            let Some(v) = after.strip_prefix(':') else {
-                continue;
-            };
-            let v = v.trim_start();
-            let Some(v) = v.strip_prefix(q) else {
-                continue;
-            };
-            if let Some(close) = v.find(q) {
-                let id = v[..close].trim();
-                if !id.is_empty() {
-                    return Some(id.to_string());
-                }
-            }
+/// The top-level `id` string of the tier object stored under `key` (`None`
+/// when the value is not an object, e.g. Python's `None`).
+fn tier_id(top: &[(String, &str)], key: &str) -> Option<String> {
+    let (_, value) = top.iter().find(|(k, _)| k == key)?;
+    dict_entries(value)?
+        .iter()
+        .find(|(k, _)| k == "id")
+        .and_then(|(_, v)| quoted(v))
+        .map(|(id, _)| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+/// A `'...'` or `"..."` string at the start of `s` (backslash escapes
+/// honoured): its content and the bytes it spans, quotes included.
+fn quoted(s: &str) -> Option<(String, usize)> {
+    let q = s.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for (i, c) in s.char_indices().skip(1) {
+        if escaped {
+            out.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == q {
+            return Some((out, i + 1));
+        } else {
+            out.push(c);
         }
     }
     None
+}
+
+/// Byte length of the value at the start of `s` (a Python dict repr or JSON
+/// value): up to the `,` or closing bracket that ends it at nesting depth 0,
+/// with brackets and quoted strings (which may hold either) tracked.
+fn value_end(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' => {
+                i += quoted(&s[i..])?.1;
+                continue;
+            }
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    (depth == 0).then_some(b.len())
+}
+
+/// The top-level `key: value` pairs of the `{...}` object at the start of
+/// `s` (values as raw text). Nested objects, lists and strings containing
+/// braces or quotes are skipped as a whole, so only keys of this object are
+/// returned.
+fn dict_entries(s: &str) -> Option<Vec<(String, &str)>> {
+    let mut rest = s.strip_prefix('{')?;
+    let mut out = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('}') {
+            return Some(out);
+        }
+        let (key, n) = quoted(rest)?;
+        rest = rest[n..].trim_start().strip_prefix(':')?.trim_start();
+        let end = value_end(rest)?;
+        out.push((key, rest[..end].trim_end()));
+        rest = rest[end..].trim_start();
+        match rest.strip_prefix(',') {
+            Some(r) => rest = r,
+            None if rest.starts_with('}') => return Some(out),
+            None => return None,
+        }
+    }
 }
 
 fn signin_text(s: &str) -> bool {
@@ -853,10 +1050,14 @@ mod tests {
 
     #[test]
     fn extracts_quota_and_free_tier_from_debug_stderr() {
-        let r = probe_result(&ProbeOutcome {
-            stderr: FREE_LOG.into(),
-            ..Default::default()
-        });
+        let r = probe_result(
+            &ProbeOutcome {
+                stderr: FREE_LOG.into(),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
         assert!(!r.passive && !r.needs_signin && !r.validation_required);
         assert_eq!(r.plan_tier.as_deref(), Some("free-tier"));
         let mut keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
@@ -886,6 +1087,55 @@ mod tests {
     }
 
     #[test]
+    fn tier_id_ignores_nested_ids_and_braces_in_strings() {
+        // `privacyNotice` nests its own `id`, and the description holds braces
+        // and an escaped quote, all before the tier's real top-level `id`.
+        let log = "loadCodeAssist response: {'currentTier': {'privacyNotice': \
+                   {'id': 'notice-1', 'showNotice': False}, 'description': \
+                   'Free {tier} \\'id\\': \"x\" }{', 'id': 'free-tier', \
+                   'name': 'Antigravity'}, 'allowedTiers': [{'id': 'other-tier'}], \
+                   'paidTier': None}\n";
+        assert_eq!(extract_plan_tier(log).as_deref(), Some("free-tier"));
+        // A key that only appears inside a nested value or a string is not a tier.
+        let nested = "loadCodeAssist response: {'meta': {'paidTier': {'id': 'nope'}}, \
+                      'note': \"'paidTier': {'id': 'nope'}\", 'currentTier': {'id': 'standard-tier'}}\n";
+        assert_eq!(extract_plan_tier(nested).as_deref(), Some("standard-tier"));
+        // JSON quoting and non-string values parse too.
+        let json_line = "loadCodeAssist response: {\"currentTier\": {\"rank\": 2, \
+                         \"tags\": [\"a\", {\"id\": \"in-list\"}], \"id\": \"g1-pro-tier\"}}\n";
+        assert_eq!(extract_plan_tier(json_line).as_deref(), Some("g1-pro-tier"));
+        // Unbalanced text is not guessed at.
+        assert_eq!(
+            extract_plan_tier("loadCodeAssist response: {'currentTier': {'id': 'x'\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn interleaved_log_lines_do_not_break_models_extraction() {
+        // A marker followed by an unrelated log line (with its own JSON-looking
+        // braces) is skipped; the later marker with the real response wins.
+        let log = "CCPA fetchAvailableModels raw response:\n\
+                   2026-12-05 10:00:02,481 DEBUG agy: telemetry {\"event\": \"noise\"}\n\
+                   2026-12-05 10:00:02,482 DEBUG agy: CCPA fetchAvailableModels raw response:\n\
+                   {\"models\": {\"gemini-4-neon\": {\"quotaInfo\": {\"remainingFraction\": 0.3}}}}\n";
+        let v = extract_models_json(log).unwrap();
+        assert_eq!(
+            v.pointer("/models/gemini-4-neon/quotaInfo/remainingFraction"),
+            Some(&json!(0.3))
+        );
+        // A spurious marker followed by unrelated JSON is never taken as quota.
+        let spurious = "CCPA fetchAvailableModels raw response: failed, retrying\n\
+                        DEBUG agy: config {\"event\": \"noise\"}\n";
+        assert!(extract_models_json(spurious).is_none());
+        // Whitespace (including newlines) between marker and object is fine.
+        assert!(
+            extract_models_json("CCPA fetchAvailableModels raw response: \n\t {\"models\": {}}")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn business_marker_and_latest_response_win() {
         let log = "CCPA fetchAvailableModels raw response: {\"models\": {\"gemini-4-neon\": {\"quotaInfo\": {\"remainingFraction\": 0.5}}}}\n\
                    CCPA fetchAvailableModels (business) raw response: {\"models\": {\"gemini-4-neon\": {\"quotaInfo\": {\"remainingFraction\": 0.2}}}}\n";
@@ -903,34 +1153,134 @@ mod tests {
 
     #[test]
     fn browser_login_means_signin_and_validation_is_flagged() {
+        // Strong evidence means a sign-in even with a fresh token.
         for marker in SIGNIN_MARKERS {
-            let r = probe_result(&ProbeOutcome {
-                stderr: format!("x\n{marker}: please open a browser\n"),
-                ..Default::default()
-            });
-            assert!(r.needs_signin, "{marker}");
+            for fresh in [true, false] {
+                let r = probe_result(
+                    &ProbeOutcome {
+                        stderr: format!("x\n{marker}: please open a browser\n"),
+                        ..Default::default()
+                    },
+                    fresh,
+                )
+                .unwrap();
+                assert!(r.needs_signin, "{marker} fresh={fresh}");
+            }
         }
-        let r = probe_result(&ProbeOutcome {
-            stderr: "error: VALIDATION_REQUIRED: verify your account\n".into(),
-            ..Default::default()
-        });
+        let r = probe_result(
+            &ProbeOutcome {
+                stderr: "error: VALIDATION_REQUIRED: verify your account\n".into(),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
         assert!(r.validation_required && r.passive && r.buckets.is_empty());
-        let r = probe_result(&ProbeOutcome {
+        let unauthenticated = ProbeOutcome {
             rpc_error: Some("Unauthenticated: not logged in".into()),
             ..Default::default()
-        });
-        assert!(r.needs_signin);
+        };
+        assert!(probe_result(&unauthenticated, false).unwrap().needs_signin);
+        // With a token pill-router just confirmed, the same answer is retried.
+        assert!(probe_result(&unauthenticated, true).is_err());
+    }
+
+    #[test]
+    fn refresh_error_with_a_fresh_token_is_transient() {
+        let o = ProbeOutcome {
+            stderr: "google.auth.exceptions.RefreshError: ('backendError', 503)\n".into(),
+            ..Default::default()
+        };
+        let e = probe_result(&o, true).unwrap_err();
+        assert!(matches!(e, PollError::Other(_)), "{e:?}");
+        // Without a known-fresh token it still means a sign-in.
+        assert!(probe_result(&o, false).unwrap().needs_signin);
+        // Revocation evidence alongside it is a sign-in either way.
+        let revoked = ProbeOutcome {
+            stderr: "RefreshError: ('invalid_grant: Token has been expired or revoked.')\n".into(),
+            ..Default::default()
+        };
+        assert!(probe_result(&revoked, true).unwrap().needs_signin);
+        // Quota that arrived anyway proves the token works.
+        let with_quota = ProbeOutcome {
+            stderr: format!("RefreshError: transient\n{FREE_LOG}"),
+            ..Default::default()
+        };
+        let r = probe_result(&with_quota, true).unwrap();
+        assert!(!r.needs_signin && !r.buckets.is_empty());
     }
 
     #[test]
     fn no_quota_in_the_logs_keeps_harness_state() {
-        let r = probe_result(&ProbeOutcome {
-            stderr: "loadCodeAssist response: {'currentTier': {'id': 'free-tier'}}\n".into(),
-            ..Default::default()
-        });
+        let r = probe_result(
+            &ProbeOutcome {
+                stderr: "loadCodeAssist response: {'currentTier': {'id': 'free-tier'}}\n".into(),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
         assert!(r.passive && !r.needs_signin);
         assert_eq!(r.plan_tier.as_deref(), Some("free-tier"));
-        assert!(probe_result(&ProbeOutcome::default()).passive);
+        assert!(
+            probe_result(&ProbeOutcome::default(), true)
+                .unwrap()
+                .passive
+        );
+    }
+
+    #[test]
+    fn freshness_needs_a_known_future_expiry() {
+        let at = |expires_at| OAuthCredential {
+            access_token: "at".into(),
+            expires_at,
+            ..Default::default()
+        };
+        let now = chrono::Utc::now();
+        assert!(token_is_fresh(&at(Some(now + chrono::Duration::hours(1)))));
+        assert!(!token_is_fresh(&at(Some(
+            now + chrono::Duration::seconds(5)
+        ))));
+        assert!(!token_is_fresh(&at(Some(now - chrono::Duration::hours(1)))));
+        assert!(!token_is_fresh(&at(None)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_homes_are_private_and_crash_leftovers_are_swept() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let homes = data.path().join(PROBE_HOMES_DIR);
+        std::fs::create_dir_all(homes.join("agqLEFTOVER/.gemini")).unwrap();
+        std::fs::write(homes.join("agqLEFTOVER/.gemini/acp_token.json"), "rt").unwrap();
+        std::fs::create_dir_all(homes.join("keep-me")).unwrap();
+
+        let cfg = ConfigStore::new(Default::default(), None).unwrap();
+        let p = AntigravityPoller::new(cfg, data.path());
+        assert!(
+            !homes.join("agqLEFTOVER").exists(),
+            "stale probe home removed"
+        );
+        assert!(
+            homes.join("keep-me").exists(),
+            "only agq* entries are swept"
+        );
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let home = p.probe_home().unwrap();
+        assert!(home.path().starts_with(&homes));
+        assert_eq!(mode(home.path()), 0o700);
+        assert_eq!(mode(&homes), 0o700);
+        assert_eq!(mode(&data.path().join("tmp")), 0o700);
+
+        let (slot_a, a) = p.unpack_slot().unwrap();
+        let (_slot_b, b) = p.unpack_slot().unwrap();
+        assert_ne!(a, b, "concurrent probes never share an unpack dir");
+        assert_eq!(mode(&a), 0o700);
+        assert!(p.unpack_slot().is_err(), "one slot per probe permit");
+        drop(slot_a);
+        let (_again, c) = p.unpack_slot().unwrap();
+        assert_eq!(a, c, "a freed slot reuses its unpacked server");
     }
 
     #[test]
@@ -960,16 +1310,18 @@ mod tests {
                 "token_uri": "https://issuer.example/token",
                 "client_id": "issuer-id",
                 "client_secret": "issuer-secret",
-                "project_id": "p-1"
+                "project_id": "p-1",
+                "scopes": ["openid", "https://www.googleapis.com/auth/cloud-platform"]
             }))
             .unwrap(),
         )
         .unwrap();
         std::fs::create_dir_all(acct.path().join("conversations")).unwrap();
+        let expires = chrono::Utc::now() + chrono::Duration::hours(1);
         let cred = OAuthCredential {
             access_token: "fresh-at".into(),
             refresh_token: Some("rt-1".into()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(expires),
             ..Default::default()
         };
         prepare_probe_home(probe.path(), acct.path(), &cred, None).unwrap();
@@ -983,6 +1335,17 @@ mod tests {
         assert_eq!(token["token"], "fresh-at");
         assert_eq!(token["client_id"], "issuer-id");
         assert_eq!(token["token_uri"], "https://issuer.example/token");
+        // Everything the server needs to refresh with the issuing client.
+        assert_eq!(token["refresh_token"], "rt-1");
+        assert_eq!(token["client_secret"], "issuer-secret");
+        assert_eq!(token["project_id"], "p-1");
+        assert_eq!(
+            token["scopes"],
+            json!(["openid", "https://www.googleapis.com/auth/cloud-platform"])
+        );
+        let expiry = token["expiry"].as_str().unwrap();
+        let parsed = chrono::DateTime::parse_from_rfc3339(expiry).unwrap();
+        assert!((parsed.timestamp() - expires.timestamp()).abs() <= 1);
         assert!(!probe.path().join("conversations").exists());
     }
 }

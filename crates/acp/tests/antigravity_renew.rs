@@ -786,9 +786,323 @@ async fn quota_probe_with_a_rejected_renewal_needs_signin() {
     assert!(r.needs_signin && r.buckets.is_empty(), "{r:?}");
     assert_eq!(status(&e), "needs_signin");
     assert_eq!(vault(&e).access_token.expose(), "expired-at");
+    assert!(
+        rejected_marker(&e, "ag1")
+            .unwrap()
+            .contains("invalid_grant")
+    );
 
     // Later polls keep the account out without spending another request.
     let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
-    assert!(r.passive, "{r:?}");
+    assert!(r.needs_signin && !r.passive, "{r:?}");
     assert_eq!(mock.posts.lock().len(), 1);
+}
+
+fn rejected_marker(e: &Env, id: &str) -> Option<String> {
+    e.db.account_meta(id, pill_router_acp::credentials::META_RENEWAL_REJECTED)
+        .unwrap()
+}
+
+/// Point the Antigravity binary at the mock server with `extra` probe flags,
+/// logging `log` on `session/new`.
+fn use_probe_log(e: &Env, log: &str, extra: &[String]) {
+    let path = e.data_dir().join("ag-debug.log");
+    std::fs::write(&path, log).unwrap();
+    let mut args = vec!["--mock-ag-debug".to_string(), path.display().to_string()];
+    args.extend_from_slice(extra);
+    e.config
+        .update(|c| {
+            c.harness.binaries.insert(
+                AG,
+                HarnessBinary {
+                    path: mock_bin(),
+                    args,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+const QUOTA_LOG: &str = "loadCodeAssist response: {'currentTier': {'id': 'free-tier'}}\n\
+     CCPA fetchAvailableModels raw response: {\"models\": {\"gemini-4-flash\": {\"quotaInfo\": {\"remainingFraction\": 0.5}}}}\n";
+
+fn poll_loop(e: &Env) -> pill_router_acp::PollerLoop {
+    use pill_router_acp::PollerLoop;
+    PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        PollerLoop::default_pollers(
+            &e.config,
+            &e.data_dir(),
+            reqwest::Client::new(),
+            &e.db,
+            &e.vault,
+        ),
+    )
+}
+
+#[tokio::test]
+async fn queued_accounts_do_not_time_out_waiting_for_a_probe_slot() {
+    // Ten accounts, two probe slots, 500 ms per probe: the last accounts wait
+    // about 2 s for a slot, longer than the 2 s per-account budget. The budget
+    // must only start once an account holds a slot.
+    let ids: Vec<String> = (0..10).map(|i| format!("q{i}")).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (base, mock) = token_mock().await;
+    let e = ag_pool_env(&base, &refs);
+    for id in &refs {
+        store_for(&e, id, "valid-at", expiring_in(3600));
+    }
+    use_probe_log(&e, QUOTA_LOG, &["--mock-ag-delay-ms".into(), "500".into()]);
+    let lp = poll_loop(&e);
+    lp.set_poll_timeout(std::time::Duration::from_millis(100));
+    lp.set_antigravity_poll_timeout(std::time::Duration::from_secs(2));
+
+    let started = std::time::Instant::now();
+    let health = lp.poll_accounts(None, false).await;
+    let took = started.elapsed();
+    assert_eq!(health.len(), 10);
+    for h in &health {
+        assert_eq!(h.status, "active", "{}: {:?}", h.account_id, h.error);
+        assert!(!h.buckets.is_empty(), "{}", h.account_id);
+    }
+    // Never more than two probes at once: five rounds of 500 ms.
+    assert!(
+        took >= std::time::Duration::from_millis(2400),
+        "probes ran {took:?}, faster than two at a time allows"
+    );
+    assert!(mock.posts.lock().is_empty(), "valid tokens are not renewed");
+    // Probe homes are gone; the two unpack dirs stay for the next pass.
+    let homes = e.data_dir().join("tmp/ag-probes");
+    assert_eq!(std::fs::read_dir(&homes).unwrap().count(), 0);
+    let unpack = e.data_dir().join("tmp/ag-unpack");
+    assert_eq!(std::fs::read_dir(&unpack).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn probes_reuse_a_private_unpack_dir_and_keep_the_isolated_home() {
+    let (base, _mock) = token_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    let env_file = e.data_dir().join("probe-env");
+    use_probe_log(
+        &e,
+        QUOTA_LOG,
+        &["--mock-ag-env".into(), env_file.display().to_string()],
+    );
+    let p = probe_poller_keep_args(&e);
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+        assert!(!r.buckets.is_empty(), "{r:?}");
+        let text = std::fs::read_to_string(&env_file).unwrap();
+        let get = |k: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{k}=")))
+                .unwrap()
+                .to_string()
+        };
+        seen.push((get("TMPDIR"), get("HOME")));
+    }
+    let unpack = e.data_dir().join("tmp/ag-unpack");
+    for (tmp, home) in &seen {
+        assert!(PathBuf::from(tmp).starts_with(&unpack), "{tmp}");
+        assert!(
+            PathBuf::from(home).starts_with(e.data_dir().join("tmp/ag-probes")),
+            "{home}"
+        );
+        assert!(!PathBuf::from(home).exists(), "probe home removed");
+    }
+    assert_eq!(
+        seen[0].0, seen[1].0,
+        "a sequential probe reuses its unpack dir"
+    );
+    assert_ne!(seen[0].1, seen[1].1, "every probe gets a fresh home");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&seen[0].0).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    // The unpack dir never receives the token.
+    let walk = walkdir_files(&unpack);
+    assert!(
+        walk.iter().all(|f| !f.ends_with("acp_token.json")),
+        "{walk:?}"
+    );
+}
+
+fn walkdir_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walkdir_files(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// An Antigravity poller with token renewal, using the binary as configured.
+fn probe_poller_keep_args(e: &Env) -> AntigravityPoller {
+    AntigravityPoller::new(e.config.clone(), e.data_dir()).with_token_renewal(
+        e.db.clone(),
+        e.vault.clone(),
+        reqwest::Client::new(),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_a_probe_kills_its_server() {
+    let (base, _mock) = token_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    let pidfile = e.data_dir().join("probe.pid");
+    use_probe_log(
+        &e,
+        "__hang__\n",
+        &["--mock-ag-pidfile".into(), pidfile.display().to_string()],
+    );
+    let p = Arc::new(probe_poller_keep_args(&e));
+    let (acct, cred) = (account(&e), vault(&e));
+    let task = {
+        let p = p.clone();
+        tokio::spawn(async move { p.poll(&acct, Some(&cred)).await })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(std::time::Instant::now() < deadline, "probe never started");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    // The server is killed (gone, or a zombie awaiting its reaper).
+    let alive = |pid: u32| {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while alive(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "probe server {pid} outlived its probe"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Its private home (with the token copy) is gone too.
+    let homes = e.data_dir().join("tmp/ag-probes");
+    assert_eq!(std::fs::read_dir(&homes).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn refresh_error_with_a_fresh_token_does_not_stick() {
+    let (base, mock) = token_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    use_probe_log(
+        &e,
+        "google.auth.exceptions.RefreshError: ('backendError: 503', {})\n",
+        &[],
+    );
+    let lp = poll_loop(&e);
+    let h = lp.check_account(&account(&e)).await;
+    assert_eq!(h.status, "error", "{h:?}");
+    assert!(!h.needs_signin);
+    assert!(h.error.as_deref().unwrap().contains("transient"), "{h:?}");
+    assert_eq!(status(&e), "error");
+    assert!(rejected_marker(&e, "ag1").is_none());
+    assert!(
+        !e.pool.quotas().get("ag1").is_some_and(|q| q.needs_signin),
+        "never taken out of routing"
+    );
+
+    // Even an account a weaker signal left in needs_signin is probed again.
+    e.db.set_account_status("ag1", "needs_signin", Some("RefreshError"))
+        .unwrap();
+    use_probe_log(&e, QUOTA_LOG, &[]);
+    let h = lp.check_account(&account(&e)).await;
+    assert_eq!(h.status, "active", "{h:?}");
+    assert!(!h.buckets.is_empty());
+    assert_eq!(status(&e), "active");
+    assert!(mock.posts.lock().is_empty());
+}
+
+#[tokio::test]
+async fn resignin_clears_a_rejected_renewal_and_resumes_probing() {
+    use pill_router_acp::SigninManager;
+    use pill_router_acp::signin::{SigninSettings, TokenFormat};
+    let (base, mock) = token_mock().await;
+    let e = ag_env(&base);
+    *mock.reply.lock() = (400, json!({"error": "invalid_grant"}));
+    let exp = expiring_in(-600);
+    store(&e, "expired-at", "rt-1", exp);
+    write_token_file(&e, &base, "expired-at", "rt-1", exp);
+    use_probe_log(&e, QUOTA_LOG, &[]);
+
+    let mut settings = SigninSettings::default();
+    settings.antigravity.token_url = format!("{base}/cfg/token");
+    settings.antigravity.client_id = Some("cfg-id".into());
+    settings.antigravity.client_secret = Some("cfg-secret".into());
+    settings.antigravity.token_format = TokenFormat::Form;
+    let http = reqwest::Client::new();
+    let pollers = pill_router_acp::PollerLoop::default_pollers(
+        &e.config,
+        &e.data_dir(),
+        http.clone(),
+        &e.db,
+        &e.vault,
+    );
+    let m = SigninManager::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        e.pool.clone(),
+        e.data_dir(),
+        http,
+        settings,
+        pollers,
+    );
+
+    // The renewal is rejected once; later polls skip the account.
+    let lp = poll_loop(&e);
+    let h = lp.check_account(&account(&e)).await;
+    assert_eq!(h.status, "needs_signin", "{h:?}");
+    assert!(rejected_marker(&e, "ag1").is_some());
+    lp.check_account(&account(&e)).await;
+    assert_eq!(mock.posts.lock().len(), 1, "no request for a revoked grant");
+
+    // A real re-sign-in through the sign-in manager clears the marker, and
+    // its own first probe already reads quota again.
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": "signed-in-at", "refresh_token": "rt-2", "expires_in": 3599}),
+    );
+    let s = m.start(AG, "", Some("ag1")).await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.account_id, "ag1");
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(r.plan_tier.as_deref(), Some("free-tier"));
+    assert!(rejected_marker(&e, "ag1").is_none());
+
+    let h = lp.check_account(&account(&e)).await;
+    assert_eq!(h.status, "active", "{h:?}");
+    assert!(!h.buckets.is_empty());
 }

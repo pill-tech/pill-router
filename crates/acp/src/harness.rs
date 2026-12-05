@@ -557,7 +557,31 @@ fn antigravity_token_json(
     // Last resort when no live client is known (`oauth` is `None` or lacks a field).
     let any_kept = |k: &str| existing.get(k).filter(|v| !v.is_null()).cloned();
     let defaults = SigninSettings::default().antigravity;
+    // Fields this function does not manage (e.g. `project_id`) describe the
+    // same grant and are kept; everything managed below is rewritten.
+    const MANAGED: &[&str] = &[
+        "type",
+        "token",
+        "access_token",
+        "token_type",
+        "refresh_token",
+        "token_uri",
+        "client_id",
+        "client_secret",
+        "scopes",
+        "expiry",
+        "account",
+    ];
     let mut o = serde_json::Map::new();
+    if same_grant {
+        if let Some(old) = existing.as_object() {
+            for (k, v) in old {
+                if !MANAGED.contains(&k.as_str()) && !v.is_null() {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
     o.insert("type".into(), json!("authorized_user"));
     o.insert("token".into(), json!(cred.access_token.expose()));
     o.insert("access_token".into(), json!(cred.access_token.expose()));
@@ -1288,6 +1312,10 @@ pub(crate) async fn renew_expiring_antigravity_token(
                 status.as_u16()
             );
             let _ = db.set_account_status(account_id, "needs_signin", Some(&why));
+            // The explicit verdict quota probes honour (a `needs_signin`
+            // status alone may come from weaker evidence and is retried).
+            let _ =
+                db.set_account_meta(account_id, crate::credentials::META_RENEWAL_REJECTED, &why);
             return Err(AcpError::NeedsSignin {
                 account_id: account_id.to_string(),
                 reason: why,

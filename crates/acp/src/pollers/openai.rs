@@ -238,4 +238,31 @@ mod tests {
         let arr = parse_openai_credits("cx-1", &json!([{"id": "x"}]));
         assert_eq!(arr.len(), 1);
     }
+
+    #[test]
+    fn spent_credits_are_dropped() {
+        let v = json!({"credits": [
+            {"id": "spent_left", "resets_left": 0},
+            {"id": "spent_count", "count": 0},
+            {"id": "spent_qty", "quantity": 0},
+            {"id": "negative", "resets_left": -2},
+            {"id": "one_left", "resets_left": 1},
+            {"id": "two_count", "count": 2},
+            {"id": "three_qty", "quantity": 3},
+            {"id": "unknown"}
+        ]});
+        let g = parse_openai_credits("cx-1", &v);
+        let ids: Vec<&str> = g.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "cx-1:one_left",
+                "cx-1:two_count",
+                "cx-1:three_qty",
+                "cx-1:unknown"
+            ]
+        );
+        let left: Vec<u32> = g.iter().map(|g| g.resets_left).collect();
+        assert_eq!(left, [1, 2, 3, 1], "a credit without a count is one reset");
+    }
 }

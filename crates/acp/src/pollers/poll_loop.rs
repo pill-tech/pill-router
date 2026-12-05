@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::antigravity::ANTIGRAVITY_PROBE_CONCURRENCY;
 use super::{
     AnthropicPoller, AntigravityPoller, META_ORG_REF, MusePoller, OpenAiPoller, PollError,
     PollResult, PollerRegistry, QuotaPoller,
@@ -30,8 +31,9 @@ use super::{
 /// Default per-account poll budget: one slow upstream cannot stall a pass.
 pub const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(25);
 /// Least per-account budget for Antigravity: its ACP probe may cold-start the
-/// server (up to [`super::antigravity::ANTIGRAVITY_PROBE_TIMEOUT`]) and wait
-/// for one of the few probe slots first.
+/// server (up to [`super::antigravity::ANTIGRAVITY_PROBE_TIMEOUT`]) and renew
+/// the token first. The budget starts only once the account holds a probe
+/// slot, so accounts queued behind others never burn it while waiting.
 pub const ANTIGRAVITY_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 use crate::error::{AcpError, AcpResult};
 
@@ -122,8 +124,25 @@ pub fn apply_poll_result(
         db.save_grants(&account.id, &r.grants)?;
     }
     db.upsert_account(&account.id, account.provider, &account.label, status)?;
-    db.set_account_status(&account.id, status, None)?;
+    // A sign-in block caused by a rejected token renewal keeps saying why.
+    let why = if r.needs_signin {
+        db.account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)?
+    } else {
+        None
+    };
+    db.set_account_status(&account.id, status, why.as_deref())?;
     Ok(status.to_string())
+}
+
+/// `account` with the label it has in the live config now: a rename made
+/// while a poll was in flight must not be overwritten by the snapshot taken
+/// when the poll started. A removed account keeps its snapshot label.
+pub(crate) fn with_current_label(config: &ConfigStore, account: &AccountConfig) -> AccountConfig {
+    let mut a = account.clone();
+    if let Some(live) = config.current().account(&account.id) {
+        a.label.clone_from(&live.label);
+    }
+    a
 }
 
 /// The trimmed plan tier a poll reported, when it is non-empty and differs
@@ -171,6 +190,13 @@ pub struct PollerLoop {
     hook: Mutex<Option<Arc<dyn PostPollHook>>>,
     refresher: Mutex<Option<Arc<dyn CredentialRefresher>>>,
     poll_timeout: Mutex<Duration>,
+    /// Least budget of one Antigravity account ([`ANTIGRAVITY_POLL_TIMEOUT`]).
+    antigravity_timeout: Mutex<Duration>,
+    /// Antigravity probe slots. An account takes one before its budget
+    /// starts, so a pass with more accounts than slots queues them instead of
+    /// timing them out. The poller keeps its own slots as a safety net for
+    /// direct callers; both have the same capacity, so this never deadlocks.
+    antigravity_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl PollerLoop {
@@ -190,6 +216,8 @@ impl PollerLoop {
             hook: Mutex::new(None),
             refresher: Mutex::new(None),
             poll_timeout: Mutex::new(DEFAULT_POLL_TIMEOUT),
+            antigravity_timeout: Mutex::new(ANTIGRAVITY_POLL_TIMEOUT),
+            antigravity_slots: Arc::new(tokio::sync::Semaphore::new(ANTIGRAVITY_PROBE_CONCURRENCY)),
         }
     }
 
@@ -203,14 +231,32 @@ impl PollerLoop {
         *self.poll_timeout.lock() = timeout;
     }
 
+    /// Least per-account budget for Antigravity (default
+    /// [`ANTIGRAVITY_POLL_TIMEOUT`]; tests shorten it).
+    pub fn set_antigravity_poll_timeout(&self, timeout: Duration) {
+        *self.antigravity_timeout.lock() = timeout;
+    }
+
     /// The budget for one account of `provider`: Antigravity gets at least
-    /// [`ANTIGRAVITY_POLL_TIMEOUT`] for its ACP probe.
+    /// its own budget for the ACP probe.
     fn timeout_for(&self, provider: SubscriptionProvider) -> Duration {
         let t = *self.poll_timeout.lock();
         match provider {
-            SubscriptionProvider::Antigravity => t.max(ANTIGRAVITY_POLL_TIMEOUT),
+            SubscriptionProvider::Antigravity => t.max(*self.antigravity_timeout.lock()),
             _ => t,
         }
+    }
+
+    /// A probe slot for an Antigravity account (`None` for other providers),
+    /// taken before the account's poll budget starts.
+    async fn probe_slot(
+        &self,
+        provider: SubscriptionProvider,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if provider != SubscriptionProvider::Antigravity {
+            return None;
+        }
+        self.antigravity_slots.clone().acquire_owned().await.ok()
     }
 
     /// The standard pollers for all four providers. `db` and `vault` let the
@@ -322,6 +368,7 @@ impl PollerLoop {
             .poller(account.provider)
             .ok_or_else(|| AcpError::Config(format!("no poller for {}", account.provider)))?;
         let timeout = self.timeout_for(account.provider);
+        let _slot = self.probe_slot(account.provider).await;
         let r = tokio::time::timeout(timeout, self.run_poller(&poller, &account))
             .await
             .map_err(|_| AcpError::Harness(format!("poll of `{account_id}` timed out")))?
@@ -331,7 +378,8 @@ impl PollerLoop {
                 "no live grant state for `{account_id}`"
             )));
         }
-        apply_poll_result(&self.pool, &self.db, &account, &r)?;
+        let live = with_current_label(&self.config, &account);
+        apply_poll_result(&self.pool, &self.db, &live, &r)?;
         if let Some(p) = plan_tier_change(&account, r.plan_tier.as_deref()) {
             persist_plan_tiers(&self.config, vec![(account.id.clone(), p)]);
         }
@@ -362,6 +410,8 @@ impl PollerLoop {
             return health;
         };
         let result = self.run_poller(&poller, account).await;
+        // Written with the label the account has now, not the snapshot.
+        let account = &with_current_label(&self.config, account);
         match result {
             Ok(r) => match apply_poll_result(&self.pool, &self.db, account, &r) {
                 Ok(status) => {
@@ -406,9 +456,15 @@ impl PollerLoop {
         health
     }
 
-    /// Poll one account with the per-account budget.
+    /// Poll one account with the per-account budget. An Antigravity account
+    /// first waits for a probe slot; its budget starts once it holds one.
     async fn check_account_bounded(&self, account: &AccountConfig) -> AccountHealth {
         let timeout = self.timeout_for(account.provider);
+        let _slot = if account.enabled {
+            self.probe_slot(account.provider).await
+        } else {
+            None
+        };
         match tokio::time::timeout(timeout, self.check_account(account)).await {
             Ok(h) => h,
             Err(_) => {

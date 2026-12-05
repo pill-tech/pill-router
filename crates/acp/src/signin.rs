@@ -38,7 +38,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use crate::credentials::META_HOME_WRITTEN;
 use crate::error::{AcpError, AcpResult};
 use crate::harness::{MUSE_CREDENTIAL_FILE, account_home, materialize_credential_with};
-use crate::pollers::{PollerRegistry, apply_poll_result, persist_plan_tiers, plan_tier_change};
+use crate::pollers::{
+    PollerRegistry, apply_poll_result, persist_plan_tiers, plan_tier_change, with_current_label,
+};
 use crate::util::create_private_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1096,8 +1098,18 @@ impl SigninManager {
         if let Some(poller) = self.pollers.get(&provider) {
             match poller.poll(&account, cred).await {
                 Ok(r) => {
-                    plan = r.plan_tier.clone().or(plan);
-                    status = apply_poll_result(&self.pool, &self.db, &account, &r)?;
+                    // A blank probed plan never overrides the token's.
+                    plan = r
+                        .plan_tier
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .or(plan);
+                    // Written with the label the account has now (a rename
+                    // during the probe wins over the snapshot).
+                    let live = with_current_label(&self.config, &account);
+                    status = apply_poll_result(&self.pool, &self.db, &live, &r)?;
                 }
                 Err(e) => {
                     status = "error".to_string();

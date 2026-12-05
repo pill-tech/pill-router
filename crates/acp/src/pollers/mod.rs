@@ -25,7 +25,7 @@ pub use poll_loop::{
     ANTIGRAVITY_POLL_TIMEOUT, AccountHealth, DEFAULT_POLL_TIMEOUT, PollerLoop, PostPollHook,
     apply_poll_result,
 };
-pub(crate) use poll_loop::{persist_plan_tiers, plan_tier_change};
+pub(crate) use poll_loop::{persist_plan_tiers, plan_tier_change, with_current_label};
 pub use redeem::{
     ANTHROPIC_PROFILE_PATH, AnthropicRedeemer, OPENAI_REDEEM_PATH, OpenAiRedeemer,
     REDEEM_UNAVAILABLE_COOLDOWN, anthropic_redeem_path, map_anthropic_result, map_openai_code,
@@ -49,6 +49,18 @@ pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 /// reports banked resets (`cedar_ember`) to the Claude CLI surface; any other
 /// agent gets `{"eligible": false, "ineligible_reason": "surface"}`.
 pub const ANTHROPIC_CLI_USER_AGENT: &str = "claude-cli/2.1.337 (external, cli)";
+
+/// The `user-agent` for Anthropic's OAuth endpoints: the configured
+/// `pollers.anthropic_user_agent` when set and non-blank, else
+/// [`ANTHROPIC_CLI_USER_AGENT`].
+pub fn anthropic_user_agent(cfg: &pill_router_core::config::PollerConfig) -> String {
+    cfg.anthropic_user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ANTHROPIC_CLI_USER_AGENT)
+        .to_string()
+}
 
 /// Normalized result of one quota poll.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -174,6 +186,19 @@ pub(crate) async fn read_json(resp: reqwest::Response) -> Result<serde_json::Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_user_agent_defaults_and_overrides() {
+        let mut cfg = pill_router_core::config::PollerConfig::default();
+        assert_eq!(anthropic_user_agent(&cfg), ANTHROPIC_CLI_USER_AGENT);
+        cfg.anthropic_user_agent = Some("   ".into());
+        assert_eq!(anthropic_user_agent(&cfg), ANTHROPIC_CLI_USER_AGENT);
+        cfg.anthropic_user_agent = Some(" claude-cli/9.9.9 (external, cli) ".into());
+        assert_eq!(
+            anthropic_user_agent(&cfg),
+            "claude-cli/9.9.9 (external, cli)"
+        );
+    }
 
     #[test]
     fn grant_ids() {

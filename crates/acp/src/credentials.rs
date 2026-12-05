@@ -46,6 +46,11 @@ use crate::signin::{SigninEndpoints, SigninSettingsSource, TokenFormat};
 pub const META_VAULT_WRITTEN: &str = "cred_vault_written_at";
 /// Account meta key: mtime of the credential file pill-router last wrote into the home.
 pub const META_HOME_WRITTEN: &str = "cred_home_written_at";
+/// Account meta key: the token endpoint rejected pill-router's own renewal of
+/// the stored credential (the value is the reason). Quota probes skip the
+/// account while it is set; storing any new credential (a sign-in, a
+/// successful renewal, a harness-rotated token) clears it.
+pub const META_RENEWAL_REJECTED: &str = "cred_renewal_rejected";
 
 /// Refresh this long before the access token expires.
 pub const REFRESH_SKEW_SECS: i64 = 300;
@@ -79,7 +84,9 @@ pub fn load_vault_credential(
     }))
 }
 
-/// Seal `cred` into the vault and record when it was written.
+/// Seal `cred` into the vault and record when it was written. A new
+/// credential also lifts an earlier renewal rejection
+/// ([`META_RENEWAL_REJECTED`]): that verdict was about the replaced one.
 pub fn store_vault_credential(
     db: &Database,
     vault: &Vault,
@@ -88,6 +95,7 @@ pub fn store_vault_credential(
 ) -> CoreResult<()> {
     db.set_account_credential(vault, account_id, &cred.to_secret(), cred.expires_at)?;
     db.set_account_meta(account_id, META_VAULT_WRITTEN, &Utc::now().to_rfc3339())?;
+    db.delete_account_meta(account_id, META_RENEWAL_REJECTED)?;
     Ok(())
 }
 

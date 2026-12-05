@@ -221,11 +221,15 @@ pub fn clear_targets(acct: &SimAccount, grant: &BankedGrant) -> Vec<(usize, Wind
         };
         let scoped_grant = matches!(grant.scope, GrantScope::Scoped(_));
         if !matches_scope {
-            // A model-scoped grant that clears the 5h window clears the one
-            // shared (unscoped) 5h window, never another lane's weekly one.
-            // Antigravity families each have their own 5h window instead.
+            // A Claude Code model-scoped grant that clears the 5h window (e.g.
+            // a model-launch reset) clears the one shared (unscoped) 5h
+            // window, never another lane's weekly one. Only Claude Code has
+            // that shape: Antigravity families each have their own 5h window,
+            // and Codex / Muse scoped grants are not known to touch it. A
+            // full shared 5h window then also satisfies `requires_limit`,
+            // since it is a limit the grant clears.
             if scoped_grant
-                && !ag
+                && acct.provider == SubscriptionProvider::ClaudeCode
                 && lane.scope.is_none()
                 && lane.five.is_some()
                 && grant.clears(GrantClears::FiveHour)
@@ -242,9 +246,17 @@ pub fn clear_targets(acct: &SimAccount, grant: &BankedGrant) -> Vec<(usize, Wind
             let clears_week = if primary {
                 grant.clears(GrantClears::SevenDay)
                     || (scoped_grant && grant.clears(GrantClears::ScopedWeekly))
+            } else if scoped_grant {
+                // The grant names this lane's model.
+                grant.clears(GrantClears::ScopedWeekly) || grant.clears(GrantClears::SevenDay)
             } else {
-                grant.clears(GrantClears::ScopedWeekly)
-                    || (scoped_grant && grant.clears(GrantClears::SevenDay))
+                // An all-models grant clears every model's weekly window only
+                // when it is a true full reset (it clears the base week too).
+                // One that clears a scoped weekly window but not the base one
+                // belongs to a single model its scope could not be inferred
+                // for: crediting it with every model's week would over-value
+                // it and could spend it early.
+                grant.clears(GrantClears::ScopedWeekly) && grant.clears(GrantClears::SevenDay)
             };
             if clears_week {
                 out.push((i, WindowSel::Week));
@@ -1097,5 +1109,130 @@ pub(crate) mod tests {
         let mut ag = acct.clone();
         ag.provider = SubscriptionProvider::Antigravity;
         assert!(!clear_targets(&ag, &g).contains(&(0, WindowSel::Five)));
+    }
+
+    /// A Claude-shaped account: shared 5h + base week, plus `opus` and
+    /// `fable` scoped weekly lanes that draw on the base week.
+    fn scoped_lanes_account(p: SubscriptionProvider) -> SimAccount {
+        let mut acct = account("a", p, 100.0, 50.0, 100);
+        let win = |used: f64, period_hours: i64| Window {
+            cap_usd: 30.0,
+            used_usd: used,
+            resets_at: t0() + Duration::hours(4),
+            period_hours,
+            eligible: true,
+        };
+        acct.lanes[0].five = Some(win(10.0, 5));
+        for scope in ["opus", "fable"] {
+            acct.lanes.push(Lane {
+                scope: Some(scope.into()),
+                five: None,
+                week: Some(win(20.0, 168)),
+                draws_base: true,
+            });
+        }
+        acct
+    }
+
+    fn grant_of(
+        p: SubscriptionProvider,
+        scope: GrantScope,
+        clears: Vec<GrantClears>,
+    ) -> BankedGrant {
+        BankedGrant {
+            id: "a:g".into(),
+            account_id: "a".into(),
+            provider: p,
+            label: "reset".into(),
+            scope,
+            clears,
+            gives_back_weekly: false,
+            restarts_week: false,
+            requires_limit: true,
+            starts_at: None,
+            expires_at: None,
+            cooldown_until: None,
+            usable_now: true,
+            paused: false,
+            unavailable_reason: None,
+            resets_left: 1,
+        }
+    }
+
+    #[test]
+    fn claude_scoped_grant_at_the_shared_five_hour_limit_meets_requires_limit() {
+        let p = SubscriptionProvider::ClaudeCode;
+        let mut acct = scoped_lanes_account(p);
+        let g = grant_of(
+            p,
+            GrantScope::Scoped("fable".into()),
+            vec![GrantClears::FiveHour, GrantClears::ScopedWeekly],
+        );
+        assert_eq!(
+            clear_targets(&acct, &g),
+            vec![(0, WindowSel::Five), (2, WindowSel::Week)]
+        );
+        assert!(!recoverable(&acct, &g).1, "nothing it clears is full yet");
+        // The shared 5h window it clears is full: that is a limit it lifts.
+        acct.lanes[0].five.as_mut().unwrap().used_usd = 30.0;
+        assert!(recoverable(&acct, &g).1);
+        // So is its own model's week.
+        acct.lanes[0].five.as_mut().unwrap().used_usd = 10.0;
+        acct.lanes[2].week.as_mut().unwrap().used_usd = 30.0;
+        assert!(recoverable(&acct, &g).1);
+        // Another model's full week is not.
+        acct.lanes[2].week.as_mut().unwrap().used_usd = 20.0;
+        acct.lanes[1].week.as_mut().unwrap().used_usd = 30.0;
+        assert!(!recoverable(&acct, &g).1);
+    }
+
+    #[test]
+    fn codex_and_muse_scoped_grants_leave_the_shared_five_hour_alone() {
+        for p in [SubscriptionProvider::Codex, SubscriptionProvider::Muse] {
+            let acct = scoped_lanes_account(p);
+            let g = grant_of(
+                p,
+                GrantScope::Scoped("fable".into()),
+                vec![GrantClears::FiveHour, GrantClears::ScopedWeekly],
+            );
+            let t = clear_targets(&acct, &g);
+            assert!(!t.contains(&(0, WindowSel::Five)), "{p:?}: {t:?}");
+            assert!(t.contains(&(2, WindowSel::Week)), "{p:?}: {t:?}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_all_models_grant_does_not_claim_every_scoped_week() {
+        let p = SubscriptionProvider::ClaudeCode;
+        let acct = scoped_lanes_account(p);
+        // Clears 5h and a scoped weekly window but not the base week: a
+        // single-model grant whose model could not be inferred.
+        let g = grant_of(
+            p,
+            GrantScope::AllModels,
+            vec![GrantClears::FiveHour, GrantClears::ScopedWeekly],
+        );
+        assert_eq!(clear_targets(&acct, &g), vec![(0, WindowSel::Five)]);
+        assert_eq!(recoverable(&acct, &g).0, 10.0, "only the shared 5h counts");
+
+        // A true full reset still clears every window.
+        let full = grant_of(
+            p,
+            GrantScope::AllModels,
+            vec![
+                GrantClears::FiveHour,
+                GrantClears::SevenDay,
+                GrantClears::ScopedWeekly,
+            ],
+        );
+        assert_eq!(
+            clear_targets(&acct, &full),
+            vec![
+                (0, WindowSel::Five),
+                (0, WindowSel::Week),
+                (1, WindowSel::Week),
+                (2, WindowSel::Week)
+            ]
+        );
     }
 }

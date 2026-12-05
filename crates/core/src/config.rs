@@ -397,6 +397,12 @@ pub struct PollerConfig {
     /// Google internal quota endpoints directly. Without a probe, quota comes
     /// from harness-observed state only.
     pub antigravity_status_command: Option<HarnessBinary>,
+    /// `user-agent` sent to Anthropic's OAuth usage, profile and reset
+    /// endpoints. Unset or blank uses the built-in Claude CLI user agent;
+    /// override it when Anthropic starts gating banked resets on a newer CLI
+    /// version (the usage endpoint then answers `ineligible_reason: "surface"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_user_agent: Option<String>,
 }
 
 impl Default for PollerConfig {
@@ -407,6 +413,7 @@ impl Default for PollerConfig {
             anthropic_base_url: "https://api.anthropic.com".to_string(),
             openai_base_url: "https://chatgpt.com".to_string(),
             antigravity_status_command: None,
+            anthropic_user_agent: None,
         }
     }
 }

@@ -261,6 +261,45 @@ async fn anthropic_poller_parses_and_handles_401() {
 }
 
 #[tokio::test]
+async fn anthropic_user_agent_can_be_overridden_in_config() {
+    let (e, seen) = setup().await;
+    let custom = "claude-cli/9.9.9 (external, cli)";
+    e.config
+        .update(|c| {
+            c.pollers.anthropic_user_agent = Some(custom.into());
+            Ok(())
+        })
+        .unwrap();
+    let p = AnthropicPoller::new(reqwest::Client::new(), e.config.clone());
+    let a = account("a1", SubscriptionProvider::ClaudeCode);
+    p.poll(&a, Some(&cred("good"))).await.unwrap();
+    let uas = |k: &str| -> Vec<String> {
+        seen.headers
+            .lock()
+            .iter()
+            .filter(|(h, _)| h == k)
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
+    assert_eq!(uas("usage-user-agent"), [custom]);
+    assert_eq!(uas("profile-user-agent"), [custom]);
+
+    // Blank falls back to the built-in Claude CLI user agent.
+    e.config
+        .update(|c| {
+            c.pollers.anthropic_user_agent = Some(" ".into());
+            Ok(())
+        })
+        .unwrap();
+    seen.headers.lock().clear();
+    p.poll(&a, Some(&cred("good"))).await.unwrap();
+    assert_eq!(
+        uas("usage-user-agent"),
+        [pill_router_acp::pollers::ANTHROPIC_CLI_USER_AGENT]
+    );
+}
+
+#[tokio::test]
 async fn openai_poller_sends_account_header_and_parses_credits() {
     let (e, seen) = setup().await;
     let p = OpenAiPoller::new(reqwest::Client::new(), e.config.clone());
@@ -852,6 +891,79 @@ async fn one_slow_account_cannot_stall_a_polling_pass() {
     assert!(a1.error.as_deref().unwrap().contains("timed out"));
     let cx = health.iter().find(|h| h.account_id == "cx1").unwrap();
     assert_eq!(cx.status, "active");
+}
+
+/// Answers after a short delay, with one bucket or (when `fail`) an error.
+struct DelayedPoller {
+    fail: bool,
+}
+
+#[async_trait]
+impl QuotaPoller for DelayedPoller {
+    fn provider(&self) -> SubscriptionProvider {
+        SubscriptionProvider::ClaudeCode
+    }
+    async fn poll(
+        &self,
+        _account: &AccountConfig,
+        _credential: Option<&OAuthCredential>,
+    ) -> Result<pill_router_acp::PollResult, pill_router_acp::PollError> {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if self.fail {
+            return Err(pill_router_acp::PollError::Transport(
+                "upstream down".into(),
+            ));
+        }
+        Ok(pill_router_acp::PollResult {
+            buckets: vec![pill_router_core::quota::QuotaBucket::new(
+                pill_router_core::quota::BucketKey::new(BucketKind::FiveHour),
+                10.0,
+                None,
+            )],
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_rename_during_a_poll_is_not_overwritten() {
+    for fail in [false, true] {
+        let (e, _) = setup().await;
+        e.store_credential("a1", SubscriptionProvider::ClaudeCode, "good");
+        let mut pollers = pill_router_acp::PollerRegistry::new();
+        pollers.insert(
+            SubscriptionProvider::ClaudeCode,
+            Arc::new(DelayedPoller { fail }),
+        );
+        let lp = Arc::new(PollerLoop::new(
+            e.config.clone(),
+            e.pool.clone(),
+            e.db.clone(),
+            e.vault.clone(),
+            pollers,
+        ));
+        let running = {
+            let lp = lp.clone();
+            tokio::spawn(async move { lp.poll_accounts(Some("a1"), false).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // The same two writes the rename control makes.
+        e.config
+            .update(|c| {
+                c.accounts.iter_mut().find(|a| a.id == "a1").unwrap().label = "Renamed".into();
+                Ok(())
+            })
+            .unwrap();
+        e.db.set_account_label("a1", "Renamed").unwrap();
+        let health = running.await.unwrap();
+        assert_eq!(
+            health[0].status,
+            if fail { "error" } else { "active" },
+            "fail={fail}"
+        );
+        let row = e.db.get_account("a1").unwrap().unwrap();
+        assert_eq!(row.label, "Renamed", "fail={fail}");
+    }
 }
 
 #[tokio::test]

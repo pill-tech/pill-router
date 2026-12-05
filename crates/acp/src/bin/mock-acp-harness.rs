@@ -62,6 +62,10 @@
 //! server's debug log). If they contain `Launching browser login flow`,
 //! `session/new` is never answered (the server waits for a browser login);
 //! the same for `__hang__` (a server that never finishes starting).
+//! `--mock-ag-delay-ms <n>` waits that long on `session/new` before logging
+//! and answering (a slow server). `--mock-ag-pidfile <file>` writes the
+//! process id there at start-up, and `--mock-ag-env <file>` writes `TMPDIR`
+//! and `HOME` there (one `KEY=value` per line).
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -179,6 +183,25 @@ fn main() {
                 .and_then(|p| std::fs::read_to_string(p).ok())
         })
         .flatten();
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let session_delay = flag("--mock-ag-delay-ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis);
+    if let Some(p) = flag("--mock-ag-pidfile") {
+        let _ = std::fs::write(p, std::process::id().to_string());
+    }
+    if let Some(p) = flag("--mock-ag-env") {
+        let get = |k: &str| std::env::var(k).unwrap_or_default();
+        let _ = std::fs::write(
+            p,
+            format!("TMPDIR={}\nHOME={}\n", get("TMPDIR"), get("HOME")),
+        );
+    }
 
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -234,6 +257,9 @@ fn main() {
                 send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
             }
             "session/new" => {
+                if let Some(d) = session_delay {
+                    std::thread::sleep(d);
+                }
                 if let Some(log) = &debug_log {
                     let mut err = std::io::stderr();
                     let _ = err.write_all(log.as_bytes());

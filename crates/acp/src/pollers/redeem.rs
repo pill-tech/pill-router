@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    ANTHROPIC_CLI_USER_AGENT, ANTHROPIC_OAUTH_BETA, META_ORG_REF, error_summary, raw_grant_id,
+    ANTHROPIC_OAUTH_BETA, META_ORG_REF, anthropic_user_agent, error_summary, raw_grant_id,
 };
 use crate::credentials::load_vault_credential;
 
@@ -234,7 +234,10 @@ impl AnthropicRedeemer {
             .get(format!("{}{ANTHROPIC_PROFILE_PATH}", self.base()))
             .bearer_auth(cred.access_token.expose())
             .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
-            .header("user-agent", ANTHROPIC_CLI_USER_AGENT)
+            .header(
+                "user-agent",
+                anthropic_user_agent(&self.config.current().pollers),
+            )
             .timeout(Duration::from_secs(30))
             .send()
             .await
@@ -267,7 +270,10 @@ impl AnthropicRedeemer {
             .post(format!("{}{}", self.base(), anthropic_redeem_path(org)))
             .bearer_auth(cred.access_token.expose())
             .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
-            .header("user-agent", ANTHROPIC_CLI_USER_AGENT)
+            .header(
+                "user-agent",
+                anthropic_user_agent(&self.config.current().pollers),
+            )
             .header("idempotency-key", request_id)
             .json(&json!({
                 "program": "cedar_ember",

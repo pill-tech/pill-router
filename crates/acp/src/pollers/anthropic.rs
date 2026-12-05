@@ -11,7 +11,8 @@
 //!   `eligible` and an optional account-wide `cooldown_until`).
 //!
 //! The usage endpoint only reports `cedar_ember` grants to the Claude CLI
-//! client surface, so every request carries [`ANTHROPIC_CLI_USER_AGENT`].
+//! client surface, so every request carries [`super::ANTHROPIC_CLI_USER_AGENT`]
+//! (or the configured `pollers.anthropic_user_agent`).
 //!
 //! `GET {base}/api/oauth/profile` reports the organization (`organization.uuid`,
 //! cached in account meta for redemptions) and its rate-limit tier.
@@ -25,8 +26,8 @@ use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
 
 use super::{
-    ANTHROPIC_CLI_USER_AGENT, ANTHROPIC_OAUTH_BETA, PollError, PollResult, QuotaPoller, read_json,
-    scoped_grant_id,
+    ANTHROPIC_OAUTH_BETA, PollError, PollResult, QuotaPoller, anthropic_user_agent, raw_grant_id,
+    read_json, scoped_grant_id,
 };
 use crate::util::{first, num, parse_time};
 
@@ -249,7 +250,7 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
             if grant.cooldown_until.is_none() {
                 grant.cooldown_until = cooldown;
             }
-            infer_grant_scope(&mut grant, &scopes);
+            infer_grant_scope(account_id, &mut grant, &scopes);
             r.grants.push(grant);
         }
     }
@@ -332,15 +333,18 @@ fn add_scoped_limits(r: &mut PollResult, v: &Value) {
 /// not the base weekly one (e.g. a model-launch reset clearing `five_hour` and
 /// `seven_day_overage_included`) belongs to one model: the scoped weekly
 /// bucket its id or label names, else the only scoped weekly bucket reported.
-/// Left as all-models when that is ambiguous.
-fn infer_grant_scope(grant: &mut BankedGrant, scopes: &[String]) {
+/// Left as all-models when that is ambiguous. Only the provider's own grant
+/// id and the label are matched: the `<account_id>:` prefix of `grant.id`
+/// must never pick a scope (an account named `fable-max` is not a hint).
+fn infer_grant_scope(account_id: &str, grant: &mut BankedGrant, scopes: &[String]) {
     if grant.scope != GrantScope::AllModels
         || !grant.clears(GrantClears::ScopedWeekly)
         || grant.clears(GrantClears::SevenDay)
     {
         return;
     }
-    let hay = format!("{} {}", grant.id, grant.label).to_ascii_lowercase();
+    let raw = raw_grant_id(account_id, &grant.id);
+    let hay = format!("{raw} {}", grant.label).to_ascii_lowercase();
     let named: Vec<&String> = scopes
         .iter()
         .filter(|s| hay.contains(&s.replace('_', " ")) || hay.contains(s.as_str()))
@@ -396,22 +400,64 @@ pub fn parse_anthropic_profile(v: &Value) -> Option<String> {
     Some(tier.to_string())
 }
 
+/// How often the "banked resets hidden from this surface" warning repeats
+/// per account.
+const SURFACE_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The usage payload says banked resets are withheld from this client
+/// surface (`cedar_ember.eligible == false`, `ineligible_reason == "surface"`):
+/// Anthropic no longer accepts the user agent sent.
+fn surface_ineligible(v: &Value) -> bool {
+    let Some(ce) = v.get("cedar_ember").filter(|c| c.is_object()) else {
+        return false;
+    };
+    ce.get("eligible").and_then(Value::as_bool) == Some(false)
+        && ce.get("ineligible_reason").and_then(Value::as_str) == Some("surface")
+}
+
 pub struct AnthropicPoller {
     http: reqwest::Client,
     config: ConfigStore,
+    /// Last "surface" warning per account (throttles the log line).
+    surface_warned: parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl AnthropicPoller {
     pub fn new(http: reqwest::Client, config: ConfigStore) -> Self {
-        Self { http, config }
+        Self {
+            http,
+            config,
+            surface_warned: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
-    fn get(&self, url: String, token: &str) -> reqwest::RequestBuilder {
+    fn get(&self, url: String, token: &str, user_agent: &str) -> reqwest::RequestBuilder {
         self.http
             .get(url)
             .bearer_auth(token)
             .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
-            .header("user-agent", ANTHROPIC_CLI_USER_AGENT)
+            .header("user-agent", user_agent)
+    }
+
+    /// Log (at most hourly per account) that banked resets are hidden because
+    /// the user agent is no longer accepted, so version drift is visible.
+    fn warn_surface(&self, account_id: &str, user_agent: &str) {
+        let now = std::time::Instant::now();
+        let mut seen = self.surface_warned.lock();
+        if seen
+            .get(account_id)
+            .is_some_and(|t| now.duration_since(*t) < SURFACE_WARN_EVERY)
+        {
+            return;
+        }
+        seen.insert(account_id.to_string(), now);
+        tracing::warn!(
+            account_id = %account_id,
+            ineligible_reason = "surface",
+            user_agent = %user_agent,
+            "Anthropic withholds banked resets from this client surface; \
+             set pollers.anthropic_user_agent to a current Claude CLI user agent"
+        );
     }
 }
 
@@ -436,18 +482,19 @@ impl QuotaPoller for AnthropicPoller {
         if cred.expired_at(now()) && cred.refresh_token.is_none() {
             return Ok(PollResult::signin_required());
         }
-        let base = self
-            .config
-            .current()
+        let cfg = self.config.current();
+        let base = cfg
             .pollers
             .anthropic_base_url
             .trim_end_matches('/')
             .to_string();
+        let ua = anthropic_user_agent(&cfg.pollers);
         let token = cred.access_token.expose();
         let resp = self
             .get(
                 format!("{base}/api/oauth/usage?cedar_ember=1&skip_spend=1"),
                 token,
+                &ua,
             )
             .send()
             .await
@@ -456,6 +503,9 @@ impl QuotaPoller for AnthropicPoller {
             return Ok(PollResult::unauthorized());
         }
         let usage = read_json(resp).await?;
+        if surface_ineligible(&usage) {
+            self.warn_surface(&account.id, &ua);
+        }
         let mut r = parse_anthropic_usage(&account.id, &usage);
         if r.buckets.is_empty() {
             // A payload with no recognizable window must not wipe live quota.
@@ -465,7 +515,7 @@ impl QuotaPoller for AnthropicPoller {
         }
         // Profile is best-effort: a failure there must not hide live quota.
         if let Ok(resp) = self
-            .get(format!("{base}/api/oauth/profile"), token)
+            .get(format!("{base}/api/oauth/profile"), token, &ua)
             .send()
             .await
         {
@@ -692,6 +742,37 @@ mod tests {
             "cedar_ember": {"eligible": false, "ineligible_reason": "surface", "grants": []}
         });
         assert!(parse_anthropic_usage("cc", &v).grants.is_empty());
+        assert!(surface_ineligible(&v));
+        assert!(!surface_ineligible(&live_payload()));
+        assert!(!surface_ineligible(
+            &json!({"cedar_ember": {"eligible": false, "ineligible_reason": "plan"}})
+        ));
+        assert!(!surface_ineligible(&json!({"cedar_ember": []})));
+    }
+
+    #[test]
+    fn account_id_never_picks_a_grant_scope() {
+        // The account is named after a model; the grant names none, and two
+        // scoped lanes exist, so it must stay all-models.
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "seven_day_opus": {"utilization": 5},
+            "limits": [{"kind": "weekly_scoped", "percent": 3,
+                        "scope": {"model": {"display_name": "Fable"}}}],
+            "cedar_ember": {"grants": [{
+                "id": "full-reset-2611",
+                "label": "One limit reset (November 2026)",
+                "clears": ["five_hour", "seven_day_overage_included"]
+            }]}
+        });
+        let r = parse_anthropic_usage("fable-max", &v);
+        assert_eq!(r.grants[0].id, "fable-max:full-reset-2611");
+        assert_eq!(r.grants[0].scope, GrantScope::AllModels);
+        // The provider's own id still names a model when it does.
+        let mut named = v.clone();
+        named["cedar_ember"]["grants"][0]["id"] = json!("launch-2610-fable");
+        let r = parse_anthropic_usage("opus-team", &named);
+        assert_eq!(r.grants[0].scope, GrantScope::Scoped("fable".into()));
     }
 
     #[test]
