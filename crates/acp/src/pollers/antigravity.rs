@@ -7,8 +7,10 @@
 //! - Cloud Code quota summaries: `{"groups": [{"displayName", "buckets": [{"bucketId",
 //!   "window": "weekly"|"5h", "remainingFraction", "resetTime", "disabled"}]}]}`, a
 //!   top-level `{"buckets": [...]}`, or a bare array of groups or buckets. A disabled
-//!   5h bucket means the weekly limit is spent (the 5h window no longer applies):
-//!   it counts as exhausted until the weekly reset. A disabled weekly bucket is skipped.
+//!   5h bucket means the 5h window does not currently apply: when the family's
+//!   weekly window is spent (or not reported) it counts as exhausted until the
+//!   weekly reset; while the weekly window still has room it is skipped. A
+//!   disabled weekly bucket is skipped.
 //! - `{"models": {"<model>": {"family"?, "quotaInfo": {"remainingFraction", "resetTime"}}}}`
 //!   (per-model entries are aggregated into their family's 5h bucket; this
 //!   payload only carries whichever window currently limits the model).
@@ -24,19 +26,28 @@
 //! 1. an optional configured status command (`pollers.antigravity_status_command`,
 //!    run in the account's isolated home with a scrubbed environment, printing
 //!    one of the JSON shapes above). When set it is the only source;
-//! 2. the read-only Cloud Code quota summary
-//!    (`POST /v1internal:retrieveUserQuotaSummary`, plus `/v1internal:loadCodeAssist`
-//!    for the project and plan when they are not known), queried with the
+//! 2. unless `pollers.antigravity_quota_summary = false`, the read-only Cloud
+//!    Code quota summary (`POST /v1internal:retrieveUserQuotaSummary`, plus
+//!    `/v1internal:loadCodeAssist` on every poll for the plan, validation state
+//!    and, when `acp_token.json` names none, the project), queried with the
 //!    account's own token on both of Google's endpoints (or only
 //!    `pollers.antigravity_quota_base_url`) and merged. This is the only source
-//!    of the weekly windows;
+//!    of the weekly windows. When it omits the Gemini buckets (Google hides
+//!    them from older hub versions) the missing families come from an ACP
+//!    probe. A 401 renews the token once (plain `grant_type=refresh_token`);
+//!    a renewed token that is still refused pauses the summary for that token
+//!    for [`SUMMARY_REJECTED_COOLDOWN`];
 //! 3. when the summary is unavailable or empty, an ACP probe of the configured
 //!    Antigravity ACP server: started with `--debug` in a short-lived private
 //!    home holding only its settings and token, it gets `initialize` and
 //!    `session/new` (never a prompt) and is stopped as soon as the session
 //!    exists. The server logs the plan it loaded (`loadCodeAssist response:`)
 //!    and the model quota it fetched (`CCPA fetchAvailableModels raw response:`)
-//!    on stderr, which is read here;
+//!    on stderr, which is read here. The account's stored weekly windows that
+//!    have not reset yet are kept, and when the account's summary layout has a
+//!    `gemini` family but no `gemini_argon`, the probe's `gemini_argon` window
+//!    is folded into `gemini`, so a summary outage neither drops a weekly lock
+//!    nor moves Gemini between families;
 //! 4. otherwise passive harness-observed state.
 
 use async_trait::async_trait;
@@ -45,15 +56,15 @@ use pill_router_core::provider::antigravity_family;
 use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED};
 use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider, Vault};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
 use super::{
-    ANTIGRAVITY_HUB_VERSION, PollError, PollResult, QuotaPoller, antigravity_user_agent,
+    PollError, PollResult, QuotaPoller, antigravity_client_version, antigravity_user_agent,
     error_summary,
 };
 use crate::error::AcpError;
@@ -258,8 +269,9 @@ fn summary_buckets(v: &Value, blocked: &mut BTreeMap<String, bool>) -> Vec<Quota
         key: BucketKey,
         used: f64,
         resets: Option<chrono::DateTime<chrono::Utc>>,
-        /// A disabled 5h window: blocked until the family's weekly reset.
-        until_weekly: bool,
+        /// A disabled 5h window (Google: "the 5-hour limit does not
+        /// currently apply"; its remaining fraction then reads 1).
+        disabled: bool,
     }
     let mut entries: Vec<Entry> = Vec::new();
     for (group, b) in summary_entries(v) {
@@ -270,13 +282,12 @@ fn summary_buckets(v: &Value, blocked: &mut BTreeMap<String, bool>) -> Vec<Quota
             blocked.insert(fam.clone(), true);
         }
         let disabled = b.get("disabled").and_then(Value::as_bool) == Some(true);
+        if disabled && kind.is_weekly() {
+            continue;
+        }
         let resets = resets_of(b);
         let used = if disabled {
-            if kind.is_weekly() {
-                continue;
-            }
-            // Google: "You have hit your weekly limit, the 5-hour limit does
-            // not currently apply" (its remaining fraction then reads 1).
+            // Decided below, against the family's weekly window.
             Some(100.0)
         } else {
             // A zero remaining fraction may be left out of the JSON: a bucket
@@ -288,37 +299,64 @@ fn summary_buckets(v: &Value, blocked: &mut BTreeMap<String, bool>) -> Vec<Quota
             key: BucketKey::scoped(kind, fam),
             used,
             resets,
-            until_weekly: disabled,
+            disabled,
         });
     }
-    let weekly_reset = |fam: &Option<String>| {
-        entries
+    // The family's weekly windows: (most used, latest reset). Disabled
+    // weekly buckets never made it into `entries`.
+    let weekly = |fam: &Option<String>| {
+        let mut used: Option<f64> = None;
+        let mut reset = None;
+        for e in entries
             .iter()
             .filter(|e| e.key.kind == BucketKind::FamilySevenDay && &e.key.scope == fam)
-            .filter_map(|e| e.resets)
-            .max()
+        {
+            used = Some(used.map_or(e.used, |u| u.max(e.used)));
+            reset = reset.max(e.resets);
+        }
+        (used, reset)
     };
     let buckets: Vec<QuotaBucket> = entries
         .iter()
-        .map(|e| {
-            let resets = if e.until_weekly {
-                e.resets.max(weekly_reset(&e.key.scope))
-            } else {
-                e.resets
-            };
-            QuotaBucket::new(e.key.clone(), e.used, resets)
+        .filter_map(|e| {
+            if !e.disabled {
+                return Some(QuotaBucket::new(e.key.clone(), e.used, e.resets));
+            }
+            let (week_used, week_reset) = weekly(&e.key.scope);
+            // The weekly window still has room: the 5h window does not
+            // apply right now and must not block the family.
+            if week_used.is_some_and(|u| u < 100.0) {
+                return None;
+            }
+            // Weekly spent (or not reported): blocked until the weekly reset.
+            Some(QuotaBucket::new(
+                e.key.clone(),
+                100.0,
+                e.resets.max(week_reset),
+            ))
         })
         .collect();
     merge_antigravity_buckets([buckets])
 }
 
 /// Merge bucket lists (e.g. from several Cloud Code endpoints) into one list,
-/// ordered by key. Per key the most used bucket wins (its reset time with
-/// it; between equally used ones the later reset, so an answer never frees
-/// capacity early). A key any list marks ineligible stays ineligible.
+/// ordered by key. Per key a live bucket (no reset time, or one still ahead)
+/// wins over one whose reset has already passed; between two live or two
+/// expired ones the most used wins (its reset time with it; between equally
+/// used ones the later reset, so an answer never frees capacity early). A key
+/// any list marks ineligible stays ineligible.
 pub fn merge_antigravity_buckets(
     lists: impl IntoIterator<Item = Vec<QuotaBucket>>,
 ) -> Vec<QuotaBucket> {
+    merge_antigravity_buckets_at(lists, chrono::Utc::now())
+}
+
+/// [`merge_antigravity_buckets`] as of `now`.
+pub fn merge_antigravity_buckets_at(
+    lists: impl IntoIterator<Item = Vec<QuotaBucket>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<QuotaBucket> {
+    let live = |x: &QuotaBucket| x.resets_at.is_none_or(|r| r > now);
     let mut by: BTreeMap<BucketKey, QuotaBucket> = BTreeMap::new();
     for b in lists.into_iter().flatten() {
         let Some(cur) = by.get_mut(&b.key) else {
@@ -334,7 +372,12 @@ pub fn merge_antigravity_buckets(
             (Some(_), None) => true,
             _ => false,
         };
-        if b.used_pct > cur.used_pct || (b.used_pct == cur.used_pct && later) {
+        let replace = match (live(&b), live(cur)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => b.used_pct > cur.used_pct || (b.used_pct == cur.used_pct && later),
+        };
+        if replace {
             *cur = b;
         }
         if let Some(reason) = blocked {
@@ -343,6 +386,79 @@ pub fn merge_antigravity_buckets(
         }
     }
     by.into_values().collect()
+}
+
+/// Whether `buckets` report any Gemini family.
+fn has_gemini(buckets: &[QuotaBucket]) -> bool {
+    buckets
+        .iter()
+        .any(|b| matches!(b.key.scope.as_deref(), Some("gemini" | "gemini_argon")))
+}
+
+/// `buckets` with every `gemini_argon` window counted as `gemini` (the
+/// quota summary's single "Gemini Models" group), merged per key.
+fn fold_argon_into_gemini(
+    buckets: Vec<QuotaBucket>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<QuotaBucket> {
+    let folded = buckets
+        .into_iter()
+        .map(|mut b| {
+            if b.key.scope.as_deref() == Some("gemini_argon") {
+                b.key = BucketKey::scoped(b.key.kind, "gemini");
+            }
+            b
+        })
+        .collect();
+    merge_antigravity_buckets_at([folded], now)
+}
+
+/// The quota summary's buckets plus the probe's buckets of every family the
+/// summary did not report (the probe's `gemini_argon` folded into `gemini`
+/// unless the summary has a `gemini_argon` family of its own).
+fn fill_missing_families(
+    summary: Vec<QuotaBucket>,
+    probe: Vec<QuotaBucket>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<QuotaBucket> {
+    let families: BTreeSet<Option<String>> = summary.iter().map(|b| b.key.scope.clone()).collect();
+    let probe = if families.contains(&Some("gemini_argon".to_string())) {
+        probe
+    } else {
+        fold_argon_into_gemini(probe, now)
+    };
+    let extra: Vec<QuotaBucket> = probe
+        .into_iter()
+        .filter(|b| !families.contains(&b.key.scope))
+        .collect();
+    merge_antigravity_buckets_at([summary, extra], now)
+}
+
+/// ACP probe buckets laid out like the account's stored (summary) buckets:
+/// stored weekly windows that have not reset yet and that the probe does not
+/// report are kept, and when the stored layout has `gemini` but no
+/// `gemini_argon`, the probe's `gemini_argon` windows count as `gemini`.
+fn preserve_summary_layout(
+    prior: &[QuotaBucket],
+    probe: Vec<QuotaBucket>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<QuotaBucket> {
+    let stored = |f: &str| prior.iter().any(|b| b.key.scope.as_deref() == Some(f));
+    let probe = if stored("gemini") && !stored("gemini_argon") {
+        fold_argon_into_gemini(probe, now)
+    } else {
+        probe
+    };
+    let weekly: Vec<QuotaBucket> = prior
+        .iter()
+        .filter(|b| {
+            b.key.kind == BucketKind::FamilySevenDay
+                && b.resets_at.is_some_and(|r| r > now)
+                && !probe.iter().any(|p| p.key == b.key)
+        })
+        .cloned()
+        .collect();
+    merge_antigravity_buckets_at([probe, weekly], now)
 }
 
 #[derive(Default)]
@@ -492,6 +608,10 @@ const LOAD_CODE_ASSIST_PATH: &str = "/v1internal:loadCodeAssist";
 /// Per-request budget of a Cloud Code quota call (the ACP probe fallback
 /// must still fit in the poll loop's Antigravity budget).
 const QUOTA_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the quota summary is skipped for an account after it refused a
+/// token pill-router had just renewed for it (each attempt would spend
+/// another refresh grant). A different token (e.g. a new sign-in) ends it.
+const SUMMARY_REJECTED_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 
 /// Most Antigravity ACP probes running at once (each starts a server process).
 pub const ANTIGRAVITY_PROBE_CONCURRENCY: usize = 2;
@@ -555,6 +675,9 @@ pub struct AntigravityPoller {
     probes: Arc<tokio::sync::Semaphore>,
     /// Free unpack-directory slots (one per probe permit).
     unpack_slots: Arc<parking_lot::Mutex<Vec<usize>>>,
+    /// Per account: until when the quota summary is skipped, and a
+    /// fingerprint of the refused token (see [`SUMMARY_REJECTED_COOLDOWN`]).
+    summary_cooldown: parking_lot::Mutex<HashMap<String, (Instant, u64)>>,
 }
 
 /// An unpack-directory slot, returned to the pool on drop.
@@ -586,6 +709,7 @@ impl AntigravityPoller {
             unpack_slots: Arc::new(parking_lot::Mutex::new(
                 (0..ANTIGRAVITY_PROBE_CONCURRENCY).rev().collect(),
             )),
+            summary_cooldown: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -760,12 +884,37 @@ impl AntigravityPoller {
         }
     }
 
+    /// Whether the quota summary is paused for this account and token.
+    fn summary_cooling_down(&self, account_id: &str, token: &str) -> bool {
+        let mut map = self.summary_cooldown.lock();
+        match map.get(account_id) {
+            Some((until, fp)) if Instant::now() < *until && *fp == token_fingerprint(token) => true,
+            Some(_) => {
+                map.remove(account_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Pause the quota summary for this account while it holds `token`.
+    fn start_summary_cooldown(&self, account_id: &str, token: &str) {
+        self.summary_cooldown.lock().insert(
+            account_id.to_string(),
+            (
+                Instant::now() + SUMMARY_REJECTED_COOLDOWN,
+                token_fingerprint(token),
+            ),
+        );
+    }
+
     /// Quota from the Cloud Code quota summary. `Err` (logged by the caller)
-    /// means no usable answer: the ACP probe runs instead.
+    /// means no usable answer: the ACP probe runs instead. A token renewed
+    /// here (after a 401) replaces `credential`, so the fallback uses it.
     async fn quota_summary(
         &self,
         account: &AccountConfig,
-        credential: &OAuthCredential,
+        credential: &mut OAuthCredential,
     ) -> Result<PollResult, String> {
         let endpoints = self.quota_endpoints();
         if endpoints.is_empty() {
@@ -776,52 +925,56 @@ impl AntigravityPoller {
             SubscriptionProvider::Antigravity,
             &account.id,
         );
-        let mut project = token_file_project(&home);
-        let mut token = credential.access_token.expose().to_string();
+        let file_project = token_file_project(&home);
         let mut renewed = false;
-        let mut plan_tier = None;
-        let mut validation = false;
-        // A plan the account already has is kept; `loadCodeAssist` only fills gaps.
-        let plan_known = !account.plan_tier.trim().is_empty();
         loop {
-            let mut unauthorized = false;
-            if !plan_known || project.is_none() {
-                match self.load_code_assist(&endpoints, &token).await {
-                    CodeAssist::Loaded { project: p, tier } => {
-                        project = project.or(p);
-                        if !plan_known {
-                            plan_tier = tier;
+            let token = credential.access_token.expose().to_string();
+            // `loadCodeAssist` runs on every poll (plan changes, validation).
+            // With the project already known both calls go out at once.
+            let (assist, summary) = match file_project.as_deref() {
+                Some(p) => {
+                    tokio::join!(
+                        self.load_code_assist(&endpoints, &token),
+                        self.summary_calls(&endpoints, &token, Some(p)),
+                    )
+                }
+                None => {
+                    let assist = self.load_code_assist(&endpoints, &token).await;
+                    let summary = match &assist {
+                        CodeAssist::Unauthorized => Vec::new(),
+                        CodeAssist::Loaded { project, .. } => {
+                            self.summary_calls(&endpoints, &token, project.as_deref())
+                                .await
                         }
-                    }
-                    CodeAssist::ValidationRequired => validation = true,
-                    CodeAssist::Unauthorized => unauthorized = true,
-                    CodeAssist::Failed(why) => {
-                        tracing::debug!(account = %account.id, %why, "antigravity loadCodeAssist failed");
-                    }
+                        _ => self.summary_calls(&endpoints, &token, None).await,
+                    };
+                    (assist, summary)
+                }
+            };
+            let mut validation = false;
+            let mut unauthorized = false;
+            let mut plan_tier = None;
+            match assist {
+                CodeAssist::Loaded { tier, .. } => plan_tier = tier,
+                CodeAssist::ValidationRequired => validation = true,
+                CodeAssist::Unauthorized => unauthorized = true,
+                CodeAssist::Failed(why) => {
+                    tracing::debug!(account = %account.id, %why, "antigravity loadCodeAssist failed");
                 }
             }
             let mut answers = Vec::new();
             let mut failures = Vec::new();
-            if !unauthorized {
-                let body = match &project {
-                    Some(p) => json!({"project": p}),
-                    None => json!({}),
-                };
-                let calls = endpoints
-                    .iter()
-                    .map(|e| self.cloud_code_post(e, QUOTA_SUMMARY_PATH, &token, &body));
-                for (endpoint, res) in endpoints.iter().zip(futures::future::join_all(calls).await)
-                {
-                    match res {
-                        CloudCodeAnswer::Ok(v) => answers.push(v),
-                        CloudCodeAnswer::ValidationRequired => validation = true,
-                        CloudCodeAnswer::Unauthorized => unauthorized = true,
-                        CloudCodeAnswer::Failed(why) => failures.push(format!("{endpoint}: {why}")),
-                    }
+            for (endpoint, res) in endpoints.iter().zip(summary) {
+                match res {
+                    CloudCodeAnswer::Ok(v) => answers.push(v),
+                    CloudCodeAnswer::ValidationRequired => validation = true,
+                    CloudCodeAnswer::Unauthorized => unauthorized = true,
+                    CloudCodeAnswer::Failed(why) => failures.push(format!("{endpoint}: {why}")),
                 }
             }
             if answers.is_empty() && !validation && unauthorized {
                 if renewed {
+                    self.start_summary_cooldown(&account.id, &token);
                     return Err("quota summary rejected the renewed token".into());
                 }
                 let Some(r) = &self.renewal else {
@@ -840,10 +993,12 @@ impl AntigravityPoller {
                 .await
                 {
                     Ok(Some(c)) if c.access_token.expose() != token => {
-                        token = c.access_token.expose().to_string();
+                        *credential = c;
                         continue;
                     }
-                    Ok(Some(_)) => {
+                    Ok(Some(c)) => {
+                        *credential = c;
+                        self.start_summary_cooldown(&account.id, &token);
                         return Err(
                             "quota summary rejected the token and it could not be renewed".into(),
                         );
@@ -895,47 +1050,54 @@ impl AntigravityPoller {
         }
     }
 
-    /// The project and plan from `loadCodeAssist` (first endpoint that answers).
+    /// `retrieveUserQuotaSummary` on every endpoint at once (answers in
+    /// endpoint order).
+    async fn summary_calls(
+        &self,
+        endpoints: &[String],
+        token: &str,
+        project: Option<&str>,
+    ) -> Vec<CloudCodeAnswer> {
+        let body = match project {
+            Some(p) => json!({"project": p}),
+            None => json!({}),
+        };
+        futures::future::join_all(
+            endpoints
+                .iter()
+                .map(|e| self.cloud_code_post(e, QUOTA_SUMMARY_PATH, token, &body)),
+        )
+        .await
+    }
+
+    /// The project and plan from `loadCodeAssist`, asked of every endpoint at
+    /// once: the first endpoint (in order) that answers or flags validation
+    /// wins; otherwise a 401 anywhere means the token was refused.
     async fn load_code_assist(&self, endpoints: &[String], token: &str) -> CodeAssist {
         let body = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
-        let mut last = CodeAssist::Failed("no endpoint answered".into());
-        for e in endpoints {
-            match self
-                .cloud_code_post(e, LOAD_CODE_ASSIST_PATH, token, &body)
-                .await
-            {
-                CloudCodeAnswer::Ok(v) => {
-                    let tier = ["paidTier", "currentTier"]
-                        .iter()
-                        .find_map(|k| v.pointer(&format!("/{k}/id")).and_then(Value::as_str))
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                        .map(str::to_string);
-                    if tier.is_none()
-                        && v.to_string()
-                            .to_ascii_uppercase()
-                            .contains(VALIDATION_REQUIRED)
-                    {
-                        return CodeAssist::ValidationRequired;
-                    }
-                    let project = match v.get("cloudaicompanionProject") {
-                        Some(Value::String(p)) => Some(p.clone()),
-                        Some(o) => o.get("id").and_then(Value::as_str).map(str::to_string),
-                        None => None,
-                    }
-                    .filter(|p| !p.trim().is_empty());
-                    return CodeAssist::Loaded { project, tier };
-                }
+        let answers = futures::future::join_all(
+            endpoints
+                .iter()
+                .map(|e| self.cloud_code_post(e, LOAD_CODE_ASSIST_PATH, token, &body)),
+        )
+        .await;
+        let mut unauthorized = false;
+        let mut failures = Vec::new();
+        for (endpoint, answer) in endpoints.iter().zip(answers) {
+            match answer {
+                CloudCodeAnswer::Ok(v) => return code_assist_of(&v),
                 CloudCodeAnswer::ValidationRequired => return CodeAssist::ValidationRequired,
-                CloudCodeAnswer::Unauthorized => last = CodeAssist::Unauthorized,
-                CloudCodeAnswer::Failed(why) => {
-                    if !matches!(last, CodeAssist::Unauthorized) {
-                        last = CodeAssist::Failed(why);
-                    }
-                }
+                CloudCodeAnswer::Unauthorized => unauthorized = true,
+                CloudCodeAnswer::Failed(why) => failures.push(format!("{endpoint}: {why}")),
             }
         }
-        last
+        if unauthorized {
+            CodeAssist::Unauthorized
+        } else if failures.is_empty() {
+            CodeAssist::Failed("no endpoint answered".into())
+        } else {
+            CodeAssist::Failed(failures.join("; "))
+        }
     }
 
     /// One read-only Cloud Code call with the Antigravity hub headers.
@@ -947,6 +1109,7 @@ impl AntigravityPoller {
         body: &Value,
     ) -> CloudCodeAnswer {
         let ua = antigravity_user_agent(&self.config.current().pollers);
+        let version = antigravity_client_version(&ua);
         let resp = match self
             .http
             .post(format!("{base}{path}"))
@@ -955,7 +1118,7 @@ impl AntigravityPoller {
             .header(reqwest::header::USER_AGENT, ua)
             .header(reqwest::header::ACCEPT, "application/json")
             .header("x-client-name", "antigravity")
-            .header("x-client-version", ANTIGRAVITY_HUB_VERSION)
+            .header("x-client-version", version)
             .json(body)
             .send()
             .await
@@ -1068,6 +1231,39 @@ enum CodeAssist {
     ValidationRequired,
     Unauthorized,
     Failed(String),
+}
+
+/// A `loadCodeAssist` answer: plan (`paidTier` before `currentTier`) and project.
+fn code_assist_of(v: &Value) -> CodeAssist {
+    let tier = ["paidTier", "currentTier"]
+        .iter()
+        .find_map(|k| v.pointer(&format!("/{k}/id")).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    if tier.is_none()
+        && v.to_string()
+            .to_ascii_uppercase()
+            .contains(VALIDATION_REQUIRED)
+    {
+        return CodeAssist::ValidationRequired;
+    }
+    let project = match v.get("cloudaicompanionProject") {
+        Some(Value::String(p)) => Some(p.clone()),
+        Some(o) => o.get("id").and_then(Value::as_str).map(str::to_string),
+        None => None,
+    }
+    .filter(|p| !p.trim().is_empty());
+    CodeAssist::Loaded { project, tier }
+}
+
+/// A non-reversible in-memory fingerprint of an access token (the cooldown
+/// never keeps the token itself).
+fn token_fingerprint(token: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut h);
+    h.finish()
 }
 
 /// The Cloud Code project recorded in the account's `acp_token.json`.
@@ -1559,17 +1755,86 @@ impl QuotaPoller for AntigravityPoller {
         if let Some(probe) = status {
             return self.status_command(account, &probe).await;
         }
-        let effective = match self.effective_credential(account, credential).await? {
+        let mut effective = match self.effective_credential(account, credential).await? {
             Ok(c) => c,
             Err(done) => return Ok(done),
         };
-        match self.quota_summary(account, &effective).await {
-            Ok(r) => return Ok(r),
-            Err(why) => {
-                tracing::warn!(account = %account.id, %why, "antigravity quota summary unavailable; falling back to the ACP probe");
+        if !self.config.current().pollers.antigravity_quota_summary {
+            return self.acp_probe(account, &effective).await;
+        }
+        if self.summary_cooling_down(&account.id, effective.access_token.expose()) {
+            tracing::debug!(account = %account.id, "antigravity quota summary paused after it refused a renewed token; using the ACP probe");
+        } else {
+            match self.quota_summary(account, &mut effective).await {
+                Ok(r) => return Ok(self.fill_missing_gemini(account, &effective, r).await),
+                Err(why) => {
+                    tracing::warn!(account = %account.id, %why, "antigravity quota summary unavailable; falling back to the ACP probe");
+                }
             }
         }
-        self.acp_probe(account, &effective).await
+        let r = self.acp_probe(account, &effective).await?;
+        Ok(self.keep_summary_layout(account, r))
+    }
+}
+
+impl AntigravityPoller {
+    /// A summary without any Gemini bucket (Google hides the "Gemini Models"
+    /// group from hub versions it considers too old): the missing families
+    /// come from an ACP probe run with `effective`.
+    async fn fill_missing_gemini(
+        &self,
+        account: &AccountConfig,
+        effective: &OAuthCredential,
+        mut r: PollResult,
+    ) -> PollResult {
+        if r.passive || r.needs_signin || r.buckets.is_empty() || has_gemini(&r.buckets) {
+            return r;
+        }
+        tracing::warn!(
+            account = %account.id,
+            "antigravity quota summary omitted the Gemini buckets (Google hides them from older hub versions; \
+             pollers.antigravity_user_agent may need a newer antigravity/hub/<version>); \
+             filling the missing families from the ACP probe"
+        );
+        match self.acp_probe(account, effective).await {
+            Ok(p) if !p.needs_signin => {
+                r.buckets = fill_missing_families(
+                    std::mem::take(&mut r.buckets),
+                    p.buckets,
+                    chrono::Utc::now(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(account = %account.id, error = %e, "antigravity ACP probe for the missing Gemini buckets failed");
+            }
+        }
+        r
+    }
+
+    /// An ACP probe result in place of the quota summary keeps the account's
+    /// stored weekly windows and Gemini family layout (see
+    /// [`preserve_summary_layout`]).
+    fn keep_summary_layout(&self, account: &AccountConfig, mut r: PollResult) -> PollResult {
+        let Some(renewal) = &self.renewal else {
+            return r;
+        };
+        if r.passive || r.needs_signin {
+            return r;
+        }
+        match renewal.db.load_buckets(&account.id) {
+            Ok(prior) => {
+                r.buckets = preserve_summary_layout(
+                    &prior,
+                    std::mem::take(&mut r.buckets),
+                    chrono::Utc::now(),
+                );
+            }
+            Err(e) => {
+                tracing::debug!(account = %account.id, error = %e, "cannot read stored antigravity buckets");
+            }
+        }
+        r
     }
 }
 
@@ -1822,6 +2087,236 @@ mod tests {
             assert!(!five.eligible, "ineligible anywhere stays ineligible");
             assert_eq!(five.ineligible_reason.as_deref(), Some(VALIDATION_REQUIRED));
         }
+    }
+
+    fn bucket(k: &str, used: f64, reset: Option<&str>) -> QuotaBucket {
+        QuotaBucket::new(k.parse().unwrap(), used, reset.map(time))
+    }
+
+    #[test]
+    fn disabled_five_hour_with_a_spent_weekly_blocks_until_the_weekly_reset() {
+        let r = parse_antigravity_quota(&json!({"buckets": [
+            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0,
+             "resetTime": "2030-12-08T07:11:18Z"},
+            {"bucketId": "gemini-5h", "window": "5h", "disabled": true, "remainingFraction": 1,
+             "resetTime": "2030-12-05T19:56:20Z"}
+        ]}));
+        let get = |k: &str| r.buckets.iter().find(|b| b.key.to_string() == k).unwrap();
+        let five = get("family_five_hour:gemini");
+        assert_eq!(five.used_pct, 100.0);
+        assert_eq!(five.resets_at, Some(time("2030-12-08T07:11:18Z")));
+        assert_eq!(get("family_seven_day:gemini").used_pct, 100.0);
+
+        // No weekly window reported: the disabled 5h window still blocks.
+        let r = parse_antigravity_quota(&json!({"buckets": [
+            {"bucketId": "gemini-5h", "window": "5h", "disabled": true, "remainingFraction": 1,
+             "resetTime": "2030-12-05T19:56:20Z"}
+        ]}));
+        assert_eq!(r.buckets.len(), 1);
+        assert_eq!(r.buckets[0].used_pct, 100.0);
+        assert_eq!(r.buckets[0].resets_at, Some(time("2030-12-05T19:56:20Z")));
+    }
+
+    #[test]
+    fn disabled_five_hour_with_weekly_room_is_skipped() {
+        let r = parse_antigravity_quota(&json!({"groups": [{
+            "displayName": "Gemini Models",
+            "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.6,
+                 "resetTime": "2030-12-08T07:11:18Z"},
+                {"bucketId": "gemini-5h", "window": "5h", "disabled": true, "remainingFraction": 1,
+                 "resetTime": "2030-12-05T19:56:20Z"}
+            ]
+        }]}));
+        let keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(keys, vec!["family_seven_day:gemini"]);
+        assert!((r.buckets[0].used_pct - 40.0).abs() < 1e-9);
+        assert_eq!(r.buckets[0].resets_at, Some(time("2030-12-08T07:11:18Z")));
+    }
+
+    #[test]
+    fn merging_prefers_a_live_bucket_over_an_expired_one() {
+        let now = time("2030-06-01T00:00:00Z");
+        // A lagging endpoint still reports the window spent with a reset that
+        // has passed; the other one already shows the post-reset window.
+        let stale = vec![bucket(
+            "family_seven_day:gemini",
+            100.0,
+            Some("2030-05-31T23:00:00Z"),
+        )];
+        let fresh = vec![bucket(
+            "family_seven_day:gemini",
+            5.0,
+            Some("2030-06-08T00:00:00Z"),
+        )];
+        for m in [
+            merge_antigravity_buckets_at([stale.clone(), fresh.clone()], now),
+            merge_antigravity_buckets_at([fresh.clone(), stale.clone()], now),
+        ] {
+            assert_eq!(m.len(), 1);
+            assert_eq!(m[0].used_pct, 5.0);
+            assert_eq!(m[0].resets_at, Some(time("2030-06-08T00:00:00Z")));
+        }
+        // A bucket with no reset time counts as live.
+        let m = merge_antigravity_buckets_at(
+            [stale, vec![bucket("family_seven_day:gemini", 1.0, None)]],
+            now,
+        );
+        assert_eq!(m[0].used_pct, 1.0);
+        // Two expired buckets: the most used still wins.
+        let m = merge_antigravity_buckets_at(
+            [
+                vec![bucket(
+                    "family_five_hour:gemini",
+                    20.0,
+                    Some("2030-05-31T00:00:00Z"),
+                )],
+                vec![bucket(
+                    "family_five_hour:gemini",
+                    70.0,
+                    Some("2030-05-30T00:00:00Z"),
+                )],
+            ],
+            now,
+        );
+        assert_eq!(m[0].used_pct, 70.0);
+    }
+
+    #[test]
+    fn missing_summary_families_come_from_the_probe() {
+        let now = time("2030-06-01T00:00:00Z");
+        let summary = vec![
+            bucket("family_five_hour:claude_gpt", 10.0, None),
+            bucket(
+                "family_seven_day:claude_gpt",
+                20.0,
+                Some("2030-06-05T00:00:00Z"),
+            ),
+        ];
+        let probe = vec![
+            bucket("family_five_hour:claude_gpt", 99.0, None),
+            bucket("family_five_hour:gemini", 30.0, None),
+            bucket(
+                "family_five_hour:gemini_argon",
+                60.0,
+                Some("2030-06-01T03:00:00Z"),
+            ),
+        ];
+        let m = fill_missing_families(summary.clone(), probe.clone(), now);
+        let keys: Vec<String> = m.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "family_five_hour:claude_gpt",
+                "family_five_hour:gemini",
+                "family_seven_day:claude_gpt",
+            ]
+        );
+        let get = |k: &str| m.iter().find(|b| b.key.to_string() == k).unwrap();
+        assert_eq!(
+            get("family_five_hour:claude_gpt").used_pct,
+            10.0,
+            "summary wins"
+        );
+        assert_eq!(
+            get("family_five_hour:gemini").used_pct,
+            60.0,
+            "argon folded in"
+        );
+
+        // A summary with its own gemini_argon family keeps the probe's split.
+        let mut with_argon = summary;
+        with_argon.push(bucket("family_seven_day:gemini_argon", 0.0, None));
+        let m = fill_missing_families(with_argon, probe, now);
+        let keys: Vec<String> = m.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "family_five_hour:claude_gpt",
+                "family_five_hour:gemini",
+                "family_seven_day:claude_gpt",
+                "family_seven_day:gemini_argon",
+            ]
+        );
+        assert_eq!(
+            m.iter()
+                .find(|b| b.key.to_string() == "family_five_hour:gemini")
+                .unwrap()
+                .used_pct,
+            30.0
+        );
+    }
+
+    #[test]
+    fn probe_fallback_keeps_weekly_locks_and_the_gemini_layout() {
+        let now = time("2030-06-01T00:00:00Z");
+        let prior = vec![
+            bucket(
+                "family_five_hour:gemini",
+                100.0,
+                Some("2030-06-03T00:00:00Z"),
+            ),
+            bucket(
+                "family_seven_day:gemini",
+                100.0,
+                Some("2030-06-03T00:00:00Z"),
+            ),
+            bucket(
+                "family_seven_day:claude_gpt",
+                40.0,
+                Some("2030-05-31T00:00:00Z"),
+            ),
+            bucket("family_five_hour:claude_gpt", 10.0, None),
+        ];
+        let probe = vec![
+            bucket(
+                "family_five_hour:gemini_argon",
+                0.0,
+                Some("2030-06-01T05:00:00Z"),
+            ),
+            bucket("family_five_hour:claude_gpt", 15.0, None),
+        ];
+        let m = preserve_summary_layout(&prior, probe.clone(), now);
+        let keys: Vec<String> = m.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "family_five_hour:claude_gpt",
+                "family_five_hour:gemini",
+                "family_seven_day:gemini",
+            ],
+            "argon folded into gemini, the live weekly lock kept, the reset one dropped"
+        );
+        let get = |k: &str| m.iter().find(|b| b.key.to_string() == k).unwrap();
+        assert_eq!(get("family_seven_day:gemini").used_pct, 100.0);
+        assert_eq!(get("family_five_hour:claude_gpt").used_pct, 15.0);
+
+        // A probe that reports a weekly window itself wins over the stored one.
+        let mut weekly_probe = probe.clone();
+        weekly_probe.push(bucket(
+            "family_seven_day:gemini",
+            50.0,
+            Some("2030-06-04T00:00:00Z"),
+        ));
+        let m = preserve_summary_layout(&prior, weekly_probe, now);
+        let week = m
+            .iter()
+            .find(|b| b.key.to_string() == "family_seven_day:gemini")
+            .unwrap();
+        assert_eq!(week.used_pct, 50.0);
+
+        // Nothing stored (or a stored gemini_argon family): the probe as is.
+        assert_eq!(preserve_summary_layout(&[], probe.clone(), now), {
+            let mut p = probe.clone();
+            p.sort_by(|a, b| a.key.cmp(&b.key));
+            p
+        });
+        let argon_prior = vec![bucket("family_five_hour:gemini_argon", 0.0, None)];
+        let m = preserve_summary_layout(&argon_prior, probe, now);
+        assert!(
+            m.iter()
+                .any(|b| b.key.to_string() == "family_five_hour:gemini_argon")
+        );
     }
 
     #[test]

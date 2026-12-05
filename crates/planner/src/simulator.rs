@@ -218,6 +218,11 @@ pub enum WindowSel {
 }
 
 /// Windows a grant would clear on `acct`.
+///
+/// Scoped grants match a lane by exact scope only. Antigravity does not emit
+/// banked grants today; if it ever does, a `gemini_argon` grant needs the
+/// same fallback to the `gemini` lane that `SimAccount::lane_for` applies
+/// to demand (Google meters every Gemini model in one `gemini` group).
 pub fn clear_targets(acct: &SimAccount, grant: &BankedGrant) -> Vec<(usize, WindowSel)> {
     let ag = acct.provider == SubscriptionProvider::Antigravity;
     let mut out = Vec::new();
@@ -1121,8 +1126,6 @@ pub(crate) mod tests {
         assert!(!clear_targets(&ag, &g).contains(&(0, WindowSel::Five)));
     }
 
-    /// A Claude-shaped account: shared 5h + base week, plus `opus` and
-    /// `fable` scoped weekly lanes that draw on the base week.
     #[test]
     fn antigravity_gemini_argon_demand_falls_back_to_the_gemini_lane() {
         let mut acct = account("ag", SubscriptionProvider::Antigravity, 100.0, 0.0, 100);
@@ -1156,6 +1159,8 @@ pub(crate) mod tests {
         assert_eq!(codex.lane_for(&Some("gemini_argon".into())), Some(0));
     }
 
+    /// A Claude-shaped account: shared 5h + base week, plus `opus` and
+    /// `fable` scoped weekly lanes that draw on the base week.
     fn scoped_lanes_account(p: SubscriptionProvider) -> SimAccount {
         let mut acct = account("a", p, 100.0, 50.0, 100);
         let win = |used: f64, period_hours: i64| Window {

@@ -33,8 +33,9 @@ pub const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(25);
 /// Least per-account budget for Antigravity: it may renew the token, query
 /// the Cloud Code quota summary (renewing once more after a 401) and, when
 /// that gives nothing, fall back to an ACP probe that may cold-start the
-/// server (up to [`super::antigravity::ANTIGRAVITY_PROBE_TIMEOUT`]). The budget starts only once the account holds a probe
-/// slot, so accounts queued behind others never burn it while waiting.
+/// server (up to [`super::antigravity::ANTIGRAVITY_PROBE_TIMEOUT`]). The
+/// budget starts only once the account holds a probe slot, so accounts queued
+/// behind others never burn it while waiting.
 pub const ANTIGRAVITY_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 use crate::error::{AcpError, AcpResult};
 

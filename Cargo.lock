@@ -1375,6 +1375,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "url",
  "uuid",
  "zeroize",
 ]

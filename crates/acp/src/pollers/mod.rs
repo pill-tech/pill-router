@@ -17,7 +17,8 @@ pub use anthropic::{
 };
 pub use antigravity::{
     ANTIGRAVITY_PROBE_CONCURRENCY, ANTIGRAVITY_PROBE_TIMEOUT, ANTIGRAVITY_QUOTA_ENDPOINTS,
-    AntigravityPoller, merge_antigravity_buckets, parse_antigravity_quota,
+    AntigravityPoller, merge_antigravity_buckets, merge_antigravity_buckets_at,
+    parse_antigravity_quota,
 };
 pub use muse::{MusePoller, parse_muse_usage_json, parse_muse_usage_text};
 pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
@@ -78,6 +79,18 @@ pub fn antigravity_user_agent(cfg: &pill_router_core::config::PollerConfig) -> S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(ANTIGRAVITY_HUB_USER_AGENT)
+        .to_string()
+}
+
+/// The `x-client-version` matching an Antigravity user agent: the `<ver>` of
+/// `antigravity/hub/<ver>` (up to whitespace), else [`ANTIGRAVITY_HUB_VERSION`].
+/// Overriding `pollers.antigravity_user_agent` thus moves both headers.
+pub fn antigravity_client_version(user_agent: &str) -> String {
+    user_agent
+        .split_once("antigravity/hub/")
+        .and_then(|(_, rest)| rest.split(char::is_whitespace).next())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(ANTIGRAVITY_HUB_VERSION)
         .to_string()
 }
 
@@ -231,6 +244,29 @@ mod tests {
             antigravity_user_agent(&cfg),
             "antigravity/hub/9.9.9 linux/x64"
         );
+    }
+
+    #[test]
+    fn antigravity_client_version_follows_the_user_agent() {
+        assert_eq!(
+            antigravity_client_version(ANTIGRAVITY_HUB_USER_AGENT),
+            ANTIGRAVITY_HUB_VERSION
+        );
+        assert_eq!(
+            antigravity_client_version("antigravity/hub/9.9.9 linux/x64"),
+            "9.9.9"
+        );
+        assert_eq!(
+            antigravity_client_version("Mozilla/5.0 antigravity/hub/3.1.0-beta"),
+            "3.1.0-beta"
+        );
+        for fallback in ["custom-agent/1.0", "antigravity/hub/", "antigravity/hub/ x"] {
+            assert_eq!(
+                antigravity_client_version(fallback),
+                ANTIGRAVITY_HUB_VERSION,
+                "{fallback:?}"
+            );
+        }
     }
 
     #[test]

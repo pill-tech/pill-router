@@ -397,6 +397,12 @@ pub struct PollerConfig {
     /// Antigravity completions are ACP-only; quota is otherwise read from the
     /// read-only Cloud Code quota summary, then from an ACP probe.
     pub antigravity_status_command: Option<HarnessBinary>,
+    /// Read Antigravity quota from Google's read-only Cloud Code quota summary
+    /// (`retrieveUserQuotaSummary` / `loadCodeAssist`) before the ACP probe.
+    /// `false` skips the summary and always uses the ACP probe (which never
+    /// sees the weekly windows).
+    #[serde(default = "default_true")]
+    pub antigravity_quota_summary: bool,
     /// Base URL of the Cloud Code endpoint Antigravity quota is read from
     /// (`/v1internal:retrieveUserQuotaSummary`, `/v1internal:loadCodeAssist`).
     /// Unset queries both of Google's endpoints and merges their answers.
@@ -423,6 +429,7 @@ impl Default for PollerConfig {
             anthropic_base_url: "https://api.anthropic.com".to_string(),
             openai_base_url: "https://chatgpt.com".to_string(),
             antigravity_status_command: None,
+            antigravity_quota_summary: true,
             anthropic_user_agent: None,
             antigravity_quota_base_url: None,
             antigravity_user_agent: None,
@@ -582,6 +589,40 @@ fn default_retry_statuses() -> Vec<u16> {
 /// Validate an id that is used as a filesystem path component (account homes)
 /// or a stable key: `^[a-z0-9][a-z0-9_-]{0,63}$`. Lowercase-only so ids can
 /// never collide on case-insensitive filesystems.
+/// `pollers.antigravity_quota_base_url` (blank = unset): the account's
+/// OAuth token is sent there, so it must be `https://`, or `http://` to a
+/// loopback host only (local mocks), with no query string or fragment.
+fn validate_quota_base_url(raw: &str) -> CoreResult<()> {
+    const NAME: &str = "pollers.antigravity_quota_base_url";
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let url = url::Url::parse(raw)
+        .map_err(|e| CoreError::Config(format!("{NAME} is not a valid URL: {e}")))?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" if url.host().is_some() => {}
+        "http" if loopback => {}
+        "http" => {
+            return Err(CoreError::Config(format!(
+                "{NAME} must be https:// (http:// is only allowed for localhost, 127.0.0.1 or ::1)"
+            )));
+        }
+        _ => return Err(CoreError::Config(format!("{NAME} must be https://"))),
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(CoreError::Config(format!(
+            "{NAME} must not have a query string or fragment"
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_resource_id(kind: &str, id: &str) -> CoreResult<()> {
     let b = id.as_bytes();
     let ok = !b.is_empty()
@@ -728,12 +769,7 @@ impl RouterConfig {
             }
         }
         if let Some(url) = &self.pollers.antigravity_quota_base_url {
-            let url = url.trim();
-            if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
-                return Err(CoreError::Config(
-                    "pollers.antigravity_quota_base_url must be http(s)".into(),
-                ));
-            }
+            validate_quota_base_url(url.trim())?;
         }
         if self.server.max_body_bytes < 1024 {
             return Err(CoreError::Config(
@@ -1071,9 +1107,28 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.pollers.antigravity_user_agent = Some("antigravity/hub/2.24.0 linux/x64".into());
         assert!(cfg.validate().is_ok());
-        cfg.pollers.antigravity_quota_base_url = Some("ftp://example.invalid".into());
-        assert!(cfg.validate().is_err());
-        for ok in ["https://quota.example.invalid", "http://127.0.0.1:9", "  "] {
+        for bad in [
+            "ftp://example.invalid",
+            "http://quota.example.invalid",
+            "http://10.0.0.5:9",
+            "https://quota.example.invalid/?key=1",
+            "https://quota.example.invalid/#frag",
+            "http://127.0.0.1:9?x=1",
+            "not a url",
+            "https://",
+            "quota.example.invalid",
+        ] {
+            cfg.pollers.antigravity_quota_base_url = Some(bad.into());
+            assert!(cfg.validate().is_err(), "{bad:?} accepted");
+        }
+        for ok in [
+            "https://quota.example.invalid",
+            "https://quota.example.invalid/prefix/",
+            "http://127.0.0.1:9",
+            "http://localhost:8080",
+            "http://[::1]:9",
+            "  ",
+        ] {
             cfg.pollers.antigravity_quota_base_url = Some(ok.into());
             assert!(cfg.validate().is_ok(), "{ok:?} rejected");
         }
@@ -1091,6 +1146,17 @@ mod tests {
                 .unwrap()
                 .antigravity_quota_base_url
                 .is_none()
+        );
+        assert!(
+            toml::from_str::<PollerConfig>("")
+                .unwrap()
+                .antigravity_quota_summary
+        );
+        assert!(PollerConfig::default().antigravity_quota_summary);
+        assert!(
+            !toml::from_str::<PollerConfig>("antigravity_quota_summary = false")
+                .unwrap()
+                .antigravity_quota_summary
         );
     }
 

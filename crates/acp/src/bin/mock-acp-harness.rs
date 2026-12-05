@@ -65,7 +65,8 @@
 //! `--mock-ag-delay-ms <n>` waits that long on `session/new` before logging
 //! and answering (a slow server). `--mock-ag-pidfile <file>` writes the
 //! process id there at start-up, and `--mock-ag-env <file>` writes `TMPDIR`
-//! and `HOME` there (one `KEY=value` per line). `--mock-ag-litter` writes a
+//! and `HOME` there (one `KEY=value` per line), plus `TOKEN` (the access token
+//! of its `acp_token.json`). `--mock-ag-litter` writes a
 //! uniquely named file and a directory into `$TMPDIR` at start-up and never
 //! removes them (like the real server, which is killed before it cleans up);
 //! with `--mock-ag-env`, the file's path is added as `LITTER=`.
@@ -216,10 +217,16 @@ fn main() {
     }
     if let Some(p) = flag("--mock-ag-env") {
         let get = |k: &str| std::env::var(k).unwrap_or_default();
+        // The access token the server was started with.
+        let token = std::fs::read_to_string(home().join(".gemini/antigravity-acp/acp_token.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
         let _ = std::fs::write(
             p,
             format!(
-                "TMPDIR={}\nHOME={}\nLITTER={litter}\n",
+                "TMPDIR={}\nHOME={}\nLITTER={litter}\nTOKEN={token}\n",
                 get("TMPDIR"),
                 get("HOME")
             ),

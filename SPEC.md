@@ -28,11 +28,13 @@
 | --- | --- | --- | --- | --- |
 | **Claude Code** | ACP (`claude`) | Per-account dir | Allowed (`http_oauth_enabled`, default `false`) | `api.anthropic.com/api/oauth/usage?cedar_ember=1` + unified response headers |
 | **Codex** | ACP (`codex`) | Per-account dir | Allowed (`http_oauth_enabled`, default `false`) | `chatgpt.com/backend-api/wham/usage` + `/wham/rate-limit-reset-credits` |
-| **Antigravity** | ACP (`antigravity`) | Per-account dir | **Forbidden** (strictly ACP-only) | Official Antigravity quota surface (per-family 5h/7d + per-model + `VALIDATION_REQUIRED` gating) |
+| **Antigravity** | ACP (`antigravity`) | Per-account dir | **Forbidden** (strictly ACP-only) | Read-only Cloud Code quota summary (`retrieveUserQuotaSummary` + `loadCodeAssist`: per-family 5h + weekly windows, plan, `VALIDATION_REQUIRED` gating) when `pollers.antigravity_quota_summary = true` (default), with an ACP probe (`initialize` + `session/new`, per-model quota from the server's debug log) as fallback |
 | **Muse** | ACP (`muse acp`) | Per-account dir | **Forbidden** (strictly ACP-only) | `muse usage` / ACP allowance reporting |
 
 ### Compliance invariant
 Antigravity and Muse cannot be configured for raw HTTP OAuth execution. This is enforced in the domain type system (`ProviderKind::supports_http_oauth()`) and validated on config load, Admin API writes, and MCP writes.
+
+Antigravity quota polling is separate from completions: the poller reads Google's read-only Cloud Code quota summary (`/v1internal:retrieveUserQuotaSummary`, plus `/v1internal:loadCodeAssist` on every poll) with the account's own token when `pollers.antigravity_quota_summary = true` (default), and falls back to the ACP probe when the summary is unavailable (filling in from the probe any family the summary omits). It may renew an expired or 401-rejected Antigravity OAuth token via plain `grant_type=refresh_token`. Completions never use these endpoints.
 
 ### Remote Sign-In Flow (Web Portal + MCP)
 Because `pill-router` may run headless on a remote server, every subscription provider supports a two-step remote sign-in state machine:
