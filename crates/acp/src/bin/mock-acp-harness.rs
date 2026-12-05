@@ -30,6 +30,8 @@
 //!
 //! `session/set_model` switches the session's model (echoed by `__echo_model__`);
 //! a `modelId` starting with `bad-` is rejected with an invalid-params error.
+//! `mock-set-model-error` makes it fail instead: a JSON-RPC error code, or
+//! `quota` for a usage-limit error.
 //!
 //! Handshake files in `$HOME`: `mock-auth-methods` (JSON array) is returned as
 //! `authMethods` from `initialize`, and `authenticate` records its `methodId`
@@ -47,7 +49,8 @@
 //! result's `configOptions` in place of `mock-config-options`. Every request
 //! method is appended to `mock-methods.log`.
 //!
-//! Subcommands: `login --device` (prints a verification URL + user code, writes
+//! Subcommands: `login [args]` (records its arguments in `$HOME/mock-login-args`,
+//! prints a verification URL + user code, writes
 //! `$HOME/.muse/credentials.json`, exits 0), `usage [--json]` (prints usage
 //! from `$HOME/mock-usage.json` or a default), `ag-status` (prints Antigravity
 //! quota JSON from `$HOME/mock-ag.json` or a default; exits 3 with
@@ -102,7 +105,8 @@ fn quota_error(out: &mut impl Write, id: &Value) {
     );
 }
 
-fn login() {
+fn login(args: &[String]) {
+    let _ = std::fs::write(home().join("mock-login-args"), args.join(" "));
     let dir = home().join(".muse");
     let _ = std::fs::create_dir_all(&dir);
     println!("To sign in, open https://example.invalid/device and enter code: WXYZ-1234");
@@ -147,7 +151,7 @@ fn ag_status() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("login") => return login(),
+        Some("login") => return login(&args[1..]),
         Some("usage") => return usage(args.iter().any(|a| a == "--json")),
         Some("ag-status") => return ag_status(),
         Some("env") => {
@@ -406,6 +410,25 @@ fn main() {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let forced = std::fs::read_to_string(home().join("mock-set-model-error"))
+                    .map(|t| t.trim().to_string())
+                    .ok();
+                match forced.as_deref() {
+                    Some("quota") => {
+                        quota_error(&mut out, &id);
+                        continue;
+                    }
+                    Some(code) => {
+                        if let Ok(code) = code.parse::<i64>() {
+                            send(
+                                &mut out,
+                                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": "set_model refused"}}),
+                            );
+                            continue;
+                        }
+                    }
+                    None => {}
+                }
                 if model.starts_with("bad-") {
                     send(
                         &mut out,

@@ -461,6 +461,41 @@ async fn muse_device_signin_via_cli() {
     assert_eq!(acct.provider, SubscriptionProvider::Muse);
     assert!(!acct.http_oauth_enabled);
     assert_eq!(e.pool.quotas().get("muse-laptop").unwrap().buckets.len(), 2);
+    // `muse login` takes no arguments.
+    assert_eq!(login_args(&e), ["login"]);
+}
+
+#[tokio::test]
+async fn muse_login_args_can_be_overridden() {
+    let (e, _base, _seen, mut settings) = setup().await;
+    settings.muse_login_args = vec!["login".into(), "--profile".into(), "work".into()];
+    let m = manager(&e, settings);
+    let s = m
+        .start_signin(SubscriptionProvider::Muse, "Work")
+        .await
+        .unwrap();
+    assert_eq!(s.user_code.as_deref(), Some("WXYZ-1234"));
+    m.complete_signin(&s.flow_id, "").await.unwrap();
+    assert_eq!(login_args(&e), ["login --profile work"]);
+}
+
+/// Every `mock-login-args` the mock CLI recorded under the data dir.
+fn login_args(e: &Env) -> Vec<String> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.file_name().is_some_and(|n| n == "mock-login-args") {
+                out.push(std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&e.data_dir(), &mut out);
+    out.iter()
+        .map(|a| format!("login {a}").trim().to_string())
+        .collect()
 }
 
 #[tokio::test]

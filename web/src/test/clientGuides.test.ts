@@ -6,6 +6,7 @@ import {
   MCP_TOKEN_PLACEHOLDER,
   NODE_PLACEHOLDER,
   OPEN_KEY,
+  TOOLS_NOTE,
   buildGuide,
   buildGuides,
   claudeDesktopConfigPath,
@@ -117,6 +118,13 @@ describe("every client, every auth state", () => {
   for (const api of ["none", "api_keys"] as const)
     for (const mcp of ["none", "bearer_tokens"] as const)
       for (const transport of ["http", "stdio"] as McpTransport[]) states.push({ api, mcp, transport })
+
+  test("coding CLIs note that HTTP tool calls need an API tier or HTTP OAuth", () => {
+    for (const id of ["claude", "codex", "opencode", "pi"] as const) {
+      expect(group(buildGuide(id, ctx()), "Models")!.note, id).toBe(TOOLS_NOTE)
+    }
+    expect(TOOLS_NOTE).toContainEqual({ to: "/accounts", text: "HTTP OAuth" })
+  })
 
   test("builds the eight guides in tab order", () => {
     expect(buildGuides(ctx()).map((g) => g.id)).toEqual(CLIENT_ORDER.map((c) => c.id))

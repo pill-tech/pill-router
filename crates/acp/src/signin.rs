@@ -2,7 +2,8 @@
 //!
 //! 1. `start_signin(provider, label)` returns either an OAuth authorize URL
 //!    (PKCE S256 + `state`, for Claude Code, Codex and Antigravity) or a device
-//!    code (Muse, via the official CLI's `login --device` in the account's home).
+//!    code (Muse, via the official CLI's `login` in the account's home; it takes
+//!    no arguments and starts the device flow itself).
 //! 2. `complete_signin(flow_id, input)` accepts the pasted callback URL, the bare
 //!    code, or `code#state`; validates `state`; exchanges the code; seals the
 //!    resulting credential in the vault; adds the account to the live config
@@ -68,7 +69,8 @@ pub struct SigninSettings {
     pub claude_code: SigninEndpoints,
     pub codex: SigninEndpoints,
     pub antigravity: SigninEndpoints,
-    /// Arguments for the Muse CLI device login.
+    /// Arguments for the Muse CLI device login (`muse login` takes none and
+    /// starts the device flow).
     pub muse_login_args: Vec<String>,
     pub flow_ttl_secs: u64,
     /// Max seconds `complete_signin` waits for a device login to finish.
@@ -138,7 +140,7 @@ impl Default for SigninSettings {
                     ("prompt".into(), "consent".into()),
                 ],
             },
-            muse_login_args: vec!["login".into(), "--device".into()],
+            muse_login_args: vec!["login".into()],
             flow_ttl_secs: 15 * 60,
             device_wait_secs: 120,
         }
@@ -1120,6 +1122,11 @@ impl SigninManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muse_login_is_bare() {
+        assert_eq!(SigninSettings::default().muse_login_args, ["login"]);
+    }
 
     #[test]
     fn pkce_rfc7636_vector() {

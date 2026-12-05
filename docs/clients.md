@@ -34,6 +34,13 @@ instead.
 pill-router resolves a request's model by exact route name or alias and answers `404` for any
 other ID, so configure a route or alias for every model ID your client sends.
 
+**Tools over HTTP.** Subscription accounts serve through their official ACP harness by default,
+and the harness runs its own tools. A `/v1/*` request that carries client-side `tools` (coding
+CLIs send them by default) gets `400` when the model has only ACP subscription tiers. For a coding
+CLI over `/v1/*`, give the model an API provider tier, or turn on **HTTP OAuth**
+(`http_oauth_enabled = true`) for a Claude Code or Codex account. Antigravity and Muse are
+ACP-only: use them in tool-using sessions through `pill-router acp-stdio`.
+
 | Client | Models | MCP |
 | --- | --- | --- |
 | [Claude Code](#claude-code-models) | `ANTHROPIC_BASE_URL` | `claude mcp add` |
@@ -85,7 +92,8 @@ export ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-sonnet-4-6     # for background and 
 Claude Code sends its own model IDs, Haiku for background work included. Set both variables to
 routed models, or add routes or aliases matching the IDs it sends; any other ID gets `404`.
 
-To keep it for every session, put the same variables in `~/.claude/settings.json`:
+To keep it for every session, put the same variables in `~/.claude/settings.json`. Its `env`
+block wins over shell `export`s, so change values there once it is set:
 
 ```json
 {

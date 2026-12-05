@@ -49,6 +49,12 @@ export const MCP_TOKEN_PLACEHOLDER = "<mcp-token>"
 export const NODE_PLACEHOLDER = "<node-id>"
 /** Any non-empty key satisfies clients that insist on one while the data plane is open. */
 export const OPEN_KEY = "pill-router"
+/** Coding CLIs send tools; ACP-only subscription accounts reject them over `/v1/*`. */
+export const TOOLS_NOTE: NotePart[] = [
+  "Tool calls over HTTP need an API tier, or ",
+  { to: "/accounts", text: "HTTP OAuth" },
+  " on a Claude Code or Codex account.",
+]
 
 export const CLIENT_ORDER: ReadonlyArray<{ id: ClientId; name: string }> = [
   { id: "claude", name: "Claude" },
@@ -168,6 +174,7 @@ function claude(p: Parts, platform: Platform): ClientGuide {
             ),
           },
         ],
+        note: TOOLS_NOTE,
       },
       {
         title: "MCP",
@@ -206,6 +213,7 @@ function codex(p: Parts): ClientGuide {
           { id: "codex-config", label: "Codex config.toml", where: "~/.codex/config.toml", code: toml },
           { id: "codex-env", label: "Codex API key", code: exportVar("PILL_ROUTER_API_KEY", p.apiKey) },
         ],
+        note: TOOLS_NOTE,
       },
       { title: "MCP", snippets: [{ id: "codex-mcp", label: "Codex MCP command", code: mcp }] },
     ],
@@ -274,6 +282,7 @@ function opencode(p: Parts): ClientGuide {
           { id: "opencode-models", label: "OpenCode provider", where, code: json(models) },
           ...(p.apiOn ? [{ id: "opencode-env", label: "OpenCode API key", code: exportVar("PILL_ROUTER_API_KEY", API_KEY_PLACEHOLDER) }] : []),
         ],
+        note: TOOLS_NOTE,
       },
       {
         title: "MCP",
@@ -312,6 +321,7 @@ function pi(p: Parts): ClientGuide {
           { id: "pi-models", label: "pi models.json", where: "~/.pi/agent/models.json", code: json(models) },
           ...(p.apiOn ? [{ id: "pi-env", label: "pi API key", code: exportVar("PILL_ROUTER_API_KEY", API_KEY_PLACEHOLDER) }] : []),
         ],
+        note: TOOLS_NOTE,
       },
       { title: "MCP", snippets: [{ id: "pi-mcp", label: "pi MCP command", code: mcp }] },
     ],

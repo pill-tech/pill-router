@@ -1087,6 +1087,105 @@ async fn refused_model_config_option_call_retries_with_session_set_model() {
     }
 }
 
+/// Model options the way claude-agent-acp advertises them: short aliases,
+/// not the full model ids it also accepts.
+fn alias_model_config_options() -> String {
+    serde_json::json!([
+        {"id": "model", "name": "Model", "category": "model", "type": "select",
+         "currentValue": "default",
+         "options": [{"value": "default"}, {"value": "haiku"},
+                     {"value": "sonnet"}, {"value": "opus"}]}
+    ])
+    .to_string()
+}
+
+fn alias_harness(e: &common::Env, model: &str, set_model_error: &str) -> std::path::PathBuf {
+    set_harness_model(e, Some(model));
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("mock-config-options"),
+        alias_model_config_options(),
+    )
+    .unwrap();
+    std::fs::write(home.join("mock-set-model-error"), set_model_error).unwrap();
+    home
+}
+
+#[tokio::test]
+async fn missing_set_model_retries_once_through_the_model_option() {
+    let e = env("strict_priority");
+    let home = alias_harness(&e, "claude-haiku-5-5", &codes::METHOD_NOT_FOUND.to_string());
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi __echo_model__"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let all = format!("{events:?}");
+    assert!(all.contains("model=claude-haiku-5-5"), "{all}");
+    assert_eq!(
+        std::fs::read_to_string(home.join("mock-set-config-option")).unwrap(),
+        "model=claude-haiku-5-5\n"
+    );
+    let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
+    let legacy = log.find("session/set_model").expect("set_model tried");
+    let opt = log
+        .find("session/set_config_option")
+        .expect("option retried");
+    assert!(legacy < opt, "{log}");
+    assert_eq!(log.matches("session/set_model").count(), 1, "{log}");
+    assert_eq!(log.matches("session/set_config_option").count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn failed_model_option_retry_names_set_config_option_and_fails_over() {
+    for code in [codes::METHOD_NOT_FOUND, codes::INVALID_PARAMS] {
+        let e = env("strict_priority");
+        let home = alias_harness(&e, "claude-haiku-5-5", &codes::METHOD_NOT_FOUND.to_string());
+        std::fs::write(home.join("mock-set-config-option-error"), code.to_string()).unwrap();
+        let err = e
+            .router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .await
+            .unwrap_err();
+        let pill_router_acp::AcpError::Unavailable(msg) = &err else {
+            panic!("{code}: {err:?}");
+        };
+        assert!(msg.contains("claude-haiku-5-5"), "{code}: {msg}");
+        if code == codes::METHOD_NOT_FOUND {
+            assert!(msg.contains("session/set_config_option"), "{msg}");
+        }
+        let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
+        assert_eq!(log.matches("session/set_model").count(), 1, "{code}: {log}");
+        assert_eq!(
+            log.matches("session/set_config_option").count(),
+            1,
+            "{code}: {log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_or_quota_set_model_errors_are_not_retried_by_option() {
+    for forced in [codes::INVALID_PARAMS.to_string(), "quota".to_string()] {
+        let e = env("strict_priority");
+        let home = alias_harness(&e, "claude-haiku-5-5", &forced);
+        let _ = e
+            .router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .await;
+        let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
+        assert!(log.contains("session/set_model"), "{forced}: {log}");
+        assert!(
+            !log.contains("session/set_config_option"),
+            "{forced}: {log}"
+        );
+        assert!(!home.join("mock-set-config-option").exists(), "{forced}");
+    }
+}
+
 #[tokio::test]
 async fn headless_mode_reads_config_options_returned_by_model_selection() {
     let e = env("strict_priority");

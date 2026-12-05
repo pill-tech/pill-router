@@ -105,8 +105,10 @@ pub enum ModelSelect {
     /// `session/set_config_option` on the model option that offers it.
     ConfigOption { config_id: String },
     /// `session/set_model`: no model option, or the model is not one of its
-    /// advertised values (aliases, unlisted model ids).
-    SetModel,
+    /// advertised values (aliases, unlisted model ids). `fallback_config_id`
+    /// is the advertised model option, tried once when the harness has no
+    /// `session/set_model` (some accept unlisted ids there).
+    SetModel { fallback_config_id: Option<String> },
 }
 
 /// Pick how to select `model` from a `session/new` result: through its
@@ -114,7 +116,9 @@ pub enum ModelSelect {
 /// value, else `session/set_model`.
 pub fn model_select(session_new: &Value, model: &str) -> ModelSelect {
     let Some(opt) = config_option(session_new, "model") else {
-        return ModelSelect::SetModel;
+        return ModelSelect::SetModel {
+            fallback_config_id: None,
+        };
     };
     if opt.get("currentValue").and_then(Value::as_str) == Some(model) {
         return ModelSelect::AlreadySet;
@@ -125,7 +129,9 @@ pub fn model_select(session_new: &Value, model: &str) -> ModelSelect {
                 config_id: config_id.to_string(),
             }
         }
-        _ => ModelSelect::SetModel,
+        config_id => ModelSelect::SetModel {
+            fallback_config_id: config_id.map(str::to_string),
+        },
     }
 }
 
@@ -1162,25 +1168,27 @@ impl AcpRouter {
                         Some(SESSION_NEW_TIMEOUT),
                     )
                 };
+                let set_option = |config_id: &str| {
+                    child.request(
+                        methods::SESSION_SET_CONFIG_OPTION,
+                        json!({"sessionId": child_sid, "configId": config_id, "value": hm}),
+                        Some(SESSION_NEW_TIMEOUT),
+                    )
+                };
+                // Later selections read the options as they stand after the
+                // model change.
+                let adopt_options = |created: &mut Value, v: &Value| {
+                    if let Some(opts) = v.get("configOptions").filter(|o| o.is_array()) {
+                        created["configOptions"] = opts.clone();
+                    }
+                };
                 let mut method = methods::SESSION_SET_MODEL;
                 let set = match model_select(&created, &hm) {
                     ModelSelect::AlreadySet => Ok(()),
                     ModelSelect::ConfigOption { config_id } => {
-                        let r = child
-                            .request(
-                                methods::SESSION_SET_CONFIG_OPTION,
-                                json!({"sessionId": child_sid, "configId": config_id, "value": hm}),
-                                Some(SESSION_NEW_TIMEOUT),
-                            )
-                            .await;
-                        match r {
+                        match set_option(&config_id).await {
                             Ok(v) => {
-                                // Later selections read the options as they
-                                // stand after the model change.
-                                if let Some(opts) = v.get("configOptions").filter(|o| o.is_array())
-                                {
-                                    created["configOptions"] = opts.clone();
-                                }
+                                adopt_options(&mut created, &v);
                                 Ok(())
                             }
                             // The harness refused the option call itself:
@@ -1198,7 +1206,27 @@ impl AcpRouter {
                             }
                         }
                     }
-                    ModelSelect::SetModel => set_model().await.map(drop),
+                    ModelSelect::SetModel { fallback_config_id } => match set_model().await {
+                        Ok(_) => Ok(()),
+                        // No `session/set_model` (e.g. claude-agent-acp): try
+                        // the advertised model option once with the same id.
+                        Err(e) if !e.is_quota() && e.code == codes::METHOD_NOT_FOUND => {
+                            match fallback_config_id {
+                                Some(config_id) => match set_option(&config_id).await {
+                                    Ok(v) => {
+                                        adopt_options(&mut created, &v);
+                                        Ok(())
+                                    }
+                                    Err(e) => {
+                                        method = methods::SESSION_SET_CONFIG_OPTION;
+                                        Err(e)
+                                    }
+                                },
+                                None => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    },
                 };
                 if let Err(mut e) = set {
                     if !e.is_quota() {
@@ -1884,8 +1912,14 @@ mod tests {
             }
         );
         assert_eq!(model_select(&v("m2"), "m2"), ModelSelect::AlreadySet);
-        // Not among the advertised values (an alias, an unlisted id).
-        assert_eq!(model_select(&v("m1"), "opus"), ModelSelect::SetModel);
+        // Not among the advertised values (an alias, an unlisted id): the
+        // option id is kept for the no-`session/set_model` fallback.
+        assert_eq!(
+            model_select(&v("m1"), "opus"),
+            ModelSelect::SetModel {
+                fallback_config_id: Some("model-pick".into())
+            }
+        );
         let by_id = json!({"sessionId": "s", "configOptions": [{"id": "model",
             "currentValue": "x", "options": [{"group": "g", "options": [{"value": "y"}]}]}]});
         assert_eq!(
@@ -1896,15 +1930,39 @@ mod tests {
         );
         let no_values =
             json!({"sessionId": "s", "configOptions": [{"id": "model", "currentValue": "x"}]});
-        assert_eq!(model_select(&no_values, "y"), ModelSelect::SetModel);
-        assert_eq!(model_select(&no_values, "x"), ModelSelect::AlreadySet);
         assert_eq!(
-            model_select(&json!({"sessionId": "s"}), "m2"),
-            ModelSelect::SetModel
+            model_select(&no_values, "y"),
+            ModelSelect::SetModel {
+                fallback_config_id: Some("model".into())
+            }
         );
+        assert_eq!(model_select(&no_values, "x"), ModelSelect::AlreadySet);
+        let none = ModelSelect::SetModel {
+            fallback_config_id: None,
+        };
+        assert_eq!(model_select(&json!({"sessionId": "s"}), "m2"), none);
         assert_eq!(
             model_select(&json!({"sessionId": "s", "configOptions": []}), "m2"),
-            ModelSelect::SetModel
+            none
+        );
+        // A model option without an id cannot be set by option.
+        let no_id = json!({"sessionId": "s", "configOptions": [{"category": "model",
+            "currentValue": "x", "options": [{"value": "x"}]}]});
+        assert_eq!(model_select(&no_id, "y"), none);
+    }
+
+    #[test]
+    fn unlisted_claude_model_keeps_the_option_for_fallback() {
+        // claude-agent-acp advertises short aliases but accepts full ids.
+        let created = json!({"sessionId": "s", "configOptions": [{"id": "model",
+            "category": "model", "currentValue": "default",
+            "options": [{"value": "default"}, {"value": "haiku"},
+                        {"value": "sonnet"}, {"value": "opus"}]}]});
+        assert_eq!(
+            model_select(&created, "claude-haiku-5-5"),
+            ModelSelect::SetModel {
+                fallback_config_id: Some("model".into())
+            }
         );
     }
 }
