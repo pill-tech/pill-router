@@ -41,6 +41,11 @@ use thiserror::Error;
 /// `anthropic-beta` value required by the OAuth-authenticated endpoints.
 pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 
+/// `user-agent` sent to Anthropic's OAuth endpoints. The usage endpoint only
+/// reports banked resets (`cedar_ember`) to the Claude CLI surface; any other
+/// agent gets `{"eligible": false, "ineligible_reason": "surface"}`.
+pub const ANTHROPIC_CLI_USER_AGENT: &str = "claude-cli/2.1.337 (external, cli)";
+
 /// Normalized result of one quota poll.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PollResult {

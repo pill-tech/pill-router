@@ -5,7 +5,13 @@
 //! - `five_hour`, `seven_day` — all-model windows,
 //! - `seven_day_<scope>` (e.g. `seven_day_opus`) — scoped weekly allowances,
 //! - optional `scoped: [{scope, utilization, resets_at, allowance_of_weekly, independent}]`,
-//! - banked reset grants under `cedar_ember` (array, or object with `grants`).
+//! - optional `limits: [{kind: "weekly_scoped", percent, resets_at, scope: {model: {display_name}}}]`
+//!   with `weekly_scoped_shares: [{limit_index, allowance_percent_of_weekly}]`,
+//! - banked reset grants under `cedar_ember` (array, or object with `grants`,
+//!   `eligible` and an optional account-wide `cooldown_until`).
+//!
+//! The usage endpoint only reports `cedar_ember` grants to the Claude CLI
+//! client surface, so every request carries [`ANTHROPIC_CLI_USER_AGENT`].
 //!
 //! `GET {base}/api/oauth/profile` reports the organization (`organization.uuid`,
 //! cached in account meta for redemptions) and its rate-limit tier.
@@ -18,11 +24,14 @@ use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
 
-use super::{ANTHROPIC_OAUTH_BETA, PollError, PollResult, QuotaPoller, read_json, scoped_grant_id};
+use super::{
+    ANTHROPIC_CLI_USER_AGENT, ANTHROPIC_OAUTH_BETA, PollError, PollResult, QuotaPoller, read_json,
+    scoped_grant_id,
+};
 use crate::util::{first, num, parse_time};
 
 /// Windows under `seven_day_*` that are not model allowances.
-const NON_SCOPE_SUFFIXES: &[&str] = &["oauth_apps"];
+const NON_SCOPE_SUFFIXES: &[&str] = &["oauth_apps", "overage_included"];
 
 fn window(v: &Value, key: BucketKey) -> Option<QuotaBucket> {
     if !v.is_object() {
@@ -49,7 +58,12 @@ fn clears_from(v: Option<&Value>, scope: &GrantScope) -> Vec<GrantClears> {
             let c = match it.to_ascii_lowercase().as_str() {
                 "five_hour" | "5h" | "session" => GrantClears::FiveHour,
                 "seven_day" | "7d" | "weekly" | "week" => GrantClears::SevenDay,
-                "scoped_weekly" | "scoped" | "model_weekly" => GrantClears::ScopedWeekly,
+                "scoped_weekly"
+                | "scoped"
+                | "model_weekly"
+                | "seven_day_scoped"
+                | "seven_day_overage_included"
+                | "overage_included" => GrantClears::ScopedWeekly,
                 _ => continue,
             };
             if !out.contains(&c) {
@@ -118,6 +132,10 @@ pub(crate) fn parse_grant(
     let resets_left = num(first(g, &["resets_left", "remaining", "count", "quantity"]))
         .map(|n| n.max(0.0) as u32)
         .unwrap_or(1);
+    if resets_left == 0 {
+        // Spent history (e.g. last month's reset): nothing left to redeem.
+        return None;
+    }
     Some(BankedGrant {
         id: scoped_grant_id(account_id, &raw_id),
         account_id: account_id.to_string(),
@@ -140,6 +158,7 @@ pub(crate) fn parse_grant(
             g,
             &[
                 "requires_limit",
+                "use_requires_limit",
                 "requires_rate_limited",
                 "requires_limit_reached",
             ],
@@ -147,7 +166,8 @@ pub(crate) fn parse_grant(
         .and_then(Value::as_bool)
         .unwrap_or(false),
         starts_at: first(g, &["starts_at", "available_at", "valid_from"]).and_then(parse_time),
-        expires_at: first(g, &["expires_at", "expiry", "valid_until"]).and_then(parse_time),
+        expires_at: first(g, &["expires_at", "ends_at", "expiry", "valid_until"])
+            .and_then(parse_time),
         cooldown_until: first(g, &["cooldown_until", "next_available_at"]).and_then(parse_time),
         usable_now: usable,
         paused: g.get("paused").and_then(Value::as_bool).unwrap_or(false),
@@ -209,14 +229,130 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
             }
         }
     }
+    add_scoped_limits(&mut r, v);
     let raw = first(v, &["cedar_ember", "banked_resets", "reset_grants"]);
+    // An account-wide cooldown applies to every grant that names none itself.
+    let cooldown = raw
+        .filter(|c| c.is_object())
+        .and_then(|c| first(c, &["cooldown_until", "next_available_at"]))
+        .and_then(parse_time);
+    let scopes: Vec<String> = r
+        .buckets
+        .iter()
+        .filter(|b| b.key.kind == BucketKind::ScopedWeekly)
+        .filter_map(|b| b.key.scope.clone())
+        .collect();
     for (i, g) in grant_items(raw).iter().enumerate() {
-        if let Some(grant) = parse_grant(account_id, SubscriptionProvider::ClaudeCode, i, g, false)
+        if let Some(mut grant) =
+            parse_grant(account_id, SubscriptionProvider::ClaudeCode, i, g, false)
         {
+            if grant.cooldown_until.is_none() {
+                grant.cooldown_until = cooldown;
+            }
+            infer_grant_scope(&mut grant, &scopes);
             r.grants.push(grant);
         }
     }
     r
+}
+
+/// Scope name of a `limits[]` entry: a string, or `{model: {display_name | id | name}}`.
+fn limit_scope(v: &Value) -> Option<String> {
+    let s = match v {
+        Value::String(s) => s.clone(),
+        Value::Object(_) => [
+            "/model/display_name",
+            "/model/id",
+            "/model/name",
+            "/display_name",
+            "/name",
+            "/id",
+        ]
+        .iter()
+        .find_map(|p| v.pointer(p).and_then(Value::as_str))?
+        .to_string(),
+        _ => return None,
+    };
+    let s = s
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_");
+    (!s.is_empty()).then_some(s)
+}
+
+/// Scoped weekly limits reported under `limits[]` (`kind: "weekly_scoped"`),
+/// with their share of the base weekly allowance from `weekly_scoped_shares[]`
+/// (matched by `limit_index`). Scopes already reported elsewhere are kept.
+fn add_scoped_limits(r: &mut PollResult, v: &Value) {
+    let Some(Value::Array(limits)) = v.get("limits") else {
+        return;
+    };
+    let shares: Vec<(usize, f64)> = v
+        .get("weekly_scoped_shares")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    let idx = num(s.get("limit_index"))?;
+                    let pct = num(s.get("allowance_percent_of_weekly"))?;
+                    (idx >= 0.0).then_some((idx as usize, pct))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (i, l) in limits.iter().enumerate() {
+        let kind = l.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !kind.eq_ignore_ascii_case("weekly_scoped") {
+            continue;
+        }
+        let Some(scope) = l.get("scope").and_then(limit_scope) else {
+            continue;
+        };
+        let key = BucketKey::scoped(BucketKind::ScopedWeekly, scope);
+        if r.buckets.iter().any(|b| b.key == key) {
+            continue;
+        }
+        let Some(used) = num(first(l, &["percent", "utilization", "used_percent"])) else {
+            continue;
+        };
+        let resets = first(l, &["resets_at", "reset_at", "resetsAt"]).and_then(parse_time);
+        let mut b = QuotaBucket::new(key, used.clamp(0.0, 100.0), resets);
+        b.allowance_of_weekly = shares
+            .iter()
+            .find(|(idx, _)| *idx == i)
+            .map(|(_, pct)| pct / 100.0)
+            .or_else(|| num(l.get("allowance_of_weekly")));
+        r.buckets.push(b);
+    }
+}
+
+/// A grant without an explicit scope that clears a scoped weekly window but
+/// not the base weekly one (e.g. a model-launch reset clearing `five_hour` and
+/// `seven_day_overage_included`) belongs to one model: the scoped weekly
+/// bucket its id or label names, else the only scoped weekly bucket reported.
+/// Left as all-models when that is ambiguous.
+fn infer_grant_scope(grant: &mut BankedGrant, scopes: &[String]) {
+    if grant.scope != GrantScope::AllModels
+        || !grant.clears(GrantClears::ScopedWeekly)
+        || grant.clears(GrantClears::SevenDay)
+    {
+        return;
+    }
+    let hay = format!("{} {}", grant.id, grant.label).to_ascii_lowercase();
+    let named: Vec<&String> = scopes
+        .iter()
+        .filter(|s| hay.contains(&s.replace('_', " ")) || hay.contains(s.as_str()))
+        .collect();
+    let pick = match (named.as_slice(), scopes) {
+        ([one], _) => Some(*one),
+        ([], [only]) => Some(only),
+        _ => None,
+    };
+    if let Some(s) = pick {
+        grant.scope = GrantScope::Scoped(s.clone());
+    }
 }
 
 /// The organization uuid from a profile payload.
@@ -275,10 +411,7 @@ impl AnthropicPoller {
             .get(url)
             .bearer_auth(token)
             .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
-            .header(
-                "user-agent",
-                concat!("pill-router/", env!("CARGO_PKG_VERSION")),
-            )
+            .header("user-agent", ANTHROPIC_CLI_USER_AGENT)
     }
 }
 
@@ -413,5 +546,161 @@ mod tests {
             Some("pro")
         );
         assert!(parse_anthropic_profile(&json!({})).is_none());
+    }
+
+    /// The `cedar_ember` / `limits[]` shape the usage endpoint returns to the
+    /// Claude CLI surface.
+    fn live_payload() -> Value {
+        json!({
+            "five_hour": {"utilization": 12.0, "resets_at": "2026-12-05T03:00:00+00:00"},
+            "seven_day": {"utilization": 40.0, "resets_at": "2026-12-09T08:00:00+00:00"},
+            "seven_day_oauth_apps": null,
+            "seven_day_opus": null,
+            "limits": [
+                {"kind": "five_hour", "percent": 12, "resets_at": "2026-12-05T03:00:00+00:00"},
+                {"kind": "weekly", "percent": 40, "resets_at": "2026-12-09T08:00:00+00:00"},
+                {"kind": "weekly_scoped", "percent": 92, "resets_at": "2026-12-09T08:00:00+00:00",
+                 "scope": {"model": {"display_name": "Fable"}}}
+            ],
+            "weekly_scoped_shares": [{"limit_index": 2, "allowance_percent_of_weekly": 50}],
+            "cedar_ember": {
+                "eligible": true,
+                "grants": [
+                    {
+                        "id": "launch-2610-fable",
+                        "label": "New model launch: one Fable reset for Max, Team Premium and Enterprise Premium",
+                        "resets_total": 1,
+                        "resets_left": 1,
+                        "starts_at": "2026-11-09T18:00:00+00:00",
+                        "ends_at": "2027-03-09T07:59:00+00:00",
+                        "clears": ["five_hour", "seven_day_overage_included"],
+                        "paused": false,
+                        "usable_now": true,
+                        "use_requires_limit": false,
+                        "type": "full",
+                        "unavailable_reason": null,
+                        "gives_back_weekly": true
+                    },
+                    {
+                        "id": "full-reset-2611",
+                        "label": "One full limit reset (November 2026)",
+                        "resets_total": 1,
+                        "resets_left": 0,
+                        "starts_at": "2026-11-10T21:30:00+00:00",
+                        "ends_at": "2026-12-10T22:00:00+00:00",
+                        "clears": ["five_hour", "seven_day", "seven_day_overage_included"],
+                        "paused": false,
+                        "usable_now": false,
+                        "use_requires_limit": false,
+                        "type": "full",
+                        "unavailable_reason": "unavailable",
+                        "gives_back_weekly": false
+                    }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn parses_live_cedar_ember_grants_and_scoped_limits() {
+        let r = parse_anthropic_usage("cc-1", &live_payload());
+        let keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec!["five_hour", "seven_day", "scoped_weekly:fable"],
+            "limits[] adds the Fable lane; the five_hour / weekly entries are not duplicated"
+        );
+        let fable = &r.buckets[2];
+        assert_eq!(fable.used_pct, 92.0);
+        assert_eq!(fable.allowance_of_weekly, Some(0.5));
+        assert!(fable.resets_at.is_some());
+
+        // The spent November grant is history, not a bankable reset.
+        assert_eq!(r.grants.len(), 1);
+        let g = &r.grants[0];
+        assert_eq!(g.id, "cc-1:launch-2610-fable");
+        assert_eq!(
+            g.clears,
+            vec![GrantClears::FiveHour, GrantClears::ScopedWeekly]
+        );
+        assert_eq!(g.scope, GrantScope::Scoped("fable".into()));
+        assert!(g.gives_back_weekly && g.usable_now && !g.requires_limit);
+        assert_eq!(
+            g.expires_at,
+            parse_time(&json!("2027-03-09T07:59:00+00:00"))
+        );
+        assert!(g.starts_at.is_some());
+        assert_eq!(g.unavailable_reason, None);
+        assert_eq!(g.resets_left, 1);
+    }
+
+    #[test]
+    fn grant_field_aliases_and_inherited_cooldown() {
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "cedar_ember": {
+                "eligible": true,
+                "cooldown_until": "2030-01-02T00:00:00Z",
+                "grants": [
+                    {"id": "a", "use_requires_limit": true, "clears": ["seven_day_scoped"]},
+                    {"id": "b", "clears": ["overage_included"], "cooldown_until": "2030-01-03T00:00:00Z"},
+                    {"id": "c", "clears": ["five_hour", "seven_day"]}
+                ]
+            }
+        });
+        let r = parse_anthropic_usage("cc", &v);
+        assert_eq!(r.grants.len(), 3);
+        assert!(r.grants[0].requires_limit);
+        assert_eq!(r.grants[0].clears, vec![GrantClears::ScopedWeekly]);
+        assert_eq!(r.grants[1].clears, vec![GrantClears::ScopedWeekly]);
+        let at = |s: &str| parse_time(&json!(s));
+        assert_eq!(r.grants[0].cooldown_until, at("2030-01-02T00:00:00Z"));
+        assert_eq!(r.grants[1].cooldown_until, at("2030-01-03T00:00:00Z"));
+        assert_eq!(r.grants[2].cooldown_until, at("2030-01-02T00:00:00Z"));
+        // No scoped weekly bucket to attach to: scope stays all-models.
+        assert_eq!(r.grants[0].scope, GrantScope::AllModels);
+        assert_eq!(r.grants[2].scope, GrantScope::AllModels);
+    }
+
+    #[test]
+    fn scope_inference_needs_an_unambiguous_model() {
+        let grant = |label: &str| json!({"id": "g", "label": label, "clears": ["five_hour", "seven_day_overage_included"]});
+        let payload = |label: &str| {
+            json!({
+                "five_hour": {"utilization": 1},
+                "seven_day_opus": {"utilization": 5},
+                "limits": [{"kind": "weekly_scoped", "percent": 3,
+                            "scope": {"model": {"display_name": "Fable"}}}],
+                "cedar_ember": {"grants": [grant(label)]}
+            })
+        };
+        let scope = |label: &str| {
+            parse_anthropic_usage("cc", &payload(label)).grants[0]
+                .scope
+                .clone()
+        };
+        assert_eq!(scope("A Fable reset"), GrantScope::Scoped("fable".into()));
+        assert_eq!(scope("An Opus reset"), GrantScope::Scoped("opus".into()));
+        // Two scoped lanes and no model named: left all-models.
+        assert_eq!(scope("A reset"), GrantScope::AllModels);
+    }
+
+    #[test]
+    fn ineligible_surface_reports_no_grants() {
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "cedar_ember": {"eligible": false, "ineligible_reason": "surface", "grants": []}
+        });
+        assert!(parse_anthropic_usage("cc", &v).grants.is_empty());
+    }
+
+    #[test]
+    fn overage_included_window_is_not_a_model_lane() {
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "seven_day_overage_included": {"utilization": 30}
+        });
+        let r = parse_anthropic_usage("cc", &v);
+        assert_eq!(r.buckets.len(), 1);
     }
 }

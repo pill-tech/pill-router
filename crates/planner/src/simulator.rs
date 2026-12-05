@@ -219,11 +219,22 @@ pub fn clear_targets(acct: &SimAccount, grant: &BankedGrant) -> Vec<(usize, Wind
                 .as_deref()
                 .is_some_and(|ls| ls.eq_ignore_ascii_case(s)),
         };
+        let scoped_grant = matches!(grant.scope, GrantScope::Scoped(_));
         if !matches_scope {
+            // A model-scoped grant that clears the 5h window clears the one
+            // shared (unscoped) 5h window, never another lane's weekly one.
+            // Antigravity families each have their own 5h window instead.
+            if scoped_grant
+                && !ag
+                && lane.scope.is_none()
+                && lane.five.is_some()
+                && grant.clears(GrantClears::FiveHour)
+            {
+                out.push((i, WindowSel::Five));
+            }
             continue;
         }
         let primary = lane.scope.is_none() || ag;
-        let scoped_grant = matches!(grant.scope, GrantScope::Scoped(_));
         if lane.five.is_some() && grant.clears(GrantClears::FiveHour) && (primary || scoped_grant) {
             out.push((i, WindowSel::Five));
         }
@@ -1035,5 +1046,56 @@ pub(crate) mod tests {
         g.id = "s2".into();
         let (ok, ..) = apply_redemption(&mut acct, &g, t0(), true);
         assert!(!ok);
+    }
+
+    #[test]
+    fn scoped_launch_grant_clears_shared_five_hour_and_only_its_model_week() {
+        let p = SubscriptionProvider::ClaudeCode;
+        let mut acct = account("a", p, 100.0, 50.0, 100);
+        let win = |used: f64, period_hours: i64| Window {
+            cap_usd: 30.0,
+            used_usd: used,
+            resets_at: t0() + Duration::hours(4),
+            period_hours,
+            eligible: true,
+        };
+        acct.lanes[0].five = Some(win(10.0, 5));
+        for scope in ["opus", "fable"] {
+            acct.lanes.push(Lane {
+                scope: Some(scope.into()),
+                five: None,
+                week: Some(win(20.0, 168)),
+                draws_base: true,
+            });
+        }
+        let g = BankedGrant {
+            id: "a:launch-2610-fable".into(),
+            account_id: "a".into(),
+            provider: p,
+            label: "New model launch: one Fable reset".into(),
+            scope: GrantScope::Scoped("fable".into()),
+            clears: vec![GrantClears::FiveHour, GrantClears::ScopedWeekly],
+            gives_back_weekly: true,
+            restarts_week: false,
+            requires_limit: false,
+            starts_at: None,
+            expires_at: None,
+            cooldown_until: None,
+            usable_now: true,
+            paused: false,
+            unavailable_reason: None,
+            resets_left: 1,
+        };
+        assert_eq!(
+            clear_targets(&acct, &g),
+            vec![(0, WindowSel::Five), (2, WindowSel::Week)]
+        );
+        // 5h (10) + fable week (20) + fable share handed back to the base week (20).
+        assert_eq!(recoverable(&acct, &g).0, 50.0);
+
+        // Antigravity families keep their own 5h windows: no shared lane.
+        let mut ag = acct.clone();
+        ag.provider = SubscriptionProvider::Antigravity;
+        assert!(!clear_targets(&ag, &g).contains(&(0, WindowSel::Five)));
     }
 }

@@ -47,6 +47,7 @@ async fn mock(seen: Arc<Seen>) -> String {
             get(|State(s): State<Arc<Seen>>, h: HeaderMap| async move {
                 let auth = header(&h, "authorization");
                 s.headers.lock().push(("anthropic-beta".into(), header(&h, "anthropic-beta")));
+                s.headers.lock().push(("usage-user-agent".into(), header(&h, "user-agent")));
                 if auth == "Bearer expired" || auth == "Bearer stale" {
                     return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "token expired"}})));
                 }
@@ -66,8 +67,9 @@ async fn mock(seen: Arc<Seen>) -> String {
         )
         .route(
             "/api/oauth/profile",
-            get(|State(s): State<Arc<Seen>>| async move {
+            get(|State(s): State<Arc<Seen>>, h: HeaderMap| async move {
                 s.profile_gets.fetch_add(1, Ordering::SeqCst);
+                s.headers.lock().push(("profile-user-agent".into(), header(&h, "user-agent")));
                 Json(json!({"organization": {"uuid": "org-uuid-1", "rate_limit_tier": "claude_pro"}}))
             }),
         )
@@ -97,7 +99,12 @@ async fn mock(seen: Arc<Seen>) -> String {
 
 fn record(s: &Seen, h: &HeaderMap, body: &Value) -> String {
     s.redeem_posts.fetch_add(1, Ordering::SeqCst);
-    for k in ["idempotency-key", "chatgpt-account-id", "authorization"] {
+    for k in [
+        "idempotency-key",
+        "chatgpt-account-id",
+        "authorization",
+        "user-agent",
+    ] {
         s.headers.lock().push((k.into(), header(h, k)));
     }
     s.bodies.lock().push(body.clone());
@@ -233,6 +240,16 @@ async fn anthropic_poller_parses_and_handles_401() {
             .any(|(k, v)| k == "anthropic-beta" && v == "oauth-2025-04-20")
     );
     assert_eq!(r.org_ref.as_deref(), Some("org-uuid-1"));
+    // Banked resets are only reported to the Claude CLI surface.
+    for k in ["usage-user-agent", "profile-user-agent"] {
+        assert!(
+            seen.headers
+                .lock()
+                .iter()
+                .any(|(h, v)| h == k && v == pill_router_acp::pollers::ANTHROPIC_CLI_USER_AGENT),
+            "{k}"
+        );
+    }
     let r = p.poll(&a, Some(&cred("expired"))).await.unwrap();
     assert!(r.needs_signin && r.unauthorized && r.buckets.is_empty());
     // A payload without quota windows is an error, never "0 buckets, all clear".
@@ -373,6 +390,18 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
     );
     ar.redeem(&a1, &g("ce_9"), "rdm_a1:ce_9_1").await;
     assert_eq!(seen.profile_gets.load(Ordering::SeqCst), 1);
+    {
+        let ua = pill_router_acp::pollers::ANTHROPIC_CLI_USER_AGENT;
+        let h = seen.headers.lock();
+        assert!(h.iter().any(|(k, v)| k == "profile-user-agent" && v == ua));
+        let redeem_uas: Vec<&String> = h
+            .iter()
+            .filter(|(k, _)| k == "user-agent")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(redeem_uas.len(), 2);
+        assert!(redeem_uas.iter().all(|v| *v == ua));
+    }
 
     assert!(matches!(
         ar.redeem(&a1, &g("limited"), "r2").await,
