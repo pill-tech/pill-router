@@ -1,0 +1,841 @@
+//! `POST /v1/grants/antigravity` and its `/feedback` route, end to end
+//! through the real router, against a local mock Google token endpoint.
+
+mod common;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::post;
+use chrono::{DateTime, Duration, Utc};
+use common::{Resp, json_req, send};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use pill_router::app::{Services, bootstrap, build_router};
+use pill_router_acp::credentials::load_vault_credential;
+use pill_router_acp::harness::ANTIGRAVITY_TOKEN_FILE;
+use pill_router_acp::{account_home, store_vault_credential};
+use pill_router_core::config::ApiAuthMode;
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::routing::account_key;
+use pill_router_core::storage::NewApiKey;
+use pill_router_core::{
+    ConfigStore, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider, system_clock,
+};
+
+const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+const MODEL: &str = "ag/gemini-4-neon-high";
+const CLIENT_SECRET: &str = "cfg-client-secret-must-not-leak";
+const FILE_CLIENT_SECRET: &str = "file-client-secret-must-not-leak";
+const GRANT: &str = "/v1/grants/antigravity";
+const FEEDBACK: &str = "/v1/grants/antigravity/feedback";
+
+fn refresh_of(id: &str) -> String {
+    format!("refresh-secret-{id}-0123456789")
+}
+
+/// The access token the mock issues for `refresh` (never contains it).
+fn fresh_from_refresh(refresh: &str) -> String {
+    let id = refresh
+        .strip_prefix("refresh-secret-")
+        .and_then(|r| r.strip_suffix("-0123456789"))
+        .unwrap_or("unknown");
+    format!("fresh-access-{id}")
+}
+
+fn fresh_of(id: &str) -> String {
+    fresh_from_refresh(&refresh_of(id))
+}
+
+fn access_of(id: &str) -> String {
+    format!("access-{id}-valid")
+}
+
+/// Token endpoint mock: answers by refresh token (default: a fresh token),
+/// recording the refresh token of every request.
+#[derive(Clone, Default)]
+struct TokenMock {
+    posts: Arc<Mutex<Vec<String>>>,
+    replies: Arc<Mutex<HashMap<String, (u16, Value)>>>,
+}
+
+impl TokenMock {
+    fn reply(&self, refresh: &str, status: u16, body: Value) {
+        self.replies
+            .lock()
+            .insert(refresh.to_string(), (status, body));
+    }
+    fn posts(&self) -> Vec<String> {
+        self.posts.lock().clone()
+    }
+}
+
+fn form_field(body: &str, key: &str) -> Option<String> {
+    body.split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.to_string())
+}
+
+async fn token_mock() -> (String, TokenMock) {
+    let mock = TokenMock::default();
+    let app = axum::Router::new()
+        .route(
+            "/token",
+            post(|State(m): State<TokenMock>, body: String| async move {
+                let refresh = form_field(&body, "refresh_token").unwrap_or_default();
+                m.posts.lock().push(refresh.clone());
+                let (status, v) = m.replies.lock().get(&refresh).cloned().unwrap_or_else(|| {
+                    (
+                        200,
+                        json!({
+                            "access_token": fresh_from_refresh(&refresh),
+                            "expires_in": 3599,
+                            "token_type": "Bearer"
+                        }),
+                    )
+                });
+                (StatusCode::from_u16(status).unwrap(), axum::Json(v))
+            }),
+        )
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), mock)
+}
+
+struct H {
+    s: Services,
+    app: axum::Router,
+    mock: TokenMock,
+    base: String,
+    _dir: tempfile::TempDir,
+}
+
+/// Router with Antigravity accounts `ag_ids` (priority in list order), one
+/// Claude Code account `cc-1`, and an `ag/gemini-4-neon-high` route.
+async fn harness(ag_ids: &[&str]) -> H {
+    let (base, mock) = token_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut accounts = String::new();
+    for (i, id) in ag_ids.iter().enumerate() {
+        let tier = if i == 0 {
+            "plan_tier = \"ultra\"\nlabel = \"Alpha\"\n"
+        } else {
+            ""
+        };
+        accounts.push_str(&format!(
+            "[[accounts]]\nid = \"{id}\"\nprovider = \"antigravity\"\npriority = {i}\n{tier}\n"
+        ));
+    }
+    let text = format!(
+        r#"
+[server]
+data_dir = {data:?}
+
+[pollers]
+enabled = false
+anthropic_base_url = "http://127.0.0.1:9"
+openai_base_url = "http://127.0.0.1:9"
+antigravity_quota_base_url = "http://127.0.0.1:9"
+
+[signin.antigravity]
+token_url = "{base}/token"
+client_id = "cfg-client"
+client_secret = "{secret}"
+
+{accounts}
+[[accounts]]
+id = "cc-1"
+provider = "claude_code"
+
+[[models]]
+model = "{MODEL}"
+[[models.tiers]]
+target = {{ kind = "subscription_pool", provider = "antigravity" }}
+"#,
+        data = dir.path().join("data").display().to_string(),
+        secret = CLIENT_SECRET,
+    );
+    let path = dir.path().join("pill-router.toml");
+    std::fs::write(&path, &text).unwrap();
+    let cfg = RouterConfig::load(&path).unwrap();
+    let store = ConfigStore::new(cfg, Some(path)).unwrap();
+    let s = bootstrap(store, system_clock(), Some(MasterKey::generate())).unwrap();
+    let app = build_router(&s);
+    H {
+        s,
+        app,
+        mock,
+        base,
+        _dir: dir,
+    }
+}
+
+impl H {
+    fn home(&self, id: &str) -> PathBuf {
+        account_home(self.s.harness.data_dir(), AG, id)
+    }
+
+    /// Store `id`'s credential in the vault (access token expiring at `exp`).
+    fn store(&self, id: &str, access: &str, exp: Option<DateTime<Utc>>) {
+        let cred = OAuthCredential {
+            access_token: access.into(),
+            refresh_token: Some(refresh_of(id).into()),
+            expires_at: exp,
+            ..Default::default()
+        };
+        store_vault_credential(&self.s.db, &self.s.vault, id, &cred).unwrap();
+    }
+
+    fn store_valid(&self, id: &str) {
+        self.store(id, &access_of(id), Some(Utc::now() + Duration::hours(1)));
+    }
+
+    /// The home `acp_token.json` the harness would have, naming its issuing
+    /// client (with a secret), its scopes and a project.
+    fn write_token_file(&self, id: &str, access: &str, exp: DateTime<Utc>) {
+        let path = self.home(id).join(ANTIGRAVITY_TOKEN_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = json!({
+            "type": "authorized_user",
+            "token": access,
+            "access_token": access,
+            "refresh_token": refresh_of(id),
+            "token_uri": format!("{}/token", self.base),
+            "client_id": "file-client",
+            "client_secret": FILE_CLIENT_SECRET,
+            "scopes": ["https://www.googleapis.com/auth/cloud-platform", "openid"],
+            "project_id": "proj-123",
+            "expiry": exp.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
+    }
+
+    async fn grant(&self, body: Value) -> Resp {
+        send(&self.app, json_req("POST", GRANT, body, &[])).await
+    }
+
+    async fn feedback(&self, body: Value) -> Resp {
+        send(&self.app, json_req("POST", FEEDBACK, body, &[])).await
+    }
+
+    fn bound(&self, model: &str, session: &str) -> Option<String> {
+        self.s
+            .pool
+            .affinity()
+            .peek(model, session, Utc::now(), Duration::hours(1))
+    }
+}
+
+/// No secret (refresh token, either client secret) anywhere in `r`.
+fn assert_no_secrets(r: &Resp, ids: &[&str]) {
+    for id in ids {
+        assert!(
+            !r.text.contains(&refresh_of(id)),
+            "refresh token leaked: {}",
+            r.text
+        );
+    }
+    for s in [
+        CLIENT_SECRET,
+        FILE_CLIENT_SECRET,
+        "refresh_token",
+        "client_secret",
+    ] {
+        assert!(!r.text.contains(s), "`{s}` leaked: {}", r.text);
+    }
+}
+
+#[tokio::test]
+async fn grants_a_fresh_token_with_metadata_and_no_secrets() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    let exp = Utc::now() + Duration::hours(1);
+    h.store("ag-a", &access_of("ag-a"), Some(exp));
+    h.write_token_file("ag-a", &access_of("ag-a"), exp);
+    h.store_valid("ag-b");
+
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.headers["cache-control"], "no-store");
+    let b = &r.body;
+    assert_eq!(b["account_id"], "ag-a");
+    assert_eq!(b["account_label"], "Alpha");
+    assert_eq!(b["plan_tier"], "ultra");
+    assert_eq!(b["access_token"], access_of("ag-a"));
+    assert_eq!(b["token_type"], "Bearer");
+    assert_eq!(b["token_uri"], format!("{}/token", h.base));
+    assert_eq!(
+        b["scopes"],
+        json!(["https://www.googleapis.com/auth/cloud-platform", "openid"])
+    );
+    assert_eq!(b["project_id"], "proj-123");
+    let ms = b["expires_at_ms"].as_i64().unwrap();
+    assert!((ms - exp.timestamp_millis()).abs() < 1000, "{ms} vs {exp}");
+    let at = DateTime::parse_from_rfc3339(b["expires_at"].as_str().unwrap()).unwrap();
+    assert_eq!(at.timestamp(), ms / 1000);
+    assert!(b["expires_at"].as_str().unwrap().ends_with('Z'));
+    assert_no_secrets(&r, &["ag-a", "ag-b"]);
+    // A valid token is handed out as is: no token endpoint call.
+    assert!(h.mock.posts().is_empty());
+
+    // A token file without scopes or project: those are omitted, label = id.
+    let r = h.grant(json!({"exclude_accounts": ["ag-a"]})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert_eq!(r.body["account_label"], "ag-b");
+    // Reconciliation writes the home token file naming the configured client.
+    assert_eq!(r.body["token_uri"], format!("{}/token", h.base));
+    for k in ["plan_tier", "scopes", "project_id"] {
+        assert!(r.body.get(k).is_none(), "{k}: {}", r.text);
+    }
+    assert_no_secrets(&r, &["ag-a", "ag-b"]);
+}
+
+#[tokio::test]
+async fn expiring_token_is_renewed_and_persisted() {
+    let h = harness(&["ag-a"]).await;
+    // Inside the 5-minute refresh skew.
+    h.store(
+        "ag-a",
+        "old-access",
+        Some(Utc::now() + Duration::seconds(60)),
+    );
+
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let fresh = fresh_of("ag-a");
+    assert_eq!(r.body["access_token"], fresh);
+    let ms = r.body["expires_at_ms"].as_i64().unwrap();
+    let want = (Utc::now() + Duration::seconds(3599)).timestamp_millis();
+    assert!((ms - want).abs() < 10_000, "{ms} vs {want}");
+    assert_eq!(h.mock.posts(), vec![refresh_of("ag-a")]);
+    assert_no_secrets(&r, &["ag-a"]);
+
+    // Persisted to the vault and the account home.
+    let v = load_vault_credential(&h.s.db, &h.s.vault, AG, "ag-a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.access_token.expose(), fresh);
+    let file = std::fs::read_to_string(h.home("ag-a").join(ANTIGRAVITY_TOKEN_FILE)).unwrap();
+    assert!(file.contains(&fresh));
+
+    // The renewed token is now handed out without another renewal.
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.body["access_token"], fresh);
+    assert_eq!(h.mock.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn token_without_expiry_is_renewed_once() {
+    let h = harness(&["ag-a"]).await;
+    h.store("ag-a", "no-expiry-access", None);
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["access_token"], fresh_of("ag-a"));
+    assert!(r.body["expires_at_ms"].as_i64().is_some());
+    assert_eq!(h.mock.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn needs_signin_fails_over_and_stays_locked() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store("ag-a", "old-a", Some(Utc::now() - Duration::minutes(5)));
+    h.store_valid("ag-b");
+    h.mock.reply(
+        &refresh_of("ag-a"),
+        401,
+        json!({"error": "invalid_grant", "error_description": "Token has been expired or revoked."}),
+    );
+
+    let r = h.grant(json!({"model": MODEL, "session": "thr-1"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert_eq!(h.bound(MODEL, "thr-1").as_deref(), Some("acct:ag-b"));
+    let lock =
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .expect("ag-a locked");
+    assert_eq!(lock.kind, pill_router_core::routing::LockKind::Hard);
+    assert_eq!(
+        h.s.db.get_account("ag-a").unwrap().unwrap().status,
+        "needs_signin"
+    );
+
+    // The next grant (no model: fallback scan) skips ag-a without spending
+    // its refresh token again.
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert_eq!(h.mock.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn exclude_accounts_and_rate_limited_feedback_rotate() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+
+    for body in [json!({}), json!({"model": MODEL})] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(r.body["account_id"], "ag-a", "{body}");
+        let mut ex = body.clone();
+        ex["exclude_accounts"] = json!(["ag-a"]);
+        let r = h.grant(ex).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["account_id"], "ag-b", "{body}");
+    }
+
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "rate_limited", "retry_after_secs": 300, "reason": "quota exhausted"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": true})
+    );
+    let lock =
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .unwrap();
+    let left = (lock.until - Utc::now()).num_seconds();
+    assert!((290..=300).contains(&left), "{left}");
+
+    for body in [json!({}), json!({"model": MODEL})] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(r.body["account_id"], "ag-b", "{body}");
+    }
+}
+
+#[tokio::test]
+async fn session_affinity_holds_then_rotates_after_rate_limit() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+
+    // Fallback (no model): affinity namespace `antigravity`.
+    let r = h.grant(json!({"session": "thr-1"})).await;
+    assert_eq!(r.body["account_id"], "ag-a");
+    assert_eq!(
+        h.bound("antigravity", "thr-1").as_deref(),
+        Some("acct:ag-a")
+    );
+    // ag-b now has more room, but the session sticks to healthy ag-a.
+    let mut q = AccountQuota::new("ag-a", AG, Utc::now());
+    q.buckets.push(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+        50.0,
+        Some(Utc::now() + Duration::hours(3)),
+    ));
+    h.s.pool.quotas().upsert(q);
+    let r = h.grant(json!({"session": "thr-1"})).await;
+    assert_eq!(r.body["account_id"], "ag-a");
+    // A new session goes to the account with the most remaining quota.
+    let r = h.grant(json!({"session": "thr-2"})).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "rate_limited", "session": "thr-1"}))
+        .await;
+    assert_eq!(r.body["locked"], true);
+    assert_eq!(h.bound("antigravity", "thr-1"), None, "unbound");
+    let r = h.grant(json!({"session": "thr-1"})).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert_eq!(
+        h.bound("antigravity", "thr-1").as_deref(),
+        Some("acct:ag-b")
+    );
+
+    // Routed model: affinity namespace is the canonical route model.
+    let r = h.grant(json!({"model": MODEL, "session": "thr-9"})).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+    let r = h.grant(json!({"model": MODEL, "session": "thr-9"})).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert_eq!(h.bound(MODEL, "thr-9").as_deref(), Some("acct:ag-b"));
+    // Feedback for another session's binding leaves this one alone.
+    h.feedback(json!({"account_id": "ag-b", "outcome": "ok", "model": MODEL, "session": "thr-9"}))
+        .await;
+    assert_eq!(h.bound(MODEL, "thr-9").as_deref(), Some("acct:ag-b"));
+    h.s.pool.locks().clear(&account_key("ag-a"));
+    let r = h
+        .feedback(json!({"account_id": "ag-b", "outcome": "rate_limited", "model": MODEL, "session": "thr-9", "retry_after_secs": 30}))
+        .await;
+    assert_eq!(r.body["locked"], true);
+    assert_eq!(h.bound(MODEL, "thr-9"), None);
+    let r = h.grant(json!({"model": MODEL, "session": "thr-9"})).await;
+    assert_eq!(r.body["account_id"], "ag-a");
+    assert_eq!(h.bound(MODEL, "thr-9").as_deref(), Some("acct:ag-a"));
+}
+
+#[tokio::test]
+async fn admission_gates() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+
+    // Non-object / malformed bodies.
+    for body in ["[]", "\"x\"", "{not json", "42"] {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(GRANT)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let r = send(&h.app, req).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.text);
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(FEEDBACK)
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        assert_eq!(send(&h.app, req).await.status, StatusCode::BAD_REQUEST);
+    }
+    // Empty body = `{}`.
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(GRANT)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(send(&h.app, req).await.status, StatusCode::OK);
+    // Oversized body.
+    let big = json!({"model": "x".repeat(70 * 1024)});
+    let r = h.grant(big).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text);
+
+    // Feedback validation.
+    for (body, status) in [
+        (json!({"outcome": "ok"}), StatusCode::BAD_REQUEST),
+        (json!({"account_id": "ag-a"}), StatusCode::BAD_REQUEST),
+        (
+            json!({"account_id": "ag-a", "outcome": "nope"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"account_id": "nobody", "outcome": "ok"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"account_id": "cc-1", "outcome": "rate_limited"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"account_id": "ag-a", "outcome": "ok"}),
+            StatusCode::OK,
+        ),
+    ] {
+        let r = h.feedback(body.clone()).await;
+        assert_eq!(r.status, status, "{body}: {}", r.text);
+    }
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("cc-1"), Utc::now())
+            .is_none()
+    );
+
+    // API keys on: missing / invalid keys are refused.
+    h.s.config
+        .update(|c| {
+            c.auth.api = ApiAuthMode::ApiKeys;
+            Ok(())
+        })
+        .unwrap();
+    let (_, open) =
+        h.s.db
+            .create_api_key(&NewApiKey {
+                name: "open".into(),
+                ..Default::default()
+            })
+            .unwrap();
+    let (_, narrow) =
+        h.s.db
+            .create_api_key(&NewApiKey {
+                name: "narrow".into(),
+                allowed_models: vec!["gpt-test".into()],
+                ..Default::default()
+            })
+            .unwrap();
+    for uri in [GRANT, FEEDBACK] {
+        let body = json!({"account_id": "ag-a", "outcome": "ok"});
+        let r = send(&h.app, json_req("POST", uri, body.clone(), &[])).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{uri}: {}", r.text);
+        let r = send(
+            &h.app,
+            json_req(
+                "POST",
+                uri,
+                body,
+                &[("authorization", "Bearer pr-wrong-key")],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{uri}: {}", r.text);
+    }
+    let open_hdr = format!("Bearer {}", open.expose());
+    let narrow_hdr = format!("Bearer {}", narrow.expose());
+    let r = send(
+        &h.app,
+        json_req(
+            "POST",
+            GRANT,
+            json!({"model": MODEL}),
+            &[("authorization", &open_hdr)],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // A key restricted to other models.
+    let r = send(
+        &h.app,
+        json_req(
+            "POST",
+            GRANT,
+            json!({"model": MODEL}),
+            &[("authorization", &narrow_hdr)],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "model_not_allowed");
+    assert!(!r.text.contains("access-ag-a"));
+    let r = send(
+        &h.app,
+        json_req(
+            "POST",
+            GRANT,
+            json!({"model": "gpt-test"}),
+            &[("authorization", &narrow_hdr)],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // Unauthenticated data plane on an exposed bind: refused.
+    h.s.config
+        .update(|c| {
+            c.auth.api = ApiAuthMode::None;
+            Ok(())
+        })
+        .unwrap();
+    h.s.auth.set_effective_bind("0.0.0.0:8317");
+    for uri in [GRANT, FEEDBACK] {
+        let r = send(
+            &h.app,
+            json_req(
+                "POST",
+                uri,
+                json!({"account_id": "ag-a", "outcome": "ok"}),
+                &[],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "permission_error");
+        assert!(!r.text.contains("access-ag-a"));
+    }
+    // Explicit opt-in restores it.
+    h.s.config
+        .update(|c| {
+            c.server.allow_insecure_remote = true;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(h.grant(json!({})).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn all_rate_limited_is_429_with_retry_after() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    for (id, secs) in [("ag-a", 300), ("ag-b", 120)] {
+        h.feedback(json!({"account_id": id, "outcome": "rate_limited", "retry_after_secs": secs}))
+            .await;
+    }
+    for body in [json!({}), json!({"model": MODEL})] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{body}: {}",
+            r.text
+        );
+        assert_eq!(r.body["error"]["type"], "rate_limit_error");
+        let ra: i64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((110..=120).contains(&ra), "{ra}");
+    }
+    // Excluding the soonest-free account moves Retry-After to the other one.
+    let r = h.grant(json!({"exclude_accounts": ["ag-b"]})).await;
+    let ra: i64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((290..=300).contains(&ra), "{ra}");
+    // Retry-after is clamped to 24h.
+    h.feedback(
+        json!({"account_id": "ag-a", "outcome": "rate_limited", "retry_after_secs": 10_000_000}),
+    )
+    .await;
+    let lock =
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .unwrap();
+    assert!((lock.until - Utc::now()).num_seconds() <= 24 * 3600);
+}
+
+#[tokio::test]
+async fn exhausted_quota_is_429_with_reset_time() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let reset = Utc::now() + Duration::minutes(40);
+    let mut q = AccountQuota::new("ag-a", AG, Utc::now());
+    q.buckets.push(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+        100.0,
+        Some(reset),
+    ));
+    h.s.pool.quotas().upsert(q);
+    for body in [json!({}), json!({"model": MODEL})] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{body}: {}",
+            r.text
+        );
+        let ra: i64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((2390..=2400).contains(&ra), "{ra}");
+    }
+}
+
+#[tokio::test]
+async fn no_usable_account_is_503() {
+    // No Antigravity account at all.
+    let h = harness(&[]).await;
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "no_eligible_account");
+    assert!(r.headers.get("retry-after").is_none());
+
+    // Accounts without credentials, or needing sign-in: 503, not 429.
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store("ag-b", "old-b", Some(Utc::now() - Duration::minutes(1)));
+    h.mock
+        .reply(&refresh_of("ag-b"), 400, json!({"error": "invalid_grant"}));
+    for body in [json!({}), json!({"model": MODEL})] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{body}: {}",
+            r.text
+        );
+        assert_eq!(r.body["error"]["type"], "no_eligible_account");
+    }
+    // Renewal was tried once; the hard lock and status then skip it.
+    assert_eq!(h.mock.posts().len(), 1);
+    assert_no_secrets(&h.grant(json!({})).await, &["ag-a", "ag-b"]);
+}
+
+#[tokio::test]
+async fn stale_token_after_soft_renewal_failure_fails_over() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    // Expired; the token endpoint is down (500): renewal fails softly and
+    // returns the old token, which must not be handed out.
+    h.store("ag-a", "stale-a", Some(Utc::now() - Duration::seconds(5)));
+    h.mock
+        .reply(&refresh_of("ag-a"), 500, json!({"error": "backend"}));
+    h.store_valid("ag-b");
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert!(!r.text.contains("stale-a"));
+    let lock =
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .unwrap();
+    assert_eq!(lock.kind, pill_router_core::routing::LockKind::Transient);
+
+    // Alone, that is 503 (no rate limit), not 429.
+    let r = h.grant(json!({"exclude_accounts": ["ag-b"]})).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+}
+
+#[tokio::test]
+async fn unauthorized_feedback_renews_or_locks() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let r = h.grant(json!({"session": "s"})).await;
+    assert_eq!(r.body["account_id"], "ag-a");
+
+    // A stale token from someone else: nothing is spent, nothing locked.
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "unauthorized", "access_token": "not-the-current-one", "session": "s"}))
+        .await;
+    assert_eq!(r.body["locked"], false, "{}", r.text);
+    assert!(h.mock.posts().is_empty());
+
+    // The current token was rejected: renewed at once, stays usable.
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "unauthorized", "access_token": access_of("ag-a"), "session": "s"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], false);
+    assert_no_secrets(&r, &["ag-a"]);
+    let fresh = fresh_of("ag-a");
+    let r = h.grant(json!({"session": "s"})).await;
+    assert_eq!(r.body["access_token"], fresh);
+    assert_eq!(h.bound("antigravity", "s").as_deref(), Some("acct:ag-a"));
+
+    // The renewal itself is refused: hard lock, session unbound, rotation.
+    h.mock
+        .reply(&refresh_of("ag-a"), 401, json!({"error": "invalid_grant"}));
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "unauthorized", "access_token": fresh, "session": "s"}))
+        .await;
+    assert_eq!(r.body["locked"], true);
+    assert_eq!(h.bound("antigravity", "s"), None);
+    let r = h.grant(json!({"session": "s"})).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+
+    // Without the rejected token: a short lock.
+    let r = h
+        .feedback(json!({"account_id": "ag-b", "outcome": "unauthorized"}))
+        .await;
+    assert_eq!(r.body["locked"], true);
+    let lock =
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-b"), Utc::now())
+            .unwrap();
+    assert!((lock.until - Utc::now()).num_seconds() <= 60);
+}
+
+#[tokio::test]
+async fn token_file_without_token_uri_reports_google_default() {
+    let h = harness(&["ag-a"]).await;
+    let exp = Utc::now() + Duration::hours(1);
+    h.store("ag-a", &access_of("ag-a"), Some(exp));
+    // Same tokens as the vault, so reconciliation leaves the file alone.
+    let path = h.home("ag-a").join(ANTIGRAVITY_TOKEN_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = json!({
+        "type": "authorized_user",
+        "token": access_of("ag-a"),
+        "refresh_token": refresh_of("ag-a"),
+        "expiry": exp.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        "scopes": "scope-a scope-b",
+    });
+    std::fs::write(&path, body.to_string()).unwrap();
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["token_uri"], "https://oauth2.googleapis.com/token");
+    assert_eq!(r.body["scopes"], json!(["scope-a", "scope-b"]));
+    assert_no_secrets(&r, &["ag-a"]);
+}

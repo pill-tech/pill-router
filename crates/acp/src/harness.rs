@@ -1242,7 +1242,7 @@ fn antigravity_renew_lock(home: &Path) -> Arc<tokio::sync::Mutex<()>> {
 /// and fails at once. Network errors and other statuses only log: the
 /// harness is still started and may manage on its own (the reconciled
 /// credential is returned unchanged).
-pub(crate) async fn renew_expiring_antigravity_token(
+pub async fn renew_expiring_antigravity_token(
     config: &ConfigStore,
     db: &Database,
     vault: &Vault,
@@ -1257,7 +1257,7 @@ pub(crate) async fn renew_expiring_antigravity_token(
 /// it has not expired yet. When the effective credential no longer carries
 /// `rejected` (another caller renewed it meanwhile), that credential is
 /// returned without spending the refresh token again.
-pub(crate) async fn renew_rejected_antigravity_token(
+pub async fn renew_rejected_antigravity_token(
     config: &ConfigStore,
     db: &Database,
     vault: &Vault,
@@ -1516,6 +1516,41 @@ impl HarnessManager {
         )
         .await
         .map(|_| ())
+    }
+
+    /// `account_id`'s effective Antigravity credential, renewed first when its
+    /// access token expires within the refresh skew (see
+    /// [`renew_expiring_antigravity_token`]), under the same per-home renewal
+    /// lock the harness and pollers use. `None` without any credential.
+    pub async fn antigravity_token(&self, account_id: &str) -> AcpResult<Option<OAuthCredential>> {
+        renew_expiring_antigravity_token(
+            &self.config,
+            &self.db,
+            &self.vault,
+            &self.http,
+            &self.data_dir,
+            account_id,
+        )
+        .await
+    }
+
+    /// Renew `account_id`'s Antigravity access token after the provider
+    /// rejected `rejected` (see [`renew_rejected_antigravity_token`]).
+    pub async fn antigravity_token_rejected(
+        &self,
+        account_id: &str,
+        rejected: &str,
+    ) -> AcpResult<Option<OAuthCredential>> {
+        renew_rejected_antigravity_token(
+            &self.config,
+            &self.db,
+            &self.vault,
+            &self.http,
+            &self.data_dir,
+            account_id,
+            rejected,
+        )
+        .await
     }
 
     fn live(&self, account_id: &str) -> Option<Arc<AcpChild>> {

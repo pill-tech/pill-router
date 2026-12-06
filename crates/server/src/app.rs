@@ -298,8 +298,16 @@ pub fn bootstrap(
 /// Compose the full HTTP surface with the three independent auth gates.
 pub fn build_router(s: &Services) -> Router {
     let max_body = s.config.current().server.max_body_bytes;
+    let grants = crate::grants::router(crate::grants::GrantState {
+        config: s.config.clone(),
+        db: s.db.clone(),
+        pool: s.pool.clone(),
+        harness: s.harness.clone(),
+        auth: s.auth.clone(),
+    });
     let data_plane = pill_router_proxy::router(s.proxy.clone())
         .merge(http_router(s.acp.clone()))
+        .merge(grants)
         .layer(from_fn_with_state(s.auth.clone(), api_gate))
         .layer(axum::extract::DefaultBodyLimit::max(max_body));
 

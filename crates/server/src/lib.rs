@@ -6,6 +6,7 @@ pub mod admin;
 pub mod app;
 pub mod auth;
 pub mod doctor;
+pub mod grants;
 pub mod guard;
 pub mod lifecycle;
 pub mod service;

@@ -23,7 +23,10 @@ pub use credentials::{
     store_vault_credential,
 };
 pub use error::{AcpError, AcpResult};
-pub use harness::{AcpChild, ChildEvent, HarnessManager, account_home};
+pub use harness::{
+    AcpChild, ChildEvent, HarnessManager, account_home, renew_expiring_antigravity_token,
+    renew_rejected_antigravity_token,
+};
 pub use pollers::{
     AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, MusePoller, OpenAiPoller,
     OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook, QuotaPoller,
