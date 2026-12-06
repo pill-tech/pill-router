@@ -358,8 +358,9 @@ async fn api_not_found() -> axum::response::Response {
         .into_response()
 }
 
-/// Resolve the config path: explicit flag, else `./pill-router.toml`.
-fn load_config(path: Option<&Path>) -> anyhow::Result<ConfigStore> {
+/// Resolve the config path: explicit flag, else `./pill-router.toml`. A
+/// missing file starts from defaults (written on the first change).
+pub fn load_config(path: Option<&Path>) -> anyhow::Result<ConfigStore> {
     let path: PathBuf = path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("pill-router.toml"));
@@ -368,6 +369,23 @@ fn load_config(path: Option<&Path>) -> anyhow::Result<ConfigStore> {
     } else {
         tracing::info!(path = %path.display(), "no config file yet; starting with defaults (written on first change)");
         Ok(ConfigStore::new(RouterConfig::default(), Some(path))?)
+    }
+}
+
+/// Open the configured database the way `serve` does (private data dir,
+/// legacy file migration, single-writer lock). Fails with a clear message
+/// while a router is running on the same data directory.
+pub fn open_database(config: &ConfigStore) -> anyhow::Result<Database> {
+    let data_dir = config.current().server.data_dir.clone();
+    pill_router_core::layout::create_private_dir(&data_dir)
+        .with_context(|| format!("creating {}", data_dir.display()))?;
+    match Database::open(&data_dir) {
+        Ok(db) => Ok(db),
+        Err(pill_router_core::CoreError::AlreadyRunning(lock)) => anyhow::bail!(
+            "a pill-router is running on data dir {} (lock {lock}); stop it first, or change the password in the portal",
+            data_dir.display()
+        ),
+        Err(e) => Err(e).with_context(|| format!("opening database in {}", data_dir.display())),
     }
 }
 
@@ -380,8 +398,19 @@ pub async fn serve(
     bind_override: Option<String>,
 ) -> anyhow::Result<()> {
     let config = load_config(config_path)?;
+    // Resolve the bootstrap password before touching the data dir, so a
+    // conflicting or unreadable setting fails before anything is created.
+    // Only the variables are inspected here; a password file is read later,
+    // and only while no password is stored.
+    let portal_spec = crate::portal_bootstrap::spec_from_env(|k| std::env::var_os(k))?;
     let services = bootstrap(config.clone(), pill_router_core::system_clock(), None)?;
     let cfg = config.current();
+    let outcome = crate::portal_bootstrap::apply(&services.db, portal_spec)?;
+    crate::portal_bootstrap::log_outcome(
+        &outcome,
+        cfg.auth.portal == pill_router_core::config::PortalAuthMode::Password,
+        services.db.portal_password_hash().ok().flatten().is_some(),
+    );
     let bind = bind_override.unwrap_or_else(|| cfg.server.bind.clone());
     services.auth.set_effective_bind(&bind);
     for w in guard::exposure_warnings(&cfg, &bind) {
@@ -425,6 +454,7 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
+    let listen_addr_file = ListenAddrFile::write(&cfg.server.data_dir, &listener);
     tracing::info!(addr = %bind, portal = if ui::portal_built() { "embedded" } else { "fallback" }, "pill-router listening");
 
     let (sig_tx, mut sig_rx) = watch::channel(false);
@@ -447,5 +477,49 @@ pub async fn serve(
     }
     let _ = stop_tx.send(true);
     services.harness.shutdown().await;
+    drop(listen_addr_file);
     Ok(())
+}
+
+/// File name (under `<data_dir>/private`) holding the address `serve` is
+/// bound to, read by `pill-router healthcheck`.
+pub const LISTEN_ADDR_FILE: &str = "listen.addr";
+
+/// Path of the listen-address file for `data_dir`.
+pub fn listen_addr_path(data_dir: &Path) -> PathBuf {
+    pill_router_core::layout::DataLayout::of(data_dir)
+        .private
+        .join(LISTEN_ADDR_FILE)
+}
+
+/// The effective bound address, published for `healthcheck` and removed on
+/// graceful shutdown (best effort).
+struct ListenAddrFile(Option<PathBuf>);
+
+impl ListenAddrFile {
+    fn write(data_dir: &Path, listener: &tokio::net::TcpListener) -> Self {
+        let path = listen_addr_path(data_dir);
+        let addr = match listener.local_addr() {
+            Ok(a) => a.to_string(),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the bound address; healthcheck falls back to server.bind");
+                return Self(None);
+            }
+        };
+        match pill_router_core::layout::write_private_file(&path, addr.as_bytes()) {
+            Ok(()) => Self(Some(path)),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "could not record the bound address; healthcheck falls back to server.bind");
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for ListenAddrFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
