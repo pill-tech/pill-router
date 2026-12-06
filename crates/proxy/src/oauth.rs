@@ -11,6 +11,7 @@ use pill_router_core::{
     AccountConfig, ApiDialect, CoreError, OAuthCredential, SubscriptionProvider,
 };
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::HashMap;
 
 /// Compliance guard: the HTTP OAuth path is only for Claude Code / Codex
@@ -92,6 +93,47 @@ pub fn oauth_target(
         SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
             Err(CoreError::Compliance("ACP-only provider".into()))
         }
+    }
+}
+
+/// Token-limit fields the Codex `/backend-api/codex/responses` endpoint rejects.
+const CODEX_UNSUPPORTED_LIMIT_FIELDS: &[&str] =
+    &["max_output_tokens", "max_tokens", "max_completion_tokens"];
+
+/// Apply provider-specific body rules to an outgoing HTTP OAuth request body.
+///
+/// Only non-compact Codex requests are changed (see
+/// [`normalize_codex_responses_body`]). Compaction (`/responses/compact`) and
+/// every other provider are left exactly as built.
+pub fn normalize_oauth_body(provider: SubscriptionProvider, compact: bool, body: &mut Value) {
+    if provider == SubscriptionProvider::Codex && !compact {
+        normalize_codex_responses_body(body);
+    }
+}
+
+/// Shape a Responses body for the Codex OAuth `/responses` endpoint, which
+/// only accepts streamed, unstored requests:
+///
+/// - `stream` is forced to `true`. A non-streaming client still gets JSON: the
+///   engine sees the SSE reply differs from the client's mode and assembles it.
+/// - `store` is forced to `false`.
+/// - `instructions` is always a string: an existing string is kept, anything
+///   else (missing, `null`, non-string) becomes `""`.
+/// - `max_output_tokens`, `max_tokens` and `max_completion_tokens` are removed.
+///
+/// All other fields (`input`, `tools`, `reasoning`, ...) are untouched. A
+/// non-object body is left as is.
+pub fn normalize_codex_responses_body(body: &mut Value) {
+    let Some(o) = body.as_object_mut() else {
+        return;
+    };
+    o.insert("stream".into(), Value::Bool(true));
+    o.insert("store".into(), Value::Bool(false));
+    if !o.get("instructions").is_some_and(Value::is_string) {
+        o.insert("instructions".into(), Value::String(String::new()));
+    }
+    for k in CODEX_UNSUPPORTED_LIMIT_FIELDS {
+        o.remove(*k);
     }
 }
 
@@ -261,5 +303,104 @@ impl RateLimitApplier {
             router.observe_success(&key, sent_at);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn codex_body_is_streamed_unstored_with_string_instructions_and_no_limits() {
+        let mut b = json!({
+            "model": "gpt-5.5-codex",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "stream": false,
+            "store": true,
+            "max_output_tokens": 64,
+            "max_tokens": 32,
+            "max_completion_tokens": 16,
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "tools": [{"type": "function", "name": "f", "parameters": {}}],
+            "temperature": 0.2
+        });
+        let input = b["input"].clone();
+        normalize_oauth_body(SubscriptionProvider::Codex, false, &mut b);
+        assert_eq!(b["stream"], json!(true));
+        assert_eq!(b["store"], json!(false));
+        assert_eq!(b["instructions"], json!(""));
+        for k in ["max_output_tokens", "max_tokens", "max_completion_tokens"] {
+            assert!(b.get(k).is_none(), "{k} must be stripped");
+        }
+        assert_eq!(b["input"], input);
+        assert_eq!(b["reasoning"], json!({"effort": "high", "summary": "auto"}));
+        assert_eq!(b["tools"][0]["name"], "f");
+        assert_eq!(b["temperature"], json!(0.2));
+        assert_eq!(b["model"], "gpt-5.5-codex");
+    }
+
+    #[test]
+    fn codex_body_stream_and_store_are_forced_from_any_value() {
+        for (stream, store) in [
+            (None, None),
+            (Some(json!(true)), Some(json!(false))),
+            (Some(json!("yes")), Some(json!("no"))),
+            (Some(json!(null)), Some(json!(1))),
+        ] {
+            let mut b = json!({"model": "m", "input": "x"});
+            if let Some(s) = stream {
+                b["stream"] = s;
+            }
+            if let Some(s) = store {
+                b["store"] = s;
+            }
+            normalize_codex_responses_body(&mut b);
+            assert_eq!(b["stream"], json!(true));
+            assert_eq!(b["store"], json!(false));
+        }
+    }
+
+    #[test]
+    fn codex_instructions_string_is_kept_and_non_strings_default_to_empty() {
+        let mut b = json!({"model": "m", "input": "x", "instructions": "be brief"});
+        normalize_codex_responses_body(&mut b);
+        assert_eq!(b["instructions"], "be brief");
+        let mut b = json!({"model": "m", "input": "x", "instructions": ""});
+        normalize_codex_responses_body(&mut b);
+        assert_eq!(b["instructions"], "");
+        for bad in [json!(null), json!(3), json!(["a"]), json!({"a": 1})] {
+            let mut b = json!({"model": "m", "input": "x", "instructions": bad});
+            normalize_codex_responses_body(&mut b);
+            assert_eq!(b["instructions"], "");
+        }
+    }
+
+    #[test]
+    fn compact_and_other_providers_are_untouched() {
+        let original = json!({
+            "model": "m",
+            "input": "x",
+            "stream": false,
+            "store": true,
+            "instructions": null,
+            "max_output_tokens": 10,
+            "max_tokens": 10
+        });
+        let cases = [
+            (SubscriptionProvider::Codex, true),
+            (SubscriptionProvider::ClaudeCode, false),
+            (SubscriptionProvider::ClaudeCode, true),
+            (SubscriptionProvider::Antigravity, false),
+            (SubscriptionProvider::Muse, false),
+        ];
+        for (p, compact) in cases {
+            let mut b = original.clone();
+            normalize_oauth_body(p, compact, &mut b);
+            assert_eq!(b, original, "{p} compact={compact} must not change");
+        }
+        let mut not_object = json!(["x"]);
+        normalize_codex_responses_body(&mut not_object);
+        assert_eq!(not_object, json!(["x"]));
     }
 }

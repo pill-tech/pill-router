@@ -24,7 +24,9 @@ use std::time::Instant;
 use crate::backend::{CanonicalStream, ExecContext, ExecError};
 use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent, Usage};
 use crate::dialect::{self, Decoder, gemini};
-use crate::oauth::{oauth_target, parse_codex_headers, parse_unified_headers};
+use crate::oauth::{
+    normalize_oauth_body, oauth_target, parse_codex_headers, parse_unified_headers,
+};
 use crate::pool::{Admission, InFlightGuard};
 use crate::sniff::{BodyKind, sniff_body};
 use crate::sse::SseParser;
@@ -1498,7 +1500,7 @@ impl<'a> Engine<'a> {
             account: Some(acct),
         };
         let passthrough = ot.dialect == self.client();
-        let body = match self
+        let mut body = match self
             .upstream_body(
                 ot.dialect,
                 &self.plan.model.clone(),
@@ -1518,6 +1520,11 @@ impl<'a> Engine<'a> {
                 ));
             }
         };
+        // Codex `/responses` only takes streamed, unstored bodies: this applies to
+        // both the passthrough and the translated body. A non-streaming client
+        // still gets JSON because `mode_for` then picks `Mode::Translate` and
+        // `commit` assembles the SSE reply.
+        normalize_oauth_body(acct.provider, compact, &mut body);
         let body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(600);
         let mut refreshed = false;

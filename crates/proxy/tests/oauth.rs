@@ -257,6 +257,11 @@ async fn claude_oauth_executor_end_to_end() {
     assert!(String::from_utf8_lossy(&body).contains("via oauth"));
     // Only the Claude Code account reached HTTP: the Antigravity tier never used the OAuth path.
     assert_eq!(rec.count(), 1);
+    // The Codex body rules never touch the Claude OAuth body.
+    let up = rec.last_body();
+    assert_eq!(up["max_tokens"], 5);
+    assert!(up.get("store").is_none(), "{up}");
+    assert!(up.get("instructions").is_none(), "{up}");
     let hd = rec.last_headers();
     assert_eq!(hd["authorization"], "Bearer at-oauth-test-0001");
     assert!(
@@ -277,4 +282,347 @@ async fn claude_oauth_executor_end_to_end() {
         errs.iter()
             .any(|e| e.target.as_deref() == Some("acct:ag") && e.kind == "no_backend")
     );
+}
+
+// ------------------------------------------------------------ Codex /responses
+
+/// Codex SSE for a text reply. Like the real backend, `response.completed`
+/// carries an empty `output`: the text only exists in the deltas.
+fn codex_text_sse(text: &str) -> String {
+    let (a, b) = text.split_at(text.len() / 2);
+    format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_codex\",\"model\":\"gpt-5.5-codex\",\"status\":\"in_progress\",\"output\":[]}}}}\n\n\
+event: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"response\":{{\"id\":\"resp_codex\",\"status\":\"in_progress\"}}}}\n\n\
+event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}}}\n\n\
+event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"{a}\"}}\n\n\
+event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"{b}\"}}\n\n\
+event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}}}\n\n\
+event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_codex\",\"status\":\"completed\",\"output\":[],\"usage\":{{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16}}}}}}\n\n"
+    )
+}
+
+/// What the real Codex `/responses` endpoint refuses, as a 400 reason.
+fn codex_body_problem(b: &serde_json::Value) -> Option<String> {
+    if b["stream"] != json!(true) {
+        return Some(format!("stream must be true, got {}", b["stream"]));
+    }
+    if b["store"] != json!(false) {
+        return Some(format!("store must be false, got {}", b["store"]));
+    }
+    if !b["instructions"].is_string() {
+        return Some(format!(
+            "instructions must be a string, got {}",
+            b["instructions"]
+        ));
+    }
+    for k in ["max_output_tokens", "max_tokens", "max_completion_tokens"] {
+        if b.get(k).is_some() {
+            return Some(format!("Unsupported parameter: {k}"));
+        }
+    }
+    None
+}
+
+struct CodexMock {
+    base: String,
+    responses: Recorder,
+    compact: Recorder,
+}
+
+/// Mock ChatGPT backend: a strict `/backend-api/codex/responses` (400 on any
+/// unnormalized body, SSE otherwise) and a JSON `/responses/compact`.
+async fn codex_mock() -> CodexMock {
+    let responses = Recorder::default();
+    let compact = Recorder::default();
+    let app = Router::new()
+        .route(
+            "/backend-api/codex/responses",
+            post({
+                let rec = responses.clone();
+                move |h: HeaderMap, b: Bytes| {
+                    let rec = rec.clone();
+                    async move {
+                        rec.record(&h, &b);
+                        let v: serde_json::Value =
+                            serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null);
+                        if let Some(problem) = codex_body_problem(&v) {
+                            return json_resp(
+                                400,
+                                json!({"error": {"message": problem, "type": "invalid_request_error"}}),
+                            );
+                        }
+                        let mut r: Response = sse(codex_text_sse("hello codex"));
+                        r.headers_mut()
+                            .insert("x-codex-primary-used-percent", "25".parse().unwrap());
+                        r
+                    }
+                }
+            }),
+        )
+        .route(
+            "/backend-api/codex/responses/compact",
+            post({
+                let rec = compact.clone();
+                move |h: HeaderMap, b: Bytes| {
+                    let rec = rec.clone();
+                    async move {
+                        rec.record(&h, &b);
+                        json_resp(
+                            200,
+                            json!({
+                                "id": "resp_compact",
+                                "object": "response.compaction",
+                                "output": [{"type": "compaction", "encrypted_content": "opaque"}],
+                                "usage": {"input_tokens": 100, "output_tokens": 7}
+                            }),
+                        )
+                    }
+                }
+            }),
+        );
+    CodexMock {
+        base: spawn(app).await,
+        responses,
+        compact,
+    }
+}
+
+fn codex_harness(base: &str) -> Harness {
+    let toml = format!(
+        r#"
+        [pollers]
+        openai_base_url = "{base}"
+        [[accounts]]
+        id = "cx"
+        provider = "codex"
+        http_oauth_enabled = true
+        [[models]]
+        model = "gpt-5.5-codex"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "codex" }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.db.upsert_account("cx", SubscriptionProvider::Codex, "", "active")
+        .unwrap();
+    h.db.set_account_credential(&h.vault, "cx", &cred().to_secret(), None)
+        .unwrap();
+    h
+}
+
+fn content_type(h: &HeaderMap) -> String {
+    h.get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn assert_normalized(b: &serde_json::Value) {
+    assert_eq!(codex_body_problem(b), None, "upstream body: {b}");
+}
+
+#[tokio::test]
+async fn codex_non_streaming_responses_client_gets_assembled_json() {
+    let m = codex_mock().await;
+    let h = codex_harness(&m.base);
+    let input = json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]);
+    // Explicit `stream: false`, then `stream` omitted.
+    for stream in [Some(false), None] {
+        let mut req = json!({
+            "model": "gpt-5.5-codex",
+            "input": input,
+            "store": true,
+            "max_output_tokens": 256,
+            "reasoning": {"effort": "low"}
+        });
+        if let Some(s) = stream {
+            req["stream"] = json!(s);
+        }
+        let (status, hd, body) = h.post("/v1/responses", req).await;
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(status, 200, "{text}");
+        assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["object"], "response");
+        assert_eq!(v["status"], "completed");
+        assert_eq!(v["id"], "resp_codex");
+        assert_eq!(v["output"][0]["type"], "message");
+        assert_eq!(v["output"][0]["content"][0]["text"], "hello codex");
+        assert_eq!(v["usage"]["input_tokens"], 12);
+        assert_eq!(v["usage"]["output_tokens"], 4);
+
+        let up = m.responses.last_body();
+        assert_normalized(&up);
+        assert_eq!(up["instructions"], "");
+        assert_eq!(up["input"], input);
+        assert_eq!(up["reasoning"], json!({"effort": "low"}));
+        assert_eq!(up["model"], "gpt-5.5-codex");
+    }
+    assert_eq!(m.responses.count(), 2);
+    assert_eq!(m.compact.count(), 0);
+}
+
+#[tokio::test]
+async fn codex_streaming_responses_client_gets_sse_passthrough() {
+    let m = codex_mock().await;
+    let h = codex_harness(&m.base);
+    let (status, hd, body) = h
+        .post(
+            "/v1/responses",
+            json!({
+                "model": "gpt-5.5-codex",
+                "input": "hi",
+                "instructions": "be brief",
+                "stream": true,
+                "max_output_tokens": 256
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(content_type(&hd).starts_with("text/event-stream"), "{hd:?}");
+    // Passthrough: the upstream bytes reach the client verbatim.
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        codex_text_sse("hello codex")
+    );
+    let up = m.responses.last_body();
+    assert_normalized(&up);
+    assert_eq!(up["instructions"], "be brief");
+    assert_eq!(up["input"], "hi");
+}
+
+#[tokio::test]
+async fn codex_chat_completions_client_is_translated_and_normalized() {
+    let m = codex_mock().await;
+    let h = codex_harness(&m.base);
+    let (status, hd, body) = h
+        .post(
+            "/v1/chat/completions",
+            json!({
+                "model": "gpt-5.5-codex",
+                "messages": [
+                    {"role": "system", "content": "sys prompt"},
+                    {"role": "user", "content": "hi"}
+                ],
+                "max_tokens": 100,
+                "max_completion_tokens": 200
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(v["choices"][0]["message"]["content"], "hello codex");
+    let up = m.responses.last_body();
+    assert_normalized(&up);
+    // The translated system prompt survives as the Codex instructions.
+    assert_eq!(up["instructions"], "sys prompt");
+    assert!(up["input"].is_array());
+
+    // An Anthropic Messages client without a system prompt gets `instructions: ""`.
+    let (status, hd, body) = h
+        .post(
+            "/v1/messages",
+            json!({
+                "model": "gpt-5.5-codex",
+                "max_tokens": 50,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["type"], "message");
+    assert_eq!(v["content"][0]["text"], "hello codex");
+    let up = m.responses.last_body();
+    assert_normalized(&up);
+    assert_eq!(up["instructions"], "");
+}
+
+#[tokio::test]
+async fn codex_compact_is_not_normalized_and_passes_json_through() {
+    let m = codex_mock().await;
+    let h = codex_harness(&m.base);
+    let req = json!({
+        "model": "gpt-5.5-codex",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "long history"}]}],
+        "instructions": "compact it"
+    });
+    let (status, hd, body) = h.post("/v1/responses/compact", req.clone()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["object"], "response.compaction");
+    assert_eq!(v["output"][0]["encrypted_content"], "opaque");
+    assert_eq!(m.compact.count(), 1);
+    assert_eq!(m.responses.count(), 0);
+    let up = m.compact.last_body();
+    // Only the model is rewritten: no forced stream/store on compaction.
+    assert!(up.get("stream").is_none(), "{up}");
+    assert!(up.get("store").is_none(), "{up}");
+    assert_eq!(up["instructions"], "compact it");
+    assert_eq!(up["input"], req["input"]);
+}
+
+#[tokio::test]
+async fn api_key_responses_tier_body_is_not_codex_normalized() {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(
+                        200,
+                        json!({
+                            "id": "resp_api",
+                            "object": "response",
+                            "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "via api"}]}],
+                            "usage": {"input_tokens": 3, "output_tokens": 2}
+                        }),
+                    )
+                }
+            }
+        }),
+    );
+    let base = spawn(app).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "oa"
+        dialect = "openai_responses"
+        base_url = "{base}/v1"
+        [[models]]
+        model = "gpt-5.5-codex"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["oa"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    let (status, _, body) = h
+        .post(
+            "/v1/responses",
+            json!({
+                "model": "gpt-5.5-codex",
+                "input": "hi",
+                "stream": false,
+                "store": true,
+                "max_output_tokens": 77
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["output"][0]["content"][0]["text"], "via api");
+    let up = rec.last_body();
+    assert_eq!(up["stream"], json!(false));
+    assert_eq!(up["store"], json!(true));
+    assert_eq!(up["max_output_tokens"], 77);
+    assert!(up.get("instructions").is_none(), "{up}");
 }
