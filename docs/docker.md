@@ -71,7 +71,7 @@ secrets:
     file: ./portal_password.txt
 ```
 
-Compose bind-mounts secret files with their host permissions, so the file must be readable by uid `10001` (e.g. `sudo chown 10001 portal_password.txt && chmod 0400 portal_password.txt`).
+Compose bind-mounts secret files with their host permissions, so the file must be readable by uid `10001` (e.g. `chmod 0400 portal_password.txt && sudo chown 10001 portal_password.txt`).
 
 To change the password later, use **Access → Change password** in the portal, or the CLI. The CLI needs the router stopped, because it holds the data directory lock. Changing the password signs out every portal session.
 
