@@ -194,6 +194,15 @@ impl H {
         store_vault_credential(&self.s.db, &self.s.vault, id, &cred).unwrap();
     }
 
+    fn store_cred(&self, id: &str, cred: &OAuthCredential) {
+        store_vault_credential(&self.s.db, &self.s.vault, id, cred).unwrap();
+    }
+
+    /// Drop the home token file, so the next vault credential is the only copy.
+    fn clear_home_token(&self, id: &str) {
+        let _ = std::fs::remove_file(self.home(id).join(ANTIGRAVITY_TOKEN_FILE));
+    }
+
     fn store_valid(&self, id: &str) {
         self.store(id, &access_of(id), Some(Utc::now() + Duration::hours(1)));
     }
@@ -614,7 +623,11 @@ async fn admission_gates() {
         ),
     )
     .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // Allowed, but no Antigravity tier serves it: a leased token would be
+    // usable for any Antigravity model, so none is handed out.
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "model_not_allowed");
+    assert!(!r.text.contains("access-ag-a"));
 
     // Unauthenticated data plane on an exposed bind: refused.
     h.s.config
@@ -838,4 +851,405 @@ async fn token_file_without_token_uri_reports_google_default() {
     assert_eq!(r.body["token_uri"], "https://oauth2.googleapis.com/token");
     assert_eq!(r.body["scopes"], json!(["scope-a", "scope-b"]));
     assert_no_secrets(&r, &["ag-a"]);
+}
+
+/// Turn data-plane API keys on.
+fn api_keys_on(h: &H) {
+    h.s.config
+        .update(|c| {
+            c.auth.api = ApiAuthMode::ApiKeys;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A new API key's `Authorization` header value.
+fn api_key(h: &H, name: &str, allowed: &[&str], rpm: Option<i64>) -> String {
+    let (_, key) =
+        h.s.db
+            .create_api_key(&NewApiKey {
+                name: name.into(),
+                allowed_models: allowed.iter().map(|m| m.to_string()).collect(),
+                rate_limit_rpm: rpm,
+                ..Default::default()
+            })
+            .unwrap();
+    format!("Bearer {}", key.expose())
+}
+
+async fn post_as(h: &H, uri: &str, body: Value, auth: &str) -> Resp {
+    send(
+        &h.app,
+        json_req("POST", uri, body, &[("authorization", auth)]),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn restricted_keys_need_an_allowed_antigravity_model() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    let ag_key = api_key(&h, "ag", &[MODEL], None);
+    let other_key = api_key(&h, "other", &["gpt-test"], None);
+    let open_key = api_key(&h, "open", &[], None);
+
+    for (auth, body) in [
+        (&ag_key, json!({})),
+        (&ag_key, json!({"session": "x"})),
+        (&ag_key, json!({"model": "ag/other-model"})),
+        (&other_key, json!({"model": "gpt-test"})),
+        (&other_key, json!({"model": MODEL})),
+        (&other_key, json!({})),
+    ] {
+        let r = post_as(&h, GRANT, body.clone(), auth).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "model_not_allowed", "{body}");
+        assert!(!r.text.contains("access-ag-a"));
+    }
+    let r = post_as(&h, GRANT, json!({"model": MODEL}), &ag_key).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["access_token"], access_of("ag-a"));
+    // An unrestricted key may still ask without a model.
+    let r = post_as(&h, GRANT, json!({}), &open_key).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+}
+
+#[tokio::test]
+async fn feedback_is_bound_to_the_lessee() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    api_keys_on(&h);
+    let k1 = api_key(&h, "k1", &[MODEL], None);
+    let k2 = api_key(&h, "k2", &[MODEL], None);
+    let open = api_key(&h, "open", &[], None);
+
+    let r = post_as(&h, GRANT, json!({"model": MODEL, "session": "s1"}), &k1).await;
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+    let t1 = r.body["access_token"].as_str().unwrap().to_string();
+
+    let fb = |account: &str, token: Option<&str>, model: Option<&str>| {
+        let mut b = json!({"account_id": account, "outcome": "rate_limited", "session": "s1"});
+        if let Some(t) = token {
+            b["access_token"] = json!(t);
+        }
+        if let Some(m) = model {
+            b["model"] = json!(m);
+        }
+        b
+    };
+    let refused = [
+        // Restricted key: no model, no token, forged token, wrong account,
+        // another key's lease.
+        (&k1, fb("ag-a", Some(&t1), None), "model_not_allowed"),
+        (&k1, fb("ag-a", None, Some(MODEL)), "permission_error"),
+        (
+            &k1,
+            fb("ag-a", Some("forged"), Some(MODEL)),
+            "permission_error",
+        ),
+        (&k1, fb("ag-b", Some(&t1), Some(MODEL)), "permission_error"),
+        (&k2, fb("ag-a", Some(&t1), Some(MODEL)), "permission_error"),
+        // Unrestricted key naming someone else's lease.
+        (&open, fb("ag-a", Some(&t1), None), "permission_error"),
+    ];
+    for (auth, body, kind) in refused {
+        let r = post_as(&h, FEEDBACK, body.clone(), auth).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], kind, "{body}");
+    }
+    // Nothing was locked or unbound by the refused calls.
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .is_none()
+    );
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-b"), Utc::now())
+            .is_none()
+    );
+    assert_eq!(h.bound(MODEL, "s1").as_deref(), Some("acct:ag-a"));
+
+    // Unrestricted recovery without a token (or with one not leased here,
+    // e.g. after a restart) is still accepted.
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-b", "outcome": "ok"}),
+        &open,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-b", "outcome": "ok", "access_token": "issued-before-restart"}),
+        &open,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // The lessee reporting on its own lease.
+    let r = post_as(&h, FEEDBACK, fb("ag-a", Some(&t1), Some(MODEL)), &k1).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], true);
+    assert_eq!(h.bound(MODEL, "s1"), None);
+    let r = post_as(&h, GRANT, json!({"model": MODEL, "session": "s1"}), &k1).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+}
+
+#[tokio::test]
+async fn unauthorized_without_token_renews_an_expiring_token() {
+    let h = harness(&["ag-a", "ag-b", "ag-c"]).await;
+    h.store(
+        "ag-a",
+        "expiring-a",
+        Some(Utc::now() + Duration::seconds(60)),
+    );
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "unauthorized"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], false, "{}", r.text);
+    assert_eq!(h.mock.posts(), vec![refresh_of("ag-a")]);
+    let v = load_vault_credential(&h.s.db, &h.s.vault, AG, "ag-a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.access_token.expose(), fresh_of("ag-a"));
+
+    // Already expired: renewed too.
+    h.store("ag-b", "expired-b", Some(Utc::now() - Duration::seconds(5)));
+    let r = h
+        .feedback(json!({"account_id": "ag-b", "outcome": "unauthorized"}))
+        .await;
+    assert_eq!(r.body["locked"], false, "{}", r.text);
+    assert_eq!(h.mock.posts().len(), 2);
+
+    // Renewal refused by Google: locked hard.
+    h.store("ag-c", "expired-c", Some(Utc::now() - Duration::seconds(5)));
+    h.mock
+        .reply(&refresh_of("ag-c"), 401, json!({"error": "invalid_grant"}));
+    let r = h
+        .feedback(json!({"account_id": "ag-c", "outcome": "unauthorized"}))
+        .await;
+    assert_eq!(r.body["locked"], true);
+    let lock =
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-c"), Utc::now())
+            .unwrap();
+    assert_eq!(lock.kind, pill_router_core::routing::LockKind::Hard);
+}
+
+#[tokio::test]
+async fn concurrent_grants_renew_once() {
+    let h = harness(&["ag-a"]).await;
+    h.store("ag-a", "old-a", Some(Utc::now() + Duration::seconds(30)));
+    let calls = (0..8).map(|i| h.grant(json!({"session": format!("s{i}")})));
+    let rs = futures::future::join_all(calls).await;
+    for r in &rs {
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["access_token"], fresh_of("ag-a"));
+    }
+    assert_eq!(h.mock.posts().len(), 1, "one refresh for 8 grants");
+}
+
+#[tokio::test]
+async fn proxy_auth_hard_lock_is_503_but_quota_hard_lock_is_429() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    // What the proxy does on an upstream auth error: needs_signin flag plus a
+    // 5-minute hard lock.
+    h.s.pool
+        .quotas()
+        .upsert(AccountQuota::new("ag-a", AG, Utc::now()));
+    h.s.pool.quotas().set_flags("ag-a", Some(true), None);
+    h.s.pool.observe_rejection(
+        &account_key("ag-a"),
+        pill_router_core::routing::LockKind::Hard,
+        Some(Duration::minutes(5)),
+        None,
+        "401 invalid authentication credentials",
+    );
+    for body in [json!({}), json!({"model": MODEL})] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{body}: {}",
+            r.text
+        );
+        assert!(r.headers.get("retry-after").is_none());
+    }
+
+    // A hard lock from quota exhaustion (no sign-in problem) is a rate limit.
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.s.pool.observe_rejection(
+        &account_key("ag-a"),
+        pill_router_core::routing::LockKind::Hard,
+        None,
+        None,
+        "harness quota exhausted",
+    );
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    let ra: i64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((3590..=3600).contains(&ra), "{ra}");
+}
+
+#[tokio::test]
+async fn routed_grant_skips_blocked_db_status() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    for status in ["needs_signin", "disabled"] {
+        h.s.db.set_account_status("ag-a", status, None).unwrap();
+        for body in [json!({"model": MODEL}), json!({})] {
+            let r = h.grant(body.clone()).await;
+            assert_eq!(r.status, StatusCode::OK, "{status} {body}: {}", r.text);
+            assert_eq!(r.body["account_id"], "ag-b", "{status} {body}");
+        }
+        // Alone, it is 503, not 429.
+        let r = h
+            .grant(json!({"model": MODEL, "exclude_accounts": ["ag-b"]}))
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{status}: {}",
+            r.text
+        );
+    }
+    h.s.db.set_account_status("ag-a", "active", None).unwrap();
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-a");
+}
+
+#[tokio::test]
+async fn per_key_rpm_limit_applies_to_grants() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    let key = api_key(&h, "slow", &[], Some(2));
+    for _ in 0..2 {
+        let r = post_as(&h, GRANT, json!({}), &key).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    let r = post_as(&h, GRANT, json!({}), &key).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "rate_limit_error");
+    assert!(!r.text.contains("access-ag-a"));
+}
+
+#[tokio::test]
+async fn grants_renew_fifteen_minutes_ahead() {
+    let h = harness(&["ag-a"]).await;
+    // Valid for 8 more minutes: past the harness skew, inside the grant skew.
+    h.store("ag-a", "eight-min", Some(Utc::now() + Duration::minutes(8)));
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["access_token"], fresh_of("ag-a"));
+    assert_eq!(h.mock.posts().len(), 1);
+
+    // 20 minutes left: handed out as is by default ...
+    h.clear_home_token("ag-a");
+    h.store(
+        "ag-a",
+        "twenty-min",
+        Some(Utc::now() + Duration::minutes(20)),
+    );
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.body["access_token"], "twenty-min");
+    assert_eq!(h.mock.posts().len(), 1);
+    // ... and renewed when the caller needs 30 minutes.
+    let r = h.grant(json!({"min_validity_secs": 1800})).await;
+    assert_eq!(r.body["access_token"], fresh_of("ag-a"));
+    assert_eq!(h.mock.posts().len(), 2);
+    // Out-of-range values are clamped (a token valid for 1h satisfies both).
+    for v in [0, 999_999] {
+        let r = h.grant(json!({"min_validity_secs": v})).await;
+        assert_eq!(r.status, StatusCode::OK, "{v}: {}", r.text);
+    }
+    assert_eq!(h.mock.posts().len(), 2);
+}
+
+#[tokio::test]
+async fn token_below_minimum_validity_is_not_granted() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    // 100 s left (< 120 s minimum) and the token endpoint is failing.
+    h.store("ag-a", "short-a", Some(Utc::now() + Duration::seconds(100)));
+    h.mock
+        .reply(&refresh_of("ag-a"), 500, json!({"error": "backend"}));
+    h.store_valid("ag-b");
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert!(!r.text.contains("short-a"));
+    let ms = r.body["expires_at_ms"].as_i64().unwrap();
+    assert!(ms > (Utc::now() + Duration::seconds(120)).timestamp_millis());
+}
+
+#[tokio::test]
+async fn unrenewable_token_is_skipped_without_a_router_lock() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    // No refresh token and no expiry: the router cannot vouch for it.
+    h.store_cred(
+        "ag-a",
+        &OAuthCredential {
+            access_token: "bare-a".into(),
+            ..Default::default()
+        },
+    );
+    let r = h.grant(json!({"exclude_accounts": ["ag-b"]})).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert!(!r.text.contains("bare-a"));
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .is_none(),
+        "no router-wide lock"
+    );
+    assert!(h.mock.posts().is_empty());
+    h.store_valid("ag-b");
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+}
+
+#[tokio::test]
+async fn input_hygiene() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let long = "x".repeat(257);
+    for body in [
+        json!({"model": long}),
+        json!({"session": long}),
+        json!({"exclude_accounts": [long]}),
+        json!({"exclude_accounts": "ag-a"}),
+        json!({"min_validity_secs": -1}),
+    ] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "invalid_request_error");
+    }
+    for body in [
+        json!({"account_id": long, "outcome": "ok"}),
+        json!({"account_id": "ag-a", "outcome": "ok", "session": long}),
+        json!({"account_id": "ag-a", "outcome": "ok", "model": long}),
+    ] {
+        let r = h.feedback(body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.text);
+    }
+    // 256 bytes is fine; `null` exclusions read as none.
+    let ok = "y".repeat(256);
+    let r = h
+        .grant(json!({"session": ok, "exclude_accounts": null, "model": null}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-a");
 }

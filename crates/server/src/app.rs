@@ -301,9 +301,11 @@ pub fn build_router(s: &Services) -> Router {
     let grants = crate::grants::router(crate::grants::GrantState {
         config: s.config.clone(),
         db: s.db.clone(),
+        vault: s.vault.clone(),
         pool: s.pool.clone(),
         harness: s.harness.clone(),
         auth: s.auth.clone(),
+        leases: crate::grants::LeaseLedger::shared(),
     });
     let data_plane = pill_router_proxy::router(s.proxy.clone())
         .merge(http_router(s.acp.clone()))

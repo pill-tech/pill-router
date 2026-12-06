@@ -9,10 +9,15 @@
 //!
 //! `POST /v1/grants/antigravity/feedback` reports how a leased token fared
 //! (`rate_limited`, `unauthorized`, `ok`), so the next grant rotates away from
-//! a limited account.
+//! a limited account. Every issued token is remembered (as a SHA-256 digest,
+//! never in plaintext) in a bounded in-memory [`LeaseLedger`], so feedback
+//! naming a leased token can only come from the caller it was leased to.
 //!
-//! Both routes sit behind the data-plane gate (`api_gate`) and the
-//! subscription refusal ([`crate::guard::subscription_refusal`]).
+//! Both routes sit behind the data-plane gate (`api_gate`, which also
+//! enforces each API key's expiry, monthly cap and per-minute rate limit) and
+//! the subscription refusal ([`crate::guard::subscription_refusal`]). A
+//! model-restricted API key must name an allowed model that an Antigravity
+//! tier serves, and may only report feedback for tokens it leased itself.
 
 use axum::Router;
 use axum::body::Bytes;
@@ -21,20 +26,27 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::{DateTime, Duration, Utc};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
+use pill_router_acp::credentials::load_vault_credential;
 use pill_router_acp::harness::ANTIGRAVITY_TOKEN_FILE;
-use pill_router_acp::{AcpError, HarnessManager, account_home};
+use pill_router_acp::{AcpError, AcpResult, HarnessManager, account_home};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::quota::{AccountQuota, Eligibility};
 use pill_router_core::routing::{
-    LockKind, ModelPoolRouter, PlannedTierKind, QuotaLock, SessionKey, SessionKeySource,
-    TierTarget, account_key,
+    LockKind, ModelPoolRouter, PlannedTierKind, SessionKey, SessionKeySource, TierTarget,
+    account_key,
 };
-use pill_router_core::{CallerIdentity, ConfigStore, Database, RouterConfig, SubscriptionProvider};
+use pill_router_core::{
+    CallerIdentity, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider,
+    Vault,
+};
 
 use crate::auth::AuthState;
 
@@ -44,8 +56,22 @@ const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
 pub const GRANT_BODY_LIMIT: usize = 64 * 1024;
 /// Token endpoint reported when the account home names none.
 pub const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
-/// A granted access token is valid for at least this long.
-pub const MIN_GRANT_VALIDITY_SECS: i64 = 30;
+/// A granted access token is valid for at least this long (the default and
+/// the floor of a request's `min_validity_secs`).
+pub const MIN_GRANT_VALIDITY_SECS: i64 = 120;
+/// Ceiling of a request's `min_validity_secs`.
+pub const MAX_GRANT_VALIDITY_SECS: i64 = 1800;
+/// Grants renew an access token once it expires within this long, so a
+/// caller renewing its lease every few minutes gets a fresh token at once.
+pub const GRANT_REFRESH_SKEW_SECS: i64 = 900;
+/// Renewal horizon beyond a request's `min_validity_secs`.
+const RENEW_HEADROOM_SECS: i64 = 120;
+/// Longest `model`, `session`, `account_id` or excluded account id accepted.
+pub const MAX_FIELD_BYTES: usize = 256;
+/// Most leases the ledger remembers (oldest expiry evicted first).
+pub const LEASE_LEDGER_CAP: usize = 4096;
+/// A lease is remembered this long past its token's expiry (late feedback).
+const LEASE_GRACE_SECS: i64 = 600;
 /// Lock on an account whose token could not be made fresh.
 const TOKEN_UNAVAILABLE_LOCK_SECS: i64 = 60;
 /// `rate_limited` feedback without `retry_after_secs`.
@@ -63,14 +89,88 @@ const REASON_UNAUTHORIZED: &str = "grant:unauthorized";
 /// Lock reason of `rate_limited` feedback.
 const REASON_RATE_LIMITED: &str = "grant:rate_limited";
 
+/// Who an access token was leased to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaseRecord {
+    pub account_id: String,
+    /// API key of the caller (`None` when the data plane is open).
+    pub api_key_id: Option<String>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Bounded in-memory map `sha256(access_token) -> lease`. Plaintext tokens
+/// are never stored. Expired leases (past a grace period) are pruned lazily;
+/// at capacity the lease expiring first is evicted.
+#[derive(Debug)]
+pub struct LeaseLedger {
+    cap: usize,
+    leases: HashMap<[u8; 32], LeaseRecord>,
+}
+
+impl LeaseLedger {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            leases: HashMap::new(),
+        }
+    }
+
+    /// A shared ledger with the default capacity.
+    pub fn shared() -> Arc<Mutex<LeaseLedger>> {
+        Arc::new(Mutex::new(Self::new(LEASE_LEDGER_CAP)))
+    }
+
+    fn digest(token: &str) -> [u8; 32] {
+        Sha256::digest(token.as_bytes()).into()
+    }
+
+    fn prune(&mut self, now: DateTime<Utc>) {
+        let grace = Duration::seconds(LEASE_GRACE_SECS);
+        self.leases.retain(|_, r| r.expires_at + grace > now);
+    }
+
+    /// Remember that `token` was leased as `lease`.
+    pub fn record(&mut self, token: &str, lease: LeaseRecord, now: DateTime<Utc>) {
+        self.prune(now);
+        let key = Self::digest(token);
+        if !self.leases.contains_key(&key) && self.leases.len() >= self.cap {
+            if let Some(oldest) = self
+                .leases
+                .iter()
+                .min_by_key(|(_, r)| r.expires_at)
+                .map(|(k, _)| *k)
+            {
+                self.leases.remove(&oldest);
+            }
+        }
+        self.leases.insert(key, lease);
+    }
+
+    /// The live lease of `token`, if it was issued here.
+    pub fn lookup(&mut self, token: &str, now: DateTime<Utc>) -> Option<LeaseRecord> {
+        self.prune(now);
+        self.leases.get(&Self::digest(token)).cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        self.leases.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.leases.is_empty()
+    }
+}
+
 /// Everything the grant routes need.
 #[derive(Clone)]
 pub struct GrantState {
     pub config: ConfigStore,
     pub db: Database,
+    pub vault: Arc<Vault>,
     pub pool: Arc<ModelPoolRouter>,
     pub harness: Arc<HarnessManager>,
     pub auth: AuthState,
+    pub leases: Arc<Mutex<LeaseLedger>>,
 }
 
 /// The two grant routes (mounted on the data plane, behind `api_gate`).
@@ -129,28 +229,87 @@ fn non_empty(s: Option<String>) -> Option<String> {
     s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// A trimmed optional field of at most [`MAX_FIELD_BYTES`] (else 400).
+fn bounded(name: &str, v: Option<String>) -> Result<Option<String>, Response> {
+    let v = non_empty(v);
+    if v.as_ref().is_some_and(|s| s.len() > MAX_FIELD_BYTES) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("`{name}` is longer than {MAX_FIELD_BYTES} bytes"),
+        ));
+    }
+    Ok(v)
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct GrantRequest {
     model: Option<String>,
     session: Option<String>,
-    exclude_accounts: Vec<String>,
+    /// `null` reads as empty.
+    exclude_accounts: Option<Vec<String>>,
+    /// Minimum remaining lifetime of the granted token, clamped to
+    /// [`MIN_GRANT_VALIDITY_SECS`]..=[`MAX_GRANT_VALIDITY_SECS`].
+    min_validity_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct FeedbackRequest {
     account_id: Option<String>,
     outcome: Option<String>,
-    #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
     session: Option<String>,
-    #[serde(default)]
     retry_after_secs: Option<u64>,
-    #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
     access_token: Option<String>,
+}
+
+/// The caller identity `api_gate` always attaches; absent means the route
+/// was mounted without the gate, so fail closed.
+fn caller_of(c: Option<Extension<CallerIdentity>>) -> Result<CallerIdentity, Response> {
+    c.map(|Extension(c)| c).ok_or_else(|| {
+        json_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "no caller identity on this request",
+        )
+    })
+}
+
+fn model_not_allowed(message: &str) -> Response {
+    json_error(StatusCode::FORBIDDEN, "model_not_allowed", message)
+}
+
+/// Model admission shared by both routes: a model-restricted API key must
+/// name a model it allows that an Antigravity tier serves (a leased token is
+/// good for any Antigravity model, so a key without an Antigravity model
+/// must never obtain one).
+fn admit_caller(
+    cfg: &RouterConfig,
+    caller: &CallerIdentity,
+    model: Option<&str>,
+) -> Result<(), Response> {
+    if caller.allowed_models.is_empty() {
+        return Ok(());
+    }
+    let Some(m) = model else {
+        return Err(model_not_allowed(
+            "this API key is restricted to specific models: name an allowed Antigravity model",
+        ));
+    };
+    if !caller.allows(m) {
+        return Err(model_not_allowed(&format!(
+            "model `{m}` is not allowed for this API key"
+        )));
+    }
+    if antigravity_route(cfg, Some(m)).is_none() {
+        return Err(model_not_allowed(&format!(
+            "model `{m}` is not served by Antigravity accounts"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `route` has a subscription tier served by Antigravity accounts.
@@ -358,16 +517,16 @@ fn verdict(
     }
 }
 
-/// Whether a lock means the account is rate limited (429) rather than
-/// unusable for another reason the grant broker found (503).
-fn is_rate_limit_lock(lock: &QuotaLock) -> bool {
-    ![
+/// Lock reasons the grant broker installs for problems other than a rate
+/// limit (sign-in, unusable token, rejected token).
+fn broker_non_rate_limit(reason: &str) -> bool {
+    [
         REASON_NEEDS_SIGNIN,
         REASON_TOKEN_UNAVAILABLE,
         REASON_UNAUTHORIZED,
     ]
     .iter()
-    .any(|p| lock.reason.starts_with(p))
+    .any(|p| reason.starts_with(p))
 }
 
 fn status_blocked(db: &Database, id: &str) -> bool {
@@ -375,6 +534,18 @@ fn status_blocked(db: &Database, id: &str) -> bool {
         .ok()
         .flatten()
         .is_some_and(|r| matches!(r.status.as_str(), "needs_signin" | "disabled"))
+}
+
+/// Whether `id` is out for a reason other than a rate limit: its stored
+/// status (`needs_signin`, `disabled`) or its quota flags (`needs_signin`,
+/// e.g. set with the proxy's hard auth lock, or `validation_required`).
+/// Hard locks alone do not say this: quota exhaustion installs them too.
+fn signin_blocked(s: &GrantState, id: &str) -> bool {
+    status_blocked(&s.db, id)
+        || s.pool
+            .quotas()
+            .get(id)
+            .is_some_and(|q| q.needs_signin || q.validation_required)
 }
 
 /// Candidate accounts in the order to try them.
@@ -410,6 +581,9 @@ fn candidates(
                         // A sticky account inside a short lock: a grant cannot
                         // wait, so it is not handed out.
                         if c.wait_ms.is_some_and(|w| w > 0) {
+                            continue;
+                        }
+                        if status_blocked(&s.db, &c.account_id) {
                             continue;
                         }
                         if let Some(a) = is_antigravity(cfg, &c.account_id) {
@@ -465,6 +639,38 @@ fn candidates(
     out
 }
 
+/// Run a token renewal on its own task, so a caller disconnecting mid-request
+/// never cancels a refresh between Google's answer and its persistence.
+async fn detached<F, T>(f: F) -> AcpResult<T>
+where
+    F: Future<Output = AcpResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::spawn(f)
+        .await
+        .unwrap_or_else(|e| Err(AcpError::Harness(format!("token renewal task failed: {e}"))))
+}
+
+/// The account's credential, renewed first when it expires within `skew_secs`.
+async fn token_with_skew(
+    h: &Arc<HarnessManager>,
+    account_id: &str,
+    skew_secs: i64,
+) -> AcpResult<Option<OAuthCredential>> {
+    let (h, id) = (h.clone(), account_id.to_string());
+    detached(async move { h.antigravity_token_with_skew(&id, skew_secs).await }).await
+}
+
+/// The account's credential, renewed when it still carries `rejected`.
+async fn token_rejected(
+    h: &Arc<HarnessManager>,
+    account_id: &str,
+    rejected: &str,
+) -> AcpResult<Option<OAuthCredential>> {
+    let (h, id, rejected) = (h.clone(), account_id.to_string(), rejected.to_string());
+    detached(async move { h.antigravity_token_rejected(&id, &rejected).await }).await
+}
+
 /// Non-secret fields of the account home's `acp_token.json`.
 struct TokenFileMeta {
     token_uri: Option<String>,
@@ -509,6 +715,21 @@ fn retry_after_secs(t: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     ((ms + 999) / 1000).max(1)
 }
 
+fn lock_needs_signin(s: &GrantState, key: &str, reason: &str) {
+    s.pool
+        .observe_rejection(key, LockKind::Hard, None, None, reason);
+}
+
+fn lock_transient(s: &GrantState, key: &str, reason: &str) {
+    s.pool.observe_rejection(
+        key,
+        LockKind::Transient,
+        Some(Duration::seconds(TOKEN_UNAVAILABLE_LOCK_SECS)),
+        None,
+        reason,
+    );
+}
+
 /// `POST /v1/grants/antigravity`.
 async fn grant(
     State(s): State<GrantState>,
@@ -518,41 +739,48 @@ async fn grant(
     if let Some(msg) = crate::guard::subscription_refusal(&s.auth) {
         return json_error(StatusCode::FORBIDDEN, "permission_error", &msg);
     }
+    let caller = match caller_of(caller) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let req: GrantRequest = match parse_object(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
-    let model = non_empty(req.model);
-    let session = non_empty(req.session);
-    let caller = caller.map(|Extension(c)| c).unwrap_or_default();
-    if let Some(m) = model.as_deref() {
-        if !caller.allows(m) {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "model_not_allowed",
-                &format!("model `{m}` is not allowed for this API key"),
-            );
+    let (model, session) = match (bounded("model", req.model), bounded("session", req.session)) {
+        (Ok(m), Ok(s)) => (m, s),
+        (Err(r), _) | (_, Err(r)) => return r,
+    };
+    let mut excluded: HashSet<String> = HashSet::new();
+    for a in req.exclude_accounts.unwrap_or_default() {
+        match bounded("exclude_accounts", Some(a)) {
+            Ok(Some(a)) => {
+                excluded.insert(a);
+            }
+            Ok(None) => {}
+            Err(r) => return r,
         }
     }
-    let excluded: HashSet<String> = req
-        .exclude_accounts
-        .into_iter()
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty())
-        .collect();
-
     let cfg = s.config.current();
-    let tried = candidates(&s, &cfg, model.as_deref(), session.as_deref(), &excluded);
+    if let Err(r) = admit_caller(&cfg, &caller, model.as_deref()) {
+        return r;
+    }
+    let min_validity = req.min_validity_secs.map_or(MIN_GRANT_VALIDITY_SECS, |v| {
+        i64::try_from(v)
+            .unwrap_or(i64::MAX)
+            .clamp(MIN_GRANT_VALIDITY_SECS, MAX_GRANT_VALIDITY_SECS)
+    });
+    let skew = GRANT_REFRESH_SKEW_SECS.max(min_validity + RENEW_HEADROOM_SECS);
 
+    let tried = candidates(&s, &cfg, model.as_deref(), session.as_deref(), &excluded);
     for acct in &tried {
         let key = account_key(&acct.id);
-        let cred = match s.harness.antigravity_token(&acct.id).await {
+        let cred = match token_with_skew(&s.harness, &acct.id, skew).await {
             Ok(Some(c)) => c,
             Ok(None) => continue,
             Err(AcpError::NeedsSignin { .. }) => {
                 tracing::warn!(account = %acct.id, "Antigravity grant: account needs sign-in");
-                s.pool
-                    .observe_rejection(&key, LockKind::Hard, None, None, REASON_NEEDS_SIGNIN);
+                lock_needs_signin(&s, &key, REASON_NEEDS_SIGNIN);
                 continue;
             }
             Err(e) => {
@@ -566,16 +794,11 @@ async fn grant(
         // No known expiry: renew once so the grant carries a real one.
         let cred = if cred.expires_at.is_none() {
             let current = cred.access_token.expose().to_string();
-            match s
-                .harness
-                .antigravity_token_rejected(&acct.id, &current)
-                .await
-            {
+            match token_rejected(&s.harness, &acct.id, &current).await {
                 Ok(Some(c)) => c,
                 Ok(None) => continue,
                 Err(AcpError::NeedsSignin { .. }) => {
-                    s.pool
-                        .observe_rejection(&key, LockKind::Hard, None, None, REASON_NEEDS_SIGNIN);
+                    lock_needs_signin(&s, &key, REASON_NEEDS_SIGNIN);
                     continue;
                 }
                 Err(e) => {
@@ -587,20 +810,22 @@ async fn grant(
             cred
         };
         let access = cred.access_token.expose();
-        let fresh_until = Utc::now() + Duration::seconds(MIN_GRANT_VALIDITY_SECS);
+        let now = s.pool.now();
+        let fresh_until = now + Duration::seconds(min_validity);
         let expires_at = match cred.expires_at {
             Some(t) if !access.is_empty() && t > fresh_until => t,
+            _ if cred.expires_at.is_none() || cred.refresh_token.is_none() => {
+                // Nothing the router can renew (no refresh token, no expiry,
+                // no known client): skip it for this grant only, without a
+                // router-wide lock that would also stop the account's harness.
+                tracing::warn!(account = %acct.id, "Antigravity grant: token cannot be renewed here; trying the next account");
+                continue;
+            }
             _ => {
-                // Renewal failed softly (network, token endpoint, no client):
-                // never hand out a token that is about to expire.
+                // Renewal failed softly (network, token endpoint): never hand
+                // out a token about to expire.
                 tracing::warn!(account = %acct.id, "Antigravity grant: no fresh access token; trying the next account");
-                s.pool.observe_rejection(
-                    &key,
-                    LockKind::Transient,
-                    Some(Duration::seconds(TOKEN_UNAVAILABLE_LOCK_SECS)),
-                    None,
-                    REASON_TOKEN_UNAVAILABLE,
-                );
+                lock_transient(&s, &key, REASON_TOKEN_UNAVAILABLE);
                 continue;
             }
         };
@@ -609,6 +834,15 @@ async fn grant(
             let aff = affinity_model(&cfg, model.as_deref());
             s.pool.bind(&aff, &session_key(sess), &key);
         }
+        s.leases.lock().record(
+            access,
+            LeaseRecord {
+                account_id: acct.id.clone(),
+                api_key_id: caller.api_key_id.clone(),
+                expires_at,
+            },
+            now,
+        );
         let meta = token_file_meta(&s, &acct.id);
         let mut out = Map::new();
         out.insert("account_id".into(), json!(acct.id));
@@ -662,9 +896,12 @@ async fn grant(
     let mut limited = false;
     let mut soonest: Option<DateTime<Utc>> = None;
     for a in &scope {
+        if signin_blocked(&s, &a.id) {
+            continue;
+        }
         let mut until = None;
         if let Some(lock) = s.pool.locks().get(&account_key(&a.id), now) {
-            if !is_rate_limit_lock(&lock) {
+            if broker_non_rate_limit(&lock.reason) {
                 continue;
             }
             limited = true;
@@ -701,16 +938,81 @@ async fn grant(
     json_error(StatusCode::SERVICE_UNAVAILABLE, "no_eligible_account", msg)
 }
 
+/// Renew after the provider rejected `rejected`: `Ok` when the account now
+/// holds a different token fresh for at least the minimum grant validity,
+/// else the lock the account deserves.
+async fn renew_after_rejection(
+    s: &GrantState,
+    account_id: &str,
+    rejected: &str,
+) -> Result<(), LockKind> {
+    match token_rejected(&s.harness, account_id, rejected).await {
+        Ok(Some(c)) => {
+            let fresh_until = s.pool.now() + Duration::seconds(MIN_GRANT_VALIDITY_SECS);
+            let access = c.access_token.expose();
+            let fresh = access != rejected
+                && !access.is_empty()
+                && c.expires_at.is_some_and(|t| t > fresh_until);
+            if fresh {
+                Ok(())
+            } else {
+                Err(LockKind::Transient)
+            }
+        }
+        Ok(None) => Err(LockKind::Transient),
+        Err(AcpError::NeedsSignin { .. }) => Err(LockKind::Hard),
+        Err(e) => {
+            tracing::warn!(account = %account_id, error = %e, "Antigravity grant: renewal after rejection failed");
+            Err(LockKind::Transient)
+        }
+    }
+}
+
+/// `unauthorized` feedback without the rejected token: renew when the stored
+/// token is expired, expiring within the grant skew or of unknown expiry (it
+/// was plausibly the one rejected); a token far from expiry cannot be proven
+/// stale, so the account is locked briefly instead.
+async fn renew_unnamed_rejection(s: &GrantState, account_id: &str) -> Result<(), LockKind> {
+    let stored = load_vault_credential(&s.db, &s.vault, AG, account_id)
+        .ok()
+        .flatten()
+        .filter(|c| !c.access_token.expose().is_empty());
+    let Some(stored) = stored else {
+        return Err(LockKind::Transient);
+    };
+    let horizon = s.pool.now() + Duration::seconds(GRANT_REFRESH_SKEW_SECS);
+    if stored.expires_at.is_some_and(|t| t > horizon) {
+        return Err(LockKind::Transient);
+    }
+    renew_after_rejection(s, account_id, stored.access_token.expose()).await
+}
+
 /// `POST /v1/grants/antigravity/feedback`.
-async fn feedback(State(s): State<GrantState>, body: Bytes) -> Response {
+async fn feedback(
+    State(s): State<GrantState>,
+    caller: Option<Extension<CallerIdentity>>,
+    body: Bytes,
+) -> Response {
     if let Some(msg) = crate::guard::subscription_refusal(&s.auth) {
         return json_error(StatusCode::FORBIDDEN, "permission_error", &msg);
     }
+    let caller = match caller_of(caller) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let req: FeedbackRequest = match parse_object(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
-    let Some(account_id) = non_empty(req.account_id) else {
+    let (account_id, model, session) = match (
+        bounded("account_id", req.account_id),
+        bounded("model", req.model),
+        bounded("session", req.session),
+    ) {
+        (Ok(a), Ok(m), Ok(s)) => (a, m, s),
+        (Err(r), _, _) | (_, Err(r), _) | (_, _, Err(r)) => return r,
+    };
+    let Some(account_id) = account_id else {
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -726,6 +1028,33 @@ async fn feedback(State(s): State<GrantState>, body: Bytes) -> Response {
         );
     }
     let cfg = s.config.current();
+    if let Err(r) = admit_caller(&cfg, &caller, model.as_deref()) {
+        return r;
+    }
+    // Feedback naming a leased token must come from its lessee, for its
+    // account. A model-restricted key may only report on tokens it leased.
+    let access_token = non_empty(req.access_token);
+    let lease = access_token
+        .as_deref()
+        .and_then(|t| s.leases.lock().lookup(t, s.pool.now()));
+    match &lease {
+        Some(l) if l.account_id != account_id || l.api_key_id != caller.api_key_id => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "this access token was not leased to this caller for this account",
+            );
+        }
+        Some(_) => {}
+        None if !caller.allowed_models.is_empty() => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "a model-restricted API key may only report feedback with an access token it leased",
+            );
+        }
+        None => {}
+    }
     if is_antigravity(&cfg, &account_id).is_none() {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -734,8 +1063,6 @@ async fn feedback(State(s): State<GrantState>, body: Bytes) -> Response {
         );
     }
     let key = account_key(&account_id);
-    let model = non_empty(req.model);
-    let session = non_empty(req.session);
     let aff = affinity_model(&cfg, model.as_deref());
     let ttl = Duration::seconds(cfg.affinity.session_ttl_secs as i64);
     // Drop the session's binding when it points at this account.
@@ -779,51 +1106,20 @@ async fn feedback(State(s): State<GrantState>, body: Bytes) -> Response {
             tracing::info!(account = %account_id, retry_after_secs = secs, "Antigravity grant reported rate limited");
         }
         "unauthorized" => {
-            let rejected = non_empty(req.access_token);
-            let renewed = match rejected.as_deref() {
-                Some(tok) => match s.harness.antigravity_token_rejected(&account_id, tok).await {
-                    Ok(Some(c)) => {
-                        let fresh_until = Utc::now() + Duration::seconds(MIN_GRANT_VALIDITY_SECS);
-                        let fresh = c.access_token.expose() != tok
-                            && !c.access_token.expose().is_empty()
-                            && c.expires_at.is_some_and(|t| t > fresh_until);
-                        if fresh {
-                            Ok(())
-                        } else {
-                            Err(LockKind::Transient)
-                        }
-                    }
-                    Ok(None) => Err(LockKind::Transient),
-                    Err(AcpError::NeedsSignin { .. }) => Err(LockKind::Hard),
-                    Err(e) => {
-                        tracing::warn!(account = %account_id, error = %e, "Antigravity grant: renewal after rejection failed");
-                        Err(LockKind::Transient)
-                    }
-                },
-                None => Err(LockKind::Transient),
+            let renewed = match access_token.as_deref() {
+                Some(tok) => renew_after_rejection(&s, &account_id, tok).await,
+                None => renew_unnamed_rejection(&s, &account_id).await,
             };
             match renewed {
                 Ok(()) => {
                     tracing::info!(account = %account_id, "renewed a rejected Antigravity grant token");
                 }
                 Err(LockKind::Hard) => {
-                    s.pool.observe_rejection(
-                        &key,
-                        LockKind::Hard,
-                        None,
-                        None,
-                        &reason(REASON_NEEDS_SIGNIN),
-                    );
+                    lock_needs_signin(&s, &key, &reason(REASON_NEEDS_SIGNIN));
                     unbind();
                 }
                 Err(LockKind::Transient) => {
-                    s.pool.observe_rejection(
-                        &key,
-                        LockKind::Transient,
-                        Some(Duration::seconds(TOKEN_UNAVAILABLE_LOCK_SECS)),
-                        None,
-                        &reason(REASON_UNAUTHORIZED),
-                    );
+                    lock_transient(&s, &key, &reason(REASON_UNAUTHORIZED));
                     unbind();
                 }
             }
@@ -916,22 +1212,13 @@ mod tests {
 
     #[test]
     fn broker_lock_reasons_are_not_rate_limits() {
-        let now = Utc::now();
-        let lock = |reason: &str| QuotaLock {
-            kind: LockKind::Transient,
-            rejected_at: now,
-            until: now + Duration::seconds(60),
-            reason: reason.into(),
-        };
-        assert!(!is_rate_limit_lock(&lock(REASON_NEEDS_SIGNIN)));
-        assert!(!is_rate_limit_lock(&lock(REASON_TOKEN_UNAVAILABLE)));
-        assert!(!is_rate_limit_lock(&lock(&format!(
-            "{REASON_UNAUTHORIZED}: x"
-        ))));
-        assert!(is_rate_limit_lock(&lock(&format!(
+        assert!(broker_non_rate_limit(REASON_NEEDS_SIGNIN));
+        assert!(broker_non_rate_limit(REASON_TOKEN_UNAVAILABLE));
+        assert!(broker_non_rate_limit(&format!("{REASON_UNAUTHORIZED}: x")));
+        assert!(!broker_non_rate_limit(&format!(
             "{REASON_RATE_LIMITED}: quota"
-        ))));
-        assert!(is_rate_limit_lock(&lock("upstream 429")));
+        )));
+        assert!(!broker_non_rate_limit("harness quota exhausted"));
     }
 
     #[test]
@@ -939,5 +1226,60 @@ mod tests {
         let now = Utc::now();
         assert_eq!(retry_after_secs(now + Duration::milliseconds(1500), now), 2);
         assert_eq!(retry_after_secs(now - Duration::seconds(5), now), 1);
+    }
+
+    fn lease(account: &str, key: Option<&str>, expires_at: DateTime<Utc>) -> LeaseRecord {
+        LeaseRecord {
+            account_id: account.into(),
+            api_key_id: key.map(str::to_string),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn ledger_stores_digests_and_prunes_after_grace() {
+        let now = Utc::now();
+        let mut l = LeaseLedger::new(8);
+        l.record(
+            "tok-1",
+            lease("ag-a", Some("k1"), now + Duration::hours(1)),
+            now,
+        );
+        assert_eq!(
+            l.lookup("tok-1", now),
+            Some(lease("ag-a", Some("k1"), now + Duration::hours(1)))
+        );
+        assert_eq!(l.lookup("tok-2", now), None);
+        // Plaintext tokens are never kept.
+        assert!(!format!("{l:?}").contains("tok-1"));
+        // Remembered through the grace period after expiry, then pruned.
+        let later = now + Duration::hours(1) + Duration::seconds(LEASE_GRACE_SECS - 1);
+        assert!(l.lookup("tok-1", later).is_some());
+        let gone = now + Duration::hours(1) + Duration::seconds(LEASE_GRACE_SECS + 1);
+        assert!(l.lookup("tok-1", gone).is_none());
+        assert!(l.is_empty());
+    }
+
+    #[test]
+    fn ledger_is_bounded_and_evicts_the_first_to_expire() {
+        let now = Utc::now();
+        let mut l = LeaseLedger::new(3);
+        for (i, mins) in [(0, 30), (1, 10), (2, 50)] {
+            l.record(
+                &format!("t{i}"),
+                lease("ag", None, now + Duration::minutes(mins)),
+                now,
+            );
+        }
+        l.record("t3", lease("ag", None, now + Duration::minutes(40)), now);
+        assert_eq!(l.len(), 3);
+        assert!(l.lookup("t1", now).is_none(), "soonest expiry evicted");
+        for t in ["t0", "t2", "t3"] {
+            assert!(l.lookup(t, now).is_some(), "{t}");
+        }
+        // Re-recording an existing token never evicts another.
+        l.record("t3", lease("ag", None, now + Duration::minutes(45)), now);
+        assert_eq!(l.len(), 3);
+        assert!(l.lookup("t0", now).is_some());
     }
 }

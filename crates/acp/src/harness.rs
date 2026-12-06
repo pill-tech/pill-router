@@ -1250,7 +1250,40 @@ pub async fn renew_expiring_antigravity_token(
     data_dir: &Path,
     account_id: &str,
 ) -> AcpResult<Option<OAuthCredential>> {
-    renew_antigravity_token_inner(config, db, vault, http, data_dir, account_id, None).await
+    renew_expiring_antigravity_token_with_skew(
+        config,
+        db,
+        vault,
+        http,
+        data_dir,
+        account_id,
+        crate::credentials::REFRESH_SKEW_SECS,
+    )
+    .await
+}
+
+/// [`renew_expiring_antigravity_token`] renewing once the access token
+/// expires within `skew_secs` (instead of the default refresh skew).
+pub async fn renew_expiring_antigravity_token_with_skew(
+    config: &ConfigStore,
+    db: &Database,
+    vault: &Vault,
+    http: &reqwest::Client,
+    data_dir: &Path,
+    account_id: &str,
+    skew_secs: i64,
+) -> AcpResult<Option<OAuthCredential>> {
+    renew_antigravity_token_inner(
+        config,
+        db,
+        vault,
+        http,
+        data_dir,
+        account_id,
+        None,
+        skew_secs.max(0),
+    )
+    .await
 }
 
 /// Renew the access token `rejected` (the provider just refused it), even if
@@ -1274,10 +1307,12 @@ pub async fn renew_rejected_antigravity_token(
         data_dir,
         account_id,
         Some(rejected),
+        crate::credentials::REFRESH_SKEW_SECS,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn renew_antigravity_token_inner(
     config: &ConfigStore,
     db: &Database,
@@ -1286,6 +1321,7 @@ async fn renew_antigravity_token_inner(
     data_dir: &Path,
     account_id: &str,
     rejected: Option<&str>,
+    skew_secs: i64,
 ) -> AcpResult<Option<OAuthCredential>> {
     let provider = SubscriptionProvider::Antigravity;
     let home = account_home(data_dir, provider, account_id);
@@ -1315,7 +1351,7 @@ async fn renew_antigravity_token_inner(
         let Some(expires_at) = cred.expires_at else {
             return Ok(Some(cred));
         };
-        let skew = chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
+        let skew = chrono::Duration::seconds(skew_secs);
         if expires_at > chrono::Utc::now() + skew {
             return Ok(Some(cred));
         }
@@ -1530,6 +1566,25 @@ impl HarnessManager {
             &self.http,
             &self.data_dir,
             account_id,
+        )
+        .await
+    }
+
+    /// [`HarnessManager::antigravity_token`] renewing once the access token
+    /// expires within `skew_secs` (e.g. a longer horizon for leased tokens).
+    pub async fn antigravity_token_with_skew(
+        &self,
+        account_id: &str,
+        skew_secs: i64,
+    ) -> AcpResult<Option<OAuthCredential>> {
+        renew_expiring_antigravity_token_with_skew(
+            &self.config,
+            &self.db,
+            &self.vault,
+            &self.http,
+            &self.data_dir,
+            account_id,
+            skew_secs,
         )
         .await
     }

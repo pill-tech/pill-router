@@ -25,7 +25,7 @@ pub use credentials::{
 pub use error::{AcpError, AcpResult};
 pub use harness::{
     AcpChild, ChildEvent, HarnessManager, account_home, renew_expiring_antigravity_token,
-    renew_rejected_antigravity_token,
+    renew_expiring_antigravity_token_with_skew, renew_rejected_antigravity_token,
 };
 pub use pollers::{
     AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, MusePoller, OpenAiPoller,
