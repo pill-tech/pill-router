@@ -1,14 +1,16 @@
 # pill-router with Docker Compose. See docs/docker.md.
 #
-#   mkdir -p config && docker compose up -d
+#   mkdir -p config && sudo chown 10001:10001 config && docker compose up -d
 #
-# ./config must be writable by uid 10001 (the container user):
-#   sudo chown 10001:10001 config
+# ./config must be writable by uid 10001 (the container user). Secret files
+# (PILL_ROUTER_PORTAL_PASSWORD_FILE) must be readable by uid 10001 too.
 services:
   pill-router:
     image: ghcr.io/pill-tech/pill-router:latest
     # build: .
     restart: unless-stopped
+    # Reap zombie processes (harness child processes, derived images).
+    init: true
     ports:
       # Loopback only. Put a reverse proxy in front (and set server.public_url)
       # before exposing it further.

@@ -2,6 +2,9 @@
 # pill-router from source: `docker build -t pill-router .`
 # Release images are built from prebuilt binaries by docker/Dockerfile.release.
 
+# Rust toolchain image (needs >= 1.85 for edition 2024; matches CI's stable).
+ARG RUST_VERSION=1.100
+
 FROM node:22-bookworm-slim AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
@@ -9,9 +12,11 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build && test -s dist/index.html
 
-FROM rust:1-bookworm AS rust-builder
+# Toolchain comes from the pinned image (RUST_VERSION, top). rust-toolchain.toml
+# is deliberately not copied: rustup would download a toolchain on every uncached build.
+FROM rust:${RUST_VERSION}-bookworm AS rust-builder
 WORKDIR /src
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY --from=web-builder /src/web/dist ./web/dist
 RUN rustc --version && cargo build --release --locked --bin pill-router \
@@ -43,7 +48,10 @@ ENV PILL_ROUTER_CONFIG=/config/pill-router.toml \
     HOME=/data
 EXPOSE 8317
 VOLUME ["/data", "/config"]
+# Probes the address the router actually bound (recorded in
+# /data/private/listen.addr), so a changed server.bind or `serve --bind` works.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/pill-router", "healthcheck"]
+    CMD ["/usr/local/bin/docker-entrypoint.sh", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-CMD ["serve", "--bind", "0.0.0.0:8317"]
+# server.bind comes from /config/pill-router.toml (0.0.0.0:8317 in the starter).
+CMD ["serve"]

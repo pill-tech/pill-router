@@ -50,7 +50,7 @@ sha256() {
 
 TARGETS=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
 
-# make_release TAG [MODE]; MODE: good (default), badsum, nosum
+# make_release TAG [MODE]; MODE: good (default), badsum, nosum, badbin (binary fails to run)
 make_release() {
 	local tag="$1" mode="${2:-good}" version="${1#v}"
 	local dir="$WORK/srv/releases/download/$tag"
@@ -60,11 +60,15 @@ make_release() {
 		local name="pill-router-${tag}-${t}"
 		local stage="$WORK/stage/$tag/$name"
 		mkdir -p "$stage"
-		cat >"$stage/pill-router" <<EOF
+		if [[ "$mode" == badbin ]]; then
+			printf '#!/bin/sh\necho "broken build" >&2\nexit 1\n' >"$stage/pill-router"
+		else
+			cat >"$stage/pill-router" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = version ]; then echo "pill-router ${version}"; exit 0; fi
 echo "fake pill-router" >&2; exit 2
 EOF
+		fi
 		chmod 0755 "$stage/pill-router"
 		printf '# example %s\n[server]\ndata_dir = "data"\n' "$tag" >"$stage/pill-router.example.toml"
 		printf 'readme\n' >"$stage/README.md"
@@ -94,6 +98,7 @@ make_release v9.8.7
 make_release v9.8.8 badsum
 make_release v9.8.9 nosum
 make_release v10.0.0-rc.1
+make_release v9.9.0 badbin
 
 # --- fake GitHub release server ---------------------------------------------
 mkdir -p "$WORK/py"
@@ -156,7 +161,9 @@ H="$WORK/home-latest"
 [[ -x "$H/.local/bin/pill-router" ]] || fail "binary installed in ~/.local/bin" "$LOG"
 [[ "$("$H/.local/bin/pill-router" version)" == "pill-router 9.8.7" ]] || fail "latest resolved to v9.8.7" "$LOG"
 grep -q "checksum verified" "$LOG" || fail "checksum verified message" "$LOG"
-grep -q "export PATH=\"$H/.local/bin:\$PATH\"" "$LOG" || fail "PATH hint printed" "$LOG"
+HBIN="$(cd "$H/.local/bin" && pwd -P)" # the installer prints the physical path
+grep -q "export PATH=\"$HBIN:\$PATH\"" "$LOG" || fail "PATH hint printed" "$LOG"
+grep -q "cd \"$H/.config/pill-router\"" "$LOG" || fail "next steps cd to the config directory" "$LOG"
 grep -q "# example v9.8.7" "$H/.config/pill-router/pill-router.example.toml" || fail "example config copied" "$LOG"
 [[ ! -e "$H/.config/pill-router/pill-router.toml" ]] || fail "no pill-router.toml created" "$LOG"
 if find "$H/.local/bin" -name '.pill-router.tmp*' | grep -q .; then fail "temp file left behind" "$LOG"; fi
@@ -187,6 +194,43 @@ fi
 [[ "$("$WORK/bin-flags/pill-router" version)" == "pill-router 9.8.7" ]] || fail "replaced in place" "$LOG"
 [[ -f "$WORK/xdg/pill-router/pill-router.example.toml" ]] || fail "XDG_CONFIG_HOME used" "$LOG"
 pass "env vars, XDG_CONFIG_HOME, bare version, in-place upgrade"
+
+# 3b. A binary that fails to run is never moved into place: the existing
+#     working install stays.
+LOG="$WORK/log3b"
+if ! run_install keep sh "$INSTALL_SH" --version v9.8.7 --dir "$WORK/bin-keep" >"$LOG" 2>&1; then
+	fail "install v9.8.7 before the broken upgrade" "$LOG"
+fi
+if run_install keep sh "$INSTALL_SH" --version v9.9.0 --dir "$WORK/bin-keep" >"$LOG" 2>&1; then
+	fail "a binary that fails to run must not install" "$LOG"
+fi
+grep -q "failed to run (existing install left untouched)" "$LOG" || fail "smoke failure reported" "$LOG"
+[[ "$("$WORK/bin-keep/pill-router" version)" == "pill-router 9.8.7" ]] || fail "existing binary kept" "$LOG"
+if find "$WORK/bin-keep" -name '.pill-router.tmp*' | grep -q .; then fail "temp file left behind" "$LOG"; fi
+pass "broken download is smoke-tested before mv and leaves the existing binary intact"
+
+# 3c. Another pill-router earlier on PATH (e.g. Homebrew): a notice names it.
+mkdir -p "$WORK/shadow" "$WORK/bin-shadowed"
+printf '#!/bin/sh\necho "pill-router 0.0.1"\n' >"$WORK/shadow/pill-router"
+chmod 0755 "$WORK/shadow/pill-router"
+LOG="$WORK/log3c"
+if ! EXTRA_PATH="$WORK/shadow:$WORK/bin-shadowed" run_install shadow sh "$INSTALL_SH" --version v9.8.7 \
+	--dir "$WORK/bin-shadowed" >"$LOG" 2>&1; then
+	fail "install with a shadowing pill-router" "$LOG"
+fi
+grep -q "another pill-router comes first on your PATH: $WORK/shadow/pill-router" "$LOG" || fail "shadow notice" "$LOG"
+if grep -q "export PATH" "$LOG"; then fail "no PATH hint when the dir is on PATH" "$LOG"; fi
+pass "notice when another pill-router comes first on PATH"
+
+# 3d. A truncated download (`curl | sh` cut off) runs nothing: main is called
+#     only on the last line.
+total="$(wc -c <"$INSTALL_SH")"
+for cut in $((total / 4)) $((total / 2)) $((total - 2)); do
+	head -c "$cut" "$INSTALL_SH" >"$WORK/truncated.sh"
+	run_install trunc sh "$WORK/truncated.sh" --version v9.8.7 --dir "$WORK/bin-trunc" >"$WORK/log3d" 2>&1 || true
+	[[ ! -e "$WORK/bin-trunc" ]] || fail "truncated installer (${cut} bytes) must not install" "$WORK/log3d"
+done
+pass "truncated installer runs nothing"
 
 # 4. Checksum mismatch: fails closed, installs nothing.
 LOG="$WORK/log4"
@@ -253,11 +297,16 @@ for t in "${TARGETS[@]}"; do
 done
 if grep -q '@[A-Z_]*@' "$FORMULA"; then fail "unreplaced placeholder" "$FORMULA"; fi
 grep -q 'environment_variables PATH: std_service_path_env' "$FORMULA" || fail "service PATH" "$FORMULA"
+grep -q 'unless config.sub!(/^data_dir = ' "$FORMULA" || fail "data_dir rewrite is checked (sub!)" "$FORMULA"
+grep -q 'odie "pill-router.example.toml has no' "$FORMULA" || fail "data_dir rewrite fails loudly" "$FORMULA"
 "$RENDER" --version 9.8.7 --checksums "$SUMS" --repo acme/router-fork | grep -q 'homepage "https://github.com/acme/router-fork"' ||
 	fail "--repo and stdout output"
 if command -v ruby >/dev/null 2>&1; then
 	ruby -c "$FORMULA" >"$LOG" 2>&1 || fail "ruby -c formula" "$LOG"
-	pass "formula renders with all four targets and passes ruby -c"
+	# The formula's data_dir rewrite must match the shipped example config.
+	ruby -e 'c = File.read(ARGV[0]); exit(c.sub!(/^data_dir = .*$/, "data_dir = \"x\"") ? 0 : 1)' \
+		"$ROOT/pill-router.example.toml" || fail "formula data_dir rewrite matches pill-router.example.toml"
+	pass "formula renders with all four targets, passes ruby -c, data_dir rewrite matches the example"
 elif [[ "${REQUIRE_RUBY:-0}" == 1 ]]; then
 	fail "ruby is required (REQUIRE_RUBY=1)"
 else

@@ -400,13 +400,16 @@ pub async fn serve(
     let config = load_config(config_path)?;
     // Resolve the bootstrap password before touching the data dir, so a
     // conflicting or unreadable setting fails before anything is created.
-    let portal_request = crate::portal_bootstrap::request_from_env(|k| std::env::var_os(k))?;
+    // Only the variables are inspected here; a password file is read later,
+    // and only while no password is stored.
+    let portal_spec = crate::portal_bootstrap::spec_from_env(|k| std::env::var_os(k))?;
     let services = bootstrap(config.clone(), pill_router_core::system_clock(), None)?;
     let cfg = config.current();
-    let outcome = crate::portal_bootstrap::apply(&services.db, portal_request)?;
+    let outcome = crate::portal_bootstrap::apply(&services.db, portal_spec)?;
     crate::portal_bootstrap::log_outcome(
         &outcome,
         cfg.auth.portal == pill_router_core::config::PortalAuthMode::Password,
+        services.db.portal_password_hash().ok().flatten().is_some(),
     );
     let bind = bind_override.unwrap_or_else(|| cfg.server.bind.clone());
     services.auth.set_effective_bind(&bind);
@@ -451,6 +454,7 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
+    let listen_addr_file = ListenAddrFile::write(&cfg.server.data_dir, &listener);
     tracing::info!(addr = %bind, portal = if ui::portal_built() { "embedded" } else { "fallback" }, "pill-router listening");
 
     let (sig_tx, mut sig_rx) = watch::channel(false);
@@ -473,5 +477,49 @@ pub async fn serve(
     }
     let _ = stop_tx.send(true);
     services.harness.shutdown().await;
+    drop(listen_addr_file);
     Ok(())
+}
+
+/// File name (under `<data_dir>/private`) holding the address `serve` is
+/// bound to, read by `pill-router healthcheck`.
+pub const LISTEN_ADDR_FILE: &str = "listen.addr";
+
+/// Path of the listen-address file for `data_dir`.
+pub fn listen_addr_path(data_dir: &Path) -> PathBuf {
+    pill_router_core::layout::DataLayout::of(data_dir)
+        .private
+        .join(LISTEN_ADDR_FILE)
+}
+
+/// The effective bound address, published for `healthcheck` and removed on
+/// graceful shutdown (best effort).
+struct ListenAddrFile(Option<PathBuf>);
+
+impl ListenAddrFile {
+    fn write(data_dir: &Path, listener: &tokio::net::TcpListener) -> Self {
+        let path = listen_addr_path(data_dir);
+        let addr = match listener.local_addr() {
+            Ok(a) => a.to_string(),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the bound address; healthcheck falls back to server.bind");
+                return Self(None);
+            }
+        };
+        match pill_router_core::layout::write_private_file(&path, addr.as_bytes()) {
+            Ok(()) => Self(Some(path)),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "could not record the bound address; healthcheck falls back to server.bind");
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for ListenAddrFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }

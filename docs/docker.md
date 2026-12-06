@@ -18,25 +18,32 @@ With Docker Compose ([`docker-compose.yml`](../docker-compose.yml)):
 
 ```bash
 mkdir -p config && sudo chown 10001:10001 config
-PILL_ROUTER_PORTAL_PASSWORD='choose-a-long-password' docker compose up -d
-open http://127.0.0.1:8317        # sign in with that password
+read -rs PILL_ROUTER_PORTAL_PASSWORD && export PILL_ROUTER_PORTAL_PASSWORD   # type a long password
+docker compose up -d
 ```
+
+Then open <http://127.0.0.1:8317> in a browser and sign in with that password.
 
 Or a single `docker run`:
 
 ```bash
 docker volume create pill-router-data
-docker run -d --name pill-router --restart unless-stopped \
+read -rs PILL_ROUTER_PORTAL_PASSWORD && export PILL_ROUTER_PORTAL_PASSWORD
+docker run -d --name pill-router --restart unless-stopped --init \
   -p 127.0.0.1:8317:8317 \
   -v pill-router-data:/data \
-  -e PILL_ROUTER_PORTAL_PASSWORD='choose-a-long-password' \
+  -e PILL_ROUTER_PORTAL_PASSWORD \
   --cap-drop ALL --security-opt no-new-privileges:true \
   ghcr.io/pill-tech/pill-router:latest
 ```
 
+`--init` (`init: true` in Compose) reaps exited child processes.
+
 Both publish the port on loopback only. The container listens on `0.0.0.0:8317` inside its network namespace.
 
-On first boot the entrypoint copies the starter config ([`docker/pill-router.docker.toml`](../docker/pill-router.docker.toml)) to `/config/pill-router.toml` when that file is missing and `/config` is writable. Edit it there; changes hot-reload. If `/config` is not writable by uid `10001`, the router runs from the image's copy of the starter config instead, and changes made in the portal are not saved.
+On first boot the entrypoint copies the starter config ([`docker/pill-router.docker.toml`](../docker/pill-router.docker.toml)) to `/config/pill-router.toml` when that file is missing and `/config` is writable. Edit it there; changes hot-reload. The file is created `0600` and owned by uid `10001`, so on Linux edit it with `sudo` (e.g. `sudo nano config/pill-router.toml`). If `/config` is not writable by uid `10001`, the router runs from the image's copy of the starter config instead, changes made in the portal are not saved, and the log names the fix (`sudo chown 10001:10001 ./config`).
+
+`server.bind` in that file is honored. Inside the container it must stay `0.0.0.0:<port>`; publish the same port (`-p 127.0.0.1:9000:9000`). Other commands run as given: `docker run --rm -it ghcr.io/pill-tech/pill-router sh` opens a shell, and `docker run --rm ghcr.io/pill-tech/pill-router version` prints the version without touching `/config`.
 
 ## Portal password
 
@@ -47,7 +54,9 @@ Set the first password with one of these (setting both is a startup error):
 - `PILL_ROUTER_PORTAL_PASSWORD_FILE`: path to a file holding the password, e.g. a Docker or Compose secret. Preferred, because the value stays out of `docker inspect`.
 - `PILL_ROUTER_PORTAL_PASSWORD`: the password itself.
 
-Either one is read only while no password is stored. A password shorter than 8 characters stops the router with an error. Once a password is stored, these variables are ignored with a warning, so you can remove them after first boot. In both forms a single trailing newline is ignored.
+Either one is read only while no password is stored. A password shorter than 8 characters, or a password file that is missing or unreadable, stops the router with an error. Once a password is stored, these variables are ignored with a warning and the file is not opened, so you can remove the variable and the secret after first boot. In both forms a single trailing newline is ignored.
+
+Without either one and no stored password, the router starts but portal sign-in stays locked; the startup log and the sign-in error say how to set one.
 
 With a Compose secret:
 
@@ -62,15 +71,17 @@ secrets:
     file: ./portal_password.txt
 ```
 
+Compose bind-mounts secret files with their host permissions, so the file must be readable by uid `10001` (e.g. `sudo chown 10001 portal_password.txt && chmod 0400 portal_password.txt`).
+
 To change the password later, use **Access → Change password** in the portal, or the CLI. The CLI needs the router stopped, because it holds the data directory lock. Changing the password signs out every portal session.
 
 ```bash
 docker compose stop pill-router
-printf '%s\n' 'new-long-password' | docker compose run --rm -T pill-router auth set-password --stdin
+read -rs PW && printf '%s\n' "$PW" | docker compose run --rm -T pill-router auth set-password --stdin; unset PW
 docker compose start pill-router
 ```
 
-With plain `docker run`, stop the container and run `docker run --rm -i -v pill-router-data:/data ghcr.io/pill-tech/pill-router auth set-password --stdin` with the same volumes.
+`read -rs` keeps the password out of your shell history. `--stdin` refuses an interactive terminal (the password would echo), so always pipe it. With plain `docker run`, stop the container and pipe it into `docker run --rm -i -v pill-router-data:/data ghcr.io/pill-tech/pill-router auth set-password --stdin` with the same volumes (add `-v ./config:/config` if you mount one).
 
 ## Volumes, master key and permissions
 
@@ -85,7 +96,7 @@ Stored credentials are encrypted with the master key. Without one, the router ge
 
 ## Health checks
 
-The image's `HEALTHCHECK` runs `pill-router healthcheck`, which requests `/healthz` on the configured `server.bind` (`0.0.0.0` is probed on `127.0.0.1`) and exits 0 on HTTP 200. Use `--url` or `PILL_ROUTER_HEALTHCHECK_URL` if the router listens elsewhere.
+The image's `HEALTHCHECK` runs `pill-router healthcheck`, which requests `/healthz` on the address the router actually bound (recorded in `/data/private/listen.addr`, falling back to `server.bind`; `0.0.0.0` is probed on `127.0.0.1`) and exits 0 on HTTP 200. It follows a changed `server.bind` or a `serve --bind 0.0.0.0:<port>` command automatically. Use `--url` or `PILL_ROUTER_HEALTHCHECK_URL` to probe something else.
 
 ## Reverse proxy and remote access
 
@@ -105,7 +116,7 @@ Requests whose `Host` header is not loopback, the `public_url` host or an `allow
 docker build -t pill-router .
 ```
 
-The root [`Dockerfile`](../Dockerfile) builds the Web Portal with Node 22, compiles the router with the stable Rust toolchain, and copies the binary into the same runtime stage the release image uses. Release images are built by [`docker/Dockerfile.release`](../docker/Dockerfile.release) from the binaries the release workflow has already tested.
+The root [`Dockerfile`](../Dockerfile) builds the Web Portal with Node 22, compiles the router with the Rust toolchain of the pinned `rust` image (`RUST_VERSION` build argument), and copies the binary into the same runtime stage the release image uses. Release images are built by [`docker/Dockerfile.release`](../docker/Dockerfile.release) from the binaries the release workflow has already tested.
 
 ## Custom harnesses
 

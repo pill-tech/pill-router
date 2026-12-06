@@ -61,8 +61,9 @@ enum Cmd {
     },
     /// Exit 0 when a running router answers `/healthz` with 200.
     Healthcheck {
-        /// URL to probe (default: `/healthz` on the configured `server.bind`,
-        /// with wildcard addresses probed on loopback).
+        /// URL to probe (default: `/healthz` on the address the router
+        /// recorded in `<data_dir>/private/listen.addr`, else on the
+        /// configured `server.bind`; wildcard addresses are probed on loopback).
         #[arg(long, env = "PILL_ROUTER_HEALTHCHECK_URL")]
         url: Option<String>,
     },
@@ -82,6 +83,11 @@ enum AuthAction {
         /// Read the password from a file (one trailing newline is ignored).
         #[arg(long, value_name = "PATH")]
         password_file: Option<PathBuf>,
+        /// Create the data directory when a relative `server.data_dir` does
+        /// not exist yet (otherwise refused, to avoid writing a password into
+        /// a stray `data/` under the current directory).
+        #[arg(long)]
+        create: bool,
     },
 }
 
@@ -203,16 +209,37 @@ async fn main() -> anyhow::Result<()> {
             AuthAction::SetPassword {
                 stdin,
                 password_file,
+                create,
             } => {
+                use std::io::IsTerminal;
                 init_tracing(true);
+                if stdin && std::io::stdin().is_terminal() {
+                    anyhow::bail!(
+                        "refusing to read password from an interactive terminal (it would echo); pipe it via stdin or use --password-file <path>"
+                    );
+                }
+                let config = app::load_config(cli.config.as_deref())?;
+                let data_dir = config.current().server.data_dir.clone();
+                let shown = std::path::absolute(&data_dir).unwrap_or_else(|_| data_dir.clone());
+                println!("Using data directory: {}", shown.display());
+                let existed = data_dir.exists();
+                if !existed && data_dir.is_relative() && !create {
+                    anyhow::bail!(
+                        "server.data_dir {:?} is relative and {} does not exist; run this from the directory the router runs in (e.g. `cd` to the config directory), set an absolute data_dir in the config, or pass --create",
+                        data_dir.display().to_string(),
+                        shown.display()
+                    );
+                }
                 let password = match (stdin, password_file) {
                     (true, None) => portal_bootstrap::read_password_stdin(std::io::stdin().lock())?,
                     (false, Some(path)) => portal_bootstrap::read_password_file(&path)?,
                     _ => anyhow::bail!("pass exactly one of --stdin or --password-file <path>"),
                 };
-                let config = app::load_config(cli.config.as_deref())?;
                 let db = app::open_database(&config)?;
                 portal_bootstrap::set_portal_password(&db, password.expose())?;
+                if !existed {
+                    println!("Initialized a new database in {}.", shown.display());
+                }
                 println!("Portal password updated; existing portal sessions were signed out.");
                 if config.current().auth.portal
                     != pill_router_core::config::PortalAuthMode::Password
@@ -227,29 +254,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Healthcheck { url } => {
             let url = match url {
                 Some(u) => u,
-                None => {
-                    // Same path as `serve`; a broken file falls back to the
-                    // default bind (a running router keeps its last good config).
-                    let path = cli
-                        .config
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("pill-router.toml"));
-                    let bind = if path.exists() {
-                        match pill_router_core::RouterConfig::load(&path) {
-                            Ok(c) => c.server.bind,
-                            Err(e) => {
-                                eprintln!(
-                                    "warning: {}: {e}; probing the default bind",
-                                    path.display()
-                                );
-                                pill_router_core::config::ServerConfig::default().bind
-                            }
-                        }
-                    } else {
-                        pill_router_core::config::ServerConfig::default().bind
-                    };
-                    healthcheck::url_for_bind(&bind)?
-                }
+                None => healthcheck_url(cli.config.clone())?,
             };
             match healthcheck::check(&url, healthcheck::DEFAULT_TIMEOUT).await {
                 Ok(()) => Ok(()),
@@ -264,4 +269,33 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Default healthcheck URL: the address a running router recorded in
+/// `<data_dir>/private/listen.addr`, else `server.bind` from the config (same
+/// path as `serve`). A broken config falls back to the defaults (a running
+/// router keeps its last good config). Read-only: nothing is created.
+fn healthcheck_url(config: Option<PathBuf>) -> anyhow::Result<String> {
+    let path = config.unwrap_or_else(|| PathBuf::from("pill-router.toml"));
+    let server = if path.exists() {
+        match pill_router_core::RouterConfig::load(&path) {
+            Ok(c) => c.server,
+            Err(e) => {
+                eprintln!("warning: {}: {e}; probing the default bind", path.display());
+                pill_router_core::config::ServerConfig::default()
+            }
+        }
+    } else {
+        pill_router_core::config::ServerConfig::default()
+    };
+    if let Ok(addr) = std::fs::read_to_string(app::listen_addr_path(&server.data_dir)) {
+        let addr = addr.trim();
+        if !addr.is_empty() {
+            match healthcheck::url_for_bind(addr) {
+                Ok(url) => return Ok(url),
+                Err(e) => eprintln!("warning: ignoring recorded listen address: {e}"),
+            }
+        }
+    }
+    healthcheck::url_for_bind(&server.bind)
 }

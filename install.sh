@@ -6,6 +6,9 @@
 #   curl -fsSL .../install.sh | sh -s -- --version v0.1.1 --dir /usr/local/bin
 #
 # It never edits shell startup files and never overwrites pill-router.toml.
+# Everything runs from main(), called on the last line, so a truncated
+# download (`curl | sh` cut off mid-stream) cannot run part of the script.
+
 
 set -eu
 
@@ -59,46 +62,44 @@ cleanup() {
 	fi
 }
 
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
-
 need_arg() {
 	if [ "$2" -lt 2 ]; then
 		die "$1 needs a value"
 	fi
 }
 
-while [ "$#" -gt 0 ]; do
-	case "$1" in
-	--version)
-		need_arg "$1" "$#"
-		VERSION="$2"
-		shift 2
-		;;
-	--version=*)
-		VERSION="${1#*=}"
-		shift
-		;;
-	--dir)
-		need_arg "$1" "$#"
-		INSTALL_DIR="$2"
-		shift 2
-		;;
-	--dir=*)
-		INSTALL_DIR="${1#*=}"
-		shift
-		;;
-	-h | --help)
-		usage
-		exit 0
-		;;
-	*)
-		usage >&2
-		die "unknown option: $1"
-		;;
-	esac
-done
+parse_args() {
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--version)
+			need_arg "$1" "$#"
+			VERSION="$2"
+			shift 2
+			;;
+		--version=*)
+			VERSION="${1#*=}"
+			shift
+			;;
+		--dir)
+			need_arg "$1" "$#"
+			INSTALL_DIR="$2"
+			shift 2
+			;;
+		--dir=*)
+			INSTALL_DIR="${1#*=}"
+			shift
+			;;
+		-h | --help)
+			usage
+			exit 0
+			;;
+		*)
+			usage >&2
+			die "unknown option: $1"
+			;;
+		esac
+	done
+}
 
 has() {
 	command -v "$1" >/dev/null 2>&1
@@ -112,34 +113,48 @@ valid_tag() {
 	printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 }
 
-case "$REPO" in
-*[!A-Za-z0-9_./-]* | /* | */ | */*/* | "") die "invalid PILL_ROUTER_REPO: $REPO" ;;
-*/*) ;;
-*) die "invalid PILL_ROUTER_REPO: $REPO" ;;
-esac
-
 # --- downloader ------------------------------------------------------------
 
-if has curl; then
-	DOWNLOADER=curl
-elif has wget; then
-	DOWNLOADER=wget
-else
-	die "curl or wget is required"
-fi
+DOWNLOADER=""
+CURL_PROTO="=https"
+WGET_FLAGS=""
 
-# Only https by default; a custom PILL_ROUTER_BASE_URL may use http (tests, mirrors).
-if [ -n "$BASE_URL" ]; then
-	CURL_PROTO="=http,https"
-else
-	CURL_PROTO="=https"
-fi
+setup_downloader() {
+	if has curl; then
+		DOWNLOADER=curl
+	elif has wget; then
+		DOWNLOADER=wget
+	else
+		die "curl or wget is required"
+	fi
+	# Only https by default; a custom PILL_ROUTER_BASE_URL may use http (tests, mirrors).
+	if [ -n "$BASE_URL" ]; then
+		CURL_PROTO="=http,https"
+		case "$BASE_URL" in
+		http://*) warn "PILL_ROUTER_BASE_URL uses plain http; downloads are only protected by the checksum file from the same server" ;;
+		esac
+	else
+		CURL_PROTO="=https"
+		if [ "$DOWNLOADER" = wget ]; then
+			# GNU wget / wget2 can enforce https and TLS 1.2; BusyBox wget has
+			# neither flag, so probe before passing them.
+			wget_help="$(wget --help 2>&1 || true)"
+			case "$wget_help" in
+			*--https-only*) WGET_FLAGS="$WGET_FLAGS --https-only" ;;
+			esac
+			case "$wget_help" in
+			*--secure-protocol*) WGET_FLAGS="$WGET_FLAGS --secure-protocol=TLSv1_2" ;;
+			esac
+		fi
+	fi
+}
 
 download() {
 	if [ "$DOWNLOADER" = curl ]; then
 		curl --proto "$CURL_PROTO" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"
 	else
-		wget -q -O "$2" "$1"
+		# shellcheck disable=SC2086 # WGET_FLAGS is a list of flags without spaces
+		wget -q $WGET_FLAGS -O "$2" "$1"
 	fi
 }
 
@@ -149,8 +164,31 @@ effective_url() {
 		curl --proto "$CURL_PROTO" --tlsv1.2 -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "$1"
 	else
 		# GNU wget prints "Location: <url> [following]"; keep only the URL.
-		wget -S -O /dev/null "$1" 2>&1 | tr -d '\r' | sed -n 's/^ *[Ll]ocation: *\([^ ]*\).*/\1/p' | tail -n 1
+		# shellcheck disable=SC2086 # WGET_FLAGS is a list of flags without spaces
+		wget -S $WGET_FLAGS -O /dev/null "$1" 2>&1 | tr -d '\r' | sed -n 's/^ *[Ll]ocation: *\([^ ]*\).*/\1/p' | tail -n 1
 	fi
+}
+
+# Physical path of an existing directory (symlinks resolved), or nothing.
+real_dir() {
+	(cd "$1" 2>/dev/null && pwd -P) || true
+}
+
+# Whether directory $1 (a physical path) is on PATH, comparing physical paths.
+on_path() {
+	want="$1"
+	old_ifs="$IFS"
+	IFS=:
+	# shellcheck disable=SC2086 # split PATH on ':'
+	set -- ${PATH:-}
+	IFS="$old_ifs"
+	for entry in "$@"; do
+		[ -n "$entry" ] || continue
+		if [ "$entry" = "$want" ] || [ "$(real_dir "$entry")" = "$want" ]; then
+			return 0
+		fi
+	done
+	return 1
 }
 
 # --- platform ----------------------------------------------------------------
@@ -226,136 +264,171 @@ sha256_of() {
 	fi
 }
 
-# --- resolve -----------------------------------------------------------------
+main() {
+	trap cleanup EXIT
+	trap 'cleanup; exit 130' INT
+	trap 'cleanup; exit 143' TERM
 
-TARGET="$(detect_target)"
-if [ "${TARGET#*linux}" != "$TARGET" ]; then
-	check_libc
-fi
+	parse_args "$@"
 
-if [ -n "$BASE_URL" ]; then
-	BASE_URL="${BASE_URL%/}"
-else
-	BASE_URL="https://github.com/${REPO}/releases/download"
-fi
-
-if [ -z "$VERSION" ]; then
-	case "$BASE_URL" in
-	*/download) LATEST_URL="${BASE_URL%/download}/latest" ;;
-	*) die "set --version when PILL_ROUTER_BASE_URL does not end in /download" ;;
+	case "$REPO" in
+	*[!A-Za-z0-9_./-]* | /* | */ | */*/* | "") die "invalid PILL_ROUTER_REPO: $REPO" ;;
+	*/*) ;;
+	*) die "invalid PILL_ROUTER_REPO: $REPO" ;;
 	esac
-	final="$(effective_url "$LATEST_URL")" || die "could not resolve the latest release from $LATEST_URL"
-	VERSION="${final%/}"
-	VERSION="${VERSION##*/}"
-	if ! valid_tag "$VERSION"; then
-		die "could not resolve the latest release (got '$final'); pass --version vX.Y.Z"
+
+	setup_downloader
+
+	# --- resolve -----------------------------------------------------------------
+
+	TARGET="$(detect_target)"
+	if [ "${TARGET#*linux}" != "$TARGET" ]; then
+		check_libc
 	fi
-else
-	case "$VERSION" in
-	[0-9]*) VERSION="v$VERSION" ;;
+
+	if [ -n "$BASE_URL" ]; then
+		BASE_URL="${BASE_URL%/}"
+	else
+		BASE_URL="https://github.com/${REPO}/releases/download"
+	fi
+
+	if [ -z "$VERSION" ]; then
+		case "$BASE_URL" in
+		*/download) LATEST_URL="${BASE_URL%/download}/latest" ;;
+		*) die "set --version when PILL_ROUTER_BASE_URL does not end in /download" ;;
+		esac
+		final="$(effective_url "$LATEST_URL")" || die "could not resolve the latest release from $LATEST_URL"
+		VERSION="${final%/}"
+		VERSION="${VERSION##*/}"
+		if ! valid_tag "$VERSION"; then
+			die "could not resolve the latest release (got '$final'); pass --version vX.Y.Z"
+		fi
+	else
+		case "$VERSION" in
+		[0-9]*) VERSION="v$VERSION" ;;
+		esac
+		valid_tag "$VERSION" || die "invalid version '$VERSION' (expected vMAJOR.MINOR.PATCH[-PRERELEASE])"
+	fi
+
+	if [ -z "$INSTALL_DIR" ]; then
+		[ -n "${HOME:-}" ] || die "HOME is not set; pass --dir"
+		INSTALL_DIR="$HOME/.local/bin"
+	fi
+
+	ASSET="pill-router-${VERSION}-${TARGET}.tar.gz"
+	say "installing pill-router ${VERSION} (${TARGET}) into ${INSTALL_DIR}"
+
+	TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t pill-router)"
+	[ -d "$TMP_DIR" ] || die "could not create a temporary directory"
+
+	# --- download and verify -----------------------------------------------------
+
+	download "${BASE_URL}/${VERSION}/${ASSET}" "$TMP_DIR/$ASSET" ||
+		die "download failed: ${BASE_URL}/${VERSION}/${ASSET}"
+	download "${BASE_URL}/${VERSION}/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" ||
+		die "download failed: ${BASE_URL}/${VERSION}/SHA256SUMS.txt"
+
+	expected="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) {print $1}' "$TMP_DIR/SHA256SUMS.txt" | tr 'A-F' 'a-f')"
+	case "$expected" in
+	"") die "SHA256SUMS.txt has no entry for $ASSET" ;;
+	*"
+	"*) die "SHA256SUMS.txt has more than one entry for $ASSET" ;;
 	esac
-	valid_tag "$VERSION" || die "invalid version '$VERSION' (expected vMAJOR.MINOR.PATCH[-PRERELEASE])"
-fi
+	if ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+		die "SHA256SUMS.txt entry for $ASSET is not a SHA-256"
+	fi
+	actual="$(sha256_of "$TMP_DIR/$ASSET" | tr 'A-F' 'a-f')"
+	if [ "$actual" != "$expected" ]; then
+		die "checksum mismatch for $ASSET (expected $expected, got $actual)"
+	fi
+	say "checksum verified"
 
-if [ -z "$INSTALL_DIR" ]; then
-	[ -n "${HOME:-}" ] || die "HOME is not set; pass --dir"
-	INSTALL_DIR="$HOME/.local/bin"
-fi
+	# --- extract -----------------------------------------------------------------
 
-ASSET="pill-router-${VERSION}-${TARGET}.tar.gz"
-say "installing pill-router ${VERSION} (${TARGET}) into ${INSTALL_DIR}"
+	if tar -tzf "$TMP_DIR/$ASSET" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+		die "archive contains unsafe paths"
+	fi
+	mkdir "$TMP_DIR/x"
+	tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/x"
+	SRC_DIR="$TMP_DIR/x/pill-router-${VERSION}-${TARGET}"
+	SRC_BIN="$SRC_DIR/pill-router"
+	if [ ! -f "$SRC_BIN" ] || [ -L "$SRC_BIN" ]; then
+		die "archive has no pill-router binary"
+	fi
 
-TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t pill-router)"
-[ -d "$TMP_DIR" ] || die "could not create a temporary directory"
+	# --- install -----------------------------------------------------------------
 
-# --- download and verify -----------------------------------------------------
+	mkdir -p "$INSTALL_DIR"
+	INSTALL_DIR="$(real_dir "$INSTALL_DIR")"
+	[ -n "$INSTALL_DIR" ] || die "could not resolve the install directory"
+	DEST="$INSTALL_DIR/pill-router"
+	TMP_BIN="$INSTALL_DIR/.pill-router.tmp.$$"
+	cp "$SRC_BIN" "$TMP_BIN"
+	chmod 0755 "$TMP_BIN"
+	if [ "$(uname -s)" = Darwin ]; then
+		xattr -d com.apple.quarantine "$TMP_BIN" 2>/dev/null || true
+	fi
+	# Run the new binary before it replaces anything: a broken download never
+	# clobbers a working install.
+	if ! smoke="$("$TMP_BIN" version 2>&1)"; then
+		rm -f "$TMP_BIN"
+		TMP_BIN=""
+		die "the downloaded binary failed to run (existing install left untouched): $smoke"
+	fi
+	mv -f "$TMP_BIN" "$DEST"
+	TMP_BIN=""
 
-download "${BASE_URL}/${VERSION}/${ASSET}" "$TMP_DIR/$ASSET" ||
-	die "download failed: ${BASE_URL}/${VERSION}/${ASSET}"
-download "${BASE_URL}/${VERSION}/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" ||
-	die "download failed: ${BASE_URL}/${VERSION}/SHA256SUMS.txt"
+	CONFIG_DIR=""
+	if [ -f "$SRC_DIR/pill-router.example.toml" ]; then
+		if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+			CONFIG_DIR="$XDG_CONFIG_HOME/pill-router"
+		elif [ -n "${HOME:-}" ]; then
+			CONFIG_DIR="$HOME/.config/pill-router"
+		fi
+		if [ -n "$CONFIG_DIR" ]; then
+			mkdir -p "$CONFIG_DIR"
+			# Only the example is (re)written; pill-router.toml is never touched.
+			cp "$SRC_DIR/pill-router.example.toml" "$CONFIG_DIR/pill-router.example.toml"
+		fi
+	fi
 
-expected="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) {print $1}' "$TMP_DIR/SHA256SUMS.txt" | tr 'A-F' 'a-f')"
-case "$expected" in
-"") die "SHA256SUMS.txt has no entry for $ASSET" ;;
-*"
-"*) die "SHA256SUMS.txt has more than one entry for $ASSET" ;;
-esac
-if ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
-	die "SHA256SUMS.txt entry for $ASSET is not a SHA-256"
-fi
-actual="$(sha256_of "$TMP_DIR/$ASSET" | tr 'A-F' 'a-f')"
-if [ "$actual" != "$expected" ]; then
-	die "checksum mismatch for $ASSET (expected $expected, got $actual)"
-fi
-say "checksum verified"
+	say "installed: $smoke"
 
-# --- extract -----------------------------------------------------------------
+	# --- next steps --------------------------------------------------------------
 
-if tar -tzf "$TMP_DIR/$ASSET" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
-	die "archive contains unsafe paths"
-fi
-mkdir "$TMP_DIR/x"
-tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/x"
-SRC_DIR="$TMP_DIR/x/pill-router-${VERSION}-${TARGET}"
-SRC_BIN="$SRC_DIR/pill-router"
-if [ ! -f "$SRC_BIN" ] || [ -L "$SRC_BIN" ]; then
-	die "archive has no pill-router binary"
-fi
-
-# --- install -----------------------------------------------------------------
-
-mkdir -p "$INSTALL_DIR"
-DEST="$INSTALL_DIR/pill-router"
-TMP_BIN="$INSTALL_DIR/.pill-router.tmp.$$"
-cp "$SRC_BIN" "$TMP_BIN"
-chmod 0755 "$TMP_BIN"
-if [ "$(uname -s)" = Darwin ]; then
-	xattr -d com.apple.quarantine "$TMP_BIN" 2>/dev/null || true
-fi
-mv -f "$TMP_BIN" "$DEST"
-TMP_BIN=""
-
-CONFIG_DIR=""
-if [ -f "$SRC_DIR/pill-router.example.toml" ]; then
-	if [ -n "${XDG_CONFIG_HOME:-}" ]; then
-		CONFIG_DIR="$XDG_CONFIG_HOME/pill-router"
-	elif [ -n "${HOME:-}" ]; then
-		CONFIG_DIR="$HOME/.config/pill-router"
+	printf '\n'
+	CMD="pill-router"
+	if ! on_path "$INSTALL_DIR"; then
+		CMD="$DEST"
+		# shellcheck disable=SC2016 # print a literal $PATH for the user to paste
+		printf '%s is not on your PATH. Add it for this shell with:\n\n  export PATH="%s:$PATH"\n\n' "$INSTALL_DIR" "$INSTALL_DIR"
+	else
+		found="$(command -v pill-router 2>/dev/null || true)"
+		case "$found" in
+		/*)
+			found_real="$(real_dir "$(dirname "$found")")/$(basename "$found")"
+			if [ "$found_real" != "$DEST" ]; then
+				CMD="$DEST"
+				printf 'Note: another pill-router comes first on your PATH: %s\n(for example a Homebrew install). Run %s, or put %s earlier on PATH.\n\n' "$found" "$DEST" "$INSTALL_DIR"
+			fi
+			;;
+		esac
 	fi
 	if [ -n "$CONFIG_DIR" ]; then
-		mkdir -p "$CONFIG_DIR"
-		# Only the example is (re)written; pill-router.toml is never touched.
-		cp "$SRC_DIR/pill-router.example.toml" "$CONFIG_DIR/pill-router.example.toml"
+		CONFIG="$CONFIG_DIR/pill-router.toml"
+		printf 'Next steps. Relative paths in the config (data_dir = "data") resolve from the\n'
+		printf 'current directory, so run these from the config directory (the background\n'
+		printf 'service does the same), or set an absolute data_dir in pill-router.toml:\n'
+		printf '  cd "%s"\n' "$CONFIG_DIR"
+		if [ ! -f "$CONFIG" ]; then
+			printf '  cp pill-router.example.toml pill-router.toml   # then edit it\n'
+		fi
+		printf '  %s --config "%s" doctor\n' "$CMD" "$CONFIG"
+		printf '  %s --config "%s" serve     # http://127.0.0.1:8317\n' "$CMD" "$CONFIG"
+		printf '  %s --config "%s" service install   # run in the background\n' "$CMD" "$CONFIG"
+	else
+		printf 'Next steps: %s doctor, then %s serve\n' "$CMD" "$CMD"
 	fi
-fi
+}
 
-if ! smoke="$("$DEST" version 2>&1)"; then
-	die "installed binary failed to run: $smoke"
-fi
-say "installed: $smoke"
-
-# --- next steps --------------------------------------------------------------
-
-printf '\n'
-CMD="pill-router"
-case ":${PATH:-}:" in
-*":$INSTALL_DIR:"*) ;;
-*)
-	CMD="$DEST"
-	# shellcheck disable=SC2016 # print a literal $PATH for the user to paste
-	printf '%s is not on your PATH. Add it for this shell with:\n\n  export PATH="%s:$PATH"\n\n' "$INSTALL_DIR" "$INSTALL_DIR"
-	;;
-esac
-if [ -n "$CONFIG_DIR" ]; then
-	CONFIG="$CONFIG_DIR/pill-router.toml"
-	printf 'Next steps:\n'
-	if [ ! -f "$CONFIG" ]; then
-		printf '  cp "%s/pill-router.example.toml" "%s"   # then edit it\n' "$CONFIG_DIR" "$CONFIG"
-	fi
-	printf '  %s --config "%s" doctor\n' "$CMD" "$CONFIG"
-	printf '  %s --config "%s" serve     # http://127.0.0.1:8317\n' "$CMD" "$CONFIG"
-	printf '  %s --config "%s" service install   # run in the background\n' "$CMD" "$CONFIG"
-else
-	printf 'Next steps: %s doctor, then %s serve\n' "$CMD" "$CMD"
-fi
+main "$@"

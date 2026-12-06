@@ -33,7 +33,10 @@ ENV PILL_ROUTER_CONFIG=/config/pill-router.toml \
     HOME=/data
 EXPOSE 8317
 VOLUME ["/data", "/config"]
+# Probes the address the router actually bound (recorded in
+# /data/private/listen.addr), so a changed server.bind or `serve --bind` works.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/pill-router", "healthcheck"]
+    CMD ["/usr/local/bin/docker-entrypoint.sh", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-CMD ["serve", "--bind", "0.0.0.0:8317"]
+# server.bind comes from /config/pill-router.toml (0.0.0.0:8317 in the starter).
+CMD ["serve"]

@@ -13,9 +13,12 @@ VOL_CONFIG="$ID-config"
 PASSWORD="test-password-1234"
 WORK="$(mktemp -d)"
 
+CUR="$NAME" # container whose logs a failure prints
+
 cleanup() {
-	docker rm -f "$NAME" "$NAME-ro" >/dev/null 2>&1 || true
-	docker volume rm -f "$VOL_DATA" "$VOL_CONFIG" "$ID-ro-data" >/dev/null 2>&1 || true
+	docker rm -f "$NAME" "$NAME-ro" "$NAME-nopw" "$NAME-sec" "$NAME-bind" >/dev/null 2>&1 || true
+	# shellcheck disable=SC2046
+	docker volume rm -f $(docker volume ls -q --filter "name=^${ID}-") >/dev/null 2>&1 || true
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -29,7 +32,7 @@ pass() {
 }
 fail() {
 	printf 'FAIL %s\n' "$1" >&2
-	docker logs "$NAME" 2>&1 | tail -n 40 | sed 's/^/     | /' >&2 || true
+	docker logs "$CUR" 2>&1 | tail -n 40 | sed 's/^/     | /' >&2 || true
 	exit 1
 }
 
@@ -37,22 +40,50 @@ json_field() { # json_field FILE EXPR  (EXPR indexes `d`, e.g. d["portal"])
 	python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"
 }
 
-start() { # start [extra docker run args...]
-	docker run -d --name "$NAME" -p 127.0.0.1::8317 \
-		-v "$VOL_DATA:/data" -v "$VOL_CONFIG:/config" \
+start_as() { # start_as NAME DATA_VOLUME CONFIG_VOLUME [docker run args...] [-- IMAGE ARGS...]
+	local name="$1" data="$2" config="$3"
+	shift 3
+	local run_args=() cmd_args=()
+	while [[ "$#" -gt 0 ]]; do
+		if [[ "$1" == -- ]]; then
+			shift
+			cmd_args=("$@")
+			break
+		fi
+		run_args+=("$1")
+		shift
+	done
+	CUR="$name"
+	docker run -d --name "$name" -p 127.0.0.1::8317 \
+		-v "$data:/data" -v "$config:/config" \
 		--cap-drop ALL --security-opt no-new-privileges:true \
-		"$@" "$IMAGE" >/dev/null
+		"${run_args[@]}" "$IMAGE" "${cmd_args[@]}" >/dev/null
 	for _ in $(seq 1 60); do
-		if docker exec "$NAME" pill-router healthcheck >/dev/null 2>&1; then
-			BASE="http://$(docker port "$NAME" 8317/tcp | head -n 1)"
+		if docker exec "$name" pill-router healthcheck >/dev/null 2>&1; then
+			BASE="http://$(docker port "$name" 8317/tcp | head -n 1)"
 			return 0
 		fi
-		if [[ "$(docker inspect -f '{{.State.Running}}' "$NAME")" != true ]]; then
-			fail "container exited during startup"
+		if [[ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]]; then
+			fail "container $name exited during startup"
 		fi
 		sleep 1
 	done
-	fail "container never answered healthcheck"
+	fail "container $name never answered healthcheck"
+}
+
+start() { # start [extra docker run args...]
+	start_as "$NAME" "$VOL_DATA" "$VOL_CONFIG" "$@"
+}
+
+wait_healthy() { # wait_healthy NAME: Docker's own HEALTHCHECK status reaches healthy
+	local health=""
+	for _ in $(seq 1 60); do
+		health="$(docker inspect -f '{{.State.Health.Status}}' "$1")"
+		[[ "$health" == healthy ]] && return 0
+		sleep 1
+	done
+	CUR="$1"
+	fail "HEALTHCHECK status of $1 is healthy (got $health)"
 }
 
 login() { # login PASSWORD -> prints HTTP status, writes $WORK/cookie on success
@@ -68,6 +99,16 @@ login() { # login PASSWORD -> prints HTTP status, writes $WORK/cookie on success
 settings_status() { # settings_status COOKIE -> HTTP status of /api/auth/settings
 	curl -sS -o "$WORK/settings.json" -w '%{http_code}' -H "cookie: $1" "$BASE/api/auth/settings"
 }
+
+# 0: entrypoint. Utilities run as given; only `serve` seeds /config.
+out="$(docker run --rm -v "$ID-ep-config:/config" "$IMAGE" version)"
+[[ "$out" == "pill-router "* ]] || fail "version runs through the entrypoint (got '$out')"
+docker run --rm -v "$ID-ep-config:/config" "$IMAGE" healthcheck --help >/dev/null || fail "healthcheck --help"
+docker run --rm -v "$ID-ep-config:/config" "$IMAGE" --help >/dev/null || fail "--help"
+docker run --rm -v "$ID-ep-config:/config" --entrypoint sh "$IMAGE" -c 'test ! -e /config/pill-router.toml' ||
+	fail "version/--help must not seed /config"
+[[ "$(docker run --rm "$IMAGE" sh -c 'echo shell-ok')" == shell-ok ]] || fail "docker run IMAGE sh runs a shell"
+pass "entrypoint: utilities (version, --help, sh) run without seeding /config"
 
 # 1-5: first boot with a bootstrap password.
 start -e PILL_ROUTER_PORTAL_PASSWORD="$PASSWORD"
@@ -161,6 +202,14 @@ start
 [[ "$(settings_status "$(cat "$WORK/cookie")")" == 200 ]] || fail "new session works"
 pass "auth set-password --stdin rotates the password and ends old sessions (refused while running)"
 
+# A TTY on stdin is refused (the password would echo).
+if docker run --rm -t -v "$VOL_DATA:/data" -v "$VOL_CONFIG:/config" "$IMAGE" \
+	auth set-password --stdin >"$WORK/tty.txt" 2>&1; then
+	fail "set-password --stdin must refuse a terminal"
+fi
+grep -q "refusing to read password from an interactive terminal" "$WORK/tty.txt" || fail "terminal refusal message"
+pass "auth set-password --stdin refuses an interactive terminal"
+
 # Read-only /config: runs from the image's starter config.
 docker run -d --name "$NAME-ro" -v "$ID-ro-data:/data" \
 	--mount type=tmpfs,destination=/config,tmpfs-mode=0555 \
@@ -178,7 +227,65 @@ done
 	docker logs "$NAME-ro" >&2
 	fail "read-only /config still serves"
 }
+CUR="$NAME-ro"
 docker logs "$NAME-ro" 2>&1 | grep -q "/config is not writable" || fail "read-only /config warning"
-pass "read-only /config falls back to the image's starter config"
+docker logs "$NAME-ro" 2>&1 | grep -q "sudo chown 10001:10001 ./config" || fail "read-only warning gives the fix"
+# The image HEALTHCHECK command (through the entrypoint) uses the same config.
+docker exec "$NAME-ro" /usr/local/bin/docker-entrypoint.sh healthcheck || fail "HEALTHCHECK command with read-only /config"
+pass "read-only /config falls back to the image's starter config (warning names the chown fix)"
+
+# No password configured: sign-in is locked, and both the log and the login
+# error say how to fix it.
+start_as "$NAME-nopw" "$ID-nopw-data" "$ID-nopw-config"
+docker logs "$NAME-nopw" 2>&1 | grep -q "portal sign-in is locked" || fail "lockout warning logged"
+docker logs "$NAME-nopw" 2>&1 | grep -q "PILL_ROUTER_PORTAL_PASSWORD_FILE" || fail "lockout warning names the variable"
+docker logs "$NAME-nopw" 2>&1 | grep -q "auth set-password --stdin" || fail "lockout warning names set-password"
+[[ "$(login any-password-1234)" == 400 ]] || fail "login without a stored password is a 400"
+grep -q "PILL_ROUTER_PORTAL_PASSWORD" "$WORK/login.json" || fail "login error names the variable"
+grep -q "auth set-password --stdin" "$WORK/login.json" || fail "login error names set-password"
+docker rm -f "$NAME-nopw" >/dev/null
+pass "no password: startup warns that sign-in is locked; login error explains the fix"
+
+# Password file (Docker secret) removed after first boot: restarts cleanly.
+printf 'secret-file-password-1\n' >"$WORK/portal_password"
+chmod 0644 "$WORK/portal_password" # readable by uid 10001
+start_as "$NAME-sec" "$ID-sec-data" "$ID-sec-config" \
+	-v "$WORK/portal_password:/run/secrets/portal_password:ro" \
+	-e PILL_ROUTER_PORTAL_PASSWORD_FILE=/run/secrets/portal_password
+docker logs "$NAME-sec" 2>&1 | grep -q "initial portal password seeded" || fail "seeded from the secret file"
+[[ "$(login secret-file-password-1)" == 200 ]] || fail "login with the secret file password"
+docker rm -f "$NAME-sec" >/dev/null
+rm -f "$WORK/portal_password"
+start_as "$NAME-sec" "$ID-sec-data" "$ID-sec-config" \
+	-e PILL_ROUTER_PORTAL_PASSWORD_FILE=/run/secrets/portal_password
+docker logs "$NAME-sec" 2>&1 | grep -q "already set and was kept" || fail "kept the stored password"
+[[ "$(login secret-file-password-1)" == 200 ]] || fail "stored password still works"
+docker rm -f "$NAME-sec" >/dev/null
+pass "secret file deleted after first boot (variable still set): restarts without a crash loop"
+
+# Non-default ports: `serve --bind` and an edited server.bind both keep the
+# HEALTHCHECK green (it follows /data/private/listen.addr).
+CUR="$NAME-bind"
+docker run -d --name "$NAME-bind" -v "$ID-bind-data:/data" -v "$ID-bind-config:/config" \
+	--health-interval 2s --health-start-period 2s \
+	-e PILL_ROUTER_PORTAL_PASSWORD="$PASSWORD" \
+	--cap-drop ALL --security-opt no-new-privileges:true \
+	"$IMAGE" serve --bind 0.0.0.0:9000 >/dev/null
+wait_healthy "$NAME-bind"
+docker exec "$NAME-bind" pill-router healthcheck || fail "healthcheck follows serve --bind 0.0.0.0:9000"
+[[ "$(docker exec "$NAME-bind" cat /data/private/listen.addr)" == "0.0.0.0:9000" ]] || fail "listen.addr records the bound address"
+docker stop "$NAME-bind" >/dev/null
+docker run --rm -v "$ID-bind-data:/data" -v "$ID-bind-config:/config" --entrypoint sh "$IMAGE" \
+	-c 'test ! -e /data/private/listen.addr' || fail "graceful stop removes listen.addr"
+docker rm "$NAME-bind" >/dev/null
+docker run --rm -v "$ID-bind-config:/config" --entrypoint sed "$IMAGE" \
+	-i 's/^bind = .*/bind = "0.0.0.0:9100"/' /config/pill-router.toml
+docker run -d --name "$NAME-bind" -v "$ID-bind-data:/data" -v "$ID-bind-config:/config" \
+	--health-interval 2s --health-start-period 2s \
+	--cap-drop ALL --security-opt no-new-privileges:true "$IMAGE" >/dev/null
+wait_healthy "$NAME-bind"
+[[ "$(docker exec "$NAME-bind" cat /data/private/listen.addr)" == "0.0.0.0:9100" ]] || fail "server.bind = 0.0.0.0:9100 honored"
+docker rm -f "$NAME-bind" >/dev/null
+pass "HEALTHCHECK follows serve --bind 0.0.0.0:9000 and an edited server.bind (9100)"
 
 printf '\n%d container checks passed for %s\n' "$PASS" "$IMAGE"

@@ -135,7 +135,11 @@ class PillRouter < Formula
     bin.install "pill-router"
     # The service config keeps its data under var/pill-router whatever the working directory.
     config = File.read("pill-router.example.toml")
-    config = config.sub(/^data_dir = .*$/, "data_dir = \"#{var}/pill-router\"")
+    # Fail loudly if the example config's format changes instead of silently
+    # shipping a relative data_dir.
+    unless config.sub!(/^data_dir = .*$/, "data_dir = \"#{var}/pill-router\"")
+      odie "pill-router.example.toml has no `data_dir = ...` line to rewrite"
+    end
     (buildpath/"pill-router.toml").write config
     pkgshare.install "pill-router.example.toml"
     doc.install "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"

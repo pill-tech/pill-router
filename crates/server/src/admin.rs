@@ -358,7 +358,11 @@ async fn login(
     }
     let hash = match s.auth.db.portal_password_hash() {
         Ok(Some(h)) => h,
-        _ => return err(ControlError::Invalid("no portal password is set".into())),
+        _ => {
+            return err(ControlError::Invalid(
+                crate::portal_bootstrap::NO_PASSWORD_HINT.into(),
+            ));
+        }
     };
     if !verify_password(&body.password, &hash) {
         s.auth.record_login_failure(&client);

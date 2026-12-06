@@ -1252,6 +1252,25 @@ impl Database {
         })
     }
 
+    /// Store a new portal password hash and bump the session epoch in one
+    /// transaction (so a crash can never leave the new password with the old
+    /// sessions still valid). Returns the new epoch.
+    pub fn set_portal_password_and_bump_epoch(&self, hash: &str) -> CoreResult<i64> {
+        self.tx(|t| {
+            t.execute(
+                "INSERT INTO portal_auth(id, password_hash, session_epoch, updated_at) VALUES (1, ?1, 1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET password_hash=excluded.password_hash,
+                     session_epoch=session_epoch+1, updated_at=excluded.updated_at",
+                params![hash, ts(Utc::now())],
+            )?;
+            t.query_row(
+                "SELECT session_epoch FROM portal_auth WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+        })
+    }
+
     /// Signing secret for portal session cookies (created on first use, sealed in the vault).
     pub fn portal_session_secret(&self, vault: &Vault) -> CoreResult<SecretString> {
         let existing: Option<Vec<u8>> = self
@@ -1634,5 +1653,29 @@ mod tests {
             db.portal_password_hash().unwrap().as_deref(),
             Some("$argon2id$x")
         );
+    }
+
+    #[test]
+    fn set_portal_password_and_bump_epoch_is_one_step() {
+        let (db, _) = setup();
+        assert_eq!(
+            db.set_portal_password_and_bump_epoch("$argon2id$a")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.portal_password_hash().unwrap().as_deref(),
+            Some("$argon2id$a")
+        );
+        assert_eq!(
+            db.set_portal_password_and_bump_epoch("$argon2id$b")
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.portal_password_hash().unwrap().as_deref(),
+            Some("$argon2id$b")
+        );
+        assert_eq!(db.portal_session_epoch().unwrap(), 2);
     }
 }
