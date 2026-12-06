@@ -305,3 +305,215 @@ jobs:
             echo "::error::Release ${TAG} is already published. Re-run via workflow_dispatch with replace_assets=true to replace its assets."
             exit 1
           fi
+
+  docker:
+    name: Container image (ghcr.io)
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io/pill-tech/pill-router
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+      IMAGE: ghcr.io/pill-tech/pill-router
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*-unknown-linux-gnu
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare build context
+        run: |
+          rm -rf ctx
+          mkdir -p ctx/docker
+          for pair in amd64:x86_64-unknown-linux-gnu arm64:aarch64-unknown-linux-gnu; do
+            arch="${pair%%:*}"
+            target="${pair#*:}"
+            archive="dist/pill-router-${TAG}-${target}.tar.gz"
+            [[ -s "$archive" ]] || { echo "::error::Missing $archive"; exit 1; }
+            mkdir -p "x/${arch}" "ctx/linux/${arch}"
+            tar -xzf "$archive" -C "x/${arch}"
+            install -m 0755 "x/${arch}/pill-router-${TAG}-${target}/pill-router" "ctx/linux/${arch}/pill-router"
+          done
+          cp docker/Dockerfile.release docker/pill-router.docker.toml docker/entrypoint.sh ctx/docker/
+          find ctx -type f | sort
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern=v{{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.prerelease != 'true' }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+
+      - name: Build amd64 image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ctx
+          file: ctx/docker/Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: pill-router:smoke
+
+      - name: Smoke test image
+        run: |
+          OUT="$(docker run --rm pill-router:smoke version)"
+          echo "$OUT"
+          [[ "$OUT" == "pill-router ${VERSION}" ]] || { echo "::error::Expected 'pill-router ${VERSION}', got '$OUT'"; exit 1; }
+          [[ "$(docker run --rm --entrypoint id pill-router:smoke -u)" == "10001" ]] || { echo "::error::Image does not run as uid 10001"; exit 1; }
+          docker run -d --name smoke -e PILL_ROUTER_PORTAL_PASSWORD=smoke-test-password pill-router:smoke
+          for _ in $(seq 1 30); do
+            if docker exec smoke pill-router healthcheck; then healthy=1; break; fi
+            sleep 1
+          done
+          docker logs smoke
+          docker rm -f smoke >/dev/null
+          [[ "${healthy:-0}" == 1 ]] || { echo "::error::Container never became healthy"; exit 1; }
+
+      - name: Verify tag still points at the built commit
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        run: |
+          if ! ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')"; then
+            echo "::error::Tag ${TAG} no longer exists on ${GH_REPO}; refusing to publish"
+            exit 1
+          fi
+          type="${ref%% *}"
+          obj="${ref#* }"
+          for _ in 1 2 3 4 5; do
+            [[ "$type" == "tag" ]] || break
+            ref="$(gh api "repos/${GH_REPO}/git/tags/${obj}" --jq '.object.type + " " + .object.sha')"
+            type="${ref%% *}"
+            obj="${ref#* }"
+          done
+          if [[ "$type" != "commit" || "$obj" != "$SHA" ]]; then
+            echo "::error::Tag ${TAG} moved during the run (now ${type} ${obj}, built ${SHA}); refusing to publish"
+            exit 1
+          fi
+          echo "Tag ${TAG} -> ${SHA}"
+
+      - name: Log in to ghcr.io
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build multi-arch image (pushed unless dry run)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ctx
+          file: ctx/docker/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.dry_run != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  homebrew:
+    name: Homebrew formula
+    needs: [prepare, build, release]
+    # Real releases: after the GitHub release, stable tags only. Dry runs: after build.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' && (needs.prepare.outputs.dry_run == 'true' || (needs.release.result == 'success' && needs.prepare.outputs.prerelease != 'true')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+      TAP_REPO: pill-tech/homebrew-tap
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          (cd dist && LC_ALL=C sha256sum pill-router-* | LC_ALL=C sort -k2 > SHA256SUMS.txt)
+          if [[ "$DRY_RUN" != "true" ]]; then
+            # The formula must match what the release actually serves.
+            gh release download "$TAG" --pattern SHA256SUMS.txt --dir published
+            if ! diff -u published/SHA256SUMS.txt dist/SHA256SUMS.txt; then
+              echo "::error::Published SHA256SUMS.txt differs from the built archives"
+              exit 1
+            fi
+          fi
+          cat dist/SHA256SUMS.txt
+
+      - name: Render formula
+        run: |
+          scripts/render-homebrew-formula.sh --version "$VERSION" --checksums dist/SHA256SUMS.txt \
+            --repo "$GH_REPO" --output formula/Formula/pill-router.rb
+          ruby -c formula/Formula/pill-router.rb
+          cat formula/Formula/pill-router.rb
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: homebrew-formula
+          path: formula/Formula/pill-router.rb
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Update the tap
+        if: ${{ needs.prepare.outputs.dry_run != 'true' && needs.prepare.outputs.prerelease != 'true' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$TAP_TOKEN" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping the ${TAP_REPO} update. The rendered formula is attached as the homebrew-formula artifact."
+            exit 0
+          fi
+          auth="$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git_auth() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" "$@"; }
+          git_auth clone "https://github.com/${TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cp formula/Formula/pill-router.rb tap/Formula/pill-router.rb
+          cd tap
+          git add Formula/pill-router.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date for ${TAG}"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "pill-router ${VERSION}"
+          if ! git_auth push origin HEAD; then
+            git_auth pull --rebase origin HEAD
+            git_auth push origin HEAD
+          fi
+          echo "Updated ${TAP_REPO} to pill-router ${VERSION}"

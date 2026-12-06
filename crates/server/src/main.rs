@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use pill_router::service::{self, SpecOptions, Target};
-use pill_router::{app, doctor};
+use pill_router::{app, doctor, healthcheck, portal_bootstrap};
 
 #[derive(Parser)]
 #[command(
@@ -54,8 +54,35 @@ enum Cmd {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Manage portal sign-in from the command line.
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+    /// Exit 0 when a running router answers `/healthz` with 200.
+    Healthcheck {
+        /// URL to probe (default: `/healthz` on the configured `server.bind`,
+        /// with wildcard addresses probed on loopback).
+        #[arg(long, env = "PILL_ROUTER_HEALTHCHECK_URL")]
+        url: Option<String>,
+    },
     /// Print the version.
     Version,
+}
+
+#[derive(Subcommand)]
+enum AuthAction {
+    /// Set the portal password and end every portal session. The router must
+    /// be stopped (it holds the data directory lock).
+    #[command(group(clap::ArgGroup::new("input").required(true).args(["stdin", "password_file"])))]
+    SetPassword {
+        /// Read the password from stdin (one trailing newline is ignored).
+        #[arg(long)]
+        stdin: bool,
+        /// Read the password from a file (one trailing newline is ignored).
+        #[arg(long, value_name = "PATH")]
+        password_file: Option<PathBuf>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -172,6 +199,66 @@ async fn main() -> anyhow::Result<()> {
             ServiceAction::Uninstall => service::uninstall(),
             ServiceAction::Status => service::status(),
         },
+        Cmd::Auth { action } => match action {
+            AuthAction::SetPassword {
+                stdin,
+                password_file,
+            } => {
+                init_tracing(true);
+                let password = match (stdin, password_file) {
+                    (true, None) => portal_bootstrap::read_password_stdin(std::io::stdin().lock())?,
+                    (false, Some(path)) => portal_bootstrap::read_password_file(&path)?,
+                    _ => anyhow::bail!("pass exactly one of --stdin or --password-file <path>"),
+                };
+                let config = app::load_config(cli.config.as_deref())?;
+                let db = app::open_database(&config)?;
+                portal_bootstrap::set_portal_password(&db, password.expose())?;
+                println!("Portal password updated; existing portal sessions were signed out.");
+                if config.current().auth.portal
+                    != pill_router_core::config::PortalAuthMode::Password
+                {
+                    println!(
+                        "Note: auth.portal is not \"password\"; sign-in is off until you enable it."
+                    );
+                }
+                Ok(())
+            }
+        },
+        Cmd::Healthcheck { url } => {
+            let url = match url {
+                Some(u) => u,
+                None => {
+                    // Same path as `serve`; a broken file falls back to the
+                    // default bind (a running router keeps its last good config).
+                    let path = cli
+                        .config
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("pill-router.toml"));
+                    let bind = if path.exists() {
+                        match pill_router_core::RouterConfig::load(&path) {
+                            Ok(c) => c.server.bind,
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: {}: {e}; probing the default bind",
+                                    path.display()
+                                );
+                                pill_router_core::config::ServerConfig::default().bind
+                            }
+                        }
+                    } else {
+                        pill_router_core::config::ServerConfig::default().bind
+                    };
+                    healthcheck::url_for_bind(&bind)?
+                }
+            };
+            match healthcheck::check(&url, healthcheck::DEFAULT_TIMEOUT).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    eprintln!("unhealthy: {e}");
+                    std::process::exit(1)
+                }
+            }
+        }
         Cmd::Version => {
             println!("pill-router {}", env!("CARGO_PKG_VERSION"));
             Ok(())

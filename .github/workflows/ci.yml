@@ -55,3 +55,20 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
       - run: cargo build --release --bin pill-router
+
+  packaging:
+    name: Installer, Homebrew formula, Docker config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck -s sh install.sh docker/entrypoint.sh
+          shellcheck scripts/render-homebrew-formula.sh scripts/test-packaging.sh scripts/test-docker.sh
+      - name: Installer and formula tests
+        run: REQUIRE_RUBY=1 scripts/test-packaging.sh
+      - name: Compose file
+        run: docker compose config -q

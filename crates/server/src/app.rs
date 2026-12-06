@@ -358,8 +358,9 @@ async fn api_not_found() -> axum::response::Response {
         .into_response()
 }
 
-/// Resolve the config path: explicit flag, else `./pill-router.toml`.
-fn load_config(path: Option<&Path>) -> anyhow::Result<ConfigStore> {
+/// Resolve the config path: explicit flag, else `./pill-router.toml`. A
+/// missing file starts from defaults (written on the first change).
+pub fn load_config(path: Option<&Path>) -> anyhow::Result<ConfigStore> {
     let path: PathBuf = path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("pill-router.toml"));
@@ -368,6 +369,23 @@ fn load_config(path: Option<&Path>) -> anyhow::Result<ConfigStore> {
     } else {
         tracing::info!(path = %path.display(), "no config file yet; starting with defaults (written on first change)");
         Ok(ConfigStore::new(RouterConfig::default(), Some(path))?)
+    }
+}
+
+/// Open the configured database the way `serve` does (private data dir,
+/// legacy file migration, single-writer lock). Fails with a clear message
+/// while a router is running on the same data directory.
+pub fn open_database(config: &ConfigStore) -> anyhow::Result<Database> {
+    let data_dir = config.current().server.data_dir.clone();
+    pill_router_core::layout::create_private_dir(&data_dir)
+        .with_context(|| format!("creating {}", data_dir.display()))?;
+    match Database::open(&data_dir) {
+        Ok(db) => Ok(db),
+        Err(pill_router_core::CoreError::AlreadyRunning(lock)) => anyhow::bail!(
+            "a pill-router is running on data dir {} (lock {lock}); stop it first, or change the password in the portal",
+            data_dir.display()
+        ),
+        Err(e) => Err(e).with_context(|| format!("opening database in {}", data_dir.display())),
     }
 }
 
@@ -380,8 +398,16 @@ pub async fn serve(
     bind_override: Option<String>,
 ) -> anyhow::Result<()> {
     let config = load_config(config_path)?;
+    // Resolve the bootstrap password before touching the data dir, so a
+    // conflicting or unreadable setting fails before anything is created.
+    let portal_request = crate::portal_bootstrap::request_from_env(|k| std::env::var_os(k))?;
     let services = bootstrap(config.clone(), pill_router_core::system_clock(), None)?;
     let cfg = config.current();
+    let outcome = crate::portal_bootstrap::apply(&services.db, portal_request)?;
+    crate::portal_bootstrap::log_outcome(
+        &outcome,
+        cfg.auth.portal == pill_router_core::config::PortalAuthMode::Password,
+    );
     let bind = bind_override.unwrap_or_else(|| cfg.server.bind.clone());
     services.auth.set_effective_bind(&bind);
     for w in guard::exposure_warnings(&cfg, &bind) {

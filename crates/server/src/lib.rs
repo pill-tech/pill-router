@@ -8,6 +8,8 @@ pub mod auth;
 pub mod doctor;
 pub mod grants;
 pub mod guard;
+pub mod healthcheck;
 pub mod lifecycle;
+pub mod portal_bootstrap;
 pub mod service;
 pub mod ui;

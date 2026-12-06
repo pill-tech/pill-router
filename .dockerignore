@@ -1,0 +1,24 @@
+# Build context for `docker build .`: sources only.
+.git
+.github
+target
+**/target
+web/node_modules
+web/dist
+web/.vite
+data
+tmp
+config
+.taste-skill
+.DS_Store
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+.env
+.env.*
+*.key
+*.pem
+pill-router.toml
+docker-compose.override.yml

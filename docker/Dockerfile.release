@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+# Release image from binaries already built and smoke-tested by the release
+# workflow. Build context layout:
+#   linux/amd64/pill-router, linux/arm64/pill-router
+#   docker/pill-router.docker.toml, docker/entrypoint.sh
+# The runtime stage matches the `runtime` stage of the root Dockerfile.
+
+FROM debian:bookworm-slim
+ARG TARGETARCH
+ARG PILL_ROUTER_UID=10001
+LABEL org.opencontainers.image.title="pill-router" \
+      org.opencontainers.image.description="ACP-first AI subscription & API router" \
+      org.opencontainers.image.source="https://github.com/pill-tech/pill-router" \
+      org.opencontainers.image.licenses="MIT"
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid "${PILL_ROUTER_UID}" pill-router \
+    && useradd --system --uid "${PILL_ROUTER_UID}" --gid "${PILL_ROUTER_UID}" \
+        --home-dir /data --no-create-home --shell /usr/sbin/nologin pill-router \
+    && install -d -m 0700 -o "${PILL_ROUTER_UID}" -g "${PILL_ROUTER_UID}" /data \
+    && install -d -m 0755 -o "${PILL_ROUTER_UID}" -g "${PILL_ROUTER_UID}" /config
+COPY linux/${TARGETARCH}/pill-router /usr/local/bin/pill-router
+COPY docker/pill-router.docker.toml /etc/pill-router/pill-router.docker.toml
+COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/pill-router /usr/local/bin/docker-entrypoint.sh \
+    && chmod 0644 /etc/pill-router/pill-router.docker.toml \
+    && /usr/local/bin/pill-router version
+
+USER 10001:10001
+WORKDIR /data
+ENV PILL_ROUTER_CONFIG=/config/pill-router.toml \
+    HOME=/data
+EXPOSE 8317
+VOLUME ["/data", "/config"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/pill-router", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["serve", "--bind", "0.0.0.0:8317"]

@@ -14,17 +14,44 @@ Part of [pill.dev](https://pill.dev).
 - **Hosted MCP server (`/mcp`):** Manage accounts, trigger remote sign-in flows, check quotas/forecasts, inspect or spend resets, edit routes, and test failover from any MCP-capable agent.
 - **Independent optional auth:** Independently configure auth for the Data Plane (API keys or open), Web Portal (password or open), and MCP server (bearer token or open). Encrypted AES-256-GCM credential vault.
 
-## Quick start
+## Install
 
-Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and ARM64, glibc 2.35+ / Ubuntu 22.04+) are on [GitHub Releases](https://github.com/pill-tech/pill-router/releases/latest), with checksums in `SHA256SUMS.txt`. Each archive holds the `pill-router` binary, with the Web Portal built in, and `pill-router.example.toml`; run the commands below with `pill-router` in place of `cargo run --release -p pill-router --`.
+### Homebrew (macOS, Linux)
 
-The macOS binaries are unsigned. If you downloaded the archive in a browser, clear the quarantine attribute before running it:
+```bash
+brew install pill-tech/tap/pill-router
+pill-router --config "$(brew --prefix)/etc/pill-router/pill-router.toml" doctor
+brew services start pill-router
+```
+
+The config lives at `$(brew --prefix)/etc/pill-router/pill-router.toml` and is kept across upgrades.
+
+### Shell installer (macOS, Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pill-tech/pill-router/main/install.sh | sh
+```
+
+It downloads the latest release for your platform, verifies it against the release's `SHA256SUMS.txt`, installs `pill-router` into `~/.local/bin` and puts `pill-router.example.toml` in `~/.config/pill-router/`. Options: `sh -s -- --version v0.1.1 --dir /usr/local/bin` (or `PILL_ROUTER_VERSION`, `PILL_ROUTER_INSTALL_DIR`). It never edits your shell profile or an existing `pill-router.toml`.
+
+### Docker
+
+```bash
+mkdir -p config && sudo chown 10001:10001 config
+PILL_ROUTER_PORTAL_PASSWORD='choose-a-long-password' docker compose up -d   # http://127.0.0.1:8317
+```
+
+The image (`ghcr.io/pill-tech/pill-router`, amd64 and arm64) runs as a non-root user with every auth gate on. It covers the API provider mesh and Claude Code / Codex HTTP OAuth accounts; ACP harness accounts (Antigravity, Muse, CLI harnesses) are better run natively. See [`docs/docker.md`](docs/docker.md).
+
+### Prebuilt archives or source
+
+Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and ARM64, glibc 2.35+ / Ubuntu 22.04+) are on [GitHub Releases](https://github.com/pill-tech/pill-router/releases/latest), with checksums in `SHA256SUMS.txt`. Each archive holds the `pill-router` binary, with the Web Portal built in, and `pill-router.example.toml`. The macOS binaries are unsigned; if you downloaded the archive in a browser, clear the quarantine attribute before running it:
 
 ```bash
 xattr -d com.apple.quarantine ./pill-router
 ```
 
-To build from source:
+To build from source (run the commands with `cargo run --release -p pill-router --` in place of `pill-router`):
 
 ```bash
 cp pill-router.example.toml pill-router.toml   # edit accounts, providers, models
@@ -38,10 +65,14 @@ cargo run --release -p pill-router -- serve     # http://127.0.0.1:8317
 | `pill-router acp-stdio --url <router>` | ACP over stdio, bridged to a running router |
 | `pill-router mcp-stdio --url <router>` | MCP over stdio, bridged to a running router's `/mcp` |
 | `pill-router doctor` | Read-only environment checks |
+| `pill-router auth set-password --stdin\|--password-file <path>` | Set the portal password and sign out every session (router stopped) |
+| `pill-router healthcheck [--url <url>]` | Exit 0 when a running router's `/healthz` answers 200 |
 | `pill-router service install\|status\|uninstall\|print` | Run the router as a per-user background service |
 | `pill-router version` | Print the version |
 
 The master key comes from `PILL_ROUTER_MASTER_KEY` (base64 or hex, 32 bytes), the OS keychain when `vault.use_keychain = true`, or an auto-generated `0600` keyfile at `<data_dir>/private/master.key`. The database lives next to it in `<data_dir>/private/`; per-account harness homes live in `<data_dir>/homes/`. Files from older releases in the data directory root are moved into `private/` on first start.
+
+On first start, `PILL_ROUTER_PORTAL_PASSWORD_FILE` (preferred) or `PILL_ROUTER_PORTAL_PASSWORD` sets the portal password if none is stored yet; an existing password is never overwritten.
 
 > **Subscription routes execute tools.** `/acp` and `/v1/*` requests routed to subscription accounts drive real agent harnesses that can read and write files and run commands as the router's user, so a data-plane key that reaches them is owner access to harness-readable files. Keep the router on loopback, or enable auth before binding to another address: on non-loopback binds, `/acp`, `/v1` subscription routes, an open admin API and open MCP are refused until their auth is on (or `server.allow_insecure_remote = true`). See [`SECURITY.md`](SECURITY.md).
 

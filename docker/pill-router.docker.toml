@@ -1,0 +1,33 @@
+# pill-router container config (written to /config/pill-router.toml on first
+# boot when that file does not exist). Edit it there; changes hot-reload.
+# Full reference: pill-router.example.toml in the repository.
+
+[server]
+# Listen on every interface inside the container. Publish the port on
+# loopback only (`-p 127.0.0.1:8317:8317`) unless you put a reverse proxy in front.
+bind = "0.0.0.0:8317"
+data_dir = "/data"
+# Behind a reverse proxy or on another host, set the public origin (used for
+# OAuth callbacks, Secure cookies and the Host/Origin allowlist):
+# public_url = "https://router.example.com"
+# Extra Host values to accept (e.g. a LAN name). Loopback is always allowed.
+# allowed_hosts = ["router.lan:8317"]
+
+# Every gate is on: the container binds a non-loopback address, where open
+# gates are refused anyway. Do not set `allow_insecure_remote`.
+[auth]
+api = "api_keys"        # data plane (/v1/*, /acp*): create keys in the portal
+portal = "password"     # web portal + /api/*
+mcp = "bearer_tokens"   # /mcp: create tokens in the portal
+# First-boot portal password: set PILL_ROUTER_PORTAL_PASSWORD_FILE (a Docker
+# secret, preferred) or PILL_ROUTER_PORTAL_PASSWORD. It is used only while no
+# password is stored; rotate later with
+#   docker compose run --rm -T pill-router auth set-password --stdin   (router stopped)
+# or in the portal.
+
+[vault]
+# No OS keychain in a container. The master key comes from
+# PILL_ROUTER_MASTER_KEY (32 bytes, base64 or hex) or is generated once at
+# /data/private/master.key. Keep the /data volume (and a copy of the key):
+# without it the stored credentials cannot be decrypted.
+use_keychain = false
