@@ -100,6 +100,9 @@ pub fn oauth_target(
 const CODEX_UNSUPPORTED_LIMIT_FIELDS: &[&str] =
     &["max_output_tokens", "max_tokens", "max_completion_tokens"];
 
+/// The `include` entry that returns reasoning items' encrypted content.
+const REASONING_ENCRYPTED_CONTENT: &str = "reasoning.encrypted_content";
+
 /// Apply provider-specific body rules to an outgoing HTTP OAuth request body.
 ///
 /// Only non-compact Codex requests are changed (see
@@ -120,6 +123,10 @@ pub fn normalize_oauth_body(provider: SubscriptionProvider, compact: bool, body:
 /// - `instructions` is always a string: an existing string is kept, anything
 ///   else (missing, `null`, non-string) becomes `""`.
 /// - `max_output_tokens`, `max_tokens` and `max_completion_tokens` are removed.
+/// - When `reasoning` is set (not `null`), `include` gains
+///   `reasoning.encrypted_content`: with `store: false` the reasoning items
+///   can only be replayed on the next turn from their encrypted content. A
+///   non-array `include` is replaced; an array keeps its entries.
 ///
 /// All other fields (`input`, `tools`, `reasoning`, ...) are untouched. A
 /// non-object body is left as is.
@@ -134,6 +141,19 @@ pub fn normalize_codex_responses_body(body: &mut Value) {
     }
     for k in CODEX_UNSUPPORTED_LIMIT_FIELDS {
         o.remove(*k);
+    }
+    if o.get("reasoning").is_some_and(|v| !v.is_null()) {
+        let encrypted = Value::String(REASONING_ENCRYPTED_CONTENT.into());
+        match o.get_mut("include").and_then(Value::as_array_mut) {
+            Some(include) => {
+                if !include.contains(&encrypted) {
+                    include.push(encrypted);
+                }
+            }
+            None => {
+                o.insert("include".into(), Value::Array(vec![encrypted]));
+            }
+        }
     }
 }
 
@@ -335,6 +355,7 @@ mod tests {
         }
         assert_eq!(b["input"], input);
         assert_eq!(b["reasoning"], json!({"effort": "high", "summary": "auto"}));
+        assert_eq!(b["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(b["tools"][0]["name"], "f");
         assert_eq!(b["temperature"], json!(0.2));
         assert_eq!(b["model"], "gpt-5.5-codex");
@@ -373,6 +394,55 @@ mod tests {
             let mut b = json!({"model": "m", "input": "x", "instructions": bad});
             normalize_codex_responses_body(&mut b);
             assert_eq!(b["instructions"], "");
+        }
+    }
+
+    #[test]
+    fn codex_reasoning_requests_encrypted_content_without_duplicates() {
+        let reasoning = json!({"effort": "low"});
+        let cases = [
+            (None, json!(["reasoning.encrypted_content"])),
+            (Some(json!(null)), json!(["reasoning.encrypted_content"])),
+            (Some(json!("x")), json!(["reasoning.encrypted_content"])),
+            (Some(json!([])), json!(["reasoning.encrypted_content"])),
+            (
+                Some(json!(["foo"])),
+                json!(["foo", "reasoning.encrypted_content"]),
+            ),
+            (
+                Some(json!(["reasoning.encrypted_content", "foo"])),
+                json!(["reasoning.encrypted_content", "foo"]),
+            ),
+        ];
+        for (include, want) in cases {
+            let mut b = json!({"model": "m", "input": "x", "reasoning": reasoning});
+            if let Some(i) = include.clone() {
+                b["include"] = i;
+            }
+            normalize_codex_responses_body(&mut b);
+            assert_eq!(b["include"], want, "include {include:?}");
+            assert_eq!(b["reasoning"], reasoning);
+        }
+    }
+
+    #[test]
+    fn codex_include_is_untouched_without_reasoning() {
+        for reasoning in [None, Some(json!(null))] {
+            for include in [None, Some(json!(["foo"])), Some(json!("x"))] {
+                let mut b = json!({"model": "m", "input": "x"});
+                if let Some(r) = reasoning.clone() {
+                    b["reasoning"] = r;
+                }
+                if let Some(i) = include.clone() {
+                    b["include"] = i;
+                }
+                normalize_codex_responses_body(&mut b);
+                assert_eq!(
+                    b.get("include"),
+                    include.as_ref(),
+                    "reasoning {reasoning:?} include {include:?}"
+                );
+            }
         }
     }
 

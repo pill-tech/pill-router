@@ -6,7 +6,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{MethodRouter, post};
 use chrono::{Duration, Utc};
 use common::*;
 use pill_router_core::config::PollerConfig;
@@ -329,6 +329,30 @@ struct CodexMock {
     compact: Recorder,
 }
 
+/// A strict Codex `/backend-api/codex/responses` route: any unnormalized body
+/// gets a 400, an accepted one gets `reply()`.
+fn strict_codex_responses<F>(rec: Recorder, reply: F) -> MethodRouter
+where
+    F: Fn() -> Response + Clone + Send + Sync + 'static,
+{
+    post(move |h: HeaderMap, b: Bytes| {
+        let rec = rec.clone();
+        let reply = reply.clone();
+        async move {
+            rec.record(&h, &b);
+            let v: serde_json::Value =
+                serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null);
+            if let Some(problem) = codex_body_problem(&v) {
+                return json_resp(
+                    400,
+                    json!({"error": {"message": problem, "type": "invalid_request_error"}}),
+                );
+            }
+            reply()
+        }
+    })
+}
+
 /// Mock ChatGPT backend: a strict `/backend-api/codex/responses` (400 on any
 /// unnormalized body, SSE otherwise) and a JSON `/responses/compact`.
 async fn codex_mock() -> CodexMock {
@@ -337,26 +361,11 @@ async fn codex_mock() -> CodexMock {
     let app = Router::new()
         .route(
             "/backend-api/codex/responses",
-            post({
-                let rec = responses.clone();
-                move |h: HeaderMap, b: Bytes| {
-                    let rec = rec.clone();
-                    async move {
-                        rec.record(&h, &b);
-                        let v: serde_json::Value =
-                            serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null);
-                        if let Some(problem) = codex_body_problem(&v) {
-                            return json_resp(
-                                400,
-                                json!({"error": {"message": problem, "type": "invalid_request_error"}}),
-                            );
-                        }
-                        let mut r: Response = sse(codex_text_sse("hello codex"));
-                        r.headers_mut()
-                            .insert("x-codex-primary-used-percent", "25".parse().unwrap());
-                        r
-                    }
-                }
+            strict_codex_responses(responses.clone(), || {
+                let mut r: Response = sse(codex_text_sse("hello codex"));
+                r.headers_mut()
+                    .insert("x-codex-primary-used-percent", "25".parse().unwrap());
+                r
             }),
         )
         .route(
@@ -385,6 +394,77 @@ async fn codex_mock() -> CodexMock {
         responses,
         compact,
     }
+}
+
+/// A Codex backend whose `/responses` answers every accepted body with `reply()`.
+async fn codex_mock_replying<F>(reply: F) -> (String, Recorder)
+where
+    F: Fn() -> Response + Clone + Send + Sync + 'static,
+{
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/backend-api/codex/responses",
+        strict_codex_responses(rec.clone(), reply),
+    );
+    (spawn(app).await, rec)
+}
+
+/// An OpenAI Responses API provider that answers every request with JSON text.
+async fn api_responses_mock() -> (String, Recorder) {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(
+                        200,
+                        json!({
+                            "id": "resp_api",
+                            "object": "response",
+                            "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "via api"}]}],
+                            "usage": {"input_tokens": 3, "output_tokens": 2}
+                        }),
+                    )
+                }
+            }
+        }),
+    );
+    (spawn(app).await, rec)
+}
+
+/// Route `[codex subscription pool, openai_responses API provider]`.
+fn codex_then_api_harness(codex_base: &str, api_base: &str) -> Harness {
+    let toml = format!(
+        r#"
+        [pollers]
+        openai_base_url = "{codex_base}"
+        [[accounts]]
+        id = "cx"
+        provider = "codex"
+        http_oauth_enabled = true
+        [[api_providers]]
+        id = "oa"
+        dialect = "openai_responses"
+        base_url = "{api_base}/v1"
+        [[models]]
+        model = "gpt-5.5-codex"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "codex" }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["oa"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.db.upsert_account("cx", SubscriptionProvider::Codex, "", "active")
+        .unwrap();
+    h.db.set_account_credential(&h.vault, "cx", &cred().to_secret(), None)
+        .unwrap();
+    h
 }
 
 fn codex_harness(base: &str) -> Harness {
@@ -456,10 +536,20 @@ async fn codex_non_streaming_responses_client_gets_assembled_json() {
         assert_eq!(up["instructions"], "");
         assert_eq!(up["input"], input);
         assert_eq!(up["reasoning"], json!({"effort": "low"}));
+        // store:false means reasoning can only be replayed from its encrypted content.
+        assert_eq!(up["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(up["model"], "gpt-5.5-codex");
     }
     assert_eq!(m.responses.count(), 2);
     assert_eq!(m.compact.count(), 0);
+    // The Codex usage headers on the forced-stream reply reach the quota graph.
+    let q = h.router.quotas().get("cx").unwrap();
+    assert_eq!(
+        q.bucket(&BucketKey::new(BucketKind::FiveHour))
+            .unwrap()
+            .used_pct,
+        25.0
+    );
 }
 
 #[tokio::test]
@@ -568,30 +658,7 @@ async fn codex_compact_is_not_normalized_and_passes_json_through() {
 
 #[tokio::test]
 async fn api_key_responses_tier_body_is_not_codex_normalized() {
-    let rec = Recorder::default();
-    let app = Router::new().route(
-        "/v1/responses",
-        post({
-            let rec = rec.clone();
-            move |h: HeaderMap, b: Bytes| {
-                let rec = rec.clone();
-                async move {
-                    rec.record(&h, &b);
-                    json_resp(
-                        200,
-                        json!({
-                            "id": "resp_api",
-                            "object": "response",
-                            "status": "completed",
-                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "via api"}]}],
-                            "usage": {"input_tokens": 3, "output_tokens": 2}
-                        }),
-                    )
-                }
-            }
-        }),
-    );
-    let base = spawn(app).await;
+    let (base, rec) = api_responses_mock().await;
     let toml = format!(
         r#"
         [[api_providers]]
@@ -625,4 +692,140 @@ async fn api_key_responses_tier_body_is_not_codex_normalized() {
     assert_eq!(up["store"], json!(true));
     assert_eq!(up["max_output_tokens"], 77);
     assert!(up.get("instructions").is_none(), "{up}");
+}
+
+/// The Responses request a non-streaming client sends: everything Codex
+/// refuses (`stream: false`, `store: true`, a token cap, no `instructions`).
+fn non_streaming_client_request() -> serde_json::Value {
+    json!({
+        "model": "gpt-5.5-codex",
+        "input": "hi",
+        "stream": false,
+        "store": true,
+        "max_output_tokens": 64
+    })
+}
+
+/// The API tier gets the client's body as sent: no Codex rules leak into it.
+fn assert_client_body_unchanged(up: &serde_json::Value) {
+    assert_eq!(up["stream"], json!(false), "{up}");
+    assert_eq!(up["store"], json!(true), "{up}");
+    assert_eq!(up["max_output_tokens"], 64, "{up}");
+    assert_eq!(up["input"], "hi", "{up}");
+    assert!(up.get("instructions").is_none(), "{up}");
+    assert!(up.get("include").is_none(), "{up}");
+}
+
+fn lock_kind(h: &Harness, key: &str) -> Option<LockKind> {
+    h.router.locks().get(key, h.router.now()).map(|l| l.kind)
+}
+
+#[tokio::test]
+async fn codex_failover_to_api_tier_preserves_unnormalized_client_body() {
+    let (codex, codex_rec) = codex_mock_replying(|| {
+        json_resp(
+            429,
+            json!({"error": {
+                "type": "usage_limit_reached",
+                "message": "The usage limit has been reached",
+                "resets_in_seconds": 3600
+            }}),
+        )
+    })
+    .await;
+    let (api, api_rec) = api_responses_mock().await;
+    let h = codex_then_api_harness(&codex, &api);
+    let (status, hd, body) = h
+        .post("/v1/responses", non_streaming_client_request())
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["output"][0]["content"][0]["text"], "via api");
+
+    // Codex got the normalized body on the same request...
+    assert_eq!(codex_rec.count(), 1);
+    let up = codex_rec.last_body();
+    assert_normalized(&up);
+    assert_eq!(up["instructions"], "");
+    // ...and the API tier the client's body, untouched.
+    assert_eq!(api_rec.count(), 1);
+    assert_client_body_unchanged(&api_rec.last_body());
+    // The usage limit locks the Codex account until its reset.
+    assert_eq!(lock_kind(&h, "acct:cx"), Some(LockKind::Hard));
+}
+
+/// Codex SSE that fails before any output: HTTP 200, then `response.failed`.
+fn codex_failed_before_output_sse() -> String {
+    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex\",\"status\":\"in_progress\",\"output\":[]}}\n\n\
+event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_codex\",\"status\":\"failed\",\"output\":[],\"error\":{\"code\":\"server_error\",\"message\":\"The model failed to generate a response.\"}}}\n\n"
+        .to_string()
+}
+
+#[tokio::test]
+async fn codex_response_failed_before_output_fails_over_and_never_returns_200() {
+    // Two tiers: the failure is caught before commit and the API tier answers.
+    let (codex, codex_rec) = codex_mock_replying(|| sse(codex_failed_before_output_sse())).await;
+    let (api, api_rec) = api_responses_mock().await;
+    let h = codex_then_api_harness(&codex, &api);
+    let (status, _, body) = h
+        .post("/v1/responses", non_streaming_client_request())
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["output"][0]["content"][0]["text"], "via api");
+    assert_eq!(codex_rec.count(), 1);
+    assert_normalized(&codex_rec.last_body());
+    assert_eq!(api_rec.count(), 1);
+    assert_client_body_unchanged(&api_rec.last_body());
+    // A server error is short-lived: a transient lock, not a hard one.
+    assert_eq!(lock_kind(&h, "acct:cx"), Some(LockKind::Transient));
+
+    // Codex alone: the client gets an error, never a 200 with empty output.
+    let (codex, _) = codex_mock_replying(|| sse(codex_failed_before_output_sse())).await;
+    let h = codex_harness(&codex);
+    let (status, _, body) = h
+        .post("/v1/responses", non_streaming_client_request())
+        .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_ne!(status, 200, "{text}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["error"].is_object(), "{text}");
+    assert_eq!(lock_kind(&h, "acct:cx"), Some(LockKind::Transient));
+}
+
+#[tokio::test]
+async fn codex_error_after_text_delta_is_a_client_error_not_partial_200() {
+    let (codex, codex_rec) = codex_mock_replying(|| {
+        sse(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex\",\"status\":\"in_progress\",\"output\":[]}}\n\n\
+event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n\
+event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"partial answ\"}\n\n\
+event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"stream interrupted\"}\n\n",
+        )
+    })
+    .await;
+    let (api, api_rec) = api_responses_mock().await;
+    let h = codex_then_api_harness(&codex, &api);
+    let (status, hd, body) = h
+        .post("/v1/responses", non_streaming_client_request())
+        .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    // Output had started, so the reply is committed to Codex: no failover...
+    assert_eq!(codex_rec.count(), 1);
+    assert_eq!(api_rec.count(), 0);
+    // ...and the error reaches the client as a Responses-dialect error.
+    assert_eq!(status, 502, "{text}");
+    assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["type"], "api_error", "{text}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stream interrupted"),
+        "{text}"
+    );
+    assert!(!text.contains("partial answ"), "{text}");
+    assert!(v.get("output").is_none(), "{text}");
 }
