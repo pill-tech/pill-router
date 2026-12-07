@@ -1,6 +1,7 @@
 //! `pill-router` server: service assembly, the three independent auth gates,
 //! the Admin REST API, the embedded Web Portal, and process lifecycle.
 
+pub mod accounts_cli;
 pub mod acp_backend;
 pub mod admin;
 pub mod app;

@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use pill_router::service::{self, SpecOptions, Target};
-use pill_router::{app, doctor, healthcheck, portal_bootstrap};
+use pill_router::{accounts_cli, app, doctor, healthcheck, portal_bootstrap};
 
 #[derive(Parser)]
 #[command(
@@ -54,6 +54,11 @@ enum Cmd {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// List or rename subscription accounts on a running router (over its `/mcp`).
+    Accounts {
+        #[command(subcommand)]
+        action: AccountsAction,
+    },
     /// Manage portal sign-in from the command line.
     Auth {
         #[command(subcommand)]
@@ -69,6 +74,35 @@ enum Cmd {
     },
     /// Print the version.
     Version,
+}
+
+#[derive(clap::Args)]
+struct RouterArgs {
+    #[arg(long, default_value = accounts_cli::DEFAULT_URL)]
+    url: String,
+    /// MCP bearer token when the router requires one (renaming needs an admin token).
+    #[arg(long, env = "PILL_ROUTER_MCP_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+    /// Print the router's JSON instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum AccountsAction {
+    /// Show every account's id, provider, label, plan tier and status.
+    List {
+        #[command(flatten)]
+        router: RouterArgs,
+    },
+    /// Change an account's display label. Its id, credential, grants and
+    /// routing stay as they are; the label must be unique per provider.
+    Rename {
+        account_id: String,
+        label: String,
+        #[command(flatten)]
+        router: RouterArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -205,6 +239,25 @@ async fn main() -> anyhow::Result<()> {
             ServiceAction::Uninstall => service::uninstall(),
             ServiceAction::Status => service::status(),
         },
+        Cmd::Accounts { action } => {
+            init_tracing(true);
+            let out = match action {
+                AccountsAction::List { router } => {
+                    let client = accounts_cli::McpClient::new(&router.url, router.token)?;
+                    accounts_cli::list(&client, router.json).await?
+                }
+                AccountsAction::Rename {
+                    account_id,
+                    label,
+                    router,
+                } => {
+                    let client = accounts_cli::McpClient::new(&router.url, router.token)?;
+                    accounts_cli::rename(&client, &account_id, &label, router.json).await?
+                }
+            };
+            print!("{out}");
+            Ok(())
+        }
         Cmd::Auth { action } => match action {
             AuthAction::SetPassword {
                 stdin,

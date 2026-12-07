@@ -64,6 +64,7 @@ cargo run --release -p pill-router -- serve     # http://127.0.0.1:8317
 | `pill-router serve` | Data plane (`/v1/*`, `/acp`), hosted MCP (`/mcp`), Admin API (`/api/*`) and Web Portal |
 | `pill-router acp-stdio --url <router>` | ACP over stdio, bridged to a running router |
 | `pill-router mcp-stdio --url <router>` | MCP over stdio, bridged to a running router's `/mcp` |
+| `pill-router accounts list` / `accounts rename <id> <label>` | List accounts (plan tier, status) or rename one on a running router, over `/mcp` |
 | `pill-router doctor` | Read-only environment checks |
 | `pill-router auth set-password --stdin\|--password-file <path>` | Set the portal password and sign out every session (router stopped) |
 | `pill-router healthcheck [--url <url>]` | Exit 0 when a running router's `/healthz` answers 200 |

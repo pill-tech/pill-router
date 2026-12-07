@@ -153,7 +153,7 @@ Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-
   - `account_signin_start` — begin remote OAuth / device-code flow
   - `account_signin_complete` — complete remote sign-in with callback URL / code
   - `account_health_check` — trigger live quota/auth probe on one or all accounts
-  - `account_toggle` — rename an account (`label`), enable/disable it, or toggle opt-in `http_oauth_enabled` (rejected for Antigravity/Muse)
+  - `account_toggle` — rename an account (`label`: trimmed, 1-128 characters, no control characters, unique per provider ignoring case, else `conflict`; the id, credential, grants and routing pools are untouched), enable/disable it, or toggle opt-in `http_oauth_enabled` (rejected for Antigravity/Muse)
   - `account_remove` — remove account and wipe vault entry
 - **Quotas & Banked Resets:**
   - `quotas_summary` — human-readable runway, pooled capacity across all models/providers, cache hit rate, attention flags

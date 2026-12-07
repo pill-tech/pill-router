@@ -111,7 +111,7 @@ pub const TOOLS: &[ToolDef] = &[
         schema: || {
             json!({"type": "object", "required": ["account_id"], "properties": {
                 "account_id": {"type": "string"},
-                "label": {"type": "string", "maxLength": 128, "description": "New display label (trimmed; no control characters)."},
+                "label": {"type": "string", "maxLength": 128, "description": "New display label (trimmed; no control characters; unique per provider, ignoring case)."},
                 "enabled": {"type": "boolean"},
                 "http_oauth_enabled": {"type": "boolean"}
             }})

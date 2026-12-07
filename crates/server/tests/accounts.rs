@@ -327,3 +327,248 @@ async fn mcp_account_toggle_renames() {
     .await;
     assert_eq!(bad.body["result"]["isError"], true, "{}", bad.text);
 }
+
+fn add_account(h: &Harness, id: &str, provider: &str, label: &str) {
+    let a: pill_router_core::AccountConfig =
+        serde_json::from_value(json!({"id": id, "provider": provider, "label": label})).unwrap();
+    h.services
+        .config
+        .update(|c| {
+            c.accounts.push(a);
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn label_of(h: &Harness, id: &str) -> String {
+    h.services
+        .config
+        .current()
+        .account(id)
+        .unwrap()
+        .label
+        .clone()
+}
+
+#[tokio::test]
+async fn rename_rejects_a_label_another_account_of_the_provider_uses() {
+    let h = harness().await;
+    add_account(&h, "cc-2", "claude_code", "Second");
+    h.services
+        .db
+        .upsert_account(
+            "cc-2",
+            pill_router_core::SubscriptionProvider::ClaudeCode,
+            "Second",
+            "active",
+        )
+        .unwrap();
+    let db_label = |id: &str| h.services.db.get_account(id).unwrap().unwrap().label;
+    let before = db_label("cc-1");
+
+    // Trimmed and case-insensitive, and the whole patch is refused.
+    for taken in ["Second", "  second ", "SECOND"] {
+        let r = send(
+            &h.app,
+            patch("cc-1", json!({"label": taken, "enabled": false})),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{taken}: {}", r.text);
+        assert!(r.text.contains("cc-2"), "{}", r.text);
+        assert!(r.text.contains("claude_code"), "{}", r.text);
+    }
+    assert_eq!(label_of(&h, "cc-1"), "primary");
+    assert!(h.services.config.current().account("cc-1").unwrap().enabled);
+    assert_eq!(db_label("cc-1"), before);
+    assert_eq!(listed(&h, "cc-1").await["label"], "primary");
+
+    // An account may change the case of its own label.
+    let r = send(&h.app, patch("cc-1", json!({"label": "PRIMARY"}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(label_of(&h, "cc-1"), "PRIMARY");
+
+    // Another provider's account may share the label (ag-1 is "family").
+    let r = send(&h.app, patch("cc-1", json!({"label": "Family"}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(label_of(&h, "cc-1"), "Family");
+    assert_eq!(label_of(&h, "ag-1"), "family");
+
+    // The freed label can be taken by the other account.
+    let r = send(&h.app, patch("cc-2", json!({"label": "primary"}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(label_of(&h, "cc-2"), "primary");
+
+    // MCP gives the same conflict as a tool error.
+    let r = mcp(
+        &h.app,
+        "tools/call",
+        json!({"name": "account_toggle", "arguments": {"account_id": "cc-2", "label": "family"}}),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["result"]["isError"], true, "{}", r.text);
+    assert_eq!(r.body["result"]["structuredContent"]["error"], "conflict");
+    assert_eq!(label_of(&h, "cc-2"), "primary");
+}
+
+#[tokio::test]
+async fn rename_keeps_credential_grants_quota_and_routing() {
+    let h = harness().await;
+    let s = &h.services;
+    // An explicit pool naming the account, a banked grant and a quota row.
+    s.config
+        .update(|c| {
+            let route: pill_router_core::routing::ModelRoute = serde_json::from_value(json!({
+                "model": "claude-pinned",
+                "tiers": [{"target": {"kind": "subscription_pool", "provider": "claude_code", "accounts": ["cc-1"]}}]
+            }))
+            .unwrap();
+            c.models.push(route);
+            Ok(())
+        })
+        .unwrap();
+    let grant: pill_router_core::grants::BankedGrant = serde_json::from_value(json!({
+        "id": "g-1", "account_id": "cc-1", "provider": "claude_code", "label": "Weekly reset",
+        "scope": {"type": "all_models"}, "clears": ["seven_day"]
+    }))
+    .unwrap();
+    s.db.save_grants("cc-1", &[grant]).unwrap();
+    let cred_before =
+        s.db.account_credential_secret(&s.vault, "cc-1")
+            .unwrap()
+            .unwrap();
+    let routes_before = serde_json::to_value(&s.config.current().models).unwrap();
+    let grants_before = serde_json::to_value(s.db.list_grants().unwrap()).unwrap();
+
+    let r = send(&h.app, patch("cc-1", json!({"label": "Renamed"}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["id"], "cc-1", "the id never changes");
+    assert_eq!(r.body["plan_tier"], "max_20x");
+    assert_eq!(r.body["grants"][0]["id"], "g-1");
+
+    let cred_after =
+        s.db.account_credential_secret(&s.vault, "cc-1")
+            .unwrap()
+            .unwrap();
+    assert_eq!(cred_before.expose(), cred_after.expose());
+    assert_eq!(
+        serde_json::to_value(&s.config.current().models).unwrap(),
+        routes_before
+    );
+    assert_eq!(
+        serde_json::to_value(s.db.list_grants().unwrap()).unwrap(),
+        grants_before
+    );
+    let a = s.config.current().account("cc-1").unwrap().clone();
+    assert_eq!(a.plan_tier, "max_20x");
+    assert!(a.enabled);
+    assert!(!r.text.contains(OAUTH_ACCESS));
+}
+
+#[tokio::test]
+async fn listed_plan_tiers_are_trimmed() {
+    let h = harness().await;
+    h.services
+        .config
+        .update(|c| {
+            c.accounts
+                .iter_mut()
+                .find(|a| a.id == "cc-1")
+                .unwrap()
+                .plan_tier = "  max_5x \t".into();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(listed(&h, "cc-1").await["plan_tier"], "max_5x");
+    assert_eq!(listed(&h, "ag-1").await["plan_tier"], "");
+}
+
+#[tokio::test]
+async fn bootstrap_fills_blank_plans_from_stored_credentials() {
+    use pill_router::app::bootstrap;
+    use pill_router_core::{ConfigStore, MasterKey, OAuthCredential, RouterConfig, system_clock};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let path = dir.path().join("pill-router.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[server]
+data_dir = {data:?}
+
+[pollers]
+enabled = false
+
+[[accounts]]
+id = "cc-off"
+provider = "claude_code"
+label = "Off"
+enabled = false
+
+[[accounts]]
+id = "cx-1"
+provider = "codex"
+label = "Codex"
+plan_tier = "plus"
+"#,
+            data = data.display().to_string()
+        ),
+    )
+    .unwrap();
+    // Credentials stored by an earlier run, before this start.
+    {
+        std::fs::create_dir_all(&data).unwrap();
+        let db = pill_router_core::Database::open(&data).unwrap();
+        let vault = pill_router_core::Vault::new(MasterKey::from_bytes([7; 32]));
+        for (id, provider, plan) in [
+            (
+                "cc-off",
+                pill_router_core::SubscriptionProvider::ClaudeCode,
+                "max_5x",
+            ),
+            ("cx-1", pill_router_core::SubscriptionProvider::Codex, "pro"),
+        ] {
+            db.upsert_account(id, provider, id, "active").unwrap();
+            let cred = OAuthCredential {
+                access_token: format!("at-{id}").into(),
+                plan_tier: Some(plan.into()),
+                ..Default::default()
+            };
+            db.set_account_credential(&vault, id, &cred.to_secret(), None)
+                .unwrap();
+        }
+    }
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("max_5x"));
+    // Pollers are off and cc-off is disabled: only startup can fill it in.
+    let s = bootstrap(
+        ConfigStore::new(RouterConfig::load(&path).unwrap(), Some(path.clone())).unwrap(),
+        system_clock(),
+        Some(MasterKey::from_bytes([7; 32])),
+    )
+    .unwrap();
+    let cfg = s.config.current();
+    assert_eq!(cfg.account("cc-off").unwrap().plan_tier, "max_5x");
+    assert_eq!(
+        cfg.account("cx-1").unwrap().plan_tier,
+        "plus",
+        "known plans stay"
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("plan_tier = \"max_5x\"")
+    );
+    let app = pill_router::app::build_router(&s);
+    let r = send(&app, get("/api/accounts", &[])).await;
+    let off = r.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "cc-off")
+        .unwrap()
+        .clone();
+    assert_eq!(off["plan_tier"], "max_5x");
+    assert_eq!(off["enabled"], false);
+}

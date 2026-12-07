@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use pill_router_core::config::{
-    ApiProviderConfig, BreakerConfig, ParamTransforms, Pricing, validate_resource_id,
+    AccountConfig, ApiProviderConfig, BreakerConfig, ParamTransforms, Pricing, validate_resource_id,
 };
 use pill_router_core::grants::ConsumeMode;
 use pill_router_core::routing::{ModelRoute, RouteTier, account_key};
@@ -48,6 +48,27 @@ fn validate_account_label(raw: &str) -> Result<String, ControlError> {
         )));
     }
     Ok(label.to_string())
+}
+
+/// Labels compare trimmed and case-insensitively.
+fn label_key(label: &str) -> String {
+    label.trim().to_lowercase()
+}
+
+/// The id of another account of `provider` already labelled `label`. Labels
+/// only need to be unique per provider: the same person often holds a Claude,
+/// a Codex and an Antigravity account under one name.
+fn label_taken_by<'a>(
+    accounts: &'a [AccountConfig],
+    provider: SubscriptionProvider,
+    label: &str,
+    except_id: &str,
+) -> Option<&'a str> {
+    let key = label_key(label);
+    accounts
+        .iter()
+        .find(|a| a.id != except_id && a.provider == provider && label_key(&a.label) == key)
+        .map(|a| a.id.as_str())
 }
 
 impl ControlPlane {
@@ -94,7 +115,7 @@ impl ControlPlane {
             "id": acct.id,
             "provider": acct.provider,
             "label": acct.label,
-            "plan_tier": acct.plan_tier,
+            "plan_tier": acct.plan_tier.trim(),
             "enabled": acct.enabled,
             "http_oauth_enabled": acct.http_oauth_enabled,
             "http_oauth_supported": acct.provider.supports_http_oauth(),
@@ -135,11 +156,23 @@ impl ControlPlane {
                 "pass `label`, `enabled` and/or `http_oauth_enabled`".into(),
             ));
         }
-        self.config.update(|c| {
-            let a =
-                c.accounts.iter_mut().find(|a| a.id == id).ok_or_else(|| {
+        // Checked inside the config write, so two concurrent renames can
+        // never both take the same label.
+        let mut clash: Option<String> = None;
+        let res = self.config.update(|c| {
+            let idx =
+                c.accounts.iter().position(|a| a.id == id).ok_or_else(|| {
                     pill_router_core::CoreError::NotFound(format!("account `{id}`"))
                 })?;
+            let provider = c.accounts[idx].provider;
+            if let Some(other) = label
+                .as_deref()
+                .and_then(|l| label_taken_by(&c.accounts, provider, l, &id))
+            {
+                clash = Some(format!("{} account `{other}`", provider.as_str()));
+                return Err(pill_router_core::CoreError::Invalid(String::new()));
+            }
+            let a = &mut c.accounts[idx];
             if let Some(h) = http {
                 a.provider.check_http_oauth(h)?;
                 a.http_oauth_enabled = h;
@@ -151,7 +184,14 @@ impl ControlPlane {
                 a.label.clone_from(l);
             }
             Ok(())
-        })?;
+        });
+        if let Some(other) = clash {
+            return Err(ControlError::Conflict(format!(
+                "label `{}` is already used by {other}",
+                label.as_deref().unwrap_or_default(),
+            )));
+        }
+        res?;
         if let Some(l) = &label {
             self.db.set_account_label(&id, l)?;
         }
