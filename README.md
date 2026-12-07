@@ -1,3 +1,11 @@
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/public/brand/pill-router-lockup-on-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="web/public/brand/pill-router-lockup-on-light.svg" />
+    <img alt="pill router" src="web/public/brand/pill-router-lockup-on-light.svg" height="52" />
+  </picture>
+</p>
+
 # pill-router
 
 ACP-first AI subscription & API router with live all-model quota forecasting, smart banked-reset optimization, and a hosted MCP control plane — compiled to a single Rust binary.
