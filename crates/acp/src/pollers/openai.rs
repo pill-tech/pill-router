@@ -172,7 +172,10 @@ impl QuotaPoller for OpenAiPoller {
                 }
             }
         }
-        if r.plan_tier.is_none() {
+        // The credential's plan is coarser than a polled one (Claude Code
+        // writes `max` for both 5x and 20x): use it only when nothing is
+        // configured, so a failed profile call never downgrades a known plan.
+        if r.plan_tier.is_none() && account.plan_tier.trim().is_empty() {
             r.plan_tier = cred.plan_tier.clone();
         }
         r.org_ref = cred.account_ref.clone();

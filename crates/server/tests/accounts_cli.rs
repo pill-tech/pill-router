@@ -138,25 +138,63 @@ async fn bearer_tokens_gate_the_cli_by_scope() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(e.contains("401") && e.contains("--token"), "{e}");
+    assert!(
+        e.contains("401") && e.contains("no token sent") && e.contains("--token"),
+        "{e}"
+    );
+    // A token that was sent and refused says so, without the "pass a token" hint.
+    let bad = McpClient::new(&url, Some("prm-wrong\r\n".into())).unwrap();
+    let e = accounts_cli::list(&bad, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("401") && e.contains("rejected"), "{e}");
+    assert!(!e.contains("no token sent"), "{e}");
 
     let reader = McpClient::new(&url, Some(ro.expose().to_string())).unwrap();
     assert!(accounts_cli::list(&reader, false).await.is_ok());
+    let e = accounts_cli::rename(&reader, "cc-1", "Nope", false)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(
-        accounts_cli::rename(&reader, "cc-1", "Nope", false)
-            .await
-            .is_err()
+        e.contains("admin MCP token") && e.contains("read-only"),
+        "{e}"
     );
     assert_eq!(
         h.services.config.current().account("cc-1").unwrap().label,
         "primary"
     );
 
-    let operator = McpClient::new(&url, Some(admin.expose().to_string())).unwrap();
+    // A CRLF env file leaves "\r\n" on the token: it still works.
+    let operator = McpClient::new(&url, Some(format!("{}\r\n", admin.expose()))).unwrap();
     let out = accounts_cli::rename(&operator, "cc-1", "Ops", true)
         .await
         .unwrap();
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["label"], "Ops");
     assert_eq!(v["id"], "cc-1");
+}
+
+#[tokio::test]
+async fn open_read_only_mcp_names_the_admin_fix() {
+    let h = harness().await;
+    h.services
+        .config
+        .update(|c| {
+            c.auth.portal = pill_router_core::config::PortalAuthMode::Password;
+            Ok(())
+        })
+        .unwrap();
+    let url = serve(&h).await;
+    let c = McpClient::new(&url, None).unwrap();
+    assert!(accounts_cli::list(&c, false).await.is_ok());
+    let e = accounts_cli::rename(&c, "cc-1", "Nope", false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("admin scope") && e.contains("bearer_tokens") && e.contains("mcp_open_admin"),
+        "{e}"
+    );
 }

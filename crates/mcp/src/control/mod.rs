@@ -128,10 +128,20 @@ impl ControlPlane {
 
     pub async fn account_signin_start(&self, args: Value) -> Result<Value, ControlError> {
         let provider: SubscriptionProvider = arg(&args, "provider")?;
-        let label: String = opt_arg(&args, "label")?.unwrap_or_default();
+        let mut label: String = opt_arg(&args, "label")?.unwrap_or_default();
         let account_id: Option<String> = opt_arg(&args, "account_id")?;
         if let Some(id) = &account_id {
             validate_resource_id("account", id)?;
+        }
+        // A new account's label follows the rename rules and is refused
+        // before any OAuth flow starts. A blank one still falls back to the
+        // generated account id; a re-sign keeps the account's own label.
+        if account_id.is_none() && !label.trim().is_empty() {
+            label = catalog::validate_account_label(&label)?;
+            let cfg = self.config.current();
+            if let Some(other) = catalog::label_taken_by(&cfg.accounts, provider, &label, "") {
+                return Err(catalog::label_conflict(provider, &label, other));
+            }
         }
         let start = self
             .signin

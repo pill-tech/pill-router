@@ -146,7 +146,7 @@ async fn signin_complete_returns_and_lists_the_polled_plan() {
         json_req(
             "POST",
             "/api/accounts/signin/start",
-            json!({"provider": "claude_code", "label": "Fresh"}),
+            json!({"provider": "claude_code", "label": "  Fresh  "}),
             &[],
         ),
     )
@@ -172,6 +172,9 @@ async fn signin_complete_returns_and_lists_the_polled_plan() {
     assert_eq!(done.body["account"]["plan_tier"], "max_20x");
     let id = done.body["result"]["account_id"].as_str().unwrap();
     assert_eq!(listed(&h, id).await["plan_tier"], "max_20x");
+    // The label was trimmed before the flow started.
+    assert_eq!(listed(&h, id).await["label"], "Fresh");
+    assert_eq!(id, "cc-fresh");
     assert!(!done.text.contains("at-signin-test"));
 }
 
@@ -571,4 +574,146 @@ plan_tier = "plus"
         .clone();
     assert_eq!(off["plan_tier"], "max_5x");
     assert_eq!(off["enabled"], false);
+}
+
+fn signin_start(body: Value) -> axum::http::Request<axum::body::Body> {
+    json_req("POST", "/api/accounts/signin/start", body, &[])
+}
+
+#[tokio::test]
+async fn signin_start_refuses_a_new_account_label_the_provider_already_uses() {
+    let h = harness().await;
+    let pending = h.services.signin.pending().await;
+    // cc-1 is "primary": trimmed and case-insensitive, refused before any flow.
+    for taken in ["primary", "  PRIMARY ", "Primary"] {
+        let r = send(
+            &h.app,
+            signin_start(json!({"provider": "claude_code", "label": taken})),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{taken}: {}", r.text);
+        assert!(
+            r.text.contains("cc-1") && r.text.contains("claude_code"),
+            "{}",
+            r.text
+        );
+    }
+    // The rename rules apply to a new account's label.
+    for (bad, why) in [
+        (json!("two\nlines"), "control"),
+        (json!("x".repeat(129)), "longer"),
+    ] {
+        let r = send(
+            &h.app,
+            signin_start(json!({"provider": "claude_code", "label": bad})),
+        )
+        .await;
+        assert_eq!(r.status, 400, "{}", r.text);
+        assert!(r.text.contains(why), "{}", r.text);
+    }
+    assert_eq!(
+        h.services.signin.pending().await,
+        pending,
+        "no flow started"
+    );
+
+    // Another provider may use it, and a blank label still falls back to the id.
+    for body in [
+        json!({"provider": "codex", "label": "Primary"}),
+        json!({"provider": "claude_code", "label": "   "}),
+        json!({"provider": "claude_code"}),
+    ] {
+        let r = send(&h.app, signin_start(body.clone())).await;
+        assert_eq!(r.status, 200, "{body}: {}", r.text);
+        assert!(r.body["flow_id"].is_string());
+    }
+
+    // A re-sign keeps the account's own label: a blank or even a taken label
+    // is not checked.
+    add_account(&h, "cc-2", "claude_code", "Second");
+    for label in ["", "  ", "second", "primary"] {
+        let r = send(
+            &h.app,
+            signin_start(json!({"provider": "claude_code", "account_id": "cc-1", "label": label})),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{label:?}: {}", r.text);
+    }
+
+    // MCP gives the same conflict as a tool error.
+    let r = mcp(
+        &h.app,
+        "tools/call",
+        json!({"name": "account_signin_start", "arguments": {"provider": "claude_code", "label": "SECOND"}}),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["result"]["isError"], true, "{}", r.text);
+    assert_eq!(r.body["result"]["structuredContent"]["error"], "conflict");
+    assert!(r.text.contains("cc-2"), "{}", r.text);
+}
+
+#[tokio::test]
+async fn resending_the_own_label_is_not_refused_by_an_older_duplicate() {
+    let h = harness().await;
+    // A duplicate pair from before labels had to be unique.
+    add_account(&h, "cc-dup", "claude_code", "Primary");
+
+    // Re-sending its own label (any case) with another change applies both.
+    let r = send(
+        &h.app,
+        patch("cc-1", json!({"label": "primary", "enabled": false})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["enabled"], false);
+    let r = send(&h.app, patch("cc-1", json!({"label": " PRIMARY "}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(label_of(&h, "cc-1"), "PRIMARY");
+    let r = mcp(
+        &h.app,
+        "tools/call",
+        json!({"name": "account_toggle", "arguments": {"account_id": "cc-dup", "label": "Primary", "enabled": false}}),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["result"]["isError"], false, "{}", r.text);
+
+    // Moving away and back is a real rename, and the duplicate still blocks it.
+    let r = send(&h.app, patch("cc-1", json!({"label": "Elsewhere"}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = send(&h.app, patch("cc-1", json!({"label": "primary"}))).await;
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(r.text.contains("cc-dup"), "{}", r.text);
+    assert_eq!(label_of(&h, "cc-1"), "Elsewhere");
+}
+
+#[tokio::test]
+async fn health_check_keeps_the_configured_plan_when_the_profile_fails() {
+    let h = harness().await;
+    let tier = with_mock(&h).await;
+    *tier.lock() = None; // profile 500, usage 200
+    // The credential only knows Claude Code's coarse "max".
+    let cred = pill_router_core::OAuthCredential {
+        access_token: "at-coarse".into(),
+        refresh_token: Some("rt-coarse".into()),
+        plan_tier: Some("max".into()),
+        ..Default::default()
+    };
+    h.services
+        .db
+        .set_account_credential(&h.services.vault, "cc-1", &cred.to_secret(), None)
+        .unwrap();
+    let rev = h.services.config.revision();
+    let r = send(
+        &h.app,
+        json_req("POST", "/api/accounts/cc-1/health", json!({}), &[]),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["accounts"][0]["status"], "active");
+    assert!(r.body["accounts"][0]["plan_tier"].is_null(), "{}", r.text);
+    assert_eq!(listed(&h, "cc-1").await["plan_tier"], "max_20x");
+    assert_eq!(h.services.config.revision(), rev, "no config write");
+    assert!(config_file(&h).contains("plan_tier = \"max_20x\""));
 }

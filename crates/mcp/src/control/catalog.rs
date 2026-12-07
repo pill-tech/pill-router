@@ -32,7 +32,7 @@ where
 pub const MAX_ACCOUNT_LABEL_CHARS: usize = 128;
 
 /// Trim a new account label and reject blank, over-long or control-character values.
-fn validate_account_label(raw: &str) -> Result<String, ControlError> {
+pub(super) fn validate_account_label(raw: &str) -> Result<String, ControlError> {
     let label = raw.trim();
     if label.is_empty() {
         return Err(ControlError::Invalid("`label` cannot be empty".into()));
@@ -58,7 +58,7 @@ fn label_key(label: &str) -> String {
 /// The id of another account of `provider` already labelled `label`. Labels
 /// only need to be unique per provider: the same person often holds a Claude,
 /// a Codex and an Antigravity account under one name.
-fn label_taken_by<'a>(
+pub(super) fn label_taken_by<'a>(
     accounts: &'a [AccountConfig],
     provider: SubscriptionProvider,
     label: &str,
@@ -69,6 +69,18 @@ fn label_taken_by<'a>(
         .iter()
         .find(|a| a.id != except_id && a.provider == provider && label_key(&a.label) == key)
         .map(|a| a.id.as_str())
+}
+
+/// The 409 for a label another account of `provider` (`other`) already uses.
+pub(super) fn label_conflict(
+    provider: SubscriptionProvider,
+    label: &str,
+    other: &str,
+) -> ControlError {
+    ControlError::Conflict(format!(
+        "label `{label}` is already used by {} account `{other}`",
+        provider.as_str()
+    ))
 }
 
 impl ControlPlane {
@@ -157,19 +169,23 @@ impl ControlPlane {
             ));
         }
         // Checked inside the config write, so two concurrent renames can
-        // never both take the same label.
-        let mut clash: Option<String> = None;
+        // never both take the same label. Re-sending the account's own label
+        // (any case) is not a rename and is never refused, even where an
+        // older duplicate exists.
+        let mut clash: Option<(SubscriptionProvider, String)> = None;
         let res = self.config.update(|c| {
             let idx =
                 c.accounts.iter().position(|a| a.id == id).ok_or_else(|| {
                     pill_router_core::CoreError::NotFound(format!("account `{id}`"))
                 })?;
             let provider = c.accounts[idx].provider;
+            let own = label_key(&c.accounts[idx].label);
             if let Some(other) = label
                 .as_deref()
+                .filter(|l| label_key(l) != own)
                 .and_then(|l| label_taken_by(&c.accounts, provider, l, &id))
             {
-                clash = Some(format!("{} account `{other}`", provider.as_str()));
+                clash = Some((provider, other.to_string()));
                 return Err(pill_router_core::CoreError::Invalid(String::new()));
             }
             let a = &mut c.accounts[idx];
@@ -185,11 +201,12 @@ impl ControlPlane {
             }
             Ok(())
         });
-        if let Some(other) = clash {
-            return Err(ControlError::Conflict(format!(
-                "label `{}` is already used by {other}",
+        if let Some((provider, other)) = clash {
+            return Err(label_conflict(
+                provider,
                 label.as_deref().unwrap_or_default(),
-            )));
+                &other,
+            ));
         }
         res?;
         if let Some(l) = &label {

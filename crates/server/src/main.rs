@@ -80,7 +80,8 @@ enum Cmd {
 struct RouterArgs {
     #[arg(long, default_value = accounts_cli::DEFAULT_URL)]
     url: String,
-    /// MCP bearer token when the router requires one (renaming needs an admin token).
+    /// MCP bearer token, when `auth.mcp = "bearer_tokens"`. Listing works with
+    /// any token; renaming needs an admin-scoped one.
     #[arg(long, env = "PILL_ROUTER_MCP_TOKEN", hide_env_values = true)]
     token: Option<String>,
     /// Print the router's JSON instead of text.

@@ -1343,3 +1343,114 @@ async fn a_later_poll_replaces_the_backfilled_plan() {
     lp.poll_now(None).await;
     assert_eq!(plan(&e, "a1"), "max_5x");
 }
+
+/// Usage answers, but no plan: Anthropic's profile fails and OpenAI's usage
+/// carries no `plan_type`.
+async fn planless_mock() -> String {
+    let app = axum::Router::new()
+        .route(
+            "/api/oauth/usage",
+            get(|| async {
+                Json(json!({
+                    "five_hour": {"utilization": 10, "resets_at": "2030-01-01T05:00:00Z"},
+                    "seven_day": {"utilization": 20, "resets_at": "2030-01-07T00:00:00Z"}
+                }))
+            }),
+        )
+        .route(
+            "/api/oauth/profile",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "unavailable"})),
+                )
+            }),
+        )
+        .route(
+            "/backend-api/wham/usage",
+            get(|| async {
+                Json(json!({"rate_limit": {
+                    "primary_window": {"used_percent": 10, "limit_window_seconds": 18000, "reset_after_seconds": 100}
+                }}))
+            }),
+        )
+        .route(
+            "/backend-api/wham/rate-limit-reset-credits",
+            get(|| async { Json(json!({"credits": []})) }),
+        );
+    serve(app).await
+}
+
+fn store_cred_with_plan(e: &common::Env, id: &str, provider: SubscriptionProvider, plan: &str) {
+    e.db.upsert_account(id, provider, id, "active").unwrap();
+    let cred = OAuthCredential {
+        access_token: format!("at-{id}").into(),
+        plan_tier: Some(plan.into()),
+        ..Default::default()
+    };
+    e.db.set_account_credential(&e.vault, id, &cred.to_secret(), None)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_plan_lookup_never_downgrades_a_configured_plan() {
+    let base = planless_mock().await;
+    let mut cfg = base_config("strict_priority");
+    cfg.pollers.anthropic_base_url = base.clone();
+    cfg.pollers.openai_base_url = base;
+    cfg.accounts[0].plan_tier = "max_20x".into();
+    let mut cx = account("cx1", SubscriptionProvider::Codex);
+    cx.plan_tier = "pro".into();
+    cfg.accounts.push(cx);
+    cfg.accounts[1].plan_tier = "max_5x".into(); // a2: no credential, never polled for a plan
+    let e = env_with(cfg);
+    // The credentials only know the coarse plan ("max" for 5x and 20x alike).
+    store_cred_with_plan(&e, "a1", SubscriptionProvider::ClaudeCode, "max");
+    store_cred_with_plan(&e, "cx1", SubscriptionProvider::Codex, "plus");
+
+    let claude = Arc::new(AnthropicPoller::new(
+        reqwest::Client::new(),
+        e.config.clone(),
+    ));
+    let openai = Arc::new(OpenAiPoller::new(reqwest::Client::new(), e.config.clone()));
+    let a1 = e.config.current().account("a1").unwrap().clone();
+    let cx1 = e.config.current().account("cx1").unwrap().clone();
+    let coarse = |plan: &str| OAuthCredential {
+        access_token: "t".into(),
+        plan_tier: Some(plan.into()),
+        ..Default::default()
+    };
+    let r = claude.poll(&a1, Some(&coarse("max"))).await.unwrap();
+    assert!(!r.buckets.is_empty(), "usage still counts");
+    assert!(r.plan_tier.is_none(), "{:?}", r.plan_tier);
+    let r = openai.poll(&cx1, Some(&coarse("plus"))).await.unwrap();
+    assert!(r.plan_tier.is_none(), "{:?}", r.plan_tier);
+
+    // A full pass writes nothing and keeps both plans.
+    let mut pollers = pill_router_acp::PollerRegistry::new();
+    pollers.insert(SubscriptionProvider::ClaudeCode, claude.clone());
+    pollers.insert(SubscriptionProvider::Codex, openai.clone());
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    );
+    let rev = e.config.revision();
+    lp.poll_now(None).await;
+    assert_eq!(plan(&e, "a1"), "max_20x");
+    assert_eq!(plan(&e, "cx1"), "pro");
+    assert_eq!(plan(&e, "a2"), "max_5x");
+    assert_eq!(e.config.revision(), rev, "no config write");
+
+    // With nothing configured, the credential's plan is still the fallback.
+    let mut blank = a1.clone();
+    blank.plan_tier = "  ".into();
+    let r = claude.poll(&blank, Some(&coarse("max"))).await.unwrap();
+    assert_eq!(r.plan_tier.as_deref(), Some("max"));
+    let mut blank = cx1.clone();
+    blank.plan_tier.clear();
+    let r = openai.poll(&blank, Some(&coarse("plus"))).await.unwrap();
+    assert_eq!(r.plan_tier.as_deref(), Some("plus"));
+}

@@ -31,7 +31,10 @@ impl McpClient {
         } else {
             format!("{trimmed}/mcp")
         };
+        // Never through an ambient HTTP(S)_PROXY: the request carries an
+        // admin bearer token and only ever goes to the router itself.
         let client = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
@@ -39,7 +42,8 @@ impl McpClient {
             .context("building the HTTP client")?;
         Ok(Self {
             endpoint,
-            token: token.filter(|t| !t.trim().is_empty()),
+            // A token read from a CRLF env file must not keep its `\r`.
+            token: token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
             client,
         })
     }
@@ -77,15 +81,22 @@ impl McpClient {
                 .as_ref()
                 .and_then(error_message)
                 .unwrap_or_else(|| text.trim().chars().take(200).collect());
-            let hint = if status.as_u16() == 401 || status.as_u16() == 403 {
-                " (pass an MCP token with --token or PILL_ROUTER_MCP_TOKEN)"
-            } else {
-                ""
+            // A 403 here is the router refusing open MCP on a public bind:
+            // its message names the fix, and no token changes it.
+            let hint = match (status.as_u16(), &self.token) {
+                (401, None) => {
+                    " (no token sent: pass an MCP token with --token or PILL_ROUTER_MCP_TOKEN)"
+                }
+                (401, Some(_)) => " (the token was rejected: check it is a current MCP token)",
+                _ => "",
             };
             bail!("router answered {status}: {detail}{hint}");
         }
         let v = parsed.ok_or_else(|| anyhow!("router answered with invalid JSON"))?;
         if let Some(e) = v.get("error") {
+            if e.get("code").and_then(Value::as_i64) == Some(pill_router_mcp::protocol::FORBIDDEN) {
+                bail!("{}", admin_scope_needed(name, self.token.is_some()));
+            }
             let msg = e
                 .get("message")
                 .and_then(Value::as_str)
@@ -104,6 +115,19 @@ impl McpClient {
             bail!("{msg}");
         }
         Ok(content)
+    }
+}
+
+/// What to do when `tool` needs the admin scope the caller lacks.
+fn admin_scope_needed(tool: &str, token_sent: bool) -> String {
+    if token_sent {
+        format!("`{tool}` needs an admin MCP token; this one is read-only")
+    } else {
+        format!(
+            "`{tool}` needs the admin scope: with auth.mcp = \"bearer_tokens\" pass an admin token \
+             (--token or PILL_ROUTER_MCP_TOKEN); with open MCP and a portal password, set \
+             auth.mcp_open_admin = true"
+        )
     }
 }
 
@@ -224,6 +248,9 @@ mod tests {
         let c = McpClient::new("https://pill-router.tail/mcp", Some(" ".into())).unwrap();
         assert_eq!(c.endpoint(), "https://pill-router.tail/mcp");
         assert!(c.token.is_none());
+        // A CRLF env file leaves `\r\n` on the value.
+        let c = McpClient::new("http://127.0.0.1:8317", Some(" prm-abc\r\n".into())).unwrap();
+        assert_eq!(c.token.as_deref(), Some("prm-abc"));
         assert!(McpClient::new("  ", None).is_err());
     }
 
