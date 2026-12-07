@@ -82,7 +82,7 @@ pub const TOOLS: &[ToolDef] = &[
         schema: || {
             json!({"type": "object", "required": ["provider"], "properties": {
                 "provider": provider_enum(),
-                "label": {"type": "string"},
+                "label": {"type": "string", "maxLength": 128, "description": "Label for a new account (trimmed; no control characters; unique per provider, ignoring case). Blank uses the generated account id; ignored when re-signing."},
                 "account_id": {"type": "string", "description": "Existing account of the same provider to re-sign instead of adding a new one."}
             }})
         },
@@ -111,7 +111,7 @@ pub const TOOLS: &[ToolDef] = &[
         schema: || {
             json!({"type": "object", "required": ["account_id"], "properties": {
                 "account_id": {"type": "string"},
-                "label": {"type": "string", "maxLength": 128, "description": "New display label (trimmed; no control characters)."},
+                "label": {"type": "string", "maxLength": 128, "description": "New display label (trimmed; no control characters; unique per provider, ignoring case)."},
                 "enabled": {"type": "boolean"},
                 "http_oauth_enabled": {"type": "boolean"}
             }})

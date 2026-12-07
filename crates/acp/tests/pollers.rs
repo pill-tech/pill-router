@@ -1246,3 +1246,211 @@ async fn health_checks_and_grant_refreshes_persist_plan_tiers() {
     assert_eq!(plan(&e, "a2"), "pro");
     assert_eq!(plan(&e, "a1"), "max_5x");
 }
+
+fn store_plan_credential(e: &common::Env, id: &str, plan: Option<&str>) {
+    e.db.upsert_account(id, SubscriptionProvider::ClaudeCode, id, "active")
+        .unwrap();
+    let cred = OAuthCredential {
+        access_token: format!("at-{id}").into(),
+        plan_tier: plan.map(str::to_string),
+        ..Default::default()
+    };
+    e.db.set_account_credential(&e.vault, id, &cred.to_secret(), None)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn startup_backfill_fills_only_blank_plans_from_stored_credentials() {
+    let cfg = pill_router_core::RouterConfig::parse(
+        r#"
+        [[accounts]]
+        id = "blank"
+        provider = "claude_code"
+        [[accounts]]
+        id = "known"
+        provider = "claude_code"
+        plan_tier = "max_20x"
+        [[accounts]]
+        id = "disabled"
+        provider = "claude_code"
+        enabled = false
+        plan_tier = "  "
+        [[accounts]]
+        id = "no-cred"
+        provider = "claude_code"
+        [[accounts]]
+        id = "no-plan"
+        provider = "claude_code"
+        [[accounts]]
+        id = "corrupt"
+        provider = "claude_code"
+        "#,
+    )
+    .unwrap();
+    let e = env_with(cfg);
+    store_plan_credential(&e, "blank", Some("max"));
+    store_plan_credential(&e, "known", Some("pro"));
+    store_plan_credential(&e, "disabled", Some(" pro "));
+    store_plan_credential(&e, "no-plan", Some("   "));
+    e.db.upsert_account(
+        "corrupt",
+        SubscriptionProvider::ClaudeCode,
+        "corrupt",
+        "active",
+    )
+    .unwrap();
+    e.db.set_account_credential(&e.vault, "corrupt", &"not json".into(), None)
+        .unwrap();
+
+    let rev = e.config.revision();
+    let filled = pill_router_acp::backfill_plan_tiers_from_vault(&e.config, &e.db, &e.vault);
+    assert_eq!(filled, 2);
+    assert_eq!(e.config.revision(), rev + 1, "one config write");
+    assert_eq!(plan(&e, "blank"), "max");
+    assert_eq!(
+        plan(&e, "known"),
+        "max_20x",
+        "a known plan is never replaced"
+    );
+    assert_eq!(
+        plan(&e, "disabled"),
+        "pro",
+        "trimmed, and disabled accounts too"
+    );
+    assert_eq!(plan(&e, "no-cred"), "");
+    assert_eq!(plan(&e, "no-plan"), "");
+    assert_eq!(plan(&e, "corrupt"), "");
+
+    // Nothing left to fill: no write at all.
+    assert_eq!(
+        pill_router_acp::backfill_plan_tiers_from_vault(&e.config, &e.db, &e.vault),
+        0
+    );
+    assert_eq!(e.config.revision(), rev + 1);
+}
+
+#[tokio::test]
+async fn a_later_poll_replaces_the_backfilled_plan() {
+    let e = env_with(base_config("strict_priority"));
+    store_plan_credential(&e, "a1", Some("max"));
+    assert_eq!(
+        pill_router_acp::backfill_plan_tiers_from_vault(&e.config, &e.db, &e.vault),
+        1
+    );
+    assert_eq!(plan(&e, "a1"), "max");
+    let (lp, poller) = plan_loop(&e);
+    poller.set("a1", Some("max_5x"));
+    lp.poll_now(None).await;
+    assert_eq!(plan(&e, "a1"), "max_5x");
+}
+
+/// Usage answers, but no plan: Anthropic's profile fails and OpenAI's usage
+/// carries no `plan_type`.
+async fn planless_mock() -> String {
+    let app = axum::Router::new()
+        .route(
+            "/api/oauth/usage",
+            get(|| async {
+                Json(json!({
+                    "five_hour": {"utilization": 10, "resets_at": "2030-01-01T05:00:00Z"},
+                    "seven_day": {"utilization": 20, "resets_at": "2030-01-07T00:00:00Z"}
+                }))
+            }),
+        )
+        .route(
+            "/api/oauth/profile",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "unavailable"})),
+                )
+            }),
+        )
+        .route(
+            "/backend-api/wham/usage",
+            get(|| async {
+                Json(json!({"rate_limit": {
+                    "primary_window": {"used_percent": 10, "limit_window_seconds": 18000, "reset_after_seconds": 100}
+                }}))
+            }),
+        )
+        .route(
+            "/backend-api/wham/rate-limit-reset-credits",
+            get(|| async { Json(json!({"credits": []})) }),
+        );
+    serve(app).await
+}
+
+fn store_cred_with_plan(e: &common::Env, id: &str, provider: SubscriptionProvider, plan: &str) {
+    e.db.upsert_account(id, provider, id, "active").unwrap();
+    let cred = OAuthCredential {
+        access_token: format!("at-{id}").into(),
+        plan_tier: Some(plan.into()),
+        ..Default::default()
+    };
+    e.db.set_account_credential(&e.vault, id, &cred.to_secret(), None)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_plan_lookup_never_downgrades_a_configured_plan() {
+    let base = planless_mock().await;
+    let mut cfg = base_config("strict_priority");
+    cfg.pollers.anthropic_base_url = base.clone();
+    cfg.pollers.openai_base_url = base;
+    cfg.accounts[0].plan_tier = "max_20x".into();
+    let mut cx = account("cx1", SubscriptionProvider::Codex);
+    cx.plan_tier = "pro".into();
+    cfg.accounts.push(cx);
+    cfg.accounts[1].plan_tier = "max_5x".into(); // a2: no credential, never polled for a plan
+    let e = env_with(cfg);
+    // The credentials only know the coarse plan ("max" for 5x and 20x alike).
+    store_cred_with_plan(&e, "a1", SubscriptionProvider::ClaudeCode, "max");
+    store_cred_with_plan(&e, "cx1", SubscriptionProvider::Codex, "plus");
+
+    let claude = Arc::new(AnthropicPoller::new(
+        reqwest::Client::new(),
+        e.config.clone(),
+    ));
+    let openai = Arc::new(OpenAiPoller::new(reqwest::Client::new(), e.config.clone()));
+    let a1 = e.config.current().account("a1").unwrap().clone();
+    let cx1 = e.config.current().account("cx1").unwrap().clone();
+    let coarse = |plan: &str| OAuthCredential {
+        access_token: "t".into(),
+        plan_tier: Some(plan.into()),
+        ..Default::default()
+    };
+    let r = claude.poll(&a1, Some(&coarse("max"))).await.unwrap();
+    assert!(!r.buckets.is_empty(), "usage still counts");
+    assert!(r.plan_tier.is_none(), "{:?}", r.plan_tier);
+    let r = openai.poll(&cx1, Some(&coarse("plus"))).await.unwrap();
+    assert!(r.plan_tier.is_none(), "{:?}", r.plan_tier);
+
+    // A full pass writes nothing and keeps both plans.
+    let mut pollers = pill_router_acp::PollerRegistry::new();
+    pollers.insert(SubscriptionProvider::ClaudeCode, claude.clone());
+    pollers.insert(SubscriptionProvider::Codex, openai.clone());
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    );
+    let rev = e.config.revision();
+    lp.poll_now(None).await;
+    assert_eq!(plan(&e, "a1"), "max_20x");
+    assert_eq!(plan(&e, "cx1"), "pro");
+    assert_eq!(plan(&e, "a2"), "max_5x");
+    assert_eq!(e.config.revision(), rev, "no config write");
+
+    // With nothing configured, the credential's plan is still the fallback.
+    let mut blank = a1.clone();
+    blank.plan_tier = "  ".into();
+    let r = claude.poll(&blank, Some(&coarse("max"))).await.unwrap();
+    assert_eq!(r.plan_tier.as_deref(), Some("max"));
+    let mut blank = cx1.clone();
+    blank.plan_tier.clear();
+    let r = openai.poll(&blank, Some(&coarse("plus"))).await.unwrap();
+    assert_eq!(r.plan_tier.as_deref(), Some("plus"));
+}

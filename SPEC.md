@@ -38,7 +38,7 @@ Antigravity quota polling is separate from completions: the poller reads Google'
 
 ### Remote Sign-In Flow (Web Portal + MCP)
 Because `pill-router` may run headless on a remote server, every subscription provider supports a two-step remote sign-in state machine:
-1. `account_signin_start(provider, label)` → returns `{ flow_id, kind: "oauth_url" | "device_code", auth_url, user_code?, expires_at, instructions }`.
+1. `account_signin_start(provider, label)` → returns `{ flow_id, kind: "oauth_url" | "device_code", auth_url, user_code?, expires_at, instructions }`. A new account's `label` follows the rename rules (trimmed, 1-128 characters, no control characters, unique per provider ignoring case, else `conflict`) and is checked before any flow starts; a blank label uses the generated account id, and a re-sign (`account_id`) keeps the account's own label.
 2. `account_signin_complete(flow_id, callback_url_or_code)` → exchanges/verifies credentials, stores tokens in the encrypted vault, runs an initial quota/profile probe, and marks the account active.
 
 ---
@@ -153,7 +153,7 @@ Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-
   - `account_signin_start` — begin remote OAuth / device-code flow
   - `account_signin_complete` — complete remote sign-in with callback URL / code
   - `account_health_check` — trigger live quota/auth probe on one or all accounts
-  - `account_toggle` — rename an account (`label`), enable/disable it, or toggle opt-in `http_oauth_enabled` (rejected for Antigravity/Muse)
+  - `account_toggle` — rename an account (`label`: trimmed, 1-128 characters, no control characters, unique per provider ignoring case, else `conflict`; the id, credential, grants and routing pools are untouched), enable/disable it, or toggle opt-in `http_oauth_enabled` (rejected for Antigravity/Muse)
   - `account_remove` — remove account and wipe vault entry
 - **Quotas & Banked Resets:**
   - `quotas_summary` — human-readable runway, pooled capacity across all models/providers, cache hit rate, attention flags

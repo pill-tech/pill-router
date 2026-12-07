@@ -12,7 +12,7 @@ use tokio::sync::watch;
 
 use pill_router_acp::{
     AcpRouter, AnthropicRedeemer, HarnessManager, OAuthRefresher, OpenAiRedeemer, PollerLoop,
-    PostPollHook, SigninManager, SigninSettingsSource, http_router,
+    PostPollHook, SigninManager, SigninSettingsSource, backfill_plan_tiers_from_vault, http_router,
 };
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
 use pill_router_core::quota::AccountQuota;
@@ -160,6 +160,12 @@ pub fn bootstrap(
 
     let pool = Arc::new(ModelPoolRouter::new(clock.clone()));
     restore_quotas(&cfg, &db, &pool, &clock)?;
+    // Accounts the poller never reaches (disabled, needing sign-in, pollers
+    // off) still list the plan their stored credential knows.
+    let filled = backfill_plan_tiers_from_vault(&config, &db, &vault);
+    if filled > 0 {
+        tracing::info!(filled, "filled blank plan tiers from stored credentials");
+    }
 
     // No redirects, no ambient proxy env: upstream calls go exactly where configured.
     let http = pill_router_proxy::build_http_client(Duration::from_secs(10));

@@ -183,6 +183,58 @@ pub(crate) fn persist_plan_tiers(config: &ConfigStore, polled: Vec<(String, Stri
     }
 }
 
+/// Fill every blank configured plan tier from the plan the account's stored
+/// credential recorded at sign-in or token refresh. The poller only reaches
+/// enabled accounts whose polls succeed, so a disabled account, one that
+/// needs sign-in, or any account while `pollers.enabled` is off would
+/// otherwise list a blank plan for good. A plan set meanwhile (by a poll or
+/// by hand) is never overwritten, and a credential that cannot be read is
+/// skipped. Writes the config at most once; returns how many were filled.
+pub fn backfill_plan_tiers_from_vault(config: &ConfigStore, db: &Database, vault: &Vault) -> usize {
+    let found: Vec<(String, String)> = config
+        .current()
+        .accounts
+        .iter()
+        .filter(|a| a.plan_tier.trim().is_empty())
+        .filter_map(|a| {
+            let cred = match crate::credentials::load_vault_credential(db, vault, a.provider, &a.id)
+            {
+                Ok(c) => c?,
+                Err(e) => {
+                    tracing::debug!(account = %a.id, error = %e, "plan backfill: credential unreadable");
+                    return None;
+                }
+            };
+            let plan = cred.plan_tier?.trim().to_string();
+            (!plan.is_empty()).then(|| (a.id.clone(), plan))
+        })
+        .collect();
+    if found.is_empty() {
+        return 0;
+    }
+    let mut filled = 0;
+    let res = config.update(|c| {
+        for (id, plan) in &found {
+            if let Some(a) = c
+                .accounts
+                .iter_mut()
+                .find(|a| &a.id == id && a.plan_tier.trim().is_empty())
+            {
+                a.plan_tier.clone_from(plan);
+                filled += 1;
+            }
+        }
+        Ok(())
+    });
+    match res {
+        Ok(_) => filled,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not backfill plan tiers from stored credentials");
+            0
+        }
+    }
+}
+
 pub struct PollerLoop {
     config: ConfigStore,
     pool: Arc<ModelPoolRouter>,

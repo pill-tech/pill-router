@@ -30,6 +30,7 @@ pub use harness::{
 pub use pollers::{
     AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, MusePoller, OpenAiPoller,
     OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook, QuotaPoller,
+    backfill_plan_tiers_from_vault,
 };
 pub use protocol::{Message, RequestId, RpcError};
 pub use router::{AcpRouter, ClientSink, ConnCtx, PromptEvent, ScratchDir, SessionInfo};
