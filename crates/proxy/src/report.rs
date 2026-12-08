@@ -15,7 +15,8 @@ pub struct ApiTierReport {
     pub strategy: RoutingStrategy,
     /// Order the pool would try right now.
     pub order: Vec<String>,
-    /// Providers the pool would skip now (breaker / spend caps), with reasons.
+    /// Providers the pool would skip now (this model's breaker / spend caps),
+    /// with reasons.
     pub pool_skipped: Vec<(String, String)>,
 }
 
@@ -81,7 +82,9 @@ pub async fn route_test(state: &ProxyState, model: &str, session: Option<&str>) 
                         let mut order = Vec::new();
                         let mut pool_skipped = Vec::new();
                         for id in ordered {
-                            match cfg.api_provider(&id).map(|p| state.pool.peek_available(p)) {
+                            match cfg.api_provider(&id).map(|p| {
+                                state.pool.peek_available(p, p.upstream_model(&plan.model))
+                            }) {
                                 Some(Ok(())) => {
                                     chain.push(pill_router_core::routing::api_key(&id));
                                     order.push(id);

@@ -11,7 +11,6 @@ import type {
   McpTokenRecord,
   ModelRoute,
   Provider,
-  ProviderHealth,
   QuotaBucket,
   Recommendation,
   Redemption,
@@ -134,7 +133,8 @@ interface ProviderSeed {
   monthly: number | null
   today: number
   month: number
-  breaker?: ProviderHealth["breaker"]
+  /** Upstream models whose breaker is open (the provider itself stays available). */
+  openModels?: string[]
   failures?: number
   ttft: number
   aliases: Record<string, string>
@@ -147,7 +147,7 @@ const PROVIDER_SEEDS: ProviderSeed[] = [
   { id: "google-vertex", name: "Google Vertex", dialect: "anthropic_messages", base_url: "https://us-east5-aiplatform.googleapis.com", daily: 25, monthly: 300, today: 0, month: 0, ttft: 880, aliases: {}, hint: "ya29…f81c" },
   { id: "openrouter", name: "OpenRouter", dialect: "openai_chat", base_url: "https://openrouter.ai/api/v1", daily: null, monthly: null, today: 0, month: 2.3, ttft: 720, aliases: { "claude-opus-5-5": "anthropic/claude-opus-5.5" }, hint: "sk-or…91be" },
   { id: "openai-api", name: "OpenAI API", dialect: "openai_responses", base_url: "https://api.openai.com/v1", daily: 30, monthly: 400, today: 8.75, month: 96.2, ttft: 530, aliases: {}, hint: "sk-…m4Lw" },
-  { id: "azure-openai", name: "Azure OpenAI", dialect: "openai_chat", base_url: "https://router-east.openai.azure.com", daily: 20, monthly: 200, today: 1.2, month: 18.9, breaker: "open", failures: 5, ttft: 1210, aliases: { "gpt-6-astra": "gpt-6-astra-prod" }, hint: "8f2c…d09e" },
+  { id: "azure-openai", name: "Azure OpenAI", dialect: "openai_chat", base_url: "https://router-east.openai.azure.com", daily: 20, monthly: 200, today: 1.2, month: 18.9, openModels: ["gpt-6-astra-prod"], failures: 5, ttft: 1210, aliases: { "gpt-6-astra": "gpt-6-astra-prod" }, hint: "8f2c…d09e" },
   { id: "gemini-api", name: "Gemini API", dialect: "gemini_native", base_url: "https://generativelanguage.googleapis.com", daily: 20, monthly: 150, today: 0, month: 0, ttft: 470, aliases: {}, hint: "AIza…Qe7k" },
 ]
 
@@ -270,8 +270,8 @@ function seedProvider(p: ProviderSeed): ApiProvider {
       name: p.name,
       dialect: p.dialect,
       enabled: true,
-      breaker: p.breaker ?? "closed",
-      open_until: p.breaker === "open" ? at(0.15) : null,
+      breaker: p.openModels?.length ? "open" : "closed",
+      open_until: p.openModels?.length ? at(0.15) : null,
       consecutive_failures: p.failures ?? 0,
       ewma_ttft_ms: p.ttft,
       in_flight: 0,
@@ -281,8 +281,15 @@ function seedProvider(p: ProviderSeed): ApiProvider {
       monthly_cap_usd: p.monthly,
       key_count: 1,
       key_hints: [p.hint],
-      available: p.breaker !== "open",
-      skip_reason: p.breaker === "open" ? "BREAKER_OPEN" : null,
+      available: true,
+      skip_reason: null,
+      model_breakers: (p.openModels ?? []).map((model) => ({
+        model,
+        breaker: "open" as const,
+        open_until: at(0.15),
+        consecutive_failures: p.failures ?? 0,
+        probe_in_flight: false,
+      })),
     },
   }
 }
@@ -577,7 +584,10 @@ function routeTest(model: string, session?: string): RouteTestReport {
       const pool_skipped: Array<[string, string]> = []
       for (const id of t.target.providers) {
         const p = state.providers.find((x) => x.id === id)
+        const upstream = p?.model_aliases[route.model] ?? route.model
+        const open = p?.health?.model_breakers?.some((b) => b.model === upstream && (b.breaker === "open" || (b.breaker === "half_open" && b.probe_in_flight)))
         if (p?.health?.skip_reason) pool_skipped.push([id, p.health.skip_reason])
+        else if (open) pool_skipped.push([id, "BREAKER_OPEN"])
         else order.push(id)
       }
       chain.push(...order.map((id) => `api:${id}`))
@@ -855,7 +865,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       const hint = `${k.slice(0, 3)}…${k.slice(-4)}`
       p.keys.push({ id: `${id}-k${p.keys.length + 1}`, hint })
     }
-    p.health = { ...p.health!, name: p.name, dialect: p.dialect, daily_cap_usd: p.daily_cap_usd, monthly_cap_usd: p.monthly_cap_usd, key_count: p.keys.length, key_hints: p.keys.map((k) => k.hint), available: p.keys.length > 0 && p.health!.breaker !== "open", skip_reason: p.keys.length === 0 ? "NO_KEYS" : p.health!.skip_reason }
+    p.health = { ...p.health!, name: p.name, dialect: p.dialect, daily_cap_usd: p.daily_cap_usd, monthly_cap_usd: p.monthly_cap_usd, key_count: p.keys.length, key_hints: p.keys.map((k) => k.hint), available: p.keys.length > 0 && !p.health!.skip_reason, skip_reason: p.keys.length === 0 ? "NO_KEYS" : p.health!.skip_reason }
     return p
   }
   if (seg[1] === "providers" && seg[2] && method === "DELETE") {

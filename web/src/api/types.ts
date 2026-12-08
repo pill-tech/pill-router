@@ -226,12 +226,27 @@ export interface ModelListEntry {
   health: { available: boolean; targets: number; first?: string | null; reason?: string }
 }
 
+export type BreakerState = "closed" | "open" | "half_open"
+
+/** Breaker of one upstream model on a provider that has failed recently. */
+export interface ModelBreakerHealth {
+  model: string
+  breaker: BreakerState
+  open_until: Iso | null
+  consecutive_failures: number
+  probe_in_flight: boolean
+}
+
+/**
+ * `available` / `skip_reason` are provider-wide (disabled, spend caps). Breakers are per upstream
+ * model in `model_breakers`; `breaker`, `open_until` and `consecutive_failures` summarise the worst.
+ */
 export interface ProviderHealth {
   id: string
   name: string
   dialect: string
   enabled: boolean
-  breaker: "closed" | "open" | "half_open"
+  breaker: BreakerState
   open_until: Iso | null
   consecutive_failures: number
   ewma_ttft_ms: number | null
@@ -244,6 +259,7 @@ export interface ProviderHealth {
   key_hints: string[]
   available: boolean
   skip_reason: string | null
+  model_breakers?: ModelBreakerHealth[]
 }
 
 /**

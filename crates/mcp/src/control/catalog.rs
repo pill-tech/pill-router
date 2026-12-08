@@ -256,26 +256,24 @@ impl ControlPlane {
 
     pub async fn models_list(&self) -> Result<Value, ControlError> {
         let cfg = self.config.current();
-        let models: Vec<Value> = cfg
-            .models
-            .iter()
-            .map(|m| {
-                let health = match self.router.plan_readonly(&cfg, &m.model, None) {
-                    Ok(plan) => {
-                        let chain = plan.chain();
-                        json!({"available": !chain.is_empty(), "targets": chain.len(), "first": chain.first()})
-                    }
-                    Err(e) => json!({"available": false, "targets": 0, "reason": e.to_string()}),
-                };
-                json!({
-                    "model": m.model,
-                    "aliases": m.aliases,
-                    "image_generation": m.image_generation,
-                    "tiers": m.tiers.len(),
-                    "health": health,
-                })
-            })
-            .collect();
+        let mut models = Vec::with_capacity(cfg.models.len());
+        for m in &cfg.models {
+            // Same dry run as `/v1/models` and `route_test`, so per-model
+            // breakers and spend caps count here too.
+            let report = pill_router_proxy::route_test(&self.proxy, &m.model, None).await;
+            let health = if report.ok {
+                json!({"available": true, "targets": report.chain.len(), "first": report.selected})
+            } else {
+                json!({"available": false, "targets": 0, "reason": report.error})
+            };
+            models.push(json!({
+                "model": m.model,
+                "aliases": m.aliases,
+                "image_generation": m.image_generation,
+                "tiers": m.tiers.len(),
+                "health": health,
+            }));
+        }
         Ok(json!({ "models": models }))
     }
 

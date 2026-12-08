@@ -780,13 +780,23 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
   )
 }
 
-function breakerLabel(p: ApiProvider): { text: string; crit: boolean } {
+const modelsWord = (n: number) => (n === 1 ? "1 model" : `${n} models`)
+
+export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; title?: string } {
   const h = p.health
   if (!p.enabled) return { text: "Disabled", crit: false }
   if (!h) return { text: "—", crit: false }
+  if (h.skip_reason && h.skip_reason !== "BREAKER_OPEN") return { text: skipReason(h.skip_reason), crit: true }
+  const models = h.model_breakers ?? []
+  if (models.length > 0) {
+    const open = models.filter((b) => b.breaker === "open").map((b) => b.model)
+    if (open.length > 0) return { text: `${modelsWord(open.length)} open`, crit: true, title: open.join(", ") }
+    const probing = models.filter((b) => b.breaker === "half_open").map((b) => b.model)
+    if (probing.length > 0) return { text: `${modelsWord(probing.length)} probing`, crit: false, title: probing.join(", ") }
+    return { text: "Healthy", crit: false }
+  }
   if (h.breaker === "open") return { text: "Breaker open", crit: true }
   if (h.breaker === "half_open") return { text: "Probing", crit: false }
-  if (h.skip_reason) return { text: skipReason(h.skip_reason), crit: true }
   return { text: "Healthy", crit: false }
 }
 
@@ -806,7 +816,9 @@ function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) =
         <span>{p.daily_cap_usd != null ? `of ${usd(p.daily_cap_usd, 0)} today` : "today, no cap"}</span>
       </div>
       <div className="c3">
-        <span className={b.crit ? "tag tag-crit" : "tag tag-mu"}>{b.text}</span>
+        <span className={b.crit ? "tag tag-crit" : "tag tag-mu"} title={b.title}>
+          {b.text}
+        </span>
       </div>
       <div className="acts">
         <Button className="btn btn-sm" aria-label={`Edit ${p.name || p.id}`} onClick={() => onEdit(p)}>

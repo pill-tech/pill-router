@@ -216,7 +216,7 @@ fn all_keys() -> Vec<String> {
     ACCOUNTS
         .iter()
         .map(|a| format!("acct:{a}"))
-        .chain(["api:an".to_string()])
+        .chain(["api:an".to_string(), format!("api:an:{OPUS}")])
         .collect()
 }
 
@@ -525,18 +525,23 @@ async fn a_2xx_body_that_is_not_an_api_response_is_a_transient_failure_not_an_em
         (1, 1, 1)
     );
     let now = h.router.now();
-    // the HTML page is a misbehaving target: locked briefly and a breaker failure
+    // the HTML page is a misbehaving target: its model is locked briefly and
+    // takes a breaker failure (the provider itself is not locked)
+    let html_key = format!("api:html:{OPUS}");
     let lock = h
         .router
         .locks()
-        .get("api:html", now)
-        .expect("api:html locked");
+        .get(&html_key, now)
+        .expect("api:html model locked");
     assert_eq!(lock.kind, pill_router_core::routing::LockKind::Transient);
-    assert_eq!(h.router.locks().transient_streak("api:html"), 1);
+    assert_eq!(h.router.locks().transient_streak(&html_key), 1);
+    assert!(h.router.locks().get("api:html", now).is_none());
     assert_eq!(health(&h, "html").consecutive_failures, 1);
     // the real empty completion is not the target's fault
-    assert!(h.router.locks().get("api:empty", now).is_none());
-    assert_eq!(h.router.locks().transient_streak("api:empty"), 0);
+    for k in ["api:empty".to_string(), format!("api:empty:{OPUS}")] {
+        assert!(h.router.locks().get(&k, now).is_none(), "{k}");
+        assert_eq!(h.router.locks().transient_streak(&k), 0, "{k}");
+    }
     assert_eq!(health(&h, "empty").consecutive_failures, 0);
     let errors = h.db.recent_errors(20).unwrap();
     assert!(
@@ -605,9 +610,15 @@ async fn empty_completions_are_counted_across_tiers() {
     assert_eq!(up.hits(), ["a".to_string()]);
     assert_eq!((e_rec.count(), g_rec.count()), (1, 0));
     let now = h.router.now();
-    for k in ["acct:a", "api:e", "api:g"] {
-        assert!(h.router.locks().get(k, now).is_none(), "{k} is locked");
-        assert_eq!(h.router.locks().transient_streak(k), 0, "{k}");
+    for k in [
+        "acct:a".to_string(),
+        "api:e".to_string(),
+        "api:g".to_string(),
+        format!("api:e:{OPUS}"),
+        format!("api:g:{OPUS}"),
+    ] {
+        assert!(h.router.locks().get(&k, now).is_none(), "{k} is locked");
+        assert_eq!(h.router.locks().transient_streak(&k), 0, "{k}");
     }
     assert_eq!(health(&h, "e").consecutive_failures, 0);
 }
@@ -643,8 +654,10 @@ async fn an_api_empty_completion_moves_to_the_next_provider_without_trying_more_
     // the second key of `e` is never tried
     assert_eq!((e_rec.count(), g_rec.count()), (1, 1));
     let now = h.router.now();
-    assert!(h.router.locks().get("api:e", now).is_none());
-    assert_eq!(h.router.locks().transient_streak("api:e"), 0);
+    for k in ["api:e".to_string(), format!("api:e:{OPUS}")] {
+        assert!(h.router.locks().get(&k, now).is_none(), "{k}");
+        assert_eq!(h.router.locks().transient_streak(&k), 0, "{k}");
+    }
     // no breaker failure, nothing left in flight, still admissible
     let he = health(&h, "e");
     assert_eq!(he.breaker, BreakerState::Closed);
@@ -655,7 +668,7 @@ async fn an_api_empty_completion_moves_to_the_next_provider_without_trying_more_
     assert!(
         h.state
             .pool
-            .admit(cfg.api_provider("e").unwrap(), 0.0)
+            .admit(cfg.api_provider("e").unwrap(), OPUS, 0.0)
             .is_ok()
     );
 }
@@ -680,8 +693,10 @@ async fn a_single_target_empty_completion_still_ends_in_a_retryable_503() {
     assert_eq!(st, 503, "{body}");
     assert!(headers.get("x-should-retry").is_none());
     assert_eq!(solo_rec.count(), 1);
-    assert!(h.router.locks().get("api:solo", h.router.now()).is_none());
-    assert_eq!(h.router.locks().transient_streak("api:solo"), 0);
+    for k in ["api:solo".to_string(), format!("api:solo:{OPUS}")] {
+        assert!(h.router.locks().get(&k, h.router.now()).is_none(), "{k}");
+        assert_eq!(h.router.locks().transient_streak(&k), 0, "{k}");
+    }
     let errors = h.db.recent_errors(20).unwrap();
     assert!(
         errors.iter().any(|e| e.kind == "all_targets_failed"
@@ -752,7 +767,7 @@ async fn non_api_json_2xx_bodies_are_transient_failures_in_every_dialect() {
     );
     let now = h.router.now();
     for id in ["jsona", "jsonr"] {
-        let key = format!("api:{id}");
+        let key = format!("api:{id}:{OPUS}");
         let lock = h.router.locks().get(&key, now).expect("locked");
         assert_eq!(
             lock.kind,
@@ -763,6 +778,12 @@ async fn non_api_json_2xx_bodies_are_transient_failures_in_every_dialect() {
         assert_eq!(health(&h, id).consecutive_failures, 1, "{id}");
     }
     assert!(h.router.locks().get("api:empty", now).is_none());
+    assert!(
+        h.router
+            .locks()
+            .get(&format!("api:empty:{OPUS}"), now)
+            .is_none()
+    );
     assert_eq!(health(&h, "empty").consecutive_failures, 0);
     let errors = h.db.recent_errors(20).unwrap();
     for id in ["jsona", "jsonr"] {

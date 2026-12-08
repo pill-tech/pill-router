@@ -41,7 +41,14 @@ function strategyItems(t: RouteTier) {
   return list.map((s) => ({ value: s, label: strategyName[s] }))
 }
 
-function TierMembers({ tier, accounts, providers }: { tier: RouteTier; accounts: Account[]; providers: ApiProvider[] }) {
+/** Whether `p`'s breaker for the upstream model behind route `model` refuses requests now. */
+export function modelBreakerOpen(p: ApiProvider | undefined, model: string): boolean {
+  const upstream = p?.model_aliases?.[model] ?? model
+  const b = p?.health?.model_breakers?.find((x) => x.model === upstream)
+  return !!b && (b.breaker === "open" || (b.breaker === "half_open" && b.probe_in_flight))
+}
+
+function TierMembers({ tier, model, accounts, providers }: { tier: RouteTier; model: string; accounts: Account[]; providers: ApiProvider[] }) {
   if (tier.target.kind === "subscription_pool") {
     const target = tier.target
     const members = accounts.filter((a) => a.provider === target.provider && (target.accounts.length === 0 || target.accounts.includes(a.id)))
@@ -69,12 +76,20 @@ function TierMembers({ tier, accounts, providers }: { tier: RouteTier; accounts:
       {ids.map((id) => {
         const p = providers.find((x) => x.id === id)
         const h = p?.health
-        const off = !p || h?.available === false
+        const breakerOpen = modelBreakerOpen(p, model)
+        const off = !p || h?.available === false || breakerOpen
+        const status = !p
+          ? "Missing"
+          : h?.available === false && h.skip_reason
+            ? skipReason(h.skip_reason)
+            : breakerOpen
+              ? "Breaker open"
+              : usd(h?.spend_today_usd ?? 0)
         return (
           <div key={id} className={off ? "m off" : "m"}>
             <span>{p?.name || id}</span>
             <span className="mu">{p?.daily_cap_usd != null ? `${usd(p.daily_cap_usd, 0)} daily cap` : "No cap"}</span>
-            <span className="r">{!p ? "Missing" : h?.skip_reason ? skipReason(h.skip_reason) : usd(h?.spend_today_usd ?? 0)}</span>
+            <span className="r">{status}</span>
           </div>
         )
       })}
@@ -495,7 +510,7 @@ export function Routes() {
                         </div>
                       )}
                       <div className="mrows">
-                        <TierMembers tier={t} accounts={accts} providers={provs} />
+                        <TierMembers tier={t} model={route.model} accounts={accts} providers={provs} />
                       </div>
                     </div>
                   </li>

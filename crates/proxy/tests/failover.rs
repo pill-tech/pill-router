@@ -123,8 +123,14 @@ async fn empty_stream_and_sse_overloaded_error_fail_over_to_next_tier() {
             .iter()
             .any(|e| e.target.as_deref() == Some("api:a") && e.message.contains("empty"))
     );
-    // b is briefly locked after the overload
-    assert!(h.router.locks().get("api:b", h.router.now()).is_some());
+    // b's model is briefly locked after the overload; the provider is not
+    assert!(
+        h.router
+            .locks()
+            .get("api:b:claude-opus-5-5", h.router.now())
+            .is_some()
+    );
+    assert!(h.router.locks().get("api:b", h.router.now()).is_none());
     // exact usage recorded against c
     let usage =
         h.db.usage_since(chrono::Utc::now() - chrono::Duration::hours(1))

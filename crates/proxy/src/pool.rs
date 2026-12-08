@@ -1,5 +1,9 @@
 //! Custom API provider pool: key rotation, circuit breakers, EWMA latency,
 //! spend caps and load-balancing strategies.
+//!
+//! Spend caps, key rotation, latency and in-flight counts are provider-wide.
+//! Circuit breakers (and their half-open probes) are kept per upstream model,
+//! so one failing model never blocks its healthy siblings on the provider.
 
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use parking_lot::Mutex;
@@ -19,28 +23,45 @@ pub enum BreakerState {
     HalfOpen,
 }
 
+impl BreakerState {
+    fn severity(self) -> u8 {
+        match self {
+            BreakerState::Closed => 0,
+            BreakerState::HalfOpen => 1,
+            BreakerState::Open => 2,
+        }
+    }
+}
+
+/// Circuit breaker of one upstream model on one provider. Only models that
+/// have failed have an entry; a success removes it (back to closed).
 #[derive(Debug, Clone)]
-struct Breaker {
+struct ModelBreaker {
     state: BreakerState,
     failures: u32,
     open_until: Option<DateTime<Utc>>,
     probe_in_flight: bool,
+    /// Generation of the probe in flight: a stale admission never releases a
+    /// newer probe.
+    probe_gen: u64,
 }
 
-impl Default for Breaker {
+impl Default for ModelBreaker {
     fn default() -> Self {
         Self {
             state: BreakerState::Closed,
             failures: 0,
             open_until: None,
             probe_in_flight: false,
+            probe_gen: 0,
         }
     }
 }
 
 #[derive(Debug, Default)]
 struct Runtime {
-    breaker: Breaker,
+    /// Breakers by upstream model.
+    breakers: HashMap<String, ModelBreaker>,
     ewma_ttft_ms: Option<f64>,
     in_flight: usize,
     key_cursor: usize,
@@ -48,8 +69,9 @@ struct Runtime {
     reserved_usd: f64,
     /// Number of live reservations (resets float drift to exactly 0).
     reservations: usize,
-    /// Probe generation: a stale admission never releases a newer probe.
-    probe_gen: u64,
+    /// Provider-wide probe generation counter, so generations never repeat
+    /// even after a model's breaker entry is removed and re-created.
+    probe_seq: u64,
 }
 
 /// Why a provider was skipped.
@@ -75,7 +97,21 @@ impl SkipReason {
     }
 }
 
+/// Breaker of one upstream model that has failed recently.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelBreakerHealth {
+    pub model: String,
+    pub breaker: BreakerState,
+    pub open_until: Option<DateTime<Utc>>,
+    pub consecutive_failures: u32,
+    pub probe_in_flight: bool,
+}
+
 /// Health snapshot. Never contains key material.
+///
+/// `available` and `skip_reason` are provider-wide (disabled, spend caps);
+/// `breaker`, `open_until` and `consecutive_failures` summarise the worst of
+/// `model_breakers`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderHealth {
     pub id: String,
@@ -95,6 +131,7 @@ pub struct ProviderHealth {
     pub key_hints: Vec<String>,
     pub available: bool,
     pub skip_reason: Option<String>,
+    pub model_breakers: Vec<ModelBreakerHealth>,
 }
 
 /// Decrements the provider's in-flight counter on drop.
@@ -117,6 +154,7 @@ impl Drop for InFlightGuard {
 /// releases an undecided probe slot and the reservation.
 pub struct Admission {
     id: String,
+    model: String,
     probe_gen: Option<u64>,
     reserved_usd: f64,
     counted: bool,
@@ -138,6 +176,7 @@ impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Admission")
             .field("id", &self.id)
+            .field("model", &self.model)
             .field("probe", &self.probe_gen.is_some())
             .field("reserved_usd", &self.reserved_usd)
             .finish()
@@ -156,11 +195,10 @@ impl Drop for Admission {
                 };
             }
             if let Some(g) = self.probe_gen {
-                if rt.breaker.state == BreakerState::HalfOpen
-                    && rt.breaker.probe_in_flight
-                    && rt.probe_gen == g
-                {
-                    rt.breaker.probe_in_flight = false;
+                if let Some(b) = rt.breakers.get_mut(&self.model) {
+                    if b.state == BreakerState::HalfOpen && b.probe_in_flight && b.probe_gen == g {
+                        b.probe_in_flight = false;
+                    }
                 }
             }
         }
@@ -222,11 +260,16 @@ impl ApiProviderPool {
             .unwrap_or(0.0)
     }
 
-    /// Whether the provider may take a request now. Moves an expired open
-    /// breaker to half-open and reserves its single probe (released when the
-    /// returned [`Admission`] drops without a verdict).
-    pub fn check_available(&self, p: &ApiProviderConfig) -> Result<Admission, SkipReason> {
-        self.admit(p, 0.0)
+    /// Whether the provider may take a request for upstream `model` now.
+    /// Moves an expired open breaker of that model to half-open and reserves
+    /// its single probe (released when the returned [`Admission`] drops
+    /// without a verdict).
+    pub fn check_available(
+        &self,
+        p: &ApiProviderConfig,
+        model: &str,
+    ) -> Result<Admission, SkipReason> {
+        self.admit(p, model, 0.0)
     }
 
     /// Atomically admit a request expected to cost about `estimate_usd`: the
@@ -234,7 +277,16 @@ impl ApiProviderPool {
     /// every other in-flight reservation, so concurrent requests cannot all
     /// pass a nearly exhausted cap (see `over_cap`). The reservation is released when the
     /// [`Admission`] drops (by then the actual cost has been recorded).
-    pub fn admit(&self, p: &ApiProviderConfig, estimate_usd: f64) -> Result<Admission, SkipReason> {
+    ///
+    /// Spend caps are provider-wide; the breaker checked is the one of
+    /// upstream `model` only, so a half-open probe on one model never blocks
+    /// another model on the same provider.
+    pub fn admit(
+        &self,
+        p: &ApiProviderConfig,
+        model: &str,
+        estimate_usd: f64,
+    ) -> Result<Admission, SkipReason> {
         if !p.enabled {
             return Err(SkipReason::Disabled);
         }
@@ -259,30 +311,32 @@ impl ApiProviderPool {
                 return Err(SkipReason::MonthlyCap);
             }
         }
-        let probe = match rt.breaker.state {
-            BreakerState::Closed => false,
-            BreakerState::Open => {
-                if rt.breaker.open_until.is_some_and(|u| now >= u) {
-                    rt.breaker.state = BreakerState::HalfOpen;
+        let mut probe_gen = None;
+        if let Some(b) = rt.breakers.get_mut(model) {
+            let probe = match b.state {
+                BreakerState::Closed => false,
+                BreakerState::Open => {
+                    if b.open_until.is_some_and(|u| now >= u) {
+                        b.state = BreakerState::HalfOpen;
+                        true
+                    } else {
+                        return Err(SkipReason::BreakerOpen);
+                    }
+                }
+                BreakerState::HalfOpen => {
+                    if b.probe_in_flight {
+                        return Err(SkipReason::BreakerOpen);
+                    }
                     true
-                } else {
-                    return Err(SkipReason::BreakerOpen);
                 }
+            };
+            if probe {
+                rt.probe_seq = rt.probe_seq.wrapping_add(1);
+                b.probe_in_flight = true;
+                b.probe_gen = rt.probe_seq;
+                probe_gen = Some(rt.probe_seq);
             }
-            BreakerState::HalfOpen => {
-                if rt.breaker.probe_in_flight {
-                    return Err(SkipReason::BreakerOpen);
-                }
-                true
-            }
-        };
-        let probe_gen = if probe {
-            rt.breaker.probe_in_flight = true;
-            rt.probe_gen = rt.probe_gen.wrapping_add(1);
-            Some(rt.probe_gen)
-        } else {
-            None
-        };
+        }
         let counted = estimate > 0.0;
         if counted {
             rt.reserved_usd += estimate;
@@ -290,6 +344,7 @@ impl ApiProviderPool {
         }
         Ok(Admission {
             id: p.id.clone(),
+            model: model.to_string(),
             probe_gen,
             reserved_usd: estimate,
             counted,
@@ -306,8 +361,9 @@ impl ApiProviderPool {
             .unwrap_or(0.0)
     }
 
-    /// Non-mutating availability (for health/route-test views).
-    pub fn peek_available(&self, p: &ApiProviderConfig) -> Result<(), SkipReason> {
+    /// Non-mutating provider-wide availability: disabled and spend caps only,
+    /// no model breaker (for health views).
+    pub fn peek_provider_available(&self, p: &ApiProviderConfig) -> Result<(), SkipReason> {
         if !p.enabled {
             return Err(SkipReason::Disabled);
         }
@@ -322,14 +378,21 @@ impl ApiProviderPool {
         {
             return Err(SkipReason::MonthlyCap);
         }
+        Ok(())
+    }
+
+    /// Non-mutating availability of upstream `model` on the provider:
+    /// provider-wide checks plus that model's breaker (for route-test views).
+    pub fn peek_available(&self, p: &ApiProviderConfig, model: &str) -> Result<(), SkipReason> {
+        self.peek_provider_available(p)?;
         let now = self.now();
         let g = self.rt.lock();
-        if let Some(rt) = g.get(&p.id) {
-            match rt.breaker.state {
-                BreakerState::Open if rt.breaker.open_until.is_none_or(|u| now < u) => {
+        if let Some(b) = g.get(&p.id).and_then(|rt| rt.breakers.get(model)) {
+            match b.state {
+                BreakerState::Open if b.open_until.is_none_or(|u| now < u) => {
                     return Err(SkipReason::BreakerOpen);
                 }
-                BreakerState::HalfOpen if rt.breaker.probe_in_flight => {
+                BreakerState::HalfOpen if b.probe_in_flight => {
                     return Err(SkipReason::BreakerOpen);
                 }
                 _ => {}
@@ -338,10 +401,12 @@ impl ApiProviderPool {
         Ok(())
     }
 
-    pub fn record_success(&self, id: &str, ttft_ms: Option<f64>) {
+    /// A request for upstream `model` succeeded: close (forget) that model's
+    /// breaker and feed the provider's latency EWMA.
+    pub fn record_success(&self, id: &str, model: &str, ttft_ms: Option<f64>) {
         let mut g = self.rt.lock();
         let rt = g.entry(id.to_string()).or_default();
-        rt.breaker = Breaker::default();
+        rt.breakers.remove(model);
         if let Some(ms) = ttft_ms {
             rt.ewma_ttft_ms = Some(match rt.ewma_ttft_ms {
                 Some(e) => 0.8 * e + 0.2 * ms,
@@ -350,32 +415,42 @@ impl ApiProviderPool {
         }
     }
 
-    /// Count a failure. Opens the breaker at the threshold (or immediately when a half-open probe fails).
-    pub fn record_failure(&self, p: &ApiProviderConfig) {
+    /// Count a failure of upstream `model`. Opens that model's breaker at the
+    /// threshold (or immediately when its half-open probe fails).
+    pub fn record_failure(&self, p: &ApiProviderConfig, model: &str) {
         let now = self.now();
         let mut g = self.rt.lock();
         let rt = g.entry(p.id.clone()).or_default();
-        rt.breaker.failures += 1;
+        let b = rt.breakers.entry(model.to_string()).or_default();
+        b.failures = b.failures.saturating_add(1);
         let threshold = p.breaker.failure_threshold.max(1);
-        if rt.breaker.state == BreakerState::HalfOpen || rt.breaker.failures >= threshold {
-            rt.breaker.state = BreakerState::Open;
-            rt.breaker.open_until = Some(now + Duration::seconds(p.breaker.cooldown_secs as i64));
-            rt.breaker.probe_in_flight = false;
+        if b.state == BreakerState::HalfOpen || b.failures >= threshold {
+            b.state = BreakerState::Open;
+            b.open_until = Some(now + Duration::seconds(p.breaker.cooldown_secs as i64));
+            b.probe_in_flight = false;
         }
     }
 
-    /// Release a half-open probe that ended without a verdict (e.g. client error).
-    pub fn release_probe(&self, id: &str) {
-        if let Some(rt) = self.rt.lock().get_mut(id) {
-            rt.breaker.probe_in_flight = false;
+    /// Release a half-open probe of upstream `model` that ended without a
+    /// verdict (e.g. client error).
+    pub fn release_probe(&self, id: &str, model: &str) {
+        if let Some(b) = self
+            .rt
+            .lock()
+            .get_mut(id)
+            .and_then(|rt| rt.breakers.get_mut(model))
+        {
+            b.probe_in_flight = false;
         }
     }
 
-    pub fn breaker_state(&self, id: &str) -> BreakerState {
+    /// Stored breaker state of upstream `model` on the provider.
+    pub fn breaker_state(&self, id: &str, model: &str) -> BreakerState {
         self.rt
             .lock()
             .get(id)
-            .map(|r| r.breaker.state)
+            .and_then(|r| r.breakers.get(model))
+            .map(|b| b.state)
             .unwrap_or(BreakerState::Closed)
     }
 
@@ -532,24 +607,43 @@ impl ApiProviderPool {
     }
 
     pub fn status(&self, cfg: &RouterConfig) -> Vec<ProviderHealth> {
+        let now = self.now();
         cfg.api_providers
             .iter()
             .map(|p| {
-                let (breaker, open_until, failures, ewma, in_flight) = {
+                let (model_breakers, ewma, in_flight) = {
                     let g = self.rt.lock();
                     match g.get(&p.id) {
-                        Some(rt) => (
-                            rt.breaker.state,
-                            rt.breaker.open_until,
-                            rt.breaker.failures,
-                            rt.ewma_ttft_ms,
-                            rt.in_flight,
-                        ),
-                        None => (BreakerState::Closed, None, 0, None, 0),
+                        Some(rt) => {
+                            let mut mb: Vec<ModelBreakerHealth> = rt
+                                .breakers
+                                .iter()
+                                .filter(|(_, b)| b.state != BreakerState::Closed || b.failures > 0)
+                                .map(|(model, b)| live_breaker(model, b, now))
+                                .collect();
+                            mb.sort_by(|a, b| a.model.cmp(&b.model));
+                            (mb, rt.ewma_ttft_ms, rt.in_flight)
+                        }
+                        None => (Vec::new(), None, 0),
                     }
                 };
+                let breaker = model_breakers
+                    .iter()
+                    .map(|b| b.breaker)
+                    .max_by_key(|s| s.severity())
+                    .unwrap_or(BreakerState::Closed);
+                let open_until = model_breakers
+                    .iter()
+                    .filter(|b| b.breaker == BreakerState::Open)
+                    .filter_map(|b| b.open_until)
+                    .min();
+                let failures = model_breakers
+                    .iter()
+                    .map(|b| b.consecutive_failures)
+                    .max()
+                    .unwrap_or(0);
                 let keys = self.db.list_api_provider_keys(&p.id).unwrap_or_default();
-                let avail = self.peek_available(p);
+                let avail = self.peek_provider_available(p);
                 ProviderHealth {
                     id: p.id.clone(),
                     name: p.name.clone(),
@@ -568,8 +662,27 @@ impl ApiProviderPool {
                     key_hints: keys.into_iter().map(|k| k.hint).collect(),
                     available: avail.is_ok(),
                     skip_reason: avail.err().map(|r| r.as_str().to_string()),
+                    model_breakers,
                 }
             })
             .collect()
+    }
+}
+
+/// Display state of one model breaker: an open breaker whose cooldown has
+/// elapsed shows as half-open (ready to probe), not as a stale open.
+fn live_breaker(model: &str, b: &ModelBreaker, now: DateTime<Utc>) -> ModelBreakerHealth {
+    let (breaker, open_until, probe_in_flight) =
+        if b.state == BreakerState::Open && b.open_until.is_some_and(|u| now >= u) {
+            (BreakerState::HalfOpen, None, false)
+        } else {
+            (b.state, b.open_until, b.probe_in_flight)
+        };
+    ModelBreakerHealth {
+        model: model.to_string(),
+        breaker,
+        open_until,
+        consecutive_failures: b.failures,
+        probe_in_flight,
     }
 }

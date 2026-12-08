@@ -24,9 +24,17 @@ pub fn account_key(id: &str) -> String {
     format!("acct:{id}")
 }
 
-/// Lock/affinity key for a custom API provider.
+/// Lock/affinity key for a custom API provider (provider-wide: spend ledger,
+/// session affinity, error targets and provider-wide hard locks).
 pub fn api_key(id: &str) -> String {
     format!("api:{id}")
+}
+
+/// Lock key for one upstream model on a custom API provider: transient locks
+/// and failure streaks are scoped here so one failing model never takes its
+/// healthy siblings on the same provider down with it.
+pub fn api_model_key(provider_id: &str, upstream_model: &str) -> String {
+    format!("api:{provider_id}:{upstream_model}")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -433,8 +441,17 @@ impl ModelPoolRouter {
                                 skipped.push((key.clone(), DISABLED.into()));
                                 excluded.insert(key, DISABLED.into());
                             }
-                            Some(_) => {
-                                if let Some(lock) = self.locks.get(&key, now) {
+                            Some(p) => {
+                                // Provider-wide lock first, then the lock on
+                                // this route's upstream model. Both are
+                                // reported under the provider's key so
+                                // session affinity sees a transient lock
+                                // and keeps the binding.
+                                let lock = self.locks.get(&key, now).or_else(|| {
+                                    self.locks
+                                        .get(&api_model_key(id, p.upstream_model(&canonical)), now)
+                                });
+                                if let Some(lock) = lock {
                                     let r = format!("LOCKED:{:?}:{}", lock.kind, lock.reason);
                                     skipped.push((key.clone(), r.clone()));
                                     excluded.insert(key, r);
@@ -1581,5 +1598,119 @@ mod tests {
         assert!(!r.clear_hard_lock("acct:t", now));
         assert!(r.locks().get("acct:t", now).is_some());
         assert_eq!(r.locks().transient_streak("acct:t"), 1);
+    }
+
+    /// One API provider serving several upstream models, one of them through
+    /// an alias.
+    fn api_models_cfg() -> RouterConfig {
+        RouterConfig::parse(
+            r#"
+            [[api_providers]]
+            id = "shared"
+            dialect = "openai_chat"
+            base_url = "https://example.invalid/v1"
+            model_aliases = { "route-a2" = "model-a" }
+            [[api_providers]]
+            id = "backup"
+            dialect = "openai_chat"
+            base_url = "https://example.invalid/v1"
+
+            [[models]]
+            model = "model-a"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["shared", "backup"] }
+            [[models]]
+            model = "model-b"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["shared"] }
+            [[models]]
+            model = "route-a2"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["shared"] }
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn api_model_key_is_scoped_by_provider_and_upstream_model() {
+        assert_eq!(api_key("shared"), "api:shared");
+        assert_eq!(api_model_key("shared", "model-a"), "api:shared:model-a");
+    }
+
+    #[test]
+    fn api_transient_locks_are_scoped_to_the_upstream_model() {
+        let (r, _) = router();
+        let c = api_models_cfg();
+        r.observe_rejection(
+            &api_model_key("shared", "model-a"),
+            LockKind::Transient,
+            None,
+            None,
+            "502",
+        );
+        // model-a skips shared (reported under the provider key) and keeps backup
+        let plan = r.plan(&c, "model-a", None).unwrap();
+        assert_eq!(plan.chain(), vec!["api:backup"]);
+        assert!(
+            plan.tiers[0]
+                .skipped
+                .iter()
+                .any(|(k, why)| k == "api:shared" && why.starts_with(LOCKED_TRANSIENT))
+        );
+        // a route aliased to the same upstream model shares the lock
+        assert!(matches!(
+            r.plan(&c, "route-a2", None),
+            Err(RouteError::NoCapacity { .. })
+        ));
+        // a sibling model on the same provider is untouched
+        assert_eq!(
+            r.plan(&c, "model-b", None).unwrap().chain(),
+            vec!["api:shared"]
+        );
+        // a sibling's success never clears the failing model's lock or streak
+        r.observe_success(&api_model_key("shared", "model-b"), r.now());
+        r.observe_success(&api_key("shared"), r.now() - Duration::seconds(1));
+        let key = api_model_key("shared", "model-a");
+        assert!(r.locks().get(&key, r.now()).is_some());
+        assert_eq!(r.locks().transient_streak(&key), 1);
+        // a provider-wide hard lock still blocks every model
+        r.observe_rejection(
+            &api_key("shared"),
+            LockKind::Hard,
+            None,
+            None,
+            "quota exhausted",
+        );
+        assert!(matches!(
+            r.plan(&c, "model-b", None),
+            Err(RouteError::NoCapacity { .. })
+        ));
+    }
+
+    #[test]
+    fn a_per_model_transient_lock_keeps_the_session_bound() {
+        let (r, _) = router();
+        let c = api_models_cfg();
+        let s = sess("s-api");
+        r.bind("model-a", &s, "api:shared");
+        r.observe_rejection(
+            &api_model_key("shared", "model-a"),
+            LockKind::Transient,
+            None,
+            None,
+            "503",
+        );
+        let plan = r.plan(&c, "model-a", Some(&s)).unwrap();
+        assert!(
+            matches!(plan.affinity, AffinityDecision::Failover { ref from, .. } if from == "api:shared")
+        );
+        assert_eq!(plan.chain(), vec!["api:backup"]);
+        assert_eq!(
+            r.affinity()
+                .get("model-a", "s-api", r.now(), Duration::hours(1))
+                .as_deref(),
+            Some("api:shared")
+        );
     }
 }

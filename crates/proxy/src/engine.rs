@@ -11,7 +11,7 @@ use futures::stream::BoxStream;
 use pill_router_core::config::{ApiProviderConfig, Pricing};
 use pill_router_core::routing::{
     AffinityDecision, LockKind, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey,
-    TierTarget, account_key, api_key, session_hash,
+    TierTarget, account_key, api_key, api_model_key, session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -1059,12 +1059,18 @@ impl<'a> Engine<'a> {
                     .observe_rejection(&t.key, LockKind::Hard, retry, None, msg);
             }
             ErrorKind::Transient => {
-                if let Some(p) = t.api {
-                    self.state.pool.record_failure(p);
-                }
+                // API providers: the lock, streak and breaker belong to the
+                // failing upstream model, not the whole provider.
+                let key = match t.api {
+                    Some(p) => {
+                        self.state.pool.record_failure(p, &t.upstream_model);
+                        api_model_key(&p.id, &t.upstream_model)
+                    }
+                    None => t.key.clone(),
+                };
                 let retry = retry.or(Some(ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS)));
                 self.state.router.observe_rejection_at(
-                    &t.key,
+                    &key,
                     LockKind::Transient,
                     retry,
                     None,
@@ -1106,10 +1112,19 @@ impl<'a> Engine<'a> {
         admission: Option<Admission>,
     ) -> Response {
         let state = self.state.clone();
+        if let Some(p) = t.api {
+            // Clears this model's lock and streak (never its siblings') and
+            // any older provider-wide lock.
+            state
+                .router
+                .observe_success(&api_model_key(&p.id, &t.upstream_model), sent_at);
+        }
         state.router.observe_success(&t.key, sent_at);
         state.router.record_latency(&t.key, ttft_ms);
         if let Some(p) = t.api {
-            state.pool.record_success(&p.id, Some(ttft_ms));
+            state
+                .pool
+                .record_success(&p.id, &t.upstream_model, Some(ttft_ms));
         }
         if let Some(s) = &self.ctx.session {
             state.router.bind(&self.plan.model, s, &t.key);
@@ -2193,13 +2208,14 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     };
                     considered += 1;
                     let estimate = estimate_cost_usd(&p.pricing, &ctx.body, ctx.body_len);
-                    let admission = match state.pool.admit(p, estimate) {
-                        Ok(a) => a,
-                        Err(reason) => {
-                            last = format!("provider `{id}` skipped: {}", reason.as_str());
-                            continue;
-                        }
-                    };
+                    let admission =
+                        match state.pool.admit(p, p.upstream_model(&plan.model), estimate) {
+                            Ok(a) => a,
+                            Err(reason) => {
+                                last = format!("provider `{id}` skipped: {}", reason.as_str());
+                                continue;
+                            }
+                        };
                     match engine.attempt_api(p, admission).await {
                         Outcome::Done(r) | Outcome::Client(r) => return r,
                         Outcome::Next(e) => last = e,

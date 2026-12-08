@@ -422,3 +422,100 @@ async fn signin_providers_report_readiness_and_follow_live_config() {
     assert!(mcp_list.text.contains("antigravity"), "{}", mcp_list.text);
     assert!(!mcp_list.text.contains("ag-client-secret-value"));
 }
+
+#[tokio::test]
+async fn one_failing_model_leaves_its_provider_and_sibling_models_available() {
+    let h = harness().await;
+    // a second model served by the same provider
+    h.services
+        .config
+        .update(|c| {
+            let mut m = c
+                .models
+                .iter()
+                .find(|m| m.model == "gpt-test")
+                .unwrap()
+                .clone();
+            m.model = "gpt-other".into();
+            m.aliases.clear();
+            c.models.push(m);
+            Ok(())
+        })
+        .unwrap();
+    let cfg = h.services.config.current();
+    let p = cfg.api_provider("mock").unwrap();
+    for _ in 0..p.breaker.failure_threshold.max(1) {
+        h.services.proxy.pool.record_failure(p, "gpt-test");
+    }
+
+    // GET /api/models and the MCP `models_list` tool share one view
+    let api = send(&h.app, get("/api/models", &[])).await;
+    assert_eq!(api.status, 200, "{}", api.text);
+    let mcp_view = h.services.control.models_list().await.unwrap();
+    for v in [&api.body, &mcp_view] {
+        let health = |name: &str| {
+            v["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["model"] == name)
+                .unwrap()["health"]
+                .clone()
+        };
+        let failing = health("gpt-test");
+        assert_eq!(failing["available"], false, "{failing}");
+        assert_eq!(failing["targets"], 0, "{failing}");
+        assert!(failing["reason"].is_string(), "{failing}");
+        let sibling = health("gpt-other");
+        assert_eq!(sibling["available"], true, "{sibling}");
+        assert_eq!(sibling["targets"], 1, "{sibling}");
+        assert_eq!(sibling["first"], "api:mock", "{sibling}");
+    }
+
+    // GET /v1/models agrees
+    let models = send(&h.app, get("/v1/models", &[])).await;
+    let avail = |name: &str| {
+        models.body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == name)
+            .unwrap()["health"]["available"]
+            .clone()
+    };
+    assert_eq!(avail("gpt-test"), false);
+    assert_eq!(avail("gpt-other"), true);
+
+    // the provider stays available and lists the degraded model
+    let providers = send(&h.app, get("/api/providers", &[])).await;
+    let mock = providers.body["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "mock")
+        .unwrap()["health"]
+        .clone();
+    assert_eq!(mock["available"], true, "{mock}");
+    assert!(mock["skip_reason"].is_null(), "{mock}");
+    assert_eq!(mock["breaker"], "open", "{mock}");
+    assert_eq!(mock["model_breakers"][0]["model"], "gpt-test", "{mock}");
+    assert_eq!(mock["model_breakers"][0]["breaker"], "open", "{mock}");
+    assert_eq!(
+        mock["model_breakers"].as_array().map(Vec::len),
+        Some(1),
+        "{mock}"
+    );
+
+    // and the sibling really serves through it
+    let r = send(
+        &h.app,
+        json_req(
+            "POST",
+            "/v1/chat/completions",
+            json!({"model": "gpt-other", "messages": [{"role": "user", "content": "ping"}]}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+}

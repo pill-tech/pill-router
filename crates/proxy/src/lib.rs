@@ -47,7 +47,9 @@ pub use canonical::{
     CanonMessage, CanonicalRequest, ContentPart, ErrorKind, ImageSource, Role, StreamEvent, Usage,
 };
 pub use handlers::{PRIVATE_HEADER, router};
-pub use pool::{Admission, ApiProviderPool, BreakerState, ProviderHealth, SkipReason};
+pub use pool::{
+    Admission, ApiProviderPool, BreakerState, ModelBreakerHealth, ProviderHealth, SkipReason,
+};
 pub use prefetch::{ImageFetcher, PrefetchError};
 pub use report::{RouteTestReport, models_list, route_test};
 pub use sniff::{BodyKind, sniff_body};

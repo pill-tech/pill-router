@@ -4,7 +4,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use futures::StreamExt;
 use pill_router_core::config::ApiProviderConfig;
-use pill_router_core::routing::{LockKind, PlannedTierKind, RouteError, account_key, api_key};
+use pill_router_core::routing::{
+    LockKind, PlannedTierKind, RouteError, account_key, api_key, api_model_key,
+};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{ApiDialect, CallerIdentity, RouterConfig};
 use serde_json::{Value, json};
@@ -105,10 +107,11 @@ async fn try_provider(
             rb = rb.header(h.as_str(), v.as_str());
         }
         let _inflight = state.pool.start(&p.id);
+        let sent_at = state.router.now();
         let resp = match rb.send().await {
             Ok(r) => r,
             Err(e) => {
-                state.pool.record_failure(p);
+                state.pool.record_failure(p, &upstream_model);
                 upstream_error(state, model, &key, None, &e.to_string());
                 return Attempt::Next(e.to_string());
             }
@@ -118,12 +121,12 @@ async fn try_provider(
         let text = match tokio::time::timeout(timeout, resp.text()).await {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
-                state.pool.record_failure(p);
+                state.pool.record_failure(p, &upstream_model);
                 upstream_error(state, model, &key, Some(status), &e.to_string());
                 return Attempt::Next(e.to_string());
             }
             Err(_) => {
-                state.pool.record_failure(p);
+                state.pool.record_failure(p, &upstream_model);
                 upstream_error(state, model, &key, Some(status), "timed out reading body");
                 return Attempt::Next("timed out reading upstream body".into());
             }
@@ -137,18 +140,20 @@ async fn try_provider(
                     continue;
                 }
                 429 => {
-                    state.router.observe_rejection(
-                        &key,
+                    // Rate limits lock this upstream model, not the provider.
+                    state.router.observe_rejection_at(
+                        &api_model_key(&p.id, &upstream_model),
                         LockKind::Transient,
                         retry_hint(&resp_headers, &text),
                         None,
                         "429",
+                        Some(sent_at),
                     );
                     return Attempt::Next(text);
                 }
                 408 | 409 | 425 => return Attempt::Next(text),
                 s if s >= 500 => {
-                    state.pool.record_failure(p);
+                    state.pool.record_failure(p, &upstream_model);
                     return Attempt::Next(text);
                 }
                 _ => {
@@ -187,7 +192,7 @@ async fn try_provider(
                 .unwrap_or_default()
         };
         if images.is_empty() {
-            state.pool.record_failure(p);
+            state.pool.record_failure(p, &upstream_model);
             upstream_error(
                 state,
                 model,
@@ -273,8 +278,9 @@ pub async fn handle_images(
                         continue;
                     }
                     let estimate = p.pricing.per_image * n as f64;
+                    let upstream_model = p.upstream_model(&plan.model);
                     // Probe + spend reservation, released on every exit path.
-                    let _admission = match state.pool.admit(p, estimate) {
+                    let _admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
                             last = format!("provider `{id}` skipped: {}", reason.as_str());
@@ -284,7 +290,11 @@ pub async fn handle_images(
                     match try_provider(state, p, &plan.model, &body, &prompt, n).await {
                         Attempt::Done(images, v) => {
                             let key = api_key(&p.id);
-                            state.pool.record_success(&p.id, None);
+                            state.pool.record_success(&p.id, upstream_model, None);
+                            state.router.observe_success(
+                                &api_model_key(&p.id, upstream_model),
+                                plan.sent_at,
+                            );
                             state.router.observe_success(&key, plan.sent_at);
                             let cost = p.pricing.per_image * images.len() as f64;
                             record(state, &plan.model, &key, images.len() as u64, cost, cost);

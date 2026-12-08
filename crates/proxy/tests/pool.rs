@@ -16,6 +16,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+const OPUS: &str = "claude-opus-5-5";
+
 fn providers_cfg(urls: &[(&str, &str)], extra: &str, tiers: &str) -> String {
     let mut s = String::new();
     for (id, url) in urls {
@@ -126,8 +128,8 @@ async fn lowest_cost_and_lowest_latency_and_priority_orders() {
             .order(&ids, RoutingStrategy::StrictPriority, &cfg)[0],
         "pricey"
     );
-    h.state.pool.record_success("pricey", Some(50.0));
-    h.state.pool.record_success("cheap", Some(400.0));
+    h.state.pool.record_success("pricey", OPUS, Some(50.0));
+    h.state.pool.record_success("cheap", OPUS, Some(400.0));
     assert_eq!(
         h.state
             .pool
@@ -168,37 +170,49 @@ async fn circuit_breaker_opens_skips_and_half_opens() {
         let (s, _, _) = h.post("/v1/messages", req()).await;
         assert_eq!(s, 200);
         // the router's transient lock would also skip `flaky`; clear it so the breaker is what's tested
-        h.router.locks().clear("api:flaky");
+        h.router.locks().clear("api:flaky:claude-opus-5-5");
     }
     assert_eq!(rf.count(), 2);
-    assert_eq!(h.state.pool.breaker_state("flaky"), BreakerState::Open);
+    assert_eq!(
+        h.state.pool.breaker_state("flaky", OPUS),
+        BreakerState::Open
+    );
     let (s, _, _) = h.post("/v1/messages", req()).await;
     assert_eq!(s, 200);
     assert_eq!(rf.count(), 2, "open breaker must skip the provider");
     let cfg: Arc<RouterConfig> = h.state.config.current();
     let flaky = cfg.api_provider("flaky").unwrap();
     assert_eq!(
-        h.state.pool.peek_available(flaky),
+        h.state.pool.peek_available(flaky, OPUS),
         Err(SkipReason::BreakerOpen)
     );
 
     clock.advance(Duration::seconds(31));
     // half-open: exactly one probe gets through
-    let probe = h.state.pool.check_available(flaky).unwrap();
+    let probe = h.state.pool.check_available(flaky, OPUS).unwrap();
     assert!(probe.is_probe());
-    assert_eq!(h.state.pool.breaker_state("flaky"), BreakerState::HalfOpen);
     assert_eq!(
-        h.state.pool.check_available(flaky).unwrap_err(),
+        h.state.pool.breaker_state("flaky", OPUS),
+        BreakerState::HalfOpen
+    );
+    assert_eq!(
+        h.state.pool.check_available(flaky, OPUS).unwrap_err(),
         SkipReason::BreakerOpen
     );
-    h.state.pool.record_failure(flaky);
+    h.state.pool.record_failure(flaky, OPUS);
     drop(probe);
-    assert_eq!(h.state.pool.breaker_state("flaky"), BreakerState::Open);
+    assert_eq!(
+        h.state.pool.breaker_state("flaky", OPUS),
+        BreakerState::Open
+    );
     clock.advance(Duration::seconds(31));
-    let probe = h.state.pool.check_available(flaky).unwrap();
-    h.state.pool.record_success("flaky", Some(10.0));
+    let probe = h.state.pool.check_available(flaky, OPUS).unwrap();
+    h.state.pool.record_success("flaky", OPUS, Some(10.0));
     drop(probe);
-    assert_eq!(h.state.pool.breaker_state("flaky"), BreakerState::Closed);
+    assert_eq!(
+        h.state.pool.breaker_state("flaky", OPUS),
+        BreakerState::Closed
+    );
 }
 
 #[tokio::test]
@@ -218,17 +232,20 @@ async fn half_open_probe_released_when_dropped_without_verdict() {
     );
     let cfg = h.state.config.current();
     let p = cfg.api_provider("p").unwrap();
-    h.state.pool.record_failure(p);
+    h.state.pool.record_failure(p, OPUS);
     clock.advance(Duration::seconds(11));
     // A probe that ends without success/failure (quota error, client error,
     // disconnect, panic) must not wedge the breaker half-open forever.
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _probe = h.state.pool.check_available(p).unwrap();
+        let _probe = h.state.pool.check_available(p, OPUS).unwrap();
         panic!("request task panicked mid-probe");
     }));
     assert!(res.is_err());
-    assert_eq!(h.state.pool.breaker_state("p"), BreakerState::HalfOpen);
-    let again = h.state.pool.check_available(p).unwrap();
+    assert_eq!(
+        h.state.pool.breaker_state("p", OPUS),
+        BreakerState::HalfOpen
+    );
+    let again = h.state.pool.check_available(p, OPUS).unwrap();
     assert!(again.is_probe());
 }
 
@@ -247,20 +264,20 @@ async fn concurrent_reservations_cannot_overshoot_spend_cap() {
     let h = Harness::new(toml);
     let cfg = h.state.config.current();
     let p = cfg.api_provider("capped").unwrap();
-    let a = h.state.pool.admit(p, 0.006).unwrap();
+    let a = h.state.pool.admit(p, OPUS, 0.006).unwrap();
     assert!((h.state.pool.reserved_usd("capped") - 0.006).abs() < 1e-9);
     // A second concurrent request would push spend + reservations past the cap.
     assert_eq!(
-        h.state.pool.admit(p, 0.006).unwrap_err(),
+        h.state.pool.admit(p, OPUS, 0.006).unwrap_err(),
         SkipReason::DailyCap
     );
-    assert_eq!(h.state.pool.peek_available(p), Ok(()));
+    assert_eq!(h.state.pool.peek_available(p, OPUS), Ok(()));
     // A small one still fits.
-    let b = h.state.pool.admit(p, 0.003).unwrap();
+    let b = h.state.pool.admit(p, OPUS, 0.003).unwrap();
     drop(a);
     drop(b);
     assert_eq!(h.state.pool.reserved_usd("capped"), 0.0);
-    assert!(h.state.pool.admit(p, 0.006).is_ok());
+    assert!(h.state.pool.admit(p, OPUS, 0.006).is_ok());
 }
 
 #[tokio::test]
@@ -370,7 +387,7 @@ async fn monthly_and_daily_spend_caps_trip_to_next_tier() {
     assert_eq!(
         h2.state
             .pool
-            .peek_available(cfg.api_provider("capped").unwrap()),
+            .peek_available(cfg.api_provider("capped").unwrap(), OPUS),
         Err(SkipReason::MonthlyCap)
     );
     let health = h2.state.pool.status(&cfg);

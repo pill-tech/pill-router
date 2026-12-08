@@ -12,7 +12,7 @@ pub use lock::{
 };
 pub use router::{
     AffinityDecision, Candidate, ModelPoolRouter, PlannedTier, PlannedTierKind, RouteError,
-    RoutePlan, SessionGuard, account_key, api_key,
+    RoutePlan, SessionGuard, account_key, api_key, api_model_key,
 };
 pub use session::{
     AffinityChange, AffinityTable, BindingInfo, SESSION_BODY_FIELDS, SESSION_HEADERS, SessionKey,
