@@ -127,13 +127,26 @@ pub fn normalize_oauth_body(provider: SubscriptionProvider, compact: bool, body:
 ///   `reasoning.encrypted_content`: with `store: false` the reasoning items
 ///   can only be replayed on the next turn from their encrypted content. A
 ///   non-array `include` is replaced; an array keeps its entries.
+/// - A plain-string `input` (allowed by the public Responses API, refused by
+///   Codex with `Input must be a list`) becomes a single user message:
+///   `[{"type":"message","role":"user","content":[{"type":"input_text","text":s}]}]`.
+///   An array `input` is kept verbatim; a missing, `null` or other non-string
+///   `input` is left as is (never added).
 ///
-/// All other fields (`input`, `tools`, `reasoning`, ...) are untouched. A
-/// non-object body is left as is.
+/// All other fields (`tools`, `reasoning`, ...) are untouched. A non-object
+/// body is left as is.
 pub fn normalize_codex_responses_body(body: &mut Value) {
     let Some(o) = body.as_object_mut() else {
         return;
     };
+    if let Some(input) = o.get_mut("input").filter(|v| v.is_string()) {
+        let text = input.take();
+        *input = serde_json::json!([{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }]);
+    }
     o.insert("stream".into(), Value::Bool(true));
     o.insert("store".into(), Value::Bool(false));
     if !o.get("instructions").is_some_and(Value::is_string) {
@@ -472,5 +485,72 @@ mod tests {
         let mut not_object = json!(["x"]);
         normalize_codex_responses_body(&mut not_object);
         assert_eq!(not_object, json!(["x"]));
+    }
+
+    fn wrapped(text: &str) -> Value {
+        json!([{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}]
+        }])
+    }
+
+    #[test]
+    fn codex_string_input_is_wrapped_into_one_user_message() {
+        let mut b = json!({"model": "m", "input": "Reply with the single word OK."});
+        normalize_oauth_body(SubscriptionProvider::Codex, false, &mut b);
+        assert_eq!(b["input"], wrapped("Reply with the single word OK."));
+        assert_eq!(b["stream"], json!(true));
+        assert_eq!(b["store"], json!(false));
+    }
+
+    #[test]
+    fn codex_empty_string_input_wraps_cleanly() {
+        let mut b = json!({"model": "m", "input": ""});
+        normalize_codex_responses_body(&mut b);
+        assert_eq!(b["input"], wrapped(""));
+    }
+
+    #[test]
+    fn codex_array_input_is_kept_verbatim() {
+        let input = json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "function_call_output", "call_id": "c1", "output": "42"},
+            {"type": "message", "role": "user", "content": "plain"},
+            "loose string item"
+        ]);
+        let mut b = json!({"model": "m", "input": input});
+        normalize_codex_responses_body(&mut b);
+        assert_eq!(b["input"], input);
+        let mut empty = json!({"model": "m", "input": []});
+        normalize_codex_responses_body(&mut empty);
+        assert_eq!(empty["input"], json!([]));
+    }
+
+    #[test]
+    fn codex_missing_null_or_other_input_is_left_alone() {
+        let mut b = json!({"model": "m"});
+        normalize_codex_responses_body(&mut b);
+        assert!(b.get("input").is_none(), "input must not be fabricated");
+        for other in [json!(null), json!(3), json!(true), json!({"text": "x"})] {
+            let mut b = json!({"model": "m", "input": other});
+            normalize_codex_responses_body(&mut b);
+            assert_eq!(b["input"], other);
+        }
+    }
+
+    #[test]
+    fn string_input_is_untouched_for_compact_and_other_providers() {
+        let cases = [
+            (SubscriptionProvider::Codex, true),
+            (SubscriptionProvider::ClaudeCode, false),
+            (SubscriptionProvider::Antigravity, false),
+            (SubscriptionProvider::Muse, false),
+        ];
+        for (p, compact) in cases {
+            let mut b = json!({"model": "m", "input": "hello"});
+            normalize_oauth_body(p, compact, &mut b);
+            assert_eq!(b["input"], json!("hello"), "{p} compact={compact}");
+        }
     }
 }

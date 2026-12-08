@@ -320,6 +320,10 @@ fn codex_body_problem(b: &serde_json::Value) -> Option<String> {
             return Some(format!("Unsupported parameter: {k}"));
         }
     }
+    // The public Responses API allows a plain-string `input`; Codex does not.
+    if b.get("input").is_some_and(|i| !i.is_array()) {
+        return Some("Input must be a list".into());
+    }
     None
 }
 
@@ -578,7 +582,68 @@ async fn codex_streaming_responses_client_gets_sse_passthrough() {
     let up = m.responses.last_body();
     assert_normalized(&up);
     assert_eq!(up["instructions"], "be brief");
-    assert_eq!(up["input"], "hi");
+    assert_eq!(up["input"], wrapped_user_input("hi"));
+}
+
+/// What a plain-string Responses `input` becomes on the way to Codex.
+fn wrapped_user_input(text: &str) -> serde_json::Value {
+    json!([{
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}]
+    }])
+}
+
+#[test]
+fn codex_mock_refuses_plain_string_input_like_the_live_backend() {
+    let mut b = json!({"stream": true, "store": false, "instructions": "", "input": "x"});
+    assert_eq!(
+        codex_body_problem(&b).as_deref(),
+        Some("Input must be a list")
+    );
+    b["input"] = wrapped_user_input("x");
+    assert_eq!(codex_body_problem(&b), None);
+}
+
+#[tokio::test]
+async fn codex_plain_string_input_is_wrapped_for_non_streaming_and_streaming_clients() {
+    const PROMPT: &str = "Reply with the single word OK.";
+    let m = codex_mock().await;
+    let h = codex_harness(&m.base);
+
+    // stream:false: the forced-stream reply is assembled into JSON.
+    let (status, hd, body) = h
+        .post(
+            "/v1/responses",
+            json!({"model": "gpt-5.5-codex", "input": PROMPT, "stream": false}),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["object"], "response");
+    assert_eq!(v["output"][0]["content"][0]["text"], "hello codex");
+    let up = m.responses.last_body();
+    assert_normalized(&up);
+    assert_eq!(up["input"], wrapped_user_input(PROMPT));
+
+    // stream:true: the SSE reply passes through.
+    let (status, hd, body) = h
+        .post(
+            "/v1/responses",
+            json!({"model": "gpt-5.5-codex", "input": PROMPT, "stream": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(content_type(&hd).starts_with("text/event-stream"), "{hd:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        codex_text_sse("hello codex")
+    );
+    let up = m.responses.last_body();
+    assert_normalized(&up);
+    assert_eq!(up["input"], wrapped_user_input(PROMPT));
+    assert_eq!(m.responses.count(), 2);
 }
 
 #[tokio::test]
