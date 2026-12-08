@@ -375,7 +375,12 @@ async fn peek(
                         ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
                     };
                 }
-                let decoded = buffered.iter().any(|c| !c.events.is_empty());
+                // JSON decoders open every object with a synthesized MessageStart, so only
+                // an event beyond it (Usage, Stop, ...) shows the body was an API response.
+                let decoded = buffered
+                    .iter()
+                    .flat_map(|c| &c.events)
+                    .any(|e| !matches!(e, StreamEvent::MessageStart { .. }));
                 return Peek::Empty { decoded };
             }
             Some(Err(e)) => {

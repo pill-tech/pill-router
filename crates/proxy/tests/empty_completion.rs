@@ -86,31 +86,36 @@ impl Upstream {
 enum ApiReply {
     /// A `200 text/html` page: not an API response at all.
     Html,
+    /// A `200 application/json` object that is not an API response either.
+    JsonOk,
     /// A well-formed stream with no output.
     Empty,
     /// A normal text stream naming the provider.
     Good(&'static str),
 }
 
+/// Serves `reply` on both the Anthropic (`/v1/messages`) and the OpenAI
+/// Responses (`/responses`) paths.
 async fn api_with(reply: ApiReply) -> (String, Recorder) {
     let rec = Recorder::default();
-    let app = Router::new().route(
-        "/v1/messages",
-        post({
-            let r = rec.clone();
-            move |h: HeaderMap, b: Bytes| async move {
-                r.record(&h, &b);
-                match reply {
-                    ApiReply::Html => chunked(
-                        vec!["<!doctype html><html><body>Sign in</body></html>".into()],
-                        Some("text/html"),
-                    ),
-                    ApiReply::Empty => sse(EMPTY_SSE),
-                    ApiReply::Good(name) => sse(anthropic_text_sse(&format!("from {name}"))),
-                }
+    let handler = post({
+        let r = rec.clone();
+        move |h: HeaderMap, b: Bytes| async move {
+            r.record(&h, &b);
+            match reply {
+                ApiReply::Html => chunked(
+                    vec!["<!doctype html><html><body>Sign in</body></html>".into()],
+                    Some("text/html"),
+                ),
+                ApiReply::JsonOk => json_resp(200, json!({"status": "ok"})),
+                ApiReply::Empty => sse(EMPTY_SSE),
+                ApiReply::Good(name) => sse(anthropic_text_sse(&format!("from {name}"))),
             }
-        }),
-    );
+        }
+    });
+    let app = Router::new()
+        .route("/v1/messages", handler.clone())
+        .route("/responses", handler);
     (spawn(app).await, rec)
 }
 
@@ -692,5 +697,90 @@ async fn a_single_target_empty_completion_still_ends_in_a_retryable_503() {
                 && e.provenance == ErrorProvenance::Upstream),
         "{errors:?}"
     );
+    assert!(!errors.iter().any(|e| e.status == Some(502)), "{errors:?}");
+}
+
+#[tokio::test]
+async fn non_api_json_2xx_bodies_are_transient_failures_in_every_dialect() {
+    // Two non-API JSON bodies would be two "empty completions" (a 502) if
+    // they were counted; as transient failures they let `good` answer.
+    let (jsona, jsona_rec) = api_with(ApiReply::JsonOk).await;
+    let (jsonr, jsonr_rec) = api_with(ApiReply::JsonOk).await;
+    let (empty, empty_rec) = api_with(ApiReply::Empty).await;
+    let (good, good_rec) = api_with(ApiReply::Good("good")).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "jsona"
+        dialect = "anthropic_messages"
+        base_url = "{jsona}"
+        priority = 0
+        [[api_providers]]
+        id = "jsonr"
+        dialect = "openai_responses"
+        base_url = "{jsonr}"
+        priority = 1
+        [[api_providers]]
+        id = "empty"
+        dialect = "anthropic_messages"
+        base_url = "{empty}"
+        priority = 2
+        [[api_providers]]
+        id = "good"
+        dialect = "anthropic_messages"
+        base_url = "{good}"
+        priority = 3
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["jsona", "jsonr", "empty", "good"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    let (st, headers, body) = ask(&h, "json").await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("from good"), "{body}");
+    assert!(headers.get("x-should-retry").is_none());
+    assert_eq!(
+        (
+            jsona_rec.count(),
+            jsonr_rec.count(),
+            empty_rec.count(),
+            good_rec.count()
+        ),
+        (1, 1, 1, 1)
+    );
+    let now = h.router.now();
+    for id in ["jsona", "jsonr"] {
+        let key = format!("api:{id}");
+        let lock = h.router.locks().get(&key, now).expect("locked");
+        assert_eq!(
+            lock.kind,
+            pill_router_core::routing::LockKind::Transient,
+            "{id}"
+        );
+        assert_eq!(h.router.locks().transient_streak(&key), 1, "{id}");
+        assert_eq!(health(&h, id).consecutive_failures, 1, "{id}");
+    }
+    assert!(h.router.locks().get("api:empty", now).is_none());
+    assert_eq!(health(&h, "empty").consecutive_failures, 0);
+    let errors = h.db.recent_errors(20).unwrap();
+    for id in ["jsona", "jsonr"] {
+        let key = format!("api:{id}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.target.as_deref() == Some(key.as_str())
+                    && e.kind == "transient"
+                    && e.message.contains("not an API response")),
+            "{id}: {errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.target.as_deref() == Some(key.as_str()) && e.kind == "empty_completion"),
+            "{id}: {errors:?}"
+        );
+    }
     assert!(!errors.iter().any(|e| e.status == Some(502)), "{errors:?}");
 }

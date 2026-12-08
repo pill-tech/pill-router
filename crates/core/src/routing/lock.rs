@@ -62,8 +62,8 @@ impl QuotaLockTable {
         Self::default()
     }
 
-    /// Install (or extend) a lock. A newer rejection always wins; an older one
-    /// can never shorten an existing lock. A lock that has already expired
+    /// Install (or extend) a lock. A newer rejection never shortens a lock, and
+    /// neither can an older one. A lock that has already expired
     /// when the rejection happened is replaced, not merged, so an old hard
     /// lock never turns a later transient one hard. The reason follows the
     /// rejection that sets how long the lock lasts (or that makes it hard), so

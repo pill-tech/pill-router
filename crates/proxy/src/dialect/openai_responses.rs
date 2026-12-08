@@ -636,7 +636,17 @@ pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
         saw_tool |= item.get("type").and_then(Value::as_str) == Some("function_call");
         item_events(item, &mut out);
     }
-    completed_events(v, saw_tool, &mut out);
+    // Only a Responses object completes: other 2xx JSON (`{"status":"ok"}`)
+    // must not read as a finished, empty response.
+    if v.get("output").is_some()
+        || v.get("usage").is_some()
+        || matches!(
+            v.get("status").and_then(Value::as_str),
+            Some("completed" | "incomplete")
+        )
+    {
+        completed_events(v, saw_tool, &mut out);
+    }
     out
 }
 
@@ -1273,6 +1283,35 @@ mod progress_tests {
             assert!(evs.is_empty(), "{item}: {evs:?}");
         }
         assert!(decode(&[json!({"type": "response.output_item.added"})]).is_empty());
+    }
+
+    #[test]
+    fn decode_json_of_non_api_json_only_opens_a_message() {
+        for v in [
+            json!({"status": "ok"}),
+            json!({"detail": "not found"}),
+            json!({}),
+        ] {
+            let evs = decode_json(&v);
+            assert!(
+                evs.iter()
+                    .all(|e| matches!(e, StreamEvent::MessageStart { .. })),
+                "{v}: {evs:?}"
+            );
+        }
+        // a real, empty Responses object still completes
+        for v in [
+            json!({"status": "completed", "output": []}),
+            json!({"output": []}),
+            json!({"usage": {"input_tokens": 1, "output_tokens": 0}}),
+            json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}),
+        ] {
+            let evs = decode_json(&v);
+            assert!(
+                evs.iter().any(|e| matches!(e, StreamEvent::Stop { .. })),
+                "{v}: {evs:?}"
+            );
+        }
     }
 
     #[test]
