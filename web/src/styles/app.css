@@ -1622,7 +1622,7 @@ textarea.input {
   grid-template-columns: minmax(0, 1fr) 128px 132px auto;
 }
 .prov {
-  grid-template-columns: minmax(0, 1fr) 150px minmax(120px, 200px) auto;
+  grid-template-columns: minmax(0, 1fr) 150px minmax(120px, 200px) 132px;
 }
 /* Breaker tag with the degraded model names under it. */
 .prov .c3 {
@@ -2092,8 +2092,7 @@ pre.snippet {
   .usage-row .opt {
     display: none;
   }
-  .acct,
-  .prov {
+  .acct {
     grid-template-columns: minmax(0, 1fr) auto auto;
   }
   /* Spend and Health only: model names wrap inside a capped Health column. */
