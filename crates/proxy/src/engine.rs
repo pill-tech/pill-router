@@ -1609,19 +1609,26 @@ impl<'a> Engine<'a> {
                 Err((kind, status, headers, text)) => {
                     // Anthropic's terse OAuth 429 refuses the raw HTTP transport, not
                     // the account: its quota is healthy, so the same account serves
-                    // the request through its harness, unlocked.
+                    // the request through its harness, unlocked. A passthrough body
+                    // that does not parse to the neutral form cannot reach the harness.
                     if status == Some(StatusCode::TOO_MANY_REQUESTS)
                         && !client_tools
                         && !compact
                         && self.state.backend.is_some()
                         && is_anthropic_terse_oauth_429(acct.provider, &headers, &text)
+                        && self.canonical().is_ok()
                     {
                         tracing::warn!(
                             account = %acct.id,
                             model = %self.plan.model,
                             "Anthropic HTTP OAuth returned terse 429; falling back to ACP harness backend"
                         );
-                        return self.attempt_backend(acct).await;
+                        match self.attempt_backend(acct).await {
+                            // The harness refusing the request's shape must not end
+                            // failover: treat it as the original 429 below.
+                            Outcome::Client(_) => {}
+                            o => return o,
+                        }
                     }
                     self.reject(&target, kind, status, retry_hint(&headers, &text), &text);
                     Outcome::Next(text)

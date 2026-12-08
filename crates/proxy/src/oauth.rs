@@ -403,6 +403,48 @@ mod tests {
     }
 
     #[test]
+    fn terse_429_matches_with_a_top_level_request_id() {
+        let body = json!({
+            "type": "error",
+            "error": {"type": "rate_limit_error", "message": "Error"},
+            "request_id": "req_01abc"
+        })
+        .to_string();
+        assert!(is_anthropic_terse_oauth_429(
+            SubscriptionProvider::ClaudeCode,
+            &HeaderMap::new(),
+            &body
+        ));
+    }
+
+    #[test]
+    fn terse_429_never_matches_quota_exhaustion_outside_the_message() {
+        // The message alone would match: only the exhaustion guard rejects these.
+        // Plain "quota" text loses to `rate_limit` in the classifier, so the guard
+        // keys on the explicit exhaustion markers.
+        for detail in ["usage_limit_reached", "insufficient_quota"] {
+            let body = json!({
+                "type": "error",
+                "error": {"type": "rate_limit_error", "message": "Error", "detail": detail}
+            })
+            .to_string();
+            assert_eq!(
+                crate::canonical::classify_error_text("", &body),
+                crate::canonical::ErrorKind::QuotaExhausted,
+                "{body}"
+            );
+            assert!(
+                !is_anthropic_terse_oauth_429(
+                    SubscriptionProvider::ClaudeCode,
+                    &HeaderMap::new(),
+                    &body
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn terse_429_never_matches_other_providers() {
         for p in [
             SubscriptionProvider::Codex,

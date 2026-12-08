@@ -969,6 +969,7 @@ enum AcpReply {
     Text,
     QuotaExhausted,
     Transient,
+    ClientError,
 }
 
 /// Harness backend that records which accounts it served and answers as told.
@@ -1004,6 +1005,7 @@ impl SubscriptionBackend for AcpBackend {
         match self.reply {
             AcpReply::QuotaExhausted => Err(ExecError::QuotaExhausted { reset_at: None }),
             AcpReply::Transient => Err(ExecError::Transient("harness overloaded".into())),
+            AcpReply::ClientError => Err(ExecError::Client("unsupported shape".into())),
             AcpReply::Text => {
                 let evs: Vec<Result<StreamEvent, ExecError>> = vec![
                     Ok(StreamEvent::MessageStart {
@@ -1130,9 +1132,29 @@ async fn terse_oauth_429_falls_back_to_acp_on_the_same_account_unlocked() {
     assert!(text.contains("via acp cc"), "{text}");
     assert!(!text.contains("rate_limit_error"), "{text}");
 
+    // A translated client (Chat Completions): the raw upstream 429 is still
+    // recognised and the harness reply comes back in the client's dialect.
+    let (status, hd, body) = h
+        .post(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-haiku-5-5",
+                "messages": [{"role": "user", "content": "recall"}]
+            }),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 200, "{text}");
+    assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v["choices"][0]["message"]["content"], "via acp cc",
+        "{text}"
+    );
+
     // Each request tried HTTP OAuth once, then the harness on the same account.
-    assert_eq!(oauth_rec.count(), 2);
-    assert_eq!(backend.calls(), ["cc", "cc"]);
+    assert_eq!(oauth_rec.count(), 3);
+    assert_eq!(backend.calls(), ["cc", "cc", "cc"]);
     // Healthy quota: the account is never locked.
     assert_eq!(lock_kind(&h, "acct:cc"), None);
 }
@@ -1216,4 +1238,23 @@ async fn acp_fallback_failure_goes_through_backend_lock_handling() {
         assert_eq!(api_rec.count(), 1);
         assert_eq!(lock_kind(&h, "acct:cc"), Some(lock));
     }
+}
+
+#[tokio::test]
+async fn harness_client_error_on_fallback_keeps_failover_going() {
+    let (anthropic, oauth_rec) = anthropic_terse_429_mock(Vec::new()).await;
+    let (api, api_rec) = anthropic_api_mock().await;
+    let backend = AcpBackend::new(AcpReply::ClientError);
+    let h = claude_oauth_harness(&anthropic, false, Some(&api), Some(backend.clone()));
+    let (status, _, body) = h.post("/v1/messages", haiku_request(false)).await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    // Not the harness's 400: the original 429 locks the account briefly and
+    // the API tier answers.
+    assert_eq!(status, 200, "{text}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["content"][0]["text"], "via api", "{text}");
+    assert_eq!(oauth_rec.count(), 1);
+    assert_eq!(backend.calls(), ["cc"]);
+    assert_eq!(api_rec.count(), 1);
+    assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
 }
