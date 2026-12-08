@@ -802,7 +802,7 @@ export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; tit
 
 const SHOWN_MODELS = 2
 
-function DegradedModels({ models }: { models: string[] }) {
+function DegradedModels({ models, providerName }: { models: string[]; providerName: string }) {
   const [expanded, setExpanded] = useState(false)
   const rest = models.length - SHOWN_MODELS
   const shown = rest > 0 && !expanded ? models.slice(0, SHOWN_MODELS) : models
@@ -812,9 +812,22 @@ function DegradedModels({ models }: { models: string[] }) {
         {shown.join(", ")}
       </span>
       {rest > 0 ? (
-        <Button type="button" className="mb-more" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
-          {expanded ? "Show less" : `+${rest} more`}
-        </Button>
+        <>
+          {" "}
+          <Button
+            type="button"
+            className="mb-more"
+            aria-expanded={expanded}
+            aria-label={
+              expanded
+                ? `Show less for ${providerName}`
+                : `+${rest} more ${rest === 1 ? "model" : "models"} on ${providerName}`
+            }
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? "Show less" : `+${rest} more`}
+          </Button>
+        </>
       ) : null}
     </span>
   )
@@ -839,7 +852,7 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
         <span className={b.crit ? "tag tag-crit" : "tag tag-mu"} title={b.title}>
           {b.text}
         </span>
-        {b.models && b.models.length > 0 ? <DegradedModels models={b.models} /> : null}
+        {b.models && b.models.length > 0 ? <DegradedModels models={b.models} providerName={p.name || p.id} /> : null}
       </div>
       <div className="acts">
         <Button className="btn btn-sm" aria-label={`Edit ${p.name || p.id}`} onClick={() => onEdit(p)}>

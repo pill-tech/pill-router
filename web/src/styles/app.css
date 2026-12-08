@@ -1644,7 +1644,6 @@ textarea.input {
 }
 .mb-more {
   position: relative;
-  margin-left: 6px;
   padding: 0;
   border: 0;
   border-radius: 4px;
@@ -1665,6 +1664,11 @@ textarea.input {
     position: absolute;
     inset: -14px -8px;
   }
+}
+/* The row actions paint above the toggle's enlarged touch area. */
+.prov .acts {
+  position: relative;
+  z-index: 1;
 }
 .mode {
   display: flex;
@@ -2091,6 +2095,10 @@ pre.snippet {
   .acct,
   .prov {
     grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+  /* Spend and Health only: model names wrap inside a capped Health column. */
+  .prov {
+    grid-template-columns: minmax(0, 1fr) fit-content(min(200px, 55%));
   }
   .acct .t,
   .prov .t {

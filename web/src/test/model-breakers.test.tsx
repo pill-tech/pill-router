@@ -217,19 +217,37 @@ describe("degraded model names on the provider row", () => {
     const names = () => c.querySelector(".mb-models .mono")!.textContent
     expect(screen.getByText("3 models probing")).toHaveAttribute("title", "model-a, model-b, model-c")
     expect(names()).toBe("model-a, model-b")
-    const toggle = screen.getByRole("button", { name: "+1 more" })
+    const toggle = screen.getByRole("button", { name: "+1 more model on Shared" })
     expect(toggle).toHaveAttribute("type", "button")
     expect(toggle).toHaveAttribute("aria-expanded", "false")
+    expect(toggle).toHaveTextContent(/^\+1 more$/)
 
     fireEvent.click(toggle)
     expect(names()).toBe("model-a, model-b, model-c")
     expect(toggle).toHaveAttribute("aria-expanded", "true")
-    expect(toggle).toHaveTextContent("Show less")
+    expect(toggle).toHaveTextContent(/^Show less$/)
+    expect(toggle).toHaveAccessibleName("Show less for Shared")
 
     fireEvent.click(toggle)
     expect(names()).toBe("model-a, model-b")
     expect(toggle).toHaveAttribute("aria-expanded", "false")
-    expect(toggle).toHaveTextContent("+1 more")
+    expect(toggle).toHaveTextContent(/^\+1 more$/)
+    expect(toggle).toHaveAccessibleName("+1 more model on Shared")
+  })
+
+  test("the toggle names the row and counts in plural past one hidden model", () => {
+    row(
+      provider(
+        health({
+          breaker: "open",
+          model_breakers: ["model-a", "model-b", "model-c", "model-d"].map((m) => mb(m, "open")),
+        }),
+        { name: "" },
+      ),
+    )
+    const toggle = screen.getByRole("button", { expanded: false })
+    expect(toggle).toHaveTextContent(/^\+2 more$/)
+    expect(toggle).toHaveAccessibleName("+2 more models on shared")
   })
 
   test("a healthy provider has no degraded-model line", () => {
