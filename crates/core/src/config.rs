@@ -350,6 +350,11 @@ pub struct AffinityConfig {
     pub short_lock_wait_ms: u64,
     /// Idle time after which a sticky session binding is forgotten.
     pub session_ttl_secs: u64,
+    /// Sliding idle window in which a session's prompt cache is treated as
+    /// warm: the session stays on its account even when the planner now
+    /// prefers another. Past it (but within `session_ttl_secs`) the session
+    /// moves to the preferred account at its next request.
+    pub warm_cache_ttl_secs: u64,
 }
 
 impl Default for AffinityConfig {
@@ -357,7 +362,16 @@ impl Default for AffinityConfig {
         Self {
             short_lock_wait_ms: 8_000,
             session_ttl_secs: 3_600,
+            warm_cache_ttl_secs: 600,
         }
+    }
+}
+
+impl AffinityConfig {
+    /// `warm_cache_ttl_secs` clamped to `1..=session_ttl_secs`.
+    pub fn effective_warm_cache_ttl_secs(&self) -> u64 {
+        self.warm_cache_ttl_secs
+            .clamp(1, self.session_ttl_secs.max(1))
     }
 }
 

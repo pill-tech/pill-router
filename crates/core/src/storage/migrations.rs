@@ -186,6 +186,22 @@ CREATE TABLE account_meta (
 );
 "#,
     ),
+    (
+        3,
+        r#"
+-- Sticky session bindings, restored after a restart. `session_hash` is the
+-- SHA-256 hex of the session key: raw session, user or device ids are never
+-- stored. `last_used_at` is fixed-width RFC 3339 UTC so it sorts as text.
+CREATE TABLE session_affinity (
+    model TEXT NOT NULL,
+    session_hash TEXT NOT NULL,
+    target TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    PRIMARY KEY (model, session_hash)
+);
+CREATE INDEX idx_session_affinity_last_used ON session_affinity(last_used_at);
+"#,
+    ),
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

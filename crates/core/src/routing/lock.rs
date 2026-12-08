@@ -37,9 +37,24 @@ impl QuotaLock {
     }
 }
 
+/// Consecutive transient failures on one target without a success in between.
+pub const TRANSIENT_ESCALATION_THRESHOLD: u32 = 3;
+/// A transient streak restarts when the previous failure is older than this.
+pub const TRANSIENT_STREAK_WINDOW_SECS: i64 = 120;
+/// Lock length once a streak reaches the threshold: longer than any sticky
+/// wait budget, so pinned sessions fail over instead of stalling.
+pub const TRANSIENT_ESCALATED_LOCK_SECS: i64 = 30;
+
+#[derive(Debug, Clone, Copy)]
+struct TransientStreak {
+    count: u32,
+    last_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Default)]
 pub struct QuotaLockTable {
     locks: RwLock<HashMap<String, QuotaLock>>,
+    streaks: RwLock<HashMap<String, TransientStreak>>,
 }
 
 impl QuotaLockTable {
@@ -84,9 +99,39 @@ impl QuotaLockTable {
         }
     }
 
+    /// Count one transient failure at `at` and return the streak length:
+    /// consecutive transient failures with no success sent after them, each
+    /// within [`TRANSIENT_STREAK_WINDOW_SECS`] of the previous one.
+    pub fn record_transient(&self, target: &str, at: DateTime<Utc>) -> u32 {
+        let mut g = self.streaks.write();
+        let window = Duration::seconds(TRANSIENT_STREAK_WINDOW_SECS);
+        let s = g.entry(target.to_string()).or_insert(TransientStreak {
+            count: 0,
+            last_at: at,
+        });
+        if s.count > 0 && at - s.last_at > window {
+            s.count = 0;
+        }
+        s.count += 1;
+        s.last_at = s.last_at.max(at);
+        s.count
+    }
+
+    /// The current transient streak on `target` (0 when none).
+    pub fn transient_streak(&self, target: &str) -> u32 {
+        self.streaks.read().get(target).map_or(0, |s| s.count)
+    }
+
     /// Clear the lock only when the success was sent at or after the rejection.
-    /// Returns `true` when a lock was cleared.
+    /// Returns `true` when a lock was cleared. The same rule resets the
+    /// transient streak.
     pub fn observe_success(&self, target: &str, sent_at: DateTime<Utc>) -> bool {
+        {
+            let mut s = self.streaks.write();
+            if s.get(target).is_some_and(|st| st.last_at <= sent_at) {
+                s.remove(target);
+            }
+        }
         let mut g = self.locks.write();
         match g.get(target) {
             Some(lock) if lock.rejected_at > sent_at => false,
@@ -117,6 +162,7 @@ impl QuotaLockTable {
 
     pub fn clear(&self, target: &str) {
         self.locks.write().remove(target);
+        self.streaks.write().remove(target);
     }
 }
 
@@ -168,5 +214,27 @@ mod tests {
         table.observe_rejection("a", LockKind::Transient, t(0), t(3), "x");
         assert!(table.get("a", t(2)).is_some());
         assert!(table.get("a", t(3)).is_none());
+    }
+
+    #[test]
+    fn transient_streak_counts_resets_on_success_and_after_quiet_window() {
+        let table = QuotaLockTable::new();
+        assert_eq!(table.record_transient("a", t(0)), 1);
+        assert_eq!(table.record_transient("a", t(5)), 2);
+        // a success sent before the latest failure proves nothing
+        table.observe_success("a", t(3));
+        assert_eq!(table.transient_streak("a"), 2);
+        assert_eq!(table.record_transient("a", t(10)), 3);
+        // a success sent after it resets the streak
+        table.observe_success("a", t(11));
+        assert_eq!(table.transient_streak("a"), 0);
+        assert_eq!(table.record_transient("a", t(20)), 1);
+        // a failure long after the previous one starts over
+        assert_eq!(
+            table.record_transient("a", t(21 + TRANSIENT_STREAK_WINDOW_SECS)),
+            1
+        );
+        // streaks are per target
+        assert_eq!(table.record_transient("b", t(0)), 1);
     }
 }

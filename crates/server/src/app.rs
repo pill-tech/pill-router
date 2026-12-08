@@ -135,6 +135,34 @@ fn restore_quotas(
     Ok(())
 }
 
+/// Restore sticky session bindings from before a restart (so live sessions keep
+/// their warm prompt caches) and start recording changes for the flush loop.
+/// A failure only costs warm caches, so it is logged, never fatal.
+fn restore_affinity(
+    cfg: &RouterConfig,
+    db: &Database,
+    pool: &ModelPoolRouter,
+    clock: &SharedClock,
+) {
+    let ttl = chrono::Duration::seconds(cfg.affinity.session_ttl_secs as i64);
+    match db.restore_session_affinity(pool.affinity(), clock.now(), ttl) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(restored = n, "restored sticky session bindings"),
+        Err(e) => tracing::warn!(error = %e, "could not restore sticky session bindings"),
+    }
+    pool.affinity().enable_persistence();
+}
+
+/// Write pending sticky session binding changes to storage.
+pub fn flush_affinity(db: &Database, pool: &ModelPoolRouter) {
+    if let Err(e) = db.flush_session_affinity(pool.affinity()) {
+        tracing::warn!(error = %e, "could not persist sticky session bindings");
+    }
+}
+
+/// How often binding changes are written to storage.
+pub const AFFINITY_FLUSH_SECS: u64 = 5;
+
 /// Open storage + vault and construct every service.
 pub fn bootstrap(
     config: ConfigStore,
@@ -160,6 +188,7 @@ pub fn bootstrap(
 
     let pool = Arc::new(ModelPoolRouter::new(clock.clone()));
     restore_quotas(&cfg, &db, &pool, &clock)?;
+    restore_affinity(&cfg, &db, &pool, &clock);
     // Accounts the poller never reaches (disabled, needing sign-in, pollers
     // off) still list the plan their stored credential knows.
     let filled = backfill_plan_tiers_from_vault(&config, &db, &vault);
@@ -437,12 +466,16 @@ pub async fn serve(
         let acp = services.acp.clone();
         let config = config.clone();
         let signatures = services.proxy.signatures.clone();
+        let db = services.db.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 let ttl =
                     chrono::Duration::seconds(config.current().affinity.session_ttl_secs as i64);
                 pool.affinity().prune(pool.now(), ttl);
+                if let Err(e) = db.prune_session_affinity(pool.now() - ttl) {
+                    tracing::warn!(error = %e, "session affinity prune failed");
+                }
                 // Persisted thought signatures are only useful for live conversations.
                 if let Err(e) = signatures
                     .prune_persisted(pool.now() - chrono::Duration::days(SIGNATURE_RETENTION_DAYS))
@@ -452,6 +485,17 @@ pub async fn serve(
                 acp.prune_idle(Duration::from_secs(
                     config.current().affinity.session_ttl_secs.max(60),
                 ));
+            }
+        });
+    }
+
+    {
+        let pool = services.pool.clone();
+        let db = services.db.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(AFFINITY_FLUSH_SECS)).await;
+                flush_affinity(&db, &pool);
             }
         });
     }
@@ -482,6 +526,7 @@ pub async fn serve(
         } => tracing::warn!(in_flight = services.proxy.inflight.count(), "drain timeout reached; closing remaining streams"),
     }
     let _ = stop_tx.send(true);
+    flush_affinity(&services.db, &services.pool);
     services.harness.shutdown().await;
     drop(listen_addr_file);
     Ok(())
@@ -527,5 +572,90 @@ impl Drop for ListenAddrFile {
         if let Some(path) = self.0.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pill_router_core::ManualClock;
+    use pill_router_core::routing::{AffinityDecision, SessionKey, SessionKeySource};
+
+    const CFG: &str = r#"
+        [[accounts]]
+        id = "a"
+        provider = "claude_code"
+        [[accounts]]
+        id = "b"
+        provider = "claude_code"
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        target = { kind = "subscription_pool", provider = "claude_code" }
+    "#;
+
+    fn sess(v: &str) -> SessionKey {
+        SessionKey {
+            value: v.into(),
+            source: SessionKeySource::Header,
+            field: "x-claude-code-session-id".into(),
+        }
+    }
+
+    #[test]
+    fn bindings_flush_and_restore_into_a_fresh_router() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let t0 = chrono::Utc::now();
+        let manual = ManualClock::new(t0);
+        let clock: SharedClock = Arc::new(manual.clone());
+
+        let before = ModelPoolRouter::new(clock.clone());
+        restore_affinity(&cfg, &db, &before, &clock);
+        // `b` is not the natural first pick: only affinity keeps a session there.
+        before.bind("claude-opus-5-5", &sess("warm-thread"), "acct:b");
+        flush_affinity(&db, &before);
+        manual.advance(chrono::Duration::hours(2));
+        before.bind("claude-opus-5-5", &sess("fresh-thread"), "acct:b");
+        flush_affinity(&db, &before);
+        drop(before);
+
+        let raw_in_db: i64 = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM session_affinity WHERE session_hash LIKE '%thread%' OR target LIKE '%thread%'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(raw_in_db, 0);
+
+        let after = ModelPoolRouter::new(clock.clone());
+        restore_affinity(&cfg, &db, &after, &clock);
+        let p = after
+            .plan(&cfg, "claude-opus-5-5", Some(&sess("fresh-thread")))
+            .unwrap();
+        assert_eq!(
+            p.affinity,
+            AffinityDecision::Hit {
+                target: "acct:b".into()
+            }
+        );
+        // The binding idle past the session TTL is not restored.
+        assert_eq!(
+            after
+                .plan(&cfg, "claude-opus-5-5", Some(&sess("warm-thread")))
+                .unwrap()
+                .affinity,
+            AffinityDecision::NewBinding
+        );
+        // Rows idle past the TTL are pruned from storage by age.
+        flush_affinity(&db, &after);
+        assert_eq!(
+            db.prune_session_affinity(clock.now() - chrono::Duration::hours(1))
+                .unwrap(),
+            1
+        );
     }
 }

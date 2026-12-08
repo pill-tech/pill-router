@@ -9,7 +9,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use super::hints::HintBoard;
-use super::lock::{LockKind, QuotaLockTable};
+use super::lock::{
+    LockKind, QuotaLockTable, TRANSIENT_ESCALATED_LOCK_SECS, TRANSIENT_ESCALATION_THRESHOLD,
+};
 use super::session::{AffinityTable, SessionKey};
 use super::{RoutingStrategy, TierTarget};
 use crate::clock::SharedClock;
@@ -89,7 +91,17 @@ pub enum AffinityDecision {
     WaitThenUse { target: String, wait_ms: u64 },
     /// Sticky target cannot serve (hard quota, ineligible, long lock): fail over.
     Failover { from: String, reason: String },
+    /// The session sat idle past the warm-cache window and the router now
+    /// prefers another account: it moves there (its prompt cache is cold anyway).
+    ColdRotation {
+        from: String,
+        to: String,
+        idle_secs: u64,
+    },
 }
+
+/// Prefix of the skip reason for a transiently locked target.
+const LOCKED_TRANSIENT: &str = "LOCKED:Transient";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutePlan {
@@ -229,6 +241,12 @@ impl ModelPoolRouter {
     }
 
     /// Upstream rejection. `until` defaults to 30s (transient) or 1h (hard).
+    ///
+    /// Transient rejections are counted per target: once
+    /// [`TRANSIENT_ESCALATION_THRESHOLD`] arrive in a row (no success sent
+    /// after them), the lock is stretched to at least
+    /// [`TRANSIENT_ESCALATED_LOCK_SECS`] so pinned sessions fail over instead
+    /// of waiting on a target that keeps failing.
     pub fn observe_rejection(
         &self,
         target_key: &str,
@@ -244,6 +262,16 @@ impl ModelPoolRouter {
                 LockKind::Transient => now + Duration::seconds(30),
                 LockKind::Hard => now + Duration::hours(1),
             });
+        if kind == LockKind::Transient {
+            let streak = self.locks.record_transient(target_key, now);
+            if streak >= TRANSIENT_ESCALATION_THRESHOLD {
+                let until = until.max(now + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS));
+                let reason = format!("{reason} (transient failure {streak} in a row)");
+                self.locks
+                    .observe_rejection(target_key, kind, now, until, reason);
+                return;
+            }
+        }
         self.locks
             .observe_rejection(target_key, kind, now, until, reason);
     }
@@ -404,26 +432,54 @@ impl ModelPoolRouter {
         let mut affinity = AffinityDecision::None;
         if let Some(sess) = session {
             let ttl = Duration::seconds(cfg.affinity.session_ttl_secs as i64);
+            let warm = Duration::seconds(cfg.affinity.effective_warm_cache_ttl_secs() as i64);
             let bound = if readonly {
-                self.affinity.peek(&canonical, &sess.value, now, ttl)
+                self.affinity
+                    .peek_binding(&canonical, &sess.value, now, ttl)
             } else {
-                self.affinity.get(&canonical, &sess.value, now, ttl)
+                self.affinity.get_binding(&canonical, &sess.value, now, ttl)
             };
-            match bound {
-                None => affinity = AffinityDecision::NewBinding,
-                Some(target) => {
-                    affinity = self.apply_affinity(
-                        &canonical,
-                        &sess.value,
-                        &target,
-                        &mut tiers,
-                        &transient,
-                        &excluded,
-                        cfg.affinity.short_lock_wait_ms,
-                        readonly,
-                    );
+            affinity = match bound {
+                None => AffinityDecision::NewBinding,
+                Some(b) => {
+                    let idle = (now - b.last_used).max(Duration::zero());
+                    let cold_to = if idle > warm {
+                        cold_rotation_target(&b.target, &tiers, &transient, &excluded)
+                    } else {
+                        None
+                    };
+                    match cold_to {
+                        Some(to) => AffinityDecision::ColdRotation {
+                            from: b.target,
+                            to,
+                            idle_secs: idle.num_seconds().max(0) as u64,
+                        },
+                        None => {
+                            let d = self.apply_affinity(
+                                &canonical,
+                                &sess.value,
+                                &b.target,
+                                &mut tiers,
+                                &transient,
+                                &excluded,
+                                cfg.affinity.short_lock_wait_ms,
+                                readonly,
+                            );
+                            // Slide the warm window on every request that stays.
+                            if !readonly
+                                && matches!(
+                                    d,
+                                    AffinityDecision::Hit { .. }
+                                        | AffinityDecision::WaitThenUse { .. }
+                                )
+                            {
+                                self.affinity.touch(&canonical, &sess.value, now);
+                            }
+                            d
+                        }
+                    }
                 }
-            }
+            };
         }
 
         if tiers.iter().all(PlannedTier::is_empty) {
@@ -527,7 +583,12 @@ impl ModelPoolRouter {
             .get(target)
             .cloned()
             .unwrap_or_else(|| "target no longer in route".to_string());
-        if !readonly {
+        // A transient lock is not a reason to forget the session: if the
+        // failover target serves it, `commit` rebinds; otherwise the session
+        // returns once the lock clears. Hard locks, ineligible or disabled
+        // accounts and removed targets drop the binding.
+        let transient_lock = reason.starts_with(LOCKED_TRANSIENT);
+        if !readonly && !transient_lock {
             self.affinity.unbind(model, session);
         }
         AffinityDecision::Failover {
@@ -689,6 +750,39 @@ impl ModelPoolRouter {
         }
         chosen
     }
+}
+
+/// Where a cold session should move, if anywhere: the plan's natural first
+/// account, when it differs from the bound one. Only subscription accounts
+/// rotate; a bound target that can no longer serve (hard lock, ineligible,
+/// removed) is left to the failover path.
+fn cold_rotation_target(
+    bound: &str,
+    tiers: &[PlannedTier],
+    transient: &HashMap<String, (Candidate, u64)>,
+    excluded: &HashMap<String, String>,
+) -> Option<String> {
+    if !bound.starts_with("acct:") {
+        return None;
+    }
+    let listed = tiers.iter().any(|t| match &t.kind {
+        PlannedTierKind::Subscription { candidates, .. } => {
+            candidates.iter().any(|c| c.key() == bound)
+        }
+        PlannedTierKind::Api { .. } => false,
+    });
+    let briefly_locked = transient.contains_key(bound)
+        && excluded
+            .get(bound)
+            .is_some_and(|r| r.starts_with(LOCKED_TRANSIENT));
+    if !listed && !briefly_locked {
+        return None;
+    }
+    let top = tiers.iter().find_map(|t| match &t.kind {
+        PlannedTierKind::Subscription { candidates, .. } => candidates.first().map(Candidate::key),
+        PlannedTierKind::Api { providers } => providers.first().map(|p| api_key(p)),
+    })?;
+    (top != bound && top.starts_with("acct:")).then_some(top)
 }
 
 #[cfg(test)]
@@ -973,5 +1067,362 @@ mod tests {
             r.plan(&cfg(), "claude-opus-5-5", None),
             Err(RouteError::NoCapacity { .. })
         ));
+    }
+
+    const M: &str = "claude-opus-5-5";
+
+    /// What the proxy does when a request is served: bind to the target.
+    fn serve(r: &ModelPoolRouter, c: &RouterConfig, s: &SessionKey) -> RoutePlan {
+        let plan = r.plan(c, M, Some(s)).unwrap();
+        r.bind(M, s, &plan.chain()[0]);
+        plan
+    }
+
+    fn hit(target: &str) -> AffinityDecision {
+        AffinityDecision::Hit {
+            target: target.into(),
+        }
+    }
+
+    fn bound(r: &ModelPoolRouter, s: &str) -> Option<String> {
+        r.affinity().peek(M, s, r.now(), Duration::hours(1))
+    }
+
+    fn set_7d_reset(r: &ModelPoolRouter, id: &str, hours: i64) {
+        let mut q = r.quotas().get(id).unwrap();
+        let mut b = q
+            .bucket(&BucketKey::new(BucketKind::SevenDay))
+            .unwrap()
+            .clone();
+        b.resets_at = Some(r.now() + Duration::hours(hours));
+        q.upsert_bucket(b);
+        r.quotas().upsert(q);
+    }
+
+    #[test]
+    fn interleaved_warm_sessions_stay_pinned_across_hint_and_ranking_flips() {
+        let (r, clock) = router();
+        let c = cfg();
+        let (s1, s2) = (sess("sess-1"), sess("sess-2"));
+        // sess-1 lands on a (planner drains a), sess-2 on b (soonest 7d reset).
+        r.hints().publish(vec![RoutingHint {
+            account_id: "a".into(),
+            kind: RoutingHintKind::DrainForRestartCredit,
+            weight: 1.0,
+            expires_at: t0() + Duration::hours(2),
+            reason: "drain".into(),
+        }]);
+        assert_eq!(serve(&r, &c, &s1).chain()[0], "acct:a");
+        r.hints().publish(Vec::new());
+        assert_eq!(serve(&r, &c, &s2).chain()[0], "acct:b");
+
+        for step in 0..6 {
+            clock.advance(Duration::minutes(3));
+            match step % 3 {
+                // optimizer now drains c
+                0 => r.hints().publish(vec![RoutingHint {
+                    account_id: "c".into(),
+                    kind: RoutingHintKind::ReachLimitForExpiringGrant,
+                    weight: 2.0,
+                    expires_at: r.now() + Duration::hours(1),
+                    reason: "grant".into(),
+                }]),
+                // hints withdrawn, but a now resets soonest
+                1 => {
+                    r.hints().publish(Vec::new());
+                    set_7d_reset(&r, "a", 1);
+                }
+                // b resets soonest again, a is hinted
+                _ => {
+                    set_7d_reset(&r, "a", 100);
+                    r.hints().publish(vec![RoutingHint {
+                        account_id: "a".into(),
+                        kind: RoutingHintKind::DrainForRestartCredit,
+                        weight: 1.0,
+                        expires_at: r.now() + Duration::hours(1),
+                        reason: "drain".into(),
+                    }]);
+                }
+            }
+            let p1 = serve(&r, &c, &s1);
+            let p2 = serve(&r, &c, &s2);
+            assert_eq!(p1.affinity, hit("acct:a"), "step {step}");
+            assert_eq!(p2.affinity, hit("acct:b"), "step {step}");
+            assert_eq!(p1.chain()[0], "acct:a");
+            assert_eq!(p2.chain()[0], "acct:b");
+        }
+    }
+
+    #[test]
+    fn cold_session_rotates_to_preferred_account_while_warm_one_stays() {
+        let (r, clock) = router();
+        let c = cfg();
+        let (cold, warm) = (sess("cold"), sess("warm"));
+        // Both were placed on a while the planner drained it.
+        r.bind(M, &cold, "acct:a");
+        r.bind(M, &warm, "acct:a");
+        clock.advance(Duration::minutes(9));
+        assert_eq!(serve(&r, &c, &warm).affinity, hit("acct:a"));
+        clock.advance(Duration::minutes(2));
+
+        let p = r.plan(&c, M, Some(&cold)).unwrap();
+        assert_eq!(
+            p.affinity,
+            AffinityDecision::ColdRotation {
+                from: "acct:a".into(),
+                to: "acct:b".into(),
+                idle_secs: 660,
+            }
+        );
+        // natural order: the preferred account leads, the old one stays a fallback
+        assert_eq!(p.chain(), vec!["acct:b", "acct:c", "acct:a", "api:api"]);
+        // serving it rebinds the session to the new account
+        r.bind(M, &cold, &p.chain()[0]);
+        assert_eq!(bound(&r, "cold").as_deref(), Some("acct:b"));
+
+        let p = r.plan(&c, M, Some(&warm)).unwrap();
+        assert_eq!(p.affinity, hit("acct:a"));
+        assert_eq!(p.chain()[0], "acct:a");
+
+        // A cold session already on the preferred account just stays.
+        let top = sess("top");
+        r.bind(M, &top, "acct:b");
+        clock.advance(Duration::minutes(30));
+        assert_eq!(r.plan(&c, M, Some(&top)).unwrap().affinity, hit("acct:b"));
+
+        // Past the session TTL the binding expires.
+        clock.advance(Duration::minutes(61));
+        assert_eq!(
+            r.plan(&c, M, Some(&top)).unwrap().affinity,
+            AffinityDecision::NewBinding
+        );
+    }
+
+    #[test]
+    fn cold_session_on_briefly_locked_account_rotates_without_waiting() {
+        let (r, clock) = router();
+        let c = cfg();
+        let s = sess("s");
+        r.bind(M, &s, "acct:a");
+        clock.advance(Duration::minutes(15));
+        r.observe_rejection(
+            "acct:a",
+            LockKind::Transient,
+            Some(Duration::seconds(5)),
+            None,
+            "529",
+        );
+        let p = r.plan(&c, M, Some(&s)).unwrap();
+        assert!(matches!(
+            p.affinity,
+            AffinityDecision::ColdRotation { ref from, ref to, .. } if from == "acct:a" && to == "acct:b"
+        ));
+        assert!(p.tiers.iter().all(|t| match &t.kind {
+            PlannedTierKind::Subscription { candidates, .. } =>
+                candidates.iter().all(|c| c.wait_ms.is_none()),
+            PlannedTierKind::Api { .. } => true,
+        }));
+    }
+
+    #[test]
+    fn sliding_warm_window_survives_long_sessions() {
+        let (r, clock) = router();
+        let c = cfg();
+        let s = sess("long");
+        r.bind(M, &s, "acct:a");
+        // Activity every 4 minutes for 16 minutes (> warm window of 10m).
+        for _ in 0..4 {
+            clock.advance(Duration::minutes(4));
+            let p = r.plan(&c, M, Some(&s)).unwrap();
+            assert_eq!(p.affinity, hit("acct:a"));
+        }
+        let last = r
+            .affinity()
+            .peek_binding(M, "long", r.now(), Duration::hours(1))
+            .unwrap();
+        assert_eq!(last.last_used, r.now());
+    }
+
+    #[test]
+    fn readonly_plan_never_slides_or_rotates() {
+        let (r, clock) = router();
+        let c = cfg();
+        let s = sess("ro");
+        r.bind(M, &s, "acct:a");
+        let bound_at = r.now();
+        clock.advance(Duration::minutes(5));
+        assert_eq!(
+            r.plan_readonly(&c, M, Some(&s)).unwrap().affinity,
+            hit("acct:a")
+        );
+        let b = r
+            .affinity()
+            .peek_binding(M, "ro", r.now(), Duration::hours(1))
+            .unwrap();
+        assert_eq!(b.last_used, bound_at);
+        clock.advance(Duration::minutes(6));
+        assert!(matches!(
+            r.plan_readonly(&c, M, Some(&s)).unwrap().affinity,
+            AffinityDecision::ColdRotation { .. }
+        ));
+        assert_eq!(bound(&r, "ro").as_deref(), Some("acct:a"));
+    }
+
+    #[test]
+    fn single_transient_blip_waits_and_keeps_the_binding() {
+        let (r, _) = router();
+        let c = cfg();
+        let s = sess("blip");
+        r.bind(M, &s, "acct:a");
+        // The proxy's default lock for a transient error without Retry-After.
+        r.observe_rejection(
+            "acct:a",
+            LockKind::Transient,
+            Some(Duration::seconds(5)),
+            None,
+            "529",
+        );
+        let p = r.plan(&c, M, Some(&s)).unwrap();
+        assert_eq!(
+            p.affinity,
+            AffinityDecision::WaitThenUse {
+                target: "acct:a".into(),
+                wait_ms: 5000
+            }
+        );
+        assert!(5000 <= c.affinity.short_lock_wait_ms);
+        assert_eq!(p.chain()[0], "acct:a");
+        assert_eq!(bound(&r, "blip").as_deref(), Some("acct:a"));
+    }
+
+    #[test]
+    fn repeated_transient_failures_escalate_and_fail_over_cleanly() {
+        let (r, clock) = router();
+        let c = cfg();
+        let s = sess("broken");
+        r.bind(M, &s, "acct:a");
+        for i in 0..2 {
+            r.observe_rejection(
+                "acct:a",
+                LockKind::Transient,
+                Some(Duration::seconds(5)),
+                None,
+                "503",
+            );
+            assert!(
+                matches!(
+                    r.plan(&c, M, Some(&s)).unwrap().affinity,
+                    AffinityDecision::WaitThenUse { .. }
+                ),
+                "failure {i}"
+            );
+            clock.advance(Duration::seconds(6));
+        }
+        r.observe_rejection(
+            "acct:a",
+            LockKind::Transient,
+            Some(Duration::seconds(5)),
+            None,
+            "503",
+        );
+        let lock = r.locks().get("acct:a", r.now()).unwrap();
+        assert!(lock.remaining(r.now()).num_milliseconds() as u64 > c.affinity.short_lock_wait_ms);
+        assert!(lock.reason.contains("3 in a row"), "{}", lock.reason);
+        let p = r.plan(&c, M, Some(&s)).unwrap();
+        assert!(matches!(
+            p.affinity,
+            AffinityDecision::Failover { ref from, .. } if from == "acct:a"
+        ));
+        assert!(!p.chain().contains(&"acct:a".to_string()));
+        // a transient failover keeps the binding until another account serves it
+        assert_eq!(bound(&r, "broken").as_deref(), Some("acct:a"));
+        r.bind(M, &s, &p.chain()[0]);
+        assert_eq!(r.plan(&c, M, Some(&s)).unwrap().affinity, hit("acct:b"));
+    }
+
+    #[test]
+    fn success_between_transient_failures_prevents_escalation() {
+        let (r, clock) = router();
+        let s = sess("flaky");
+        r.bind(M, &s, "acct:a");
+        for _ in 0..2 {
+            r.observe_rejection(
+                "acct:a",
+                LockKind::Transient,
+                Some(Duration::seconds(5)),
+                None,
+                "529",
+            );
+            clock.advance(Duration::seconds(6));
+        }
+        assert!(r.observe_success("acct:a", r.now()));
+        r.observe_rejection(
+            "acct:a",
+            LockKind::Transient,
+            Some(Duration::seconds(5)),
+            None,
+            "529",
+        );
+        let lock = r.locks().get("acct:a", r.now()).unwrap();
+        assert_eq!(lock.remaining(r.now()), Duration::seconds(5));
+        assert!(matches!(
+            r.plan(&cfg(), M, Some(&s)).unwrap().affinity,
+            AffinityDecision::WaitThenUse { .. }
+        ));
+    }
+
+    #[test]
+    fn auth_failure_and_quota_exhaustion_fail_over_and_unbind() {
+        let (r, _) = router();
+        let c = cfg();
+        // 401 after a failed refresh: needs sign-in + hard lock
+        let s = sess("auth");
+        r.bind(M, &s, "acct:a");
+        r.quotas().set_flags("a", Some(true), None);
+        r.observe_rejection(
+            "acct:a",
+            LockKind::Hard,
+            Some(Duration::minutes(5)),
+            None,
+            "401",
+        );
+        let p = r.plan(&c, M, Some(&s)).unwrap();
+        assert!(
+            matches!(p.affinity, AffinityDecision::Failover { ref from, .. } if from == "acct:a")
+        );
+        assert!(bound(&r, "auth").is_none());
+        r.bind(M, &s, &p.chain()[0]);
+        assert_eq!(bound(&r, "auth").as_deref(), Some("acct:b"));
+
+        // weekly quota exhausted on b
+        let mut q = r.quotas().get("b").unwrap();
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            100.0,
+            Some(r.now() + Duration::hours(10)),
+        ));
+        r.quotas().upsert(q);
+        let p = r.plan(&c, M, Some(&s)).unwrap();
+        assert!(matches!(
+            p.affinity,
+            AffinityDecision::Failover { ref from, ref reason } if from == "acct:b" && reason.starts_with("EXHAUSTED")
+        ));
+        assert!(bound(&r, "auth").is_none());
+        assert_eq!(p.chain()[0], "acct:c");
+    }
+
+    #[test]
+    fn cold_rotation_serializes_snake_case() {
+        let d = AffinityDecision::ColdRotation {
+            from: "acct:a".into(),
+            to: "acct:b".into(),
+            idle_secs: 700,
+        };
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"decision": "cold_rotation", "from": "acct:a", "to": "acct:b", "idle_secs": 700})
+        );
+        assert_eq!(serde_json::from_value::<AffinityDecision>(v).unwrap(), d);
     }
 }

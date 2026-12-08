@@ -16,7 +16,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::grants::BankedGrant;
 use crate::provider::SubscriptionProvider;
 use crate::quota::{BucketKey, QuotaBucket};
-use crate::routing::ModelRoute;
+use crate::routing::{AffinityChange, AffinityTable, ModelRoute};
 use crate::secret::SecretString;
 use crate::usage::{ErrorEvent, ErrorProvenance, UsageRecord, UsageRollup};
 use crate::vault::{SecretKind, Vault};
@@ -29,6 +29,11 @@ fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.with_timezone(&Utc))
+}
+
+/// Fixed-width UTC timestamp that sorts correctly as text.
+fn ts_sortable(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
 fn parse_opt(s: Option<String>) -> Option<DateTime<Utc>> {
@@ -52,6 +57,17 @@ pub fn generate_token(prefix: &str) -> SecretString {
 
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
+}
+
+// ---------------------------------------------------------------- session affinity
+
+/// A persisted sticky session binding (the session only as its SHA-256 hex).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAffinityRecord {
+    pub model: String,
+    pub session_hash: String,
+    pub target: String,
+    pub last_used: DateTime<Utc>,
 }
 
 // ---------------------------------------------------------------- accounts
@@ -824,6 +840,130 @@ impl Database {
             c.execute(
                 "DELETE FROM thought_signatures WHERE created_at < ?1",
                 params![ts(older_than)],
+            )
+        })
+    }
+
+    // ------------------------------------------------------------ session affinity
+
+    /// Insert or refresh one hashed session binding.
+    pub fn upsert_session_affinity(
+        &self,
+        model: &str,
+        session_hash: &str,
+        target: &str,
+        last_used: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO session_affinity(model, session_hash, target, last_used_at) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(model, session_hash) DO UPDATE SET target=excluded.target, last_used_at=excluded.last_used_at",
+                params![model, session_hash, target, ts_sortable(last_used)],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn delete_session_affinity(&self, model: &str, session_hash: &str) -> CoreResult<bool> {
+        Ok(self.with(|c| {
+            c.execute(
+                "DELETE FROM session_affinity WHERE model=?1 AND session_hash=?2",
+                params![model, session_hash],
+            )
+        })? > 0)
+    }
+
+    /// Write a batch of binding changes in one transaction.
+    pub fn apply_session_affinity_changes(&self, changes: &[AffinityChange]) -> CoreResult<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.tx(|tx| {
+            for ch in changes {
+                match ch {
+                    AffinityChange::Upsert {
+                        model,
+                        session_hash,
+                        target,
+                        last_used,
+                    } => {
+                        tx.execute(
+                            "INSERT INTO session_affinity(model, session_hash, target, last_used_at) VALUES (?1,?2,?3,?4)
+                             ON CONFLICT(model, session_hash) DO UPDATE SET target=excluded.target, last_used_at=excluded.last_used_at",
+                            params![model, session_hash, target, ts_sortable(*last_used)],
+                        )?;
+                    }
+                    AffinityChange::Remove {
+                        model,
+                        session_hash,
+                    } => {
+                        tx.execute(
+                            "DELETE FROM session_affinity WHERE model=?1 AND session_hash=?2",
+                            params![model, session_hash],
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Bindings used at or after `since`.
+    pub fn load_session_affinity(
+        &self,
+        since: DateTime<Utc>,
+    ) -> CoreResult<Vec<SessionAffinityRecord>> {
+        let rows: Vec<(String, String, String, String)> = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT model, session_hash, target, last_used_at FROM session_affinity
+                 WHERE last_used_at >= ?1 ORDER BY last_used_at",
+            )?;
+            let rows = st.query_map(params![ts_sortable(since)], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            rows.collect()
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(model, session_hash, target, at)| {
+                Some(SessionAffinityRecord {
+                    model,
+                    session_hash,
+                    target,
+                    last_used: parse_ts(&at)?,
+                })
+            })
+            .collect())
+    }
+
+    /// Load bindings used within `ttl` of `now` into `table`. Returns how many.
+    pub fn restore_session_affinity(
+        &self,
+        table: &AffinityTable,
+        now: DateTime<Utc>,
+        ttl: chrono::Duration,
+    ) -> CoreResult<usize> {
+        let rows = self.load_session_affinity(now - ttl)?;
+        for r in &rows {
+            table.restore(&r.model, &r.session_hash, &r.target, r.last_used);
+        }
+        Ok(rows.len())
+    }
+
+    /// Write the binding changes `table` collected since the last flush.
+    /// Returns how many were written.
+    pub fn flush_session_affinity(&self, table: &AffinityTable) -> CoreResult<usize> {
+        let changes = table.take_changes();
+        self.apply_session_affinity_changes(&changes)?;
+        Ok(changes.len())
+    }
+
+    /// Delete bindings last used before `older_than`.
+    pub fn prune_session_affinity(&self, older_than: DateTime<Utc>) -> CoreResult<usize> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM session_affinity WHERE last_used_at < ?1",
+                params![ts_sortable(older_than)],
             )
         })
     }
@@ -1677,5 +1817,72 @@ mod tests {
             Some("$argon2id$b")
         );
         assert_eq!(db.portal_session_epoch().unwrap(), 2);
+    }
+
+    #[test]
+    fn session_affinity_survives_restart_hashed_and_pruned() {
+        use crate::routing::session_hash;
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let ttl = chrono::Duration::hours(1);
+        let raw_warm = "user_abc_account_x_session_9f1c-warm";
+        let raw_old = "thread-old-77";
+        {
+            let db = Database::open(dir.path()).unwrap();
+            let table = AffinityTable::new();
+            table.enable_persistence();
+            table.bind("claude-opus-5-5", raw_warm, "acct:a", now);
+            table.bind(
+                "claude-opus-5-5",
+                raw_old,
+                "acct:b",
+                now - chrono::Duration::hours(2),
+            );
+            table.bind("claude-opus-5-5", "gone", "acct:c", now);
+            table.unbind("claude-opus-5-5", "gone");
+            assert_eq!(db.flush_session_affinity(&table).unwrap(), 3);
+            assert_eq!(db.flush_session_affinity(&table).unwrap(), 0);
+            let dump: Vec<String> = db
+                .with(|c| {
+                    let mut st = c.prepare(
+                        "SELECT model || '|' || session_hash || '|' || target || '|' || last_used_at FROM session_affinity",
+                    )?;
+                    let rows = st.query_map([], |r| r.get(0))?;
+                    rows.collect()
+                })
+                .unwrap();
+            assert_eq!(dump.len(), 2);
+            for row in &dump {
+                assert!(!row.contains(raw_warm) && !row.contains(raw_old), "{row}");
+                assert!(!row.contains("9f1c-warm"), "{row}");
+            }
+            assert!(dump.iter().any(|r| r.contains(&session_hash(raw_warm))));
+        }
+        let db = Database::open(dir.path()).unwrap();
+        let table = AffinityTable::new();
+        assert_eq!(db.restore_session_affinity(&table, now, ttl).unwrap(), 1);
+        assert_eq!(
+            table.peek("claude-opus-5-5", raw_warm, now, ttl).as_deref(),
+            Some("acct:a")
+        );
+        assert!(table.peek("claude-opus-5-5", raw_old, now, ttl).is_none());
+        assert!(table.peek("claude-opus-5-5", "gone", now, ttl).is_none());
+        assert_eq!(db.prune_session_affinity(now - ttl).unwrap(), 1);
+        assert_eq!(
+            db.load_session_affinity(now - chrono::Duration::days(1))
+                .unwrap()
+                .len(),
+            1
+        );
+        // upsert + delete round trip
+        db.upsert_session_affinity("m", "h", "acct:z", now).unwrap();
+        db.upsert_session_affinity("m", "h", "acct:y", now).unwrap();
+        let rows = db.load_session_affinity(now - ttl).unwrap();
+        assert_eq!(
+            rows.iter().find(|r| r.session_hash == "h").unwrap().target,
+            "acct:y"
+        );
+        assert!(db.delete_session_affinity("m", "h").unwrap());
+        assert!(!db.delete_session_affinity("m", "h").unwrap());
     }
 }

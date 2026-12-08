@@ -10,8 +10,8 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use pill_router_core::config::{ApiProviderConfig, Pricing};
 use pill_router_core::routing::{
-    LockKind, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey, TierTarget,
-    account_key, api_key,
+    AffinityDecision, LockKind, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey,
+    TierTarget, account_key, api_key, session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -44,6 +44,11 @@ pub const PEEK_MAX_BYTES: usize = 256 * 1024;
 pub const STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
 /// First-progress budget for harness (ACP) backends without an explicit setting.
 const BACKEND_FIRST_PROGRESS_SECS: u64 = 900;
+/// Lock for a transient upstream error that names no `Retry-After`. Kept
+/// within the default sticky wait budget (`affinity.short_lock_wait_ms`, 8s)
+/// so one blip makes pinned sessions wait instead of all moving at once;
+/// repeated failures escalate in the router.
+pub const DEFAULT_TRANSIENT_LOCK_SECS: i64 = 5;
 
 /// Upstream timing budget for one attempt.
 #[derive(Debug, Clone, Copy)]
@@ -969,6 +974,25 @@ impl<'a> Engine<'a> {
         Ok(dialect::build_request(dialect, &c, upstream_model))
     }
 
+    /// Record an upstream rejection for `target` without locking it.
+    fn record_rejection(
+        &self,
+        t: &Target<'_>,
+        kind: ErrorKind,
+        status: Option<StatusCode>,
+        msg: &str,
+    ) {
+        record_error(
+            self.state,
+            ErrorProvenance::Upstream,
+            &self.plan.model,
+            Some(&t.key),
+            status.map(|s| s.as_u16()),
+            &format!("{kind:?}").to_lowercase(),
+            msg,
+        );
+    }
+
     /// Handle an upstream rejection for `target` (locks + breaker + error event).
     fn reject(
         &self,
@@ -978,16 +1002,7 @@ impl<'a> Engine<'a> {
         retry: Option<ChronoDuration>,
         msg: &str,
     ) {
-        let model = &self.plan.model;
-        record_error(
-            self.state,
-            ErrorProvenance::Upstream,
-            model,
-            Some(&t.key),
-            status.map(|s| s.as_u16()),
-            &format!("{kind:?}").to_lowercase(),
-            msg,
-        );
+        self.record_rejection(t, kind, status, msg);
         match kind {
             ErrorKind::QuotaExhausted => {
                 self.state
@@ -998,7 +1013,7 @@ impl<'a> Engine<'a> {
                 if let Some(p) = t.api {
                     self.state.pool.record_failure(p);
                 }
-                let retry = retry.or(Some(ChronoDuration::seconds(10)));
+                let retry = retry.or(Some(ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS)));
                 self.state
                     .router
                     .observe_rejection(&t.key, LockKind::Transient, retry, None, msg);
@@ -1532,6 +1547,7 @@ impl<'a> Engine<'a> {
         let timeouts = Timeouts::for_secs(600);
         let mut refreshed = false;
         loop {
+            let mut scoped_rejection: Option<String> = None;
             let sent_at = self.state.router.now();
             let started = Instant::now();
             let deadline = tokio::time::Instant::now() + timeouts.first_progress;
@@ -1554,9 +1570,11 @@ impl<'a> Engine<'a> {
                     SubscriptionProvider::Codex => parse_codex_headers(&h, sent_at),
                     _ => parse_unified_headers(&h),
                 };
-                self.state
+                scoped_rejection = self
+                    .state
                     .rate_limits
-                    .apply(&self.state.router, acct, &rl, sent_at);
+                    .apply_detailed(&self.state.router, acct, &rl, sent_at)
+                    .scoped_rejection;
             }
             // A 401 gets exactly one single-flight refresh + resend.
             if !refreshed {
@@ -1605,6 +1623,27 @@ impl<'a> Engine<'a> {
                 Ok(o) => o,
                 Err((ErrorKind::Invalid, Some(status), _, text)) => {
                     Outcome::Client(self.client_error(status, &text, ot.dialect))
+                }
+                Err((ErrorKind::QuotaExhausted, status, headers, text))
+                    if scoped_rejection.is_some() =>
+                {
+                    let scope = scoped_rejection.unwrap_or_default();
+                    if self.plan.model.to_ascii_lowercase().contains(&scope) {
+                        // The scoped bucket now keeps this model off the
+                        // account; other models on it are unaffected.
+                        self.record_rejection(&target, ErrorKind::QuotaExhausted, status, &text);
+                    } else {
+                        // A scope that does not match this model: back off
+                        // briefly rather than pausing the whole account.
+                        self.reject(
+                            &target,
+                            ErrorKind::Transient,
+                            status,
+                            retry_hint(&headers, &text),
+                            &text,
+                        );
+                    }
+                    Outcome::Next(text)
                 }
                 Err((kind, status, headers, text)) => {
                     // Anthropic's terse OAuth 429 refuses the raw HTTP transport, not
@@ -1795,6 +1834,52 @@ impl<'a> Engine<'a> {
     }
 }
 
+/// Structured, redacted log of a session's routing decision: the session is
+/// identified only by a short prefix of its SHA-256, never by its raw value.
+fn log_affinity(plan: &RoutePlan, session: Option<&SessionKey>) {
+    let Some(s) = session else { return };
+    let source = s.source;
+    let field = s.field.as_str();
+    let hash = session_hash(&s.value);
+    let session = &hash[..12];
+    let model = plan.model.as_str();
+    match &plan.affinity {
+        AffinityDecision::ColdRotation {
+            from,
+            to,
+            idle_secs,
+        } => tracing::info!(
+            model,
+            session_source = ?source,
+            session_field = field,
+            session,
+            from = %from,
+            to = %to,
+            idle_secs,
+            "session affinity: cold session rotates to the preferred account"
+        ),
+        AffinityDecision::Failover { from, reason } => tracing::info!(
+            model,
+            session_source = ?source,
+            session_field = field,
+            session,
+            from = %from,
+            reason = %reason,
+            "session affinity: sticky target cannot serve; failing over"
+        ),
+        AffinityDecision::WaitThenUse { target, wait_ms } => tracing::debug!(
+            model,
+            session_source = ?source,
+            session_field = field,
+            session,
+            target = %target,
+            wait_ms,
+            "session affinity: waiting out a short lock to keep the prompt cache"
+        ),
+        AffinityDecision::None | AffinityDecision::NewBinding | AffinityDecision::Hit { .. } => {}
+    }
+}
+
 /// Run the full failover loop for one request.
 pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let guard = state.inflight.enter();
@@ -1856,6 +1941,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
             );
         }
     };
+    log_affinity(&plan, ctx.session.as_ref());
     if let Some(msg) = state.plan_subscription_refusal(&plan) {
         return error_response(client, StatusCode::FORBIDDEN, "permission_error", &msg);
     }

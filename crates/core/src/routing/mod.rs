@@ -6,12 +6,18 @@ mod router;
 mod session;
 
 pub use hints::{HintBoard, RoutingHint, RoutingHintKind};
-pub use lock::{LockKind, QuotaLock, QuotaLockTable};
+pub use lock::{
+    LockKind, QuotaLock, QuotaLockTable, TRANSIENT_ESCALATED_LOCK_SECS,
+    TRANSIENT_ESCALATION_THRESHOLD, TRANSIENT_STREAK_WINDOW_SECS,
+};
 pub use router::{
     AffinityDecision, Candidate, ModelPoolRouter, PlannedTier, PlannedTierKind, RouteError,
     RoutePlan, SessionGuard, account_key, api_key,
 };
-pub use session::{AffinityTable, SessionKey, SessionKeySource, extract_session_key};
+pub use session::{
+    AffinityChange, AffinityTable, BindingInfo, SESSION_BODY_FIELDS, SESSION_HEADERS, SessionKey,
+    SessionKeySource, extract_session_key, session_hash,
+};
 
 use serde::{Deserialize, Serialize};
 

@@ -375,7 +375,9 @@ function TestRoute({ model, accounts, providers }: { model: string; accounts: Ac
                     ? `Sticks to ${name(aff.target)}`
                     : aff.decision === "wait_then_use"
                       ? `Waits ${Math.round(aff.wait_ms / 100) / 10}s for ${name(aff.target)} to keep its cache`
-                      : `Moved off ${name(aff.from)}: ${aff.reason}`}
+                      : aff.decision === "cold_rotation"
+                        ? `Moves from ${name(aff.from)} to ${name(aff.to)} (cache gone cold)`
+                        : `Moved off ${name(aff.from)}: ${aff.reason}`}
             </dd>
             {report.skipped.length > 0 ? (
               <>

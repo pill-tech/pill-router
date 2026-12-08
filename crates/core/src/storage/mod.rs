@@ -119,7 +119,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
         assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
-        assert!(db.schema_version().unwrap() >= 2);
+        assert!(db.schema_version().unwrap() >= 3);
         let db_path = dir.path().join("private").join(DB_FILE);
         assert_eq!(db.path(), Some(db_path.as_path()));
         #[cfg(unix)]
@@ -151,6 +151,7 @@ mod tests {
             "portal_auth",
             "reset_policies",
             "error_events",
+            "session_affinity",
         ] {
             assert!(tables.iter().any(|x| x == t), "missing table {t}");
         }

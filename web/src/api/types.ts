@@ -283,6 +283,7 @@ export type AffinityDecision =
   | { decision: "hit"; target: string }
   | { decision: "wait_then_use"; target: string; wait_ms: number }
   | { decision: "failover"; from: string; reason: string }
+  | { decision: "cold_rotation"; from: string; to: string; idle_secs: number }
 
 export interface PlannedTier {
   tier_index: number | null

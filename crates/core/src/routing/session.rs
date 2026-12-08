@@ -4,7 +4,8 @@ use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 /// Where a session key came from (highest priority first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -24,11 +25,15 @@ pub struct SessionKey {
 }
 
 /// Session headers checked in priority order.
-pub const SESSION_HEADERS: [&str; 4] = [
+pub const SESSION_HEADERS: [&str; 8] = [
     "x-session-id",
     "x-opencode-session",
     "x-claude-code-session-id",
+    "x-pill-thread-id",
+    "x-thread-id",
+    "x-anthropic-session-id",
     "x-session-affinity",
+    "session-id",
 ];
 
 /// Body fields checked in priority order (`metadata.user_id` is a nested path).
@@ -40,6 +45,9 @@ pub const SESSION_BODY_FIELDS: [&str; 4] = [
 ];
 
 /// Extract the strongest available session signal.
+///
+/// Only per-conversation signals are used: a shared API key or bearer token is
+/// never a session key (it would pin unrelated threads to one account).
 pub fn extract_session_key<H>(
     acp_session_id: Option<&str>,
     header: H,
@@ -80,10 +88,17 @@ where
         if !found {
             continue;
         }
-        let v = match cur {
-            Value::String(s) if !s.trim().is_empty() => s.clone(),
-            Value::Number(n) => n.to_string(),
-            _ => continue,
+        let v = if path == "metadata.user_id" {
+            match normalize_user_id(cur) {
+                Some(v) => v,
+                None => continue,
+            }
+        } else {
+            match cur {
+                Value::String(s) if !s.trim().is_empty() => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            }
         };
         return Some(SessionKey {
             value: v,
@@ -94,16 +109,107 @@ where
     None
 }
 
-#[derive(Debug, Clone)]
-struct Binding {
-    target: String,
-    last_used: DateTime<Utc>,
+/// The stable per-conversation part of a `metadata.user_id`.
+///
+/// Claude Code sends either a JSON object (`{"device_id", "account_uuid",
+/// "session_id"}`), the same object serialized as a string, or the legacy
+/// `user_<hash>_account_<uuid>_session_<uuid>` string. Only the session id is
+/// kept, so the key stays stable when the account part appears or changes
+/// mid-conversation. Anything else falls back to the trimmed raw value.
+fn normalize_user_id(v: &Value) -> Option<String> {
+    fn from_object(o: &serde_json::Map<String, Value>) -> Option<String> {
+        ["session_id", "conversation_id"].iter().find_map(|k| {
+            o.get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    }
+    match v {
+        Value::Object(o) => from_object(o),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if s.starts_with('{') {
+                if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(s) {
+                    if let Some(id) = from_object(&o) {
+                        return Some(id);
+                    }
+                }
+            }
+            if let Some((_, suffix)) = s.rsplit_once("_session_") {
+                let suffix = suffix.trim();
+                if !suffix.is_empty() {
+                    return Some(suffix.to_string());
+                }
+            }
+            Some(s.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// SHA-256 hex of a raw session value. Bindings are only ever stored (in
+/// memory and on disk) under this hash, never under the raw value.
+pub fn session_hash(session: &str) -> String {
+    hex::encode(Sha256::digest(session.as_bytes()))
+}
+
+/// A live binding: where the session is pinned and when it was last used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingInfo {
+    pub target: String,
+    pub last_used: DateTime<Utc>,
+}
+
+/// A binding change to mirror into persistent storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AffinityChange {
+    Upsert {
+        model: String,
+        session_hash: String,
+        target: String,
+        last_used: DateTime<Utc>,
+    },
+    Remove {
+        model: String,
+        session_hash: String,
+    },
+}
+
+type BindingKey = (String, String);
+
+#[derive(Debug, Default)]
+struct Inner {
+    map: HashMap<BindingKey, BindingInfo>,
+    /// Keys changed since the last [`AffinityTable::take_changes`] (only
+    /// tracked once persistence is enabled).
+    dirty: HashSet<BindingKey>,
+    persist: bool,
+}
+
+impl Inner {
+    fn mark(&mut self, key: &BindingKey) {
+        if self.persist {
+            self.dirty.insert(key.clone());
+        }
+    }
 }
 
 /// Sticky `(model, session) -> target` bindings with idle expiry.
+///
+/// Sessions are keyed by [`session_hash`]; raw session values are never kept.
 #[derive(Debug, Default)]
 pub struct AffinityTable {
-    map: Mutex<HashMap<(String, String), Binding>>,
+    inner: Mutex<Inner>,
+}
+
+fn key(model: &str, session: &str) -> BindingKey {
+    (model.to_string(), session_hash(session))
 }
 
 impl AffinityTable {
@@ -111,6 +217,7 @@ impl AffinityTable {
         Self::default()
     }
 
+    /// The bound target, dropping the binding when it has been idle past `ttl`.
     pub fn get(
         &self,
         model: &str,
@@ -118,16 +225,7 @@ impl AffinityTable {
         now: DateTime<Utc>,
         ttl: Duration,
     ) -> Option<String> {
-        let mut g = self.map.lock();
-        let key = (model.to_string(), session.to_string());
-        match g.get(&key) {
-            Some(b) if now - b.last_used <= ttl => Some(b.target.clone()),
-            Some(_) => {
-                g.remove(&key);
-                None
-            }
-            None => None,
-        }
+        self.get_binding(model, session, now, ttl).map(|b| b.target)
     }
 
     /// Like [`AffinityTable::get`] but never mutates (expired bindings stay
@@ -139,41 +237,160 @@ impl AffinityTable {
         now: DateTime<Utc>,
         ttl: Duration,
     ) -> Option<String> {
-        let g = self.map.lock();
-        g.get(&(model.to_string(), session.to_string()))
+        self.peek_binding(model, session, now, ttl)
+            .map(|b| b.target)
+    }
+
+    /// The binding with its last use, dropping it when idle past `ttl`.
+    pub fn get_binding(
+        &self,
+        model: &str,
+        session: &str,
+        now: DateTime<Utc>,
+        ttl: Duration,
+    ) -> Option<BindingInfo> {
+        let mut g = self.inner.lock();
+        let k = key(model, session);
+        match g.map.get(&k) {
+            Some(b) if now - b.last_used <= ttl => Some(b.clone()),
+            Some(_) => {
+                g.map.remove(&k);
+                g.mark(&k);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Side-effect-free [`AffinityTable::get_binding`].
+    pub fn peek_binding(
+        &self,
+        model: &str,
+        session: &str,
+        now: DateTime<Utc>,
+        ttl: Duration,
+    ) -> Option<BindingInfo> {
+        self.inner
+            .lock()
+            .map
+            .get(&key(model, session))
             .filter(|b| now - b.last_used <= ttl)
-            .map(|b| b.target.clone())
+            .cloned()
+    }
+
+    /// Slide `last_used` forward without changing the target. Returns `false`
+    /// when there is no binding. Never moves `last_used` backwards.
+    pub fn touch(&self, model: &str, session: &str, now: DateTime<Utc>) -> bool {
+        let mut g = self.inner.lock();
+        let k = key(model, session);
+        match g.map.get_mut(&k) {
+            Some(b) => {
+                if now > b.last_used {
+                    b.last_used = now;
+                    g.mark(&k);
+                }
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn bind(&self, model: &str, session: &str, target: &str, now: DateTime<Utc>) {
-        self.map.lock().insert(
-            (model.to_string(), session.to_string()),
-            Binding {
+        let mut g = self.inner.lock();
+        let k = key(model, session);
+        g.map.insert(
+            k.clone(),
+            BindingInfo {
                 target: target.to_string(),
                 last_used: now,
             },
         );
+        g.mark(&k);
     }
 
     pub fn unbind(&self, model: &str, session: &str) {
-        self.map
-            .lock()
-            .remove(&(model.to_string(), session.to_string()));
+        let mut g = self.inner.lock();
+        let k = key(model, session);
+        if g.map.remove(&k).is_some() {
+            g.mark(&k);
+        }
     }
 
+    /// Re-install a persisted binding (already hashed) after a restart. Never
+    /// replaces a binding that is newer, and is not reported as a change.
+    pub fn restore(&self, model: &str, session_hash: &str, target: &str, last_used: DateTime<Utc>) {
+        let mut g = self.inner.lock();
+        let k = (model.to_string(), session_hash.to_string());
+        let newer = g.map.get(&k).is_some_and(|b| b.last_used >= last_used);
+        if !newer {
+            g.map.insert(
+                k,
+                BindingInfo {
+                    target: target.to_string(),
+                    last_used,
+                },
+            );
+        }
+    }
+
+    /// Start recording changes for [`AffinityTable::take_changes`].
+    pub fn enable_persistence(&self) {
+        self.inner.lock().persist = true;
+    }
+
+    /// Drain the changes since the last call, coalesced per binding.
+    pub fn take_changes(&self) -> Vec<AffinityChange> {
+        let mut g = self.inner.lock();
+        let dirty = std::mem::take(&mut g.dirty);
+        let mut out: Vec<AffinityChange> = dirty
+            .into_iter()
+            .map(
+                |(model, session_hash)| match g.map.get(&(model.clone(), session_hash.clone())) {
+                    Some(b) => AffinityChange::Upsert {
+                        model,
+                        session_hash,
+                        target: b.target.clone(),
+                        last_used: b.last_used,
+                    },
+                    None => AffinityChange::Remove {
+                        model,
+                        session_hash,
+                    },
+                },
+            )
+            .collect();
+        out.sort_by(|a, b| change_key(a).cmp(&change_key(b)));
+        out
+    }
+
+    /// Drop bindings idle past `ttl`. Storage is pruned separately by age.
     pub fn prune(&self, now: DateTime<Utc>, ttl: Duration) -> usize {
-        let mut g = self.map.lock();
-        let before = g.len();
-        g.retain(|_, b| now - b.last_used <= ttl);
-        before - g.len()
+        let mut g = self.inner.lock();
+        let before = g.map.len();
+        g.map.retain(|_, b| now - b.last_used <= ttl);
+        before - g.map.len()
     }
 
     pub fn len(&self) -> usize {
-        self.map.lock().len()
+        self.inner.lock().map.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+fn change_key(c: &AffinityChange) -> (&str, &str) {
+    match c {
+        AffinityChange::Upsert {
+            model,
+            session_hash,
+            ..
+        }
+        | AffinityChange::Remove {
+            model,
+            session_hash,
+        } => (model, session_hash),
     }
 }
 
@@ -233,5 +450,164 @@ mod tests {
                 .is_none()
         );
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn new_headers_follow_existing_priority() {
+        let all = |n: &str| Some(format!("v-{n}"));
+        let k = extract_session_key(None, all, None).unwrap();
+        assert_eq!(k.field, "x-session-id");
+        for (i, name) in SESSION_HEADERS.iter().enumerate() {
+            let only_from = |n: &str| SESSION_HEADERS[i..].contains(&n).then(|| format!("v-{n}"));
+            let k = extract_session_key(None, only_from, None).unwrap();
+            assert_eq!(k.field, *name);
+            assert_eq!(k.value, format!("v-{name}"));
+            assert_eq!(k.source, SessionKeySource::Header);
+        }
+        let thread = |n: &str| (n == "x-pill-thread-id").then(|| " thr-1 ".to_string());
+        assert_eq!(
+            extract_session_key(None, thread, None).unwrap().value,
+            "thr-1"
+        );
+        // A bare `authorization` / `x-api-key` header is never a session key.
+        let creds = |n: &str| {
+            matches!(n, "authorization" | "x-api-key").then(|| "Bearer sk-shared".to_string())
+        };
+        assert!(extract_session_key(None, creds, Some(&json!({}))).is_none());
+    }
+
+    #[test]
+    fn claude_code_user_id_formats_normalize_to_the_session_id() {
+        let sid = "0b7e2f0c-6a1d-4c55-9f3e-2b1c0d9e8f71";
+        let legacy_a = format!("user_abc123_account__session_{sid}");
+        let legacy_b =
+            format!("user_abc123_account_1f2e3d4c-0000-4000-8000-000000000001_session_{sid}");
+        let json_str_a =
+            json!({"device_id": "dev-1", "account_uuid": "", "session_id": sid}).to_string();
+        let json_str_b =
+            json!({"device_id": "dev-1", "account_uuid": "acct-uuid-2", "session_id": sid})
+                .to_string();
+        for user_id in [
+            json!(legacy_a),
+            json!(legacy_b),
+            json!(json_str_a),
+            json!(json_str_b),
+            json!({"device_id": "dev-1", "account_uuid": "acct-uuid-3", "session_id": sid}),
+            json!({"conversation_id": sid}),
+        ] {
+            let body = json!({"metadata": {"user_id": user_id}});
+            let k = extract_session_key(None, |_| None, Some(&body)).unwrap();
+            assert_eq!(k.value, sid, "user_id {user_id}");
+            assert_eq!(k.field, "metadata.user_id");
+            assert_eq!(k.source, SessionKeySource::Body);
+        }
+        // Without a session part the trimmed raw value is used.
+        let body = json!({"metadata": {"user_id": "  user_abc_account_xyz "}});
+        assert_eq!(
+            extract_session_key(None, |_| None, Some(&body))
+                .unwrap()
+                .value,
+            "user_abc_account_xyz"
+        );
+        // A JSON string without `session_id` falls back to the raw string.
+        let raw = json!({"device_id": "d"}).to_string();
+        let body = json!({"metadata": {"user_id": raw.clone()}});
+        assert_eq!(
+            extract_session_key(None, |_| None, Some(&body))
+                .unwrap()
+                .value,
+            raw
+        );
+        // Empty or unusable values are skipped.
+        for bad in [
+            json!(""),
+            json!("   "),
+            json!({}),
+            json!({"session_id": ""}),
+            json!(null),
+            json!(["x"]),
+        ] {
+            let body = json!({"metadata": {"user_id": bad}});
+            assert!(extract_session_key(None, |_| None, Some(&body)).is_none());
+        }
+        // A trailing `_session_` with nothing after it keeps the raw value.
+        let body = json!({"metadata": {"user_id": "user_x_session_"}});
+        assert_eq!(
+            extract_session_key(None, |_| None, Some(&body))
+                .unwrap()
+                .value,
+            "user_x_session_"
+        );
+    }
+
+    #[test]
+    fn bindings_are_keyed_by_hash_and_slide_on_touch() {
+        let t = AffinityTable::new();
+        let now = Utc::now();
+        let ttl = Duration::seconds(60);
+        t.bind("m", "raw-session", "acct:a", now);
+        assert!(!format!("{t:?}").contains("raw-session"));
+        assert_eq!(session_hash("raw-session").len(), 64);
+        assert!(t.touch("m", "raw-session", now + Duration::seconds(50)));
+        // Without the touch this would have expired at +70s.
+        let b = t
+            .get_binding("m", "raw-session", now + Duration::seconds(70), ttl)
+            .unwrap();
+        assert_eq!(b.target, "acct:a");
+        assert_eq!(b.last_used, now + Duration::seconds(50));
+        // touch never moves backwards and never creates a binding
+        assert!(t.touch("m", "raw-session", now));
+        assert_eq!(
+            t.peek_binding("m", "raw-session", now + Duration::seconds(50), ttl)
+                .unwrap()
+                .last_used,
+            now + Duration::seconds(50)
+        );
+        assert!(!t.touch("m", "other", now));
+        assert_eq!(t.len(), 1);
+        // peek never drops an expired binding; get does
+        let late = now + Duration::seconds(500);
+        assert!(t.peek_binding("m", "raw-session", late, ttl).is_none());
+        assert_eq!(t.len(), 1);
+        assert!(t.get_binding("m", "raw-session", late, ttl).is_none());
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn changes_are_tracked_only_when_persisting_and_restore_is_silent() {
+        let t = AffinityTable::new();
+        let now = Utc::now();
+        t.bind("m", "s1", "acct:a", now);
+        assert!(t.take_changes().is_empty());
+        t.enable_persistence();
+        t.bind("m", "s1", "acct:b", now);
+        t.touch("m", "s1", now + Duration::seconds(1));
+        t.bind("m", "s2", "acct:a", now);
+        t.unbind("m", "s2");
+        let changes = t.take_changes();
+        assert_eq!(changes.len(), 2);
+        assert!(changes.contains(&AffinityChange::Upsert {
+            model: "m".into(),
+            session_hash: session_hash("s1"),
+            target: "acct:b".into(),
+            last_used: now + Duration::seconds(1),
+        }));
+        assert!(changes.contains(&AffinityChange::Remove {
+            model: "m".into(),
+            session_hash: session_hash("s2"),
+        }));
+        assert!(t.take_changes().is_empty());
+        // restore installs by hash, keeps newer bindings and reports nothing
+        t.restore("m", &session_hash("s3"), "acct:c", now);
+        t.restore(
+            "m",
+            &session_hash("s1"),
+            "acct:z",
+            now - Duration::seconds(5),
+        );
+        assert!(t.take_changes().is_empty());
+        let ttl = Duration::hours(1);
+        assert_eq!(t.peek("m", "s3", now, ttl).as_deref(), Some("acct:c"));
+        assert_eq!(t.peek("m", "s1", now, ttl).as_deref(), Some("acct:b"));
     }
 }
