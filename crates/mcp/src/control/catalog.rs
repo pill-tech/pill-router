@@ -259,8 +259,9 @@ impl ControlPlane {
         let mut models = Vec::with_capacity(cfg.models.len());
         for m in &cfg.models {
             // Same dry run as `/v1/models` and `route_test`, so per-model
-            // breakers and spend caps count here too.
-            let report = pill_router_proxy::route_test(&self.proxy, &m.model, None).await;
+            // breakers and spend caps count here too; the summary skips the
+            // per-provider health snapshot this listing never reads.
+            let report = pill_router_proxy::route_test_summary(&self.proxy, &cfg, &m.model);
             let health = if report.ok {
                 json!({"available": true, "targets": report.chain.len(), "first": report.selected})
             } else {

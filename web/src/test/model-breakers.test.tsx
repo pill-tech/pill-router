@@ -1,9 +1,9 @@
-import { render, screen, waitFor } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type { ApiProvider, ModelBreakerHealth, ModelRoute, ProviderHealth, RouteTestReport } from "../api/types"
 import { modelBreakerOpen } from "../lib/breakers"
-import { Accounts, breakerLabel } from "../views/Accounts"
+import { Accounts, ProviderRow, breakerLabel } from "../views/Accounts"
 import { isProviderUp } from "../views/Overview"
 import { Routes } from "../views/Routes"
 import { stubFetchWithDemo } from "./fetch-demo"
@@ -57,16 +57,16 @@ const mb = (model: string, breaker: ModelBreakerHealth["breaker"], probe_in_flig
 describe("provider breaker label", () => {
   test("counts open models and names them in the tooltip", () => {
     const one = breakerLabel(provider(health({ breaker: "open", model_breakers: [mb("model-a", "open")] })))
-    expect(one).toEqual({ text: "1 model open", crit: true, title: "model-a" })
+    expect(one).toEqual({ text: "1 model open", crit: true, title: "model-a", models: ["model-a"] })
     const two = breakerLabel(
       provider(health({ breaker: "open", model_breakers: [mb("model-a", "open"), mb("model-b", "open"), mb("model-c", "half_open")] })),
     )
-    expect(two).toEqual({ text: "2 models open", crit: true, title: "model-a, model-b" })
+    expect(two).toEqual({ text: "2 models open", crit: true, title: "model-a, model-b", models: ["model-a", "model-b"] })
   })
 
   test("probing models are not critical", () => {
     const b = breakerLabel(provider(health({ breaker: "half_open", model_breakers: [mb("model-a", "half_open", true)] })))
-    expect(b).toEqual({ text: "1 model probing", crit: false, title: "model-a" })
+    expect(b).toEqual({ text: "1 model probing", crit: false, title: "model-a", models: ["model-a"] })
   })
 
   test("a provider-wide reason wins over model breakers", () => {
@@ -190,5 +190,52 @@ describe("rendered breaker state", () => {
     const sibling = await azureRow()
     expect(sibling).not.toHaveClass("off")
     expect(sibling.textContent).not.toContain("Breaker open")
+  })
+})
+
+describe("degraded model names on the provider row", () => {
+  const row = (p: ApiProvider) => render(<ProviderRow p={p} onEdit={() => {}} />).container
+
+  test("a single broken model is named on screen, not only in the tooltip", () => {
+    const c = row(provider(health({ breaker: "open", model_breakers: [mb("model-a", "open")] })))
+    const names = c.querySelector(".mb-models .mono")
+    expect(names).not.toBeNull()
+    expect(names).toHaveTextContent(/^model-a$/)
+    expect(names).toHaveAttribute("translate", "no")
+    expect(screen.queryByRole("button", { expanded: false })).toBeNull()
+  })
+
+  test("three or more show two names and a toggle for the rest", () => {
+    const c = row(
+      provider(
+        health({
+          breaker: "half_open",
+          model_breakers: [mb("model-a", "half_open", true), mb("model-b", "half_open"), mb("model-c", "half_open")],
+        }),
+      ),
+    )
+    const names = () => c.querySelector(".mb-models .mono")!.textContent
+    expect(screen.getByText("3 models probing")).toHaveAttribute("title", "model-a, model-b, model-c")
+    expect(names()).toBe("model-a, model-b")
+    const toggle = screen.getByRole("button", { name: "+1 more" })
+    expect(toggle).toHaveAttribute("type", "button")
+    expect(toggle).toHaveAttribute("aria-expanded", "false")
+
+    fireEvent.click(toggle)
+    expect(names()).toBe("model-a, model-b, model-c")
+    expect(toggle).toHaveAttribute("aria-expanded", "true")
+    expect(toggle).toHaveTextContent("Show less")
+
+    fireEvent.click(toggle)
+    expect(names()).toBe("model-a, model-b")
+    expect(toggle).toHaveAttribute("aria-expanded", "false")
+    expect(toggle).toHaveTextContent("+1 more")
+  })
+
+  test("a healthy provider has no degraded-model line", () => {
+    const c = row(provider(health()))
+    expect(screen.getByText("Healthy")).toBeInTheDocument()
+    expect(c.querySelector(".mb-models")).toBeNull()
+    expect(c.querySelector(".c3")!.children).toHaveLength(1)
   })
 })

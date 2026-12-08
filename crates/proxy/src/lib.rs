@@ -51,6 +51,6 @@ pub use pool::{
     Admission, ApiProviderPool, BreakerState, ModelBreakerHealth, ProviderHealth, SkipReason,
 };
 pub use prefetch::{ImageFetcher, PrefetchError};
-pub use report::{RouteTestReport, models_list, route_test};
+pub use report::{RouteTestReport, models_list, route_test, route_test_summary};
 pub use sniff::{BodyKind, sniff_body};
 pub use state::{InFlight, ProxyDeps, ProxyState};

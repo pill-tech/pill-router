@@ -1622,7 +1622,49 @@ textarea.input {
   grid-template-columns: minmax(0, 1fr) 128px 132px auto;
 }
 .prov {
-  grid-template-columns: minmax(0, 1fr) 150px 120px auto;
+  grid-template-columns: minmax(0, 1fr) 150px minmax(120px, 200px) auto;
+}
+/* Breaker tag with the degraded model names under it. */
+.prov .c3 {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+.mb-models {
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--mu);
+  overflow-wrap: break-word;
+}
+.mb-models .mono {
+  font-size: 12px;
+}
+.mb-more {
+  position: relative;
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  font: 500 12px/1.4 var(--sans);
+  color: var(--tx);
+  text-decoration: underline;
+  text-decoration-color: var(--edge-strong);
+  text-underline-offset: 2px;
+  white-space: nowrap;
+}
+.mb-more:hover {
+  text-decoration-color: currentColor;
+}
+@media (pointer: coarse) {
+  .mb-more::after {
+    content: "";
+    position: absolute;
+    inset: -14px -8px;
+  }
 }
 .mode {
   display: flex;
@@ -2053,6 +2095,9 @@ pre.snippet {
   .acct .t,
   .prov .t {
     grid-column: 1 / -1;
+  }
+  .mb-models {
+    overflow-wrap: anywhere;
   }
   .acct .acts,
   .prov .acts {

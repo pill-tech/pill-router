@@ -437,12 +437,19 @@ async fn key_rotation_and_auth_failover_to_next_key() {
     assert!(!dump.contains("sk-working-key-0002") && !dump.contains("sk-revoked"));
 }
 
+/// Provider `p` with routes for `model-a` and `model-b` (besides the default
+/// model), so `status()` never forgets their breakers as unrouted.
 fn two_model_cfg() -> String {
-    providers_cfg(
+    let tier = "[[models.tiers]]\ntarget = { kind = \"api_provider_pool\", providers = [\"p\"] }";
+    let mut s = providers_cfg(
         &[("p", "http://127.0.0.1:9")],
         "[api_providers.breaker]\nfailure_threshold = 1\ncooldown_secs = 10",
-        "[[models.tiers]]\ntarget = { kind = \"api_provider_pool\", providers = [\"p\"] }",
-    )
+        tier,
+    );
+    for m in ["model-a", "model-b"] {
+        s.push_str(&format!("[[models]]\nmodel = \"{m}\"\n{tier}\n"));
+    }
+    s
 }
 
 #[tokio::test]

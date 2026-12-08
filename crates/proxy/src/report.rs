@@ -1,5 +1,6 @@
 //! `/v1/models` listing and `route_test` dry-run reports.
 
+use pill_router_core::RouterConfig;
 use pill_router_core::routing::{
     AffinityDecision, PlannedTierKind, RoutePlan, RoutingStrategy, SessionKey, SessionKeySource,
 };
@@ -39,18 +40,42 @@ pub struct RouteTestReport {
 
 /// Plan `model` (optionally for `session`) without sending anything.
 ///
-/// Pure dry run: uses read-only planning, so it never binds or unbinds session
+/// Dry run: uses read-only planning, so it never binds or unbinds session
 /// affinity, never advances weighted round-robin cursors and never reserves a
-/// half-open breaker probe.
+/// half-open breaker probe. Building the `providers` health snapshot calls
+/// `pool.status`, which lazily forgets idle breaker entries of upstream models
+/// no route sends to their provider any more; that never changes a routed
+/// model's availability.
 pub async fn route_test(state: &ProxyState, model: &str, session: Option<&str>) -> RouteTestReport {
     let cfg = state.config.current();
+    route_test_with_cfg(state, &cfg, model, session, true)
+}
+
+/// [`route_test`] against the `cfg` snapshot with no session and an empty
+/// `providers` list, for callers that only read availability (model listings):
+/// it skips the `pool.status` health snapshot, so it touches no breaker entry.
+pub fn route_test_summary(state: &ProxyState, cfg: &RouterConfig, model: &str) -> RouteTestReport {
+    route_test_with_cfg(state, cfg, model, None, false)
+}
+
+fn route_test_with_cfg(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    model: &str,
+    session: Option<&str>,
+    include_providers: bool,
+) -> RouteTestReport {
     let key = session.map(|s| SessionKey {
         value: s.to_string(),
         source: SessionKeySource::Header,
         field: "x-session-id".into(),
     });
-    let providers = state.pool.status(&cfg);
-    match state.router.plan_readonly(&cfg, model, key.as_ref()) {
+    let providers = if include_providers {
+        state.pool.status(cfg)
+    } else {
+        Vec::new()
+    };
+    match state.router.plan_readonly(cfg, model, key.as_ref()) {
         Err(e) => RouteTestReport {
             model: model.to_string(),
             session: session.map(str::to_string),
@@ -78,7 +103,7 @@ pub async fn route_test(state: &ProxyState, model: &str, session: Option<&str>) 
                         chain.extend(candidates.iter().map(|c| c.key()));
                     }
                     PlannedTierKind::Api { providers: ids } => {
-                        let ordered = state.pool.order_readonly(ids, t.strategy, &cfg);
+                        let ordered = state.pool.order_readonly(ids, t.strategy, cfg);
                         let mut order = Vec::new();
                         let mut pool_skipped = Vec::new();
                         for id in ordered {
@@ -126,7 +151,7 @@ pub async fn models_list(state: &ProxyState) -> Value {
     let cfg = state.config.current();
     let mut data = Vec::new();
     for m in &cfg.models {
-        let report = route_test(state, &m.model, None).await;
+        let report = route_test_summary(state, &cfg, &m.model);
         data.push(json!({
             "id": m.model,
             "object": "model",

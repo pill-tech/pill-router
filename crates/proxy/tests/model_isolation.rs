@@ -340,6 +340,100 @@ async fn breakers_of_models_no_route_sends_to_the_provider_are_forgotten() {
     assert!(body.contains("from model-z"), "{body}");
 }
 
+/// Leaves `model-a` unrouted on `shared`: drops the `model-a` route and
+/// re-points the `route-a2` alias at `model-z`.
+fn unroute_model_a(h: &Harness) -> Arc<pill_router_core::RouterConfig> {
+    h.state
+        .config
+        .update(|c| {
+            c.models.retain(|m| m.model != "model-a");
+            let p = c
+                .api_providers
+                .iter_mut()
+                .find(|p| p.id == "shared")
+                .unwrap();
+            p.model_aliases
+                .insert("route-a2".to_string(), "model-z".to_string());
+            Ok(())
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_unrouted_breaker_is_kept_while_its_probe_is_out_then_forgotten() {
+    let up = Upstream::default();
+    let url = up.spawn().await;
+    let (h, clock) = harness(&config(&url, ""));
+    let cfg = h.state.config.current();
+    let p = cfg.api_provider("shared").unwrap();
+    h.state.pool.record_failure(p, "model-a");
+    h.state.pool.record_failure(p, "model-a");
+    clock.advance(Duration::seconds(31));
+    let probe = h.state.pool.check_available(p, "model-a").unwrap();
+    assert!(probe.is_probe());
+    assert_eq!(breaker_of(&h, "model-a"), BreakerState::HalfOpen);
+
+    // the route goes away while the probe is held: hidden, but kept
+    let cfg = unroute_model_a(&h);
+    let shared = h.state.pool.status(&cfg).remove(0);
+    assert!(shared.model_breakers.is_empty(), "{shared:?}");
+    assert_eq!(shared.breaker, BreakerState::Closed);
+    assert_eq!(breaker_of(&h, "model-a"), BreakerState::HalfOpen);
+
+    // the probe's admission drops: the next status forgets the entry
+    drop(probe);
+    assert_eq!(breaker_of(&h, "model-a"), BreakerState::HalfOpen);
+    let shared = h.state.pool.status(&cfg).remove(0);
+    assert!(shared.model_breakers.is_empty(), "{shared:?}");
+    assert_eq!(breaker_of(&h, "model-a"), BreakerState::Closed);
+}
+
+#[tokio::test]
+async fn model_listings_never_prune_breakers_and_track_live_state() {
+    let up = Upstream::default();
+    let url = up.spawn().await;
+    let (h, _) = harness(&config(&url, ""));
+    let cfg = h.state.config.current();
+    let p = cfg.api_provider("shared").unwrap();
+    // an idle breaker of a model no route sends to `shared`
+    h.state.pool.record_failure(p, "model-y");
+    h.state.pool.record_failure(p, "model-y");
+    assert_eq!(breaker_of(&h, "model-y"), BreakerState::Open);
+    h.state.pool.record_failure(p, "model-a");
+    h.state.pool.record_failure(p, "model-a");
+
+    let (st, _, body) = h.get("/v1/models").await;
+    assert_eq!(st, 200);
+    let avail = models_health(&serde_json::from_slice(&body).unwrap());
+    assert!(!avail["model-a"]);
+    assert!(!avail["route-a2"]);
+    assert!(avail["model-b"]);
+    assert!(avail["route-c"]);
+    let summary = pill_router_proxy::route_test_summary(&h.state, &cfg, "model-a");
+    assert!(!summary.ok, "{summary:?}");
+    assert!(summary.providers.is_empty());
+    assert_eq!(
+        summary.api_tiers[0].pool_skipped,
+        vec![("shared".to_string(), "BREAKER_OPEN".to_string())]
+    );
+    // neither listing touched the unrouted entry
+    assert_eq!(breaker_of(&h, "model-y"), BreakerState::Open);
+
+    // the listing follows the live breaker: model-a recovers
+    h.state.pool.record_success("shared", "model-a", None);
+    let (_, _, body) = h.get("/v1/models").await;
+    let avail = models_health(&serde_json::from_slice(&body).unwrap());
+    assert!(avail["model-a"]);
+    assert!(avail["route-a2"]);
+    assert_eq!(breaker_of(&h, "model-y"), BreakerState::Open);
+
+    // a full route_test still builds the health snapshot, which prunes it
+    let full = pill_router_proxy::route_test(&h.state, "model-a", None).await;
+    assert!(full.ok, "{full:?}");
+    assert_eq!(full.providers.len(), 1);
+    assert_eq!(breaker_of(&h, "model-y"), BreakerState::Closed);
+}
+
 #[tokio::test]
 async fn a_slow_half_open_probe_never_blocks_a_sibling_model() {
     let up = Upstream::default();

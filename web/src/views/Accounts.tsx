@@ -782,7 +782,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
 
 const modelsWord = (n: number) => (n === 1 ? "1 model" : `${n} models`)
 
-export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; title?: string } {
+export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; title?: string; models?: string[] } {
   const h = p.health
   if (!p.enabled) return { text: "Disabled", crit: false }
   if (!h) return { text: "—", crit: false }
@@ -790,9 +790,9 @@ export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; tit
   const models = h.model_breakers ?? []
   if (models.length > 0) {
     const open = models.filter((b) => b.breaker === "open").map((b) => b.model)
-    if (open.length > 0) return { text: `${modelsWord(open.length)} open`, crit: true, title: open.join(", ") }
+    if (open.length > 0) return { text: `${modelsWord(open.length)} open`, crit: true, title: open.join(", "), models: open }
     const probing = models.filter((b) => b.breaker === "half_open").map((b) => b.model)
-    if (probing.length > 0) return { text: `${modelsWord(probing.length)} probing`, crit: false, title: probing.join(", ") }
+    if (probing.length > 0) return { text: `${modelsWord(probing.length)} probing`, crit: false, title: probing.join(", "), models: probing }
     return { text: "Healthy", crit: false }
   }
   if (h.breaker === "open") return { text: "Breaker open", crit: true }
@@ -800,7 +800,27 @@ export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; tit
   return { text: "Healthy", crit: false }
 }
 
-function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
+const SHOWN_MODELS = 2
+
+function DegradedModels({ models }: { models: string[] }) {
+  const [expanded, setExpanded] = useState(false)
+  const rest = models.length - SHOWN_MODELS
+  const shown = rest > 0 && !expanded ? models.slice(0, SHOWN_MODELS) : models
+  return (
+    <span className="mb-models">
+      <span className="mono" translate="no">
+        {shown.join(", ")}
+      </span>
+      {rest > 0 ? (
+        <Button type="button" className="mb-more" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+          {expanded ? "Show less" : `+${rest} more`}
+        </Button>
+      ) : null}
+    </span>
+  )
+}
+
+export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
   const b = breakerLabel(p)
   const h = p.health
   return (
@@ -819,6 +839,7 @@ function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) =
         <span className={b.crit ? "tag tag-crit" : "tag tag-mu"} title={b.title}>
           {b.text}
         </span>
+        {b.models && b.models.length > 0 ? <DegradedModels models={b.models} /> : null}
       </div>
       <div className="acts">
         <Button className="btn btn-sm" aria-label={`Edit ${p.name || p.id}`} onClick={() => onEdit(p)}>
