@@ -1115,20 +1115,20 @@ async fn feedback(
             let is_quota = outcome == "quota_exhausted" || is_banner;
             let parsed_reset = raw_reason
                 .as_deref()
-                .and_then(|r| pill_router_acp::protocol::parse_harness_quota_reset(r, now));
+                .and_then(|r| pill_router_acp::protocol::parse_harness_quota_reset(r, now))
+                .filter(|r| *r > now);
             let max_secs = if is_quota {
                 MAX_QUOTA_RESET_SECS
             } else {
                 MAX_RATE_LIMIT_SECS
             };
-            let (secs, known_reset) = match (req.retry_after_secs, parsed_reset) {
-                (Some(v), _) => (v.clamp(1, max_secs), true),
-                (None, Some(reset)) => (
-                    ((reset - now).num_seconds().max(1) as u64).clamp(1, max_secs),
-                    true,
-                ),
-                (None, None) if is_quota => (DEFAULT_QUOTA_EXHAUSTED_SECS, false),
-                (None, None) => (DEFAULT_RATE_LIMIT_SECS, false),
+            let secs = match (req.retry_after_secs, parsed_reset) {
+                (Some(v), _) => v.clamp(1, max_secs),
+                (None, Some(reset)) => {
+                    ((reset - now).num_seconds().max(1) as u64).clamp(1, max_secs)
+                }
+                (None, None) if is_quota => DEFAULT_QUOTA_EXHAUSTED_SECS,
+                (None, None) => DEFAULT_RATE_LIMIT_SECS,
             };
             let lock_until = now + Duration::seconds(secs as i64);
             if is_quota {
@@ -1143,11 +1143,15 @@ async fn feedback(
                     .map(|r| r.model.clone())
                     .or(model.clone());
                 if let Some(m) = verdict_model {
+                    // Only the provider's own reset text dates the window; an
+                    // explicit retry hint sets the lock, never an earlier reset.
+                    let window_reset =
+                        parsed_reset.map(|r| r.min(now + Duration::seconds(max_secs as i64)));
                     s.pool.quotas().mark_model_exhausted(
                         &account_id,
                         &m,
                         now,
-                        known_reset.then_some(lock_until),
+                        window_reset,
                         Some(lock_until),
                     );
                 }

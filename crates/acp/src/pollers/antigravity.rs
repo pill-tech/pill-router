@@ -83,9 +83,10 @@ use crate::util::{first, num, parse_time};
 pub const NEAR_EXHAUSTED_USED_PCT: f64 = 99.0;
 
 fn used_of(w: &Value) -> Option<f64> {
-    let used = match num(first(w, &["used_percent", "used_pct", "utilization"])) {
+    let finite = |keys: &[&str]| num(first(w, keys)).filter(|v| v.is_finite());
+    let used = match finite(&["used_percent", "used_pct", "utilization"]) {
         Some(u) => u,
-        None => (1.0 - num(first(w, &["remaining_fraction", "remainingFraction"]))?) * 100.0,
+        None => (1.0 - finite(&["remaining_fraction", "remainingFraction"])?) * 100.0,
     }
     .clamp(0.0, 100.0);
     Some(if used >= NEAR_EXHAUSTED_USED_PCT {
@@ -2156,6 +2157,10 @@ mod tests {
         assert_eq!(used(json!({"utilization": 150})), 100.0);
         assert_eq!(used(json!({"remainingFraction": 1.5})), 0.0);
         assert_eq!(used_of(&json!({})), None);
+        for bad in ["NaN", "inf", "-inf"] {
+            assert_eq!(used_of(&json!({"used_percent": bad})), None, "{bad}");
+            assert_eq!(used_of(&json!({"remainingFraction": bad})), None, "{bad}");
+        }
     }
 
     #[test]

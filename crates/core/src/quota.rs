@@ -425,11 +425,13 @@ impl QuotaGraph {
     /// Mark the window serving `model` on `account_id` exhausted right away
     /// (e.g. on a hard quota rejection), ahead of the next poll.
     ///
-    /// A reset more than 6h out picks the weekly window, otherwise the 5h one,
-    /// falling back to the other window and then to any bucket the model draws
-    /// from. A missing `resets_at` keeps a future reset already on the bucket,
-    /// else uses `fallback_until`. Past timestamps are ignored. Accounts the
-    /// graph has not polled (or with no bucket for `model`) are left alone.
+    /// A reset (`resets_at`, else `fallback_until`) more than 6h out picks the
+    /// weekly window, otherwise the 5h one, falling back to the other window
+    /// and then to any bucket the model draws from. A future reset already on
+    /// the bucket is never moved earlier: `resets_at` may only extend it, and
+    /// without a future reset the bucket takes `resets_at`, else
+    /// `fallback_until`. Past timestamps are ignored. Accounts the graph has
+    /// not polled (or with no bucket for `model`) are left alone.
     pub fn mark_model_exhausted(
         &self,
         account_id: &str,
@@ -443,7 +445,9 @@ impl QuotaGraph {
         let mut g = self.inner.write();
         let q = g.get_mut(account_id)?;
         let keys = q.buckets_for(model);
-        let wants_weekly = resets_at.is_some_and(|r| r - now > Duration::hours(6));
+        let wants_weekly = resets_at
+            .or(fallback_until)
+            .is_some_and(|r| r - now > Duration::hours(6));
         let primary = |k: &BucketKey, weekly: bool| {
             if weekly {
                 matches!(k.kind, BucketKind::SevenDay | BucketKind::FamilySevenDay)
@@ -459,11 +463,12 @@ impl QuotaGraph {
             .clone();
         let b = q.bucket_mut(&chosen)?;
         b.used_pct = 100.0;
-        if resets_at.is_some() {
-            b.resets_at = resets_at;
-        } else if fallback_until.is_some() && !b.resets_at.is_some_and(|r| r > now) {
-            b.resets_at = fallback_until;
-        }
+        let existing_future = b.resets_at.filter(|r| *r > now);
+        b.resets_at = match (existing_future, resets_at) {
+            (Some(existing), Some(r)) => Some(existing.max(r)),
+            (Some(existing), None) => Some(existing),
+            (None, r) => r.or(fallback_until),
+        };
         q.updated_at = now;
         Some(chosen)
     }
@@ -827,5 +832,41 @@ mod tests {
         assert_eq!(b.used_pct, 100.0);
         assert_eq!(b.resets_at, None, "a past reset is never written");
         assert!(b.exhausted_at(now()));
+    }
+
+    #[test]
+    fn mark_model_exhausted_never_moves_a_future_reset_earlier() {
+        let own = now() + Duration::hours(2);
+        let g = ag_graph(&[(BucketKind::FamilyFiveHour, "gemini", 100.0, Some(own))]);
+        let sooner = now() + Duration::minutes(30);
+        g.mark_model_exhausted("ag", "gemini-4-neon", now(), Some(sooner), Some(sooner));
+        let b = bucket(&g, BucketKind::FamilyFiveHour, "gemini");
+        assert_eq!(b.resets_at, Some(own), "a shorter reset never wins");
+        assert!(b.exhausted_at(now() + Duration::hours(1)));
+
+        let later = now() + Duration::hours(3);
+        g.mark_model_exhausted("ag", "gemini-4-neon", now(), Some(later), None);
+        assert_eq!(
+            bucket(&g, BucketKind::FamilyFiveHour, "gemini").resets_at,
+            Some(later),
+            "a later reset extends it"
+        );
+    }
+
+    #[test]
+    fn mark_model_exhausted_long_fallback_picks_weekly() {
+        let g = full_ag_graph();
+        let fallback = now() + Duration::days(2);
+        assert_eq!(
+            g.mark_model_exhausted("ag", "gemini-4-neon", now(), None, Some(fallback)),
+            Some(BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"))
+        );
+        let week = bucket(&g, BucketKind::FamilySevenDay, "gemini");
+        assert_eq!(week.used_pct, 100.0);
+        assert_eq!(week.resets_at, Some(fallback));
+        assert_eq!(
+            bucket(&g, BucketKind::FamilyFiveHour, "gemini").used_pct,
+            40.0
+        );
     }
 }

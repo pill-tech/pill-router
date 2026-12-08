@@ -1465,12 +1465,58 @@ async fn long_reason_is_parsed_before_it_is_truncated() {
 async fn explicit_retry_after_beats_the_reset_in_the_reason() {
     let h = harness(&["ag-a"]).await;
     h.store_valid("ag-a");
-    h.feedback(json!({"account_id": "ag-a", "outcome": "rate_limited",
-        "retry_after_secs": 600, "reason": BANNER_3D}))
-        .await;
+    h.seed_gemini("ag-a", None);
+    h.feedback(
+        json!({"account_id": "ag-a", "outcome": "rate_limited", "model": MODEL,
+        "retry_after_secs": 600, "reason": BANNER_3D}),
+    )
+    .await;
     let (kind, left, _) = h.lock_of("ag-a");
     assert_eq!(kind, LockKind::Hard);
     assert!(near(left, 600), "{left}");
+    // The lock follows the hint; the window follows the banner's own reset.
+    let week = h.gemini("ag-a", BucketKind::FamilySevenDay);
+    assert_eq!(week.used_pct, 100.0);
+    let want = 3 * 86_400 + 59 * 60;
+    let reset_left = (week.resets_at.unwrap() - Utc::now()).num_seconds();
+    assert!(near(reset_left, want), "{reset_left}");
+    let five = h.gemini("ag-a", BucketKind::FamilyFiveHour);
+    assert_eq!(five.used_pct, 30.0);
+    assert_eq!(five.resets_at, None);
+}
+
+#[tokio::test]
+async fn short_retry_hint_never_reopens_a_window_spent_until_later() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let polled = Utc::now() + Duration::hours(2);
+    let mut q = AccountQuota::new("ag-a", AG, Utc::now());
+    q.buckets.push(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+        100.0,
+        Some(polled),
+    ));
+    q.buckets.push(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+        20.0,
+        None,
+    ));
+    h.s.pool.quotas().upsert(q);
+    let r = h
+        .feedback(
+            json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+            "retry_after_secs": 30}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (kind, left, _) = h.lock_of("ag-a");
+    assert_eq!(kind, LockKind::Hard);
+    assert!(near(left, 30), "{left}");
+    let five = h.gemini("ag-a", BucketKind::FamilyFiveHour);
+    assert_eq!(five.used_pct, 100.0);
+    assert_eq!(five.resets_at, Some(polled), "polled reset kept");
+    assert!(five.exhausted_at(Utc::now() + Duration::minutes(5)));
+    assert_eq!(h.gemini("ag-a", BucketKind::FamilySevenDay).used_pct, 20.0);
 }
 
 #[tokio::test]

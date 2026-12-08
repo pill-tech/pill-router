@@ -308,6 +308,72 @@ async fn antigravity_weekly_quota_banner_marks_the_weekly_window_spent() {
 }
 
 #[tokio::test]
+async fn other_harnesses_hard_limits_leave_the_quota_graph_alone() {
+    let e = env("strict_priority");
+    let reset = e.pool.now() + chrono::Duration::hours(2);
+    let mut q = AccountQuota::new("a1", SubscriptionProvider::ClaudeCode, e.pool.now());
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        30.0,
+        Some(reset),
+    ));
+    e.pool.quotas().upsert(q);
+    e.set_mode("a1", "quota");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "work").await.unwrap();
+    c.drain();
+    let lock = e
+        .pool
+        .locks()
+        .get("acct:a1", e.pool.now())
+        .expect("a1 locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+    let five = e
+        .pool
+        .quotas()
+        .get("a1")
+        .unwrap()
+        .bucket(&BucketKey::new(BucketKind::FiveHour))
+        .cloned()
+        .unwrap();
+    assert_eq!(five.used_pct, 30.0, "polled usage untouched");
+    assert_eq!(five.resets_at, Some(reset));
+}
+
+#[tokio::test]
+async fn past_reset_on_a_hard_limit_locks_for_the_default_hour() {
+    let e = ag_env();
+    seed_ag_quota(&e, "a1");
+    set_ag_mode(&e, "a1", "quota");
+    std::fs::write(
+        e.home(AG, "a1").join("mock-quota-resets-at"),
+        "2020-01-01T00:00:00Z",
+    )
+    .unwrap();
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "hello").await.unwrap();
+    c.drain();
+
+    let now = e.pool.now();
+    let expected = now + chrono::Duration::hours(1);
+    let lock = e.pool.locks().get("acct:a1", now).expect("an active lock");
+    assert_eq!(lock.kind, LockKind::Hard);
+    assert!(
+        (lock.until - expected).num_seconds().abs() < 120,
+        "{}",
+        lock.until
+    );
+    // The quota mark agrees with the lock.
+    let five = ag_bucket(&e, "a1", BucketKind::FamilyFiveHour, "gemini");
+    assert_eq!(five.used_pct, 100.0);
+    let reset = five.resets_at.expect("fallback reset");
+    assert!((reset - expected).num_seconds().abs() < 120, "{reset}");
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+}
+
+#[tokio::test]
 async fn antigravity_quota_banner_is_withheld_from_the_http_bridge() {
     let e = ag_env();
     set_ag_mode(&e, "a1", "antigravity_quota_banner");

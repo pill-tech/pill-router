@@ -22,7 +22,8 @@
 //!   separate chunks (not what Antigravity does), then ends the turn.
 //!
 //! The banners reset "in 3 days, 59 minutes" unless `$HOME/mock-banner-reset`
-//! names another duration (e.g. `45 minutes`).
+//! names another duration (e.g. `45 minutes`). Usage-limit errors carry
+//! `resetsAt` 2030-01-01 unless `$HOME/mock-quota-resets-at` names another.
 //!
 //! Prompt-text markers (any mode that streams normally):
 //! - `__permission__`: sends `session/request_permission` to the client and only
@@ -122,12 +123,15 @@ fn chunk(out: &mut impl Write, sid: &str, text: &str) {
 }
 
 fn quota_error(out: &mut impl Write, id: &Value) {
+    let resets_at = std::fs::read_to_string(home().join("mock-quota-resets-at"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "2030-01-01T00:00:00Z".into());
     send(
         out,
         json!({"jsonrpc": "2.0", "id": id, "error": {
             "code": -32000,
             "message": "Usage limit reached for this account",
-            "data": {"type": "rate_limit_error", "resetsAt": "2030-01-01T00:00:00Z"}
+            "data": {"type": "rate_limit_error", "resetsAt": resets_at}
         }}),
     );
 }

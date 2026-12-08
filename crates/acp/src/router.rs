@@ -30,7 +30,7 @@ use pill_router_core::routing::{
     SessionKeySource, TierTarget, account_key,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
-use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database};
+use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -994,21 +994,32 @@ impl AcpRouter {
         kind: LockKind,
     ) {
         let key = account_key(account_id);
+        let now = self.pool.now();
+        // A reset already in the past falls back to the default lock length.
+        let resets_at = resets_at.filter(|r| *r > now);
         // A transient lock never inherits a far-future provider reset time.
         let until = match kind {
             LockKind::Hard => resets_at,
             LockKind::Transient => None,
         };
         self.pool.observe_rejection(&key, kind, None, until, reason);
-        if kind == LockKind::Hard {
+        let antigravity = self
+            .pool
+            .quotas()
+            .get(account_id)
+            .is_some_and(|q| q.provider == SubscriptionProvider::Antigravity);
+        if kind == LockKind::Hard && antigravity {
             // Show the spent window right away instead of after the next poll.
-            let now = self.pool.now();
-            let until = resets_at
-                .filter(|r| *r > now)
-                .unwrap_or_else(|| now + chrono::Duration::hours(1));
-            self.pool
-                .quotas()
-                .mark_model_exhausted(account_id, model, now, resets_at, Some(until));
+            // Only Antigravity's exact quota banner reaches here as a hard
+            // limit; other harnesses' limit text is a looser heuristic.
+            let fallback_until = resets_at.unwrap_or_else(|| now + chrono::Duration::hours(1));
+            self.pool.quotas().mark_model_exhausted(
+                account_id,
+                model,
+                now,
+                resets_at,
+                Some(fallback_until),
+            );
         }
         self.record_error(
             model,
