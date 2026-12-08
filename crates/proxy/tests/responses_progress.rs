@@ -9,6 +9,7 @@ use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use common::*;
+use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde_json::{Value, json};
 
 const MODEL: &str = "gpt-6-astra";
@@ -49,6 +50,22 @@ fn custom_tool_call_events() -> Vec<Value> {
         json!({"type": "response.output_item.done", "output_index": 0, "item": done_item}),
         completed(json!([done_item])),
     ]
+}
+
+/// Encrypted-only reasoning (no summary), then the `exec` custom tool call:
+/// what Codex sends when it requests `reasoning.encrypted_content`.
+fn encrypted_reasoning_then_exec_events() -> Vec<Value> {
+    let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [],
+        "encrypted_content": "gAAAAB-opaque-reasoning"});
+    let mut events = vec![
+        created(),
+        json!({"type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": reasoning}),
+    ];
+    // Then the custom tool call turn, minus its own `response.created`.
+    events.extend(custom_tool_call_events().into_iter().skip(1));
+    events
 }
 
 fn one_provider(base: &str) -> String {
@@ -171,17 +188,11 @@ async fn refusal_only_stream_is_committed_not_503() {
 
 #[tokio::test]
 async fn encrypted_only_reasoning_then_custom_tool_call_is_committed() {
-    let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [],
-        "encrypted_content": "gAAAAB-opaque-reasoning"});
-    let mut events = vec![
-        created(),
-        json!({"type": "response.output_item.added", "output_index": 0,
-            "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
-        json!({"type": "response.output_item.done", "output_index": 0, "item": reasoning}),
-    ];
-    // Then the same custom tool call turn, minus its own `response.created`.
-    events.extend(custom_tool_call_events().into_iter().skip(1));
-    assert_passthrough_commits(events, &["gAAAAB-opaque-reasoning", "custom_tool_call"]).await;
+    assert_passthrough_commits(
+        encrypted_reasoning_then_exec_events(),
+        &["gAAAAB-opaque-reasoning", "custom_tool_call"],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -277,4 +288,139 @@ async fn truly_empty_stream_with_no_fallback_is_still_an_error() {
         String::from_utf8_lossy(&out)
     );
     assert!(rec.count() >= 1);
+}
+
+// ------------------------------------------------- Codex OAuth `/responses`
+
+/// What the real Codex `/responses` endpoint refuses, as a 400 reason.
+fn codex_body_problem(b: &Value) -> Option<String> {
+    if b["stream"] != json!(true) {
+        return Some(format!("stream must be true, got {}", b["stream"]));
+    }
+    if b["store"] != json!(false) {
+        return Some(format!("store must be false, got {}", b["store"]));
+    }
+    if !b["instructions"].is_string() {
+        return Some(format!(
+            "instructions must be a string, got {}",
+            b["instructions"]
+        ));
+    }
+    for k in ["max_output_tokens", "max_tokens", "max_completion_tokens"] {
+        if b.get(k).is_some() {
+            return Some(format!("Unsupported parameter: {k}"));
+        }
+    }
+    None
+}
+
+/// A strict Codex `/backend-api/codex/responses` backend: any unnormalized
+/// body gets a 400, an accepted one gets `body` as SSE.
+async fn codex_upstream(rec: &Recorder, body: String) -> String {
+    let app = Router::new().route(
+        "/backend-api/codex/responses",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let body = body.clone();
+                async move {
+                    rec.record(&h, &b);
+                    let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                    if let Some(problem) = codex_body_problem(&v) {
+                        return json_resp(
+                            400,
+                            json!({"error": {"message": problem, "type": "invalid_request_error"}}),
+                        );
+                    }
+                    sse(body)
+                }
+            }
+        }),
+    );
+    spawn(app).await
+}
+
+/// A proxy whose only route for `MODEL` is one Codex OAuth account, `cx`.
+fn codex_harness(base: &str) -> Harness {
+    let toml = format!(
+        r#"
+        [pollers]
+        openai_base_url = "{base}"
+        [[accounts]]
+        id = "cx"
+        provider = "codex"
+        http_oauth_enabled = true
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "codex" }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.db.upsert_account("cx", SubscriptionProvider::Codex, "", "active")
+        .unwrap();
+    let cred = OAuthCredential {
+        access_token: "at-oauth-test-0001".into(),
+        account_ref: Some("org-123".into()),
+        ..Default::default()
+    };
+    h.db.set_account_credential(&h.vault, "cx", &cred.to_secret(), None)
+        .unwrap();
+    h
+}
+
+fn assert_codex_committed(h: &Harness, rec: &Recorder) {
+    assert_eq!(rec.count(), 1, "no retry of a committed stream");
+    assert_eq!(codex_body_problem(&rec.last_body()), None);
+    assert!(h.router.locks().get("acct:cx", h.router.now()).is_none());
+    let errors = h.db.recent_errors(10).unwrap();
+    assert!(
+        !errors.iter().any(|e| e.message.contains("empty")),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_oauth_stream_encrypted_reasoning_then_exec_is_committed() {
+    let rec = Recorder::default();
+    let body = sse_body(encrypted_reasoning_then_exec_events());
+    let base = codex_upstream(&rec, body.clone()).await;
+    let h = codex_harness(&base);
+
+    let (status, headers, out) = h.post("/v1/responses", codex_request()).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(headers["content-type"], "text/event-stream");
+    assert_eq!(
+        out.as_ref(),
+        body.as_bytes(),
+        "stream must be forwarded verbatim"
+    );
+    assert!(text.contains("custom_tool_call") && text.contains("\"name\":\"exec\""));
+    assert_codex_committed(&h, &rec);
+}
+
+#[tokio::test]
+async fn codex_oauth_non_stream_encrypted_reasoning_then_exec_is_committed() {
+    let rec = Recorder::default();
+    let base = codex_upstream(&rec, sse_body(encrypted_reasoning_then_exec_events())).await;
+    let h = codex_harness(&base);
+
+    let mut req = codex_request();
+    req["stream"] = json!(false);
+    let (status, headers, out) = h.post("/v1/responses", req).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["object"], "response");
+    assert_eq!(v["status"], "completed");
+    // TODO(itm_01M9A32KTEXHTEEWGQ7JCM8JZ8): assert `output` carries the
+    // `custom_tool_call` once raw-item assembly lands; today the assembled
+    // reply drops it.
+    assert_codex_committed(&h, &rec);
 }

@@ -213,9 +213,11 @@ pub enum StreamEvent {
         message: String,
     },
     /// Real upstream output that has no neutral equivalent (a Responses
-    /// `custom_tool_call`, a refusal, encrypted-only reasoning, ...). It only
-    /// lets the pre-commit peek commit a same-dialect passthrough stream;
-    /// writers and the assembler ignore it, so translated output is unchanged.
+    /// `custom_tool_call`, a refusal, encrypted-only reasoning, ...). It counts
+    /// as progress in every mode, passthrough and translate alike, so the
+    /// pre-commit peek commits the stream. Writers and `Assembled::push` drop
+    /// it: only passthrough forwards the item itself, and translated or
+    /// assembled output omits it.
     Progress,
 }
 

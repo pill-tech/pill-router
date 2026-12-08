@@ -509,8 +509,11 @@ impl Decoder for ResponsesDecoder {
                 });
             }
             "response.output_text.delta" => {
-                self.streamed_text = true;
-                out.push(StreamEvent::TextDelta { text: s("delta") });
+                let text = s("delta");
+                if !text.is_empty() {
+                    self.streamed_text = true;
+                }
+                out.push(StreamEvent::TextDelta { text });
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 self.streamed_reasoning = true;
@@ -537,9 +540,10 @@ impl Decoder for ResponsesDecoder {
                             .unwrap_or_default()
                             .to_string(),
                     });
-                } else if !item_type.is_empty() && !matches!(item_type, "message" | "reasoning") {
+                } else if is_opaque_item(item_type) {
                     // A tool/action item with no neutral translation. Empty
-                    // `message`/`reasoning` shells are not progress yet.
+                    // `message`/`reasoning` shells are not progress yet, and an
+                    // `image_generation_call` commits at its `done` (the image).
                     out.push(StreamEvent::Progress);
                 }
             }
@@ -583,7 +587,12 @@ impl Decoder for ResponsesDecoder {
                         }
                         self.streamed_reasoning = false;
                     }
-                    Some("message") if !self.streamed_text => item_events(item, &mut out),
+                    Some("message") => {
+                        if !self.streamed_text {
+                            item_events(item, &mut out);
+                        }
+                        self.streamed_text = false;
+                    }
                     Some("image_generation_call") => item_events(item, &mut out),
                     Some(t) if is_opaque_item(t) => out.push(StreamEvent::Progress),
                     _ => {}
@@ -1282,6 +1291,82 @@ mod progress_tests {
             assert!(evs.contains(&StreamEvent::Progress), "{output}: {evs:?}");
         }
         assert!(!progressed(&decode_json(&resp(json!([])))));
+    }
+
+    #[test]
+    fn image_generation_shell_then_failure_is_not_progress() {
+        let evs = decode(&[
+            created(),
+            json!({"type": "response.output_item.added", "output_index": 0,
+                "item": {"type": "image_generation_call", "id": "ig_1", "status": "in_progress"}}),
+            json!({"type": "response.failed", "response": {"error":
+                {"code": "server_error", "message": "image generation failed"}}}),
+        ]);
+        assert!(!progressed(&evs), "{evs:?}");
+        assert!(!evs.contains(&StreamEvent::Progress), "{evs:?}");
+        assert_eq!(
+            evs.iter()
+                .filter(|e| matches!(e, StreamEvent::Error { .. }))
+                .count(),
+            1,
+            "{evs:?}"
+        );
+        // The finished image is still progress, at its `output_item.done`.
+        let done = decode(&[
+            json!({"type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "image_generation_call", "id": "ig_1", "status": "completed",
+                "output_format": "png", "result": "AAAA"}}),
+        ]);
+        assert!(progressed(&done), "{done:?}");
+    }
+
+    #[test]
+    fn refusal_message_after_streamed_text_is_progress() {
+        // An empty text delta does not mark the message as streamed.
+        let evs = decode(&[
+            json!({"type": "response.output_text.delta", "item_id": "msg_0", "delta": ""}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "message", "id": "msg_0", "role": "assistant",
+                    "content": [{"type": "refusal", "refusal": "No."}]}}),
+        ]);
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+
+        // A streamed text message is not replayed at its `done`, and the next
+        // (refusal-only) message is still decoded.
+        let evs = decode(&[
+            json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hi"}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Hi"}]}}),
+            json!({"type": "response.output_item.done", "output_index": 1,
+                "item": {"type": "message", "id": "msg_2", "role": "assistant",
+                    "content": [{"type": "refusal", "refusal": "I can't help with that."}]}}),
+        ]);
+        assert_eq!(
+            evs.iter()
+                .filter(|e| matches!(e, StreamEvent::TextDelta { .. }))
+                .count(),
+            1,
+            "{evs:?}"
+        );
+        assert_eq!(evs.last(), Some(&StreamEvent::Progress), "{evs:?}");
+    }
+
+    #[test]
+    fn empty_summary_delta_then_encrypted_reasoning_is_progress() {
+        let evs = decode(&[
+            json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": ""}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1", "summary": [],
+                    "encrypted_content": "gAAAAenc"}}),
+        ]);
+        assert!(
+            evs.contains(&StreamEvent::SignatureDelta {
+                signature: "gAAAAenc".into()
+            }),
+            "{evs:?}"
+        );
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
     }
 
     #[test]
