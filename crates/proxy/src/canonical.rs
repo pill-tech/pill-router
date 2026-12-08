@@ -212,6 +212,11 @@ pub enum StreamEvent {
         kind: ErrorKind,
         message: String,
     },
+    /// Real upstream output that has no neutral equivalent (a Responses
+    /// `custom_tool_call`, a refusal, encrypted-only reasoning, ...). It only
+    /// lets the pre-commit peek commit a same-dialect passthrough stream;
+    /// writers and the assembler ignore it, so translated output is unchanged.
+    Progress,
 }
 
 impl StreamEvent {
@@ -222,7 +227,8 @@ impl StreamEvent {
             StreamEvent::ThinkingDelta { text } => !text.is_empty(),
             StreamEvent::ToolCallStart { .. }
             | StreamEvent::ToolCallDelta { .. }
-            | StreamEvent::ImageOutput { .. } => true,
+            | StreamEvent::ImageOutput { .. }
+            | StreamEvent::Progress => true,
             _ => false,
         }
     }

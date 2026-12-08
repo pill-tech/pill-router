@@ -598,6 +598,7 @@ impl Writer for ChatWriter {
                 self.ensure_started(&mut out);
                 out.push(self.chunk(json!({"reasoning_content": text}), None));
             }
+            StreamEvent::Progress => {}
             StreamEvent::SignatureDelta { .. }
             | StreamEvent::Usage { .. }
             | StreamEvent::Stop { .. } => {

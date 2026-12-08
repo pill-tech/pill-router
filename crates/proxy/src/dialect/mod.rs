@@ -270,6 +270,7 @@ impl Assembled {
             StreamEvent::Usage { usage } => self.usage.merge(usage),
             StreamEvent::Stop { reason } => self.stop = Some(reason.clone()),
             StreamEvent::Error { kind, message } => self.error = Some((*kind, message.clone())),
+            StreamEvent::Progress => {}
         }
     }
 

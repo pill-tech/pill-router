@@ -349,6 +349,23 @@ fn error_from(e: &Value) -> StreamEvent {
     }
 }
 
+/// An output item with no neutral translation (`custom_tool_call`,
+/// `local_shell_call`, `mcp_call`, `web_search_call`, ...): real upstream
+/// output that only counts as [`StreamEvent::Progress`].
+fn is_opaque_item(ty: &str) -> bool {
+    !ty.is_empty()
+        && !matches!(
+            ty,
+            "message" | "reasoning" | "function_call" | "image_generation_call"
+        )
+}
+
+fn non_empty_str(v: &Value, key: &str) -> bool {
+    v.get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
 fn item_events(item: &Value, out: &mut Vec<StreamEvent>) {
     match item.get("type").and_then(Value::as_str) {
         Some("message") => {
@@ -362,6 +379,9 @@ fn item_events(item: &Value, out: &mut Vec<StreamEvent>) {
                     out.push(StreamEvent::TextDelta {
                         text: t.to_string(),
                     });
+                }
+                if non_empty_str(c, "refusal") {
+                    out.push(StreamEvent::Progress);
                 }
             }
         }
@@ -383,6 +403,10 @@ fn item_events(item: &Value, out: &mut Vec<StreamEvent>) {
                 out.push(StreamEvent::SignatureDelta {
                     signature: sig.to_string(),
                 });
+                if !sig.is_empty() {
+                    // Encrypted-only reasoning is real output even without a summary.
+                    out.push(StreamEvent::Progress);
+                }
             }
         }
         Some("function_call") => {
@@ -422,6 +446,7 @@ fn item_events(item: &Value, out: &mut Vec<StreamEvent>) {
                 });
             }
         }
+        Some(t) if is_opaque_item(t) => out.push(StreamEvent::Progress),
         _ => {}
     }
 }
@@ -493,7 +518,8 @@ impl Decoder for ResponsesDecoder {
             }
             "response.output_item.added" => {
                 let item = v.get("item").unwrap_or(&Value::Null);
-                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+                if item_type == "function_call" {
                     let call_id = item
                         .get("call_id")
                         .or_else(|| item.get("id"))
@@ -511,6 +537,10 @@ impl Decoder for ResponsesDecoder {
                             .unwrap_or_default()
                             .to_string(),
                     });
+                } else if !item_type.is_empty() && !matches!(item_type, "message" | "reasoning") {
+                    // A tool/action item with no neutral translation. Empty
+                    // `message`/`reasoning` shells are not progress yet.
+                    out.push(StreamEvent::Progress);
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -519,6 +549,21 @@ impl Decoder for ResponsesDecoder {
                     id: self.calls.get(&item_id).cloned().unwrap_or(item_id),
                     arguments: s("delta"),
                 });
+            }
+            "response.custom_tool_call_input.delta"
+            | "response.refusal.delta"
+            | "response.mcp_call_arguments.delta"
+            | "response.code_interpreter_call_code.delta" => {
+                if !s("delta").is_empty() {
+                    out.push(StreamEvent::Progress);
+                }
+            }
+            // A finished custom tool call is progress even with an empty input.
+            "response.custom_tool_call_input.done" => out.push(StreamEvent::Progress),
+            "response.refusal.done" => {
+                if !s("refusal").is_empty() {
+                    out.push(StreamEvent::Progress);
+                }
             }
             "response.output_item.done" => {
                 let item = v.get("item").unwrap_or(&Value::Null);
@@ -532,11 +577,15 @@ impl Decoder for ResponsesDecoder {
                             out.push(StreamEvent::SignatureDelta {
                                 signature: sig.to_string(),
                             });
+                            if !sig.is_empty() {
+                                out.push(StreamEvent::Progress);
+                            }
                         }
                         self.streamed_reasoning = false;
                     }
                     Some("message") if !self.streamed_text => item_events(item, &mut out),
                     Some("image_generation_call") => item_events(item, &mut out),
+                    Some(t) if is_opaque_item(t) => out.push(StreamEvent::Progress),
                     _ => {}
                 }
             }
@@ -856,7 +905,7 @@ impl Writer for ResponsesWriter {
                 ));
                 self.output_index += 1;
             }
-            StreamEvent::Usage { .. } | StreamEvent::Stop { .. } => {}
+            StreamEvent::Usage { .. } | StreamEvent::Stop { .. } | StreamEvent::Progress => {}
             StreamEvent::Error { message, .. } => {
                 out.push(self.ev(
                     "error",
@@ -973,5 +1022,292 @@ mod writer_tests {
         let dump = serde_json::to_string(&frames).unwrap();
         assert!(!dump.contains("claude-sig"), "{dump}");
         assert_eq!(done_items(&frames)[0]["summary"][0]["text"], "t");
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use crate::dialect::anthropic::AnthropicWriter;
+    use crate::dialect::openai_chat::ChatWriter;
+
+    fn decode(frames: &[Value]) -> Vec<StreamEvent> {
+        let mut d = ResponsesDecoder::default();
+        frames
+            .iter()
+            .flat_map(|v| {
+                d.frame(&SseFrame {
+                    event: v["type"].as_str().map(str::to_string),
+                    data: v.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    fn progressed(evs: &[StreamEvent]) -> bool {
+        evs.iter().any(StreamEvent::is_progress)
+    }
+
+    fn created() -> Value {
+        json!({"type": "response.created", "response": {"id": "resp_1", "model": "gpt", "output": []}})
+    }
+
+    fn completed() -> Value {
+        json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed",
+            "output": [], "usage": {"input_tokens": 3, "output_tokens": 0}}})
+    }
+
+    #[test]
+    fn progress_marker_is_progress() {
+        assert!(StreamEvent::Progress.is_progress());
+    }
+
+    #[test]
+    fn non_function_call_items_added_are_progress() {
+        for ty in [
+            "custom_tool_call",
+            "local_shell_call",
+            "shell_call",
+            "computer_call",
+            "apply_patch_call",
+            "web_search_call",
+            "mcp_call",
+            "mcp_list_tools",
+            "mcp_approval_request",
+            "code_interpreter_call",
+            "file_search_call",
+        ] {
+            let evs = decode(&[
+                created(),
+                json!({"type": "response.output_item.added", "output_index": 0,
+                    "item": {"type": ty, "id": "it_1", "status": "in_progress"}}),
+            ]);
+            assert!(evs.contains(&StreamEvent::Progress), "{ty}: {evs:?}");
+            assert!(progressed(&evs), "{ty}");
+            // Never translated into a neutral function call.
+            assert!(
+                !evs.iter()
+                    .any(|e| matches!(e, StreamEvent::ToolCallStart { .. })),
+                "{ty}: {evs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn function_call_added_is_unchanged() {
+        let evs = decode(&[json!({"type": "response.output_item.added",
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "lookup"}})]);
+        assert_eq!(
+            evs,
+            vec![StreamEvent::ToolCallStart {
+                id: "call_1".into(),
+                name: "lookup".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn custom_tool_call_input_deltas_and_done() {
+        let delta = |d: &str| {
+            json!({"type": "response.custom_tool_call_input.delta", "item_id": "ctc_1",
+                "output_index": 0, "delta": d})
+        };
+        assert_eq!(decode(&[delta("ls -la")]), vec![StreamEvent::Progress]);
+        assert!(decode(&[delta("")]).is_empty());
+        let done = json!({"type": "response.custom_tool_call_input.done", "item_id": "ctc_1",
+            "output_index": 0, "input": ""});
+        assert_eq!(decode(&[done]), vec![StreamEvent::Progress]);
+    }
+
+    #[test]
+    fn other_tool_argument_deltas() {
+        for ty in [
+            "response.mcp_call_arguments.delta",
+            "response.code_interpreter_call_code.delta",
+        ] {
+            assert_eq!(
+                decode(&[json!({"type": ty, "item_id": "x", "delta": "{"})]),
+                vec![StreamEvent::Progress],
+                "{ty}"
+            );
+            assert!(
+                decode(&[json!({"type": ty, "item_id": "x", "delta": ""})]).is_empty(),
+                "{ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_deltas_done_and_message_item() {
+        let delta =
+            |d: &str| json!({"type": "response.refusal.delta", "item_id": "msg_1", "delta": d});
+        assert_eq!(decode(&[delta("I can't")]), vec![StreamEvent::Progress]);
+        assert!(decode(&[delta("")]).is_empty());
+        let done =
+            |r: &str| json!({"type": "response.refusal.done", "item_id": "msg_1", "refusal": r});
+        assert_eq!(decode(&[done("I can't help")]), vec![StreamEvent::Progress]);
+        assert!(decode(&[done("")]).is_empty());
+
+        let item_done = json!({"type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": [{"type": "refusal", "refusal": "I can't help with that."}]}});
+        let evs = decode(&[created(), item_done, completed()]);
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+    }
+
+    #[test]
+    fn encrypted_only_reasoning_done_is_progress() {
+        let evs = decode(&[
+            created(),
+            json!({"type": "response.output_item.added", "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAAAenc"}}),
+        ]);
+        assert!(
+            evs.contains(&StreamEvent::SignatureDelta {
+                signature: "gAAAAenc".into()
+            }),
+            "{evs:?}"
+        );
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, StreamEvent::ThinkingDelta { .. })),
+            "{evs:?}"
+        );
+    }
+
+    #[test]
+    fn streamed_reasoning_done_still_carries_signature() {
+        let evs = decode(&[
+            json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "plan"}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "plan"}], "encrypted_content": "enc"}}),
+        ]);
+        assert_eq!(
+            evs.iter()
+                .filter(|e| matches!(e, StreamEvent::ThinkingDelta { .. }))
+                .count(),
+            1,
+            "{evs:?}"
+        );
+        assert!(evs.contains(&StreamEvent::SignatureDelta {
+            signature: "enc".into()
+        }));
+    }
+
+    #[test]
+    fn opaque_item_done_is_progress_without_added() {
+        let evs = decode(&[
+            json!({"type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1",
+                "name": "exec", "input": "ls", "status": "completed"}}),
+        ]);
+        assert_eq!(evs, vec![StreamEvent::Progress]);
+    }
+
+    #[test]
+    fn empty_completed_response_is_not_progress() {
+        let evs = decode(&[created(), completed()]);
+        assert!(!progressed(&evs), "{evs:?}");
+        assert!(!evs.contains(&StreamEvent::Progress));
+    }
+
+    #[test]
+    fn empty_message_and_reasoning_shells_are_not_progress() {
+        for ty in ["message", "reasoning"] {
+            let shell = json!({"type": ty, "id": "it_1", "content": [], "summary": []});
+            let evs = decode(&[
+                created(),
+                json!({"type": "response.output_item.added", "output_index": 0, "item": shell}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": shell}),
+                completed(),
+            ]);
+            assert!(!progressed(&evs), "{ty}: {evs:?}");
+
+            let failed = decode(&[
+                created(),
+                json!({"type": "response.output_item.added", "output_index": 0, "item": shell}),
+                json!({"type": "response.failed", "response": {"error":
+                    {"code": "server_error", "message": "boom"}}}),
+            ]);
+            assert!(!progressed(&failed), "{ty}: {failed:?}");
+            assert!(
+                failed
+                    .iter()
+                    .any(|e| matches!(e, StreamEvent::Error { .. }))
+            );
+        }
+        // Empty `encrypted_content` and an empty refusal are not progress either.
+        let evs = decode(&[
+            json!({"type": "response.output_item.done", "item": {"type": "reasoning",
+                "summary": [], "encrypted_content": ""}}),
+            json!({"type": "response.output_item.done", "item": {"type": "message",
+                "content": [{"type": "refusal", "refusal": ""}]}}),
+        ]);
+        assert!(!progressed(&evs), "{evs:?}");
+    }
+
+    #[test]
+    fn missing_or_empty_item_type_is_not_progress() {
+        for item in [
+            json!({"id": "x"}),
+            json!({"type": "", "id": "x"}),
+            json!({"type": 7}),
+        ] {
+            let evs = decode(&[
+                json!({"type": "response.output_item.added", "item": item}),
+                json!({"type": "response.output_item.done", "item": item}),
+            ]);
+            assert!(evs.is_empty(), "{item}: {evs:?}");
+        }
+        assert!(decode(&[json!({"type": "response.output_item.added"})]).is_empty());
+    }
+
+    #[test]
+    fn decode_json_opaque_outputs_are_progress() {
+        let resp = |output: Value| {
+            json!({"id": "resp_1", "model": "gpt", "status": "completed", "output": output,
+                "usage": {"input_tokens": 1, "output_tokens": 1}})
+        };
+        for output in [
+            json!([{"type": "custom_tool_call", "call_id": "call_1", "name": "exec", "input": "ls"}]),
+            json!([{"type": "message", "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "No."}]}]),
+            json!([{"type": "reasoning", "summary": [], "encrypted_content": "enc"}]),
+        ] {
+            let evs = decode_json(&resp(output.clone()));
+            assert!(evs.contains(&StreamEvent::Progress), "{output}: {evs:?}");
+        }
+        assert!(!progressed(&decode_json(&resp(json!([])))));
+    }
+
+    #[test]
+    fn writers_and_assembler_ignore_progress() {
+        let mut chat = ChatWriter::new("m");
+        let mut anth = AnthropicWriter::new("m");
+        let mut resp = ResponsesWriter::new("m");
+        let writers: [&mut dyn Writer; 3] = [&mut chat, &mut anth, &mut resp];
+        for w in writers {
+            assert!(w.write(&StreamEvent::Progress).is_empty());
+            let _ = w.write(&StreamEvent::MessageStart {
+                id: None,
+                model: None,
+            });
+            assert!(w.write(&StreamEvent::Progress).is_empty());
+        }
+        let a = Assembled::from_events(&[StreamEvent::Progress, StreamEvent::Progress]);
+        assert!(a.parts.is_empty());
+        assert!(!a.has_output());
+        assert!(a.error.is_none() && a.stop.is_none());
+        // The Responses writer's final object is unchanged by a Progress marker.
+        let mut w = ResponsesWriter::new("m");
+        w.write(&StreamEvent::Progress);
+        let tail = w.finish();
+        let frames = crate::sse::SseParser::new().push(&tail.concat());
+        let done: Value = serde_json::from_str(&frames.last().unwrap().data).unwrap();
+        assert_eq!(done["response"]["output"], json!([]));
     }
 }

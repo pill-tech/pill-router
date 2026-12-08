@@ -634,6 +634,7 @@ impl Writer for AnthropicWriter {
             }
             StreamEvent::Usage { usage } => self.usage.merge(usage),
             StreamEvent::Stop { reason } => self.stop = Some(reason.clone()),
+            StreamEvent::Progress => {}
             StreamEvent::Error { message, .. } => {
                 out.push(frame(
                     Some("error"),
