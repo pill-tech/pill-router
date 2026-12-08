@@ -20,6 +20,7 @@ import {
   targetName,
   usd,
 } from "../lib/format"
+import { modelBreakerOpen } from "../lib/breakers"
 import { invalidate, useResource } from "../lib/resource"
 import { navigate, useQuery } from "../lib/router"
 import { useRoutes } from "../lib/routes"
@@ -39,13 +40,6 @@ function strategyItems(t: RouteTier) {
   const apiOnly: Strategy[] = ["strict_priority", "weighted_lb", "lowest_latency_ewma", "lowest_cost"]
   const list = t.target.kind === "api_provider_pool" ? (["optimal_default", ...apiOnly] as Strategy[]) : STRATEGIES
   return list.map((s) => ({ value: s, label: strategyName[s] }))
-}
-
-/** Whether `p`'s breaker for the upstream model behind route `model` refuses requests now. */
-export function modelBreakerOpen(p: ApiProvider | undefined, model: string): boolean {
-  const upstream = p?.model_aliases?.[model] ?? model
-  const b = p?.health?.model_breakers?.find((x) => x.model === upstream)
-  return !!b && (b.breaker === "open" || (b.breaker === "half_open" && b.probe_in_flight))
 }
 
 function TierMembers({ tier, model, accounts, providers }: { tier: RouteTier; model: string; accounts: Account[]; providers: ApiProvider[] }) {

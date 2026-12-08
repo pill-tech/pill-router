@@ -1,8 +1,12 @@
-import { describe, expect, test } from "vitest"
+import { render, screen, waitFor } from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
-import type { ApiProvider, ModelBreakerHealth, ProviderHealth, RouteTestReport } from "../api/types"
-import { breakerLabel } from "../views/Accounts"
-import { modelBreakerOpen } from "../views/Routes"
+import type { ApiProvider, ModelBreakerHealth, ModelRoute, ProviderHealth, RouteTestReport } from "../api/types"
+import { modelBreakerOpen } from "../lib/breakers"
+import { Accounts, breakerLabel } from "../views/Accounts"
+import { isProviderUp } from "../views/Overview"
+import { Routes } from "../views/Routes"
+import { stubFetchWithDemo } from "./fetch-demo"
 
 const health = (over: Partial<ProviderHealth> = {}): ProviderHealth => ({
   id: "shared",
@@ -109,8 +113,82 @@ describe("demo per-model breaker", () => {
   })
 
   test("the route test skips the provider only for the broken model", async () => {
-    const r = await demoFetch<RouteTestReport>("POST", "/api/route/test", { model: "gpt-6-astra" })
-    expect(r.api_tiers.flatMap((t) => t.pool_skipped)).toContainEqual(["azure-openai", "BREAKER_OPEN"])
-    expect(r.chain).not.toContain("api:azure-openai")
+    const broken = await demoFetch<RouteTestReport>("POST", "/api/route/test", { model: "gpt-6-astra" })
+    expect(broken.api_tiers.flatMap((t) => t.pool_skipped)).toContainEqual(["azure-openai", "BREAKER_OPEN"])
+    expect(broken.chain).not.toContain("api:azure-openai")
+    const sibling = await demoFetch<RouteTestReport>("POST", "/api/route/test", { model: "gpt-6-astra-mini" })
+    expect(sibling.api_tiers.flatMap((t) => t.pool_skipped)).toEqual([])
+    expect(sibling.chain).toContain("api:azure-openai")
+    expect(sibling.selected).toBe("api:azure-openai")
+  })
+})
+
+const route = (model: string, providers: string[]): ModelRoute => ({
+  model,
+  aliases: [],
+  image_generation: false,
+  tiers: [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers } }],
+})
+
+describe("custom API up count", () => {
+  const routes = [route("model-a", ["shared"]), route("model-b", ["shared", "other"]), route("model-c", ["other"])]
+
+  test("an API no route uses yet counts as up", () => {
+    expect(isProviderUp(provider(health()), [])).toBe(true)
+    expect(isProviderUp(provider(health(), { id: "unused" }), routes)).toBe(true)
+  })
+
+  test("one broken model of two leaves it up; all broken takes it down", () => {
+    expect(isProviderUp(provider(health({ model_breakers: [mb("model-a", "open")] })), routes)).toBe(true)
+    expect(isProviderUp(provider(health({ model_breakers: [mb("model-a", "open"), mb("model-b", "open")] })), routes)).toBe(false)
+  })
+
+  test("provider-wide refusal and disabled count as down", () => {
+    expect(isProviderUp(provider(health({ available: false, skip_reason: "DAILY_SPEND_CAP" })), routes)).toBe(false)
+    expect(isProviderUp(provider(health(), { enabled: false }), routes)).toBe(false)
+  })
+})
+
+describe("rendered breaker state", () => {
+  beforeEach(() => {
+    stubFetchWithDemo()
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    window.history.replaceState(null, "", "/")
+  })
+
+  test("the Accounts tag counts open models and names them", async () => {
+    render(<Accounts />)
+    const tag = await screen.findByText("1 model open", undefined, { timeout: 5000 })
+    expect(tag).toHaveClass("tag-crit")
+    expect(tag).toHaveAttribute("title", "gpt-6-astra-prod")
+  })
+
+  const azureRow = async () => {
+    let row: Element | undefined
+    await waitFor(
+      () => {
+        row = [...document.querySelectorAll(".mrows .m")].find((m) => m.textContent?.includes("Azure OpenAI"))
+        expect(row).toBeDefined()
+      },
+      { timeout: 5000 }
+    )
+    return row!
+  }
+
+  test("a route tier marks the provider only for the broken model", async () => {
+    window.history.replaceState(null, "", "/routes?model=gpt-6-astra")
+    const broken = render(<Routes />)
+    const row = await azureRow()
+    expect(row).toHaveClass("off")
+    expect(row.textContent).toContain("Breaker open")
+    broken.unmount()
+
+    window.history.replaceState(null, "", "/routes?model=gpt-6-astra-mini")
+    render(<Routes />)
+    const sibling = await azureRow()
+    expect(sibling).not.toHaveClass("off")
+    expect(sibling.textContent).not.toContain("Breaker open")
   })
 })

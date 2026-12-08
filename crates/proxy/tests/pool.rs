@@ -436,3 +436,91 @@ async fn key_rotation_and_auth_failover_to_next_key() {
     let dump = serde_json::to_string(&health).unwrap();
     assert!(!dump.contains("sk-working-key-0002") && !dump.contains("sk-revoked"));
 }
+
+fn two_model_cfg() -> String {
+    providers_cfg(
+        &[("p", "http://127.0.0.1:9")],
+        "[api_providers.breaker]\nfailure_threshold = 1\ncooldown_secs = 10",
+        "[[models.tiers]]\ntarget = { kind = \"api_provider_pool\", providers = [\"p\"] }",
+    )
+}
+
+#[tokio::test]
+async fn half_open_probes_are_held_and_released_per_model() {
+    let clock = ManualClock::new(Utc::now());
+    let h = Harness::with(
+        &two_model_cfg(),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            ..Default::default()
+        },
+    );
+    let cfg = h.state.config.current();
+    let p = cfg.api_provider("p").unwrap();
+    h.state.pool.record_failure(p, "model-a");
+    h.state.pool.record_failure(p, "model-b");
+    clock.advance(Duration::seconds(11));
+    // each model gets its own probe
+    let probe_a = h.state.pool.check_available(p, "model-a").unwrap();
+    let probe_b = h.state.pool.check_available(p, "model-b").unwrap();
+    assert!(probe_a.is_probe() && probe_b.is_probe());
+    // dropping b's probe frees b only
+    drop(probe_b);
+    assert_eq!(
+        h.state.pool.check_available(p, "model-a").unwrap_err(),
+        SkipReason::BreakerOpen
+    );
+    let again_b = h.state.pool.check_available(p, "model-b").unwrap();
+    assert!(again_b.is_probe());
+    drop(probe_a);
+    assert!(
+        h.state
+            .pool
+            .check_available(p, "model-a")
+            .unwrap()
+            .is_probe()
+    );
+}
+
+#[tokio::test]
+async fn a_stale_probe_never_releases_a_newer_probe_of_the_same_model() {
+    let clock = ManualClock::new(Utc::now());
+    let h = Harness::with(
+        &two_model_cfg(),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            ..Default::default()
+        },
+    );
+    let cfg = h.state.config.current();
+    let p = cfg.api_provider("p").unwrap();
+    h.state.pool.record_failure(p, "model-a");
+    clock.advance(Duration::seconds(11));
+    let stale = h.state.pool.check_available(p, "model-a").unwrap();
+    assert!(stale.is_probe());
+    // the probe's request succeeded (its breaker entry is forgotten) before
+    // its admission dropped; model-a then fails again and re-probes
+    h.state.pool.record_success("p", "model-a", None);
+    assert_eq!(
+        h.state.pool.breaker_state("p", "model-a"),
+        BreakerState::Closed
+    );
+    h.state.pool.record_failure(p, "model-a");
+    clock.advance(Duration::seconds(11));
+    let fresh = h.state.pool.check_available(p, "model-a").unwrap();
+    assert!(fresh.is_probe());
+    // the stale admission drops: the fresh probe is still held
+    drop(stale);
+    assert_eq!(
+        h.state.pool.check_available(p, "model-a").unwrap_err(),
+        SkipReason::BreakerOpen
+    );
+    drop(fresh);
+    assert!(
+        h.state
+            .pool
+            .check_available(p, "model-a")
+            .unwrap()
+            .is_probe()
+    );
+}

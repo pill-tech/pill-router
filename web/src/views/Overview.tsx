@@ -16,6 +16,7 @@ import {
   statusLabel,
   until,
 } from "../lib/format"
+import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
 import { useNow, useResource } from "../lib/resource"
 import { Link } from "../lib/router"
 import { useRoutes } from "../lib/routes"
@@ -131,6 +132,16 @@ function ProviderGroup({
   )
 }
 
+/**
+ * A custom API counts as up when it is enabled, not refused provider-wide, and serves at least one
+ * of its routes (an API no route uses yet counts as up).
+ */
+export function isProviderUp(p: ApiProvider, routes: ModelRoute[]): boolean {
+  if (!p.enabled || p.health?.available === false) return false
+  const served = routesServedBy(p, routes)
+  return served.length === 0 || served.some((r) => !modelBreakerOpen(p, r.model))
+}
+
 export function Overview() {
   const now = useNow()
   const ov = useResource<OverviewResponse>("/api/overview")
@@ -146,7 +157,8 @@ export function Overview() {
   const flagged = (data?.summary.attention ?? []).filter((a) => a.kind === "needs_signin" || a.kind === "validation_required")
   const groups = PROVIDERS.filter((p) => accounts.some((a) => a.provider === p))
   const apis = providers.data?.providers ?? []
-  const apisUp = apis.filter((p) => p.enabled && (p.health?.available ?? true)).length
+  const routeList = Object.values(routes)
+  const apisUp = apis.filter((p) => isProviderUp(p, routeList)).length
 
   return (
     <>

@@ -290,6 +290,57 @@ async fn an_elapsed_cooldown_shows_as_half_open_in_health() {
 }
 
 #[tokio::test]
+async fn breakers_of_models_no_route_sends_to_the_provider_are_forgotten() {
+    let up = Upstream::default();
+    let url = up.spawn().await;
+    let (h, _) = harness(&config(&url, ""));
+    let cfg = h.state.config.current();
+    let p = cfg.api_provider("shared").unwrap();
+    h.state.pool.record_failure(p, "model-a");
+    h.state.pool.record_failure(p, "model-a");
+    assert_eq!(breaker_of(&h, "model-a"), BreakerState::Open);
+
+    // deleting the `model-a` route: `route-a2` still sends model-a here
+    let cfg = h
+        .state
+        .config
+        .update(|c| {
+            c.models.retain(|m| m.model != "model-a");
+            Ok(())
+        })
+        .unwrap();
+    let shared = h.state.pool.status(&cfg).remove(0);
+    assert_eq!(shared.model_breakers.len(), 1, "{shared:?}");
+    assert_eq!(shared.breaker, BreakerState::Open);
+
+    // re-pointing that alias leaves model-a unrouted: its breaker is gone
+    let cfg = h
+        .state
+        .config
+        .update(|c| {
+            let p = c
+                .api_providers
+                .iter_mut()
+                .find(|p| p.id == "shared")
+                .unwrap();
+            p.model_aliases
+                .insert("route-a2".to_string(), "model-z".to_string());
+            Ok(())
+        })
+        .unwrap();
+    let shared = h.state.pool.status(&cfg).remove(0);
+    assert!(shared.model_breakers.is_empty(), "{shared:?}");
+    assert_eq!(shared.breaker, BreakerState::Closed);
+    assert_eq!(shared.open_until, None);
+    assert_eq!(shared.consecutive_failures, 0);
+    assert_eq!(breaker_of(&h, "model-a"), BreakerState::Closed);
+    // the re-pointed route serves through the healthy upstream model
+    let (st, body) = ask(&h, "route-a2").await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("from model-z"), "{body}");
+}
+
+#[tokio::test]
 async fn a_slow_half_open_probe_never_blocks_a_sibling_model() {
     let up = Upstream::default();
     let url = up.spawn().await;
@@ -322,6 +373,9 @@ async fn a_slow_half_open_probe_never_blocks_a_sibling_model() {
     assert_eq!(breaker_of(&h, "model-a"), BreakerState::HalfOpen);
     let shared = h.state.pool.status(&cfg).remove(0);
     assert!(shared.model_breakers[0].probe_in_flight);
+    assert_eq!(shared.model_breakers[0].breaker, BreakerState::HalfOpen);
+    assert_eq!(shared.model_breakers[0].open_until, None);
+    assert_eq!(shared.open_until, None);
 
     // a second model-a request is refused while the probe is out...
     let (st, body) = ask(&h, "model-a").await;

@@ -168,6 +168,9 @@ const ROUTES: ModelRoute[] = [
     { name: null, strategy: "soonest_7d_reset", target: sub("codex") },
     { name: null, strategy: "lowest_cost", target: apis("openai-api", "azure-openai") },
   ] },
+  { model: "gpt-6-astra-mini", aliases: [], image_generation: false, tiers: [
+    { name: null, strategy: "lowest_cost", target: apis("azure-openai", "openai-api") },
+  ] },
   { model: "gemini-4-neon", aliases: [], image_generation: false, tiers: [
     { name: null, strategy: "family_soonest_reset", target: sub("antigravity") },
     { name: null, strategy: "strict_priority", target: apis("gemini-api") },
@@ -865,7 +868,9 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       const hint = `${k.slice(0, 3)}…${k.slice(-4)}`
       p.keys.push({ id: `${id}-k${p.keys.length + 1}`, hint })
     }
-    p.health = { ...p.health!, name: p.name, dialect: p.dialect, daily_cap_usd: p.daily_cap_usd, monthly_cap_usd: p.monthly_cap_usd, key_count: p.keys.length, key_hints: p.keys.map((k) => k.hint), available: p.keys.length > 0 && !p.health!.skip_reason, skip_reason: p.keys.length === 0 ? "NO_KEYS" : p.health!.skip_reason }
+    const prev = p.health!.skip_reason
+    const skip = p.keys.length === 0 ? "NO_KEYS" : prev === "NO_KEYS" ? null : prev
+    p.health = { ...p.health!, name: p.name, dialect: p.dialect, daily_cap_usd: p.daily_cap_usd, monthly_cap_usd: p.monthly_cap_usd, key_count: p.keys.length, key_hints: p.keys.map((k) => k.hint), available: !skip, skip_reason: skip }
     return p
   }
   if (seg[1] === "providers" && seg[2] && method === "DELETE") {

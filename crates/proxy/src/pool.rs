@@ -8,11 +8,11 @@
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use parking_lot::Mutex;
 use pill_router_core::config::ApiProviderConfig;
-use pill_router_core::routing::{RoutingStrategy, api_key};
+use pill_router_core::routing::{RoutingStrategy, TierTarget, api_key};
 use pill_router_core::{Database, RouterConfig, SecretString, SharedClock, Vault};
 use serde::Serialize;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -318,6 +318,7 @@ impl ApiProviderPool {
                 BreakerState::Open => {
                     if b.open_until.is_some_and(|u| now >= u) {
                         b.state = BreakerState::HalfOpen;
+                        b.open_until = None;
                         true
                     } else {
                         return Err(SkipReason::BreakerOpen);
@@ -611,13 +612,21 @@ impl ApiProviderPool {
         cfg.api_providers
             .iter()
             .map(|p| {
+                let routed = routed_models(cfg, p);
                 let (model_breakers, ewma, in_flight) = {
-                    let g = self.rt.lock();
-                    match g.get(&p.id) {
+                    let mut g = self.rt.lock();
+                    match g.get_mut(&p.id) {
                         Some(rt) => {
+                            // A breaker of a model no route sends to this
+                            // provider any more (route deleted or alias
+                            // re-pointed) can never close by success: forget
+                            // it, unless its probe is still out.
+                            rt.breakers
+                                .retain(|m, b| routed.contains(m.as_str()) || b.probe_in_flight);
                             let mut mb: Vec<ModelBreakerHealth> = rt
                                 .breakers
                                 .iter()
+                                .filter(|(m, _)| routed.contains(m.as_str()))
                                 .filter(|(_, b)| b.state != BreakerState::Closed || b.failures > 0)
                                 .map(|(model, b)| live_breaker(model, b, now))
                                 .collect();
@@ -672,12 +681,13 @@ impl ApiProviderPool {
 /// Display state of one model breaker: an open breaker whose cooldown has
 /// elapsed shows as half-open (ready to probe), not as a stale open.
 fn live_breaker(model: &str, b: &ModelBreaker, now: DateTime<Utc>) -> ModelBreakerHealth {
-    let (breaker, open_until, probe_in_flight) =
-        if b.state == BreakerState::Open && b.open_until.is_some_and(|u| now >= u) {
+    let (breaker, open_until, probe_in_flight) = match b.state {
+        BreakerState::Open if b.open_until.is_some_and(|u| now >= u) => {
             (BreakerState::HalfOpen, None, false)
-        } else {
-            (b.state, b.open_until, b.probe_in_flight)
-        };
+        }
+        BreakerState::HalfOpen => (BreakerState::HalfOpen, None, b.probe_in_flight),
+        state => (state, b.open_until, b.probe_in_flight),
+    };
     ModelBreakerHealth {
         model: model.to_string(),
         breaker,
@@ -685,4 +695,18 @@ fn live_breaker(model: &str, b: &ModelBreaker, now: DateTime<Utc>) -> ModelBreak
         consecutive_failures: b.failures,
         probe_in_flight,
     }
+}
+
+/// Upstream models that some route currently sends to provider `p`.
+fn routed_models<'a>(cfg: &'a RouterConfig, p: &'a ApiProviderConfig) -> HashSet<&'a str> {
+    cfg.models
+        .iter()
+        .filter(|m| {
+            m.tiers.iter().any(|t| {
+                matches!(&t.target, TierTarget::ApiProviderPool { providers }
+                    if providers.contains(&p.id))
+            })
+        })
+        .map(|m| p.upstream_model(&m.model))
+        .collect()
 }
