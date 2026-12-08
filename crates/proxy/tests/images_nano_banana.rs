@@ -1,0 +1,814 @@
+//! `/v1/images/generations` for Nano Banana 3 (`gemini-nano-banana-3`):
+//! OpenRouter-style passthrough, Gemini native `imageConfig`, empty-image
+//! failover and subscription-harness failover.
+
+mod common;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, Uri};
+use axum::routing::post;
+use common::*;
+use futures::StreamExt;
+use parking_lot::Mutex;
+use pill_router_core::AccountConfig;
+use pill_router_core::routing::LockKind;
+use pill_router_proxy::{
+    CanonicalRequest, CanonicalStream, ContentPart, ErrorKind, ExecContext, ExecError, StreamEvent,
+    SubscriptionBackend,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const MODEL: &str = "gemini-nano-banana-3";
+
+/// An OpenAI-style `/images/generations` upstream answering `reply`.
+fn images_upstream(rec: Recorder, reply: Value) -> Router {
+    Router::new().route(
+        "/images/generations",
+        post(move |h: HeaderMap, b: Bytes| {
+            let (rec, reply) = (rec.clone(), reply.clone());
+            async move {
+                rec.record(&h, &b);
+                json_resp(200, reply)
+            }
+        }),
+    )
+}
+
+fn openrouter_cfg(base: &str) -> String {
+    format!(
+        r#"
+        [[api_providers]]
+        id = "openrouter"
+        dialect = "openai_chat"
+        base_url = "{base}"
+        model_aliases = {{ "{MODEL}" = "google/{MODEL}" }}
+        [[models]]
+        model = "{MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["openrouter"] }}
+        "#
+    )
+}
+
+fn body_json(body: &[u8]) -> Value {
+    serde_json::from_slice(body).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn openrouter_passthrough_preserves_image_options_and_strips_stream() {
+    let rec = Recorder::default();
+    let reply =
+        json!({"created": 7, "data": [{"b64_json": "iVBORw0K", "media_type": "image/png"}]});
+    let base = spawn(images_upstream(rec.clone(), reply.clone())).await;
+    let h = Harness::new(&openrouter_cfg(&base));
+    h.add_key("openrouter", "sk-or-test-0001");
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({
+                "model": MODEL, "prompt": "a lighthouse", "stream": false, "n": 1,
+                "background": "transparent", "output_format": "png", "resolution": "2K",
+                "aspect_ratio": "16:9", "quality": "high", "seed": 42,
+                "input_references": [{"url": "https://example.invalid/ref.png"}],
+                "provider": {"order": ["google"]}
+            }),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body_json(&body), reply);
+    assert_eq!(rec.count(), 1);
+    let sent = rec.last_body();
+    assert_eq!(sent["model"], json!(format!("google/{MODEL}")));
+    assert!(
+        sent.get("stream").is_none(),
+        "stream leaked upstream: {sent}"
+    );
+    assert_eq!(sent["prompt"], "a lighthouse");
+    assert_eq!(sent["background"], "transparent");
+    assert_eq!(sent["output_format"], "png");
+    assert_eq!(sent["resolution"], "2K");
+    assert_eq!(sent["aspect_ratio"], "16:9");
+    assert_eq!(sent["quality"], "high");
+    assert_eq!(sent["seed"], 42);
+    assert_eq!(sent["n"], 1);
+    assert_eq!(
+        sent["input_references"],
+        json!([{"url": "https://example.invalid/ref.png"}])
+    );
+    assert_eq!(sent["provider"], json!({"order": ["google"]}));
+    assert_eq!(
+        rec.last_headers()["authorization"],
+        "Bearer sk-or-test-0001"
+    );
+}
+
+#[tokio::test]
+async fn streaming_image_requests_are_refused_before_any_upstream() {
+    let rec = Recorder::default();
+    let base = spawn(images_upstream(
+        rec.clone(),
+        json!({"data": [{"b64_json": "AAAA"}]}),
+    ))
+    .await;
+    let h = Harness::new(&openrouter_cfg(&base));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "x", "stream": true}),
+        )
+        .await;
+    assert_eq!(s, 400);
+    assert!(
+        String::from_utf8_lossy(&body)
+            .contains("streaming is not supported on /v1/images/generations")
+    );
+    assert_eq!(rec.count(), 0);
+}
+
+fn three_provider_cfg(a: &str, b: &str, c: &str) -> String {
+    format!(
+        r#"
+        [[api_providers]]
+        id = "pa"
+        dialect = "openai_chat"
+        base_url = "{a}"
+        priority = 0
+        [[api_providers]]
+        id = "pb"
+        dialect = "openai_chat"
+        base_url = "{b}"
+        priority = 1
+        [[api_providers]]
+        id = "pc"
+        dialect = "openai_chat"
+        base_url = "{c}"
+        priority = 2
+        [[models]]
+        model = "{MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "api_provider_pool", providers = ["pa", "pb", "pc"] }}
+        "#
+    )
+}
+
+#[tokio::test]
+async fn empty_image_items_fail_over_and_urls_count() {
+    let (ra, rb, rc) = (
+        Recorder::default(),
+        Recorder::default(),
+        Recorder::default(),
+    );
+    let a = spawn(images_upstream(ra.clone(), json!({"data": [{}]}))).await;
+    let b = spawn(images_upstream(
+        rb.clone(),
+        json!({"data": [{"b64_json": ""}]}),
+    ))
+    .await;
+    let url_reply = json!({"created": 1, "data": [{"url": "https://example.invalid/a.png"}]});
+    let c = spawn(images_upstream(rc.clone(), url_reply.clone())).await;
+    let h = Harness::new(&three_provider_cfg(&a, &b, &c));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body_json(&body), url_reply);
+    assert_eq!((ra.count(), rb.count(), rc.count()), (1, 1, 1));
+    let errors = h.db.recent_errors(10).unwrap();
+    for target in ["api:pa", "api:pb"] {
+        assert!(
+            errors.iter().any(|e| e.target.as_deref() == Some(target)
+                && e.message.contains("upstream returned no images")),
+            "{target}: {errors:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_empty_images_everywhere_is_unavailable() {
+    let (ra, rb) = (Recorder::default(), Recorder::default());
+    let a = spawn(images_upstream(ra.clone(), json!({"data": [{}]}))).await;
+    let b = spawn(images_upstream(
+        rb.clone(),
+        json!({"data": [{"b64_json": "", "url": ""}]}),
+    ))
+    .await;
+    let c = spawn(images_upstream(Recorder::default(), json!({"data": []}))).await;
+    let h = Harness::new(&three_provider_cfg(&a, &b, &c));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 503);
+    assert!(String::from_utf8_lossy(&body).contains("upstream returned no images"));
+}
+
+/// Why a strict Gemini would refuse this `generateContent` body, if it would:
+/// `ImageConfig` has exactly these fields, and its enums only these values.
+fn gemini_rejects(body: &Value) -> Option<String> {
+    let cfg = body["generationConfig"].get("imageConfig")?;
+    let Some(cfg) = cfg.as_object() else {
+        return Some("imageConfig is not an object".into());
+    };
+    for (k, v) in cfg {
+        let allowed: &[&str] = match k.as_str() {
+            "aspectRatio" => continue,
+            "imageSize" => &["512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"],
+            "background" => &["AUTO", "TRANSPARENT", "OPAQUE"],
+            "task" => &["UPSCALE", "SVG_LAYERING"],
+            _ => {
+                return Some(format!(
+                    "Invalid JSON payload received. Unknown name \"{k}\" at \
+                     'generation_config.image_config': Cannot find field."
+                ));
+            }
+        };
+        if !v.as_str().is_some_and(|v| allowed.contains(&v)) {
+            return Some(format!(
+                "Invalid value at 'generation_config.image_config.{k}': {v}"
+            ));
+        }
+    }
+    None
+}
+
+/// A Gemini `generateContent` upstream that refuses unknown `imageConfig`
+/// keys and enum values with `400 INVALID_ARGUMENT`, as Google does.
+fn strict_gemini(rec: Recorder, paths: Arc<Mutex<Vec<String>>>) -> Router {
+    Router::new().fallback(post(move |uri: Uri, h: HeaderMap, b: Bytes| {
+        let (rec, paths) = (rec.clone(), paths.clone());
+        async move {
+            rec.record(&h, &b);
+            paths.lock().push(uri.path().to_string());
+            let body: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+            if let Some(why) = gemini_rejects(&body) {
+                return json_resp(
+                    400,
+                    json!({"error": {"code": 400, "message": why, "status": "INVALID_ARGUMENT"}}),
+                );
+            }
+            json_resp(
+                200,
+                json!({"candidates": [{"content": {"role": "model", "parts": [
+                    {"text": "here you go"},
+                    {"inlineData": {"mimeType": "image/svg+xml", "data": "PHN2Zz4="}},
+                    {"inlineData": {"mimeType": "image/png", "data": ""}},
+                    {"inlineData": {"mimeType": "image/png", "data": "  "}}
+                ]}}]}),
+            )
+        }
+    }))
+}
+
+fn gemini_cfg(base: &str) -> String {
+    format!(
+        r#"
+        [[api_providers]]
+        id = "gem"
+        dialect = "gemini_native"
+        base_url = "{base}"
+        [[models]]
+        model = "{MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["gem"] }}
+        "#
+    )
+}
+
+#[tokio::test]
+async fn strict_gemini_mock_refuses_unknown_image_config() {
+    // The mock itself must refuse what Google refuses, or the tests below
+    // would pass with bad fields.
+    let base = spawn(strict_gemini(Recorder::default(), Arc::default())).await;
+    let http = reqwest::Client::new();
+    for (cfg, ok) in [
+        (json!({"aspectRatio": "1:1", "imageSize": "4K"}), true),
+        (json!({"outputMimeType": "image/png"}), false),
+        (json!({"background": "transparent"}), false),
+        (json!({"imageSize": "2k"}), false),
+        (json!({"task": "INPAINT"}), false),
+    ] {
+        let r = http
+            .post(format!("{base}/v1beta/models/{MODEL}:generateContent"))
+            .json(&json!({"generationConfig": {"imageConfig": cfg}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().is_success(), ok, "{cfg}");
+    }
+}
+
+#[tokio::test]
+async fn gemini_native_forwards_normalized_image_config_and_returns_media_type() {
+    let rec = Recorder::default();
+    let paths: Arc<Mutex<Vec<String>>> = Arc::default();
+    let base = spawn(strict_gemini(rec.clone(), paths.clone())).await;
+    let h = Harness::new(&gemini_cfg(&base));
+    h.add_key("gem", "gem-test-key-0001");
+    // OpenRouter-style lowercase values, plus `output_format`, which has no
+    // Gemini `ImageConfig` field.
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({
+                "model": MODEL, "prompt": "layered logo", "aspect_ratio": "1:1",
+                "resolution": "4k", "output_format": "svg", "background": "transparent",
+                "task": "svg_layering", "stream": false
+            }),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    let out = body_json(&body);
+    let data = out["data"].as_array().unwrap();
+    assert_eq!(data.len(), 1, "{out}");
+    assert_eq!(data[0]["b64_json"], "PHN2Zz4=");
+    assert_eq!(data[0]["media_type"], "image/svg+xml");
+    assert_eq!(
+        paths.lock().last().unwrap(),
+        &format!("/v1beta/models/{MODEL}:generateContent")
+    );
+    let sent = rec.last_body();
+    assert_eq!(sent["contents"][0]["parts"][0]["text"], "layered logo");
+    assert_eq!(
+        sent["generationConfig"]["imageConfig"],
+        json!({
+            "aspectRatio": "1:1", "imageSize": "4K",
+            "background": "TRANSPARENT", "task": "SVG_LAYERING"
+        })
+    );
+    assert_eq!(
+        sent["generationConfig"]["responseModalities"],
+        json!(["TEXT", "IMAGE"])
+    );
+}
+
+#[tokio::test]
+async fn gemini_native_drops_unknown_image_options() {
+    let rec = Recorder::default();
+    let base = spawn(strict_gemini(rec.clone(), Arc::default())).await;
+    let h = Harness::new(&gemini_cfg(&base));
+    h.add_key("gem", "gem-test-key-0001");
+    for (req, expect) in [
+        // Only unsupported values: no `imageConfig` at all.
+        (
+            json!({"output_format": "png", "resolution": "1024x1024",
+                   "background": "checkerboard", "task": "inpaint"}),
+            None,
+        ),
+        (
+            json!({"output_format": "jpeg", "resolution": "2k", "background": "nope"}),
+            Some(json!({"imageSize": "2K"})),
+        ),
+    ] {
+        let mut req = req;
+        req["model"] = json!(MODEL);
+        req["prompt"] = json!("a cat");
+        let (s, _, body) = h.post("/v1/images/generations", req.clone()).await;
+        assert_eq!(s, 200, "{req}: {}", String::from_utf8_lossy(&body));
+        let sent = rec.last_body();
+        assert_eq!(
+            sent["generationConfig"].get("imageConfig").cloned(),
+            expect,
+            "{req}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_false_stream_values_are_refused() {
+    let rec = Recorder::default();
+    let base = spawn(images_upstream(
+        rec.clone(),
+        json!({"data": [{"b64_json": "AAAA"}]}),
+    ))
+    .await;
+    let h = Harness::new(&openrouter_cfg(&base));
+    for stream in [
+        json!("true"),
+        json!(1),
+        json!("false"),
+        json!({}),
+        json!(true),
+    ] {
+        let (s, _, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({"model": MODEL, "prompt": "x", "stream": stream}),
+            )
+            .await;
+        assert_eq!(s, 400, "{stream}");
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains("streaming is not supported on /v1/images/generations")
+        );
+    }
+    assert_eq!(rec.count(), 0);
+    for stream in [Value::Null, json!(false)] {
+        let (s, _, _) = h
+            .post(
+                "/v1/images/generations",
+                json!({"model": MODEL, "prompt": "x", "stream": stream}),
+            )
+            .await;
+        assert_eq!(s, 200, "{stream}");
+        assert!(rec.last_body().get("stream").is_none());
+    }
+    assert_eq!(rec.count(), 2);
+}
+
+#[tokio::test]
+async fn passthrough_returns_only_billed_images() {
+    let rec = Recorder::default();
+    let base = spawn(images_upstream(
+        rec.clone(),
+        json!({"created": 3, "usage": {"total_tokens": 9}, "data": [
+            {}, {"b64_json": "", "revised_prompt": "x"}, {"url": "  "},
+            {"b64_json": "AAAA", "revised_prompt": "a cat"},
+            {"url": "https://example.invalid/b.png"}
+        ]}),
+    ))
+    .await;
+    let h = Harness::new(&openrouter_cfg(&base));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat", "n": 2}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        body_json(&body),
+        json!({"created": 3, "usage": {"total_tokens": 9}, "data": [
+            {"b64_json": "AAAA", "revised_prompt": "a cat"},
+            {"url": "https://example.invalid/b.png"}
+        ]})
+    );
+}
+
+/// What the mock harness does for the account it is asked to run on.
+#[derive(Clone)]
+enum Mode {
+    /// The harness rejects the model mid-stream (not a limit).
+    StreamError,
+    /// The harness reports a non-quota failure as an `Err` item.
+    StreamTransient,
+    /// The harness hits its quota mid-stream.
+    StreamQuota,
+    /// The harness refuses to start because of a rate limit.
+    StartRateLimited,
+    /// The harness refuses to start with a retry time already past.
+    StartRateLimitedStale,
+    /// The harness's image tool produces an image.
+    Image,
+    /// The harness produces an image, then hits its quota.
+    ImageThenQuota,
+    /// The harness answers in text only.
+    TextOnly,
+}
+
+struct MockHarness {
+    mode: Mode,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl SubscriptionBackend for MockHarness {
+    async fn execute(
+        &self,
+        _account: &AccountConfig,
+        req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        let text = req
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|p| match p {
+                ContentPart::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<String>();
+        self.prompts.lock().push(text);
+        let start = Ok(StreamEvent::MessageStart {
+            id: None,
+            model: Some(req.model.clone()),
+        });
+        let evs: Vec<Result<StreamEvent, ExecError>> = match self.mode {
+            Mode::StreamError => vec![
+                start,
+                Ok(StreamEvent::Error {
+                    kind: ErrorKind::Transient,
+                    message: "-32602: unsupported model gemini-nano-banana-3".into(),
+                }),
+            ],
+            Mode::StreamTransient => vec![
+                start,
+                Err(ExecError::Transient("harness exited unexpectedly".into())),
+            ],
+            Mode::StreamQuota => vec![
+                start,
+                Err(ExecError::QuotaExhausted {
+                    reset_at: Some(chrono::Utc::now() + chrono::Duration::hours(3)),
+                }),
+            ],
+            Mode::StartRateLimited => return Err(ExecError::RateLimited { retry_at: None }),
+            Mode::StartRateLimitedStale => {
+                return Err(ExecError::RateLimited {
+                    retry_at: Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
+                });
+            }
+            Mode::Image => vec![
+                start,
+                Ok(StreamEvent::ImageOutput {
+                    media_type: "image/png".into(),
+                    data: "".into(),
+                }),
+                Ok(StreamEvent::ImageOutput {
+                    media_type: "image/webp".into(),
+                    data: "UklGRg==".into(),
+                }),
+                Ok(StreamEvent::Stop {
+                    reason: "end_turn".into(),
+                }),
+            ],
+            Mode::ImageThenQuota => vec![
+                start,
+                Ok(StreamEvent::ImageOutput {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0K".into(),
+                }),
+                Err(ExecError::QuotaExhausted { reset_at: None }),
+            ],
+            Mode::TextOnly => vec![
+                start,
+                Ok(StreamEvent::TextDelta {
+                    text: "I cannot draw".into(),
+                }),
+                Ok(StreamEvent::Stop {
+                    reason: "end_turn".into(),
+                }),
+            ],
+        };
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
+struct SubscriptionCase {
+    h: Harness,
+    api: Recorder,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+async fn subscription_case(mode: Mode) -> SubscriptionCase {
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+    let backend = Arc::new(MockHarness {
+        mode,
+        prompts: prompts.clone(),
+    });
+    subscription_case_with(backend, prompts).await
+}
+
+async fn subscription_case_with(
+    backend: Arc<dyn SubscriptionBackend>,
+    prompts: Arc<Mutex<Vec<String>>>,
+) -> SubscriptionCase {
+    let api = Recorder::default();
+    let base = spawn(images_upstream(
+        api.clone(),
+        json!({"created": 1, "data": [{"b64_json": "QVBJ"}]}),
+    ))
+    .await;
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[accounts]]
+            id = "ag-1"
+            provider = "antigravity"
+            [[api_providers]]
+            id = "openrouter"
+            dialect = "openai_chat"
+            base_url = "{base}"
+            model_aliases = {{ "{MODEL}" = "google/{MODEL}" }}
+            [[models]]
+            model = "{MODEL}"
+            image_generation = true
+            [[models.tiers]]
+            target = {{ kind = "subscription_pool", provider = "antigravity" }}
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["openrouter"] }}
+            "#
+        ),
+        HarnessOpts {
+            backend: Some(backend),
+            ..Default::default()
+        },
+    );
+    SubscriptionCase { h, api, prompts }
+}
+
+async fn generate(h: &Harness) -> (u16, Value) {
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a red fox", "aspect_ratio": "16:9",
+                   "resolution": "2K", "background": "transparent"}),
+        )
+        .await;
+    (s.as_u16(), body_json(&body))
+}
+
+#[tokio::test]
+async fn subscription_non_quota_errors_fail_over_without_locking() {
+    for mode in [Mode::StreamError, Mode::StreamTransient, Mode::TextOnly] {
+        let c = subscription_case(mode).await;
+        let (s, out) = generate(&c.h).await;
+        assert_eq!(s, 200, "{out}");
+        assert_eq!(out["data"][0]["b64_json"], "QVBJ");
+        assert_eq!(c.api.count(), 1);
+        assert_eq!(c.prompts.lock().len(), 1);
+        let now = c.h.router.now();
+        assert!(
+            c.h.router.locks().get("acct:ag-1", now).is_none(),
+            "account locked on a non-quota error"
+        );
+        assert!(
+            c.h.db
+                .recent_errors(10)
+                .unwrap()
+                .iter()
+                .any(|e| e.target.as_deref() == Some("acct:ag-1")),
+            "harness error not recorded"
+        );
+    }
+}
+
+#[tokio::test]
+async fn subscription_errors_surface_when_every_target_fails() {
+    // With no API fallback the real harness error, not a generic one, is reported.
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[accounts]]
+            id = "ag-1"
+            provider = "antigravity"
+            [[models]]
+            model = "{MODEL}"
+            image_generation = true
+            [[models.tiers]]
+            target = {{ kind = "subscription_pool", provider = "antigravity" }}
+            "#
+        ),
+        HarnessOpts {
+            backend: Some(Arc::new(MockHarness {
+                mode: Mode::StreamError,
+                prompts,
+            })),
+            ..Default::default()
+        },
+    );
+    let (s, out) = generate(&h).await;
+    assert_eq!(s, 503);
+    assert!(out.to_string().contains("-32602"), "{out}");
+}
+
+#[tokio::test]
+async fn subscription_quota_locks_the_account_and_fails_over() {
+    let c = subscription_case(Mode::StreamQuota).await;
+    let (s, out) = generate(&c.h).await;
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(out["data"][0]["b64_json"], "QVBJ");
+    assert_eq!(c.api.count(), 1);
+    let now = c.h.router.now();
+    let lock = c.h.router.locks().get("acct:ag-1", now).expect("locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+    assert!(lock.until > now + chrono::Duration::hours(2));
+    let errors = c.h.db.recent_errors(10).unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.target.as_deref() == Some("acct:ag-1") && e.kind == "quota_exhausted"),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn subscription_rate_limit_at_start_locks_briefly_and_fails_over() {
+    // No retry time, or one already past: the chat path's short default lock.
+    for mode in [Mode::StartRateLimited, Mode::StartRateLimitedStale] {
+        let c = subscription_case(mode).await;
+        let (s, out) = generate(&c.h).await;
+        assert_eq!(s, 200, "{out}");
+        assert_eq!(c.api.count(), 1);
+        let now = c.h.router.now();
+        let lock = c.h.router.locks().get("acct:ag-1", now).expect("locked");
+        assert_eq!(lock.kind, LockKind::Transient);
+        assert!(lock.until <= now + chrono::Duration::seconds(6), "{lock:?}");
+        let errors = c.h.db.recent_errors(10).unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.target.as_deref() == Some("acct:ag-1") && e.kind == "image_generation"),
+            "{errors:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn subscription_image_output_is_served_with_media_type() {
+    let c = subscription_case(Mode::Image).await;
+    let (s, out) = generate(&c.h).await;
+    assert_eq!(s, 200, "{out}");
+    let data = out["data"].as_array().unwrap();
+    assert_eq!(data.len(), 1, "{out}");
+    assert_eq!(data[0]["b64_json"], "UklGRg==");
+    assert_eq!(data[0]["media_type"], "image/webp");
+    assert_eq!(c.api.count(), 0);
+    let prompts = c.prompts.lock();
+    assert_eq!(
+        prompts[0],
+        "a red fox\n\nImage options: aspect_ratio=16:9, resolution=2K, background=transparent"
+    );
+    assert!(
+        c.h.router
+            .locks()
+            .get("acct:ag-1", c.h.router.now())
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn subscription_images_before_a_late_quota_error_are_served_and_lock_kept() {
+    let c = subscription_case(Mode::ImageThenQuota).await;
+    let (s, out) = generate(&c.h).await;
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(out["data"][0]["b64_json"], "iVBORw0K");
+    assert_eq!(out["data"][0]["media_type"], "image/png");
+    assert_eq!(c.api.count(), 0);
+    let now = c.h.router.now();
+    let lock = c.h.router.locks().get("acct:ag-1", now).expect("locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+}
+
+/// A harness whose tool-call images only reach image requests: chat
+/// (`execute`) answers in text, `execute_images` with the tool's image.
+struct ToolImageHarness;
+
+#[async_trait]
+impl SubscriptionBackend for ToolImageHarness {
+    async fn execute(
+        &self,
+        _account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        Ok(futures::stream::iter(vec![
+            Ok(StreamEvent::TextDelta {
+                text: "chat only".into(),
+            }),
+            Ok(StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        ])
+        .boxed())
+    }
+
+    async fn execute_images(
+        &self,
+        _account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        Ok(futures::stream::iter(vec![
+            Ok(StreamEvent::ImageOutput {
+                media_type: "image/png".into(),
+                data: " VE9PTA==\n".into(),
+            }),
+            Ok(StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        ])
+        .boxed())
+    }
+}
+
+#[tokio::test]
+async fn image_requests_run_the_backend_image_path() {
+    let c = subscription_case_with(Arc::new(ToolImageHarness), Arc::default()).await;
+    let (s, out) = generate(&c.h).await;
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(out["data"][0]["b64_json"], "VE9PTA==");
+    assert_eq!(out["data"][0]["media_type"], "image/png");
+    assert_eq!(c.api.count(), 0);
+}

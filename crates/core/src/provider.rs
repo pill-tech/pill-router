@@ -273,6 +273,19 @@ mod tests {
     }
 
     #[test]
+    fn nano_banana_3_is_a_shared_pool_gemini_model() {
+        assert_eq!(
+            ModelFamily::classify("gemini-nano-banana-3"),
+            ModelFamily::Gemini
+        );
+        assert_eq!(
+            ModelFamily::classify("google/gemini-nano-banana-3"),
+            ModelFamily::Gemini
+        );
+        assert_eq!(antigravity_family("gemini-nano-banana-3"), "gemini");
+    }
+
+    #[test]
     fn default_harness_launch_contracts() {
         use SubscriptionProvider::*;
         assert_eq!(ClaudeCode.default_harness_binary(), "claude-agent-acp");

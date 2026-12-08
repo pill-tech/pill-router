@@ -8,6 +8,8 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -100,39 +102,170 @@ pub fn to_acp_prompt(req: &CanonicalRequest) -> Vec<Value> {
     blocks
 }
 
-/// Map one ACP `session/update` payload to canonical events.
-pub fn map_update(update: &Value) -> Option<StreamEvent> {
-    let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
-    let content = update.get("content");
-    let ctype = content.and_then(|c| c.get("type")).and_then(Value::as_str);
-    match (kind, ctype) {
-        ("agent_message_chunk", Some("text")) => content
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-            .map(|t| StreamEvent::TextDelta {
-                text: t.to_string(),
-            }),
-        ("agent_thought_chunk", Some("text")) => content
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-            .map(|t| StreamEvent::ThinkingDelta {
-                text: t.to_string(),
-            }),
-        ("agent_message_chunk", Some("image")) => {
-            let c = content?;
-            Some(StreamEvent::ImageOutput {
-                media_type: c
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/png")
-                    .to_string(),
-                data: c.get("data").and_then(Value::as_str)?.to_string(),
-            })
-        }
-        _ => None,
+/// A usable image MIME type (`image/<subtype>`), lowercased; anything else
+/// falls back to PNG so non-image payloads never become image data URLs.
+fn image_mime(m: Option<&str>) -> String {
+    m.map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| m.strip_prefix("image/").is_some_and(|sub| !sub.is_empty()))
+        .unwrap_or_else(|| "image/png".to_string())
+}
+
+/// One ACP image content block (`{"type":"image","data":..,"mimeType":..}`)
+/// as an image event; blocks without data are dropped.
+fn image_block(c: &Value) -> Option<StreamEvent> {
+    let data = c
+        .get("data")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())?;
+    Some(StreamEvent::ImageOutput {
+        media_type: image_mime(c.get("mimeType").and_then(Value::as_str)),
+        data: data.to_string(),
+    })
+}
+
+/// Images a tool call carries (e.g. a harness `generate_image` tool), from
+/// its `content` array: ACP `{"type":"content","content":{..image..}}`
+/// entries and bare image blocks.
+fn tool_call_images(update: &Value) -> Vec<StreamEvent> {
+    let Some(items) = update.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item.get("type").and_then(Value::as_str) {
+            Some("content") => item
+                .get("content")
+                .filter(|c| c.get("type").and_then(Value::as_str) == Some("image"))
+                .and_then(image_block),
+            Some("image") => image_block(item),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Digest of one tool-call image, length-prefixed per field so distinct
+/// `(tool_call_id, media_type, data)` tuples never frame the same bytes.
+fn image_digest(tool_call_id: &str, media_type: &str, data: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for part in [tool_call_id, media_type, data] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
     }
+    h.finalize().into()
+}
+
+/// Maps one prompt's ACP `session/update` payloads to canonical events.
+///
+/// Chat mapping (the default) takes text, thoughts and images from agent
+/// message chunks only. Image mapping also takes the images a harness tool
+/// call produced (`tool_call` / `tool_call_update`, as `/v1/images/generations`
+/// needs), once each: ACP resends a tool call's whole `content` array on
+/// every update, so an image already emitted for that call is skipped.
+#[derive(Debug, Default)]
+pub struct UpdateMapper {
+    tool_images: bool,
+    seen: HashSet<[u8; 32]>,
+}
+
+impl UpdateMapper {
+    /// Chat mapping: tool-call images are ignored.
+    pub fn chat() -> Self {
+        Self::default()
+    }
+
+    /// Image-generation mapping: tool-call images are emitted once each.
+    pub fn images() -> Self {
+        Self {
+            tool_images: true,
+            seen: HashSet::new(),
+        }
+    }
+
+    pub fn map(&mut self, update: &Value) -> Vec<StreamEvent> {
+        let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        if matches!(kind, "tool_call" | "tool_call_update") {
+            if !self.tool_images {
+                return Vec::new();
+            }
+            let id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return tool_call_images(update)
+                .into_iter()
+                .filter(|ev| match ev {
+                    StreamEvent::ImageOutput { media_type, data } => {
+                        self.seen.insert(image_digest(id, media_type, data))
+                    }
+                    _ => true,
+                })
+                .collect();
+        }
+        let content = update.get("content");
+        let ctype = content.and_then(|c| c.get("type")).and_then(Value::as_str);
+        let text = || {
+            content
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        };
+        let ev = match (kind, ctype) {
+            ("agent_message_chunk", Some("text")) => {
+                text().map(|text| StreamEvent::TextDelta { text })
+            }
+            ("agent_thought_chunk", Some("text")) => {
+                text().map(|text| StreamEvent::ThinkingDelta { text })
+            }
+            ("agent_message_chunk", Some("image")) => content.and_then(image_block),
+            _ => None,
+        };
+        ev.into_iter().collect()
+    }
+}
+
+/// Map one ACP `session/update` payload to canonical chat events.
+pub fn map_updates(update: &Value) -> Vec<StreamEvent> {
+    UpdateMapper::chat().map(update)
+}
+
+/// The first canonical chat event of one ACP `session/update` payload.
+pub fn map_update(update: &Value) -> Option<StreamEvent> {
+    map_updates(update).into_iter().next()
+}
+
+/// Map one prompt's ACP events to the canonical stream (after the
+/// `MessageStart` head), with one mapper for the whole stream.
+pub fn map_prompt_events<S>(events: S, mut mapper: UpdateMapper) -> CanonicalStream
+where
+    S: futures::Stream<Item = PromptEvent> + Send + 'static,
+{
+    events
+        .flat_map(move |ev| {
+            let out: Vec<Result<StreamEvent, ExecError>> = match ev {
+                PromptEvent::Update(u) => mapper.map(&u).into_iter().map(Ok).collect(),
+                PromptEvent::Done { stop_reason: r, .. } => vec![Ok(StreamEvent::Stop {
+                    reason: stop_reason(&r),
+                })],
+                PromptEvent::Error {
+                    lock_kind: Some(kind),
+                    resets_at,
+                    ..
+                } => vec![Err(limit_error(kind, resets_at))],
+                PromptEvent::Error { quota: true, .. } => {
+                    vec![Err(ExecError::QuotaExhausted { reset_at: None })]
+                }
+                PromptEvent::Error { message, .. } => vec![Ok(StreamEvent::Error {
+                    kind: ErrorKind::Transient,
+                    message,
+                })],
+            };
+            futures::stream::iter(out)
+        })
+        .boxed()
 }
 
 /// A typed harness limit as the proxy's lock decision.
@@ -156,13 +289,14 @@ fn stop_reason(acp: &str) -> String {
     }
 }
 
-#[async_trait]
-impl SubscriptionBackend for AcpBackend {
-    async fn execute(
+impl AcpBackend {
+    /// Run one prompt on exactly `account`, mapping its updates with `mapper`.
+    async fn run(
         &self,
         account: &AccountConfig,
         req: &CanonicalRequest,
         ctx: &ExecContext,
+        mapper: UpdateMapper,
     ) -> Result<CanonicalStream, ExecError> {
         // ACP harnesses run their own tools; the HTTP bridge has no channel to
         // call back into client-side tools, so this target is skipped (the
@@ -189,27 +323,29 @@ impl SubscriptionBackend for AcpBackend {
                 model: Some(model),
             })
         });
-        let body = ReceiverStream::new(rx).filter_map(|ev| async move {
-            match ev {
-                PromptEvent::Update(u) => map_update(&u).map(Ok),
-                PromptEvent::Done { stop_reason: r, .. } => Some(Ok(StreamEvent::Stop {
-                    reason: stop_reason(&r),
-                })),
-                PromptEvent::Error {
-                    lock_kind: Some(kind),
-                    resets_at,
-                    ..
-                } => Some(Err(limit_error(kind, resets_at))),
-                PromptEvent::Error { quota: true, .. } => {
-                    Some(Err(ExecError::QuotaExhausted { reset_at: None }))
-                }
-                PromptEvent::Error { message, .. } => Some(Ok(StreamEvent::Error {
-                    kind: ErrorKind::Transient,
-                    message,
-                })),
-            }
-        });
+        let body = map_prompt_events(ReceiverStream::new(rx), mapper);
         Ok(head.chain(body).boxed())
+    }
+}
+
+#[async_trait]
+impl SubscriptionBackend for AcpBackend {
+    async fn execute(
+        &self,
+        account: &AccountConfig,
+        req: &CanonicalRequest,
+        ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        self.run(account, req, ctx, UpdateMapper::chat()).await
+    }
+
+    async fn execute_images(
+        &self,
+        account: &AccountConfig,
+        req: &CanonicalRequest,
+        ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        self.run(account, req, ctx, UpdateMapper::images()).await
     }
 }
 
@@ -279,5 +415,322 @@ mod tests {
             Some(StreamEvent::ThinkingDelta { text: "y".into() })
         );
         assert_eq!(map_update(&json!({"sessionUpdate": "plan"})), None);
+        assert!(map_updates(&json!({"content": {"type": "text", "text": "x"}})).is_empty());
+        // Empty text chunks emit nothing.
+        let empty = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ""}});
+        assert!(map_updates(&empty).is_empty());
+    }
+
+    fn img(media_type: &str, data: &str) -> StreamEvent {
+        StreamEvent::ImageOutput {
+            media_type: media_type.into(),
+            data: data.into(),
+        }
+    }
+
+    #[test]
+    fn message_chunk_image_mapping() {
+        let u = json!({"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "image", "data": "QUJD", "mimeType": "image/webp"}});
+        assert_eq!(map_updates(&u), vec![img("image/webp", "QUJD")]);
+        assert_eq!(map_update(&u), Some(img("image/webp", "QUJD")));
+        let no_mime = json!({"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "image", "data": "QUJD"}});
+        assert_eq!(map_update(&no_mime), Some(img("image/png", "QUJD")));
+        for blank in ["", "   ", "\n\t"] {
+            let no_data = json!({"sessionUpdate": "agent_message_chunk",
+                                 "content": {"type": "image", "data": blank}});
+            assert_eq!(map_update(&no_data), None, "{blank:?}");
+        }
+        // Data is stored trimmed.
+        let padded = json!({"sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "image", "data": " QUJD\n"}});
+        assert_eq!(map_update(&padded), Some(img("image/png", "QUJD")));
+    }
+
+    #[test]
+    fn image_mime_types_must_be_images() {
+        let chunk = |mime: Value| {
+            map_update(&json!({"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "image", "data": "QUJD", "mimeType": mime}}))
+        };
+        assert_eq!(chunk(json!("image/jpeg")), Some(img("image/jpeg", "QUJD")));
+        assert_eq!(
+            chunk(json!(" IMAGE/WebP ")),
+            Some(img("image/webp", "QUJD"))
+        );
+        assert_eq!(
+            chunk(json!("image/svg+xml")),
+            Some(img("image/svg+xml", "QUJD"))
+        );
+        for bad in [
+            json!("text/html"),
+            json!("image/"),
+            json!("application/octet-stream"),
+            json!(""),
+            json!(7),
+        ] {
+            assert_eq!(chunk(bad.clone()), Some(img("image/png", "QUJD")), "{bad}");
+        }
+    }
+
+    /// A `generate_image` tool's output: ACP content-wrapped and bare blocks.
+    fn tool_update(kind: &str, id: &str, status: &str, content: Value) -> Value {
+        json!({"sessionUpdate": kind, "toolCallId": id, "status": status, "content": content})
+    }
+
+    #[test]
+    fn tool_call_update_images() {
+        let u = tool_update(
+            "tool_call_update",
+            "call_1",
+            "completed",
+            json!([
+                {"type": "content", "content": {"type": "text", "text": "Generated an image"}},
+                {"type": "content", "content": {"type": "image", "data": "AAAA", "mimeType": "image/jpeg"}},
+                {"type": "content", "content": {"type": "image", "data": "BBBB"}},
+                {"type": "image", "data": "CCCC", "mimeType": "image/svg+xml"},
+                {"type": "image", "data": ""},
+                {"type": "image", "data": "  "},
+                {"type": "content", "content": {"type": "image"}},
+                {"type": "content", "content": {"type": "image", "data": "DDDD", "mimeType": "text/html"}},
+                {"type": "diff", "path": "a.txt", "newText": "x"}
+            ]),
+        );
+        assert_eq!(
+            UpdateMapper::images().map(&u),
+            vec![
+                img("image/jpeg", "AAAA"),
+                img("image/png", "BBBB"),
+                img("image/svg+xml", "CCCC"),
+                img("image/png", "DDDD"),
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_mapping_ignores_tool_call_images() {
+        let image = json!([{"type": "image", "data": "AAAA", "mimeType": "image/png"}]);
+        for u in [
+            tool_update("tool_call", "c1", "completed", image.clone()),
+            tool_update("tool_call_update", "c1", "completed", image.clone()),
+        ] {
+            assert!(map_updates(&u).is_empty(), "{u}");
+            assert_eq!(map_update(&u), None, "{u}");
+            assert!(UpdateMapper::chat().map(&u).is_empty(), "{u}");
+        }
+    }
+
+    #[test]
+    fn tool_calls_without_images_map_to_nothing() {
+        for u in [
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "in_progress"}),
+            json!({"sessionUpdate": "tool_call_update", "content": "not an array"}),
+            json!({"sessionUpdate": "tool_call_update", "content": []}),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "generate_image"}),
+            tool_update(
+                "tool_call_update",
+                "c",
+                "completed",
+                json!([{"type": "content", "content": {"type": "text", "text": "done"}}]),
+            ),
+        ] {
+            assert!(UpdateMapper::images().map(&u).is_empty(), "{u}");
+        }
+    }
+
+    #[test]
+    fn initial_tool_call_with_completed_image_is_extracted() {
+        let u = tool_update(
+            "tool_call",
+            "call_1",
+            "completed",
+            json!([{"type": "content", "content": {"type": "image", "data": "AAAA", "mimeType": "image/webp"}}]),
+        );
+        assert_eq!(
+            UpdateMapper::images().map(&u),
+            vec![img("image/webp", "AAAA")]
+        );
+    }
+
+    #[test]
+    fn resent_tool_call_images_are_emitted_once() {
+        let mut m = UpdateMapper::images();
+        let a = json!({"type": "image", "data": "AAAA", "mimeType": "image/png"});
+        let b = json!({"type": "content", "content": {"type": "image", "data": "BBBB", "mimeType": "image/png"}});
+        let text = json!({"type": "content", "content": {"type": "text", "text": "done"}});
+        // Started with the first image, updated with both (ACP replaces the
+        // whole content array), completed with both again.
+        assert_eq!(
+            m.map(&tool_update(
+                "tool_call",
+                "call_1",
+                "in_progress",
+                json!([a])
+            )),
+            vec![img("image/png", "AAAA")]
+        );
+        assert_eq!(
+            m.map(&tool_update(
+                "tool_call_update",
+                "call_1",
+                "in_progress",
+                json!([a, b])
+            )),
+            vec![img("image/png", "BBBB")]
+        );
+        assert!(
+            m.map(&tool_update(
+                "tool_call_update",
+                "call_1",
+                "completed",
+                json!([a, b, text])
+            ))
+            .is_empty()
+        );
+        // The same bytes from a different tool call are a different image.
+        assert_eq!(
+            m.map(&tool_update(
+                "tool_call_update",
+                "call_2",
+                "completed",
+                json!([a])
+            )),
+            vec![img("image/png", "AAAA")]
+        );
+        // A fresh mapper (a new request) starts over.
+        assert_eq!(
+            UpdateMapper::images().map(&tool_update(
+                "tool_call_update",
+                "call_1",
+                "completed",
+                json!([a])
+            )),
+            vec![img("image/png", "AAAA")]
+        );
+    }
+
+    #[test]
+    fn distinct_images_in_one_tool_call_are_all_emitted() {
+        let mut m = UpdateMapper::images();
+        let u = tool_update(
+            "tool_call_update",
+            "call_1",
+            "completed",
+            json!([
+                {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+                {"type": "image", "data": "AAAA", "mimeType": "image/jpeg"},
+                {"type": "image", "data": "BBBB", "mimeType": "image/png"}
+            ]),
+        );
+        assert_eq!(
+            m.map(&u),
+            vec![
+                img("image/png", "AAAA"),
+                img("image/jpeg", "AAAA"),
+                img("image/png", "BBBB"),
+            ]
+        );
+    }
+
+    #[test]
+    fn image_digest_framing_is_unambiguous() {
+        assert_ne!(image_digest("ab", "c", "d"), image_digest("a", "bc", "d"));
+        assert_ne!(image_digest("a", "b", "cd"), image_digest("a", "bc", "d"));
+        assert_ne!(image_digest("", "", "x"), image_digest("x", "", ""));
+        assert_eq!(image_digest("a", "b", "c"), image_digest("a", "b", "c"));
+    }
+
+    fn prompt_events() -> Vec<PromptEvent> {
+        let image = json!([{"type": "content",
+                            "content": {"type": "image", "data": "AAAA", "mimeType": "image/png"}}]);
+        vec![
+            PromptEvent::Update(json!({"sessionUpdate": "agent_message_chunk",
+                                       "content": {"type": "text", "text": "drawing"}})),
+            PromptEvent::Update(tool_update("tool_call", "c1", "in_progress", image.clone())),
+            PromptEvent::Update(tool_update("tool_call_update", "c1", "completed", image)),
+            PromptEvent::Done {
+                stop_reason: "end_turn".into(),
+                account_id: "a".into(),
+            },
+        ]
+    }
+
+    async fn collect(mapper: UpdateMapper) -> Vec<StreamEvent> {
+        map_prompt_events(futures::stream::iter(prompt_events()), mapper)
+            .map(|r| r.expect("no stream error"))
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn chat_stream_never_carries_tool_call_images() {
+        // Chat (`execute`) must not turn tool output into assistant images.
+        assert_eq!(
+            collect(UpdateMapper::chat()).await,
+            vec![
+                StreamEvent::TextDelta {
+                    text: "drawing".into()
+                },
+                StreamEvent::Stop {
+                    reason: "end_turn".into()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn image_stream_carries_each_tool_call_image_once() {
+        // Image generation (`execute_images`) gets the tool's image, once.
+        assert_eq!(
+            collect(UpdateMapper::images()).await,
+            vec![
+                StreamEvent::TextDelta {
+                    text: "drawing".into()
+                },
+                img("image/png", "AAAA"),
+                StreamEvent::Stop {
+                    reason: "end_turn".into()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_errors_map_to_limits_and_transient_errors() {
+        let evs = vec![
+            PromptEvent::Error {
+                quota: false,
+                message: "-32602: unsupported model".into(),
+                lock_kind: None,
+                resets_at: None,
+            },
+            PromptEvent::Error {
+                quota: true,
+                message: "quota".into(),
+                lock_kind: None,
+                resets_at: None,
+            },
+            PromptEvent::Error {
+                quota: false,
+                message: "slow down".into(),
+                lock_kind: Some(LockKind::Transient),
+                resets_at: None,
+            },
+        ];
+        let out: Vec<_> = map_prompt_events(futures::stream::iter(evs), UpdateMapper::images())
+            .collect()
+            .await;
+        assert_eq!(
+            out,
+            vec![
+                Ok(StreamEvent::Error {
+                    kind: ErrorKind::Transient,
+                    message: "-32602: unsupported model".into()
+                }),
+                Err(ExecError::QuotaExhausted { reset_at: None }),
+                Err(ExecError::RateLimited { retry_at: None }),
+            ]
+        );
     }
 }

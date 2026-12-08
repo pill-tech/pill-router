@@ -65,4 +65,16 @@ pub trait SubscriptionBackend: Send + Sync {
         req: &CanonicalRequest,
         ctx: &ExecContext,
     ) -> Result<CanonicalStream, ExecError>;
+
+    /// Run an image-generation prompt (`/v1/images/generations`). A backend
+    /// may also surface images its harness tools produce here, which chat
+    /// requests must never see; by default it is [`Self::execute`].
+    async fn execute_images(
+        &self,
+        account: &AccountConfig,
+        req: &CanonicalRequest,
+        ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        self.execute(account, req, ctx).await
+    }
 }
