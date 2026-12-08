@@ -90,7 +90,11 @@ fn used_of(w: &Value) -> Option<f64> {
         num(first(w, &["remaining_fraction", "remainingFraction"]))
             .map(|f| ((1.0 - f) * 100.0).clamp(0.0, 100.0))?
     };
-    Some(if used >= NEAR_EXHAUSTED_USED_PCT { 100.0 } else { used })
+    Some(if used >= NEAR_EXHAUSTED_USED_PCT {
+        100.0
+    } else {
+        used
+    })
 }
 
 fn resets_of(w: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
