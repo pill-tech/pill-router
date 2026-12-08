@@ -77,12 +77,20 @@ use crate::protocol::{PROTOCOL_VERSION, methods};
 use crate::signin::SigninSettings;
 use crate::util::{first, num, parse_time};
 
+/// Usage at or above this counts as spent. Google refuses an Antigravity
+/// account with a sliver of its window left (seen: 99.4% used answered
+/// "Usage Limit Reached"), while a window under 100% still counts as open
+/// here, so the account would keep being leased until the window reset.
+pub const NEAR_EXHAUSTED_USED_PCT: f64 = 99.0;
+
 fn used_of(w: &Value) -> Option<f64> {
-    if let Some(u) = num(first(w, &["used_percent", "used_pct", "utilization"])) {
-        return Some(u.clamp(0.0, 100.0));
-    }
-    num(first(w, &["remaining_fraction", "remainingFraction"]))
-        .map(|f| ((1.0 - f) * 100.0).clamp(0.0, 100.0))
+    let used = if let Some(u) = num(first(w, &["used_percent", "used_pct", "utilization"])) {
+        u.clamp(0.0, 100.0)
+    } else {
+        num(first(w, &["remaining_fraction", "remainingFraction"]))
+            .map(|f| ((1.0 - f) * 100.0).clamp(0.0, 100.0))?
+    };
+    Some(if used >= NEAR_EXHAUSTED_USED_PCT { 100.0 } else { used })
 }
 
 fn resets_of(w: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -1885,6 +1893,29 @@ mod tests {
         assert!((get("family_five_hour:gemini_argon").used_pct - 90.0).abs() < 1e-9);
         assert!(!get("family_five_hour:claude_gpt").eligible);
         assert!(!get("family_seven_day:claude_gpt").eligible);
+    }
+
+    #[test]
+    fn a_window_with_a_sliver_left_counts_as_spent() {
+        // Live: 99.4% used answered "Usage Limit Reached" and kept being leased.
+        let v = json!({"groups": [{
+            "displayName": "Gemini Models",
+            "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.6},
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.006,
+                 "resetTime": "2030-12-08T16:11:14Z"}
+            ]
+        }]});
+        let r = parse_antigravity_quota(&v);
+        let get = |k: &str| r.buckets.iter().find(|b| b.key.to_string() == k).unwrap();
+        assert_eq!(get("family_five_hour:gemini").used_pct, 100.0);
+        assert!((get("family_seven_day:gemini").used_pct - 40.0).abs() < 1e-9);
+
+        let below = json!({"families": {"gemini": {"five_hour": {"used_percent": 98.9}}}});
+        let r = parse_antigravity_quota(&below);
+        assert_eq!(r.buckets[0].used_pct, 98.9);
+        let at = json!({"families": {"gemini": {"five_hour": {"used_percent": 99.0}}}});
+        assert_eq!(parse_antigravity_quota(&at).buckets[0].used_pct, 100.0);
     }
 
     /// A live-shaped `retrieveUserQuotaSummary` answer: the Gemini weekly
