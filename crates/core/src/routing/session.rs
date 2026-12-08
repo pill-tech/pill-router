@@ -115,7 +115,9 @@ where
 /// "session_id"}`), the same object serialized as a string, or the legacy
 /// `user_<hash>_account_<uuid>_session_<uuid>` string. Only the session id is
 /// kept, so the key stays stable when the account part appears or changes
-/// mid-conversation. Anything else falls back to the trimmed raw value.
+/// mid-conversation. The legacy suffix is only taken from strings of that
+/// exact shape (so `alice_session_1` and `bob_session_1` stay distinct).
+/// Anything else falls back to the trimmed raw value.
 fn normalize_user_id(v: &Value) -> Option<String> {
     fn from_object(o: &serde_json::Map<String, Value>) -> Option<String> {
         ["session_id", "conversation_id"].iter().find_map(|k| {
@@ -141,10 +143,13 @@ fn normalize_user_id(v: &Value) -> Option<String> {
                     }
                 }
             }
-            if let Some((_, suffix)) = s.rsplit_once("_session_") {
-                let suffix = suffix.trim();
-                if !suffix.is_empty() {
-                    return Some(suffix.to_string());
+            let legacy = s.starts_with("user_") && s.contains("_account_");
+            if legacy {
+                if let Some((_, suffix)) = s.rsplit_once("_session_") {
+                    let suffix = suffix.trim();
+                    if !suffix.is_empty() {
+                        return Some(suffix.to_string());
+                    }
                 }
             }
             Some(s.to_string())
@@ -363,6 +368,18 @@ impl AffinityTable {
         out
     }
 
+    /// Put changes from a failed flush back, so the next flush writes them.
+    /// The next flush reads each binding's state at that time, so an update
+    /// made since the failed flush wins over the one that failed.
+    pub fn requeue(&self, changes: &[AffinityChange]) {
+        let mut g = self.inner.lock();
+        for c in changes {
+            let (model, session_hash) = change_key(c);
+            let k = (model.to_string(), session_hash.to_string());
+            g.mark(&k);
+        }
+    }
+
     /// Drop bindings idle past `ttl`. Storage is pruned separately by age.
     pub fn prune(&self, now: DateTime<Utc>, ttl: Duration) -> usize {
         let mut g = self.inner.lock();
@@ -531,13 +548,62 @@ mod tests {
             assert!(extract_session_key(None, |_| None, Some(&body)).is_none());
         }
         // A trailing `_session_` with nothing after it keeps the raw value.
-        let body = json!({"metadata": {"user_id": "user_x_session_"}});
+        let body = json!({"metadata": {"user_id": "user_x_account_y_session_"}});
         assert_eq!(
             extract_session_key(None, |_| None, Some(&body))
                 .unwrap()
                 .value,
-            "user_x_session_"
+            "user_x_account_y_session_"
         );
+    }
+
+    #[test]
+    fn only_the_claude_code_legacy_shape_is_cut_to_its_session_part() {
+        let key = |user_id: &str| {
+            extract_session_key(
+                None,
+                |_| None,
+                Some(&json!({"metadata": {"user_id": user_id}})),
+            )
+            .unwrap()
+            .value
+        };
+        // unrelated ids sharing a `_session_` suffix never collide
+        assert_eq!(key("alice_session_1"), "alice_session_1");
+        assert_eq!(key("bob_session_1"), "bob_session_1");
+        assert_ne!(key("alice_session_1"), key("bob_session_1"));
+        // `user_` prefix without `_account_` is not the legacy shape
+        assert_eq!(key("user_abc_session_9"), "user_abc_session_9");
+        // the legacy shape still reduces to the session id
+        assert_eq!(key("user_abc_account_x_session_9"), "9");
+    }
+
+    #[test]
+    fn requeued_changes_are_written_again_with_the_latest_state() {
+        let t = AffinityTable::new();
+        let now = Utc::now();
+        t.enable_persistence();
+        t.bind("m", "s1", "acct:a", now);
+        t.bind("m", "s2", "acct:a", now);
+        t.unbind("m", "s2");
+        let failed = t.take_changes();
+        assert_eq!(failed.len(), 2);
+        assert!(t.take_changes().is_empty());
+        // s1 moves while the failed batch is waiting
+        t.bind("m", "s1", "acct:b", now + Duration::seconds(1));
+        t.requeue(&failed);
+        let again = t.take_changes();
+        assert_eq!(again.len(), 2);
+        assert!(again.contains(&AffinityChange::Upsert {
+            model: "m".into(),
+            session_hash: session_hash("s1"),
+            target: "acct:b".into(),
+            last_used: now + Duration::seconds(1),
+        }));
+        assert!(again.contains(&AffinityChange::Remove {
+            model: "m".into(),
+            session_hash: session_hash("s2"),
+        }));
     }
 
     #[test]

@@ -240,13 +240,8 @@ impl ModelPoolRouter {
         self.locks.observe_success(target_key, sent_at)
     }
 
-    /// Upstream rejection. `until` defaults to 30s (transient) or 1h (hard).
-    ///
-    /// Transient rejections are counted per target: once
-    /// [`TRANSIENT_ESCALATION_THRESHOLD`] arrive in a row (no success sent
-    /// after them), the lock is stretched to at least
-    /// [`TRANSIENT_ESCALATED_LOCK_SECS`] so pinned sessions fail over instead
-    /// of waiting on a target that keeps failing.
+    /// Upstream rejection of a request sent now. See
+    /// [`ModelPoolRouter::observe_rejection_at`].
     pub fn observe_rejection(
         &self,
         target_key: &str,
@@ -254,6 +249,28 @@ impl ModelPoolRouter {
         retry_after: Option<Duration>,
         until: Option<DateTime<Utc>>,
         reason: &str,
+    ) {
+        self.observe_rejection_at(target_key, kind, retry_after, until, reason, None);
+    }
+
+    /// Upstream rejection of a request sent at `sent_at` (now when `None`).
+    /// `until` defaults to 30s (transient) or 1h (hard).
+    ///
+    /// Transient rejections are counted per target, by send time (see
+    /// [`QuotaLockTable::record_transient`]): once
+    /// [`TRANSIENT_ESCALATION_THRESHOLD`] arrive in a row (no success sent
+    /// after them), the lock is stretched to at least
+    /// [`TRANSIENT_ESCALATED_LOCK_SECS`] so pinned sessions fail over instead
+    /// of waiting on a target that keeps failing. Failures of requests that
+    /// were in flight together count once but still extend the lock.
+    pub fn observe_rejection_at(
+        &self,
+        target_key: &str,
+        kind: LockKind,
+        retry_after: Option<Duration>,
+        until: Option<DateTime<Utc>>,
+        reason: &str,
+        sent_at: Option<DateTime<Utc>>,
     ) {
         let now = self.clock.now();
         let until = until
@@ -263,7 +280,8 @@ impl ModelPoolRouter {
                 LockKind::Hard => now + Duration::hours(1),
             });
         if kind == LockKind::Transient {
-            let streak = self.locks.record_transient(target_key, now);
+            let sent_at = sent_at.unwrap_or(now).min(now);
+            let streak = self.locks.record_transient(target_key, sent_at, now);
             if streak >= TRANSIENT_ESCALATION_THRESHOLD {
                 let until = until.max(now + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS));
                 let reason = format!("{reason} (transient failure {streak} in a row)");
@@ -1424,5 +1442,53 @@ mod tests {
             serde_json::json!({"decision": "cold_rotation", "from": "acct:a", "to": "acct:b", "idle_secs": 700})
         );
         assert_eq!(serde_json::from_value::<AffinityDecision>(v).unwrap(), d);
+    }
+
+    #[test]
+    fn overlapping_failures_from_one_blip_never_escalate() {
+        let (r, clock) = router();
+        let c = cfg();
+        let s = sess("pinned");
+        r.bind(M, &s, "acct:a");
+        // three requests sent together all fail in the same blip
+        let sent = r.now();
+        for _ in 0..3 {
+            clock.advance(Duration::milliseconds(200));
+            r.observe_rejection_at(
+                "acct:a",
+                LockKind::Transient,
+                Some(Duration::seconds(5)),
+                None,
+                "529",
+                Some(sent),
+            );
+        }
+        assert_eq!(r.locks().transient_streak("acct:a"), 1);
+        let lock = r.locks().get("acct:a", r.now()).unwrap();
+        assert_eq!(lock.remaining(r.now()), Duration::seconds(5));
+        assert!(!lock.reason.contains("in a row"));
+        assert!(matches!(
+            r.plan(&c, M, Some(&s)).unwrap().affinity,
+            AffinityDecision::WaitThenUse { wait_ms: 5000, .. }
+        ));
+        // retries each sent after the previous failure do escalate on strike 3
+        for _ in 0..2 {
+            clock.advance(Duration::seconds(6));
+            let sent = r.now();
+            clock.advance(Duration::milliseconds(300));
+            r.observe_rejection_at(
+                "acct:a",
+                LockKind::Transient,
+                Some(Duration::seconds(5)),
+                None,
+                "529",
+                Some(sent),
+            );
+        }
+        assert_eq!(r.locks().transient_streak("acct:a"), 3);
+        assert!(matches!(
+            r.plan(&c, M, Some(&s)).unwrap().affinity,
+            AffinityDecision::Failover { .. }
+        ));
     }
 }

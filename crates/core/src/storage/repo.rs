@@ -951,10 +951,14 @@ impl Database {
     }
 
     /// Write the binding changes `table` collected since the last flush.
-    /// Returns how many were written.
+    /// Returns how many were written. On error the changes go back into the
+    /// table, so the next flush retries them (no upsert or removal is lost).
     pub fn flush_session_affinity(&self, table: &AffinityTable) -> CoreResult<usize> {
         let changes = table.take_changes();
-        self.apply_session_affinity_changes(&changes)?;
+        if let Err(e) = self.apply_session_affinity_changes(&changes) {
+            table.requeue(&changes);
+            return Err(e);
+        }
         Ok(changes.len())
     }
 
@@ -1884,5 +1888,33 @@ mod tests {
         );
         assert!(db.delete_session_affinity("m", "h").unwrap());
         assert!(!db.delete_session_affinity("m", "h").unwrap());
+    }
+
+    #[test]
+    fn failed_affinity_flush_keeps_its_changes_for_the_next_one() {
+        use crate::routing::session_hash;
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let table = AffinityTable::new();
+        table.enable_persistence();
+        table.bind("m", "keep", "acct:a", now);
+        table.bind("m", "drop", "acct:a", now);
+        db.flush_session_affinity(&table).unwrap();
+        table.unbind("m", "drop");
+        table.bind("m", "keep", "acct:b", now + chrono::Duration::seconds(1));
+        // storage briefly unavailable
+        db.with(|c| c.execute_batch("ALTER TABLE session_affinity RENAME TO sa_away"))
+            .unwrap();
+        assert!(db.flush_session_affinity(&table).is_err());
+        db.with(|c| c.execute_batch("ALTER TABLE sa_away RENAME TO session_affinity"))
+            .unwrap();
+        // the next flush writes both the move and the removal
+        assert_eq!(db.flush_session_affinity(&table).unwrap(), 2);
+        let rows = db
+            .load_session_affinity(now - chrono::Duration::hours(1))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_hash, session_hash("keep"));
+        assert_eq!(rows[0].target, "acct:b");
     }
 }

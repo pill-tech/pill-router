@@ -11,7 +11,7 @@ use axum::response::Response;
 use axum::routing::post;
 use chrono::{Duration, Utc};
 use common::*;
-use pill_router_core::quota::{BucketKey, BucketKind};
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{
     AffinityDecision, LockKind, RoutingHint, RoutingHintKind, SessionKey, SessionKeySource,
 };
@@ -26,12 +26,13 @@ const SONNET: &str = "claude-sonnet-5-5";
 const TOKEN_A: &str = "at-affinity-acct-a-0001";
 const TOKEN_B: &str = "at-affinity-acct-b-0002";
 
-/// One scripted upstream reply.
+/// One scripted upstream reply: a JSON body, or an SSE stream when `sse` is set.
 #[derive(Clone)]
 struct Reply {
     status: u16,
     headers: Vec<(&'static str, String)>,
     body: Value,
+    sse: Option<String>,
 }
 
 /// A Claude `/v1/messages` mock: replies are queued per bearer token; an empty
@@ -83,7 +84,10 @@ impl Upstream {
                         .and_then(VecDeque::pop_front);
                     match next {
                         Some(r) => {
-                            let mut resp: Response = json_resp(r.status, r.body);
+                            let mut resp: Response = match r.sse {
+                                Some(text) => sse(text),
+                                None => json_resp(r.status, r.body),
+                            };
                             for (k, v) in r.headers {
                                 resp.headers_mut().insert(k, v.parse().unwrap());
                             }
@@ -180,7 +184,20 @@ fn status(code: u16, body: Value) -> Reply {
         status: code,
         headers: Vec::new(),
         body,
+        sse: None,
     }
+}
+
+fn with_header(mut r: Reply, name: &'static str, value: &str) -> Reply {
+    r.headers.push((name, value.to_string()));
+    r
+}
+
+fn overloaded_529() -> Reply {
+    status(
+        529,
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+    )
 }
 
 fn unified_rejection(claim: &str, reset: chrono::DateTime<Utc>) -> Reply {
@@ -198,6 +215,7 @@ fn unified_rejection(claim: &str, reset: chrono::DateTime<Utc>) -> Reply {
             ),
         ],
         body: json!({"type": "error", "error": {"type": "rate_limit_error", "message": "rate limited"}}),
+        sse: None,
     }
 }
 
@@ -269,6 +287,33 @@ fn scoped_rejection_marks_only_its_bucket_and_never_locks_the_account() {
     let e = q.eligibility(SONNET, t0);
     assert!(!e.eligible);
     assert_eq!(e.reason.as_deref(), Some("EXHAUSTED:scoped_weekly:sonnet"));
+
+    // A later rejection naming an earlier reset keeps the known later one.
+    let mut h = HeaderMap::new();
+    for (k, v) in [
+        ("anthropic-ratelimit-unified-status", "rejected".to_string()),
+        (
+            "anthropic-ratelimit-unified-representative-claim",
+            "seven_day_sonnet".into(),
+        ),
+        (
+            "anthropic-ratelimit-unified-reset",
+            (t0 + Duration::days(1)).timestamp().to_string(),
+        ),
+    ] {
+        h.insert(k, v.parse().unwrap());
+    }
+    applier.apply_detailed(
+        &router,
+        &acct,
+        &parse_unified_headers(&h),
+        t0 + Duration::milliseconds(500),
+    );
+    let q = router.quotas().get("a").unwrap();
+    let b = q
+        .bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "sonnet"))
+        .unwrap();
+    assert_eq!(b.resets_at.unwrap().timestamp(), reset.timestamp());
 
     // An account-wide claim still locks the whole account.
     let mut h = HeaderMap::new();
@@ -396,19 +441,15 @@ async fn transient_blips_keep_pinned_sessions_and_repeated_5xx_escalates() {
     let up = Upstream::default();
     let clock = ManualClock::new(Utc::now());
     let h = harness(&up.spawn().await, Some(clock.clone()));
-    for s in ["s1", "s2", "s3", "s4"] {
+    for s in ["s2", "s3", "s4"] {
         assert!(ask(&h, OPUS, s).await.1.contains("from a"), "{s}");
     }
+    // The failing requests come from new conversations (no warm account to
+    // retry on), one after another.
 
     // 1) A 529 without Retry-After: a 5s lock, within the 8s wait budget.
-    up.push(
-        TOKEN_A,
-        status(
-            529,
-            json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
-        ),
-    );
-    let (st, body) = ask(&h, OPUS, "s1").await;
+    up.push(TOKEN_A, overloaded_529());
+    let (st, body) = ask(&h, OPUS, "f1").await;
     assert_eq!(st, 200);
     assert!(body.contains("from b"));
     let lock = h.router.locks().get("acct:a", clock.now()).unwrap();
@@ -434,7 +475,7 @@ async fn transient_blips_keep_pinned_sessions_and_repeated_5xx_escalates() {
             json!({"type": "error", "error": {"type": "rate_limit_error", "message": "Error"}}),
         ),
     );
-    assert!(ask(&h, OPUS, "s2").await.1.contains("from b"));
+    assert!(ask(&h, OPUS, "f2").await.1.contains("from b"));
     assert!(matches!(
         decision(&h, OPUS, "s3"),
         AffinityDecision::WaitThenUse { wait_ms: 5000, .. }
@@ -450,7 +491,7 @@ async fn transient_blips_keep_pinned_sessions_and_repeated_5xx_escalates() {
             json!({"type": "error", "error": {"type": "api_error", "message": "unavailable"}}),
         ),
     );
-    assert!(ask(&h, OPUS, "s3").await.1.contains("from b"));
+    assert!(ask(&h, OPUS, "f3").await.1.contains("from b"));
     let lock = h.router.locks().get("acct:a", clock.now()).unwrap();
     let cfg = h.state.config.current();
     assert!(
@@ -464,6 +505,187 @@ async fn transient_blips_keep_pinned_sessions_and_repeated_5xx_escalates() {
     assert!(ask(&h, OPUS, "s4").await.1.contains("from b"));
     assert_eq!(up.hits()[before..], [("b".to_string(), OPUS.to_string())]);
     assert_eq!(bound(&h, OPUS, "s4").as_deref(), Some("acct:b"));
+}
+
+#[tokio::test]
+async fn requests_failing_together_in_one_blip_count_once() {
+    let up = Upstream::default();
+    let clock = ManualClock::new(Utc::now());
+    let h = harness(&up.spawn().await, Some(clock.clone()));
+    assert!(ask(&h, OPUS, "pinned").await.1.contains("from a"));
+    for _ in 0..3 {
+        up.push(TOKEN_A, overloaded_529());
+    }
+    // three requests in flight together (same send time) all hit the blip
+    let (r1, r2, r3) = tokio::join!(
+        ask(&h, OPUS, "c1"),
+        ask(&h, OPUS, "c2"),
+        ask(&h, OPUS, "c3")
+    );
+    for (st, body) in [r1, r2, r3] {
+        assert_eq!(st, 200);
+        assert!(body.contains("from b"), "{body}");
+    }
+    assert!(up.hits().iter().filter(|(a, _)| a == "a").count() >= 2);
+    assert_eq!(h.router.locks().transient_streak("acct:a"), 1);
+    let lock = h.router.locks().get("acct:a", clock.now()).unwrap();
+    assert_eq!(lock.kind, LockKind::Transient);
+    assert_eq!(lock.remaining(clock.now()), Duration::seconds(5));
+    // the pinned session still just waits out the blip
+    assert_eq!(
+        decision(&h, OPUS, "pinned"),
+        AffinityDecision::WaitThenUse {
+            target: "acct:a".into(),
+            wait_ms: 5000
+        }
+    );
+    assert_eq!(bound(&h, OPUS, "pinned").as_deref(), Some("acct:a"));
+}
+
+#[tokio::test]
+async fn allowed_headers_on_a_failing_stream_do_not_reset_the_streak() {
+    let up = Upstream::default();
+    let clock = ManualClock::new(Utc::now());
+    let h = harness(&up.spawn().await, Some(clock.clone()));
+    // A 200 with healthy unified headers whose stream then errors.
+    let failing_200 = || {
+        Reply {
+        status: 200,
+        headers: vec![
+            ("anthropic-ratelimit-unified-status", "allowed".into()),
+            ("anthropic-ratelimit-unified-5h-utilization", "0.5".into()),
+        ],
+        body: json!(null),
+        sse: Some(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+                .into(),
+        ),
+    }
+    };
+    // `b` has used more of its 5h window than the 50% the headers report for
+    // `a`, so every new conversation still tries `a` first.
+    let mut qb = AccountQuota::new("b", SubscriptionProvider::ClaudeCode, clock.now());
+    qb.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        90.0,
+        Some(clock.now() + Duration::hours(4)),
+    ));
+    h.router.quotas().upsert(qb);
+    for (i, s) in ["n1", "n2", "n3"].into_iter().enumerate() {
+        up.push(TOKEN_A, failing_200());
+        let (st, body) = ask(&h, OPUS, s).await;
+        assert_eq!(st, 200);
+        assert!(body.contains("from b"), "round {i}: {body}");
+        assert_eq!(h.router.locks().transient_streak("acct:a"), i as u32 + 1);
+        clock.advance(Duration::seconds(6));
+    }
+    clock.advance(Duration::seconds(-6));
+    let lock = h.router.locks().get("acct:a", clock.now()).unwrap();
+    let cfg = h.state.config.current();
+    assert!(
+        lock.remaining(clock.now()).num_milliseconds() as u64 > cfg.affinity.short_lock_wait_ms,
+        "{lock:?}"
+    );
+    // the headers still updated the quota graph
+    let q = h.router.quotas().get("a").unwrap();
+    assert_eq!(
+        q.bucket(&BucketKey::new(BucketKind::FiveHour))
+            .unwrap()
+            .used_pct,
+        50.0
+    );
+}
+
+#[tokio::test]
+async fn warm_session_waits_out_a_brief_blip_and_stays_on_its_account() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    assert!(ask(&h, OPUS, "warm").await.1.contains("from a"));
+    // a 529 asking for a 1s pause, then a normal reply
+    up.push(TOKEN_A, with_header(overloaded_529(), "retry-after", "1"));
+    let before = up.hits().len();
+    let (st, body) = ask(&h, OPUS, "warm").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from a"), "{body}");
+    assert_eq!(
+        up.hits()[before..],
+        [
+            ("a".to_string(), OPUS.to_string()),
+            ("a".to_string(), OPUS.to_string())
+        ]
+    );
+    assert_eq!(bound(&h, OPUS, "warm").as_deref(), Some("acct:a"));
+    // the success sent after the blip cleared it
+    assert_eq!(h.router.locks().transient_streak("acct:a"), 0);
+    assert!(h.router.locks().get("acct:a", h.router.now()).is_none());
+
+    // A second failure on the retry is a real second strike: move on.
+    up.push(TOKEN_A, with_header(overloaded_529(), "retry-after", "1"));
+    up.push(TOKEN_A, with_header(overloaded_529(), "retry-after", "1"));
+    let before = up.hits().len();
+    let (_, body) = ask(&h, OPUS, "warm").await;
+    assert!(body.contains("from b"), "{body}");
+    let hits: Vec<_> = up.hits()[before..].iter().map(|(a, _)| a.clone()).collect();
+    assert_eq!(hits, ["a", "a", "b"]);
+    assert_eq!(h.router.locks().transient_streak("acct:a"), 2);
+}
+
+#[tokio::test]
+async fn waiting_session_skips_an_account_that_turns_hard_while_it_waits() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    assert!(ask(&h, OPUS, "p1").await.1.contains("from a"));
+    h.router.observe_rejection(
+        "acct:a",
+        LockKind::Transient,
+        Some(Duration::seconds(1)),
+        None,
+        "529",
+    );
+    assert!(matches!(
+        decision(&h, OPUS, "p1"),
+        AffinityDecision::WaitThenUse { .. }
+    ));
+    let router = h.router.clone();
+    let turn_hard = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        router.observe_rejection("acct:a", LockKind::Hard, None, None, "quota exhausted");
+    });
+    let before = up.hits().len();
+    let (st, body) = ask(&h, OPUS, "p1").await;
+    turn_hard.await.unwrap();
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    assert_eq!(up.hits()[before..], [("b".to_string(), OPUS.to_string())]);
+}
+
+#[tokio::test]
+async fn mismatched_scope_pause_is_short_and_not_a_strike() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    // an Opus request answered with a Sonnet-scoped weekly rejection that
+    // asks to retry in three days
+    let three_days = (3 * 24 * 3600).to_string();
+    up.push(
+        TOKEN_A,
+        with_header(
+            unified_rejection("seven_day_sonnet", Utc::now() + Duration::days(3)),
+            "retry-after",
+            &three_days,
+        ),
+    );
+    let (st, body) = ask(&h, OPUS, "o1").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    let now = h.router.now();
+    let lock = h.router.locks().get("acct:a", now).unwrap();
+    assert_eq!(lock.kind, LockKind::Transient);
+    assert!(lock.remaining(now) <= Duration::seconds(5), "{lock:?}");
+    assert_eq!(h.router.locks().transient_streak("acct:a"), 0);
+    // Opus stays eligible on `a`; only Sonnet is paused there
+    let q = h.router.quotas().get("a").unwrap();
+    assert!(q.eligibility(OPUS, now).eligible);
+    assert!(!q.eligibility(SONNET, now).eligible);
 }
 
 #[tokio::test]

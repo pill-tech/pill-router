@@ -337,6 +337,10 @@ impl RateLimitApplier {
     }
 
     /// Returns `true` when the snapshot was applied to the quota graph.
+    ///
+    /// Outside the request path (where nothing else reports success), a
+    /// snapshot that is not a rejection also counts as a success for the
+    /// account's locks.
     pub fn apply(
         &self,
         router: &ModelPoolRouter,
@@ -344,15 +348,23 @@ impl RateLimitApplier {
         rl: &UnifiedRateLimit,
         sent_at: DateTime<Utc>,
     ) -> bool {
-        self.apply_detailed(router, account, rl, sent_at).applied
+        let out = self.apply_detailed(router, account, rl, sent_at);
+        if out.applied && !rl.rejected() {
+            router.observe_success(&account_key(&account.id), sent_at);
+        }
+        out.applied
     }
 
-    /// Like [`RateLimitApplier::apply`], also reporting a model-scoped rejection.
+    /// Apply a snapshot to the quota graph and report a model-scoped rejection.
     ///
     /// A rejection whose `representative_claim` is scoped to one model family
     /// (e.g. `seven_day_sonnet`) only exhausts that family's scoped weekly
     /// bucket, so other models on the account keep their sessions. Any other
     /// rejection locks the whole account until its reset.
+    ///
+    /// Never reports success: a response can carry `allowed` headers and still
+    /// fail (a 5xx, or a 200 whose stream then errors). On the request path
+    /// only a committed response clears locks and transient streaks.
     pub fn apply_detailed(
         &self,
         router: &ModelPoolRouter,
@@ -396,17 +408,17 @@ impl RateLimitApplier {
                 .cloned()
                 .unwrap_or_else(|| QuotaBucket::new(k.clone(), 0.0, None));
             b.used_pct = 100.0;
-            // Keep a known reset unless the rejection names a newer one.
-            if let Some(r) = rl.reset.filter(|r| *r > now) {
-                b.resets_at = Some(r);
-            } else if b.resets_at.is_none_or(|r| r <= now) {
-                b.resets_at = rl
-                    .seven_day
-                    .as_ref()
-                    .and_then(|w| w.reset)
-                    .filter(|r| *r > now)
-                    .or(Some(now + Duration::hours(1)));
-            }
+            // Keep a known future reset unless the rejection names a later one;
+            // with neither, retry the scope in an hour.
+            let named = rl
+                .reset
+                .or(rl.seven_day.as_ref().and_then(|w| w.reset))
+                .filter(|r| *r > now);
+            let known = b.resets_at.filter(|r| *r > now);
+            b.resets_at = match (known, named) {
+                (Some(k), Some(n)) => Some(k.max(n)),
+                (k, n) => k.or(n).or(Some(now + Duration::hours(1))),
+            };
             q.upsert_bucket(b);
             q.updated_at = now;
             router.quotas().upsert(q);
@@ -465,9 +477,6 @@ impl RateLimitApplier {
         }
         q.updated_at = now;
         router.quotas().upsert(q);
-        if !rl.rejected() {
-            router.observe_success(&key, sent_at);
-        }
         out
     }
 }

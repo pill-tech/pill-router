@@ -19,6 +19,7 @@ use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, OAuthCredential, RouterConfig, SubscriptionProvider,
 };
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::backend::{CanonicalStream, ExecContext, ExecError};
@@ -915,6 +916,8 @@ struct Engine<'a> {
     /// The router injected `stream_options.include_usage` into a passthrough
     /// chat stream: drop the usage-only final chunk before the client sees it.
     strip_usage_chunk: bool,
+    /// The last attempt failed with a transient error (set by `reject`).
+    transient_failure: AtomicBool,
 }
 
 impl<'a> Engine<'a> {
@@ -994,15 +997,21 @@ impl<'a> Engine<'a> {
     }
 
     /// Handle an upstream rejection for `target` (locks + breaker + error event).
+    /// `sent_at` is when the failing attempt was sent: transient failures are
+    /// counted toward escalation by send time, so attempts that were in flight
+    /// together count once.
     fn reject(
         &self,
         t: &Target<'_>,
+        sent_at: DateTime<Utc>,
         kind: ErrorKind,
         status: Option<StatusCode>,
         retry: Option<ChronoDuration>,
         msg: &str,
     ) {
         self.record_rejection(t, kind, status, msg);
+        self.transient_failure
+            .store(kind == ErrorKind::Transient, Ordering::Relaxed);
         match kind {
             ErrorKind::QuotaExhausted => {
                 self.state
@@ -1014,9 +1023,14 @@ impl<'a> Engine<'a> {
                     self.state.pool.record_failure(p);
                 }
                 let retry = retry.or(Some(ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS)));
-                self.state
-                    .router
-                    .observe_rejection(&t.key, LockKind::Transient, retry, None, msg);
+                self.state.router.observe_rejection_at(
+                    &t.key,
+                    LockKind::Transient,
+                    retry,
+                    None,
+                    msg,
+                    Some(sent_at),
+                );
             }
             ErrorKind::Auth => {
                 if let Some(a) = t.account {
@@ -1432,11 +1446,19 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 Err((ErrorKind::Invalid, Some(status), _, text)) => {
-                    self.reject(&target, ErrorKind::Invalid, Some(status), None, &text);
+                    self.reject(
+                        &target,
+                        sent_at,
+                        ErrorKind::Invalid,
+                        Some(status),
+                        None,
+                        &text,
+                    );
                     return Outcome::Client(self.client_error(status, &text, p.dialect));
                 }
                 Err((kind, status, headers, text)) => {
-                    self.reject(&target, kind, status, retry_hint(&headers, &text), &text);
+                    let retry = retry_hint(&headers, &text);
+                    self.reject(&target, sent_at, kind, status, retry, &text);
                     return Outcome::Next(text);
                 }
             }
@@ -1634,13 +1656,22 @@ impl<'a> Engine<'a> {
                         self.record_rejection(&target, ErrorKind::QuotaExhausted, status, &text);
                     } else {
                         // A scope that does not match this model: back off
-                        // briefly rather than pausing the whole account.
-                        self.reject(
-                            &target,
-                            ErrorKind::Transient,
-                            status,
-                            retry_hint(&headers, &text),
-                            &text,
+                        // briefly rather than pausing the whole account. The
+                        // pause is capped (a weekly limit's Retry-After can be
+                        // days) and is not a sign the account is failing, so
+                        // it does not count toward escalation.
+                        self.record_rejection(&target, ErrorKind::Transient, status, &text);
+                        let cap = ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS);
+                        let pause = retry_hint(&headers, &text)
+                            .filter(|d| *d > ChronoDuration::zero())
+                            .map_or(cap, |d| d.min(cap));
+                        let now = self.state.router.now();
+                        self.state.router.locks().observe_rejection(
+                            &target.key,
+                            LockKind::Transient,
+                            now,
+                            now + pause,
+                            text.clone(),
                         );
                     }
                     Outcome::Next(text)
@@ -1669,7 +1700,8 @@ impl<'a> Engine<'a> {
                             o => return o,
                         }
                     }
-                    self.reject(&target, kind, status, retry_hint(&headers, &text), &text);
+                    let retry = retry_hint(&headers, &text);
+                    self.reject(&target, sent_at, kind, status, retry, &text);
                     Outcome::Next(text)
                 }
             };
@@ -1748,10 +1780,10 @@ impl<'a> Engine<'a> {
                         }
                     })
                     .boxed(),
-                Ok(Err(e)) => return self.backend_error(&target, e),
+                Ok(Err(e)) => return self.backend_error(&target, sent_at, e),
                 Err(_) => {
                     let msg = "timed out starting the harness session";
-                    self.reject(&target, ErrorKind::Transient, None, None, msg);
+                    self.reject(&target, sent_at, ErrorKind::Transient, None, None, msg);
                     return Outcome::Next(msg.into());
                 }
             };
@@ -1773,14 +1805,15 @@ impl<'a> Engine<'a> {
             Peek::Failed { kind, message } => {
                 let typed = first_err.lock().unwrap_or_else(|p| p.into_inner()).take();
                 if let Some(e) = typed {
-                    return self.backend_error(&target, e);
+                    return self.backend_error(&target, sent_at, e);
                 }
-                self.reject(&target, kind, None, None, &message);
+                self.reject(&target, sent_at, kind, None, None, &message);
                 Outcome::Next(message)
             }
             Peek::Empty => {
                 self.reject(
                     &target,
+                    sent_at,
                     ErrorKind::Transient,
                     None,
                     None,
@@ -1791,7 +1824,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn backend_error(&self, target: &Target<'_>, e: ExecError) -> Outcome {
+    fn backend_error(&self, target: &Target<'_>, sent_at: DateTime<Utc>, e: ExecError) -> Outcome {
         match &e {
             ExecError::QuotaExhausted { reset_at } => {
                 record_error(
@@ -1815,7 +1848,14 @@ impl<'a> Engine<'a> {
             ExecError::RateLimited { retry_at } => {
                 let retry = retry_at.map(|t| t - self.state.router.now());
                 let retry = retry.filter(|d| *d > ChronoDuration::zero());
-                self.reject(target, ErrorKind::Transient, None, retry, &e.to_string());
+                self.reject(
+                    target,
+                    sent_at,
+                    ErrorKind::Transient,
+                    None,
+                    retry,
+                    &e.to_string(),
+                );
                 Outcome::Next(e.to_string())
             }
             // Not the target's fault: skip it without a lock.
@@ -1827,7 +1867,7 @@ impl<'a> Engine<'a> {
                 m,
             )),
             _ => {
-                self.reject(target, e.kind(), None, None, &e.to_string());
+                self.reject(target, sent_at, e.kind(), None, None, &e.to_string());
                 Outcome::Next(e.to_string())
             }
         }
@@ -1877,6 +1917,41 @@ fn log_affinity(plan: &RoutePlan, session: Option<&SessionKey>) {
             "session affinity: waiting out a short lock to keep the prompt cache"
         ),
         AffinityDecision::None | AffinityDecision::NewBinding | AffinityDecision::Hit { .. } => {}
+    }
+}
+
+/// Wait out a transient lock on `key` within `budget_ms` (reduced by the time
+/// waited). Returns `false` when the target should be skipped: it is
+/// hard-locked, or its lock (perhaps extended or escalated while waiting)
+/// would outlast the budget.
+async fn wait_out_lock(state: &ProxyState, key: &str, budget_ms: &mut u64) -> bool {
+    loop {
+        let now = state.router.now();
+        let Some(lock) = state.router.locks().get(key, now) else {
+            return true;
+        };
+        if lock.kind == LockKind::Hard {
+            return false;
+        }
+        let ms = lock.remaining(now).num_milliseconds().max(0) as u64;
+        if ms == 0 {
+            return true;
+        }
+        if ms > *budget_ms {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        *budget_ms -= ms;
+    }
+}
+
+/// The account the session is pinned to and stays on for this request, if any.
+fn sticky_lead(plan: &RoutePlan) -> Option<&str> {
+    match &plan.affinity {
+        AffinityDecision::Hit { target } | AffinityDecision::WaitThenUse { target, .. } => {
+            Some(target.as_str())
+        }
+        _ => None,
     }
 }
 
@@ -1953,6 +2028,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         canonical: None,
         request_guard: Some(guard),
         strip_usage_chunk: false,
+        transient_failure: AtomicBool::new(false),
     };
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip
@@ -1960,6 +2036,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let client_tools =
         ctx.body.get("tools").is_some() && engine.canonical().is_ok_and(|c| !c.tools.is_empty());
     let (mut considered, mut tool_skips) = (0usize, 0usize);
+    let sticky = sticky_lead(&plan).map(str::to_string);
+    // Time this request may spend waiting on its sticky account's short locks.
+    let mut wait_budget_ms = cfg.affinity.short_lock_wait_ms;
     for tier in &plan.tiers {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
@@ -1974,17 +2053,48 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         last = crate::backend::CLIENT_TOOLS_UNSUPPORTED.to_string();
                         continue;
                     }
-                    if let Some(ms) = cand.wait_ms {
-                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    let key = cand.key();
+                    // WaitThenUse: wait out the short lock, but skip the target
+                    // when it turned hard or grew past the budget meanwhile.
+                    if cand.wait_ms.is_some()
+                        && !wait_out_lock(state, &key, &mut wait_budget_ms).await
+                    {
+                        last = format!("{key} stayed locked past the wait budget");
+                        continue;
                     }
-                    let outcome = if via_oauth {
-                        engine.attempt_oauth(acct, client_tools).await
-                    } else {
-                        engine.attempt_backend(acct).await
-                    };
-                    match outcome {
-                        Outcome::Done(r) | Outcome::Client(r) => return r,
-                        Outcome::Next(e) => last = e,
+                    let mut retried = false;
+                    loop {
+                        let attempt_at = state.router.now();
+                        engine.transient_failure.store(false, Ordering::Relaxed);
+                        let outcome = if via_oauth {
+                            engine.attempt_oauth(acct, client_tools).await
+                        } else {
+                            engine.attempt_backend(acct).await
+                        };
+                        match outcome {
+                            Outcome::Done(r) | Outcome::Client(r) => return r,
+                            Outcome::Next(e) => last = e,
+                        }
+                        // A brief transient blip on the account this session is
+                        // pinned to: wait it out (within the budget) and retry
+                        // it once, rather than moving the session and losing its
+                        // warm prompt cache. A second failure counts as a new
+                        // strike, so a failing account still escalates.
+                        let blip = !retried
+                            && sticky.as_deref() == Some(key.as_str())
+                            && engine.transient_failure.load(Ordering::Relaxed)
+                            && state
+                                .router
+                                .locks()
+                                .get(&key, state.router.now())
+                                .is_some_and(|l| {
+                                    l.kind == LockKind::Transient && l.rejected_at >= attempt_at
+                                });
+                        if blip && wait_out_lock(state, &key, &mut wait_budget_ms).await {
+                            retried = true;
+                            continue;
+                        }
+                        break;
                     }
                 }
             }
