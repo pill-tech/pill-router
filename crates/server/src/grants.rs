@@ -8,10 +8,14 @@
 //! vault and the account home.
 //!
 //! `POST /v1/grants/antigravity/feedback` reports how a leased token fared
-//! (`rate_limited`, `unauthorized`, `ok`), so the next grant rotates away from
-//! a limited account. Every issued token is remembered (as a SHA-256 digest,
-//! never in plaintext) in a bounded in-memory [`LeaseLedger`], so feedback
-//! naming a leased token can only come from the caller it was leased to.
+//! (`rate_limited`, `quota_exhausted`, `unauthorized`, `ok`), so the next
+//! grant rotates away from a limited account. A `quota_exhausted` outcome, or
+//! a `reason` carrying Antigravity's "Usage Limit Reached" banner, hard-locks
+//! the account until the reported reset (at most 7 days) and marks the
+//! model's quota window spent. Every issued token is remembered (as a SHA-256
+//! digest, never in plaintext) in a bounded in-memory [`LeaseLedger`], so
+//! feedback naming a leased token can only come from the caller it was leased
+//! to.
 //!
 //! Both routes sit behind the data-plane gate (`api_gate`, which also
 //! enforces each API key's expiry, monthly cap and per-minute rate limit) and
@@ -78,6 +82,10 @@ const TOKEN_UNAVAILABLE_LOCK_SECS: i64 = 60;
 const DEFAULT_RATE_LIMIT_SECS: u64 = 60;
 /// Longest lock a `rate_limited` feedback may install.
 const MAX_RATE_LIMIT_SECS: u64 = 24 * 3600;
+/// Quota-exhaustion feedback with no known reset (the hard-lock default).
+const DEFAULT_QUOTA_EXHAUSTED_SECS: u64 = 3600;
+/// Longest lock quota-exhaustion feedback may install (a weekly window).
+const MAX_QUOTA_RESET_SECS: u64 = 7 * 24 * 3600;
 /// Affinity namespace of grants requested without a model.
 const DEFAULT_AFFINITY_MODEL: &str = "antigravity";
 
@@ -88,6 +96,8 @@ const REASON_TOKEN_UNAVAILABLE: &str = "grant:token_unavailable";
 const REASON_UNAUTHORIZED: &str = "grant:unauthorized";
 /// Lock reason of `rate_limited` feedback.
 const REASON_RATE_LIMITED: &str = "grant:rate_limited";
+/// Lock reason of quota-exhaustion feedback (a rate limit: grants answer 429).
+const REASON_QUOTA_EXHAUSTED: &str = "grant:quota_exhausted";
 
 /// Who an access token was leased to.
 #[derive(Debug, Clone, PartialEq)]
@@ -1020,11 +1030,14 @@ async fn feedback(
         );
     };
     let outcome = non_empty(req.outcome).unwrap_or_default();
-    if !matches!(outcome.as_str(), "rate_limited" | "unauthorized" | "ok") {
+    if !matches!(
+        outcome.as_str(),
+        "rate_limited" | "quota_exhausted" | "unauthorized" | "ok"
+    ) {
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "`outcome` must be one of `rate_limited`, `unauthorized`, `ok`",
+            "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `ok`",
         );
     }
     let cfg = s.config.current();
@@ -1078,7 +1091,11 @@ async fn feedback(
             }
         }
     };
-    let detail = non_empty(req.reason)
+    // The full reason is read for a quota banner and its reset time; only a
+    // bounded prefix is kept in the lock.
+    let raw_reason = non_empty(req.reason);
+    let detail = raw_reason
+        .as_deref()
         .map(|r| r.chars().take(200).collect::<String>())
         .unwrap_or_default();
     let reason = |prefix: &str| {
@@ -1090,20 +1107,67 @@ async fn feedback(
     };
 
     match outcome.as_str() {
-        "rate_limited" => {
-            let secs = req
-                .retry_after_secs
-                .unwrap_or(DEFAULT_RATE_LIMIT_SECS)
-                .clamp(1, MAX_RATE_LIMIT_SECS);
-            s.pool.observe_rejection(
-                &key,
-                LockKind::Transient,
-                Some(Duration::seconds(secs as i64)),
-                None,
-                &reason(REASON_RATE_LIMITED),
-            );
+        "rate_limited" | "quota_exhausted" => {
+            let now = s.pool.now();
+            let is_banner = raw_reason
+                .as_deref()
+                .is_some_and(pill_router_acp::protocol::is_harness_quota_banner);
+            let is_quota = outcome == "quota_exhausted" || is_banner;
+            let parsed_reset = raw_reason
+                .as_deref()
+                .and_then(|r| pill_router_acp::protocol::parse_harness_quota_reset(r, now));
+            let max_secs = if is_quota {
+                MAX_QUOTA_RESET_SECS
+            } else {
+                MAX_RATE_LIMIT_SECS
+            };
+            let (secs, known_reset) = match (req.retry_after_secs, parsed_reset) {
+                (Some(v), _) => (v.clamp(1, max_secs), true),
+                (None, Some(reset)) => (
+                    ((reset - now).num_seconds().max(1) as u64).clamp(1, max_secs),
+                    true,
+                ),
+                (None, None) if is_quota => (DEFAULT_QUOTA_EXHAUSTED_SECS, false),
+                (None, None) => (DEFAULT_RATE_LIMIT_SECS, false),
+            };
+            let lock_until = now + Duration::seconds(secs as i64);
+            if is_quota {
+                s.pool.observe_rejection(
+                    &key,
+                    LockKind::Hard,
+                    None,
+                    Some(lock_until),
+                    &reason(REASON_QUOTA_EXHAUSTED),
+                );
+                let verdict_model = antigravity_route(&cfg, model.as_deref())
+                    .map(|r| r.model.clone())
+                    .or(model.clone());
+                if let Some(m) = verdict_model {
+                    s.pool.quotas().mark_model_exhausted(
+                        &account_id,
+                        &m,
+                        now,
+                        known_reset.then_some(lock_until),
+                        Some(lock_until),
+                    );
+                }
+            } else {
+                s.pool.observe_rejection(
+                    &key,
+                    LockKind::Transient,
+                    Some(Duration::seconds(secs as i64)),
+                    None,
+                    &reason(REASON_RATE_LIMITED),
+                );
+            }
             unbind();
-            tracing::info!(account = %account_id, retry_after_secs = secs, "Antigravity grant reported rate limited");
+            tracing::info!(
+                account = %account_id,
+                outcome = %outcome,
+                quota = is_quota,
+                retry_after_secs = secs,
+                "Antigravity grant reported limited"
+            );
         }
         "unauthorized" => {
             let renewed = match access_token.as_deref() {
@@ -1219,6 +1283,9 @@ mod tests {
             "{REASON_RATE_LIMITED}: quota"
         )));
         assert!(!broker_non_rate_limit("harness quota exhausted"));
+        assert!(!broker_non_rate_limit(&format!(
+            "{REASON_QUOTA_EXHAUSTED}: Usage Limit Reached"
+        )));
     }
 
     #[test]

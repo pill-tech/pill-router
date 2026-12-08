@@ -1,6 +1,6 @@
 //! Quota Bucket Graph: per-account live buckets and the `(account, model) -> buckets` resolver.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -422,6 +422,52 @@ impl QuotaGraph {
         }
     }
 
+    /// Mark the window serving `model` on `account_id` exhausted right away
+    /// (e.g. on a hard quota rejection), ahead of the next poll.
+    ///
+    /// A reset more than 6h out picks the weekly window, otherwise the 5h one,
+    /// falling back to the other window and then to any bucket the model draws
+    /// from. A missing `resets_at` keeps a future reset already on the bucket,
+    /// else uses `fallback_until`. Past timestamps are ignored. Accounts the
+    /// graph has not polled (or with no bucket for `model`) are left alone.
+    pub fn mark_model_exhausted(
+        &self,
+        account_id: &str,
+        model: &str,
+        now: DateTime<Utc>,
+        resets_at: Option<DateTime<Utc>>,
+        fallback_until: Option<DateTime<Utc>>,
+    ) -> Option<BucketKey> {
+        let resets_at = resets_at.filter(|r| *r > now);
+        let fallback_until = fallback_until.filter(|r| *r > now);
+        let mut g = self.inner.write();
+        let q = g.get_mut(account_id)?;
+        let keys = q.buckets_for(model);
+        let wants_weekly = resets_at.is_some_and(|r| r - now > Duration::hours(6));
+        let primary = |k: &BucketKey, weekly: bool| {
+            if weekly {
+                matches!(k.kind, BucketKind::SevenDay | BucketKind::FamilySevenDay)
+            } else {
+                matches!(k.kind, BucketKind::FiveHour | BucketKind::FamilyFiveHour)
+            }
+        };
+        let chosen = keys
+            .iter()
+            .find(|k| primary(k, wants_weekly))
+            .or_else(|| keys.iter().find(|k| primary(k, !wants_weekly)))
+            .or_else(|| keys.first())?
+            .clone();
+        let b = q.bucket_mut(&chosen)?;
+        b.used_pct = 100.0;
+        if resets_at.is_some() {
+            b.resets_at = resets_at;
+        } else if fallback_until.is_some() && !b.resets_at.is_some_and(|r| r > now) {
+            b.resets_at = fallback_until;
+        }
+        q.updated_at = now;
+        Some(chosen)
+    }
+
     pub fn set_flags(
         &self,
         account_id: &str,
@@ -443,7 +489,6 @@ impl QuotaGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
 
     fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
@@ -592,5 +637,195 @@ mod tests {
         assert!(!e.eligible);
         assert!(e.exhausted_short_window_only);
         assert!(q.eligibility("gpt-6", now() + Duration::hours(2)).eligible);
+    }
+
+    fn ag_graph(buckets: &[(BucketKind, &str, f64, Option<DateTime<Utc>>)]) -> QuotaGraph {
+        let mut q = AccountQuota::new("ag", SubscriptionProvider::Antigravity, now());
+        for (kind, fam, used, reset) in buckets {
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(*kind, *fam),
+                *used,
+                *reset,
+            ));
+        }
+        let g = QuotaGraph::new();
+        g.upsert(q);
+        g
+    }
+
+    fn bucket(g: &QuotaGraph, kind: BucketKind, fam: &str) -> QuotaBucket {
+        g.get("ag")
+            .unwrap()
+            .bucket(&BucketKey::scoped(kind, fam))
+            .cloned()
+            .unwrap()
+    }
+
+    fn full_ag_graph() -> QuotaGraph {
+        ag_graph(&[
+            (BucketKind::FamilyFiveHour, "gemini", 40.0, None),
+            (BucketKind::FamilySevenDay, "gemini", 30.0, None),
+            (BucketKind::FamilyFiveHour, "claude_gpt", 10.0, None),
+            (BucketKind::FamilySevenDay, "claude_gpt", 5.0, None),
+        ])
+    }
+
+    #[test]
+    fn mark_model_exhausted_short_reset_picks_five_hour() {
+        let g = full_ag_graph();
+        let later = now() + Duration::minutes(45);
+        let key = g.mark_model_exhausted("ag", "gemini-4-neon", now(), Some(later), None);
+        assert_eq!(
+            key,
+            Some(BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"))
+        );
+        let b = bucket(&g, BucketKind::FamilyFiveHour, "gemini");
+        assert_eq!(b.used_pct, 100.0);
+        assert_eq!(b.resets_at, Some(later));
+        assert!(b.exhausted_at(now()));
+        assert_eq!(
+            bucket(&g, BucketKind::FamilySevenDay, "gemini").used_pct,
+            30.0
+        );
+        assert_eq!(
+            bucket(&g, BucketKind::FamilyFiveHour, "claude_gpt").used_pct,
+            10.0
+        );
+        assert_eq!(
+            bucket(&g, BucketKind::FamilySevenDay, "claude_gpt").used_pct,
+            5.0
+        );
+        assert!(
+            !g.get("ag")
+                .unwrap()
+                .eligibility("gemini-4-neon", now())
+                .eligible
+        );
+        assert!(
+            g.get("ag")
+                .unwrap()
+                .eligibility("claude-opus-5-5", now())
+                .eligible
+        );
+    }
+
+    #[test]
+    fn mark_model_exhausted_long_reset_picks_weekly() {
+        let g = full_ag_graph();
+        let later = now() + Duration::days(3);
+        let key = g.mark_model_exhausted("ag", "gemini-4-neon", now(), Some(later), None);
+        assert_eq!(
+            key,
+            Some(BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"))
+        );
+        let b = bucket(&g, BucketKind::FamilySevenDay, "gemini");
+        assert_eq!(b.used_pct, 100.0);
+        assert_eq!(b.resets_at, Some(later));
+        assert_eq!(
+            bucket(&g, BucketKind::FamilyFiveHour, "gemini").used_pct,
+            40.0
+        );
+    }
+
+    #[test]
+    fn mark_model_exhausted_falls_back_to_the_only_window() {
+        let g = ag_graph(&[(BucketKind::FamilyFiveHour, "gemini", 20.0, None)]);
+        let later = now() + Duration::days(2);
+        assert_eq!(
+            g.mark_model_exhausted("ag", "gemini-4-neon", now(), Some(later), None),
+            Some(BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"))
+        );
+        assert_eq!(
+            bucket(&g, BucketKind::FamilyFiveHour, "gemini").used_pct,
+            100.0
+        );
+
+        let g = ag_graph(&[(BucketKind::FamilySevenDay, "gemini", 20.0, None)]);
+        let soon = now() + Duration::minutes(30);
+        assert_eq!(
+            g.mark_model_exhausted("ag", "gemini-4-neon", now(), Some(soon), None),
+            Some(BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"))
+        );
+        let b = bucket(&g, BucketKind::FamilySevenDay, "gemini");
+        assert_eq!(b.used_pct, 100.0);
+        assert_eq!(b.resets_at, Some(soon));
+
+        // Only a scoped bucket: the first one the model draws from.
+        let mut q = AccountQuota::new("c", SubscriptionProvider::ClaudeCode, now());
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+            10.0,
+            None,
+        ));
+        let g = QuotaGraph::new();
+        g.upsert(q);
+        assert_eq!(
+            g.mark_model_exhausted("c", "claude-fable-5-2", now(), Some(soon), None),
+            Some(BucketKey::scoped(BucketKind::ScopedWeekly, "fable"))
+        );
+    }
+
+    #[test]
+    fn mark_model_exhausted_without_reset_keeps_future_reset_or_uses_fallback() {
+        let own = now() + Duration::hours(2);
+        let fallback = now() + Duration::hours(1);
+        let g = ag_graph(&[
+            (BucketKind::FamilyFiveHour, "gemini", 40.0, Some(own)),
+            (BucketKind::FamilySevenDay, "gemini", 30.0, None),
+        ]);
+        g.mark_model_exhausted("ag", "gemini-4-neon", now(), None, Some(fallback));
+        let b = bucket(&g, BucketKind::FamilyFiveHour, "gemini");
+        assert_eq!(b.used_pct, 100.0);
+        assert_eq!(b.resets_at, Some(own), "future reset is kept");
+
+        let g = ag_graph(&[(BucketKind::FamilyFiveHour, "gemini", 40.0, None)]);
+        g.mark_model_exhausted("ag", "gemini-4-neon", now(), None, Some(fallback));
+        assert_eq!(
+            bucket(&g, BucketKind::FamilyFiveHour, "gemini").resets_at,
+            Some(fallback)
+        );
+
+        let stale = now() - Duration::minutes(5);
+        let g = ag_graph(&[(BucketKind::FamilyFiveHour, "gemini", 40.0, Some(stale))]);
+        g.mark_model_exhausted("ag", "gemini-4-neon", now(), None, Some(fallback));
+        let b = bucket(&g, BucketKind::FamilyFiveHour, "gemini");
+        assert_eq!(b.resets_at, Some(fallback));
+        assert!(b.exhausted_at(now()));
+    }
+
+    #[test]
+    fn mark_model_exhausted_ignores_unpolled_accounts() {
+        let g = QuotaGraph::new();
+        let later = Some(now() + Duration::hours(1));
+        assert_eq!(
+            g.mark_model_exhausted("missing", "gemini-4-neon", now(), later, later),
+            None
+        );
+        assert!(g.get("missing").is_none());
+
+        g.upsert(AccountQuota::new(
+            "empty",
+            SubscriptionProvider::Antigravity,
+            now(),
+        ));
+        assert_eq!(
+            g.mark_model_exhausted("empty", "gemini-4-neon", now(), later, later),
+            None
+        );
+        assert!(g.get("empty").unwrap().buckets.is_empty());
+    }
+
+    #[test]
+    fn mark_model_exhausted_ignores_past_resets() {
+        let g = ag_graph(&[(BucketKind::FamilyFiveHour, "gemini", 40.0, None)]);
+        let past = now() - Duration::minutes(1);
+        assert!(
+            g.mark_model_exhausted("ag", "gemini-4-neon", now(), Some(past), Some(past))
+                .is_some()
+        );
+        let b = bucket(&g, BucketKind::FamilyFiveHour, "gemini");
+        assert_eq!(b.used_pct, 100.0);
+        assert_eq!(b.resets_at, None, "a past reset is never written");
+        assert!(b.exhausted_at(now()));
     }
 }

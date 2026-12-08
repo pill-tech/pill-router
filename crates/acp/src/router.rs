@@ -1000,6 +1000,16 @@ impl AcpRouter {
             LockKind::Transient => None,
         };
         self.pool.observe_rejection(&key, kind, None, until, reason);
+        if kind == LockKind::Hard {
+            // Show the spent window right away instead of after the next poll.
+            let now = self.pool.now();
+            let until = resets_at
+                .filter(|r| *r > now)
+                .unwrap_or_else(|| now + chrono::Duration::hours(1));
+            self.pool
+                .quotas()
+                .mark_model_exhausted(account_id, model, now, resets_at, Some(until));
+        }
         self.record_error(
             model,
             &key,

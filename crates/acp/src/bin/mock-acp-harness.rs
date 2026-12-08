@@ -21,6 +21,9 @@
 //! - `antigravity_quota_banner_split`: sends the banner title and body as two
 //!   separate chunks (not what Antigravity does), then ends the turn.
 //!
+//! The banners reset "in 3 days, 59 minutes" unless `$HOME/mock-banner-reset`
+//! names another duration (e.g. `45 minutes`).
+//!
 //! Prompt-text markers (any mode that streams normally):
 //! - `__permission__`: sends `session/request_permission` to the client and only
 //!   finishes the turn after an answer, replying `permission:<outcome>`
@@ -84,6 +87,16 @@ fn mode() -> String {
     std::fs::read_to_string(home().join("mock-mode"))
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "ok".into())
+}
+
+/// Antigravity's quota banner, resetting after `mock-banner-reset` (if set).
+fn banner() -> String {
+    let reset = std::fs::read_to_string(home().join("mock-banner-reset"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "3 days, 59 minutes".into());
+    format!(
+        "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in {reset}."
+    )
 }
 
 fn config_options() -> Option<Value> {
@@ -371,11 +384,7 @@ fn main() {
                         );
                     }
                     "antigravity_quota_banner" => {
-                        chunk(
-                            &mut out,
-                            &sid,
-                            "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.",
-                        );
+                        chunk(&mut out, &sid, &banner());
                         send(
                             &mut out,
                             json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
@@ -383,11 +392,7 @@ fn main() {
                     }
                     "antigravity_quota_banner_after_output" => {
                         chunk(&mut out, &sid, "partial answer");
-                        chunk(
-                            &mut out,
-                            &sid,
-                            "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.",
-                        );
+                        chunk(&mut out, &sid, &banner());
                         send(
                             &mut out,
                             json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),

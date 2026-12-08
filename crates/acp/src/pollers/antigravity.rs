@@ -77,12 +77,22 @@ use crate::protocol::{PROTOCOL_VERSION, methods};
 use crate::signin::SigninSettings;
 use crate::util::{first, num, parse_time};
 
+/// Usage at or above which an Antigravity window counts as spent. Google
+/// reports the remaining fraction as a float and refuses every turn ("Usage
+/// Limit Reached") while a sub-1% sliver is still shown as left.
+pub const NEAR_EXHAUSTED_USED_PCT: f64 = 99.0;
+
 fn used_of(w: &Value) -> Option<f64> {
-    if let Some(u) = num(first(w, &["used_percent", "used_pct", "utilization"])) {
-        return Some(u.clamp(0.0, 100.0));
+    let used = match num(first(w, &["used_percent", "used_pct", "utilization"])) {
+        Some(u) => u,
+        None => (1.0 - num(first(w, &["remaining_fraction", "remainingFraction"]))?) * 100.0,
     }
-    num(first(w, &["remaining_fraction", "remainingFraction"]))
-        .map(|f| ((1.0 - f) * 100.0).clamp(0.0, 100.0))
+    .clamp(0.0, 100.0);
+    Some(if used >= NEAR_EXHAUSTED_USED_PCT {
+        100.0
+    } else {
+        used
+    })
 }
 
 fn resets_of(w: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -2132,6 +2142,67 @@ mod tests {
         assert_eq!(keys, vec!["family_seven_day:gemini"]);
         assert!((r.buckets[0].used_pct - 40.0).abs() < 1e-9);
         assert_eq!(r.buckets[0].resets_at, Some(time("2030-12-08T07:11:18Z")));
+    }
+
+    #[test]
+    fn near_exhausted_windows_snap_to_spent() {
+        let used = |w: Value| used_of(&w).unwrap();
+        assert_eq!(used(json!({"remainingFraction": 0.006})), 100.0);
+        assert!((used(json!({"remainingFraction": 0.6})) - 40.0).abs() < 1e-9);
+        assert!((used(json!({"used_percent": 98.9})) - 98.9).abs() < 1e-9);
+        assert_eq!(used(json!({"used_percent": 99.0})), 100.0);
+        assert_eq!(used(json!({"remaining_fraction": 0.01})), 100.0);
+        assert!((used(json!({"remainingFraction": 0.011})) - 98.9).abs() < 1e-9);
+        assert_eq!(used(json!({"utilization": 150})), 100.0);
+        assert_eq!(used(json!({"remainingFraction": 1.5})), 0.0);
+        assert_eq!(used_of(&json!({})), None);
+    }
+
+    #[test]
+    fn near_exhausted_windows_snap_in_every_payload_shape() {
+        let reset = "2030-12-08T07:11:18Z";
+        let shapes = [
+            json!({"buckets": [
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.006,
+                 "resetTime": reset}
+            ]}),
+            json!({"families": {"gemini": {"five_hour": {"remaining_fraction": 0.006,
+                                                         "resets_at": reset}}}}),
+            json!({"quotas": [{"family": "gemini", "window": "5h", "remainingFraction": 0.006,
+                               "reset_time": reset}]}),
+            json!({"models": {"gemini-4-carbon": {"family": "gemini",
+                "quotaInfo": {"remainingFraction": 0.006, "resetTime": reset}}}}),
+        ];
+        for v in shapes {
+            let r = parse_antigravity_quota(&v);
+            let b = r
+                .buckets
+                .iter()
+                .find(|b| b.key.to_string() == "family_five_hour:gemini")
+                .unwrap_or_else(|| panic!("no gemini 5h bucket in {v}"));
+            assert_eq!(b.used_pct, 100.0, "{v}");
+            assert!(b.exhausted_at(time("2030-12-05T00:00:00Z")), "{v}");
+        }
+    }
+
+    #[test]
+    fn disabled_five_hour_with_a_near_exhausted_weekly_blocks_until_the_weekly_reset() {
+        let r = parse_antigravity_quota(&json!({"groups": [{
+            "displayName": "Gemini Models",
+            "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.006,
+                 "resetTime": "2030-12-08T07:11:18Z"},
+                {"bucketId": "gemini-5h", "window": "5h", "disabled": true, "remainingFraction": 1,
+                 "resetTime": "2030-12-05T19:56:20Z"}
+            ]
+        }]}));
+        let get = |k: &str| r.buckets.iter().find(|b| b.key.to_string() == k).unwrap();
+        let week = get("family_seven_day:gemini");
+        assert_eq!(week.used_pct, 100.0);
+        let five = get("family_five_hour:gemini");
+        assert_eq!(five.used_pct, 100.0);
+        assert_eq!(five.resets_at, Some(time("2030-12-08T07:11:18Z")));
+        assert!(five.exhausted_at(time("2030-12-06T00:00:00Z")));
     }
 
     #[test]

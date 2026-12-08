@@ -844,9 +844,10 @@ fn poll_loop(e: &Env) -> pill_router_acp::PollerLoop {
 
 #[tokio::test]
 async fn queued_accounts_do_not_time_out_waiting_for_a_probe_slot() {
-    // Ten accounts, two probe slots, 500 ms per probe: the last accounts wait
-    // about 2 s for a slot, longer than the 2 s per-account budget. The budget
-    // must only start once an account holds a slot.
+    // Ten accounts, two probe slots, 900 ms per probe: the last accounts wait
+    // at least 3.6 s for a slot, longer than the 3.5 s per-account budget. The
+    // budget must only start once an account holds a slot. Each probe keeps
+    // 2.6 s of headroom over its delay for spawning under a loaded test run.
     let ids: Vec<String> = (0..10).map(|i| format!("q{i}")).collect();
     let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
     let (base, mock) = token_mock().await;
@@ -859,13 +860,13 @@ async fn queued_accounts_do_not_time_out_waiting_for_a_probe_slot() {
         QUOTA_LOG,
         &[
             "--mock-ag-delay-ms".into(),
-            "500".into(),
+            "900".into(),
             "--mock-ag-litter".into(),
         ],
     );
     let lp = poll_loop(&e);
     lp.set_poll_timeout(std::time::Duration::from_millis(100));
-    lp.set_antigravity_poll_timeout(std::time::Duration::from_secs(2));
+    lp.set_antigravity_poll_timeout(std::time::Duration::from_millis(3500));
 
     let started = std::time::Instant::now();
     let health = lp.poll_accounts(None, false).await;
@@ -875,9 +876,9 @@ async fn queued_accounts_do_not_time_out_waiting_for_a_probe_slot() {
         assert_eq!(h.status, "active", "{}: {:?}", h.account_id, h.error);
         assert!(!h.buckets.is_empty(), "{}", h.account_id);
     }
-    // Never more than two probes at once: five rounds of 500 ms.
+    // Never more than two probes at once: five rounds of 900 ms.
     assert!(
-        took >= std::time::Duration::from_millis(2400),
+        took >= std::time::Duration::from_millis(4400),
         "probes ran {took:?}, faster than two at a time allows"
     );
     assert!(mock.posts.lock().is_empty(), "valid tokens are not renewed");

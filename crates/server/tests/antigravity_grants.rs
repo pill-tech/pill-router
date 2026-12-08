@@ -20,7 +20,7 @@ use pill_router_acp::harness::ANTIGRAVITY_TOKEN_FILE;
 use pill_router_acp::{account_home, store_vault_credential};
 use pill_router_core::config::ApiAuthMode;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
-use pill_router_core::routing::account_key;
+use pill_router_core::routing::{LockKind, account_key};
 use pill_router_core::storage::NewApiKey;
 use pill_router_core::{
     ConfigStore, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider, system_clock,
@@ -1252,4 +1252,247 @@ async fn input_hygiene() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["account_id"], "ag-a");
+}
+
+const BANNER_31M: &str = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 31 minutes, 7 seconds.";
+const BANNER_3D: &str = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.";
+
+impl H {
+    /// Polled Gemini windows on `id`: 5h and 7d, both with room.
+    fn seed_gemini(&self, id: &str, five_reset: Option<DateTime<Utc>>) {
+        let mut q = AccountQuota::new(id, AG, Utc::now());
+        q.buckets.push(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+            30.0,
+            five_reset,
+        ));
+        q.buckets.push(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            20.0,
+            None,
+        ));
+        self.s.pool.quotas().upsert(q);
+    }
+
+    fn gemini(&self, id: &str, kind: BucketKind) -> QuotaBucket {
+        self.s
+            .pool
+            .quotas()
+            .get(id)
+            .unwrap()
+            .bucket(&BucketKey::scoped(kind, "gemini"))
+            .cloned()
+            .unwrap()
+    }
+
+    /// `id`'s lock: its kind, seconds left and reason.
+    fn lock_of(&self, id: &str) -> (LockKind, i64, String) {
+        let now = Utc::now();
+        let lock = self.s.pool.locks().get(&account_key(id), now).unwrap();
+        (lock.kind, (lock.until - now).num_seconds(), lock.reason)
+    }
+}
+
+fn near(got: i64, want: i64) -> bool {
+    (want - 15..=want).contains(&got)
+}
+
+#[tokio::test]
+async fn rate_limited_feedback_with_a_quota_banner_hard_locks_until_the_reset() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let session = "sess-banner";
+    let r = h.grant(json!({"model": MODEL, "session": session})).await;
+    assert_eq!(r.body["account_id"], "ag-a");
+    assert_eq!(h.bound(MODEL, session).as_deref(), Some("acct:ag-a"));
+    // Polled after the grant, so the bound account keeps the session.
+    h.seed_gemini("ag-a", None);
+
+    let r = h
+        .feedback(
+            json!({"account_id": "ag-a", "outcome": "rate_limited", "model": MODEL,
+            "session": session, "reason": BANNER_31M}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": true})
+    );
+    let (kind, left, reason) = h.lock_of("ag-a");
+    assert_eq!(kind, LockKind::Hard);
+    assert!(near(left, 1867), "{left}");
+    assert!(reason.starts_with("grant:quota_exhausted"), "{reason}");
+    let five = h.gemini("ag-a", BucketKind::FamilyFiveHour);
+    assert_eq!(five.used_pct, 100.0);
+    let reset_left = (five.resets_at.unwrap() - Utc::now()).num_seconds();
+    assert!(near(reset_left, 1867), "{reset_left}");
+    assert_eq!(h.gemini("ag-a", BucketKind::FamilySevenDay).used_pct, 20.0);
+    assert_ne!(h.bound(MODEL, session).as_deref(), Some("acct:ag-a"));
+
+    // The next grant rotates; once ag-b is limited too, 429 names ag-a's reset.
+    let r = h.grant(json!({"model": MODEL, "session": session})).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+    h.feedback(json!({"account_id": "ag-b", "outcome": "rate_limited", "reason": BANNER_3D}))
+        .await;
+    for body in [json!({}), json!({"model": MODEL})] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{body}: {}",
+            r.text
+        );
+        assert_eq!(r.body["error"]["type"], "rate_limit_error");
+        let ra: i64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((1850..=1868).contains(&ra), "{ra}");
+    }
+}
+
+#[tokio::test]
+async fn weekly_quota_banner_locks_for_days_and_marks_the_weekly_window() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.seed_gemini("ag-a", None);
+    let r = h
+        .feedback(
+            json!({"account_id": "ag-a", "outcome": "rate_limited", "model": MODEL,
+            "reason": BANNER_3D}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let want = 3 * 86_400 + 59 * 60;
+    let (kind, left, _) = h.lock_of("ag-a");
+    assert_eq!(kind, LockKind::Hard);
+    assert!(near(left, want), "{left}: not clamped to 24h");
+    let week = h.gemini("ag-a", BucketKind::FamilySevenDay);
+    assert_eq!(week.used_pct, 100.0);
+    assert!(near(
+        (week.resets_at.unwrap() - Utc::now()).num_seconds(),
+        want
+    ));
+    assert_eq!(h.gemini("ag-a", BucketKind::FamilyFiveHour).used_pct, 30.0);
+
+    // A longer banner is capped at 7 days.
+    h.feedback(json!({"account_id": "ag-a", "outcome": "rate_limited",
+        "reason": "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 12 days."}))
+        .await;
+    let (kind, left, _) = h.lock_of("ag-a");
+    assert_eq!(kind, LockKind::Hard);
+    assert!(near(left, 7 * 86_400), "{left}");
+}
+
+#[tokio::test]
+async fn quota_exhausted_outcome_hard_locks_with_or_without_a_reset() {
+    let h = harness(&["ag-a", "ag-b", "ag-c"]).await;
+    for id in ["ag-a", "ag-b", "ag-c"] {
+        h.store_valid(id);
+    }
+
+    // With `retry_after_secs`.
+    h.seed_gemini("ag-a", None);
+    let r = h
+        .feedback(
+            json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+            "retry_after_secs": 900}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": true})
+    );
+    let (kind, left, reason) = h.lock_of("ag-a");
+    assert_eq!(kind, LockKind::Hard);
+    assert!(near(left, 900), "{left}");
+    assert_eq!(reason, "grant:quota_exhausted");
+    let five = h.gemini("ag-a", BucketKind::FamilyFiveHour);
+    assert_eq!(five.used_pct, 100.0);
+    assert!(near(
+        (five.resets_at.unwrap() - Utc::now()).num_seconds(),
+        900
+    ));
+
+    // With reset text (no banner title needed for this outcome).
+    h.seed_gemini("ag-b", None);
+    h.feedback(
+        json!({"account_id": "ag-b", "outcome": "quota_exhausted", "model": MODEL,
+        "reason": "limit hit, resets in 2 hours"}),
+    )
+    .await;
+    let (kind, left, _) = h.lock_of("ag-b");
+    assert_eq!(kind, LockKind::Hard);
+    assert!(near(left, 7200), "{left}");
+    assert_eq!(h.gemini("ag-b", BucketKind::FamilyFiveHour).used_pct, 100.0);
+
+    // With neither: a 1h hard lock; the window keeps its own future reset.
+    let own = Utc::now() + Duration::hours(3);
+    h.seed_gemini("ag-c", Some(own));
+    h.feedback(json!({"account_id": "ag-c", "outcome": "quota_exhausted", "model": MODEL}))
+        .await;
+    let (kind, left, _) = h.lock_of("ag-c");
+    assert_eq!(kind, LockKind::Hard);
+    assert!(near(left, 3600), "{left}");
+    let five = h.gemini("ag-c", BucketKind::FamilyFiveHour);
+    assert_eq!(five.used_pct, 100.0);
+    assert_eq!(five.resets_at, Some(own));
+
+    // Without a model the lock still lands; the quota graph is left alone.
+    h.s.pool.locks().clear(&account_key("ag-c"));
+    h.seed_gemini("ag-c", None);
+    h.feedback(json!({"account_id": "ag-c", "outcome": "quota_exhausted"}))
+        .await;
+    assert_eq!(h.lock_of("ag-c").0, LockKind::Hard);
+    assert_eq!(h.gemini("ag-c", BucketKind::FamilyFiveHour).used_pct, 30.0);
+}
+
+#[tokio::test]
+async fn long_reason_is_parsed_before_it_is_truncated() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let reason = format!("{} reset in 45 minutes", "x".repeat(300));
+    h.feedback(json!({"account_id": "ag-a", "outcome": "quota_exhausted", "reason": reason}))
+        .await;
+    let (kind, left, stored) = h.lock_of("ag-a");
+    assert_eq!(kind, LockKind::Hard);
+    assert!(near(left, 2700), "{left}");
+    assert!(stored.chars().count() <= "grant:quota_exhausted: ".len() + 200);
+    assert!(!stored.contains("45 minutes"), "{stored}");
+}
+
+#[tokio::test]
+async fn explicit_retry_after_beats_the_reset_in_the_reason() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.feedback(json!({"account_id": "ag-a", "outcome": "rate_limited",
+        "retry_after_secs": 600, "reason": BANNER_3D}))
+        .await;
+    let (kind, left, _) = h.lock_of("ag-a");
+    assert_eq!(kind, LockKind::Hard);
+    assert!(near(left, 600), "{left}");
+}
+
+#[tokio::test]
+async fn plain_rate_limit_stays_transient_and_capped_at_a_day() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.seed_gemini("ag-a", None);
+    h.feedback(
+        json!({"account_id": "ag-a", "outcome": "rate_limited", "model": MODEL,
+        "reason": "429 too many requests, reset in 3 days"}),
+    )
+    .await;
+    let (kind, left, reason) = h.lock_of("ag-a");
+    assert_eq!(kind, LockKind::Transient);
+    assert!(near(left, 24 * 3600), "{left}");
+    assert!(reason.starts_with("grant:rate_limited"), "{reason}");
+    assert_eq!(h.gemini("ag-a", BucketKind::FamilyFiveHour).used_pct, 30.0);
+    assert_eq!(h.gemini("ag-a", BucketKind::FamilySevenDay).used_pct, 20.0);
+
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "bogus"}))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.text.contains("quota_exhausted"), "{}", r.text);
 }

@@ -221,6 +221,92 @@ async fn antigravity_quota_banner_is_withheld_and_fails_over() {
     assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
 }
 
+/// Seed `id` with polled, mostly unused Gemini and Claude/GPT windows.
+fn seed_ag_quota(e: &common::Env, id: &str) {
+    let mut q = AccountQuota::new(id, AG, e.pool.now());
+    for fam in ["gemini", "claude_gpt"] {
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, fam),
+            20.0,
+            None,
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, fam),
+            10.0,
+            None,
+        ));
+    }
+    e.pool.quotas().upsert(q);
+}
+
+fn ag_bucket(e: &common::Env, id: &str, kind: BucketKind, fam: &str) -> QuotaBucket {
+    e.pool
+        .quotas()
+        .get(id)
+        .unwrap()
+        .bucket(&BucketKey::scoped(kind, fam))
+        .cloned()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn antigravity_quota_banner_marks_the_five_hour_window_spent_right_away() {
+    let e = ag_env();
+    seed_ag_quota(&e, "a1");
+    set_ag_mode(&e, "a1", "antigravity_quota_banner");
+    std::fs::write(e.home(AG, "a1").join("mock-banner-reset"), "45 minutes").unwrap();
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "hello").await.unwrap();
+    c.drain();
+
+    let now = e.pool.now();
+    let expected = now + chrono::Duration::minutes(45);
+    let lock = e.pool.locks().get("acct:a1", now).expect("a1 locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+    assert!((lock.until - expected).num_seconds().abs() < 120);
+
+    let five = ag_bucket(&e, "a1", BucketKind::FamilyFiveHour, "gemini");
+    assert_eq!(five.used_pct, 100.0);
+    let reset = five.resets_at.expect("parsed reset");
+    assert!((reset - expected).num_seconds().abs() < 120, "{reset}");
+    assert!(five.exhausted_at(now));
+    // Other windows are left to the poller.
+    assert_eq!(
+        ag_bucket(&e, "a1", BucketKind::FamilySevenDay, "gemini").used_pct,
+        10.0
+    );
+    assert_eq!(
+        ag_bucket(&e, "a1", BucketKind::FamilyFiveHour, "claude_gpt").used_pct,
+        20.0
+    );
+    let q = e.pool.quotas().get("a1").unwrap();
+    assert!(!q.eligibility(AG_MODEL, now).eligible);
+}
+
+#[tokio::test]
+async fn antigravity_weekly_quota_banner_marks_the_weekly_window_spent() {
+    let e = ag_env();
+    seed_ag_quota(&e, "a1");
+    set_ag_mode(&e, "a1", "antigravity_quota_banner");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "hello").await.unwrap();
+    c.drain();
+    assert_banner_lock(&e, "a1");
+
+    let now = e.pool.now();
+    let week = ag_bucket(&e, "a1", BucketKind::FamilySevenDay, "gemini");
+    assert_eq!(week.used_pct, 100.0);
+    let expected = now + chrono::Duration::days(3) + chrono::Duration::minutes(59);
+    let reset = week.resets_at.expect("parsed reset");
+    assert!((reset - expected).num_seconds().abs() < 120, "{reset}");
+    assert_eq!(
+        ag_bucket(&e, "a1", BucketKind::FamilyFiveHour, "gemini").used_pct,
+        20.0
+    );
+}
+
 #[tokio::test]
 async fn antigravity_quota_banner_is_withheld_from_the_http_bridge() {
     let e = ag_env();
