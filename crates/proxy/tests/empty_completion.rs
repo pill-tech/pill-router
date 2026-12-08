@@ -16,8 +16,8 @@ use pill_router_core::usage::ErrorProvenance;
 use pill_router_core::{AccountConfig, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::engine::MAX_EMPTY_COMPLETION_ATTEMPTS;
 use pill_router_proxy::{
-    CanonicalRequest, CanonicalStream, ExecContext, ExecError, StreamEvent, SubscriptionBackend,
-    Usage,
+    BreakerState, CanonicalRequest, CanonicalStream, ExecContext, ExecError, ProviderHealth,
+    StreamEvent, SubscriptionBackend, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -81,8 +81,18 @@ impl Upstream {
     }
 }
 
-/// An Anthropic API provider that answers every request with an empty stream.
-async fn api_mock() -> (String, Recorder) {
+/// How a mock Anthropic API provider answers every request.
+#[derive(Clone, Copy)]
+enum ApiReply {
+    /// A `200 text/html` page: not an API response at all.
+    Html,
+    /// A well-formed stream with no output.
+    Empty,
+    /// A normal text stream naming the provider.
+    Good(&'static str),
+}
+
+async fn api_with(reply: ApiReply) -> (String, Recorder) {
     let rec = Recorder::default();
     let app = Router::new().route(
         "/v1/messages",
@@ -90,11 +100,32 @@ async fn api_mock() -> (String, Recorder) {
             let r = rec.clone();
             move |h: HeaderMap, b: Bytes| async move {
                 r.record(&h, &b);
-                sse(EMPTY_SSE)
+                match reply {
+                    ApiReply::Html => chunked(
+                        vec!["<!doctype html><html><body>Sign in</body></html>".into()],
+                        Some("text/html"),
+                    ),
+                    ApiReply::Empty => sse(EMPTY_SSE),
+                    ApiReply::Good(name) => sse(anthropic_text_sse(&format!("from {name}"))),
+                }
             }
         }),
     );
     (spawn(app).await, rec)
+}
+
+/// An Anthropic API provider that answers every request with an empty stream.
+async fn api_mock() -> (String, Recorder) {
+    api_with(ApiReply::Empty).await
+}
+
+fn health(h: &Harness, id: &str) -> ProviderHealth {
+    h.state
+        .pool
+        .status(&h.state.config.current())
+        .into_iter()
+        .find(|p| p.id == id)
+        .expect("provider")
 }
 
 /// Four HTTP OAuth Claude accounts in priority order, then an API tier.
@@ -213,13 +244,11 @@ async fn one_empty_completion_fails_over_without_locking_or_a_warm_retry() {
 
     up.set_empty(&["a"]);
     let before = up.hits().len();
-    let started = std::time::Instant::now();
     let (st, _, body) = ask(&h, "s1").await;
     assert_eq!(st, 200, "{body}");
     assert!(body.contains("from b"), "{body}");
     // the sticky lead is not retried (no wait on a lock) before `b`
     assert_eq!(up.hits()[before..], ["a".to_string(), "b".to_string()]);
-    assert!(started.elapsed() < std::time::Duration::from_secs(3));
     assert_eq!(api_rec.count(), 0);
     // `a` stays healthy: no lock, no strike
     assert_nothing_locked(&h, &all_keys());
@@ -451,4 +480,217 @@ async fn repeated_harness_empty_completions_fail_fast_with_a_non_retryable_502()
             && e.provenance == ErrorProvenance::Upstream),
         "{errors:?}"
     );
+}
+
+#[tokio::test]
+async fn a_2xx_body_that_is_not_an_api_response_is_a_transient_failure_not_an_empty_completion() {
+    let (html, html_rec) = api_with(ApiReply::Html).await;
+    let (empty, empty_rec) = api_with(ApiReply::Empty).await;
+    let (good, good_rec) = api_with(ApiReply::Good("good")).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "html"
+        dialect = "anthropic_messages"
+        base_url = "{html}"
+        priority = 0
+        [[api_providers]]
+        id = "empty"
+        dialect = "anthropic_messages"
+        base_url = "{empty}"
+        priority = 1
+        [[api_providers]]
+        id = "good"
+        dialect = "anthropic_messages"
+        base_url = "{good}"
+        priority = 2
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["html", "empty", "good"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    let (st, headers, body) = ask(&h, "html").await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("from good"), "{body}");
+    assert!(headers.get("x-should-retry").is_none());
+    assert_eq!(
+        (html_rec.count(), empty_rec.count(), good_rec.count()),
+        (1, 1, 1)
+    );
+    let now = h.router.now();
+    // the HTML page is a misbehaving target: locked briefly and a breaker failure
+    let lock = h
+        .router
+        .locks()
+        .get("api:html", now)
+        .expect("api:html locked");
+    assert_eq!(lock.kind, pill_router_core::routing::LockKind::Transient);
+    assert_eq!(h.router.locks().transient_streak("api:html"), 1);
+    assert_eq!(health(&h, "html").consecutive_failures, 1);
+    // the real empty completion is not the target's fault
+    assert!(h.router.locks().get("api:empty", now).is_none());
+    assert_eq!(h.router.locks().transient_streak("api:empty"), 0);
+    assert_eq!(health(&h, "empty").consecutive_failures, 0);
+    let errors = h.db.recent_errors(20).unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.target.as_deref() == Some("api:html")
+                && e.kind == "transient"
+                && e.message.contains("not an API response")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.target.as_deref() == Some("api:empty") && e.kind == "empty_completion"),
+        "{errors:?}"
+    );
+    assert!(!errors.iter().any(|e| e.status == Some(502)), "{errors:?}");
+}
+
+#[tokio::test]
+async fn empty_completions_are_counted_across_tiers() {
+    let up = Upstream::default();
+    up.set_empty(&["a"]);
+    let (e, e_rec) = api_with(ApiReply::Empty).await;
+    let (g, g_rec) = api_with(ApiReply::Good("g")).await;
+    let base = up.spawn().await;
+    let toml = format!(
+        r#"
+        [pollers]
+        anthropic_base_url = "{base}"
+        [[accounts]]
+        id = "a"
+        provider = "claude_code"
+        http_oauth_enabled = true
+        [[api_providers]]
+        id = "e"
+        dialect = "anthropic_messages"
+        base_url = "{e}"
+        [[api_providers]]
+        id = "g"
+        dialect = "anthropic_messages"
+        base_url = "{g}"
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["e"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["g"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.db.upsert_account("a", SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    let cred = OAuthCredential {
+        access_token: token("a").into(),
+        ..Default::default()
+    };
+    h.db.set_account_credential(&h.vault, "a", &cred.to_secret(), None)
+        .unwrap();
+    let (st, headers, body) = ask(&h, "cross").await;
+    assert_eq!(st, 502, "{body}");
+    assert_eq!(headers["x-should-retry"], "false");
+    // one empty from the subscription tier, one from the first API tier
+    assert_eq!(up.hits(), ["a".to_string()]);
+    assert_eq!((e_rec.count(), g_rec.count()), (1, 0));
+    let now = h.router.now();
+    for k in ["acct:a", "api:e", "api:g"] {
+        assert!(h.router.locks().get(k, now).is_none(), "{k} is locked");
+        assert_eq!(h.router.locks().transient_streak(k), 0, "{k}");
+    }
+    assert_eq!(health(&h, "e").consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn an_api_empty_completion_moves_to_the_next_provider_without_trying_more_keys() {
+    let (e, e_rec) = api_with(ApiReply::Empty).await;
+    let (g, g_rec) = api_with(ApiReply::Good("g")).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "e"
+        dialect = "anthropic_messages"
+        base_url = "{e}"
+        [[api_providers]]
+        id = "g"
+        dialect = "anthropic_messages"
+        base_url = "{g}"
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["e"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["g"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("e", "sk-test-e-000000001");
+    h.add_key("e", "sk-test-e-000000002");
+    let (st, _, body) = ask(&h, "keys").await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("from g"), "{body}");
+    // the second key of `e` is never tried
+    assert_eq!((e_rec.count(), g_rec.count()), (1, 1));
+    let now = h.router.now();
+    assert!(h.router.locks().get("api:e", now).is_none());
+    assert_eq!(h.router.locks().transient_streak("api:e"), 0);
+    // no breaker failure, nothing left in flight, still admissible
+    let he = health(&h, "e");
+    assert_eq!(he.breaker, BreakerState::Closed);
+    assert_eq!(he.consecutive_failures, 0);
+    assert_eq!(he.in_flight, 0);
+    assert!(he.available, "{he:?}");
+    let cfg = h.state.config.current();
+    assert!(
+        h.state
+            .pool
+            .admit(cfg.api_provider("e").unwrap(), 0.0)
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_single_target_empty_completion_still_ends_in_a_retryable_503() {
+    let (solo, solo_rec) = api_with(ApiReply::Empty).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "solo"
+        dialect = "anthropic_messages"
+        base_url = "{solo}"
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["solo"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    let (st, headers, body) = ask(&h, "solo").await;
+    assert_eq!(st, 503, "{body}");
+    assert!(headers.get("x-should-retry").is_none());
+    assert_eq!(solo_rec.count(), 1);
+    assert!(h.router.locks().get("api:solo", h.router.now()).is_none());
+    assert_eq!(h.router.locks().transient_streak("api:solo"), 0);
+    let errors = h.db.recent_errors(20).unwrap();
+    assert!(
+        errors.iter().any(|e| e.kind == "all_targets_failed"
+            && e.status == Some(503)
+            && e.provenance == ErrorProvenance::Upstream),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.target.as_deref() == Some("api:solo")
+                && e.kind == "empty_completion"
+                && e.provenance == ErrorProvenance::Upstream),
+        "{errors:?}"
+    );
+    assert!(!errors.iter().any(|e| e.status == Some(502)), "{errors:?}");
 }

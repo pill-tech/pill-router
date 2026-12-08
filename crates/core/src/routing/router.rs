@@ -1544,6 +1544,7 @@ mod tests {
             escalated_at + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS)
         );
         assert!(lock.until < r.now() + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS));
+        assert!(lock.reason.contains("3 in a row"), "{}", lock.reason);
         // a genuine fourth strike, sent after the last counted failure, escalates again
         let sent = r.now();
         clock.advance(Duration::milliseconds(300));

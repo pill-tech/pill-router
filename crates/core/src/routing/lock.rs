@@ -63,7 +63,11 @@ impl QuotaLockTable {
     }
 
     /// Install (or extend) a lock. A newer rejection always wins; an older one
-    /// can never shorten an existing lock.
+    /// can never shorten an existing lock. A lock that has already expired
+    /// when the rejection happened is replaced, not merged, so an old hard
+    /// lock never turns a later transient one hard. The reason follows the
+    /// rejection that sets how long the lock lasts (or that makes it hard), so
+    /// a shorter overlapping failure keeps an escalated lock's reason.
     pub fn observe_rejection(
         &self,
         target: &str,
@@ -80,20 +84,19 @@ impl QuotaLockTable {
             reason: reason.into(),
         };
         match g.get_mut(target) {
-            Some(existing) => {
-                let kind = if existing.kind == LockKind::Hard || kind == LockKind::Hard {
-                    LockKind::Hard
-                } else {
-                    LockKind::Transient
-                };
-                existing.kind = kind;
+            Some(existing) if existing.active_at(next.rejected_at) => {
+                let takes_reason = next.until >= existing.until
+                    || (next.kind == LockKind::Hard && existing.kind != LockKind::Hard);
+                if next.kind == LockKind::Hard {
+                    existing.kind = LockKind::Hard;
+                }
                 existing.rejected_at = existing.rejected_at.max(next.rejected_at);
                 existing.until = existing.until.max(next.until);
-                if next.rejected_at >= existing.rejected_at {
+                if takes_reason {
                     existing.reason = next.reason;
                 }
             }
-            None => {
+            _ => {
                 g.insert(target.to_string(), next);
             }
         }
@@ -244,6 +247,40 @@ mod tests {
         assert_eq!(l.reason, "fresh");
         // still guarded against a success sent at t=5
         assert!(!table.observe_success("a", t(5)));
+    }
+
+    #[test]
+    fn a_rejection_after_an_expired_lock_replaces_it() {
+        let table = QuotaLockTable::new();
+        table.observe_rejection("a", LockKind::Hard, t(0), t(60), "quota");
+        assert!(table.get("a", t(61)).is_none());
+        // the expired hard lock must not make the new transient one hard
+        table.observe_rejection("a", LockKind::Transient, t(100), t(105), "529");
+        let l = table.get("a", t(101)).unwrap();
+        assert_eq!(l.kind, LockKind::Transient);
+        assert_eq!(l.reason, "529");
+        assert_eq!(l.rejected_at, t(100));
+        assert_eq!(l.until, t(105));
+        assert!(!table.clear_hard_lock("a", t(102)));
+        assert!(table.get("a", t(103)).is_some());
+    }
+
+    #[test]
+    fn a_shorter_overlapping_rejection_keeps_the_reason_a_hard_one_takes_it() {
+        let table = QuotaLockTable::new();
+        table.observe_rejection("a", LockKind::Transient, t(0), t(30), "escalated");
+        // a later failure with a shorter lock extends nothing, keeps the reason
+        table.observe_rejection("a", LockKind::Transient, t(10), t(15), "straggler");
+        let l = table.get("a", t(11)).unwrap();
+        assert_eq!((l.until, l.reason.as_str()), (t(30), "escalated"));
+        assert_eq!(l.rejected_at, t(10));
+        // a hard rejection always names the lock, even when shorter
+        table.observe_rejection("a", LockKind::Hard, t(12), t(20), "quota");
+        let l = table.get("a", t(13)).unwrap();
+        assert_eq!(
+            (l.kind, l.until, l.reason.as_str()),
+            (LockKind::Hard, t(30), "quota")
+        );
     }
 
     #[test]

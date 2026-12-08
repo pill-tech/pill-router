@@ -328,9 +328,20 @@ impl Source {
 }
 
 enum Peek {
-    Committed { buffered: Vec<Chunk>, ttft_ms: f64 },
-    Failed { kind: ErrorKind, message: String },
-    Empty,
+    Committed {
+        buffered: Vec<Chunk>,
+        ttft_ms: f64,
+    },
+    Failed {
+        kind: ErrorKind,
+        message: String,
+    },
+    /// The body ended without progress. `decoded`: it held at least one
+    /// protocol event (a real, content-free completion) rather than bytes
+    /// that are not an API response at all (an HTML page, an empty body).
+    Empty {
+        decoded: bool,
+    },
 }
 
 async fn peek(
@@ -364,7 +375,8 @@ async fn peek(
                         ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
                     };
                 }
-                return Peek::Empty;
+                let decoded = buffered.iter().any(|c| !c.events.is_empty());
+                return Peek::Empty { decoded };
             }
             Some(Err(e)) => {
                 return Peek::Failed {
@@ -1342,7 +1354,17 @@ impl<'a> Engine<'a> {
                         ))
                     }
                     Peek::Failed { kind, message } => Err((kind, None, HeaderMap::new(), message)),
-                    Peek::Empty => Ok(self.empty_completion(t, "empty completion from upstream")),
+                    Peek::Empty { decoded: true } => {
+                        Ok(self.empty_completion(t, "empty completion from upstream"))
+                    }
+                    // Not an API response: a misbehaving target, handled like
+                    // any transient upstream failure (lock, strike, breaker).
+                    Peek::Empty { decoded: false } => Err((
+                        ErrorKind::Transient,
+                        None,
+                        HeaderMap::new(),
+                        "upstream returned a 2xx body that is not an API response".into(),
+                    )),
                 }
             }
         }
@@ -1828,7 +1850,7 @@ impl<'a> Engine<'a> {
                 self.reject(&target, sent_at, kind, None, None, &message);
                 Outcome::Next(message)
             }
-            Peek::Empty => self.empty_completion(&target, "empty completion from harness"),
+            Peek::Empty { .. } => self.empty_completion(&target, "empty completion from harness"),
         }
     }
 
@@ -1974,7 +1996,7 @@ fn empty_completion_response(
     last: &str,
 ) -> Response {
     let msg = format!(
-        "upstream returned an empty completion on {attempts} targets in a row; \
+        "upstream returned an empty completion on {attempts} targets; \
          not trying further targets (last: {last})"
     );
     record_error(
