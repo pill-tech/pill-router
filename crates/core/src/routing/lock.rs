@@ -99,7 +99,8 @@ impl QuotaLockTable {
         }
     }
 
-    /// Count one transient failure and return the streak length.
+    /// Count one transient failure and return `(streak, counted)`: the streak
+    /// length, and whether this failure added to it.
     ///
     /// `sent_at` is when the failing request was sent, `observed_at` when its
     /// failure arrived. Like successes (see the module docs), failures are
@@ -116,7 +117,7 @@ impl QuotaLockTable {
         target: &str,
         sent_at: DateTime<Utc>,
         observed_at: DateTime<Utc>,
-    ) -> u32 {
+    ) -> (u32, bool) {
         let mut g = self.streaks.write();
         let window = Duration::seconds(TRANSIENT_STREAK_WINDOW_SECS);
         let s = g.entry(target.to_string()).or_insert(TransientStreak {
@@ -126,7 +127,8 @@ impl QuotaLockTable {
         if s.count > 0 && observed_at - s.last_at > window {
             s.count = 0;
         }
-        if s.count == 0 || sent_at > s.last_at {
+        let counted = s.count == 0 || sent_at > s.last_at;
+        if counted {
             s.count += 1;
             s.last_at = if s.count == 1 {
                 observed_at
@@ -134,7 +136,7 @@ impl QuotaLockTable {
                 s.last_at.max(observed_at)
             };
         }
-        s.count
+        (s.count, counted)
     }
 
     /// The current transient streak on `target` (0 when none).
@@ -160,6 +162,22 @@ impl QuotaLockTable {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Clear `target`'s lock only when it is a hard lock installed at or
+    /// before `sent_at`. Transient locks and the transient streak are left
+    /// alone: a quota snapshot that is not a rejection says the account has
+    /// quota again, not that a transient failure has passed. Returns `true`
+    /// when a lock was cleared.
+    pub fn clear_hard_lock(&self, target: &str, sent_at: DateTime<Utc>) -> bool {
+        let mut g = self.locks.write();
+        match g.get(target) {
+            Some(lock) if lock.kind == LockKind::Hard && lock.rejected_at <= sent_at => {
+                g.remove(target);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -240,50 +258,88 @@ mod tests {
     fn transient_streak_counts_resets_on_success_and_after_quiet_window() {
         let table = QuotaLockTable::new();
         // sequential: each request sent after the previous failure arrived
-        assert_eq!(table.record_transient("a", t(0), t(0)), 1);
-        assert_eq!(table.record_transient("a", t(5), t(5)), 2);
+        assert_eq!(table.record_transient("a", t(0), t(0)), (1, true));
+        assert_eq!(table.record_transient("a", t(5), t(5)), (2, true));
         // a success sent before the latest failure proves nothing
         table.observe_success("a", t(3));
         assert_eq!(table.transient_streak("a"), 2);
-        assert_eq!(table.record_transient("a", t(10), t(10)), 3);
+        assert_eq!(table.record_transient("a", t(10), t(10)), (3, true));
         // a success sent after it resets the streak
         table.observe_success("a", t(11));
         assert_eq!(table.transient_streak("a"), 0);
-        assert_eq!(table.record_transient("a", t(20), t(20)), 1);
+        assert_eq!(table.record_transient("a", t(20), t(20)), (1, true));
         // a failure long after the previous one starts over
         let late = t(21 + TRANSIENT_STREAK_WINDOW_SECS);
-        assert_eq!(table.record_transient("a", late, late), 1);
+        assert_eq!(table.record_transient("a", late, late), (1, true));
         // streaks are per target
-        assert_eq!(table.record_transient("b", t(0), t(0)), 1);
+        assert_eq!(table.record_transient("b", t(0), t(0)), (1, true));
     }
 
     #[test]
     fn concurrent_failures_of_one_incident_count_once() {
         let table = QuotaLockTable::new();
         // three requests sent together all fail in the same blip
-        assert_eq!(table.record_transient("a", t(0), t(1)), 1);
-        assert_eq!(table.record_transient("a", t(0), t(1)), 1);
-        assert_eq!(table.record_transient("a", t(0), t(2)), 1);
+        assert_eq!(table.record_transient("a", t(0), t(1)), (1, true));
+        assert_eq!(table.record_transient("a", t(0), t(1)), (1, false));
+        assert_eq!(table.record_transient("a", t(0), t(2)), (1, false));
         // waiters woken by the same lock expiry, all sent before the last
         // counted failure arrived, still count once
-        assert_eq!(table.record_transient("a", t(1), t(6)), 1);
+        assert_eq!(table.record_transient("a", t(1), t(6)), (1, false));
         // a retry sent after that failure counts
-        assert_eq!(table.record_transient("a", t(7), t(8)), 2);
-        assert_eq!(table.record_transient("a", t(9), t(10)), 3);
+        assert_eq!(table.record_transient("a", t(7), t(8)), (2, true));
+        assert_eq!(table.record_transient("a", t(9), t(10)), (3, true));
     }
 
     #[test]
     fn a_late_straggler_cannot_hide_the_next_retry() {
         let table = QuotaLockTable::new();
         // wave 1: sent t0, fails at t1
-        assert_eq!(table.record_transient("a", t(0), t(1)), 1);
+        assert_eq!(table.record_transient("a", t(0), t(1)), (1, true));
         // wave 2: retry sent t2, fails at t3
-        assert_eq!(table.record_transient("a", t(2), t(3)), 2);
+        assert_eq!(table.record_transient("a", t(2), t(3)), (2, true));
         // a slow request from wave 1 (sent t0) only fails at t9: not counted,
         // and it must not move `last_at` forward
-        assert_eq!(table.record_transient("a", t(0), t(9)), 2);
+        assert_eq!(table.record_transient("a", t(0), t(9)), (2, false));
         // wave 3: retry sent t4 (after wave 2's failure, before the
         // straggler's) fails at t10 and still counts
-        assert_eq!(table.record_transient("a", t(4), t(10)), 3);
+        assert_eq!(table.record_transient("a", t(4), t(10)), (3, true));
+    }
+
+    #[test]
+    fn a_straggler_after_escalation_is_reported_as_not_counted() {
+        let table = QuotaLockTable::new();
+        for i in 0..TRANSIENT_ESCALATION_THRESHOLD as i64 {
+            let (streak, counted) = table.record_transient("a", t(i * 10), t(i * 10 + 1));
+            assert!(counted);
+            assert_eq!(streak, i as u32 + 1);
+        }
+        // a request sent before the last counted failure arrived, failing late
+        assert_eq!(
+            table.record_transient("a", t(15), t(40)),
+            (TRANSIENT_ESCALATION_THRESHOLD, false)
+        );
+        assert_eq!(table.transient_streak("a"), TRANSIENT_ESCALATION_THRESHOLD);
+    }
+
+    #[test]
+    fn clear_hard_lock_leaves_transient_locks_and_streaks() {
+        let table = QuotaLockTable::new();
+        // a hard lock is cleared only by a snapshot sent at or after it
+        table.observe_rejection("h", LockKind::Hard, t(10), t(3600), "quota");
+        assert!(!table.clear_hard_lock("h", t(9)));
+        assert!(table.get("h", t(11)).is_some());
+        assert!(table.clear_hard_lock("h", t(10)));
+        assert!(table.get("h", t(11)).is_none());
+        assert!(!table.clear_hard_lock("h", t(12)));
+        // a transient lock and its streak survive
+        table.observe_rejection("x", LockKind::Transient, t(20), t(25), "529");
+        table.record_transient("x", t(19), t(20));
+        assert!(!table.clear_hard_lock("x", t(30)));
+        let l = table.get("x", t(21)).unwrap();
+        assert_eq!(l.kind, LockKind::Transient);
+        assert_eq!(l.until, t(25));
+        assert_eq!(table.transient_streak("x"), 1);
+        // a missing lock clears nothing
+        assert!(!table.clear_hard_lock("none", t(30)));
     }
 }

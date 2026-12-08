@@ -240,6 +240,13 @@ impl ModelPoolRouter {
         self.locks.observe_success(target_key, sent_at)
     }
 
+    /// Clear a hard lock on `target_key` installed at or before `sent_at`,
+    /// leaving transient locks and streaks alone. See
+    /// [`QuotaLockTable::clear_hard_lock`].
+    pub fn clear_hard_lock(&self, target_key: &str, sent_at: DateTime<Utc>) -> bool {
+        self.locks.clear_hard_lock(target_key, sent_at)
+    }
+
     /// Upstream rejection of a request sent now. See
     /// [`ModelPoolRouter::observe_rejection_at`].
     pub fn observe_rejection(
@@ -262,7 +269,8 @@ impl ModelPoolRouter {
     /// after them), the lock is stretched to at least
     /// [`TRANSIENT_ESCALATED_LOCK_SECS`] so pinned sessions fail over instead
     /// of waiting on a target that keeps failing. Failures of requests that
-    /// were in flight together count once but still extend the lock.
+    /// were in flight together count once but still extend the lock; such an
+    /// uncounted failure never escalates (or re-escalates) the lock.
     pub fn observe_rejection_at(
         &self,
         target_key: &str,
@@ -281,8 +289,8 @@ impl ModelPoolRouter {
             });
         if kind == LockKind::Transient {
             let sent_at = sent_at.unwrap_or(now).min(now);
-            let streak = self.locks.record_transient(target_key, sent_at, now);
-            if streak >= TRANSIENT_ESCALATION_THRESHOLD {
+            let (streak, counted) = self.locks.record_transient(target_key, sent_at, now);
+            if counted && streak >= TRANSIENT_ESCALATION_THRESHOLD {
                 let until = until.max(now + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS));
                 let reason = format!("{reason} (transient failure {streak} in a row)");
                 self.locks
@@ -1490,5 +1498,87 @@ mod tests {
             r.plan(&c, M, Some(&s)).unwrap().affinity,
             AffinityDecision::Failover { .. }
         ));
+    }
+
+    #[test]
+    fn a_straggler_never_re_escalates_an_escalated_lock() {
+        let (r, clock) = router();
+        // three counted strikes, each sent after the previous one failed
+        let mut last_sent = r.now();
+        for _ in 0..3 {
+            last_sent = r.now();
+            clock.advance(Duration::milliseconds(300));
+            r.observe_rejection_at(
+                "acct:a",
+                LockKind::Transient,
+                Some(Duration::seconds(5)),
+                None,
+                "529",
+                Some(last_sent),
+            );
+            clock.advance(Duration::seconds(6));
+        }
+        clock.advance(Duration::seconds(-6));
+        let escalated_at = r.now();
+        let lock = r.locks().get("acct:a", escalated_at).unwrap();
+        assert_eq!(
+            lock.until,
+            escalated_at + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS)
+        );
+        assert!(lock.reason.contains("3 in a row"), "{}", lock.reason);
+        // a straggler sent with the third strike only fails 10s later: it is
+        // not counted, so it must not push the lock out to now + 30s
+        clock.advance(Duration::seconds(10));
+        r.observe_rejection_at(
+            "acct:a",
+            LockKind::Transient,
+            Some(Duration::seconds(5)),
+            None,
+            "529",
+            Some(last_sent),
+        );
+        assert_eq!(r.locks().transient_streak("acct:a"), 3);
+        let lock = r.locks().get("acct:a", r.now()).unwrap();
+        assert_eq!(
+            lock.until,
+            escalated_at + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS)
+        );
+        assert!(lock.until < r.now() + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS));
+        // a genuine fourth strike, sent after the last counted failure, escalates again
+        let sent = r.now();
+        clock.advance(Duration::milliseconds(300));
+        r.observe_rejection_at(
+            "acct:a",
+            LockKind::Transient,
+            Some(Duration::seconds(5)),
+            None,
+            "529",
+            Some(sent),
+        );
+        assert_eq!(r.locks().transient_streak("acct:a"), 4);
+        let lock = r.locks().get("acct:a", r.now()).unwrap();
+        assert_eq!(
+            lock.until,
+            r.now() + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS)
+        );
+    }
+
+    #[test]
+    fn clear_hard_lock_keeps_transient_locks() {
+        let (r, _) = router();
+        r.observe_rejection("acct:h", LockKind::Hard, None, None, "quota");
+        r.observe_rejection(
+            "acct:t",
+            LockKind::Transient,
+            Some(Duration::seconds(5)),
+            None,
+            "529",
+        );
+        let now = r.now();
+        assert!(r.clear_hard_lock("acct:h", now));
+        assert!(r.locks().get("acct:h", now).is_none());
+        assert!(!r.clear_hard_lock("acct:t", now));
+        assert!(r.locks().get("acct:t", now).is_some());
+        assert_eq!(r.locks().transient_streak("acct:t"), 1);
     }
 }

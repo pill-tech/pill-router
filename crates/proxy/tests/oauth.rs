@@ -192,6 +192,44 @@ fn unified_headers_parse_and_monotonic_guard() {
     assert!(router.locks().get("acct:acct", clock_now(&clock)).is_none());
 }
 
+#[test]
+fn applier_clears_only_hard_locks_outside_the_request_path() {
+    let t0 = Utc::now();
+    let clock = ManualClock::new(t0);
+    let router = ModelPoolRouter::new(Arc::new(clock.clone()));
+    let acct = account(SubscriptionProvider::ClaudeCode, true);
+    let applier = RateLimitApplier::new();
+    let ok = parse_unified_headers(&hdrs(&[
+        ("anthropic-ratelimit-unified-status", "allowed"),
+        ("anthropic-ratelimit-unified-5h-utilization", "0.2"),
+    ]));
+
+    // A hard (quota) lock installed before the snapshot's request was sent
+    // is cleared by a snapshot that is not a rejection.
+    router.observe_rejection("acct:acct", LockKind::Hard, None, None, "quota");
+    clock.set(t0 + Duration::seconds(5));
+    assert!(applier.apply(&router, &acct, &ok, t0 + Duration::seconds(5)));
+    assert!(router.locks().get("acct:acct", clock_now(&clock)).is_none());
+
+    // An active transient lock and its streak are left alone.
+    router.observe_rejection(
+        "acct:acct",
+        LockKind::Transient,
+        Some(Duration::seconds(5)),
+        None,
+        "529",
+    );
+    assert_eq!(router.locks().transient_streak("acct:acct"), 1);
+    clock.set(t0 + Duration::seconds(6));
+    assert!(applier.apply(&router, &acct, &ok, t0 + Duration::seconds(6)));
+    let lock = router
+        .locks()
+        .get("acct:acct", clock_now(&clock))
+        .expect("transient lock survives");
+    assert_eq!(lock.kind, LockKind::Transient);
+    assert_eq!(router.locks().transient_streak("acct:acct"), 1);
+}
+
 fn clock_now(c: &ManualClock) -> chrono::DateTime<Utc> {
     use pill_router_core::Clock;
     c.now()

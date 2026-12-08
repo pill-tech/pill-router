@@ -50,6 +50,11 @@ const BACKEND_FIRST_PROGRESS_SECS: u64 = 900;
 /// so one blip makes pinned sessions wait instead of all moving at once;
 /// repeated failures escalate in the router.
 pub const DEFAULT_TRANSIENT_LOCK_SECS: i64 = 5;
+/// Targets one request may try that answer with an empty completion before it
+/// fails fast. An empty completion is usually deterministic for the request
+/// (every account answers it the same way), so sweeping the whole pool only
+/// stalls the client; the targets themselves stay healthy and unlocked.
+pub const MAX_EMPTY_COMPLETION_ATTEMPTS: usize = 2;
 
 /// Upstream timing budget for one attempt.
 #[derive(Debug, Clone, Copy)]
@@ -481,6 +486,9 @@ enum Outcome {
     Done(Response),
     Next(String),
     Client(Response),
+    /// The target finished its stream without any output. Not the target's
+    /// fault: it is neither locked nor counted as a failure.
+    Empty(String),
 }
 
 /// How the client response is produced from the upstream.
@@ -996,6 +1004,21 @@ impl<'a> Engine<'a> {
         );
     }
 
+    /// An empty completion from `t`: recorded, but the target is not locked,
+    /// gets no transient strike or breaker failure, and is not retried warm.
+    fn empty_completion(&self, t: &Target<'_>, msg: &str) -> Outcome {
+        record_error(
+            self.state,
+            ErrorProvenance::Upstream,
+            &self.plan.model,
+            Some(&t.key),
+            None,
+            "empty_completion",
+            msg,
+        );
+        Outcome::Empty(msg.to_string())
+    }
+
     /// Handle an upstream rejection for `target` (locks + breaker + error event).
     /// `sent_at` is when the failing attempt was sent: transient failures are
     /// counted toward escalation by send time, so attempts that were in flight
@@ -1319,12 +1342,7 @@ impl<'a> Engine<'a> {
                         ))
                     }
                     Peek::Failed { kind, message } => Err((kind, None, HeaderMap::new(), message)),
-                    Peek::Empty => Err((
-                        ErrorKind::Transient,
-                        None,
-                        HeaderMap::new(),
-                        "empty completion from upstream".into(),
-                    )),
+                    Peek::Empty => Ok(self.empty_completion(t, "empty completion from upstream")),
                 }
             }
         }
@@ -1810,17 +1828,7 @@ impl<'a> Engine<'a> {
                 self.reject(&target, sent_at, kind, None, None, &message);
                 Outcome::Next(message)
             }
-            Peek::Empty => {
-                self.reject(
-                    &target,
-                    sent_at,
-                    ErrorKind::Transient,
-                    None,
-                    None,
-                    "empty completion from harness",
-                );
-                Outcome::Next("empty completion from harness".into())
-            }
+            Peek::Empty => self.empty_completion(&target, "empty completion from harness"),
         }
     }
 
@@ -1955,6 +1963,37 @@ fn sticky_lead(plan: &RoutePlan) -> Option<&str> {
     }
 }
 
+/// The fast-fail answer once [`MAX_EMPTY_COMPLETION_ATTEMPTS`] targets have
+/// each returned an empty completion: a non-retryable `502`, so SDK and CLI
+/// retry loops do not sweep the pool again.
+fn empty_completion_response(
+    state: &ProxyState,
+    client: ApiDialect,
+    model: &str,
+    attempts: usize,
+    last: &str,
+) -> Response {
+    let msg = format!(
+        "upstream returned an empty completion on {attempts} targets in a row; \
+         not trying further targets (last: {last})"
+    );
+    record_error(
+        state,
+        ErrorProvenance::Upstream,
+        model,
+        None,
+        Some(StatusCode::BAD_GATEWAY.as_u16()),
+        "empty_completion",
+        &msg,
+    );
+    let mut resp = error_response(client, StatusCode::BAD_GATEWAY, "api_error", &msg);
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-should-retry"),
+        HeaderValue::from_static("false"),
+    );
+    resp
+}
+
 /// Run the full failover loop for one request.
 pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let guard = state.inflight.enter();
@@ -2039,6 +2078,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let sticky = sticky_lead(&plan).map(str::to_string);
     // Time this request may spend waiting on its sticky account's short locks.
     let mut wait_budget_ms = cfg.affinity.short_lock_wait_ms;
+    // Targets that answered with an empty completion, across all tiers.
+    let mut empty_attempts = 0usize;
     for tier in &plan.tiers {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
@@ -2074,22 +2115,42 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         match outcome {
                             Outcome::Done(r) | Outcome::Client(r) => return r,
                             Outcome::Next(e) => last = e,
+                            // Never retried on the same account: move on, or
+                            // stop once the cap is reached.
+                            Outcome::Empty(e) => {
+                                empty_attempts += 1;
+                                if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
+                                    return empty_completion_response(
+                                        state,
+                                        client,
+                                        &plan.model,
+                                        empty_attempts,
+                                        &e,
+                                    );
+                                }
+                                last = e;
+                                break;
+                            }
                         }
                         // A brief transient blip on the account this session is
                         // pinned to: wait it out (within the budget) and retry
                         // it once, rather than moving the session and losing its
                         // warm prompt cache. A second failure counts as a new
-                        // strike, so a failing account still escalates.
+                        // strike, so a failing account still escalates. A slow
+                        // failure (one that took longer than the wait budget,
+                        // such as a timeout) is no blip: the client has already
+                        // waited, so move on at once.
+                        let now = state.router.now();
+                        let short_wait = ChronoDuration::milliseconds(
+                            cfg.affinity.short_lock_wait_ms.min(i64::MAX as u64) as i64,
+                        );
                         let blip = !retried
                             && sticky.as_deref() == Some(key.as_str())
                             && engine.transient_failure.load(Ordering::Relaxed)
-                            && state
-                                .router
-                                .locks()
-                                .get(&key, state.router.now())
-                                .is_some_and(|l| {
-                                    l.kind == LockKind::Transient && l.rejected_at >= attempt_at
-                                });
+                            && now - attempt_at <= short_wait
+                            && state.router.locks().get(&key, now).is_some_and(|l| {
+                                l.kind == LockKind::Transient && l.rejected_at >= attempt_at
+                            });
                         if blip && wait_out_lock(state, &key, &mut wait_budget_ms).await {
                             retried = true;
                             continue;
@@ -2115,6 +2176,19 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     match engine.attempt_api(p, admission).await {
                         Outcome::Done(r) | Outcome::Client(r) => return r,
                         Outcome::Next(e) => last = e,
+                        Outcome::Empty(e) => {
+                            empty_attempts += 1;
+                            if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
+                                return empty_completion_response(
+                                    state,
+                                    client,
+                                    &plan.model,
+                                    empty_attempts,
+                                    &e,
+                                );
+                            }
+                            last = e;
+                        }
                     }
                 }
             }

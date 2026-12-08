@@ -41,6 +41,9 @@ struct Reply {
 struct Upstream {
     queues: Arc<Mutex<HashMap<String, VecDeque<Reply>>>>,
     hits: Arc<Mutex<Vec<(String, String)>>>,
+    /// Advance this clock by this much while answering the next request, as
+    /// if the upstream took that long.
+    slow_next: Arc<Mutex<Option<(ManualClock, Duration)>>>,
 }
 
 impl Upstream {
@@ -76,6 +79,9 @@ impl Upstream {
                         acct.to_string(),
                         body["model"].as_str().unwrap_or_default().to_string(),
                     ));
+                    if let Some((clock, d)) = up.slow_next.lock().unwrap().take() {
+                        clock.advance(d);
+                    }
                     let next = up
                         .queues
                         .lock()
@@ -628,6 +634,44 @@ async fn warm_session_waits_out_a_brief_blip_and_stays_on_its_account() {
     let hits: Vec<_> = up.hits()[before..].iter().map(|(a, _)| a.clone()).collect();
     assert_eq!(hits, ["a", "a", "b"]);
     assert_eq!(h.router.locks().transient_streak("acct:a"), 2);
+}
+
+#[tokio::test]
+async fn slow_transient_failure_on_the_sticky_account_fails_over_without_a_warm_retry() {
+    let up = Upstream::default();
+    let clock = ManualClock::new(Utc::now());
+    let h = harness(&up.spawn().await, Some(clock.clone()));
+    assert!(ask(&h, OPUS, "slow").await.1.contains("from a"));
+    assert_eq!(
+        decision(&h, OPUS, "slow"),
+        AffinityDecision::Hit {
+            target: "acct:a".into()
+        }
+    );
+    // The sticky account takes longer than the whole wait budget to fail
+    // with a short transient error.
+    let cfg = h.state.config.current();
+    let slow = Duration::milliseconds(cfg.affinity.short_lock_wait_ms as i64 + 1_000);
+    *up.slow_next.lock().unwrap() = Some((clock.clone(), slow));
+    up.push(TOKEN_A, with_header(overloaded_529(), "retry-after", "1"));
+    // A warm retry would wait out the 1s lock; this expires it meanwhile, so
+    // such a retry would land on `a` again.
+    let expire = {
+        let clock = clock.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            clock.advance(Duration::seconds(2));
+        })
+    };
+    let before = up.hits().len();
+    let (st, body) = ask(&h, OPUS, "slow").await;
+    expire.await.unwrap();
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    let hits: Vec<_> = up.hits()[before..].iter().map(|(a, _)| a.clone()).collect();
+    assert_eq!(hits, ["a", "b"]);
+    // the failure is still a strike
+    assert_eq!(h.router.locks().transient_streak("acct:a"), 1);
 }
 
 #[tokio::test]

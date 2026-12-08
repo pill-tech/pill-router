@@ -338,9 +338,11 @@ impl RateLimitApplier {
 
     /// Returns `true` when the snapshot was applied to the quota graph.
     ///
-    /// Outside the request path (where nothing else reports success), a
-    /// snapshot that is not a rejection also counts as a success for the
-    /// account's locks.
+    /// Outside the request path, a snapshot that is not a rejection shows the
+    /// account has quota again, so it clears a hard (quota) lock installed
+    /// before the snapshot's request was sent. It is not a success: transient
+    /// locks and transient streaks are left for a committed response to
+    /// clear. The request path uses [`RateLimitApplier::apply_detailed`].
     pub fn apply(
         &self,
         router: &ModelPoolRouter,
@@ -350,7 +352,7 @@ impl RateLimitApplier {
     ) -> bool {
         let out = self.apply_detailed(router, account, rl, sent_at);
         if out.applied && !rl.rejected() {
-            router.observe_success(&account_key(&account.id), sent_at);
+            router.clear_hard_lock(&account_key(&account.id), sent_at);
         }
         out.applied
     }
