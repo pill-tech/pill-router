@@ -25,7 +25,8 @@ use crate::backend::{CanonicalStream, ExecContext, ExecError};
 use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent, Usage};
 use crate::dialect::{self, Decoder, gemini};
 use crate::oauth::{
-    normalize_oauth_body, oauth_target, parse_codex_headers, parse_unified_headers,
+    is_anthropic_terse_oauth_429, normalize_oauth_body, oauth_target, parse_codex_headers,
+    parse_unified_headers,
 };
 use crate::pool::{Admission, InFlightGuard};
 use crate::sniff::{BodyKind, sniff_body};
@@ -1469,7 +1470,9 @@ impl<'a> Engine<'a> {
         }
     }
 
-    async fn attempt_oauth(&mut self, acct: &'a AccountConfig) -> Outcome {
+    /// `client_tools`: the request carries client-side tools, which the
+    /// harness backend cannot run, so it never falls back there.
+    async fn attempt_oauth(&mut self, acct: &'a AccountConfig, client_tools: bool) -> Outcome {
         let key = account_key(&acct.id);
         let mut cred = match self.oauth_credential(acct).await {
             Ok(c) => c,
@@ -1604,6 +1607,22 @@ impl<'a> Engine<'a> {
                     Outcome::Client(self.client_error(status, &text, ot.dialect))
                 }
                 Err((kind, status, headers, text)) => {
+                    // Anthropic's terse OAuth 429 refuses the raw HTTP transport, not
+                    // the account: its quota is healthy, so the same account serves
+                    // the request through its harness, unlocked.
+                    if status == Some(StatusCode::TOO_MANY_REQUESTS)
+                        && !client_tools
+                        && !compact
+                        && self.state.backend.is_some()
+                        && is_anthropic_terse_oauth_429(acct.provider, &headers, &text)
+                    {
+                        tracing::warn!(
+                            account = %acct.id,
+                            model = %self.plan.model,
+                            "Anthropic HTTP OAuth returned terse 429; falling back to ACP harness backend"
+                        );
+                        return self.attempt_backend(acct).await;
+                    }
                     self.reject(&target, kind, status, retry_hint(&headers, &text), &text);
                     Outcome::Next(text)
                 }
@@ -1866,7 +1885,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                     }
                     let outcome = if via_oauth {
-                        engine.attempt_oauth(acct).await
+                        engine.attempt_oauth(acct, client_tools).await
                     } else {
                         engine.attempt_backend(acct).await
                     };

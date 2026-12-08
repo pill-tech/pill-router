@@ -41,6 +41,10 @@ CLI over `/v1/*`, give the model an API provider tier, or turn on **HTTP OAuth**
 (`http_oauth_enabled = true`) for a Claude Code or Codex account. Antigravity and Muse are
 ACP-only: use them in tool-using sessions through `pill-router acp-stdio`.
 
+When Anthropic answers a Claude Code HTTP OAuth call with a bare `429` (`rate_limit_error`,
+message `Error`) and the request has no client-side tools, the same account answers it through
+its ACP harness and is not locked. A real quota rejection still locks the account and fails over.
+
 | Client | Models | MCP |
 | --- | --- | --- |
 | [Claude Code](#claude-code-models) | `ANTHROPIC_BASE_URL` | `claude mcp add` |

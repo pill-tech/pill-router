@@ -231,6 +231,38 @@ pub fn parse_unified_headers(h: &HeaderMap) -> UnifiedRateLimit {
     }
 }
 
+/// Whether a Claude Code HTTP OAuth `429` is Anthropic's terse transport
+/// refusal (`rate_limit_error` with message `Error`) rather than a real limit.
+///
+/// Such a reply carries no `unified-status: rejected` header and the account's
+/// quota is healthy, so the same account can still serve the request through
+/// its ACP harness. A genuine exhaustion or a descriptive rate-limit message
+/// is never a match.
+pub fn is_anthropic_terse_oauth_429(
+    provider: SubscriptionProvider,
+    headers: &HeaderMap,
+    body: &str,
+) -> bool {
+    if provider != SubscriptionProvider::ClaudeCode || parse_unified_headers(headers).rejected() {
+        return false;
+    }
+    if crate::canonical::classify_error_text("", body)
+        == crate::canonical::ErrorKind::QuotaExhausted
+    {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    if v["error"]["type"].as_str() != Some("rate_limit_error") {
+        return false;
+    }
+    v["error"]["message"].as_str().is_some_and(|m| {
+        let m = m.trim();
+        m.is_empty() || m.eq_ignore_ascii_case("error")
+    })
+}
+
 /// Codex usage headers (`x-codex-primary-*` = 5h, `x-codex-secondary-*` = 7d).
 pub fn parse_codex_headers(h: &HeaderMap, now: DateTime<Utc>) -> UnifiedRateLimit {
     let window = |w: &str| {
@@ -343,6 +375,85 @@ impl RateLimitApplier {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const TERSE: &str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Error"}}"#;
+
+    fn terse_body(message: &str) -> String {
+        json!({"type": "error", "error": {"type": "rate_limit_error", "message": message}})
+            .to_string()
+    }
+
+    #[test]
+    fn terse_429_matches_claude_code_without_rejected_status() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        assert!(is_anthropic_terse_oauth_429(cc, &HeaderMap::new(), TERSE));
+        for m in ["error", "ERROR", "  Error \n", "", "   "] {
+            assert!(
+                is_anthropic_terse_oauth_429(cc, &HeaderMap::new(), &terse_body(m)),
+                "{m:?}"
+            );
+        }
+        // Non-rejected unified headers do not block the match.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "anthropic-ratelimit-unified-status",
+            "allowed".parse().unwrap(),
+        );
+        assert!(is_anthropic_terse_oauth_429(cc, &h, TERSE));
+    }
+
+    #[test]
+    fn terse_429_never_matches_other_providers() {
+        for p in [
+            SubscriptionProvider::Codex,
+            SubscriptionProvider::Antigravity,
+            SubscriptionProvider::Muse,
+        ] {
+            assert!(
+                !is_anthropic_terse_oauth_429(p, &HeaderMap::new(), TERSE),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn terse_429_never_matches_a_rejected_unified_status() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "anthropic-ratelimit-unified-status",
+            "rejected".parse().unwrap(),
+        );
+        assert!(!is_anthropic_terse_oauth_429(
+            SubscriptionProvider::ClaudeCode,
+            &h,
+            TERSE
+        ));
+    }
+
+    #[test]
+    fn terse_429_never_matches_descriptive_or_other_errors() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let none = HeaderMap::new();
+        for body in [
+            terse_body(
+                "This request would exceed your account's rate limit. Please try again later.",
+            ),
+            terse_body("Errors"),
+            terse_body("usage limit reached for your plan"),
+            terse_body("insufficient_quota"),
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "Error"}})
+                .to_string(),
+            json!({"type": "error", "error": {"type": "rate_limit_error"}}).to_string(),
+            json!({"type": "error", "error": {"type": "rate_limit_error", "message": 429}})
+                .to_string(),
+            json!({"error": "rate_limit_error"}).to_string(),
+            "Error".to_string(),
+            String::new(),
+            "<html>429 Too Many Requests</html>".to_string(),
+        ] {
+            assert!(!is_anthropic_terse_oauth_429(cc, &none, &body), "{body}");
+        }
+    }
 
     #[test]
     fn codex_body_is_streamed_unstored_with_string_instructions_and_no_limits() {
