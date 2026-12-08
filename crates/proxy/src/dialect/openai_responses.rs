@@ -704,6 +704,19 @@ impl ResponsesCollector {
     }
 
     fn frame(&mut self, f: &SseFrame) {
+        // Most frames are deltas: skip them before parsing any JSON.
+        const KEPT: [&str; 3] = [
+            "response.output_item.done",
+            "response.completed",
+            "response.incomplete",
+        ];
+        let wanted = match f.event.as_deref() {
+            Some(ev) => KEPT.contains(&ev),
+            None => KEPT.iter().any(|k| f.data.contains(k)),
+        };
+        if !wanted {
+            return;
+        }
         let Ok(v) = serde_json::from_str::<Value>(&f.data) else {
             return;
         };
@@ -739,10 +752,10 @@ impl ResponsesCollector {
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty);
         if output_empty {
+            // By `output_index`; items without one keep arrival order, last
+            // (the sort is stable).
             let mut items = self.items;
-            if items.iter().all(|(i, _)| i.is_some()) {
-                items.sort_by_key(|(i, _)| *i);
-            }
+            items.sort_by_key(|(i, _)| i.unwrap_or(u64::MAX));
             resp["output"] = Value::Array(items.into_iter().map(|(_, it)| it).collect());
         }
         resp["model"] = json!(model);
@@ -1876,6 +1889,54 @@ mod raw_and_refusal_tests {
         assert!(out["output"][0].get("encrypted_content").is_none(), "{out}");
         assert_eq!(out["output"][0]["id"], "rs_up");
         assert!(!out.to_string().contains("gAAAA-sig"));
+    }
+
+    #[test]
+    fn collector_orders_indexed_items_first_and_unindexed_in_arrival_order() {
+        let it = |id: &str| json!({"type": "custom_tool_call", "id": id});
+        let body = sse_of(&[
+            json!({"type": "response.output_item.done", "item": it("late_a")}),
+            json!({"type": "response.output_item.done", "output_index": 2, "item": it("two")}),
+            json!({"type": "response.output_item.done", "item": it("late_b")}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": it("zero")}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": it("one")}),
+            json!({"type": "response.completed", "response": {"id": "r", "output": []}}),
+        ]);
+        let out = collect(&body, 9).into_response("m", true).unwrap();
+        let ids: Vec<&str> = out["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["zero", "one", "two", "late_a", "late_b"]);
+    }
+
+    #[test]
+    fn collector_skips_delta_frames_and_reads_event_less_frames_by_type() {
+        let mut c = ResponsesCollector::default();
+        // A delta whose text mentions a kept type is still not a kept frame.
+        c.frame(&SseFrame {
+            event: Some("response.output_text.delta".into()),
+            data: json!({"type": "response.output_text.delta",
+                "delta": "response.completed"})
+            .to_string(),
+        });
+        assert!(c.response.is_none() && c.items.is_empty());
+        // Frames with no `event:` line are matched on their data.
+        c.frame(&SseFrame {
+            event: None,
+            data: json!({"type": "response.output_item.done", "output_index": 0,
+                "item": ctc()})
+            .to_string(),
+        });
+        c.frame(&SseFrame {
+            event: None,
+            data: json!({"type": "response.completed", "response": {"id": "r", "output": []}})
+                .to_string(),
+        });
+        let out = c.into_response("m", true).unwrap();
+        assert_eq!(out["output"], json!([ctc()]));
     }
 
     #[test]

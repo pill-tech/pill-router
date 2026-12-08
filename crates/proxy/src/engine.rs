@@ -971,6 +971,10 @@ enum Drained {
 /// Drain `buffered` and the rest of `source` for a non-streaming client,
 /// reducing events as they arrive. Signatures are kept only when
 /// `keep_signatures`. With `lossless`, the raw SSE bytes also feed it.
+///
+/// `cap` bounds what a stream may buffer. A JSON body is exempt: it arrives
+/// whole, already bounded by `MAX_JSON_BODY`, so capping it again would save
+/// no memory and only refuse replies that passthrough accepts.
 async fn drain_non_stream(
     source: &mut Source,
     buffered: Vec<Chunk>,
@@ -980,6 +984,7 @@ async fn drain_non_stream(
     cap: usize,
 ) -> Drained {
     let sse = source.body_kind() == BodyKind::Sse;
+    let capped = source.body_kind() != BodyKind::Json;
     let mut assembled = dialect::Assembled::default();
     let mut bytes = 0usize;
     let mut terminal = false;
@@ -1012,7 +1017,7 @@ async fn drain_non_stream(
                 assembled.push(ev);
             }
         }
-        if bytes > cap {
+        if capped && bytes > cap {
             return Drained::TooLarge;
         }
     }
@@ -1054,7 +1059,12 @@ fn drained_response(
         } => {
             if assembled.error.is_none() {
                 if let Some(v) = lossless.and_then(|c| c.into_response(model, keep_signatures)) {
-                    return json_response(StatusCode::OK, v);
+                    // An upstream object with no output items (deltas only,
+                    // no `output_item.done`) must not hide what streamed.
+                    let has_items = v["output"].as_array().is_some_and(|o| !o.is_empty());
+                    if has_items || !assembled.has_output() {
+                        return json_response(StatusCode::OK, v);
+                    }
                 }
             }
             assembled_response(client, model, &assembled)
@@ -2647,12 +2657,88 @@ mod tests {
                 v.to_string().contains("exceeded maximum buffered size"),
                 "{v}"
             );
-            // The same reply under the real cap completes.
+            // The same reply under the real cap completes, text included.
             let mut src = sse_source(&frames, 512);
             let d = drain(&mut src, lossless, MAX_NON_STREAM_ASSEMBLE_BYTES).await;
             let r = drained_response(ApiDialect::OpenaiResponses, "m", true, d);
             assert_eq!(r.status(), StatusCode::OK);
+            let v = body_json(r).await;
+            assert_eq!(
+                v["output"][0]["content"][0]["text"],
+                "x".repeat(20_000),
+                "lossless={lossless}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn lossless_empty_completed_output_falls_back_to_assembled_deltas() {
+        // Deltas only: no `output_item.done`, and `output: []` at the end.
+        let frames = [
+            json!({"type": "response.created", "response": {"id": "resp_up", "output": []}}),
+            delta("hello "),
+            delta("world"),
+            json!({"type": "response.completed", "response": {"id": "resp_up",
+                "status": "completed", "output": [], "usage": {"input_tokens": 2}}}),
+        ];
+        let mut src = sse_source(&frames, 17);
+        let d = drain(&mut src, true, MAX_NON_STREAM_ASSEMBLE_BYTES).await;
+        let r = drained_response(ApiDialect::OpenaiResponses, "m", true, d);
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["output"][0]["content"][0]["text"], "hello world", "{v}");
+        assert_eq!(v["id"], "resp_up");
+
+        // A genuinely empty reply still gets the upstream's own object.
+        let frames = [
+            json!({"type": "response.created", "response": {"id": "resp_up", "output": []}}),
+            json!({"type": "response.completed", "response": {"id": "resp_up",
+                "status": "completed", "output": [], "marker": 1}}),
+        ];
+        let mut src = sse_source(&frames, 17);
+        let d = drain(&mut src, true, MAX_NON_STREAM_ASSEMBLE_BYTES).await;
+        let v = body_json(drained_response(ApiDialect::OpenaiResponses, "m", true, d)).await;
+        assert_eq!(v["marker"], 1, "{v}");
+        assert_eq!(v["output"], json!([]));
+    }
+
+    fn json_source(v: &Value) -> Source {
+        let parts: Vec<Result<Bytes, reqwest::Error>> =
+            vec![Ok(Bytes::from(serde_json::to_vec(v).unwrap()))];
+        Source::Json {
+            body: Some(futures::stream::iter(parts).boxed()),
+            dialect: ApiDialect::OpenaiResponses,
+            idle: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn assembly_cap_applies_to_streams_not_to_json_bodies() {
+        let text = "y".repeat(8 * 1024);
+        let cap = 1024;
+        // A JSON body arrives whole (bounded by `MAX_JSON_BODY`): no cap.
+        let body = json!({"id": "resp_json", "status": "completed", "output": [
+            {"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": text}]}]});
+        let mut src = json_source(&body);
+        let d = drain(&mut src, false, cap).await;
+        assert!(matches!(d, Drained::Done { .. }));
+        let r = drained_response(ApiDialect::OpenaiChat, "m", true, d);
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["choices"][0]["message"]["content"], text);
+
+        // The same text streamed over SSE is capped.
+        let frames = [
+            json!({"type": "response.created", "response": {"id": "r"}}),
+            delta(&text),
+            json!({"type": "response.completed", "response": {"id": "r", "output": []}}),
+        ];
+        let mut src = sse_source(&frames, 512);
+        let d = drain(&mut src, false, cap).await;
+        assert!(matches!(d, Drained::TooLarge));
+        let r = drained_response(ApiDialect::OpenaiChat, "m", true, d);
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
