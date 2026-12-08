@@ -186,6 +186,10 @@ pub enum OutPart {
         media_type: String,
         data: String,
     },
+    /// Refusal text (coalesced from adjacent refusal deltas).
+    Refusal(String),
+    /// An opaque Responses output item, kept verbatim.
+    Raw(Value),
 }
 
 /// Reduction of a full event sequence.
@@ -267,6 +271,11 @@ impl Assembled {
                 media_type: media_type.clone(),
                 data: data.clone(),
             }),
+            StreamEvent::RefusalDelta { text } => match self.parts.last_mut() {
+                Some(OutPart::Refusal(r)) => r.push_str(text),
+                _ => self.parts.push(OutPart::Refusal(text.clone())),
+            },
+            StreamEvent::RawItem { item } => self.parts.push(OutPart::Raw(item.clone())),
             StreamEvent::Usage { usage } => self.usage.merge(usage),
             StreamEvent::Stop { reason } => self.stop = Some(reason.clone()),
             StreamEvent::Error { kind, message } => self.error = Some((*kind, message.clone())),
@@ -284,6 +293,7 @@ impl Assembled {
         self.parts.iter().any(|p| match p {
             OutPart::Text(t) => !t.is_empty(),
             OutPart::Thinking { text, .. } => !text.is_empty(),
+            OutPart::Refusal(r) => !r.is_empty(),
             _ => true,
         })
     }
@@ -454,5 +464,28 @@ mod tests {
         );
         assert_eq!(a.parts[1], OutPart::Text("hello".into()));
         assert!(a.has_tool_calls());
+    }
+
+    #[test]
+    fn assembled_keeps_refusals_and_raw_items() {
+        let item = json!({"type": "custom_tool_call", "id": "ctc_1", "input": "ls"});
+        let a = Assembled::from_events(&[
+            StreamEvent::RefusalDelta {
+                text: "I can't ".into(),
+            },
+            StreamEvent::RefusalDelta {
+                text: "help.".into(),
+            },
+            StreamEvent::RawItem { item: item.clone() },
+            StreamEvent::Progress,
+        ]);
+        assert_eq!(
+            a.parts,
+            vec![OutPart::Refusal("I can't help.".into()), OutPart::Raw(item)]
+        );
+        assert!(a.has_output());
+        assert!(
+            !Assembled::from_events(&[StreamEvent::RefusalDelta { text: "".into() }]).has_output()
+        );
     }
 }

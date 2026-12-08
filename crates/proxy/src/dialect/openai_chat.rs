@@ -598,7 +598,12 @@ impl Writer for ChatWriter {
                 self.ensure_started(&mut out);
                 out.push(self.chunk(json!({"reasoning_content": text}), None));
             }
-            StreamEvent::Progress => {}
+            StreamEvent::RefusalDelta { text } => {
+                self.ensure_started(&mut out);
+                out.push(self.chunk(json!({"refusal": text}), None));
+            }
+            // Opaque Responses items have no Chat Completions form.
+            StreamEvent::Progress | StreamEvent::RawItem { .. } => {}
             StreamEvent::SignatureDelta { .. }
             | StreamEvent::Usage { .. }
             | StreamEvent::Stop { .. } => {
@@ -664,6 +669,7 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
     let mut reasoning = String::new();
     let mut calls = Vec::new();
     let mut images = Vec::new();
+    let mut refusal = String::new();
     for p in &a.parts {
         match p {
             OutPart::Text(t) => text.push_str(t),
@@ -674,9 +680,20 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
             OutPart::Image { media_type, data } => images.push(json!({
                 "type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}
             })),
+            OutPart::Refusal(r) => refusal.push_str(r),
+            // Opaque Responses items have no Chat Completions form.
+            OutPart::Raw(_) => {}
         }
     }
-    let mut message = json!({"role": "assistant", "content": if text.is_empty() && !calls.is_empty() { Value::Null } else { json!(text) }});
+    let content = if text.is_empty() && (!calls.is_empty() || !refusal.is_empty()) {
+        Value::Null
+    } else {
+        json!(text)
+    };
+    let mut message = json!({"role": "assistant", "content": content});
+    if !refusal.is_empty() {
+        message["refusal"] = json!(refusal);
+    }
     if !reasoning.is_empty() {
         message["reasoning_content"] = json!(reasoning);
     }

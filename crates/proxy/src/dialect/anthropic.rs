@@ -632,9 +632,19 @@ impl Writer for AnthropicWriter {
                 let md = format!("![image](data:{media_type};base64,{data})");
                 out.push(Self::delta(idx, json!({"type": "text_delta", "text": md})));
             }
+            // Anthropic has no refusal block: the text is the refusal.
+            StreamEvent::RefusalDelta { text } => {
+                self.ensure_started(None, &mut out);
+                let idx = self.ensure_block(Block::Text, &mut out);
+                out.push(Self::delta(
+                    idx,
+                    json!({"type": "text_delta", "text": text}),
+                ));
+            }
             StreamEvent::Usage { usage } => self.usage.merge(usage),
             StreamEvent::Stop { reason } => self.stop = Some(reason.clone()),
-            StreamEvent::Progress => {}
+            // Opaque Responses items have no Messages form.
+            StreamEvent::Progress | StreamEvent::RawItem { .. } => {}
             StreamEvent::Error { message, .. } => {
                 out.push(frame(
                     Some("error"),
@@ -683,17 +693,19 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
     let content: Vec<Value> = a
         .parts
         .iter()
-        .map(|p| match p {
-            OutPart::Text(t) => json!({"type": "text", "text": t}),
-            OutPart::Thinking { text, signature } => {
-                json!({"type": "thinking", "thinking": text, "signature": signature.clone().unwrap_or_default()})
-            }
-            OutPart::ToolCall { id, name, arguments } => {
-                json!({"type": "tool_use", "id": id, "name": name, "input": super::parse_args(arguments)})
-            }
-            OutPart::Image { media_type, data } => {
-                json!({"type": "text", "text": format!("![image](data:{media_type};base64,{data})")})
-            }
+        .filter_map(|p| match p {
+            OutPart::Text(t) | OutPart::Refusal(t) => Some(json!({"type": "text", "text": t})),
+            OutPart::Thinking { text, signature } => Some(
+                json!({"type": "thinking", "thinking": text, "signature": signature.clone().unwrap_or_default()}),
+            ),
+            OutPart::ToolCall { id, name, arguments } => Some(
+                json!({"type": "tool_use", "id": id, "name": name, "input": super::parse_args(arguments)}),
+            ),
+            OutPart::Image { media_type, data } => Some(
+                json!({"type": "text", "text": format!("![image](data:{media_type};base64,{data})")}),
+            ),
+            // Opaque Responses items have no Messages form.
+            OutPart::Raw(_) => None,
         })
         .collect();
     let stop = a.stop.clone().unwrap_or_else(|| {

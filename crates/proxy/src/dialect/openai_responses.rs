@@ -12,7 +12,7 @@ use crate::canonical::{
     CanonMessage, CanonTool, CanonicalRequest, ContentPart, ImageSource, Role, StreamEvent, Usage,
     classify_error_text,
 };
-use crate::sse::{SseFrame, frame};
+use crate::sse::{SseFrame, SseParser, frame};
 
 const KNOWN: &[&str] = &[
     "model",
@@ -351,7 +351,7 @@ fn error_from(e: &Value) -> StreamEvent {
 
 /// An output item with no neutral translation (`custom_tool_call`,
 /// `local_shell_call`, `mcp_call`, `web_search_call`, ...): real upstream
-/// output that only counts as [`StreamEvent::Progress`].
+/// output, carried verbatim as [`StreamEvent::RawItem`].
 fn is_opaque_item(ty: &str) -> bool {
     !ty.is_empty()
         && !matches!(
@@ -366,25 +366,33 @@ fn non_empty_str(v: &Value, key: &str) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-fn item_events(item: &Value, out: &mut Vec<StreamEvent>) {
-    match item.get("type").and_then(Value::as_str) {
-        Some("message") => {
-            for c in item
-                .get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(t) = c.get("text").and_then(Value::as_str) {
-                    out.push(StreamEvent::TextDelta {
-                        text: t.to_string(),
-                    });
-                }
-                if non_empty_str(c, "refusal") {
-                    out.push(StreamEvent::Progress);
-                }
+/// Events of a finished `message` item: its `output_text` parts when `text`,
+/// its `refusal` parts when `refusal` (either may already have streamed).
+fn message_events(item: &Value, text: bool, refusal: bool, out: &mut Vec<StreamEvent>) {
+    for c in item
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if text {
+            if let Some(t) = c.get("text").and_then(Value::as_str) {
+                out.push(StreamEvent::TextDelta {
+                    text: t.to_string(),
+                });
             }
         }
+        if refusal && non_empty_str(c, "refusal") {
+            out.push(StreamEvent::RefusalDelta {
+                text: c["refusal"].as_str().unwrap_or_default().to_string(),
+            });
+        }
+    }
+}
+
+fn item_events(item: &Value, out: &mut Vec<StreamEvent>) {
+    match item.get("type").and_then(Value::as_str) {
+        Some("message") => message_events(item, true, true, out),
         Some("reasoning") => {
             let text = item
                 .get("summary")
@@ -446,7 +454,7 @@ fn item_events(item: &Value, out: &mut Vec<StreamEvent>) {
                 });
             }
         }
-        Some(t) if is_opaque_item(t) => out.push(StreamEvent::Progress),
+        Some(t) if is_opaque_item(t) => out.push(StreamEvent::RawItem { item: item.clone() }),
         _ => {}
     }
 }
@@ -479,6 +487,7 @@ fn completed_events(resp: &Value, saw_tool: bool, out: &mut Vec<StreamEvent>) {
 pub struct ResponsesDecoder {
     calls: HashMap<String, String>,
     streamed_text: bool,
+    streamed_refusal: bool,
     streamed_reasoning: bool,
 }
 
@@ -555,18 +564,31 @@ impl Decoder for ResponsesDecoder {
                 });
             }
             "response.custom_tool_call_input.delta"
-            | "response.refusal.delta"
             | "response.mcp_call_arguments.delta"
             | "response.code_interpreter_call_code.delta" => {
                 if !s("delta").is_empty() {
                     out.push(StreamEvent::Progress);
                 }
             }
+            "response.refusal.delta" => {
+                let text = s("delta");
+                if !text.is_empty() {
+                    self.streamed_refusal = true;
+                    out.push(StreamEvent::RefusalDelta { text });
+                }
+            }
             // A finished custom tool call is progress even with an empty input.
             "response.custom_tool_call_input.done" => out.push(StreamEvent::Progress),
             "response.refusal.done" => {
-                if !s("refusal").is_empty() {
-                    out.push(StreamEvent::Progress);
+                let refusal = s("refusal");
+                if !refusal.is_empty() {
+                    if self.streamed_refusal {
+                        out.push(StreamEvent::Progress);
+                    } else {
+                        // Only the final text arrived: it is the refusal.
+                        self.streamed_refusal = true;
+                        out.push(StreamEvent::RefusalDelta { text: refusal });
+                    }
                 }
             }
             "response.output_item.done" => {
@@ -588,13 +610,15 @@ impl Decoder for ResponsesDecoder {
                         self.streamed_reasoning = false;
                     }
                     Some("message") => {
-                        if !self.streamed_text {
-                            item_events(item, &mut out);
-                        }
+                        // Replay only the parts that did not stream.
+                        message_events(item, !self.streamed_text, !self.streamed_refusal, &mut out);
                         self.streamed_text = false;
+                        self.streamed_refusal = false;
                     }
                     Some("image_generation_call") => item_events(item, &mut out),
-                    Some(t) if is_opaque_item(t) => out.push(StreamEvent::Progress),
+                    Some(t) if is_opaque_item(t) => {
+                        out.push(StreamEvent::RawItem { item: item.clone() })
+                    }
                     _ => {}
                 }
             }
@@ -650,6 +674,94 @@ pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
     out
 }
 
+/// Rebuilds a non-streaming Responses object from a Responses SSE stream
+/// without the round trip through [`Assembled`], which would invent new item
+/// ids and drop annotations, `incomplete_details`, refusal parts and any
+/// other field it does not model.
+///
+/// Fed the raw upstream bytes; keeps every `response.output_item.done` item
+/// and the `response` of `response.completed` / `response.incomplete`.
+#[derive(Debug, Default)]
+pub struct ResponsesCollector {
+    parser: SseParser,
+    /// `(output_index, item)` in arrival order.
+    items: Vec<(Option<u64>, Value)>,
+    response: Option<Value>,
+}
+
+impl ResponsesCollector {
+    pub fn push(&mut self, raw: &[u8]) {
+        for f in self.parser.push(raw) {
+            self.frame(&f);
+        }
+    }
+
+    /// Flush a trailing frame not terminated by a blank line.
+    pub fn finish(&mut self) {
+        if let Some(f) = self.parser.finish() {
+            self.frame(&f);
+        }
+    }
+
+    fn frame(&mut self, f: &SseFrame) {
+        let Ok(v) = serde_json::from_str::<Value>(&f.data) else {
+            return;
+        };
+        let ty = v
+            .get("type")
+            .and_then(Value::as_str)
+            .or(f.event.as_deref())
+            .unwrap_or_default();
+        match ty {
+            "response.output_item.done" => {
+                if let Some(item) = v.get("item").filter(|i| i.is_object()) {
+                    let idx = v.get("output_index").and_then(Value::as_u64);
+                    self.items.push((idx, item.clone()));
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                if let Some(r) = v.get("response").filter(|r| r.is_object()) {
+                    self.response = Some(r.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The upstream's final response object, verbatim except that `model` is
+    /// the client's, an empty `output` is filled from the streamed items, and
+    /// reasoning `encrypted_content` is removed unless `keep_signatures`.
+    /// `None` when the stream carried no final response.
+    pub fn into_response(self, model: &str, keep_signatures: bool) -> Option<Value> {
+        let mut resp = self.response?;
+        let output_empty = resp
+            .get("output")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if output_empty {
+            let mut items = self.items;
+            if items.iter().all(|(i, _)| i.is_some()) {
+                items.sort_by_key(|(i, _)| *i);
+            }
+            resp["output"] = Value::Array(items.into_iter().map(|(_, it)| it).collect());
+        }
+        resp["model"] = json!(model);
+        if !resp.get("object").is_some_and(Value::is_string) {
+            resp["object"] = json!("response");
+        }
+        if !keep_signatures {
+            for it in resp["output"].as_array_mut().into_iter().flatten() {
+                if it.get("type").and_then(Value::as_str) == Some("reasoning") {
+                    if let Some(o) = it.as_object_mut() {
+                        o.remove("encrypted_content");
+                    }
+                }
+            }
+        }
+        Some(resp)
+    }
+}
+
 fn usage_json(u: &Usage) -> Value {
     let input = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
     json!({
@@ -689,6 +801,11 @@ fn output_items(a: &Assembled) -> Vec<Value> {
                 "type": "image_generation_call", "id": new_id("ig"), "status": "completed",
                 "output_format": media_type.trim_start_matches("image/"), "result": data
             })),
+            OutPart::Refusal(r) => items.push(json!({
+                "type": "message", "id": new_id("msg"), "status": "completed", "role": "assistant",
+                "content": [{"type": "refusal", "refusal": r}]
+            })),
+            OutPart::Raw(item) => items.push(item.clone()),
         }
     }
     items
@@ -709,6 +826,8 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
 #[derive(PartialEq, Clone, Copy)]
 enum Open {
     Message,
+    /// An assistant message holding one `refusal` content part.
+    Refusal,
     Reasoning,
     Call,
 }
@@ -720,7 +839,7 @@ pub struct ResponsesWriter {
     seq: u64,
     output_index: u64,
     open: Option<(Open, String)>,
-    /// Text (message), summary (reasoning) or arguments (call) of the open item.
+    /// Text (message), refusal, summary (reasoning) or arguments (call) of the open item.
     open_text: String,
     /// `(call_id, name)` of the open function call.
     open_call: Option<(String, String)>,
@@ -760,6 +879,9 @@ impl ResponsesWriter {
             Open::Message => json!({"type": "message", "id": item_id, "role": "assistant",
                 "status": "completed",
                 "content": [{"type": "output_text", "text": text, "annotations": []}]}),
+            Open::Refusal => json!({"type": "message", "id": item_id, "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "refusal", "refusal": text}]}),
             Open::Reasoning => {
                 let mut it = json!({"type": "reasoning", "id": item_id,
                     "summary": if text.is_empty() { json!([]) } else { json!([{"type": "summary_text", "text": text}]) }});
@@ -802,6 +924,14 @@ impl ResponsesWriter {
                     json!({"item_id": item_id, "output_index": idx, "arguments": args}),
                 ));
             }
+            if kind == Open::Refusal {
+                let refusal = self.open_text.clone();
+                out.push(self.ev(
+                    "response.refusal.done",
+                    json!({"item_id": item_id, "output_index": idx, "content_index": 0,
+                        "refusal": refusal}),
+                ));
+            }
             let item = self.done_item(kind, &item_id, None);
             out.push(self.ev(
                 "response.output_item.done",
@@ -821,13 +951,13 @@ impl ResponsesWriter {
         self.open_text.clear();
         self.open_call = None;
         let item_id = new_id(match kind {
-            Open::Message => "msg",
+            Open::Message | Open::Refusal => "msg",
             Open::Reasoning => "rs",
             Open::Call => "fc",
         });
         let idx = self.output_index;
         let item = match kind {
-            Open::Message => {
+            Open::Message | Open::Refusal => {
                 json!({"type": "message", "id": item_id, "role": "assistant", "status": "in_progress", "content": []})
             }
             Open::Reasoning => json!({"type": "reasoning", "id": item_id, "summary": []}),
@@ -859,6 +989,31 @@ impl Writer for ResponsesWriter {
                     "response.output_text.delta",
                     json!({"item_id": item_id, "output_index": idx, "content_index": 0, "delta": text}),
                 ));
+            }
+            StreamEvent::RefusalDelta { text } => {
+                self.ensure_started(&mut out);
+                let item_id = self.ensure_open(Open::Refusal, &mut out);
+                self.open_text.push_str(text);
+                let idx = self.output_index;
+                out.push(self.ev(
+                    "response.refusal.delta",
+                    json!({"item_id": item_id, "output_index": idx, "content_index": 0, "delta": text}),
+                ));
+            }
+            StreamEvent::RawItem { item } => {
+                // An opaque item arrives finished: added and done together, verbatim.
+                self.ensure_started(&mut out);
+                self.close(&mut out);
+                let idx = self.output_index;
+                out.push(self.ev(
+                    "response.output_item.added",
+                    json!({"output_index": idx, "item": item}),
+                ));
+                out.push(self.ev(
+                    "response.output_item.done",
+                    json!({"output_index": idx, "item": item}),
+                ));
+                self.output_index += 1;
             }
             StreamEvent::ThinkingDelta { text } => {
                 self.ensure_started(&mut out);
@@ -1156,22 +1311,97 @@ mod progress_tests {
         }
     }
 
+    fn refusal(text: &str) -> StreamEvent {
+        StreamEvent::RefusalDelta { text: text.into() }
+    }
+
+    fn refusals(evs: &[StreamEvent]) -> String {
+        evs.iter()
+            .filter_map(|e| match e {
+                StreamEvent::RefusalDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn refusal_deltas_done_and_message_item() {
         let delta =
             |d: &str| json!({"type": "response.refusal.delta", "item_id": "msg_1", "delta": d});
-        assert_eq!(decode(&[delta("I can't")]), vec![StreamEvent::Progress]);
+        assert_eq!(decode(&[delta("I can't")]), vec![refusal("I can't")]);
         assert!(decode(&[delta("")]).is_empty());
         let done =
             |r: &str| json!({"type": "response.refusal.done", "item_id": "msg_1", "refusal": r});
-        assert_eq!(decode(&[done("I can't help")]), vec![StreamEvent::Progress]);
+        // A `done` with no deltas before it carries the refusal itself.
+        assert_eq!(
+            decode(&[done("I can't help")]),
+            vec![refusal("I can't help")]
+        );
         assert!(decode(&[done("")]).is_empty());
 
+        let item = json!({"type": "message", "id": "msg_1", "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "refusal", "refusal": "I can't help with that."}]});
         let item_done = json!({"type": "response.output_item.done", "output_index": 0,
-            "item": {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
-                "content": [{"type": "refusal", "refusal": "I can't help with that."}]}});
-        let evs = decode(&[created(), item_done, completed()]);
-        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+            "item": item});
+        let evs = decode(&[created(), item_done.clone(), completed()]);
+        assert_eq!(refusals(&evs), "I can't help with that.", "{evs:?}");
+        assert!(progressed(&evs));
+
+        // Streamed deltas, the `done` and the finished item: the refusal once.
+        let evs = decode(&[
+            created(),
+            delta("I can't help "),
+            delta("with that."),
+            done("I can't help with that."),
+            item_done,
+            completed(),
+        ]);
+        assert_eq!(refusals(&evs), "I can't help with that.", "{evs:?}");
+        // The next message's refusal is decoded again (flags reset).
+        let evs2 = decode(&[
+            delta("No."),
+            json!({"type": "response.output_item.done", "output_index": 0, "item":
+                {"type": "message", "content": [{"type": "refusal", "refusal": "No."}]}}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item":
+                {"type": "message", "content": [{"type": "refusal", "refusal": "Still no."}]}}),
+        ]);
+        assert_eq!(refusals(&evs2), "No.Still no.", "{evs2:?}");
+    }
+
+    #[test]
+    fn streamed_text_with_unstreamed_refusal_part_emits_only_the_refusal() {
+        let evs = decode(&[
+            json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hi"}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "Hi"},
+                    {"type": "refusal", "refusal": "but no."}]}}),
+        ]);
+        assert_eq!(
+            evs,
+            vec![
+                StreamEvent::TextDelta { text: "Hi".into() },
+                refusal("but no.")
+            ]
+        );
+        // And the reverse: a streamed refusal with an unstreamed text part.
+        let evs = decode(&[
+            json!({"type": "response.refusal.delta", "item_id": "msg_1", "delta": "No."}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [
+                    {"type": "refusal", "refusal": "No."},
+                    {"type": "output_text", "text": "Sorry."}]}}),
+        ]);
+        assert_eq!(
+            evs,
+            vec![
+                refusal("No."),
+                StreamEvent::TextDelta {
+                    text: "Sorry.".into()
+                }
+            ]
+        );
     }
 
     #[test]
@@ -1218,13 +1448,14 @@ mod progress_tests {
     }
 
     #[test]
-    fn opaque_item_done_is_progress_without_added() {
+    fn opaque_item_done_is_a_verbatim_raw_item() {
+        let item = json!({"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1",
+            "name": "exec", "input": "ls", "status": "completed"});
         let evs = decode(&[
-            json!({"type": "response.output_item.done", "output_index": 0,
-            "item": {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1",
-                "name": "exec", "input": "ls", "status": "completed"}}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
         ]);
-        assert_eq!(evs, vec![StreamEvent::Progress]);
+        assert_eq!(evs, vec![StreamEvent::RawItem { item }]);
+        assert!(progressed(&evs));
     }
 
     #[test]
@@ -1327,9 +1558,23 @@ mod progress_tests {
             json!([{"type": "reasoning", "summary": [], "encrypted_content": "enc"}]),
         ] {
             let evs = decode_json(&resp(output.clone()));
-            assert!(evs.contains(&StreamEvent::Progress), "{output}: {evs:?}");
+            assert!(progressed(&evs), "{output}: {evs:?}");
         }
         assert!(!progressed(&decode_json(&resp(json!([])))));
+        // The opaque item and the refusal survive the round trip.
+        let ctc = json!({"type": "custom_tool_call", "call_id": "call_1", "name": "exec",
+            "input": "ls"});
+        let evs = decode_json(&resp(json!([ctc,
+            {"type": "message", "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "No."}]}])));
+        assert!(evs.contains(&StreamEvent::RawItem { item: ctc.clone() }));
+        assert!(evs.contains(&refusal("No.")));
+        let out = assemble(&Assembled::from_events(&evs), "m");
+        assert_eq!(out["output"][0], ctc);
+        assert_eq!(
+            out["output"][1]["content"][0],
+            json!({"type": "refusal", "refusal": "No."})
+        );
     }
 
     #[test]
@@ -1368,7 +1613,7 @@ mod progress_tests {
                 "item": {"type": "message", "id": "msg_0", "role": "assistant",
                     "content": [{"type": "refusal", "refusal": "No."}]}}),
         ]);
-        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        assert!(evs.contains(&refusal("No.")), "{evs:?}");
 
         // A streamed text message is not replayed at its `done`, and the next
         // (refusal-only) message is still decoded.
@@ -1388,7 +1633,11 @@ mod progress_tests {
             1,
             "{evs:?}"
         );
-        assert_eq!(evs.last(), Some(&StreamEvent::Progress), "{evs:?}");
+        assert_eq!(
+            evs.last(),
+            Some(&refusal("I can't help with that.")),
+            "{evs:?}"
+        );
     }
 
     #[test]
@@ -1433,5 +1682,214 @@ mod progress_tests {
         let frames = crate::sse::SseParser::new().push(&tail.concat());
         let done: Value = serde_json::from_str(&frames.last().unwrap().data).unwrap();
         assert_eq!(done["response"]["output"], json!([]));
+    }
+}
+
+#[cfg(test)]
+mod raw_and_refusal_tests {
+    use super::*;
+    use crate::dialect::{anthropic, openai_chat};
+    use pill_router_core::ModelFamily;
+
+    fn written(w: &mut dyn Writer, evs: &[StreamEvent]) -> Vec<Value> {
+        let mut bytes = Vec::new();
+        for e in evs {
+            for b in w.write(e) {
+                bytes.extend_from_slice(&b);
+            }
+        }
+        for b in w.finish() {
+            bytes.extend_from_slice(&b);
+        }
+        SseParser::new()
+            .push(&bytes)
+            .into_iter()
+            .filter(|f| f.data != "[DONE]")
+            .map(|f| serde_json::from_str(&f.data).unwrap())
+            .collect()
+    }
+
+    fn ctc() -> Value {
+        json!({"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_exec_1",
+            "name": "exec", "input": "ls -la", "status": "completed"})
+    }
+
+    fn events() -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::MessageStart {
+                id: Some("resp_up".into()),
+                model: Some("gpt".into()),
+            },
+            StreamEvent::RefusalDelta {
+                text: "I can't ".into(),
+            },
+            StreamEvent::RefusalDelta {
+                text: "help.".into(),
+            },
+            StreamEvent::RawItem { item: ctc() },
+            StreamEvent::Stop {
+                reason: "end_turn".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn responses_writer_streams_refusals_and_raw_items() {
+        let mut w = ResponsesWriter::for_producer("m", ModelFamily::Openai);
+        let frames = written(&mut w, &events());
+        let deltas: String = frames
+            .iter()
+            .filter(|f| f["type"] == "response.refusal.delta")
+            .map(|f| f["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(deltas, "I can't help.");
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["type"] == "response.refusal.done" && f["refusal"] == "I can't help.")
+        );
+        let done: Vec<&Value> = frames
+            .iter()
+            .filter(|f| f["type"] == "response.output_item.done")
+            .map(|f| &f["item"])
+            .collect();
+        assert_eq!(done.len(), 2, "{frames:?}");
+        assert_eq!(
+            done[0]["content"],
+            json!([{"type": "refusal", "refusal": "I can't help."}])
+        );
+        assert_eq!(*done[1], ctc());
+        let last = frames.last().unwrap();
+        assert_eq!(last["type"], "response.completed");
+        assert_eq!(last["response"]["output"][1], ctc());
+        assert_eq!(
+            last["response"]["output"][0]["content"][0]["refusal"],
+            "I can't help."
+        );
+    }
+
+    #[test]
+    fn chat_maps_refusals_and_drops_raw_items() {
+        let a = Assembled::from_events(&events());
+        let v = openai_chat::assemble(&a, "m");
+        let msg = &v["choices"][0]["message"];
+        assert_eq!(msg["refusal"], "I can't help.");
+        assert!(msg["content"].is_null(), "{msg}");
+        assert!(!v.to_string().contains("custom_tool_call"), "{v}");
+
+        let mut w = openai_chat::ChatWriter::new("m");
+        let frames = written(&mut w, &events());
+        let refusal: String = frames
+            .iter()
+            .filter_map(|f| f["choices"][0]["delta"]["refusal"].as_str())
+            .collect();
+        assert_eq!(refusal, "I can't help.");
+        assert!(
+            !serde_json::to_string(&frames)
+                .unwrap()
+                .contains("custom_tool_call")
+        );
+    }
+
+    #[test]
+    fn anthropic_maps_refusals_to_text_and_drops_raw_items() {
+        let a = Assembled::from_events(&events());
+        let v = anthropic::assemble(&a, "m");
+        assert_eq!(
+            v["content"],
+            json!([{"type": "text", "text": "I can't help."}]),
+            "{v}"
+        );
+
+        let mut w = anthropic::AnthropicWriter::new("m");
+        let frames = written(&mut w, &events());
+        let text: String = frames
+            .iter()
+            .filter(|f| f["delta"]["type"] == "text_delta")
+            .map(|f| f["delta"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(text, "I can't help.");
+        assert!(
+            !serde_json::to_string(&frames)
+                .unwrap()
+                .contains("custom_tool_call")
+        );
+    }
+
+    fn sse_of(frames: &[Value]) -> String {
+        frames
+            .iter()
+            .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+            .collect()
+    }
+
+    fn collect(body: &str, split: usize) -> ResponsesCollector {
+        let mut c = ResponsesCollector::default();
+        for part in body.as_bytes().chunks(split) {
+            c.push(part);
+        }
+        c.finish();
+        c
+    }
+
+    #[test]
+    fn collector_keeps_the_final_response_verbatim() {
+        let msg = json!({"type": "message", "id": "msg_up", "role": "assistant",
+            "status": "incomplete", "content": [{"type": "output_text", "text": "hel",
+                "annotations": [{"type": "url_citation", "url": "https://example.com"}]}]});
+        let resp = json!({"id": "resp_up", "object": "response", "model": "gpt-up",
+            "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [msg], "usage": {"input_tokens": 3, "output_tokens": 1},
+            "service_tier": "default"});
+        let body = sse_of(&[
+            json!({"type": "response.created", "response": {"id": "resp_up", "output": []}}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": msg}),
+            json!({"type": "response.incomplete", "response": resp}),
+        ]);
+        for split in [1, 7, body.len()] {
+            let out = collect(&body, split)
+                .into_response("client-model", true)
+                .unwrap();
+            let mut want = resp.clone();
+            want["model"] = json!("client-model");
+            assert_eq!(out, want, "split {split}");
+        }
+    }
+
+    #[test]
+    fn collector_fills_empty_output_in_index_order_and_strips_foreign_signatures() {
+        let rs = json!({"type": "reasoning", "id": "rs_up", "summary": [],
+            "encrypted_content": "gAAAA-sig"});
+        let body = sse_of(&[
+            json!({"type": "response.output_item.done", "output_index": 1, "item": ctc()}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": rs}),
+            // Codex reports `output: []` and no `object` on its final response.
+            json!({"type": "response.completed", "response": {"id": "resp_up",
+                "status": "completed", "output": [], "usage": {"input_tokens": 1}}}),
+        ]);
+        let out = collect(&body, 5).into_response("m", true).unwrap();
+        assert_eq!(out["object"], "response");
+        assert_eq!(out["model"], "m");
+        assert_eq!(out["output"], json!([rs, ctc()]));
+
+        let out = collect(&body, 5).into_response("m", false).unwrap();
+        assert!(out["output"][0].get("encrypted_content").is_none(), "{out}");
+        assert_eq!(out["output"][0]["id"], "rs_up");
+        assert!(!out.to_string().contains("gAAAA-sig"));
+    }
+
+    #[test]
+    fn collector_without_a_final_response_yields_none() {
+        let body = sse_of(&[
+            json!({"type": "response.output_item.done", "output_index": 0, "item": ctc()}),
+        ]);
+        assert!(collect(&body, 3).into_response("m", true).is_none());
+        // An unterminated trailing frame is still read at `finish`.
+        let tail = format!(
+            "data: {}",
+            json!({"type": "response.completed", "response": {"id": "r", "output": []}})
+        );
+        let out = collect(&tail, 4).into_response("m", true).unwrap();
+        assert_eq!(out["id"], "r");
     }
 }

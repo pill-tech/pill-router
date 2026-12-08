@@ -24,6 +24,7 @@ use std::time::Instant;
 
 use crate::backend::{CanonicalStream, ExecContext, ExecError};
 use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent, Usage};
+use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, gemini};
 use crate::oauth::{
     is_anthropic_terse_oauth_429, normalize_oauth_body, oauth_target, parse_codex_headers,
@@ -55,6 +56,10 @@ pub const DEFAULT_TRANSIENT_LOCK_SECS: i64 = 5;
 /// (every account answers it the same way), so sweeping the whole pool only
 /// stalls the client; the targets themselves stay healthy and unlocked.
 pub const MAX_EMPTY_COMPLETION_ATTEMPTS: usize = 2;
+/// Most a non-streaming translated reply may hold in memory while the
+/// upstream stream is drained and assembled. Past it the request fails with a
+/// 502 instead of growing without bound.
+pub const MAX_NON_STREAM_ASSEMBLE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Upstream timing budget for one attempt.
 #[derive(Debug, Clone, Copy)]
@@ -930,6 +935,133 @@ pub(crate) fn assembled_response(
     resp
 }
 
+/// Bytes an event holds once buffered for assembly (its payload strings).
+fn event_payload_len(ev: &StreamEvent) -> usize {
+    match ev {
+        StreamEvent::MessageStart { id, model } => {
+            id.as_ref().map_or(0, String::len) + model.as_ref().map_or(0, String::len)
+        }
+        StreamEvent::TextDelta { text }
+        | StreamEvent::ThinkingDelta { text }
+        | StreamEvent::RefusalDelta { text } => text.len(),
+        StreamEvent::SignatureDelta { signature } => signature.len(),
+        StreamEvent::ToolCallStart { id, name } => id.len() + name.len(),
+        StreamEvent::ToolCallDelta { id, arguments } => id.len() + arguments.len(),
+        StreamEvent::ImageOutput { media_type, data } => media_type.len() + data.len(),
+        StreamEvent::RawItem { item } => item.to_string().len(),
+        StreamEvent::Stop { reason } => reason.len(),
+        StreamEvent::Error { message, .. } => message.len(),
+        StreamEvent::Usage { .. } | StreamEvent::Progress => 0,
+    }
+}
+
+/// A fully drained upstream reply for a non-streaming client.
+enum Drained {
+    Done {
+        assembled: Box<dialect::Assembled>,
+        /// The upstream's own Responses object, when collected losslessly.
+        lossless: Option<ResponsesCollector>,
+    },
+    /// The SSE stream ended cleanly without a terminal event.
+    Truncated,
+    /// More than the assembly cap was buffered.
+    TooLarge,
+}
+
+/// Drain `buffered` and the rest of `source` for a non-streaming client,
+/// reducing events as they arrive. Signatures are kept only when
+/// `keep_signatures`. With `lossless`, the raw SSE bytes also feed it.
+async fn drain_non_stream(
+    source: &mut Source,
+    buffered: Vec<Chunk>,
+    mut observe: impl FnMut(&StreamEvent),
+    keep_signatures: bool,
+    mut lossless: Option<ResponsesCollector>,
+    cap: usize,
+) -> Drained {
+    let sse = source.body_kind() == BodyKind::Sse;
+    let mut assembled = dialect::Assembled::default();
+    let mut bytes = 0usize;
+    let mut terminal = false;
+    let mut buffered = buffered.into_iter();
+    loop {
+        let chunk = match buffered.next() {
+            Some(c) => c,
+            None => match source.next().await {
+                Some(Ok(c)) => c,
+                Some(Err(e)) => {
+                    assembled.push(&StreamEvent::Error {
+                        kind: ErrorKind::Transient,
+                        message: e,
+                    });
+                    terminal = true;
+                    break;
+                }
+                None => break,
+            },
+        };
+        if let (Some(c), Some(raw)) = (lossless.as_mut(), chunk.raw.as_ref()) {
+            bytes += raw.len();
+            c.push(raw);
+        }
+        for ev in &chunk.events {
+            bytes += event_payload_len(ev);
+            observe(ev);
+            terminal |= matches!(ev, StreamEvent::Stop { .. } | StreamEvent::Error { .. });
+            if keep_signatures || !matches!(ev, StreamEvent::SignatureDelta { .. }) {
+                assembled.push(ev);
+            }
+        }
+        if bytes > cap {
+            return Drained::TooLarge;
+        }
+    }
+    if let Some(c) = lossless.as_mut() {
+        c.finish();
+    }
+    if sse && !terminal {
+        return Drained::Truncated;
+    }
+    Drained::Done {
+        assembled: Box::new(assembled),
+        lossless,
+    }
+}
+
+/// Client response for a drained reply.
+fn drained_response(
+    client: ApiDialect,
+    model: &str,
+    keep_signatures: bool,
+    d: Drained,
+) -> Response {
+    match d {
+        Drained::Truncated => error_response(
+            client,
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            "upstream stream ended before completion",
+        ),
+        Drained::TooLarge => error_response(
+            client,
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            "upstream response exceeded maximum buffered size",
+        ),
+        Drained::Done {
+            assembled,
+            lossless,
+        } => {
+            if assembled.error.is_none() {
+                if let Some(v) = lossless.and_then(|c| c.into_response(model, keep_signatures)) {
+                    return json_response(StatusCode::OK, v);
+                }
+            }
+            assembled_response(client, model, &assembled)
+        }
+    }
+}
+
 /// Per-request engine context.
 struct Engine<'a> {
     state: &'a ProxyState,
@@ -1222,34 +1354,27 @@ impl<'a> Engine<'a> {
             }
             Mode::Translate => {
                 // Non-stream client: drain everything first so an upstream error
-                // becomes an error response, never a 200 with an empty `stop`.
-                let mut events: Vec<StreamEvent> = Vec::new();
-                for chunk in buffered {
-                    for ev in chunk.events {
-                        tracker.observe(&ev);
-                        events.push(ev);
-                    }
-                }
-                while let Some(next) = source.next().await {
-                    match next {
-                        Ok(chunk) => {
-                            for ev in chunk.events {
-                                tracker.observe(&ev);
-                                events.push(ev);
-                            }
-                        }
-                        Err(e) => {
-                            events.push(StreamEvent::Error {
-                                kind: ErrorKind::Transient,
-                                message: e,
-                            });
-                            break;
-                        }
-                    }
-                }
-                let a = dialect::assembled_for_producer(client, &events, producer);
+                // becomes an error response, never a 200 with an empty `stop`;
+                // a stream cut short or too large to buffer is a 502 too.
+                let keep = dialect::client_keeps_signatures(client, producer);
+                // Responses SSE for a Responses client (Codex's forced
+                // `stream: true`): rebuild the upstream's own object instead of
+                // re-assembling it from neutral events.
+                let lossless = (kind == BodyKind::Sse
+                    && client == ApiDialect::OpenaiResponses
+                    && t.upstream_dialect == Some(ApiDialect::OpenaiResponses))
+                .then(ResponsesCollector::default);
+                let drained = drain_non_stream(
+                    &mut source,
+                    buffered,
+                    |ev| tracker.observe(ev),
+                    keep,
+                    lossless,
+                    MAX_NON_STREAM_ASSEMBLE_BYTES,
+                )
+                .await;
                 drop(tracker);
-                assembled_response(client, &model, &a)
+                drained_response(client, &model, keep, drained)
             }
         }
     }
@@ -1403,6 +1528,26 @@ impl<'a> Engine<'a> {
         error_response(self.client(), status, "invalid_request_error", text)
     }
 
+    /// Client response for an upstream `Invalid` rejection. With an HTTP
+    /// status the upstream body is relayed; an in-stream error (no status)
+    /// carries only a message, so it becomes a 400 client-dialect error.
+    fn invalid_request(
+        &self,
+        status: Option<StatusCode>,
+        text: &str,
+        upstream: ApiDialect,
+    ) -> Response {
+        match status {
+            Some(status) => self.client_error(status, text, upstream),
+            None => error_response(
+                self.client(),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("upstream error: {text}"),
+            ),
+        }
+    }
+
     async fn attempt_api(&mut self, p: &'a ApiProviderConfig, admission: Admission) -> Outcome {
         // `admission` (breaker probe + spend reservation) is released on every
         // path out of here unless the committed response takes ownership.
@@ -1505,16 +1650,12 @@ impl<'a> Engine<'a> {
                     last = text;
                     continue;
                 }
-                Err((ErrorKind::Invalid, Some(status), _, text)) => {
-                    self.reject(
-                        &target,
-                        sent_at,
-                        ErrorKind::Invalid,
-                        Some(status),
-                        None,
-                        &text,
-                    );
-                    return Outcome::Client(self.client_error(status, &text, p.dialect));
+                // An invalid request fails the same everywhere: answer the
+                // client now, including an in-stream error before any output
+                // (`status` is then `None`), instead of failing over.
+                Err((ErrorKind::Invalid, status, _, text)) => {
+                    self.reject(&target, sent_at, ErrorKind::Invalid, status, None, &text);
+                    return Outcome::Client(self.invalid_request(status, &text, p.dialect));
                 }
                 Err((kind, status, headers, text)) => {
                     let retry = retry_hint(&headers, &text);
@@ -1703,8 +1844,8 @@ impl<'a> Engine<'a> {
                 .await
             {
                 Ok(o) => o,
-                Err((ErrorKind::Invalid, Some(status), _, text)) => {
-                    Outcome::Client(self.client_error(status, &text, ot.dialect))
+                Err((ErrorKind::Invalid, status, _, text)) => {
+                    Outcome::Client(self.invalid_request(status, &text, ot.dialect))
                 }
                 Err((ErrorKind::QuotaExhausted, status, headers, text))
                     if scoped_rejection.is_some() =>
@@ -2414,5 +2555,144 @@ mod tests {
             assembled_response(ApiDialect::OpenaiChat, "m", &ok).status(),
             StatusCode::OK
         );
+    }
+
+    fn sse_source(frames: &[Value], chunk: usize) -> Source {
+        let body: String = frames
+            .iter()
+            .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+            .collect();
+        let parts: Vec<Result<Bytes, reqwest::Error>> = body
+            .as_bytes()
+            .chunks(chunk)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        Source::Sse {
+            body: futures::stream::iter(parts).boxed(),
+            parser: SseParser::new(),
+            decoder: dialect::decoder_for(ApiDialect::OpenaiResponses),
+            done: false,
+            idle: std::time::Duration::from_secs(5),
+        }
+    }
+
+    fn delta(text: &str) -> Value {
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": text})
+    }
+
+    async fn body_json(r: Response) -> Value {
+        let b = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&b).unwrap()
+    }
+
+    async fn drain(src: &mut Source, lossless: bool, cap: usize) -> Drained {
+        drain_non_stream(
+            src,
+            Vec::new(),
+            |_| {},
+            true,
+            lossless.then(ResponsesCollector::default),
+            cap,
+        )
+        .await
+    }
+
+    #[test]
+    fn assemble_cap_is_32_mib() {
+        assert_eq!(MAX_NON_STREAM_ASSEMBLE_BYTES, 32 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn sse_eof_without_terminal_event_is_a_502_not_a_completed_200() {
+        let frames = [
+            json!({"type": "response.created", "response": {"id": "resp_1", "output": []}}),
+            delta("partial answ"),
+        ];
+        for lossless in [false, true] {
+            let mut src = sse_source(&frames, 9);
+            let d = drain(&mut src, lossless, MAX_NON_STREAM_ASSEMBLE_BYTES).await;
+            assert!(matches!(d, Drained::Truncated));
+            for client in [ApiDialect::OpenaiResponses, ApiDialect::AnthropicMessages] {
+                let mut src = sse_source(&frames, 9);
+                let d = drain(&mut src, lossless, MAX_NON_STREAM_ASSEMBLE_BYTES).await;
+                let r = drained_response(client, "m", true, d);
+                assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+                let v = body_json(r).await;
+                assert!(
+                    v.to_string()
+                        .contains("upstream stream ended before completion"),
+                    "{v}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_over_the_assembly_cap_stops_reading_with_a_502() {
+        let mut frames = vec![json!({"type": "response.created", "response": {"id": "r"}})];
+        frames.extend((0..200).map(|_| delta(&"x".repeat(100))));
+        frames.push(json!({"type": "response.completed", "response": {"id": "r", "output": []}}));
+        for lossless in [false, true] {
+            let mut src = sse_source(&frames, 512);
+            let d = drain(&mut src, lossless, 4 * 1024).await;
+            assert!(matches!(d, Drained::TooLarge));
+            // Reading stopped at the cap: the rest of the body is still unread.
+            assert!(src.next().await.is_some(), "drain read past the cap");
+            let r = drained_response(ApiDialect::OpenaiResponses, "m", true, d);
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+            let v = body_json(r).await;
+            assert!(
+                v.to_string().contains("exceeded maximum buffered size"),
+                "{v}"
+            );
+            // The same reply under the real cap completes.
+            let mut src = sse_source(&frames, 512);
+            let d = drain(&mut src, lossless, MAX_NON_STREAM_ASSEMBLE_BYTES).await;
+            let r = drained_response(ApiDialect::OpenaiResponses, "m", true, d);
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_responses_stream_is_returned_losslessly() {
+        let msg = json!({"type": "message", "id": "msg_up", "role": "assistant",
+            "status": "completed", "content": [{"type": "output_text", "text": "hi",
+                "annotations": [{"type": "url_citation", "url": "https://example.com"}]}]});
+        let frames = [
+            json!({"type": "response.created", "response": {"id": "resp_up", "output": []}}),
+            delta("hi"),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": msg}),
+            json!({"type": "response.completed", "response": {"id": "resp_up",
+                "status": "completed", "output": [], "usage": {"input_tokens": 2},
+                "extra_field": 1}}),
+        ];
+        let mut src = sse_source(&frames, 13);
+        let d = drain(&mut src, true, MAX_NON_STREAM_ASSEMBLE_BYTES).await;
+        let r = drained_response(ApiDialect::OpenaiResponses, "client-model", true, d);
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!(v["id"], "resp_up");
+        assert_eq!(v["object"], "response");
+        assert_eq!(v["model"], "client-model");
+        assert_eq!(v["extra_field"], 1);
+        assert_eq!(v["output"], json!([msg]));
+    }
+
+    #[tokio::test]
+    async fn in_stream_error_after_output_is_an_error_not_truncation_or_200() {
+        let frames = [
+            json!({"type": "response.created", "response": {"id": "r"}}),
+            delta("partial"),
+            json!({"type": "response.failed", "response": {"error":
+                {"code": "context_length_exceeded", "message": "too long"}}}),
+        ];
+        for lossless in [false, true] {
+            let mut src = sse_source(&frames, 11);
+            let d = drain(&mut src, lossless, MAX_NON_STREAM_ASSEMBLE_BYTES).await;
+            let r = drained_response(ApiDialect::OpenaiResponses, "m", true, d);
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
     }
 }

@@ -120,8 +120,11 @@ pub fn normalize_oauth_body(provider: SubscriptionProvider, compact: bool, body:
 /// - `stream` is forced to `true`. A non-streaming client still gets JSON: the
 ///   engine sees the SSE reply differs from the client's mode and assembles it.
 /// - `store` is forced to `false`.
-/// - `instructions` is always a string: an existing string is kept, anything
-///   else (missing, `null`, non-string) becomes `""`.
+/// - `instructions` is always a string: an existing string is kept; an array
+///   of content parts (`[{"type":"input_text","text":"..."}]` or plain
+///   strings) is flattened to its texts joined by newlines; an object keeps
+///   only its `text` string (other keys are never stringified into the
+///   prompt); missing, `null`, booleans and numbers become `""`.
 /// - `max_output_tokens`, `max_tokens` and `max_completion_tokens` are removed.
 /// - When `reasoning` is set (not `null`), `include` gains
 ///   `reasoning.encrypted_content`: with `store: false` the reasoning items
@@ -149,8 +152,19 @@ pub fn normalize_codex_responses_body(body: &mut Value) {
     }
     o.insert("stream".into(), Value::Bool(true));
     o.insert("store".into(), Value::Bool(false));
-    if !o.get("instructions").is_some_and(Value::is_string) {
-        o.insert("instructions".into(), Value::String(String::new()));
+    let instructions = match o.get("instructions") {
+        Some(Value::String(_)) => None,
+        Some(v @ Value::Array(_)) => Some(crate::dialect::flatten_text(v)),
+        Some(Value::Object(m)) => Some(
+            m.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
+        _ => Some(String::new()),
+    };
+    if let Some(i) = instructions {
+        o.insert("instructions".into(), Value::String(i));
     }
     for k in CODEX_UNSUPPORTED_LIMIT_FIELDS {
         o.remove(*k);
@@ -668,10 +682,46 @@ mod tests {
         let mut b = json!({"model": "m", "input": "x", "instructions": ""});
         normalize_codex_responses_body(&mut b);
         assert_eq!(b["instructions"], "");
-        for bad in [json!(null), json!(3), json!(["a"]), json!({"a": 1})] {
+        for bad in [
+            json!(null),
+            json!(3),
+            json!(true),
+            json!({"a": 1}),
+            json!([]),
+        ] {
             let mut b = json!({"model": "m", "input": "x", "instructions": bad});
             normalize_codex_responses_body(&mut b);
             assert_eq!(b["instructions"], "");
+        }
+        let mut b = json!({"model": "m", "input": "x"});
+        normalize_codex_responses_body(&mut b);
+        assert_eq!(b["instructions"], "");
+    }
+
+    #[test]
+    fn codex_structured_instructions_are_flattened_not_dropped() {
+        for (instructions, want) in [
+            (
+                json!([{"type": "input_text", "text": "Be concise."}]),
+                "Be concise.",
+            ),
+            (
+                json!([{"type": "input_text", "text": "Be concise."},
+                    {"type": "input_text", "text": "Use Rust."}]),
+                "Be concise.\nUse Rust.",
+            ),
+            (json!(["a", "b"]), "a\nb"),
+            (json!({"text": "Be concise."}), "Be concise."),
+            (
+                json!({"type": "input_text", "text": "Be concise."}),
+                "Be concise.",
+            ),
+            // Object keys other than `text` never reach the prompt.
+            (json!({"secret": "x", "text": 7}), ""),
+        ] {
+            let mut b = json!({"model": "m", "input": "x", "instructions": instructions});
+            normalize_codex_responses_body(&mut b);
+            assert_eq!(b["instructions"], want, "{instructions}");
         }
     }
 

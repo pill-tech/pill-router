@@ -419,8 +419,194 @@ async fn codex_oauth_non_stream_encrypted_reasoning_then_exec_is_committed() {
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["object"], "response");
     assert_eq!(v["status"], "completed");
-    // TODO(itm_01M9A32KTEXHTEEWGQ7JCM8JZ8): assert `output` carries the
-    // `custom_tool_call` once raw-item assembly lands; today the assembled
-    // reply drops it.
+    // The upstream's own object: its id and the `custom_tool_call` verbatim.
+    assert_eq!(v["id"], "resp_up");
+    assert_eq!(v["model"], MODEL);
+    let ctc = custom_tool_call_events()[4]["item"].clone();
+    assert_eq!(ctc["type"], "custom_tool_call");
+    assert!(
+        v["output"].as_array().unwrap().contains(&ctc),
+        "{}",
+        v["output"]
+    );
     assert_codex_committed(&h, &rec);
+}
+
+// ------------------------------------- non-stream assembly and stream hardening
+
+fn non_stream(mut req: Value) -> Value {
+    req["stream"] = json!(false);
+    req
+}
+
+#[tokio::test]
+async fn codex_oauth_non_stream_keeps_ids_annotations_and_incomplete_details() {
+    let msg = json!({"type": "message", "id": "msg_up_7", "role": "assistant",
+        "status": "incomplete", "content": [{"type": "output_text", "text": "See docs",
+            "annotations": [{"type": "url_citation", "start_index": 4, "end_index": 8,
+                "url": "https://example.com/docs", "title": "Docs"}]}]});
+    let rs = json!({"type": "reasoning", "id": "rs_up_7", "summary": [],
+        "encrypted_content": "gAAAAB-keep"});
+    let events = vec![
+        created(),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": rs}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_up_7",
+            "output_index": 1, "content_index": 0, "delta": "See docs"}),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": msg}),
+        // Codex leaves `output` empty on its final object.
+        json!({"type": "response.incomplete", "response": {"id": "resp_up",
+            "object": "response", "model": "gpt-upstream-internal", "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"}, "output": [],
+            "usage": {"input_tokens": 12, "output_tokens": 4}}}),
+    ];
+    let rec = Recorder::default();
+    let base = codex_upstream(&rec, sse_body(events)).await;
+    let h = codex_harness(&base);
+    let (status, _, out) = h.post("/v1/responses", non_stream(codex_request())).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["id"], "resp_up");
+    assert_eq!(v["model"], MODEL);
+    assert_eq!(v["status"], "incomplete");
+    assert_eq!(v["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(v["output"], json!([rs, msg]));
+    assert_eq!(v["usage"]["output_tokens"], 4);
+    assert_codex_committed(&h, &rec);
+}
+
+#[tokio::test]
+async fn codex_oauth_non_stream_truncated_stream_is_502_not_completed() {
+    let events = vec![
+        created(),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1",
+            "output_index": 0, "content_index": 0, "delta": "half an ans"}),
+    ];
+    let rec = Recorder::default();
+    let base = codex_upstream(&rec, sse_body(events)).await;
+    let h = codex_harness(&base);
+    let (status, _, out) = h.post("/v1/responses", non_stream(codex_request())).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(status, 502, "{text}");
+    assert!(
+        text.contains("upstream stream ended before completion"),
+        "{text}"
+    );
+    assert!(!text.contains("\"completed\""), "{text}");
+    assert_eq!(rec.count(), 1);
+}
+
+#[tokio::test]
+async fn codex_oauth_structured_instructions_reach_codex_as_text() {
+    let rec = Recorder::default();
+    let base = codex_upstream(&rec, sse_body(custom_tool_call_events())).await;
+    let h = codex_harness(&base);
+    let mut req = codex_request();
+    req["instructions"] = json!([{"type": "input_text", "text": "Be concise."}]);
+    let (status, _, out) = h.post("/v1/responses", req).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    assert_eq!(rec.last_body()["instructions"], "Be concise.");
+}
+
+fn context_length_failure() -> String {
+    sse_body(vec![
+        created(),
+        json!({"type": "response.failed", "response": {"id": "resp_up", "status": "failed",
+            "error": {"code": "context_length_exceeded",
+                "message": "Your input exceeds the context window of this model."}}}),
+    ])
+}
+
+#[tokio::test]
+async fn codex_oauth_in_stream_invalid_request_is_400_without_failover() {
+    for stream in [true, false] {
+        let rec = Recorder::default();
+        let base = codex_upstream(&rec, context_length_failure()).await;
+        let h = codex_harness(&base);
+        let mut req = codex_request();
+        req["stream"] = json!(stream);
+        let (status, _, out) = h.post("/v1/responses", req).await;
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(status, 400, "stream={stream}: {text}");
+        assert!(text.contains("context_length_exceeded"), "{text}");
+        assert!(!text.contains("overloaded_error"), "{text}");
+        assert_eq!(rec.count(), 1);
+        assert!(h.router.locks().get("acct:cx", h.router.now()).is_none());
+    }
+}
+
+#[tokio::test]
+async fn api_in_stream_invalid_request_is_400_and_does_not_fail_over() {
+    let (r1, r2) = (Recorder::default(), Recorder::default());
+    let b1 = upstream(&r1, context_length_failure()).await;
+    let b2 = upstream(&r2, sse_body(custom_tool_call_events())).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "first"
+        dialect = "openai_responses"
+        base_url = "{b1}/v1"
+
+        [[api_providers]]
+        id = "second"
+        dialect = "openai_responses"
+        base_url = "{b2}/v1"
+
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["first"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["second"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    let (status, _, out) = h.post("/v1/responses", codex_request()).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("context_length_exceeded"), "{text}");
+    assert_eq!((r1.count(), r2.count()), (1, 0));
+    assert!(h.router.locks().get("api:first", h.router.now()).is_none());
+}
+
+#[tokio::test]
+async fn refusal_reaches_chat_and_anthropic_clients_when_translated() {
+    let item = json!({"type": "message", "id": "msg_1", "role": "assistant",
+        "status": "completed", "content": [{"type": "refusal", "refusal": "I can't help with that."}]});
+    let body = sse_body(vec![
+        created(),
+        json!({"type": "response.refusal.delta", "item_id": "msg_1", "output_index": 0,
+            "content_index": 0, "delta": "I can't help with that."}),
+        json!({"type": "response.refusal.done", "item_id": "msg_1", "output_index": 0,
+            "content_index": 0, "refusal": "I can't help with that."}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        completed(json!([item])),
+    ]);
+    let rec = Recorder::default();
+    let base = upstream(&rec, body).await;
+    let h = Harness::new(&one_provider(&base));
+    h.add_key("oa", "sk-test-oa-000000001");
+
+    let (status, _, out) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        v["choices"][0]["message"]["refusal"],
+        "I can't help with that."
+    );
+
+    let (status, _, out) = h
+        .post(
+            "/v1/messages",
+            json!({"model": MODEL, "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["content"][0]["text"], "I can't help with that.");
 }

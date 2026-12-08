@@ -212,12 +212,22 @@ pub enum StreamEvent {
         kind: ErrorKind,
         message: String,
     },
-    /// Real upstream output that has no neutral equivalent (a Responses
-    /// `custom_tool_call`, a refusal, encrypted-only reasoning, ...). It counts
-    /// as progress in every mode, passthrough and translate alike, so the
-    /// pre-commit peek commits the stream. Writers and `Assembled::push` drop
-    /// it: only passthrough forwards the item itself, and translated or
-    /// assembled output omits it.
+    /// A finished Responses output item with no neutral equivalent
+    /// (`custom_tool_call`, `local_shell_call`, `web_search_call`, `mcp_call`,
+    /// ...), carried verbatim. A Responses client gets it back as is; other
+    /// dialects have no slot for it and drop it.
+    RawItem {
+        item: Value,
+    },
+    /// Refusal text from the model (a Responses `refusal` content part).
+    RefusalDelta {
+        text: String,
+    },
+    /// An early sign of real upstream output whose content arrives later or
+    /// has no neutral form (an opaque item being added, custom tool input
+    /// deltas, encrypted-only reasoning, ...). It counts as progress in every
+    /// mode, passthrough and translate alike, so the pre-commit peek commits
+    /// the stream. Writers and `Assembled::push` drop it.
     Progress,
 }
 
@@ -227,9 +237,11 @@ impl StreamEvent {
         match self {
             StreamEvent::TextDelta { text } => !text.is_empty(),
             StreamEvent::ThinkingDelta { text } => !text.is_empty(),
+            StreamEvent::RefusalDelta { text } => !text.is_empty(),
             StreamEvent::ToolCallStart { .. }
             | StreamEvent::ToolCallDelta { .. }
             | StreamEvent::ImageOutput { .. }
+            | StreamEvent::RawItem { .. }
             | StreamEvent::Progress => true,
             _ => false,
         }
@@ -317,6 +329,7 @@ pub fn classify_error_text(kind_hint: &str, message: &str) -> ErrorKind {
     if s.contains("invalid_request")
         || s.contains("invalid argument")
         || s.contains("invalid_argument")
+        || s.contains("context_length_exceeded")
     {
         return ErrorKind::Invalid;
     }
@@ -358,6 +371,26 @@ mod tests {
             classify_error_text("invalid_request_error", "bad"),
             ErrorKind::Invalid
         );
+        // Codex reports an oversized prompt in-stream with this code.
+        assert_eq!(
+            classify_error_text(
+                "context_length_exceeded",
+                "Your input exceeds the context window of this model."
+            ),
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn raw_items_and_refusals_are_progress() {
+        assert!(
+            StreamEvent::RawItem {
+                item: serde_json::json!({"type": "custom_tool_call"})
+            }
+            .is_progress()
+        );
+        assert!(StreamEvent::RefusalDelta { text: "No.".into() }.is_progress());
+        assert!(!StreamEvent::RefusalDelta { text: "".into() }.is_progress());
     }
 
     #[test]
