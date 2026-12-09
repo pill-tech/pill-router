@@ -1012,6 +1012,11 @@ fn apply_transforms(body: &mut Value, p: &ApiProviderConfig) {
     for k in &t.drop_fields {
         o.remove(k);
     }
+    if p.dialect == ApiDialect::OpenaiChat {
+        if let Some(max) = t.max_tool_calls_per_message.filter(|m| *m > 0) {
+            dialect::openai_chat::split_oversized_tool_calls(body, max);
+        }
+    }
 }
 
 fn api_url(

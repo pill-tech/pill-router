@@ -483,6 +483,12 @@ pub struct ParamTransforms {
     pub inline_remote_images: bool,
     /// Extra top-level body fields to drop.
     pub drop_fields: Vec<String>,
+    /// Cap the number of `tool_calls` in a single assistant message sent to
+    /// OpenAI Chat-compatible upstreams. Oversized assistant messages are split
+    /// into consecutive chunks, each immediately followed by its matching
+    /// `role: "tool"` results. `None` or `Some(0)` disables splitting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls_per_message: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1383,6 +1389,51 @@ mod tests {
         assert_eq!(b.args, P::Antigravity.default_harness_args());
         let b = resolve_harness_binary(P::Muse, None, none, None);
         assert_eq!((b.path.as_str(), b.args), ("muse", vec!["acp".to_string()]));
+    }
+
+    #[test]
+    fn max_tool_calls_per_message_round_trips() {
+        let toml_for = |extra: &str| {
+            format!(
+                r#"
+                [[api_providers]]
+                id = "chat"
+                dialect = "openai_chat"
+                base_url = "http://127.0.0.1:1/v1"
+                [api_providers.transforms]
+                inline_remote_images = true
+                {extra}
+                "#
+            )
+        };
+        // Absent: `None`, and not written back out.
+        let cfg = RouterConfig::parse(&toml_for("")).unwrap();
+        let t = &cfg.api_providers[0].transforms;
+        assert_eq!(t.max_tool_calls_per_message, None);
+        assert!(t.inline_remote_images);
+        assert!(
+            !cfg.to_toml()
+                .unwrap()
+                .contains("max_tool_calls_per_message")
+        );
+        let j = serde_json::to_value(t).unwrap();
+        assert!(j.get("max_tool_calls_per_message").is_none());
+
+        // Present: `Some(32)` through TOML and JSON round trips.
+        let cfg = RouterConfig::parse(&toml_for("max_tool_calls_per_message = 32")).unwrap();
+        let t = cfg.api_providers[0].transforms.clone();
+        assert_eq!(t.max_tool_calls_per_message, Some(32));
+        let again = RouterConfig::parse(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(again.api_providers[0].transforms, t);
+        let j = serde_json::to_value(&t).unwrap();
+        assert_eq!(j["max_tool_calls_per_message"], 32);
+        let back: ParamTransforms = serde_json::from_value(j).unwrap();
+        assert_eq!(back, t);
+        // A partial JSON object (MCP upsert) defaults the rest.
+        let partial: ParamTransforms =
+            serde_json::from_value(serde_json::json!({"max_tool_calls_per_message": 8})).unwrap();
+        assert_eq!(partial.max_tool_calls_per_message, Some(8));
+        assert!(!partial.strip_thinking_fields);
     }
 
     #[cfg(unix)]

@@ -825,15 +825,25 @@ fn output_items(a: &Assembled) -> Vec<Value> {
 }
 
 pub fn assemble(a: &Assembled, model: &str) -> Value {
-    json!({
+    // Clients map `incomplete` to a stop reason only through
+    // `incomplete_details.reason`, so the two always go together.
+    let incomplete_reason = match a.stop.as_deref() {
+        Some("max_tokens") => Some("max_output_tokens"),
+        _ => None,
+    };
+    let mut out = json!({
         "id": a.id.clone().unwrap_or_else(|| new_id("resp")),
         "object": "response",
         "created_at": now_unix(),
         "model": model,
-        "status": if a.stop.as_deref() == Some("max_tokens") { "incomplete" } else { "completed" },
+        "status": if incomplete_reason.is_some() { "incomplete" } else { "completed" },
         "output": output_items(a),
         "usage": usage_json(&a.usage)
-    })
+    });
+    if let Some(reason) = incomplete_reason {
+        out["incomplete_details"] = json!({"reason": reason});
+    }
+    out
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -1109,7 +1119,12 @@ impl Writer for ResponsesWriter {
         self.close(&mut out);
         let mut full = assemble(&self.acc, &self.model);
         full["id"] = json!(self.id);
-        out.push(self.ev("response.completed", json!({"response": full})));
+        let terminal = if full["status"] == "incomplete" {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        out.push(self.ev(terminal, json!({"response": full})));
         out
     }
 }
@@ -1952,5 +1967,100 @@ mod raw_and_refusal_tests {
         );
         let out = collect(&tail, 4).into_response("m", true).unwrap();
         assert_eq!(out["id"], "r");
+    }
+}
+
+#[cfg(test)]
+mod incomplete_tests {
+    use super::*;
+    use crate::sse::SseParser;
+
+    #[test]
+    fn assemble_marks_max_tokens_incomplete_with_reason() {
+        let a = Assembled {
+            parts: vec![OutPart::Text("cut of".into())],
+            stop: Some("max_tokens".into()),
+            ..Default::default()
+        };
+        let v = assemble(&a, "m");
+        assert_eq!(v["status"], "incomplete");
+        assert_eq!(
+            v["incomplete_details"],
+            json!({"reason": "max_output_tokens"})
+        );
+        // And it decodes back to the same stop reason.
+        let evs = decode_json(&v);
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, StreamEvent::Stop { reason } if reason == "max_tokens"))
+        );
+    }
+
+    #[test]
+    fn assemble_completed_has_no_incomplete_details() {
+        for stop in [
+            None,
+            Some("end_turn"),
+            Some("tool_use"),
+            Some("stop_sequence"),
+        ] {
+            let a = Assembled {
+                stop: stop.map(str::to_string),
+                ..Default::default()
+            };
+            let v = assemble(&a, "m");
+            assert_eq!(v["status"], "completed", "{stop:?}");
+            assert!(v.get("incomplete_details").is_none(), "{stop:?}");
+        }
+    }
+
+    fn stream(stop: &str) -> Vec<(Option<String>, Value)> {
+        let mut w = ResponsesWriter::new("m");
+        let mut bytes = Vec::new();
+        for e in [
+            StreamEvent::TextDelta { text: "hel".into() },
+            StreamEvent::Stop {
+                reason: stop.into(),
+            },
+        ] {
+            for b in w.write(&e) {
+                bytes.extend_from_slice(&b);
+            }
+        }
+        for b in w.finish() {
+            bytes.extend_from_slice(&b);
+        }
+        SseParser::new()
+            .push(&bytes)
+            .into_iter()
+            .map(|f| (f.event, serde_json::from_str(&f.data).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn writer_ends_max_tokens_stream_with_response_incomplete() {
+        let frames = stream("max_tokens");
+        let (event, last) = frames.last().unwrap();
+        assert_eq!(event.as_deref(), Some("response.incomplete"));
+        assert_eq!(last["type"], "response.incomplete");
+        assert_eq!(last["response"]["status"], "incomplete");
+        assert_eq!(
+            last["response"]["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|(_, f)| f["type"] == "response.completed")
+        );
+    }
+
+    #[test]
+    fn writer_ends_normal_stream_with_response_completed() {
+        let frames = stream("end_turn");
+        let (event, last) = frames.last().unwrap();
+        assert_eq!(event.as_deref(), Some("response.completed"));
+        assert_eq!(last["response"]["status"], "completed");
+        assert!(last["response"].get("incomplete_details").is_none());
     }
 }

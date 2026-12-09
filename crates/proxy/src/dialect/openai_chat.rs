@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use super::{
     Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix,
@@ -283,6 +283,93 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
         o.insert("reasoning_effort".into(), json!(e));
     }
     out
+}
+
+/// Split every assistant message carrying more than `max` `tool_calls` into
+/// consecutive assistant messages of at most `max` calls each, for upstreams
+/// that cap the calls per message.
+///
+/// Each chunk is immediately followed by the `role: "tool"` results of its
+/// own calls, taken from the contiguous run of tool messages after the
+/// original assistant message (whatever their order there; repeated
+/// `tool_call_id`s are paired first in, first out). Only the first chunk keeps
+/// the original message's content and extra fields; later chunks carry empty
+/// content (`null` when the original's was `null` or absent). Tool messages of
+/// the run that pair with no call follow the last chunk in their original
+/// order, so nothing is dropped. `max == 0` disables splitting.
+pub fn split_oversized_tool_calls(body: &mut Value, max: usize) {
+    if max == 0 {
+        return;
+    }
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let role_is = |m: &Value, r: &str| m.get("role").and_then(Value::as_str) == Some(r);
+    let oversized = |m: &Value| {
+        role_is(m, "assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|c| c.len() > max)
+    };
+    if !messages.iter().any(oversized) {
+        return;
+    }
+    let old = std::mem::take(messages);
+    let mut out = Vec::with_capacity(old.len() + 8);
+    let mut it = old.into_iter().peekable();
+    while let Some(mut msg) = it.next() {
+        if !oversized(&msg) {
+            out.push(msg);
+            continue;
+        }
+        let Some(Value::Array(calls)) = msg.as_object_mut().and_then(|o| o.remove("tool_calls"))
+        else {
+            out.push(msg);
+            continue;
+        };
+        // The contiguous tool results answering this message, indexed by id.
+        let mut run: Vec<Option<Value>> = Vec::new();
+        while let Some(t) = it.next_if(|m| role_is(m, "tool")) {
+            run.push(Some(t));
+        }
+        let mut by_id: HashMap<String, VecDeque<usize>> = HashMap::new();
+        for (i, t) in run.iter().enumerate() {
+            if let Some(id) = t
+                .as_ref()
+                .and_then(|t| t.get("tool_call_id"))
+                .and_then(Value::as_str)
+            {
+                by_id.entry(id.to_string()).or_default().push_back(i);
+            }
+        }
+        let continuation_content = if msg.get("content").is_none_or(Value::is_null) {
+            Value::Null
+        } else {
+            Value::String(String::new())
+        };
+        let mut first = Some(msg);
+        let mut calls = calls.into_iter().peekable();
+        while calls.peek().is_some() {
+            let chunk: Vec<Value> = calls.by_ref().take(max).collect();
+            let ids: Vec<String> = chunk
+                .iter()
+                .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            let mut m = first.take().unwrap_or_else(
+                || json!({"role": "assistant", "content": continuation_content.clone()}),
+            );
+            m["tool_calls"] = Value::Array(chunk);
+            out.push(m);
+            for id in ids {
+                let slot = by_id.get_mut(&id).and_then(VecDeque::pop_front);
+                if let Some(t) = slot.and_then(|i| run[i].take()) {
+                    out.push(t);
+                }
+            }
+        }
+        out.extend(run.into_iter().flatten());
+    }
+    *messages = out;
 }
 
 pub(crate) fn usage_from(u: &Value) -> Usage {
@@ -782,5 +869,284 @@ mod done_tests {
         let call = r#"{"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]}}]}"#;
         d.frame(&data(call));
         assert_eq!(stops(&d.frame(&data("[DONE]"))), vec!["tool_use"]);
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    fn call(id: &str) -> Value {
+        json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}})
+    }
+
+    fn result(id: &str) -> Value {
+        json!({"role": "tool", "tool_call_id": id, "content": format!("r-{id}")})
+    }
+
+    fn ids(n: usize, prefix: &str) -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}{i}")).collect()
+    }
+
+    fn assistant(content: Value, ids: &[String]) -> Value {
+        json!({"role": "assistant", "content": content,
+            "tool_calls": ids.iter().map(|i| call(i)).collect::<Vec<_>>()})
+    }
+
+    fn body(messages: Vec<Value>) -> Value {
+        json!({"model": "m", "messages": messages})
+    }
+
+    fn call_ids(m: &Value) -> Vec<String> {
+        m["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Every assistant message within the cap, and each run of tool results
+    /// answering exactly the calls of the assistant message before it.
+    fn assert_valid(messages: &[Value], max: usize) {
+        let mut pending: Vec<String> = Vec::new();
+        for m in messages {
+            if m["role"] == "tool" {
+                let id = m["tool_call_id"].as_str().unwrap().to_string();
+                let pos = pending.iter().position(|p| *p == id);
+                assert!(pos.is_some(), "tool result {id} answers no pending call");
+                pending.remove(pos.unwrap());
+                continue;
+            }
+            assert!(
+                pending.is_empty(),
+                "unanswered calls {pending:?} before {m}"
+            );
+            if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+                assert!(calls.len() <= max, "{} calls > {max}", calls.len());
+                pending = call_ids(m);
+            }
+        }
+    }
+
+    #[test]
+    fn within_cap_or_disabled_is_untouched() {
+        let ids5 = ids(5, "c");
+        let mut msgs = vec![json!({"role": "user", "content": "go"})];
+        msgs.push(assistant(json!("hi"), &ids5));
+        msgs.extend(ids5.iter().map(|i| result(i)));
+        let original = body(msgs);
+
+        let mut b = original.clone();
+        split_oversized_tool_calls(&mut b, 5);
+        assert_eq!(b, original);
+
+        let mut b = original.clone();
+        split_oversized_tool_calls(&mut b, 0);
+        assert_eq!(b, original);
+
+        // No messages array at all.
+        let mut b = json!({"model": "m"});
+        split_oversized_tool_calls(&mut b, 1);
+        assert_eq!(b, json!({"model": "m"}));
+    }
+
+    #[test]
+    fn sixty_nine_calls_split_32_32_5_with_their_results() {
+        let all = ids(69, "call_");
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "go"}),
+        ];
+        let mut a = assistant(json!("thinking out loud"), &all);
+        a["reasoning_content"] = json!("why");
+        a["vendor_extra"] = json!({"k": 1});
+        msgs.push(a);
+        msgs.extend(all.iter().map(|i| result(i)));
+        msgs.push(json!({"role": "user", "content": "next"}));
+        let mut b = body(msgs);
+        split_oversized_tool_calls(&mut b, 32);
+        let out = b["messages"].as_array().unwrap();
+        assert_valid(out, 32);
+        // system, user, 3 x (assistant + results), user
+        assert_eq!(out.len(), 2 + 3 + 69 + 1);
+        assert_eq!(out[0]["role"], "system");
+        assert_eq!(out[1]["role"], "user");
+
+        let mut i = 2;
+        for (n, (lo, hi)) in [(0, 32), (32, 64), (64, 69)].into_iter().enumerate() {
+            let a = &out[i];
+            assert_eq!(a["role"], "assistant");
+            assert_eq!(call_ids(a), all[lo..hi].to_vec());
+            if n == 0 {
+                assert_eq!(a["content"], "thinking out loud");
+                assert_eq!(a["reasoning_content"], "why");
+                assert_eq!(a["vendor_extra"], json!({"k": 1}));
+            } else {
+                assert_eq!(a["content"], "");
+                assert!(a.get("reasoning_content").is_none());
+                assert!(a.get("vendor_extra").is_none());
+            }
+            for (k, id) in all[lo..hi].iter().enumerate() {
+                assert_eq!(out[i + 1 + k], result(id));
+            }
+            i += 1 + (hi - lo);
+        }
+        assert_eq!(out[i], json!({"role": "user", "content": "next"}));
+    }
+
+    #[test]
+    fn null_content_stays_null_on_continuations() {
+        let all = ids(3, "c");
+        let mut msgs = vec![assistant(Value::Null, &all)];
+        msgs.extend(all.iter().map(|i| result(i)));
+        let mut b = body(msgs);
+        split_oversized_tool_calls(&mut b, 2);
+        let out = b["messages"].as_array().unwrap();
+        assert_valid(out, 2);
+        assert!(out[0]["content"].is_null());
+        assert_eq!(out[3]["role"], "assistant");
+        assert!(out[3]["content"].is_null());
+    }
+
+    #[test]
+    fn out_of_order_results_are_paired_to_their_chunk() {
+        let all = ids(6, "c");
+        let mut msgs = vec![assistant(json!(""), &all)];
+        // Results arrive in reverse.
+        msgs.extend(all.iter().rev().map(|i| result(i)));
+        let mut b = body(msgs);
+        split_oversized_tool_calls(&mut b, 4);
+        let out = b["messages"].as_array().unwrap();
+        assert_valid(out, 4);
+        let roles: Vec<String> = out
+            .iter()
+            .map(|m| {
+                m.get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("A")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(roles, ["A", "c0", "c1", "c2", "c3", "A", "c4", "c5"]);
+    }
+
+    #[test]
+    fn missing_and_unmatched_results_are_kept_without_panic() {
+        let all = ids(5, "c");
+        let mut msgs = vec![assistant(json!("x"), &all)];
+        // c1 and c3 never answered; one stray id, one id-less result.
+        msgs.push(result("c4"));
+        msgs.push(result("stray"));
+        msgs.push(json!({"role": "tool", "content": "no id"}));
+        msgs.push(result("c0"));
+        msgs.push(result("c2"));
+        msgs.push(json!({"role": "user", "content": "after"}));
+        let mut b = body(msgs);
+        split_oversized_tool_calls(&mut b, 2);
+        let out = b["messages"].as_array().unwrap();
+        let tags: Vec<String> = out
+            .iter()
+            .map(|m| match m["role"].as_str().unwrap() {
+                "tool" => m
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_string(),
+                r => format!("{r}:{}", call_ids_or_empty(m).join(",")),
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                "assistant:c0,c1",
+                "c0",
+                "assistant:c2,c3",
+                "c2",
+                "assistant:c4",
+                "c4",
+                "stray",
+                "?",
+                "user:"
+            ]
+        );
+        // Nothing dropped: 5 tool messages in, 5 out.
+        assert_eq!(out.iter().filter(|m| m["role"] == "tool").count(), 5);
+    }
+
+    fn call_ids_or_empty(m: &Value) -> Vec<String> {
+        if m.get("tool_calls").is_some() {
+            call_ids(m)
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_are_drained_first_in_first_out() {
+        let calls = vec!["a".to_string(), "dup".into(), "b".into(), "dup".into()];
+        let mut msgs = vec![assistant(json!("x"), &calls)];
+        msgs.push(json!({"role": "tool", "tool_call_id": "dup", "content": "first"}));
+        msgs.push(result("b"));
+        msgs.push(json!({"role": "tool", "tool_call_id": "dup", "content": "second"}));
+        msgs.push(result("a"));
+        msgs.push(json!({"role": "tool", "tool_call_id": "dup", "content": "third"}));
+        let mut b = body(msgs);
+        split_oversized_tool_calls(&mut b, 2);
+        let out = b["messages"].as_array().unwrap();
+        let contents: Vec<&str> = out
+            .iter()
+            .map(|m| {
+                if m["role"] == "tool" {
+                    m["content"].as_str().unwrap()
+                } else {
+                    "A"
+                }
+            })
+            .collect();
+        assert_eq!(
+            contents,
+            ["A", "r-a", "first", "A", "r-b", "second", "third"]
+        );
+    }
+
+    #[test]
+    fn several_oversized_turns_are_split_independently() {
+        let first = ids(5, "x");
+        let second = ids(7, "y");
+        let mut msgs = vec![json!({"role": "user", "content": "go"})];
+        msgs.push(assistant(json!("one"), &first));
+        msgs.extend(first.iter().map(|i| result(i)));
+        msgs.push(assistant(json!("two"), &ids(2, "z")));
+        msgs.extend(ids(2, "z").iter().map(|i| result(i)));
+        msgs.push(assistant(json!("three"), &second));
+        msgs.extend(second.iter().map(|i| result(i)));
+        let mut b = body(msgs);
+        split_oversized_tool_calls(&mut b, 3);
+        let out = b["messages"].as_array().unwrap();
+        assert_valid(out, 3);
+        let sizes: Vec<usize> = out
+            .iter()
+            .filter_map(|m| m.get("tool_calls").and_then(Value::as_array))
+            .map(Vec::len)
+            .collect();
+        assert_eq!(sizes, [3, 2, 2, 3, 3, 1]);
+        let texts: Vec<&Value> = out
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| &m["content"])
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                &json!("one"),
+                &json!(""),
+                &json!("two"),
+                &json!("three"),
+                &json!(""),
+                &json!("")
+            ]
+        );
+        assert_eq!(out.iter().filter(|m| m["role"] == "tool").count(), 14);
     }
 }
