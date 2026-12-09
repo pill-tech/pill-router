@@ -327,10 +327,9 @@ const EFFORT_SUFFIXES: &[&str] = &["minimal", "low", "medium", "high", "xhigh", 
 
 /// Whether `route` has a subscription tier served by Antigravity accounts.
 fn serves_antigravity(route: &pill_router_core::routing::ModelRoute) -> bool {
-    route
-        .tiers
-        .iter()
-        .any(|t| matches!(&t.target, TierTarget::SubscriptionPool { provider, .. } if *provider == AG))
+    route.tiers.iter().any(
+        |t| matches!(&t.target, TierTarget::SubscriptionPool { provider, .. } if *provider == AG),
+    )
 }
 
 /// `model` without a trailing `-<effort>` suffix.
@@ -361,11 +360,18 @@ fn antigravity_route<'a>(
         return serves_antigravity(route).then_some(route);
     }
     let base = effort_base(model);
-    let is_sibling = |name: &str| name == base || effort_base(name) == base;
-    cfg.models.iter().find(|r| {
-        serves_antigravity(r)
-            && (is_sibling(&r.model) || r.aliases.iter().any(|a| is_sibling(a)))
-    })
+    let named = |r: &&pill_router_core::routing::ModelRoute, f: &dyn Fn(&str) -> bool| {
+        serves_antigravity(r) && (f(r.model.as_str()) || r.aliases.iter().any(|a| f(a.as_str())))
+    };
+    // The base model's own route first, then the first sibling effort.
+    cfg.models
+        .iter()
+        .find(|r| named(r, &|n| n == base))
+        .or_else(|| {
+            cfg.models
+                .iter()
+                .find(|r| named(r, &|n| effort_base(n) == base))
+        })
 }
 
 /// Models of the configured routes Antigravity accounts serve.
@@ -375,6 +381,30 @@ fn antigravity_models(cfg: &RouterConfig) -> Vec<&str> {
         .filter(|r| serves_antigravity(r))
         .map(|r| r.model.as_str())
         .collect()
+}
+
+/// Models of the configured routes whose Antigravity tier serves
+/// `account_id` (a tier without an account list serves them all). An
+/// account no route names gets every Antigravity route model.
+fn served_models<'a>(cfg: &'a RouterConfig, account_id: &str) -> Vec<&'a str> {
+    let serves = |r: &pill_router_core::routing::ModelRoute| {
+        r.tiers.iter().any(|t| {
+            matches!(&t.target, TierTarget::SubscriptionPool { provider, accounts, .. }
+                if *provider == AG
+                    && (accounts.is_empty() || accounts.iter().any(|a| a == account_id)))
+        })
+    };
+    let own: Vec<&str> = cfg
+        .models
+        .iter()
+        .filter(|r| serves(r))
+        .map(|r| r.model.as_str())
+        .collect();
+    if own.is_empty() {
+        antigravity_models(cfg)
+    } else {
+        own
+    }
 }
 
 /// The affinity namespace of a grant (and of its feedback).
@@ -479,11 +509,13 @@ fn model_verdict(q: &AccountQuota, model: &str, now: DateTime<Utc>) -> QuotaVerd
     }
 }
 
-/// Model-independent verdict over the families Antigravity routes serve: the
-/// best verdict of `served` (the configured Antigravity route models) among
-/// those metered on this account. A family no route serves (e.g. an unused,
-/// never-drained `claude_gpt`) must never make an account whose served
-/// family is spent look healthy. With no served model metered here, every
+/// Model-independent verdict over the families Antigravity routes serve on
+/// this account (`served`, its route models), among those metered here. A
+/// family no route serves (e.g. an unused, never-drained `claude_gpt`) must
+/// never make an account whose served family is spent look healthy. The
+/// account is eligible while any served family has room, ranked by its
+/// tightest one (a spent family counts as none), so accounts with room in
+/// every served family come first. With no served model metered here, every
 /// family (bucket scope) counts.
 fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> QuotaVerdict {
     if q.needs_signin || q.validation_required {
@@ -509,7 +541,7 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
         if keys.is_empty() {
             continue;
         }
-        keys.sort_by_key(|k| k.to_string());
+        keys.sort();
         if seen.contains(&keys) {
             continue;
         }
@@ -519,7 +551,15 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
     if verdicts.is_empty() {
         return scope_verdict(q, now);
     }
-    best_of(verdicts)
+    let tightest = verdicts
+        .iter()
+        .map(|v| if v.eligible { v.remaining_pct } else { 0.0 })
+        .fold(100.0_f64, f64::min);
+    let mut v = best_of(verdicts);
+    if v.eligible {
+        v.remaining_pct = tightest;
+    }
+    v
 }
 
 /// The best of several family verdicts: eligible with the most room when any
@@ -602,7 +642,7 @@ fn verdict(
     match pool.quotas().get(id) {
         Some(q) => match model {
             Some(m) => model_verdict(&q, m, now),
-            None => overall_verdict(&q, &antigravity_models(cfg), now),
+            None => overall_verdict(&q, &served_models(cfg, id), now),
         },
         None => QuotaVerdict {
             eligible: true,
@@ -1090,10 +1130,14 @@ async fn renew_unnamed_rejection(s: &GrantState, account_id: &str) -> Result<(),
 /// `None` when they draw from several (the spent one is unknown, and marking
 /// a healthy family could pin it until a far reset: the hard lock covers the
 /// account instead) or from none the account reports.
-fn sole_served_family_model(s: &GrantState, cfg: &RouterConfig, account_id: &str) -> Option<String> {
+fn sole_served_family_model(
+    s: &GrantState,
+    cfg: &RouterConfig,
+    account_id: &str,
+) -> Option<String> {
     let q = s.pool.quotas().get(account_id)?;
     let mut pick: Option<(&str, Vec<Option<String>>)> = None;
-    for m in antigravity_models(cfg) {
+    for m in served_models(cfg, account_id) {
         let mut scopes: Vec<Option<String>> =
             q.buckets_for(m).into_iter().map(|k| k.scope).collect();
         if scopes.is_empty() {

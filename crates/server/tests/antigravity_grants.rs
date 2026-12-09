@@ -1562,7 +1562,12 @@ impl H {
     fn seed_families(&self, id: &str, gemini_used: f64, reset: DateTime<Utc>) {
         let mut q = AccountQuota::new(id, AG, Utc::now());
         for (kind, fam, used, at) in [
-            (BucketKind::FamilyFiveHour, "gemini", gemini_used, Some(reset)),
+            (
+                BucketKind::FamilyFiveHour,
+                "gemini",
+                gemini_used,
+                Some(reset),
+            ),
             (BucketKind::FamilySevenDay, "gemini", 20.0, None),
             (BucketKind::FamilyFiveHour, "claude_gpt", 0.0, None),
             (BucketKind::FamilySevenDay, "claude_gpt", 0.0, None),
@@ -1654,6 +1659,16 @@ target = { kind = "subscription_pool", provider = "antigravity" }
     // Gemini itself stays spent on both.
     let r = h.grant(json!({"model": MODEL})).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    // A named Claude model sees only its own (idle) family.
+    let r = h.grant(json!({"model": "ag/claude-opus-5-5"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // Ranked by the tightest served family: ag-b, with Gemini room as well,
+    // beats higher-priority ag-a, whose only room is the idle Claude family.
+    h.seed_families("ag-b", 53.0, reset);
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-b");
 
     // Feedback without a model: two served families, so only the hard lock
     // lands; neither family is guessed at.
@@ -1661,7 +1676,10 @@ target = { kind = "subscription_pool", provider = "antigravity" }
     h.feedback(json!({"account_id": "ag-b", "outcome": "quota_exhausted", "reason": BANNER_51M}))
         .await;
     assert_eq!(h.lock_of("ag-b").0, LockKind::Hard);
-    let five = |fam| h.bucket_of("ag-b", BucketKind::FamilyFiveHour, fam).used_pct;
+    let five = |fam| {
+        h.bucket_of("ag-b", BucketKind::FamilyFiveHour, fam)
+            .used_pct
+    };
     assert_eq!(five("gemini"), 30.0);
     assert_eq!(five("claude_gpt"), 0.0);
 }
@@ -1772,8 +1790,10 @@ async fn effort_variants_and_the_base_model_use_the_configured_route() {
 
     // Feedback naming a variant marks the Gemini window and unbinds.
     let r = h
-        .feedback(json!({"account_id": "ag-b", "outcome": "quota_exhausted", "model": XHIGH,
-            "session": "v-1", "reason": BANNER_51M}))
+        .feedback(
+            json!({"account_id": "ag-b", "outcome": "quota_exhausted", "model": XHIGH,
+            "session": "v-1", "reason": BANNER_51M}),
+        )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(h.lock_of("ag-b").0, LockKind::Hard);
@@ -1812,7 +1832,12 @@ async fn restricted_keys_stay_strict_for_effort_variants() {
     api_keys_on(&h);
     let route_key = api_key(&h, "route", &[MODEL], None);
     let xhigh_key = api_key(&h, "xhigh", &[XHIGH], None);
-    let stray_key = api_key(&h, "stray", &["ag/gemini-4-neonx-high", "ag/other-high"], None);
+    let stray_key = api_key(
+        &h,
+        "stray",
+        &["ag/gemini-4-neonx-high", "ag/other-high"],
+        None,
+    );
 
     // Each key gets only the exact names it allows, and only when an
     // Antigravity route (or a sibling effort of one) serves them.
@@ -1833,4 +1858,94 @@ async fn restricted_keys_stay_strict_for_effort_variants() {
         assert_eq!(r.status, StatusCode::OK, "{m}: {}", r.text);
         assert_eq!(r.body["account_id"], "ag-a");
     }
+}
+
+#[tokio::test]
+async fn served_families_are_judged_per_account() {
+    // Claude is routed on ag-a only: ag-b's idle `claude_gpt` is not served.
+    let h = harness_with(
+        &["ag-a", "ag-b"],
+        r#"
+[[models]]
+model = "ag/claude-opus-5-5"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity", accounts = ["ag-a"] }
+"#,
+    )
+    .await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let reset = Utc::now() + Duration::minutes(40);
+    h.seed_families("ag-a", 50.0, reset);
+    h.seed_families("ag-b", 100.0, reset);
+    // ag-b has lower priority but would read 100% through `claude_gpt` if
+    // every route's families counted for every account.
+    for body in [json!({}), json!({"exclude_accounts": []})] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{body}: {}", r.text);
+        assert_eq!(r.body["account_id"], "ag-a", "{body}");
+    }
+    let r = h.grant(json!({"exclude_accounts": ["ag-a"]})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    assert!((2390..=2400).contains(&retry_after(&r)));
+
+    // Model-less quota feedback on ag-b: one served family (Gemini) there.
+    h.seed_families("ag-b", 30.0, reset);
+    h.feedback(json!({"account_id": "ag-b", "outcome": "quota_exhausted", "reason": BANNER_51M}))
+        .await;
+    assert_eq!(
+        h.bucket_of("ag-b", BucketKind::FamilyFiveHour, "gemini")
+            .used_pct,
+        100.0
+    );
+    assert_eq!(
+        h.bucket_of("ag-b", BucketKind::FamilyFiveHour, "claude_gpt")
+            .used_pct,
+        0.0
+    );
+}
+
+#[tokio::test]
+async fn variant_lookup_prefers_the_base_route_and_its_aliases() {
+    let h = harness_with(
+        &["ag-a", "ag-b"],
+        r#"
+[[models]]
+model = "ag/gemini-5-low"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity", accounts = ["ag-a"] }
+
+[[models]]
+model = "ag/gemini-5"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity", accounts = ["ag-b"] }
+
+[[models]]
+model = "ag/gemini-6-flash"
+aliases = ["ag/gemini-6-medium"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity", accounts = ["ag-b"] }
+"#,
+    )
+    .await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    // `ag/gemini-5-xhigh`: the base route (ag-b only) wins over the earlier
+    // `-low` sibling (ag-a only).
+    let r = h
+        .grant(json!({"model": "ag/gemini-5-xhigh", "session": "b-1"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert_eq!(h.bound("ag/gemini-5", "b-1").as_deref(), Some("acct:ag-b"));
+    // A sibling matched through an alias.
+    let r = h
+        .grant(json!({"model": "ag/gemini-6-high", "session": "b-2"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert_eq!(
+        h.bound("ag/gemini-6-flash", "b-2").as_deref(),
+        Some("acct:ag-b")
+    );
 }
