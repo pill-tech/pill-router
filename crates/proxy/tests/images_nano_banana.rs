@@ -213,12 +213,56 @@ async fn only_empty_images_everywhere_is_unavailable() {
     assert!(String::from_utf8_lossy(&body).contains("upstream returned no images"));
 }
 
-/// Why a strict Gemini would refuse this `generateContent` body, if it would:
-/// `ImageConfig` has exactly these fields, and its enums only these values;
-/// `ThinkingConfig` only a known `thinkingLevel`; and an `UPSCALE` takes
-/// images only, no `aspectRatio`, and only the larger sizes.
-fn gemini_rejects(body: &Value) -> Option<String> {
+/// Image types Gemini takes as input.
+const GEMINI_INPUT_MIMES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/bmp",
+    "image/heic",
+    "image/heif",
+];
+
+/// Why a strict Gemini would refuse this `generateContent` body sent to
+/// `path`, if it would:
+/// - `candidateCount` above 1 (Nano Banana returns one candidate);
+/// - input images of other types, and `fileData` without an `https://` URI or
+///   a `mimeType`;
+/// - `ThinkingConfig` with anything but a known `thinkingLevel`;
+/// - `ImageConfig` fields and enum values Gemini lacks, with sizes per model
+///   (Nano Banana 3: no 512; others: no 8K);
+/// - an `UPSCALE` with text, an `aspectRatio`, no input image, or a small size.
+fn gemini_rejects(path: &str, body: &Value) -> Option<String> {
     let generation = &body["generationConfig"];
+    if generation
+        .get("candidateCount")
+        .and_then(Value::as_u64)
+        .is_some_and(|c| c > 1)
+    {
+        return Some("Multiple candidates is not enabled for this model".into());
+    }
+    let parts = body["contents"][0]["parts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for part in &parts {
+        if let Some(d) = part.get("inlineData") {
+            let mime = d["mimeType"].as_str().unwrap_or_default();
+            if !GEMINI_INPUT_MIMES.contains(&mime) {
+                return Some(format!("Unsupported MIME type: {mime}"));
+            }
+        }
+        if let Some(f) = part.get("fileData") {
+            let uri = f["fileUri"].as_str().unwrap_or_default();
+            if !uri.starts_with("https://") {
+                return Some(format!("Unsupported file uri: {uri}"));
+            }
+            let mime = f["mimeType"].as_str().unwrap_or_default();
+            if !GEMINI_INPUT_MIMES.contains(&mime) {
+                return Some(format!("Unsupported MIME type: {mime:?}"));
+            }
+        }
+    }
     if let Some(thinking) = generation.get("thinkingConfig") {
         let Some(t) = thinking.as_object() else {
             return Some("thinkingConfig is not an object".into());
@@ -244,6 +288,7 @@ fn gemini_rejects(body: &Value) -> Option<String> {
         return Some("imageConfig is not an object".into());
     };
     let upscale = cfg.get("task").and_then(Value::as_str) == Some("UPSCALE");
+    let nb3 = path.contains("nano-banana-3");
     for (k, v) in cfg {
         let allowed: &[&str] = match k.as_str() {
             "aspectRatio" if upscale => {
@@ -254,7 +299,8 @@ fn gemini_rejects(body: &Value) -> Option<String> {
                 "9:16", "16:9", "21:9",
             ],
             "imageSize" if upscale => &["2K", "4K", "8K"],
-            "imageSize" => &["512", "1K", "2K", "4K", "8K"],
+            "imageSize" if nb3 => &["1K", "2K", "4K", "8K"],
+            "imageSize" => &["512", "1K", "2K", "4K"],
             "background" => &["AUTO", "TRANSPARENT", "OPAQUE"],
             "task" => &["UPSCALE", "SVG_LAYERING"],
             _ => {
@@ -271,10 +317,6 @@ fn gemini_rejects(body: &Value) -> Option<String> {
         }
     }
     if upscale {
-        let parts = body["contents"][0]["parts"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
         if parts.iter().any(|p| p.get("text").is_some()) {
             return Some("UPSCALE does not accept text input".into());
         }
@@ -313,7 +355,7 @@ fn strict_gemini_with(rec: Recorder, paths: Arc<Mutex<Vec<String>>>, reply: Valu
             rec.record(&h, &b);
             paths.lock().push(uri.path().to_string());
             let body: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
-            if let Some(why) = gemini_rejects(&body) {
+            if let Some(why) = gemini_rejects(uri.path(), &body) {
                 return json_resp(
                     400,
                     json!({"error": {"code": 400, "message": why, "status": "INVALID_ARGUMENT"}}),
@@ -348,7 +390,9 @@ async fn strict_gemini_mock_refuses_unknown_image_config() {
     let http = reqwest::Client::new();
     for (cfg, ok) in [
         (json!({"aspectRatio": "1:1", "imageSize": "4K"}), true),
-        (json!({"aspectRatio": "21:9", "imageSize": "512"}), true),
+        (json!({"aspectRatio": "21:9", "imageSize": "8K"}), true),
+        // Nano Banana 3 has no 512.
+        (json!({"imageSize": "512"}), false),
         (json!({"aspectRatio": "2:1"}), false),
         (json!({"imageSize": "768"}), false),
         (json!({"imageSize": "1.5K"}), false),
@@ -397,6 +441,32 @@ async fn strict_gemini_mock_refuses_unknown_image_config() {
             json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true}}}),
             false,
         ),
+        (json!({"generationConfig": {"candidateCount": 1}}), true),
+        (json!({"generationConfig": {"candidateCount": 2}}), false),
+        (
+            json!({"contents": [{"parts": [
+                {"fileData": {"mimeType": "image/png", "fileUri": "https://example.invalid/a.png"}}
+            ]}]}),
+            true,
+        ),
+        (
+            json!({"contents": [{"parts": [
+                {"fileData": {"fileUri": "https://example.invalid/a.png"}}
+            ]}]}),
+            false,
+        ),
+        (
+            json!({"contents": [{"parts": [
+                {"fileData": {"mimeType": "image/png", "fileUri": "gs://bucket/a.png"}}
+            ]}]}),
+            false,
+        ),
+        (
+            json!({"contents": [{"parts": [
+                {"inlineData": {"mimeType": "image/gif", "data": "R0lG"}}
+            ]}]}),
+            false,
+        ),
     ] {
         let r = http
             .post(format!("{base}/v1beta/models/{MODEL}:generateContent"))
@@ -405,6 +475,18 @@ async fn strict_gemini_mock_refuses_unknown_image_config() {
             .await
             .unwrap();
         assert_eq!(r.status().is_success(), ok, "{body}");
+    }
+    // Other image models have 512 but no 8K.
+    for (size, ok) in [("512", true), ("4K", true), ("8K", false)] {
+        let r = http
+            .post(format!(
+                "{base}/v1beta/models/gemini-3.1-flash-image-preview:generateContent"
+            ))
+            .json(&json!({"generationConfig": {"imageConfig": {"imageSize": size}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().is_success(), ok, "{size}");
     }
 }
 
@@ -1084,8 +1166,9 @@ async fn gemini_native_edits_with_input_references() {
             json!({
                 "model": MODEL, "prompt": "make the sky purple",
                 "input_references": [
-                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-                    {"image_url": "gs://bucket/ref.jpg"},
+                    {"type": "image_url",
+                     "image_url": {"url": "data:image/png;charset=utf-8;base64,AAAA"}},
+                    {"image_url": "https://example.invalid/ref.JPG?sig=abc#x"},
                     {"url": "https://example.invalid/ref.webp"}
                 ]
             }),
@@ -1097,8 +1180,10 @@ async fn gemini_native_edits_with_input_references() {
         sent["contents"],
         json!([{"role": "user", "parts": [
             {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
-            {"fileData": {"fileUri": "gs://bucket/ref.jpg"}},
-            {"fileData": {"fileUri": "https://example.invalid/ref.webp"}},
+            {"fileData": {"mimeType": "image/jpeg",
+                          "fileUri": "https://example.invalid/ref.JPG?sig=abc#x"}},
+            {"fileData": {"mimeType": "image/webp",
+                          "fileUri": "https://example.invalid/ref.webp"}},
             {"text": "make the sky purple"}
         ]}])
     );
@@ -1124,7 +1209,7 @@ async fn gemini_native_upscale_sends_images_only() {
             "thinking_level": "high", "background": "opaque",
             "input_references": [
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/AA=="}},
-                {"url": "gs://bucket/small.png"}
+                {"url": "https://example.invalid/small.png"}
             ]
         });
         if let Some(p) = &prompt {
@@ -1137,7 +1222,8 @@ async fn gemini_native_upscale_sends_images_only() {
             json!({
                 "contents": [{"role": "user", "parts": [
                     {"inlineData": {"mimeType": "image/jpeg", "data": "/9j/AA=="}},
-                    {"fileData": {"fileUri": "gs://bucket/small.png"}}
+                    {"fileData": {"mimeType": "image/png",
+                                  "fileUri": "https://example.invalid/small.png"}}
                 ]}],
                 "generationConfig": {
                     "responseModalities": ["IMAGE"],
@@ -1193,6 +1279,21 @@ async fn bad_image_inputs_are_refused_before_any_upstream() {
             json!({"prompt": "x", "input_references": [{"url": "data:text/html;base64,PGI+"}]}),
             "input_references[0]",
         ),
+        (
+            json!({"prompt": "x", "input_references": [{"url": "gs://bucket/a.png"}]}),
+            "input_references[0]",
+        ),
+        (
+            json!({"prompt": "x", "input_references": [
+                {"url": "https://example.invalid/a.png"},
+                {"url": "http://example.invalid/a.png"}
+            ]}),
+            "input_references[1]",
+        ),
+        (
+            json!({"prompt": "x", "input_references": [{"url": "https://example.invalid/a b.png"}]}),
+            "input_references[0]",
+        ),
         // Only an upscale may leave out its prompt.
         (json!({"input_references": one}), "missing `prompt`"),
     ] {
@@ -1242,14 +1343,14 @@ async fn gemini_native_svg_layering_returns_every_answer_image_but_no_drafts() {
 }
 
 #[tokio::test]
-async fn gemini_native_8k_with_background_thinking_and_two_candidates() {
+async fn gemini_native_8k_with_background_and_thinking() {
     let (h, rec) = gemini_case(gemini_default_reply()).await;
     let (s, _, body) = h
         .post(
             "/v1/images/generations",
             json!({"model": MODEL, "prompt": "a harbour at dusk", "resolution": "8K",
                    "aspect_ratio": "4:5", "background": "transparent",
-                   "thinking_level": "HIGH", "n": 2}),
+                   "thinking_level": "HIGH", "n": 1}),
         )
         .await;
     assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
@@ -1257,11 +1358,233 @@ async fn gemini_native_8k_with_background_thinking_and_two_candidates() {
         rec.last_body()["generationConfig"],
         json!({
             "responseModalities": ["TEXT", "IMAGE"],
-            "candidateCount": 2,
             "imageConfig": {"aspectRatio": "4:5", "imageSize": "8K", "background": "TRANSPARENT"},
             "thinkingConfig": {"thinkingLevel": "HIGH"}
         })
     );
+}
+
+#[tokio::test]
+async fn gemini_native_image_sizes_follow_the_model() {
+    // Nano Banana 3 has no 512: it is dropped, not refused.
+    let (h, rec) = gemini_case(gemini_default_reply()).await;
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat", "resolution": "512"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        rec.last_body()["generationConfig"]
+            .get("imageConfig")
+            .is_none()
+    );
+
+    // Another Gemini image model behind the same route takes 512, not 8K.
+    let rec = Recorder::default();
+    let paths: Arc<Mutex<Vec<String>>> = Arc::default();
+    let base = spawn(strict_gemini(rec.clone(), paths.clone())).await;
+    let h = Harness::new(&format!(
+        r#"
+        [[api_providers]]
+        id = "gem"
+        dialect = "gemini_native"
+        base_url = "{base}"
+        model_aliases = {{ "{MODEL}" = "gemini-3.1-flash-image-preview" }}
+        [[models]]
+        model = "{MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["gem"] }}
+        "#
+    ));
+    for (size, want) in [("512", Some(json!({"imageSize": "512"}))), ("8K", None)] {
+        let (s, _, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({"model": MODEL, "prompt": "a cat", "resolution": size}),
+            )
+            .await;
+        assert_eq!(s, 200, "{size}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            paths.lock().last().unwrap(),
+            "/v1beta/models/gemini-3.1-flash-image-preview:generateContent"
+        );
+        assert_eq!(
+            rec.last_body()["generationConfig"]
+                .get("imageConfig")
+                .cloned(),
+            want,
+            "{size}"
+        );
+    }
+}
+
+/// A Gemini upstream that answers every request with `status`.
+fn failing_gemini(rec: Recorder, status: u16) -> Router {
+    Router::new().fallback(post(move |h: HeaderMap, b: Bytes| {
+        let rec = rec.clone();
+        async move {
+            rec.record(&h, &b);
+            json_resp(
+                status,
+                json!({"error": {"code": status, "message": "try again later"}}),
+            )
+        }
+    }))
+}
+
+/// Gemini first, then OpenRouter, as separate tiers.
+fn gemini_then_openrouter_cfg(gem: &str, openrouter: &str) -> String {
+    format!(
+        r#"
+        [[api_providers]]
+        id = "gem"
+        dialect = "gemini_native"
+        base_url = "{gem}"
+        [[api_providers]]
+        id = "openrouter"
+        dialect = "openai_chat"
+        base_url = "{openrouter}"
+        model_aliases = {{ "{MODEL}" = "google/{MODEL}" }}
+        [[models]]
+        model = "{MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["gem"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["openrouter"] }}
+        "#
+    )
+}
+
+/// Gemini (strict, or answering `status`) then OpenRouter answering `reply`.
+async fn two_tier_case(gemini_status: Option<u16>, reply: Value) -> (Harness, Recorder, Recorder) {
+    let (gem, or) = (Recorder::default(), Recorder::default());
+    let gem_app = match gemini_status {
+        Some(status) => failing_gemini(gem.clone(), status),
+        None => strict_gemini(gem.clone(), Arc::default()),
+    };
+    let gem_base = spawn(gem_app).await;
+    let or_base = spawn(images_upstream(or.clone(), reply)).await;
+    let h = Harness::new(&gemini_then_openrouter_cfg(&gem_base, &or_base));
+    (h, gem, or)
+}
+
+#[tokio::test]
+async fn more_than_one_image_skips_gemini_for_the_next_tier() {
+    let two = json!({"created": 1, "data": [{"b64_json": "QQ=="}, {"b64_json": "Qg=="}]});
+    let (h, gem, or) = two_tier_case(None, two.clone()).await;
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "two cats", "n": 2}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body_json(&body)["data"].as_array().unwrap().len(), 2);
+    assert_eq!((gem.count(), or.count()), (0, 1));
+    assert_eq!(or.last_body()["n"], 2);
+
+    // One image still goes to Gemini first.
+    let (s, _, _) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "one cat", "n": 1}),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!((gem.count(), or.count()), (1, 1));
+    assert!(
+        gem.last_body()["generationConfig"]
+            .get("candidateCount")
+            .is_none()
+    );
+
+    // Gemini alone cannot serve it.
+    let (h, rec) = gemini_case(gemini_default_reply()).await;
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "two cats", "n": 2}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(s, 503, "{text}");
+    assert!(text.contains("does not support n > 1"), "{text}");
+    assert_eq!(rec.count(), 0);
+}
+
+#[tokio::test]
+async fn gemini_tasks_never_fall_back_to_other_providers() {
+    let refs = json!([{"url": "https://example.invalid/small.png"}]);
+    for status in [429, 500] {
+        for req in [
+            json!({"task": "upscale", "input_references": refs}),
+            json!({"task": "upscale", "prompt": "sharper", "input_references": refs}),
+            json!({"task": "svg_layering", "prompt": "a fox logo"}),
+        ] {
+            let (h, gem, or) =
+                two_tier_case(Some(status), json!({"data": [{"b64_json": "QQ=="}]})).await;
+            let mut req = req;
+            req["model"] = json!(MODEL);
+            let (s, _, body) = h.post("/v1/images/generations", req.clone()).await;
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(s, 503, "{status} {req}: {text}");
+            assert!(text.contains("cannot run task"), "{status} {req}: {text}");
+            assert_eq!((gem.count(), or.count()), (1, 0), "{status} {req}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn references_gemini_cannot_take_skip_it() {
+    for url in [
+        "https://example.invalid/raw",
+        "https://example.invalid/anim.gif",
+        "data:image/gif;base64,R0lGOD",
+    ] {
+        let refs = json!([{"url": "https://example.invalid/ok.png"}, {"url": url}]);
+        // An ordinary generation goes on to OpenRouter, references verbatim.
+        let (h, gem, or) = two_tier_case(None, json!({"data": [{"b64_json": "QQ=="}]})).await;
+        let (s, _, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({"model": MODEL, "prompt": "in this style", "input_references": refs}),
+            )
+            .await;
+        assert_eq!(s, 200, "{url}: {}", String::from_utf8_lossy(&body));
+        assert_eq!((gem.count(), or.count()), (0, 1), "{url}");
+        assert_eq!(or.last_body()["input_references"], refs, "{url}");
+
+        // An upscale has nowhere else to go.
+        let (s, _, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({"model": MODEL, "task": "upscale", "input_references": refs}),
+            )
+            .await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(s, 503, "{url}: {text}");
+        assert_eq!((gem.count(), or.count()), (0, 1), "{url}");
+
+        // Gemini alone says why.
+        let (h, rec) = gemini_case(gemini_default_reply()).await;
+        let (s, _, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({"model": MODEL, "prompt": "in this style", "input_references": refs}),
+            )
+            .await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(s, 503, "{url}: {text}");
+        assert!(
+            text.contains("cannot take these input_references"),
+            "{url}: {text}"
+        );
+        assert_eq!(rec.count(), 0, "{url}");
+    }
 }
 
 /// A harness that records every image request and answers `count` images:

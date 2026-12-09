@@ -108,8 +108,10 @@ fn str_field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-/// Gemini `ImageConfig.imageSize` values.
-const GEMINI_IMAGE_SIZES: [&str; 5] = ["512", "1K", "2K", "4K", "8K"];
+/// Gemini `ImageConfig.imageSize` values of Nano Banana 3 and 2.1 (no 512).
+const GEMINI_NB3_SIZES: [&str; 4] = ["1K", "2K", "4K", "8K"];
+/// Gemini `ImageConfig.imageSize` values of the other image models (no 8K).
+const GEMINI_SIZES: [&str; 4] = ["512", "1K", "2K", "4K"];
 /// Gemini `ImageConfig.imageSize` values for an `UPSCALE` task.
 const GEMINI_UPSCALE_SIZES: [&str; 3] = ["2K", "4K", "8K"];
 /// Gemini `ImageConfig.aspectRatio` values.
@@ -125,6 +127,15 @@ const GEMINI_TASKS: [&str; 2] = ["UPSCALE", "SVG_LAYERING"];
 const GEMINI_THINKING_LEVELS: [&str; 3] = ["MINIMAL", "MEDIUM", "HIGH"];
 /// Most reference images one request may carry.
 const MAX_INPUT_REFERENCES: usize = 14;
+/// Image types Gemini takes as input.
+const GEMINI_INPUT_MIMES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/bmp",
+    "image/heic",
+    "image/heif",
+];
 
 /// A request option as one of a Gemini enum's values (uppercased), if it is one.
 fn gemini_enum(body: &Value, key: &str, allowed: &[&'static str]) -> Option<&'static str> {
@@ -142,8 +153,8 @@ fn image_task(body: &Value) -> Option<&'static str> {
 /// values: Gemini refuses unknown keys and values with a 400 (no failover).
 /// `output_format` has no `ImageConfig` field and is not forwarded. An
 /// `UPSCALE` keeps its input's shape, so it takes no `aspectRatio`, and only
-/// the larger sizes.
-fn gemini_image_config(body: &Value) -> Option<Value> {
+/// the larger sizes; otherwise sizes follow `upstream_model`.
+fn gemini_image_config(body: &Value, upstream_model: &str) -> Option<Value> {
     let upscale = image_task(body) == Some("UPSCALE");
     let mut cfg = serde_json::Map::new();
     if let Some(v) =
@@ -151,10 +162,13 @@ fn gemini_image_config(body: &Value) -> Option<Value> {
     {
         cfg.insert("aspectRatio".into(), json!(v));
     }
+    let model = upstream_model.to_ascii_lowercase();
     let sizes: &[&'static str] = if upscale {
         &GEMINI_UPSCALE_SIZES
+    } else if model.contains("nano-banana-3") || model.contains("nano-banana-2.1") {
+        &GEMINI_NB3_SIZES
     } else {
-        &GEMINI_IMAGE_SIZES
+        &GEMINI_SIZES
     };
     if let Some(v) = gemini_enum(body, "resolution", sizes) {
         cfg.insert("imageSize".into(), json!(v));
@@ -169,21 +183,14 @@ fn gemini_image_config(body: &Value) -> Option<Value> {
 }
 
 /// Gemini native `generateContent` body for an image request: reference
-/// images first, then the prompt. An `UPSCALE` sends its images only (Gemini
-/// refuses text there), asks for images only, and takes no thinking level.
-/// `candidateCount` is only sent for more than one image.
-fn gemini_request(body: &Value, prompt: &str, refs: &[ImageSource], n: u64) -> Value {
+/// image parts (see [`gemini_ref_part`]) first, then the prompt. An
+/// `UPSCALE` sends its images only (Gemini refuses text there), asks for
+/// images only, and takes no thinking level. `candidateCount` is never sent:
+/// Nano Banana refuses it, so requests for more than one image go elsewhere.
+fn gemini_request(body: &Value, prompt: &str, ref_parts: &[Value], upstream_model: &str) -> Value {
     let upscale = image_task(body) == Some("UPSCALE");
-    let mut parts: Vec<Value> = refs
-        .iter()
-        .map(|r| match r {
-            ImageSource::Base64 { media_type, data } => {
-                json!({"inlineData": {"mimeType": media_type, "data": data}})
-            }
-            ImageSource::Url { url } => json!({"fileData": {"fileUri": url}}),
-        })
-        .collect();
-    if !upscale && (refs.is_empty() || !prompt.trim().is_empty()) {
+    let mut parts = ref_parts.to_vec();
+    if !upscale && (ref_parts.is_empty() || !prompt.trim().is_empty()) {
         parts.push(json!({"text": prompt}));
     }
     let mut generation = serde_json::Map::new();
@@ -193,10 +200,7 @@ fn gemini_request(body: &Value, prompt: &str, refs: &[ImageSource], n: u64) -> V
         json!(["TEXT", "IMAGE"])
     };
     generation.insert("responseModalities".into(), modalities);
-    if !upscale && n > 1 {
-        generation.insert("candidateCount".into(), json!(n));
-    }
-    if let Some(cfg) = gemini_image_config(body) {
+    if let Some(cfg) = gemini_image_config(body, upstream_model) {
         generation.insert("imageConfig".into(), cfg);
     }
     if let Some(level) =
@@ -210,6 +214,37 @@ fn gemini_request(body: &Value, prompt: &str, refs: &[ImageSource], n: u64) -> V
     })
 }
 
+/// The image type an `https://` reference names by its path's extension
+/// (query and fragment aside), if Gemini takes that type.
+fn url_image_mime(url: &str) -> Option<&'static str> {
+    let rest = url.get("https://".len()..)?;
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (_, path) = rest.split_once('/')?;
+    let (_, ext) = path.rsplit('/').next()?.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        _ => None,
+    }
+}
+
+/// One reference image as a Gemini part (`inlineData`, or `fileData` with
+/// the type its URL names), if Gemini takes its type.
+fn gemini_ref_part(r: &ImageSource) -> Option<Value> {
+    match r {
+        ImageSource::Base64 { media_type, data } => GEMINI_INPUT_MIMES
+            .contains(&media_type.as_str())
+            .then(|| json!({"inlineData": {"mimeType": media_type, "data": data}})),
+        ImageSource::Url { url } => {
+            url_image_mime(url).map(|mime| json!({"fileData": {"mimeType": mime, "fileUri": url}}))
+        }
+    }
+}
+
 /// Whether `s` starts with `prefix`, ignoring ASCII case.
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
     s.get(..prefix.len())
@@ -217,25 +252,31 @@ fn starts_with_ci(s: &str, prefix: &str) -> bool {
 }
 
 /// One reference image URL as an image source: a base64 `data:image/...`
-/// URL, or an `https://`, `http://` or `gs://` URL.
+/// URL (its type without parameters), or an `https://` URL with a host.
+/// Whitespace and control characters are refused anywhere in it.
 fn reference_source(url: &str) -> Result<ImageSource, &'static str> {
     let url = url.trim();
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("the URL must not contain whitespace or control characters");
+    }
     if starts_with_ci(url, "data:") {
         let (meta, data) = url[5..]
             .split_once(',')
             .ok_or("a data URL needs a `,` before its data")?;
-        let meta = meta.trim().to_ascii_lowercase();
+        let meta = meta.to_ascii_lowercase();
         let media_type = meta
             .strip_suffix(";base64")
-            .map(str::trim)
-            .ok_or("a data URL must be base64")?;
+            .ok_or("a data URL must be base64")?
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
         if !media_type
             .strip_prefix("image/")
             .is_some_and(|sub| !sub.is_empty())
         {
             return Err("a data URL must hold an image/* type");
         }
-        let data = data.trim();
         if data.is_empty() {
             return Err("a data URL has no data");
         }
@@ -244,14 +285,16 @@ fn reference_source(url: &str) -> Result<ImageSource, &'static str> {
             data: data.to_string(),
         });
     }
-    for scheme in ["https://", "http://", "gs://"] {
-        if starts_with_ci(url, scheme) && url.len() > scheme.len() {
-            return Ok(ImageSource::Url {
-                url: url.to_string(),
-            });
-        }
+    let host = url
+        .get("https://".len()..)
+        .filter(|_| starts_with_ci(url, "https://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next());
+    if host.is_some_and(|h| !h.is_empty()) {
+        return Ok(ImageSource::Url {
+            url: url.to_string(),
+        });
     }
-    Err("the URL must be a data:image URL or an https, http or gs URL")
+    Err("the URL must be a data:image URL or an https URL")
 }
 
 /// The URL of one `input_references` entry: `{"type": "image_url",
@@ -370,8 +413,7 @@ async fn try_provider(
     model: &str,
     body: &Value,
     prompt: &str,
-    refs: &[ImageSource],
-    n: u64,
+    gemini_parts: &[Value],
 ) -> Attempt {
     let key = api_key(&p.id);
     let upstream_model = p.upstream_model(model).to_string();
@@ -379,7 +421,7 @@ async fn try_provider(
     let (url, req_body) = match p.dialect {
         ApiDialect::GeminiNative => (
             format!("{base}/v1beta/models/{upstream_model}:generateContent"),
-            gemini_request(body, prompt, refs, n),
+            gemini_request(body, prompt, gemini_parts, &upstream_model),
         ),
         _ => {
             // Every other field (`input_references` too) passes through
@@ -632,16 +674,17 @@ pub async fn handle_images(
         );
     }
     let n = body.get("n").and_then(Value::as_u64).unwrap_or(1);
-    // Images one request may yield: `n`, but an upscale returns one per
-    // input image and SVG layering an SVG plus its PNG preview.
+    // Images one request may yield, reserved for and capped at so the
+    // reservation tracks the bill: one per input image for an upscale, an
+    // SVG plus its PNG preview for SVG layering, else `n` (at least one).
     let expected = match task {
-        Some("UPSCALE") => n.max(refs.len() as u64).max(1),
+        Some("UPSCALE") => refs.len().max(1) as u64,
         Some("SVG_LAYERING") => n.max(1).saturating_mul(2),
         _ => n.max(1),
     };
     let max_images = usize::try_from(expected).unwrap_or(usize::MAX);
-    // An upscale is billed per input image even when `n` is lower.
-    let estimate_n = if upscale { n.max(refs.len() as u64) } else { n };
+    // Reference images as Gemini parts; `None` when Gemini cannot take one.
+    let gemini_parts: Option<Vec<Value>> = refs.iter().map(gemini_ref_part).collect();
     let harness_text = harness_prompt(&prompt, &body);
     let mut last = String::from("no eligible target");
     for tier in &plan.tiers {
@@ -655,7 +698,30 @@ pub async fn handle_images(
                         last = format!("provider `{id}` cannot generate images");
                         continue;
                     }
-                    let estimate = p.pricing.per_image * estimate_n as f64;
+                    let gemini = p.dialect == ApiDialect::GeminiNative;
+                    // Only Gemini runs the tasks; elsewhere they would come
+                    // back as an ordinary (or refused) generation.
+                    if let Some(t) = task.filter(|_| !gemini) {
+                        last = format!("provider `{id}` cannot run task {t}");
+                        continue;
+                    }
+                    // Nano Banana returns one candidate.
+                    if gemini && n > 1 {
+                        last = format!("provider `{id}` does not support n > 1");
+                        continue;
+                    }
+                    let parts: &[Value] = match (&gemini_parts, gemini) {
+                        (Some(parts), _) => parts.as_slice(),
+                        (None, false) => &[],
+                        (None, true) => {
+                            last = format!(
+                                "provider `{id}` cannot take these input_references (Gemini needs \
+                                 png, jpeg, webp, bmp, heic or heif)"
+                            );
+                            continue;
+                        }
+                    };
+                    let estimate = p.pricing.per_image * expected as f64;
                     let upstream_model = p.upstream_model(&plan.model);
                     // Probe + spend reservation, released on every exit path.
                     let _admission = match state.pool.admit(p, upstream_model, estimate) {
@@ -665,7 +731,7 @@ pub async fn handle_images(
                             continue;
                         }
                     };
-                    match try_provider(state, p, &plan.model, &body, &prompt, &refs, n).await {
+                    match try_provider(state, p, &plan.model, &body, &prompt, parts).await {
                         Attempt::Done(images, v) => {
                             let key = api_key(&p.id);
                             state.pool.record_success(&p.id, upstream_model, None);
@@ -709,9 +775,11 @@ pub async fn handle_images(
                             source: source.clone(),
                         })
                         .collect();
-                    content.push(ContentPart::Text {
-                        text: harness_text.clone(),
-                    });
+                    if !harness_text.is_empty() {
+                        content.push(ContentPart::Text {
+                            text: harness_text.clone(),
+                        });
+                    }
                     let req = CanonicalRequest {
                         model: plan.model.clone(),
                         messages: vec![CanonMessage {
@@ -794,6 +862,13 @@ pub async fn handle_images(
 mod tests {
     use super::*;
 
+    const NB3: &str = "gemini-nano-banana-3";
+    const FLASH_IMAGE: &str = "gemini-3.1-flash-image-preview";
+
+    fn nb3_config(body: &Value) -> Option<Value> {
+        gemini_image_config(body, NB3)
+    }
+
     #[test]
     fn output_format_mime_types() {
         assert_eq!(output_mime("png").as_deref(), Some("image/png"));
@@ -808,11 +883,11 @@ mod tests {
     #[test]
     fn gemini_image_config_maps_native_keys() {
         assert_eq!(
-            gemini_image_config(&json!({"prompt": "x", "size": "1024x1024"})),
+            nb3_config(&json!({"prompt": "x", "size": "1024x1024"})),
             None
         );
         assert_eq!(
-            gemini_image_config(&json!({
+            nb3_config(&json!({
                 "aspect_ratio": " 16:9 ", "resolution": "2K", "output_format": "svg",
                 "background": "TRANSPARENT", "task": "SVG_LAYERING"
             })),
@@ -823,7 +898,7 @@ mod tests {
         );
         // `output_format` alone has no `ImageConfig` field to go to.
         assert_eq!(
-            gemini_image_config(&json!({"output_format": "png", "resolution": ""})),
+            nb3_config(&json!({"output_format": "png", "resolution": ""})),
             None
         );
     }
@@ -831,28 +906,47 @@ mod tests {
     #[test]
     fn gemini_image_config_normalizes_and_allowlists_enums() {
         assert_eq!(
-            gemini_image_config(&json!({
+            nb3_config(&json!({
                 "resolution": "1k", "background": "transparent", "task": "svg_layering"
             })),
             Some(json!({"imageSize": "1K", "background": "TRANSPARENT", "task": "SVG_LAYERING"}))
         );
-        for size in ["512", "1K", "1k", "2k", "4K", "8k"] {
-            let cfg = gemini_image_config(&json!({ "resolution": size })).unwrap();
-            assert_eq!(cfg["imageSize"], json!(size.to_ascii_uppercase()), "{size}");
+        // Sizes follow the model: Nano Banana 3 and 2.1 have 8K but no 512,
+        // the other image models 512 but no 8K.
+        for (model, sizes, refused) in [
+            (NB3, vec!["1K", "1k", "2k", "4K", "8k"], "512"),
+            ("models/Gemini-Nano-Banana-2.1", vec!["1K", "8K"], "512"),
+            (FLASH_IMAGE, vec!["512", "1K", "2k", "4K"], "8K"),
+        ] {
+            for size in sizes {
+                let cfg = gemini_image_config(&json!({ "resolution": size }), model).unwrap();
+                assert_eq!(
+                    cfg["imageSize"],
+                    json!(size.to_ascii_uppercase()),
+                    "{model} {size}"
+                );
+            }
+            assert_eq!(
+                gemini_image_config(&json!({ "resolution": refused }), model),
+                None,
+                "{model} {refused}"
+            );
         }
         // Sizes Gemini does not document are never sent.
         for size in ["768", "1.5K", "1.5k", "2.5K", "3.5K"] {
-            assert_eq!(
-                gemini_image_config(&json!({ "resolution": size })),
-                None,
-                "{size}"
-            );
+            for model in [NB3, FLASH_IMAGE] {
+                assert_eq!(
+                    gemini_image_config(&json!({ "resolution": size }), model),
+                    None,
+                    "{model} {size}"
+                );
+            }
         }
         // `UPSCALE` keeps its input's shape: no `aspectRatio`, and only the
         // larger sizes.
         for task in ["upscale", "UPSCALE", " Upscale "] {
             assert_eq!(
-                gemini_image_config(&json!({
+                nb3_config(&json!({
                     "task": task, "resolution": "8k", "aspect_ratio": "16:9",
                     "background": "opaque"
                 })),
@@ -860,27 +954,34 @@ mod tests {
                 "{task}"
             );
         }
-        for size in ["512", "1K"] {
+        for model in [NB3, FLASH_IMAGE] {
+            for size in ["512", "1K"] {
+                assert_eq!(
+                    gemini_image_config(&json!({"task": "upscale", "resolution": size}), model),
+                    Some(json!({"task": "UPSCALE"})),
+                    "{model} {size}"
+                );
+            }
             assert_eq!(
-                gemini_image_config(&json!({"task": "upscale", "resolution": size})),
-                Some(json!({"task": "UPSCALE"})),
-                "{size}"
+                gemini_image_config(&json!({"task": "upscale", "resolution": "8K"}), model),
+                Some(json!({"task": "UPSCALE", "imageSize": "8K"})),
+                "{model}"
             );
         }
         assert_eq!(
-            gemini_image_config(&json!({"background": "auto", "task": "svg_layering"})),
+            nb3_config(&json!({"background": "auto", "task": "svg_layering"})),
             Some(json!({"background": "AUTO", "task": "SVG_LAYERING"}))
         );
         // Unknown values are dropped, never sent.
         assert_eq!(
-            gemini_image_config(&json!({
+            nb3_config(&json!({
                 "resolution": "16K", "background": "checkerboard", "task": "inpaint",
                 "aspect_ratio": "   "
             })),
             None
         );
         assert_eq!(
-            gemini_image_config(&json!({
+            nb3_config(&json!({
                 "resolution": "1024x1024", "background": "opaque", "task": 3
             })),
             Some(json!({"background": "OPAQUE"}))
@@ -890,22 +991,22 @@ mod tests {
     #[test]
     fn gemini_image_config_allowlists_aspect_ratios() {
         for ratio in GEMINI_ASPECT_RATIOS {
-            let cfg = gemini_image_config(&json!({ "aspect_ratio": format!(" {ratio} ") }));
+            let cfg = nb3_config(&json!({ "aspect_ratio": format!(" {ratio} ") }));
             assert_eq!(cfg, Some(json!({ "aspectRatio": ratio })), "{ratio}");
         }
         for ratio in ["2:1", "16:10", "1:1:1", "square", "16 : 9", "9x16", "0:0"] {
             assert_eq!(
-                gemini_image_config(&json!({ "aspect_ratio": ratio })),
+                nb3_config(&json!({ "aspect_ratio": ratio })),
                 None,
                 "{ratio}"
             );
         }
         assert_eq!(
-            gemini_image_config(&json!({"aspect_ratio": "7:3", "resolution": "4K"})),
+            nb3_config(&json!({"aspect_ratio": "7:3", "resolution": "4K"})),
             Some(json!({"imageSize": "4K"}))
         );
         // Only strings are aspect ratios.
-        assert_eq!(gemini_image_config(&json!({"aspect_ratio": 1})), None);
+        assert_eq!(nb3_config(&json!({"aspect_ratio": 1})), None);
     }
 
     fn png_ref(data: &str) -> ImageSource {
@@ -924,17 +1025,18 @@ mod tests {
         let body = json!({"input_references": [
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
             {"type": "image_url", "image_url": " https://example.invalid/a.png "},
-            {"image_url": {"url": "gs://bucket/b.jpg"}},
-            {"image_url": "http://example.invalid/c.webp"},
-            {"url": "DATA:Image/WEBP;BASE64, BBBB "}
+            {"image_url": {"url": "HTTPS://example.invalid/b.jpg?w=1"}},
+            {"image_url": "https://example.invalid/c"},
+            {"url": "DATA:Image/WEBP;Charset=UTF-8;BASE64,BBBB"}
         ]});
         assert_eq!(
             input_references(&body).unwrap(),
             vec![
                 png_ref("AAAA"),
                 url_ref("https://example.invalid/a.png"),
-                url_ref("gs://bucket/b.jpg"),
-                url_ref("http://example.invalid/c.webp"),
+                url_ref("HTTPS://example.invalid/b.jpg?w=1"),
+                url_ref("https://example.invalid/c"),
+                // MIME parameters are dropped.
                 ImageSource::Base64 {
                     media_type: "image/webp".into(),
                     data: "BBBB".into()
@@ -970,6 +1072,8 @@ mod tests {
                 "input_references must be an array"
             );
         }
+        let scheme = "data:image URL or an https URL";
+        let blank = "whitespace or control characters";
         for (entry, why) in [
             (
                 json!("https://example.invalid/a.png"),
@@ -987,16 +1091,26 @@ mod tests {
                 "image/* type",
             ),
             (json!({"url": "data:image/;base64,AAAA"}), "image/* type"),
-            (json!({"url": "data:image/png;base64,   "}), "has no data"),
+            (
+                json!({"url": "data:image/;q=1;base64,AAAA"}),
+                "image/* type",
+            ),
+            (json!({"url": "data:image/png;base64,"}), "has no data"),
             (json!({"url": "data:image/png,AAAA"}), "must be base64"),
             (json!({"url": "data:image/png;base64"}), "needs a `,`"),
-            (
-                json!({"url": "ftp://example.invalid/a.png"}),
-                "https, http or gs",
-            ),
-            (json!({"url": "file:///etc/passwd"}), "https, http or gs"),
-            (json!({"url": "https://"}), "https, http or gs"),
-            (json!({"url": "a.png"}), "https, http or gs"),
+            (json!({"url": "data:image/png;base64,AA AA"}), blank),
+            (json!({"url": "https://example.invalid/a b.png"}), blank),
+            (json!({"url": "https://example.invalid/a\npng"}), blank),
+            (json!({"url": "https://exa\u{7}mple.invalid/a.png"}), blank),
+            (json!({"url": "https://example.invalid/\ta.png"}), blank),
+            (json!({"url": "http://example.invalid/a.png"}), scheme),
+            (json!({"url": "gs://bucket/a.png"}), scheme),
+            (json!({"url": "ftp://example.invalid/a.png"}), scheme),
+            (json!({"url": "file:///etc/passwd"}), scheme),
+            (json!({"url": "https://"}), scheme),
+            (json!({"url": "https:///a.png"}), scheme),
+            (json!({"url": "https://?a.png"}), scheme),
+            (json!({"url": "a.png"}), scheme),
         ] {
             let body =
                 json!({"input_references": [{"url": "https://example.invalid/ok.png"}, entry]});
@@ -1007,23 +1121,79 @@ mod tests {
     }
 
     #[test]
+    fn url_image_types_come_from_the_path_extension() {
+        for (url, want) in [
+            ("https://example.invalid/a.png", Some("image/png")),
+            (
+                "https://example.invalid/dir/A.JPG?size=large#top",
+                Some("image/jpeg"),
+            ),
+            ("https://example.invalid/a.jpeg", Some("image/jpeg")),
+            ("https://example.invalid/a.webp", Some("image/webp")),
+            ("https://example.invalid/a.bmp", Some("image/bmp")),
+            ("https://example.invalid/a.HEIC", Some("image/heic")),
+            ("https://example.invalid/a.heif", Some("image/heif")),
+            ("https://example.invalid/a.gif", None),
+            ("https://example.invalid/a.svg", None),
+            ("https://example.invalid/a", None),
+            ("https://example.invalid/a.png/", None),
+            ("https://example.invalid/img.png.d/raw", None),
+            ("https://example.invalid/raw?f=a.png", None),
+            ("https://example.invalid/raw#a.png", None),
+            // A host is not a path.
+            ("https://example.png", None),
+            ("https://example.png?x=1", None),
+        ] {
+            assert_eq!(url_image_mime(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn gemini_ref_parts_need_a_supported_type() {
+        assert_eq!(
+            gemini_ref_part(&png_ref("AAAA")),
+            Some(json!({"inlineData": {"mimeType": "image/png", "data": "AAAA"}}))
+        );
+        assert_eq!(
+            gemini_ref_part(&url_ref("https://example.invalid/a.webp?v=2")),
+            Some(json!({"fileData": {
+                "mimeType": "image/webp", "fileUri": "https://example.invalid/a.webp?v=2"
+            }}))
+        );
+        for mime in ["image/gif", "image/svg+xml", "image/avif", "image/tiff"] {
+            let r = ImageSource::Base64 {
+                media_type: mime.into(),
+                data: "AAAA".into(),
+            };
+            assert_eq!(gemini_ref_part(&r), None, "{mime}");
+        }
+        assert_eq!(gemini_ref_part(&url_ref("https://example.invalid/a")), None);
+    }
+
+    fn png_part(data: &str) -> Value {
+        json!({"inlineData": {"mimeType": "image/png", "data": data}})
+    }
+
+    #[test]
     fn gemini_request_puts_references_before_the_prompt() {
         let body = json!({
             "prompt": "make it blue", "resolution": "8k", "aspect_ratio": "21:9",
-            "background": "transparent", "thinking_level": " High "
+            "background": "transparent", "thinking_level": " High ", "n": 2
         });
-        let refs = [png_ref("AAAA"), url_ref("gs://bucket/b.jpg")];
+        let file = json!({"fileData": {"mimeType": "image/jpeg", "fileUri": "https://example.invalid/b.jpg"}});
         assert_eq!(
-            gemini_request(&body, "make it blue", &refs, 2),
+            gemini_request(
+                &body,
+                "make it blue",
+                &[png_part("AAAA"), file.clone()],
+                NB3
+            ),
             json!({
                 "contents": [{"role": "user", "parts": [
-                    {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
-                    {"fileData": {"fileUri": "gs://bucket/b.jpg"}},
-                    {"text": "make it blue"}
+                    png_part("AAAA"), file, {"text": "make it blue"}
                 ]}],
                 "generationConfig": {
                     "responseModalities": ["TEXT", "IMAGE"],
-                    "candidateCount": 2,
                     "imageConfig": {
                         "aspectRatio": "21:9", "imageSize": "8K", "background": "TRANSPARENT"
                     },
@@ -1031,12 +1201,17 @@ mod tests {
                 }
             })
         );
+        // `8K` is not a size of the other image models.
+        assert_eq!(
+            gemini_request(&body, "make it blue", &[], FLASH_IMAGE)["generationConfig"]["imageConfig"],
+            json!({"aspectRatio": "21:9", "background": "TRANSPARENT"})
+        );
     }
 
     #[test]
-    fn gemini_request_sends_one_candidate_implicitly_and_known_thinking_levels() {
-        for n in [0, 1] {
-            let b = gemini_request(&json!({}), "a cat", &[], n);
+    fn gemini_request_never_sends_a_candidate_count() {
+        for n in [json!(null), json!(0), json!(1), json!(2), json!(4)] {
+            let b = gemini_request(&json!({ "n": n }), "a cat", &[], NB3);
             assert_eq!(
                 b,
                 json!({
@@ -1054,7 +1229,7 @@ mod tests {
             ("", None),
             ("max", None),
         ] {
-            let b = gemini_request(&json!({ "thinking_level": level }), "a cat", &[], 1);
+            let b = gemini_request(&json!({ "thinking_level": level }), "a cat", &[], NB3);
             assert_eq!(
                 b["generationConfig"].get("thinkingConfig").cloned(),
                 want.map(|w| json!({ "thinkingLevel": w })),
@@ -1062,27 +1237,21 @@ mod tests {
             );
         }
         // Reference images with no prompt send no empty text part.
-        let b = gemini_request(&json!({}), "  ", &[png_ref("AAAA")], 1);
-        assert_eq!(
-            b["contents"][0]["parts"],
-            json!([{"inlineData": {"mimeType": "image/png", "data": "AAAA"}}])
-        );
+        let b = gemini_request(&json!({}), "  ", &[png_part("AAAA")], NB3);
+        assert_eq!(b["contents"][0]["parts"], json!([png_part("AAAA")]));
     }
 
     #[test]
     fn gemini_upscale_request_sends_images_only() {
         let body = json!({
             "prompt": "ignored", "task": "upscale", "resolution": "4k",
-            "aspect_ratio": "16:9", "thinking_level": "high", "background": "auto"
+            "aspect_ratio": "16:9", "thinking_level": "high", "background": "auto", "n": 3
         });
-        let refs = [png_ref("AAAA"), url_ref("https://example.invalid/b.png")];
+        let file = json!({"fileData": {"mimeType": "image/png", "fileUri": "https://example.invalid/b.png"}});
         assert_eq!(
-            gemini_request(&body, "ignored", &refs, 3),
+            gemini_request(&body, "ignored", &[png_part("AAAA"), file.clone()], NB3),
             json!({
-                "contents": [{"role": "user", "parts": [
-                    {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
-                    {"fileData": {"fileUri": "https://example.invalid/b.png"}}
-                ]}],
+                "contents": [{"role": "user", "parts": [png_part("AAAA"), file]}],
                 "generationConfig": {
                     "responseModalities": ["IMAGE"],
                     "imageConfig": {"imageSize": "4K", "background": "AUTO", "task": "UPSCALE"}
