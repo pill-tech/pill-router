@@ -14,7 +14,10 @@ use futures::StreamExt;
 use pill_router_core::config::PollerConfig;
 use pill_router_core::quota::{BucketKey, BucketKind};
 use pill_router_core::routing::{LockKind, ModelPoolRouter};
-use pill_router_core::{AccountConfig, ManualClock, OAuthCredential, SubscriptionProvider};
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
+use pill_router_core::{
+    AccountConfig, ManualClock, OAuthCredential, SharedClock, SubscriptionProvider,
+};
 use pill_router_proxy::oauth::{
     RateLimitApplier, http_oauth_allowed, oauth_target, parse_unified_headers,
 };
@@ -23,6 +26,7 @@ use pill_router_proxy::{
     Usage,
 };
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn account(provider: SubscriptionProvider, enabled: bool) -> AccountConfig {
@@ -1008,21 +1012,26 @@ enum AcpReply {
     QuotaExhausted,
     Transient,
     ClientError,
+    Unsupported,
 }
 
 /// Harness backend that records which accounts it served and answers as told.
 #[derive(Clone)]
 struct AcpBackend {
-    reply: AcpReply,
+    reply: Arc<Mutex<AcpReply>>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl AcpBackend {
     fn new(reply: AcpReply) -> Self {
         Self {
-            reply,
+            reply: Arc::new(Mutex::new(reply)),
             calls: Arc::default(),
         }
+    }
+
+    fn set_reply(&self, reply: AcpReply) {
+        *self.reply.lock().unwrap() = reply;
     }
 
     fn calls(&self) -> Vec<String> {
@@ -1040,10 +1049,12 @@ impl SubscriptionBackend for AcpBackend {
     ) -> Result<CanonicalStream, ExecError> {
         assert_eq!(req.model, "claude-haiku-5-5");
         self.calls.lock().unwrap().push(account.id.clone());
-        match self.reply {
+        let reply = *self.reply.lock().unwrap();
+        match reply {
             AcpReply::QuotaExhausted => Err(ExecError::QuotaExhausted { reset_at: None }),
             AcpReply::Transient => Err(ExecError::Transient("harness overloaded".into())),
             AcpReply::ClientError => Err(ExecError::Client("unsupported shape".into())),
+            AcpReply::Unsupported => Err(ExecError::Unsupported("harness declined".into())),
             AcpReply::Text => {
                 let evs: Vec<Result<StreamEvent, ExecError>> = vec![
                     Ok(StreamEvent::MessageStart {
@@ -1077,6 +1088,17 @@ fn claude_oauth_harness(
     second_acp_account: bool,
     api_base: Option<&str>,
     backend: Option<AcpBackend>,
+) -> Harness {
+    claude_oauth_harness_at(anthropic_base, second_acp_account, api_base, backend, None)
+}
+
+/// [`claude_oauth_harness`] on `clock` (the system clock when `None`).
+fn claude_oauth_harness_at(
+    anthropic_base: &str,
+    second_acp_account: bool,
+    api_base: Option<&str>,
+    backend: Option<AcpBackend>,
+    clock: Option<SharedClock>,
 ) -> Harness {
     let mut toml = format!(
         r#"
@@ -1128,7 +1150,7 @@ fn claude_oauth_harness(
         &toml,
         HarnessOpts {
             backend: backend.map(|b| Arc::new(b) as Arc<dyn SubscriptionBackend>),
-            ..Default::default()
+            clock,
         },
     );
     h.db.upsert_account("cc", SubscriptionProvider::ClaudeCode, "", "active")
@@ -1190,8 +1212,10 @@ async fn terse_oauth_429_falls_back_to_acp_on_the_same_account_unlocked() {
         "{text}"
     );
 
-    // Each request tried HTTP OAuth once, then the harness on the same account.
-    assert_eq!(oauth_rec.count(), 3);
+    // The first request tried HTTP OAuth once, then the harness on the same
+    // account; the account then remembers the refusal for this model, so the
+    // next two go straight to the harness.
+    assert_eq!(oauth_rec.count(), 1);
     assert_eq!(backend.calls(), ["cc", "cc", "cc"]);
     // Healthy quota: the account is never locked.
     assert_eq!(lock_kind(&h, "acct:cc"), None);
@@ -1295,4 +1319,238 @@ async fn harness_client_error_on_fallback_keeps_failover_going() {
     assert_eq!(backend.calls(), ["cc"]);
     assert_eq!(api_rec.count(), 1);
     assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
+}
+
+// ------------------------------------- terse 429 fallback polish (N2, N3, N4)
+
+/// A mock Anthropic `/v1/messages` for HTTP OAuth: a terse 429 while the
+/// returned flag is false, a normal JSON reply once it is set.
+async fn anthropic_oauth_switch_mock() -> (String, Recorder, Arc<AtomicBool>) {
+    let rec = Recorder::default();
+    let ok = Arc::new(AtomicBool::new(false));
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let rec = rec.clone();
+            let ok = ok.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                let ok = ok.load(Ordering::SeqCst);
+                async move {
+                    rec.record(&h, &b);
+                    if !ok {
+                        return json_resp(429, terse_429_body());
+                    }
+                    json_resp(
+                        200,
+                        json!({
+                            "id": "msg_oauth",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-haiku-5-5",
+                            "content": [{"type": "text", "text": "via oauth"}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 3, "output_tokens": 2}
+                        }),
+                    )
+                }
+            }
+        }),
+    );
+    (spawn(app).await, rec, ok)
+}
+
+fn errors(h: &Harness) -> Vec<ErrorEvent> {
+    h.db.recent_errors(100).unwrap()
+}
+
+fn errors_of_kind(h: &Harness, kind: &str) -> usize {
+    errors(h).iter().filter(|e| e.kind == kind).count()
+}
+
+fn memo_active(h: &Harness) -> bool {
+    h.state
+        .terse_oauth_memo
+        .is_active("cc", "claude-haiku-5-5", h.router.now())
+}
+
+fn with_tools(mut req: serde_json::Value) -> serde_json::Value {
+    req["tools"] = json!([{
+        "name": "lookup",
+        "description": "Look something up.",
+        "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+    }]);
+    req
+}
+
+async fn reply_text(h: &Harness, req: serde_json::Value) -> String {
+    let (status, _, body) = h.post("/v1/messages", req).await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 200, "{text}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    v["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test]
+async fn terse_oauth_429_harness_unsupported_locks_and_fails_over() {
+    let (anthropic, oauth_rec) = anthropic_terse_429_mock(Vec::new()).await;
+    let (api, api_rec) = anthropic_api_mock().await;
+    let backend = AcpBackend::new(AcpReply::Unsupported);
+    let h = claude_oauth_harness(&anthropic, true, Some(&api), Some(backend.clone()));
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via api");
+    assert_eq!(oauth_rec.count(), 1);
+    // `cc` fell back to the harness, which declined; ACP-only `cc2` was
+    // declined directly.
+    assert_eq!(backend.calls(), ["cc", "cc2"]);
+    assert_eq!(api_rec.count(), 1);
+    // The fallback's decline is the original 429: a brief lock on `cc`. A
+    // direct harness decline still skips its account unlocked.
+    assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
+    assert_eq!(lock_kind(&h, "acct:cc2"), None);
+    assert!(!memo_active(&h));
+    // The 429 is recorded once, as a rejection, never as a fallback.
+    let cc: Vec<_> = errors(&h)
+        .into_iter()
+        .filter(|e| e.target.as_deref() == Some("acct:cc"))
+        .collect();
+    assert_eq!(cc.len(), 1, "{cc:?}");
+    assert_eq!(cc[0].kind, "transient", "{cc:?}");
+    assert_eq!(cc[0].status, Some(429), "{cc:?}");
+    assert_eq!(errors_of_kind(&h, "oauth_terse_429_fallback"), 0);
+}
+
+#[tokio::test]
+async fn harness_client_error_on_fallback_records_the_429_once() {
+    let (anthropic, _) = anthropic_terse_429_mock(Vec::new()).await;
+    let (api, _) = anthropic_api_mock().await;
+    let backend = AcpBackend::new(AcpReply::ClientError);
+    let h = claude_oauth_harness(&anthropic, false, Some(&api), Some(backend.clone()));
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via api");
+    let cc: Vec<_> = errors(&h)
+        .into_iter()
+        .filter(|e| e.target.as_deref() == Some("acct:cc"))
+        .collect();
+    assert_eq!(cc.len(), 1, "{cc:?}");
+    assert_eq!(cc[0].status, Some(429), "{cc:?}");
+    assert_eq!(errors_of_kind(&h, "oauth_terse_429_fallback"), 0);
+    assert!(!memo_active(&h));
+}
+
+#[tokio::test]
+async fn terse_oauth_429_fallback_records_a_visible_error_without_locking() {
+    let (anthropic, _) = anthropic_terse_429_mock(Vec::new()).await;
+    let backend = AcpBackend::new(AcpReply::Text);
+    let h = claude_oauth_harness(&anthropic, false, None, Some(backend.clone()));
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via acp cc");
+    assert_eq!(lock_kind(&h, "acct:cc"), None);
+    let errs = errors(&h);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    let e = &errs[0];
+    assert_eq!(e.kind, "oauth_terse_429_fallback");
+    assert_eq!(e.status, Some(429));
+    assert_eq!(e.target.as_deref(), Some("acct:cc"));
+    assert_eq!(e.model.as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(e.provenance, ErrorProvenance::Upstream);
+    assert!(memo_active(&h));
+}
+
+#[tokio::test]
+async fn terse_429_memo_sends_tool_less_requests_to_the_harness_until_it_expires() {
+    let t0 = Utc::now();
+    let clock = ManualClock::new(t0);
+    let (anthropic, oauth_rec, ok) = anthropic_oauth_switch_mock().await;
+    let backend = AcpBackend::new(AcpReply::Text);
+    let h = claude_oauth_harness_at(
+        &anthropic,
+        false,
+        None,
+        Some(backend.clone()),
+        Some(Arc::new(clock.clone())),
+    );
+
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via acp cc");
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (1, 1));
+    assert!(memo_active(&h));
+
+    // Within the 15 minutes: straight to the harness, streaming or not.
+    let (status, _, body) = h.post("/v1/messages", haiku_request(true)).await;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("via acp cc"));
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (1, 2));
+    clock.set(t0 + Duration::seconds(899));
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via acp cc");
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (1, 3));
+    // A bypass never extends the memory or records another fallback.
+    assert_eq!(errors_of_kind(&h, "oauth_terse_429_fallback"), 1);
+
+    // Past it: HTTP OAuth is tried again (still refused, so remembered again).
+    clock.set(t0 + Duration::seconds(901));
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via acp cc");
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (2, 4));
+    assert!(memo_active(&h));
+    assert_eq!(errors_of_kind(&h, "oauth_terse_429_fallback"), 2);
+
+    // Past it again with HTTP OAuth working: served there, memory cleared.
+    ok.store(true, Ordering::SeqCst);
+    clock.set(t0 + Duration::seconds(1802));
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via oauth");
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (3, 4));
+    assert!(h.state.terse_oauth_memo.is_empty());
+    assert_eq!(lock_kind(&h, "acct:cc"), None);
+}
+
+#[tokio::test]
+async fn tool_requests_skip_the_memo_and_an_http_oauth_success_clears_it() {
+    let (anthropic, oauth_rec, ok) = anthropic_oauth_switch_mock().await;
+    let backend = AcpBackend::new(AcpReply::Text);
+    let h = claude_oauth_harness(&anthropic, false, None, Some(backend.clone()));
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via acp cc");
+    assert!(memo_active(&h));
+
+    // A request with client tools always uses HTTP OAuth, memo or not.
+    ok.store(true, Ordering::SeqCst);
+    assert_eq!(
+        reply_text(&h, with_tools(haiku_request(false))).await,
+        "via oauth"
+    );
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (2, 1));
+    // Its success clears the memory: tool-less requests use HTTP OAuth again.
+    assert!(!memo_active(&h));
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via oauth");
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (3, 1));
+}
+
+#[tokio::test]
+async fn memoized_bypass_declined_by_the_harness_evicts_and_uses_http_oauth() {
+    for decline in [AcpReply::Unsupported, AcpReply::ClientError] {
+        // HTTP OAuth works again: it serves the request.
+        let (anthropic, oauth_rec, ok) = anthropic_oauth_switch_mock().await;
+        let backend = AcpBackend::new(AcpReply::Text);
+        let h = claude_oauth_harness(&anthropic, false, None, Some(backend.clone()));
+        assert_eq!(reply_text(&h, haiku_request(false)).await, "via acp cc");
+        assert!(memo_active(&h));
+        backend.set_reply(decline);
+        ok.store(true, Ordering::SeqCst);
+        assert_eq!(reply_text(&h, haiku_request(false)).await, "via oauth");
+        assert_eq!((oauth_rec.count(), backend.calls().len()), (2, 2));
+        assert!(!memo_active(&h));
+        assert_eq!(lock_kind(&h, "acct:cc"), None);
+
+        // HTTP OAuth still refused: the original 429 locks the account briefly
+        // and failover moves on, without asking the harness a second time.
+        let (anthropic, oauth_rec, _) = anthropic_oauth_switch_mock().await;
+        let (api, api_rec) = anthropic_api_mock().await;
+        let backend = AcpBackend::new(AcpReply::Text);
+        let h = claude_oauth_harness(&anthropic, false, Some(&api), Some(backend.clone()));
+        assert_eq!(reply_text(&h, haiku_request(false)).await, "via acp cc");
+        backend.set_reply(decline);
+        assert_eq!(reply_text(&h, haiku_request(false)).await, "via api");
+        assert_eq!((oauth_rec.count(), backend.calls().len()), (2, 2));
+        assert_eq!(api_rec.count(), 1);
+        assert!(!memo_active(&h));
+        assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
+    }
 }

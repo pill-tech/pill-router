@@ -1088,14 +1088,24 @@ struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
+    /// The request in neutral form, parsed once and borrowed.
+    fn canonical_ref(&mut self) -> Result<&CanonicalRequest, &str> {
+        let ctx = self.ctx;
+        let (client, body) = (ctx.endpoint.client_dialect(), &ctx.body);
+        self.canonical
+            .get_or_insert_with(|| dialect::parse_request(client, body))
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    /// Whether the request parses to the neutral form (parsed once, never cloned).
+    fn has_valid_canonical(&mut self) -> bool {
+        self.canonical_ref().is_ok()
+    }
+
+    /// An owned copy of the neutral form, for callers that change it.
     fn canonical(&mut self) -> Result<CanonicalRequest, String> {
-        if self.canonical.is_none() {
-            self.canonical = Some(dialect::parse_request(
-                self.ctx.endpoint.client_dialect(),
-                &self.ctx.body,
-            ));
-        }
-        self.canonical.clone().expect("set above")
+        self.canonical_ref().cloned().map_err(str::to_string)
     }
 
     fn client(&self) -> ApiDialect {
@@ -1722,11 +1732,44 @@ impl<'a> Engine<'a> {
     /// harness backend cannot run, so it never falls back there.
     async fn attempt_oauth(&mut self, acct: &'a AccountConfig, client_tools: bool) -> Outcome {
         let key = account_key(&acct.id);
+        let compact = self.ctx.endpoint == Endpoint::Compact;
+        // Only a request the harness can serve may take any terse-429 path
+        // (the body must also parse to the neutral form, checked last).
+        let harness_ok = acct.provider == SubscriptionProvider::ClaudeCode
+            && !client_tools
+            && !compact
+            && self.state.backend.is_some();
+        // Anthropic just refused this account's raw HTTP transport for this
+        // model while its harness served it: skip the doomed HTTP round trip.
+        // The harness declining sends the request down the normal path.
+        let mut harness_declined = false;
+        if harness_ok
+            && self.state.terse_oauth_memo.is_active(
+                &acct.id,
+                &self.plan.model,
+                self.state.router.now(),
+            )
+            && self.has_valid_canonical()
+        {
+            tracing::debug!(
+                account = %acct.id,
+                model = %self.plan.model,
+                "recent terse 429 on Anthropic HTTP OAuth; using the ACP harness backend directly"
+            );
+            match self.run_backend(acct).await {
+                Ok(Outcome::Client(_)) | Err(_) => {
+                    self.state
+                        .terse_oauth_memo
+                        .evict(&acct.id, &self.plan.model);
+                    harness_declined = true;
+                }
+                Ok(o) => return o,
+            }
+        }
         let mut cred = match self.oauth_credential(acct).await {
             Ok(c) => c,
             Err(o) => return o,
         };
-        let compact = self.ctx.endpoint == Endpoint::Compact;
         let build = |cred: &OAuthCredential| {
             oauth_target(
                 acct,
@@ -1853,7 +1896,15 @@ impl<'a> Engine<'a> {
                 )
                 .await
             {
-                Ok(o) => o,
+                Ok(o) => {
+                    // HTTP OAuth works again for this model: drop any bypass.
+                    if matches!(o, Outcome::Done(_)) {
+                        self.state
+                            .terse_oauth_memo
+                            .evict(&acct.id, &self.plan.model);
+                    }
+                    o
+                }
                 Err((ErrorKind::Invalid, status, _, text)) => {
                     Outcome::Client(self.invalid_request(status, &text, ot.dialect))
                 }
@@ -1891,24 +1942,45 @@ impl<'a> Engine<'a> {
                     // Anthropic's terse OAuth 429 refuses the raw HTTP transport, not
                     // the account: its quota is healthy, so the same account serves
                     // the request through its harness, unlocked. A passthrough body
-                    // that does not parse to the neutral form cannot reach the harness.
+                    // that does not parse to the neutral form cannot reach the harness,
+                    // nor is it retried there when the harness just declined it.
                     if status == Some(StatusCode::TOO_MANY_REQUESTS)
-                        && !client_tools
-                        && !compact
-                        && self.state.backend.is_some()
+                        && harness_ok
+                        && !harness_declined
                         && is_anthropic_terse_oauth_429(acct.provider, &headers, &text)
-                        && self.canonical().is_ok()
+                        && self.has_valid_canonical()
                     {
                         tracing::warn!(
                             account = %acct.id,
                             model = %self.plan.model,
                             "Anthropic HTTP OAuth returned terse 429; falling back to ACP harness backend"
                         );
-                        match self.attempt_backend(acct).await {
-                            // The harness refusing the request's shape must not end
-                            // failover: treat it as the original 429 below.
-                            Outcome::Client(_) => {}
-                            o => return o,
+                        match self.run_backend(acct).await {
+                            // The harness refusing the request's shape or declining
+                            // it must not end failover or skip the account unlocked:
+                            // treat it as the original 429 below, which records it.
+                            Ok(Outcome::Client(_)) | Err(_) => {}
+                            Ok(o) => {
+                                // The harness took over: no lock, but the refusal
+                                // stays visible.
+                                record_error(
+                                    self.state,
+                                    ErrorProvenance::Upstream,
+                                    &self.plan.model,
+                                    Some(&target.key),
+                                    Some(429),
+                                    "oauth_terse_429_fallback",
+                                    "Anthropic refused HTTP OAuth with a terse 429; served through the ACP harness",
+                                );
+                                if matches!(o, Outcome::Done(_)) {
+                                    self.state.terse_oauth_memo.record(
+                                        &acct.id,
+                                        &self.plan.model,
+                                        self.state.router.now(),
+                                    );
+                                }
+                                return o;
+                            }
                         }
                     }
                     let retry = retry_hint(&headers, &text);
@@ -1920,6 +1992,15 @@ impl<'a> Engine<'a> {
     }
 
     async fn attempt_backend(&mut self, acct: &'a AccountConfig) -> Outcome {
+        // A harness declining the request is not the target's fault: skip it
+        // without a lock.
+        self.run_backend(acct).await.unwrap_or_else(Outcome::Next)
+    }
+
+    /// [`Self::attempt_backend`], with the harness declining the request
+    /// (`ExecError::Unsupported`) kept apart as `Err` so the terse-429
+    /// fallback can treat it as the original 429.
+    async fn run_backend(&mut self, acct: &'a AccountConfig) -> Result<Outcome, String> {
         let key = account_key(&acct.id);
         let Some(backend) = self.state.backend.clone() else {
             record_error(
@@ -1931,20 +2012,22 @@ impl<'a> Engine<'a> {
                 "no_backend",
                 "no subscription backend is configured for HTTP clients",
             );
-            return Outcome::Next("no subscription backend configured".into());
+            return Ok(Outcome::Next("no subscription backend configured".into()));
         };
         if self.ctx.endpoint == Endpoint::Compact {
-            return Outcome::Next("compaction is not supported through the harness backend".into());
+            return Ok(Outcome::Next(
+                "compaction is not supported through the harness backend".into(),
+            ));
         }
         let mut req = match self.canonical() {
             Ok(c) => c,
             Err(e) => {
-                return Outcome::Client(error_response(
+                return Ok(Outcome::Client(error_response(
                     self.client(),
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     &e,
-                ));
+                )));
             }
         };
         req.model = self.plan.model.clone();
@@ -1995,11 +2078,11 @@ impl<'a> Engine<'a> {
                 Err(_) => {
                     let msg = "timed out starting the harness session";
                     self.reject(&target, sent_at, ErrorKind::Transient, None, None, msg);
-                    return Outcome::Next(msg.into());
+                    return Ok(Outcome::Next(msg.into()));
                 }
             };
         let mut source = Source::Events(stream);
-        match peek(&mut source, true, started, deadline).await {
+        Ok(match peek(&mut source, true, started, deadline).await {
             Peek::Committed { buffered, ttft_ms } => Outcome::Done(
                 self.commit(
                     &target,
@@ -2022,11 +2105,17 @@ impl<'a> Engine<'a> {
                 Outcome::Next(message)
             }
             Peek::Empty { .. } => self.empty_completion(&target, "empty completion from harness"),
-        }
+        })
     }
 
-    fn backend_error(&self, target: &Target<'_>, sent_at: DateTime<Utc>, e: ExecError) -> Outcome {
-        match &e {
+    /// `Err` when the harness declines the request (`ExecError::Unsupported`).
+    fn backend_error(
+        &self,
+        target: &Target<'_>,
+        sent_at: DateTime<Utc>,
+        e: ExecError,
+    ) -> Result<Outcome, String> {
+        Ok(match &e {
             ExecError::QuotaExhausted { reset_at } => {
                 record_error(
                     self.state,
@@ -2059,8 +2148,7 @@ impl<'a> Engine<'a> {
                 );
                 Outcome::Next(e.to_string())
             }
-            // Not the target's fault: skip it without a lock.
-            ExecError::Unsupported(m) => Outcome::Next(m.clone()),
+            ExecError::Unsupported(m) => return Err(m.clone()),
             ExecError::Client(m) => Outcome::Client(error_response(
                 self.client(),
                 StatusCode::BAD_REQUEST,
@@ -2071,7 +2159,7 @@ impl<'a> Engine<'a> {
                 self.reject(target, sent_at, e.kind(), None, None, &e.to_string());
                 Outcome::Next(e.to_string())
             }
-        }
+        })
     }
 }
 
@@ -2265,8 +2353,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip
     // them (no lock) and answer 400 only when nothing else could serve them.
-    let client_tools =
-        ctx.body.get("tools").is_some() && engine.canonical().is_ok_and(|c| !c.tools.is_empty());
+    let client_tools = ctx.body.get("tools").is_some()
+        && engine.canonical_ref().is_ok_and(|c| !c.tools.is_empty());
     let (mut considered, mut tool_skips) = (0usize, 0usize);
     let sticky = sticky_lead(&plan).map(str::to_string);
     // Time this request may spend waiting on its sticky account's short locks.

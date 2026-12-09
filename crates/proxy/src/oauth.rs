@@ -245,10 +245,29 @@ pub fn parse_unified_headers(h: &HeaderMap) -> UnifiedRateLimit {
     }
 }
 
+/// Whether the unified headers report any limit as reached: the overall or a
+/// per-window (`5h`, `7d`) status of `rejected` (case aside), or a window at
+/// finite utilization of 100% or more. Unlike [`UnifiedRateLimit::rejected`],
+/// which decides lock scope, this only says the quota is not healthy.
+fn unified_any_window_rejected_or_full(h: &HeaderMap) -> bool {
+    let p = "anthropic-ratelimit-unified";
+    let rejected = |name: &str| header(h, name).is_some_and(|v| v.eq_ignore_ascii_case("rejected"));
+    if rejected(&format!("{p}-status")) {
+        return true;
+    }
+    ["5h", "7d"].into_iter().any(|w| {
+        rejected(&format!("{p}-{w}-status"))
+            || header(h, &format!("{p}-{w}-utilization"))
+                .and_then(|v| v.parse::<f64>().ok())
+                .is_some_and(|u| u.is_finite() && u >= 1.0)
+    })
+}
+
 /// Whether a Claude Code HTTP OAuth `429` is Anthropic's terse transport
 /// refusal (`rate_limit_error` with message `Error`) rather than a real limit.
 ///
-/// Such a reply carries no `unified-status: rejected` header and the account's
+/// Such a reply reports no reached limit in its unified headers (no overall
+/// or per-window `rejected` status, no window at 100%) and the account's
 /// quota is healthy, so the same account can still serve the request through
 /// its ACP harness. A genuine exhaustion or a descriptive rate-limit message
 /// is never a match.
@@ -257,7 +276,8 @@ pub fn is_anthropic_terse_oauth_429(
     headers: &HeaderMap,
     body: &str,
 ) -> bool {
-    if provider != SubscriptionProvider::ClaudeCode || parse_unified_headers(headers).rejected() {
+    if provider != SubscriptionProvider::ClaudeCode || unified_any_window_rejected_or_full(headers)
+    {
         return false;
     }
     if crate::canonical::classify_error_text("", body)
@@ -596,6 +616,72 @@ mod tests {
             &h,
             TERSE
         ));
+    }
+
+    fn unified(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn terse_429_never_matches_a_rejected_status_in_any_case_or_window() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        for name in [
+            "anthropic-ratelimit-unified-status",
+            "anthropic-ratelimit-unified-5h-status",
+            "anthropic-ratelimit-unified-7d-status",
+        ] {
+            for v in ["rejected", "REJECTED", " Rejected "] {
+                let h = unified(&[("anthropic-ratelimit-unified-status", "allowed"), (name, v)]);
+                assert!(
+                    !is_anthropic_terse_oauth_429(cc, &h, TERSE),
+                    "{name}: {v:?}"
+                );
+            }
+        }
+        // Allowed windows keep the match.
+        let h = unified(&[
+            ("anthropic-ratelimit-unified-status", "allowed_warning"),
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed_warning"),
+        ]);
+        assert!(is_anthropic_terse_oauth_429(cc, &h, TERSE));
+    }
+
+    #[test]
+    fn terse_429_never_matches_a_full_window() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        for (w, u) in [("5h", "1.0"), ("5h", "1"), ("7d", "1.05"), ("7d", " 2.5 ")] {
+            let name = format!("anthropic-ratelimit-unified-{w}-utilization");
+            let mut h = unified(&[("anthropic-ratelimit-unified-status", "allowed")]);
+            h.insert(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                u.parse().unwrap(),
+            );
+            assert!(!is_anthropic_terse_oauth_429(cc, &h, TERSE), "{w}={u}");
+        }
+        for u in ["0.95", "0.999", "NaN", "inf", "not-a-number"] {
+            let h = unified(&[
+                ("anthropic-ratelimit-unified-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", u),
+                ("anthropic-ratelimit-unified-7d-utilization", "0.5"),
+            ]);
+            assert!(is_anthropic_terse_oauth_429(cc, &h, TERSE), "{u}");
+        }
+    }
+
+    #[test]
+    fn rejected_lock_semantics_stay_overall_status_only() {
+        // Per-window statuses never widen `rejected()`, which decides lock scope.
+        let h = unified(&[
+            ("anthropic-ratelimit-unified-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-utilization", "1.0"),
+        ]);
+        assert!(!parse_unified_headers(&h).rejected());
     }
 
     #[test]
