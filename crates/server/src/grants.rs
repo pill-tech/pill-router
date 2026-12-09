@@ -293,9 +293,9 @@ fn model_not_allowed(message: &str) -> Response {
 }
 
 /// Model admission shared by both routes: a model-restricted API key must
-/// name a model it allows that an Antigravity tier serves (a leased token is
-/// good for any Antigravity model, so a key without an Antigravity model
-/// must never obtain one).
+/// name a model it allows that resolves to an Antigravity chat route (a
+/// leased token is good for any Antigravity model, so a key without an
+/// Antigravity chat model must never obtain one).
 fn admit_caller(
     cfg: &RouterConfig,
     caller: &CallerIdentity,
@@ -315,6 +315,11 @@ fn admit_caller(
         )));
     }
     if antigravity_route(cfg, Some(m)).is_none() {
+        if cfg.route(m).is_some_and(|r| r.image_generation) {
+            return Err(model_not_allowed(&format!(
+                "model `{m}` is an image model; Antigravity grants are for chat models"
+            )));
+        }
         return Err(model_not_allowed(&format!(
             "model `{m}` is not served by Antigravity accounts"
         )));
@@ -392,11 +397,12 @@ fn antigravity_models(cfg: &RouterConfig) -> Vec<&str> {
 /// account no route names gets every Antigravity route model.
 fn served_models<'a>(cfg: &'a RouterConfig, account_id: &str) -> Vec<&'a str> {
     let serves = |r: &pill_router_core::routing::ModelRoute| {
-        r.tiers.iter().any(|t| {
-            matches!(&t.target, TierTarget::SubscriptionPool { provider, accounts, .. }
+        !r.image_generation
+            && r.tiers.iter().any(|t| {
+                matches!(&t.target, TierTarget::SubscriptionPool { provider, accounts, .. }
                 if *provider == AG
                     && (accounts.is_empty() || accounts.iter().any(|a| a == account_id)))
-        })
+            })
     };
     let own: Vec<&str> = cfg
         .models

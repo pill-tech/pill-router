@@ -948,7 +948,7 @@ async fn image_only_keys_get_no_grant() {
         })
         .unwrap();
     api_keys_on(&h);
-    let image_key = api_key(&h, "image", &[IMAGE_MODEL], None);
+    let image_variant = format!("{IMAGE_MODEL}-high");
     let open_key = api_key(&h, "open", &[], None);
 
     // A real lease, so feedback is refused for the model, not the token.
@@ -956,20 +956,39 @@ async fn image_only_keys_get_no_grant() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let token = r.body["access_token"].as_str().unwrap().to_string();
 
-    for body in [json!({"model": IMAGE_MODEL}), json!({})] {
-        let r = post_as(&h, GRANT, body.clone(), &image_key).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
-        assert_eq!(r.body["error"]["type"], "model_not_allowed", "{body}");
-        assert!(!r.text.contains("access-ag-a"), "{}", r.text);
-    }
-    for body in [
-        json!({"account_id": "ag-a", "outcome": "ok", "model": IMAGE_MODEL}),
-        json!({"account_id": "ag-a", "outcome": "rate_limited", "model": IMAGE_MODEL, "access_token": token}),
+    // The image route by name, and an effort-variant name that would
+    // otherwise resolve to it.
+    for (name, says) in [
+        (IMAGE_MODEL, "is an image model"),
+        (
+            image_variant.as_str(),
+            "is not served by Antigravity accounts",
+        ),
     ] {
-        let r = post_as(&h, FEEDBACK, body.clone(), &image_key).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
-        assert_eq!(r.body["error"]["type"], "model_not_allowed", "{body}");
+        let key = api_key(&h, name, &[name], None);
+        for body in [json!({"model": name}), json!({})] {
+            let r = post_as(&h, GRANT, body.clone(), &key).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
+            assert_eq!(r.body["error"]["type"], "model_not_allowed", "{body}");
+            assert!(!r.text.contains("access-ag-a"), "{}", r.text);
+        }
+        let r = post_as(&h, GRANT, json!({"model": name}), &key).await;
+        assert!(r.text.contains(says), "{name}: {}", r.text);
+        for body in [
+            json!({"account_id": "ag-a", "outcome": "ok", "model": name}),
+            json!({"account_id": "ag-a", "outcome": "rate_limited", "model": name, "access_token": token}),
+        ] {
+            let r = post_as(&h, FEEDBACK, body.clone(), &key).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
+            assert_eq!(r.body["error"]["type"], "model_not_allowed", "{body}");
+        }
     }
+    // Control: an effort variant of the chat route is still admitted, so the
+    // refusals above come from the image rule.
+    let chat_variant = MODEL.replace("-high", "-xhigh");
+    let key = api_key(&h, "chat-variant", &[&chat_variant], None);
+    let r = post_as(&h, GRANT, json!({"model": chat_variant}), &key).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     // The refused feedback locked nothing.
     assert!(
         h.s.pool
