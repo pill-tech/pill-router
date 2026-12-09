@@ -230,7 +230,8 @@ const GEMINI_INPUT_MIMES: [&str; 6] = [
 ///   a `mimeType`;
 /// - `ThinkingConfig` with anything but a known `thinkingLevel`;
 /// - `ImageConfig` fields and enum values Gemini lacks, with sizes per model
-///   (Nano Banana 3: no 512; others: no 8K);
+///   (Nano Banana 3: no 512; Nano Banana 2.1 and Gemini 3 Pro Image: neither
+///   512 nor 8K; others: no 8K);
 /// - an `UPSCALE` with text, an `aspectRatio`, no input image, or a small size.
 fn gemini_rejects(path: &str, body: &Value) -> Option<String> {
     let generation = &body["generationConfig"];
@@ -289,6 +290,7 @@ fn gemini_rejects(path: &str, body: &Value) -> Option<String> {
     };
     let upscale = cfg.get("task").and_then(Value::as_str) == Some("UPSCALE");
     let nb3 = path.contains("nano-banana-3");
+    let pro = path.contains("nano-banana-2.1") || path.contains("gemini-3-pro-image");
     for (k, v) in cfg {
         let allowed: &[&str] = match k.as_str() {
             "aspectRatio" if upscale => {
@@ -300,6 +302,7 @@ fn gemini_rejects(path: &str, body: &Value) -> Option<String> {
             ],
             "imageSize" if upscale => &["2K", "4K", "8K"],
             "imageSize" if nb3 => &["1K", "2K", "4K", "8K"],
+            "imageSize" if pro => &["1K", "2K", "4K"],
             "imageSize" => &["512", "1K", "2K", "4K"],
             "background" => &["AUTO", "TRANSPARENT", "OPAQUE"],
             "task" => &["UPSCALE", "SVG_LAYERING"],
@@ -476,17 +479,25 @@ async fn strict_gemini_mock_refuses_unknown_image_config() {
             .unwrap();
         assert_eq!(r.status().is_success(), ok, "{body}");
     }
-    // Other image models have 512 but no 8K.
-    for (size, ok) in [("512", true), ("4K", true), ("8K", false)] {
+    // Other image models have 512 but no 8K; Nano Banana 2.1 and Gemini 3
+    // Pro Image neither.
+    for (model, size, ok) in [
+        ("gemini-3.1-flash-image-preview", "512", true),
+        ("gemini-3.1-flash-image-preview", "4K", true),
+        ("gemini-3.1-flash-image-preview", "8K", false),
+        ("gemini-nano-banana-2.1", "4K", true),
+        ("gemini-nano-banana-2.1", "512", false),
+        ("gemini-nano-banana-2.1", "8K", false),
+        ("gemini-3-pro-image-preview", "1K", true),
+        ("gemini-3-pro-image-preview", "8K", false),
+    ] {
         let r = http
-            .post(format!(
-                "{base}/v1beta/models/gemini-3.1-flash-image-preview:generateContent"
-            ))
+            .post(format!("{base}/v1beta/models/{model}:generateContent"))
             .json(&json!({"generationConfig": {"imageConfig": {"imageSize": size}}}))
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status().is_success(), ok, "{size}");
+        assert_eq!(r.status().is_success(), ok, "{model} {size}");
     }
 }
 
@@ -1532,7 +1543,9 @@ async fn gemini_tasks_never_fall_back_to_other_providers() {
             let (s, _, body) = h.post("/v1/images/generations", req.clone()).await;
             let text = String::from_utf8_lossy(&body);
             assert_eq!(s, 503, "{status} {req}: {text}");
-            assert!(text.contains("cannot run task"), "{status} {req}: {text}");
+            // The caller sees Gemini's own error, not the later skip.
+            assert!(text.contains("try again later"), "{status} {req}: {text}");
+            assert!(!text.contains("cannot run task"), "{status} {req}: {text}");
             assert_eq!((gem.count(), or.count()), (1, 0), "{status} {req}");
         }
     }
@@ -1721,4 +1734,63 @@ async fn subscription_upscale_returns_one_image_per_reference() {
             text: "Image options: resolution=4K, task=upscale".into()
         }
     );
+}
+
+#[tokio::test]
+async fn upscale_with_n_above_one_still_runs_on_gemini() {
+    // An upscale yields one image per reference whatever `n` says, so `n`
+    // never sends it away from Gemini (the only provider that runs it).
+    let (h, rec) = gemini_case(gemini_default_reply()).await;
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "task": "upscale", "n": 2, "input_references": [
+                {"url": "https://example.invalid/a.png"},
+                {"url": "data:image/png;base64,iVBO\nRw0K"}
+            ]}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(rec.count(), 1);
+    let sent = rec.last_body();
+    assert!(
+        sent["generationConfig"].get("candidateCount").is_none(),
+        "{sent}"
+    );
+    assert_eq!(
+        sent["contents"][0]["parts"],
+        json!([
+            {"fileData": {"mimeType": "image/png", "fileUri": "https://example.invalid/a.png"}},
+            {"inlineData": {"mimeType": "image/png", "data": "iVBORw0K"}}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn skip_reasons_never_hide_an_upstream_error() {
+    let refs = json!([{"url": "https://example.invalid/raw"}]);
+    let (h, gem, or) = two_tier_case(Some(429), json!({"data": [{"b64_json": "QQ=="}]})).await;
+    // Gemini is rate limited, then OpenRouter is skipped (it cannot run the
+    // task): the caller sees the rate limit, not the skip.
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "task": "svg_layering", "prompt": "a logo"}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(s, 503, "{text}");
+    assert!(text.contains("try again later"), "{text}");
+    assert_eq!((gem.count(), or.count()), (1, 0));
+    // With nothing but skips, the last skip reason is reported.
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "task": "upscale", "input_references": refs}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(s, 503, "{text}");
+    assert!(text.contains("cannot run task UPSCALE"), "{text}");
+    assert_eq!((gem.count(), or.count()), (1, 0));
 }
