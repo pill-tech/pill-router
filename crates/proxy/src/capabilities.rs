@@ -16,7 +16,8 @@ use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, ModelFamily, RouterConfig, SubscriptionProvider,
 };
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::report::route_test_summary;
 use crate::state::ProxyState;
@@ -67,18 +68,27 @@ fn restricted(caller: Option<&CallerIdentity>) -> bool {
     caller.is_some_and(|c| !c.allowed_models.is_empty())
 }
 
-/// The name and aliases of `m` this caller may use, or `None` when it may
-/// use none of them. Every returned name passes `caller.allows`.
-fn visible_names(m: &ModelRoute, caller: Option<&CallerIdentity>) -> Option<(String, Vec<String>)> {
-    let Some(c) = caller.filter(|c| !c.allowed_models.is_empty()) else {
-        return Some((m.model.clone(), m.aliases.clone()));
-    };
-    let mut allowed = m.aliases.iter().filter(|a| c.allows(a)).cloned();
-    if c.allows(&m.model) {
-        return Some((m.model.clone(), allowed.collect()));
+/// The name and aliases of `m` this caller may use, canonical name first, or
+/// `None` when it may use none of them. Every returned name passes
+/// `caller.allows` and resolves to `m` (an alias that collides with another
+/// route's name or alias reaches that route instead, so it is left out).
+fn visible_names(
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+    caller: Option<&CallerIdentity>,
+) -> Option<(String, Vec<String>)> {
+    let mut names: Vec<String> = Vec::new();
+    for name in std::iter::once(&m.model).chain(&m.aliases) {
+        if caller.is_none_or(|c| c.allows(name))
+            && cfg.route(name).is_some_and(|r| r.model == m.model)
+            && !names.contains(name)
+        {
+            names.push(name.clone());
+        }
     }
-    let id = allowed.next()?;
-    Some((id, allowed.collect()))
+    let mut names = names.into_iter();
+    let id = names.next()?;
+    Some((id, names.collect()))
 }
 
 /// Enabled, not signed out, not disabled, not waiting on validation. A rate
@@ -104,6 +114,32 @@ fn account_usable(state: &ProxyState, a: &AccountConfig) -> bool {
         .is_some_and(|q| q.needs_signin || q.validation_required)
 }
 
+/// Per-request memo of [`account_usable`]: each account's stored row and
+/// quota flags are read at most once per request.
+struct UsableAccounts<'s> {
+    state: &'s ProxyState,
+    seen: RefCell<HashMap<String, bool>>,
+}
+
+impl<'s> UsableAccounts<'s> {
+    fn new(state: &'s ProxyState) -> Self {
+        Self {
+            state,
+            seen: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn check(&self, a: &AccountConfig) -> bool {
+        let cached = self.seen.borrow().get(&a.id).copied();
+        if let Some(v) = cached {
+            return v;
+        }
+        let v = account_usable(self.state, a);
+        self.seen.borrow_mut().insert(a.id.clone(), v);
+        v
+    }
+}
+
 /// Accounts a subscription tier draws from (empty list: every account of
 /// the provider).
 fn tier_accounts<'a>(
@@ -127,7 +163,7 @@ fn tier_accounts<'a>(
 
 /// Usable accounts of `provider` across the route's tiers, matching `pred`.
 fn usable_tier_accounts<'a>(
-    state: &ProxyState,
+    usable: &UsableAccounts<'_>,
     cfg: &'a RouterConfig,
     m: &'a ModelRoute,
     provider: SubscriptionProvider,
@@ -145,7 +181,7 @@ fn usable_tier_accounts<'a>(
                 continue;
             }
             for a in tier_accounts(cfg, provider, accounts) {
-                if pred(a) && account_usable(state, a) && !out.iter().any(|o| o.id == a.id) {
+                if pred(a) && usable.check(a) && !out.iter().any(|o| o.id == a.id) {
                     out.push(a);
                 }
             }
@@ -177,10 +213,13 @@ struct RouteFacts {
     has_claude_http_oauth: bool,
     has_codex_http_oauth: bool,
     has_antigravity_grant: bool,
+    /// Usable Antigravity accounts a grant for this route draws from (empty
+    /// unless `has_antigravity_grant`).
+    antigravity_accounts: Vec<String>,
 }
 
 fn route_facts(
-    state: &ProxyState,
+    usable: &UsableAccounts<'_>,
     cfg: &RouterConfig,
     m: &ModelRoute,
     sub_refused: bool,
@@ -188,7 +227,15 @@ fn route_facts(
     let dialects = api_dialects(cfg, m);
     let oauth = |provider| {
         !sub_refused
-            && !usable_tier_accounts(state, cfg, m, provider, |a| a.http_oauth_enabled).is_empty()
+            && !usable_tier_accounts(usable, cfg, m, provider, |a| a.http_oauth_enabled).is_empty()
+    };
+    let antigravity_accounts: Vec<String> = if m.image_generation || sub_refused {
+        Vec::new()
+    } else {
+        usable_tier_accounts(usable, cfg, m, SubscriptionProvider::Antigravity, |_| true)
+            .into_iter()
+            .map(|a| a.id.clone())
+            .collect()
     };
     RouteFacts {
         has_api_tier: !dialects.is_empty(),
@@ -196,10 +243,8 @@ fn route_facts(
         has_responses_api: dialects.contains(&ApiDialect::OpenaiResponses),
         has_claude_http_oauth: oauth(SubscriptionProvider::ClaudeCode),
         has_codex_http_oauth: oauth(SubscriptionProvider::Codex),
-        has_antigravity_grant: !m.image_generation
-            && !sub_refused
-            && !usable_tier_accounts(state, cfg, m, SubscriptionProvider::Antigravity, |_| true)
-                .is_empty(),
+        has_antigravity_grant: !antigravity_accounts.is_empty(),
+        antigravity_accounts,
     }
 }
 
@@ -255,22 +300,19 @@ fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'s
 pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capabilities {
     let cfg = state.config.current();
     let sub_refused = state.subscription_refusal().is_some();
+    let usable = UsableAccounts::new(state);
 
     let mut models = Vec::new();
     let mut ag_models = Vec::new();
     let mut ag_scoped: BTreeSet<String> = BTreeSet::new();
     for m in &cfg.models {
-        let Some((id, aliases)) = visible_names(m, caller) else {
+        let Some((id, aliases)) = visible_names(&cfg, m, caller) else {
             continue;
         };
-        let facts = route_facts(state, &cfg, m, sub_refused);
+        let facts = route_facts(&usable, &cfg, m, sub_refused);
         if facts.has_antigravity_grant {
             ag_models.push(id.clone());
-            for a in
-                usable_tier_accounts(state, &cfg, m, SubscriptionProvider::Antigravity, |_| true)
-            {
-                ag_scoped.insert(a.id.clone());
-            }
+            ag_scoped.extend(facts.antigravity_accounts.iter().cloned());
         }
         let report = route_test_summary(state, &cfg, &m.model);
         let plan_has_sub = report.plan.as_ref().is_some_and(|p| {
@@ -303,7 +345,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             cfg.accounts
                 .iter()
                 .filter(|a| a.provider == SubscriptionProvider::Antigravity)
-                .filter(|a| account_usable(state, a))
+                .filter(|a| usable.check(a))
                 .count()
         };
         GrantBroker {
@@ -667,5 +709,125 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
         assert_eq!(m.recommended_harnesses, vec!["opencode", "pi", "muse"]);
         // Nothing was recorded.
         assert!(s.db.recent_errors(100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn colliding_aliases_only_name_the_route_they_reach() {
+        // `shared` is an alias of both routes (the first wins), and `alpha`
+        // is also an alias of `beta-model` (the canonical name wins).
+        let s = state(
+            r#"
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+
+[[models]]
+model = "alpha"
+aliases = ["shared", "alpha-latest"]
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "beta-model"
+aliases = ["shared", "alpha", "beta-latest"]
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+"#,
+        );
+        let c = capabilities(&s, None);
+        assert_eq!(model(&c, "alpha").aliases, vec!["shared", "alpha-latest"]);
+        assert_eq!(model(&c, "beta-model").aliases, vec!["beta-latest"]);
+
+        // A key allowed only the colliding names sees each route once, under
+        // a name that reaches it.
+        for allowed in [
+            &["shared"][..],
+            &["alpha"][..],
+            &["shared", "alpha"][..],
+            &["shared", "alpha", "beta-latest"][..],
+        ] {
+            let c = capabilities(&s, Some(&caller(allowed)));
+            let ids: Vec<_> = c.models.iter().map(|m| m.id.as_str()).collect();
+            let mut unique = ids.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(ids.len(), unique.len(), "{allowed:?}: {ids:?}");
+            for m in &c.models {
+                let reached = s.config.current().route(&m.id).unwrap().model.clone();
+                for alias in &m.aliases {
+                    assert_eq!(
+                        s.config.current().route(alias).unwrap().model,
+                        reached,
+                        "{allowed:?}: {alias}"
+                    );
+                }
+            }
+        }
+        let c = capabilities(&s, Some(&caller(&["shared", "alpha"])));
+        assert_eq!(c.models.len(), 1);
+        assert_eq!(c.models[0].id, "alpha");
+        assert_eq!(c.models[0].aliases, vec!["shared"]);
+        let c = capabilities(&s, Some(&caller(&["shared", "alpha", "beta-latest"])));
+        let ids: Vec<_> = c.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "beta-latest"]);
+    }
+
+    #[test]
+    fn api_dialects_set_wires_for_other_families() {
+        let s = state(
+            r#"
+[[api_providers]]
+id = "anth"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "resp"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+
+[[models]]
+model = "llama-4-anthropic"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["anth"] }
+
+[[models]]
+model = "llama-4-responses"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["resp"] }
+"#,
+        );
+        let c = capabilities(&s, None);
+        let m = model(&c, "llama-4-anthropic");
+        assert!(m.http_tools_supported);
+        assert_eq!(m.wires, vec!["anthropic", "openai_chat"]);
+        assert_eq!(
+            m.recommended_harnesses,
+            vec!["claude-code", "opencode", "pi", "muse"]
+        );
+        let m = model(&c, "llama-4-responses");
+        assert!(m.http_tools_supported);
+        assert_eq!(m.wires, vec!["openai_responses", "openai_chat"]);
+        assert_eq!(
+            m.recommended_harnesses,
+            vec!["codex", "opencode", "pi", "muse"]
+        );
+    }
+
+    #[test]
+    fn account_checks_are_memoized_per_request() {
+        let s = state(BASE);
+        let usable = UsableAccounts::new(&s);
+        let cfg = s.config.current();
+        let ag1 = cfg.account("ag1").unwrap();
+        assert!(usable.check(ag1));
+        // A later change is not seen within the same request...
+        s.db.upsert_account("ag1", SubscriptionProvider::Antigravity, "", "disabled")
+            .unwrap();
+        assert!(usable.check(ag1));
+        assert_eq!(usable.seen.borrow().len(), 1);
+        // ...but the next request reads it.
+        assert!(!UsableAccounts::new(&s).check(ag1));
     }
 }

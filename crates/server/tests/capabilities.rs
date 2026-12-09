@@ -13,7 +13,7 @@ use pill_router::app::{Services, bootstrap, build_router};
 use pill_router_acp::store_vault_credential;
 use pill_router_core::config::ApiAuthMode;
 use pill_router_core::quota::AccountQuota;
-use pill_router_core::routing::{LockKind, RoutingStrategy, account_key};
+use pill_router_core::routing::{LockKind, PlannedTierKind, RoutingStrategy, account_key};
 use pill_router_core::storage::NewApiKey;
 use pill_router_core::{
     ConfigStore, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider, system_clock,
@@ -136,6 +136,7 @@ target = {{ kind = "subscription_pool", provider = "antigravity", accounts = ["{
 [[models]]
 model = "gemini-4-hybrid"
 [[models.tiers]]
+strategy = "weighted_lb"
 target = {{ kind = "subscription_pool", provider = "antigravity" }}
 [[models.tiers]]
 target = {{ kind = "api_provider_pool", providers = ["{PROV_A}"] }}
@@ -240,6 +241,32 @@ fn ids(body: &Value) -> Vec<String> {
         .iter()
         .map(|m| m["id"].as_str().unwrap().to_string())
         .collect()
+}
+
+/// The account the router would try first for the hybrid route (its
+/// Antigravity tier is `weighted_lb`, so this follows the router's own
+/// round-robin cursor). `mutate` uses the request planner, which advances it.
+fn hybrid_first_pick(h: &H, cfg: &RouterConfig, mutate: bool) -> String {
+    let plan = if mutate {
+        h.s.pool.plan(cfg, "gemini-4-hybrid", None)
+    } else {
+        h.s.pool.plan_readonly(cfg, "gemini-4-hybrid", None)
+    }
+    .unwrap();
+    plan.tiers
+        .iter()
+        .find_map(|t| match &t.kind {
+            PlannedTierKind::Subscription { candidates, .. } => candidates.first().map(|c| c.key()),
+            PlannedTierKind::Api { .. } => None,
+        })
+        .unwrap()
+}
+
+/// Sorted keys of a JSON object.
+fn keys(v: &Value) -> Vec<String> {
+    let mut k: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
 }
 
 fn broker_off() -> Value {
@@ -465,11 +492,24 @@ async fn model_restricted_keys_see_only_their_models() {
         json!({"available": true, "active_accounts": 2, "models": ["gemini-4-hybrid"]})
     );
 
-    // An image model alone: no grant broker (grants are for chat routes).
+    // An image model alone: no grant broker, and the grant endpoint agrees
+    // (a leased token would work for every Antigravity chat model).
     let k = h.key(&["image-model"]);
     let b = h.caps_ok(&[("authorization", &k)]).await;
     assert_eq!(ids(&b), ["image-model"]);
     assert_eq!(b["grant_brokers"]["antigravity"], broker_off());
+    let r = send(
+        &h.app,
+        json_req(
+            "POST",
+            "/v1/grants/antigravity",
+            json!({"model": "image-model"}),
+            &[("authorization", &k)],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "model_not_allowed");
 
     // Only an alias: it stands in as the id; the canonical name never shows.
     let k = h.key(&["neon"]);
@@ -593,6 +633,7 @@ async fn repeated_calls_change_nothing() {
     let order = p
         .pool
         .order_readonly(&providers, RoutingStrategy::WeightedLb, &cfg);
+    let hybrid_pick = hybrid_first_pick(&h, &cfg, false);
     let errors = h.s.db.recent_errors(1000).unwrap().len();
     let usage = h.s.db.usage_since(now - Duration::days(400)).unwrap().len();
     let accounts: Vec<_> = [CC, AG1, AG2]
@@ -626,6 +667,11 @@ async fn repeated_calls_change_nothing() {
         order,
         "weighted round-robin cursor unchanged"
     );
+    assert_eq!(
+        hybrid_first_pick(&h, &cfg, false),
+        hybrid_pick,
+        "router round-robin cursor unchanged"
+    );
     assert_eq!(h.s.db.recent_errors(1000).unwrap().len(), errors);
     assert_eq!(
         h.s.db.usage_since(now - Duration::days(400)).unwrap().len(),
@@ -653,6 +699,37 @@ async fn repeated_calls_change_nothing() {
     // The breaker still hands its probe to the next real request.
     let adm = p.pool.check_available(&prov_a, "gpt-test").unwrap();
     assert!(adm.is_probe());
+
+    // The router cursor check above can fail: one request plan moves it.
+    hybrid_first_pick(&h, &cfg, true);
+    assert_ne!(hybrid_first_pick(&h, &cfg, false), hybrid_pick);
+}
+
+#[tokio::test]
+async fn browser_guard_covers_capabilities() {
+    let h = harness().await;
+    // A foreign page calling the router from a browser.
+    let r = h
+        .caps(&[
+            ("host", "127.0.0.1:8317"),
+            ("origin", "https://evil.example"),
+        ])
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert!(r.headers.get("cache-control").is_none(), "{}", r.text);
+    assert!(!r.text.contains("gpt-test"), "{}", r.text);
+    // A rebound name.
+    let r = h.caps(&[("host", "evil.example:8317")]).await;
+    assert_eq!(r.status, StatusCode::MISDIRECTED_REQUEST, "{}", r.text);
+    assert!(!r.text.contains("gpt-test"), "{}", r.text);
+    // Same origin is served.
+    let b = h
+        .caps_ok(&[
+            ("host", "127.0.0.1:8317"),
+            ("origin", "http://127.0.0.1:8317"),
+        ])
+        .await;
+    assert_eq!(ids(&b).len(), 6);
 }
 
 #[tokio::test]
@@ -679,11 +756,9 @@ async fn body_holds_no_secrets_or_account_identity() {
     h.s.auth.set_effective_bind("0.0.0.0:8317");
     let r = h.caps(&[]).await;
     assert_no_secrets(&r.text);
-    // No field beyond the documented ones.
-    let mut keys: Vec<_> = r.body.as_object().unwrap().keys().cloned().collect();
-    keys.sort();
+    // No field beyond the documented ones, at any level.
     assert_eq!(
-        keys,
+        keys(&r.body),
         [
             "auth",
             "grant_brokers",
@@ -693,11 +768,15 @@ async fn body_holds_no_secrets_or_account_identity() {
             "wires"
         ]
     );
+    assert_eq!(keys(&r.body["auth"]), ["data_plane_protected"]);
+    assert_eq!(keys(&r.body["grant_brokers"]), ["antigravity"]);
+    assert_eq!(
+        keys(&r.body["grant_brokers"]["antigravity"]),
+        ["active_accounts", "available", "models"]
+    );
     for m in r.body["models"].as_array().unwrap() {
-        let mut keys: Vec<_> = m.as_object().unwrap().keys().cloned().collect();
-        keys.sort();
         assert_eq!(
-            keys,
+            keys(m),
             [
                 "aliases",
                 "available",

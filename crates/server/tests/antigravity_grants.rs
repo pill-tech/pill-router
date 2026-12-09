@@ -20,7 +20,9 @@ use pill_router_acp::harness::ANTIGRAVITY_TOKEN_FILE;
 use pill_router_acp::{account_home, store_vault_credential};
 use pill_router_core::config::ApiAuthMode;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
-use pill_router_core::routing::{LockKind, account_key};
+use pill_router_core::routing::{
+    LockKind, ModelRoute, RouteTier, RoutingStrategy, TierTarget, account_key,
+};
 use pill_router_core::storage::NewApiKey;
 use pill_router_core::{
     ConfigStore, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider, system_clock,
@@ -28,6 +30,7 @@ use pill_router_core::{
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
 const MODEL: &str = "ag/gemini-4-neon-high";
+const IMAGE_MODEL: &str = "ag/gemini-image";
 const CLIENT_SECRET: &str = "cfg-client-secret-must-not-leak";
 const FILE_CLIENT_SECRET: &str = "file-client-secret-must-not-leak";
 const GRANT: &str = "/v1/grants/antigravity";
@@ -919,6 +922,61 @@ async fn restricted_keys_need_an_allowed_antigravity_model() {
     // An unrestricted key may still ask without a model.
     let r = post_as(&h, GRANT, json!({}), &open_key).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+}
+
+#[tokio::test]
+async fn image_only_keys_get_no_grant() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.s.config
+        .update(|c| {
+            c.models.push(ModelRoute {
+                model: IMAGE_MODEL.into(),
+                aliases: vec![],
+                image_generation: true,
+                tiers: vec![RouteTier {
+                    name: None,
+                    strategy: RoutingStrategy::default(),
+                    target: TierTarget::SubscriptionPool {
+                        provider: AG,
+                        accounts: vec![],
+                        harness_model: None,
+                    },
+                }],
+            });
+            Ok(())
+        })
+        .unwrap();
+    api_keys_on(&h);
+    let image_key = api_key(&h, "image", &[IMAGE_MODEL], None);
+    let open_key = api_key(&h, "open", &[], None);
+
+    // A real lease, so feedback is refused for the model, not the token.
+    let r = post_as(&h, GRANT, json!({"model": MODEL}), &open_key).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let token = r.body["access_token"].as_str().unwrap().to_string();
+
+    for body in [json!({"model": IMAGE_MODEL}), json!({})] {
+        let r = post_as(&h, GRANT, body.clone(), &image_key).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "model_not_allowed", "{body}");
+        assert!(!r.text.contains("access-ag-a"), "{}", r.text);
+    }
+    for body in [
+        json!({"account_id": "ag-a", "outcome": "ok", "model": IMAGE_MODEL}),
+        json!({"account_id": "ag-a", "outcome": "rate_limited", "model": IMAGE_MODEL, "access_token": token}),
+    ] {
+        let r = post_as(&h, FEEDBACK, body.clone(), &image_key).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "model_not_allowed", "{body}");
+    }
+    // The refused feedback locked nothing.
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .is_none()
+    );
 }
 
 #[tokio::test]

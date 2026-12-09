@@ -325,11 +325,15 @@ fn admit_caller(
 /// Effort suffixes a client may append to a model name (`<base>-<effort>`).
 const EFFORT_SUFFIXES: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// Whether `route` has a subscription tier served by Antigravity accounts.
+/// Whether `route` is a chat route with a subscription tier served by
+/// Antigravity accounts. Image routes never count: a leased token is good for
+/// every Antigravity chat model, so a key allowed only an image route must
+/// not obtain one (`GET /v1/capabilities` applies the same rule).
 fn serves_antigravity(route: &pill_router_core::routing::ModelRoute) -> bool {
-    route.tiers.iter().any(
-        |t| matches!(&t.target, TierTarget::SubscriptionPool { provider, .. } if *provider == AG),
-    )
+    !route.image_generation
+        && route.tiers.iter().any(
+            |t| matches!(&t.target, TierTarget::SubscriptionPool { provider, .. } if *provider == AG),
+        )
 }
 
 /// `model` without a trailing `-<effort>` suffix.

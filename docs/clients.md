@@ -517,6 +517,11 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 with, whether it is available now, and whether Antigravity token grants are on. It changes nothing
 on the router and is never cached.
 
+A model's `available` is live: it turns false while its accounts are cooling down or used up.
+`grant_brokers.antigravity.available` only says that signed-in Antigravity accounts are set up, so it
+stays true through a cooldown. `wires` lists the HTTP APIs that accept client-side tools for that
+model, plus `antigravity_grant` when you can lease an Antigravity token for it.
+
 ```bash
 curl http://127.0.0.1:8317/v1/capabilities -H 'Authorization: Bearer <api-key>'
 ```

@@ -4,7 +4,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use pill_router_core::CallerIdentity;
 use pill_router_core::routing::extract_session_key;
@@ -177,10 +177,8 @@ async fn capabilities(
 ) -> Response {
     let caller = c.map(|e| e.0);
     let body = crate::capabilities::capabilities(&s, caller.as_ref());
-    let mut r = json_response(
-        StatusCode::OK,
-        serde_json::to_value(body).unwrap_or(Value::Null),
-    );
+    // `Json` answers 500 itself if serialization ever fails.
+    let mut r = (StatusCode::OK, axum::Json(body)).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
