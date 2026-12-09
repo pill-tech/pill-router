@@ -1148,3 +1148,55 @@ async fn typed_harness_errors_mid_stream_lock_until_their_reset_and_unbind() {
         }
     }
 }
+
+#[tokio::test]
+async fn mid_stream_credit_error_leaves_no_lock_and_unbinds() {
+    for msg in [
+        "insufficient credits: available 0",
+        "insufficient credits: available 100, requires 500",
+    ] {
+        let frames_str = format!(
+            "{}event: error\ndata: {}\n\n",
+            anthropic_partial(),
+            json!({"type": "error", "error": {"type": "billing_error", "message": msg}})
+        );
+        let ra = Recorder::default();
+        let a = scripted("/v1/messages", ra.clone(), frames_str, End::Eof).await;
+        let h = Harness::new(&two_tiers(
+            "anthropic_messages",
+            OPUS,
+            &a,
+            "http://127.0.0.1:9",
+            "",
+        ));
+        let (s, _, body) = h
+            .post_with(
+                "/v1/messages",
+                messages_req(true),
+                &[("x-session-id", SESSION)],
+            )
+            .await;
+        assert_eq!(s, 200, "{msg}: {}", text(&body));
+        let body = text(&body);
+        assert!(body.contains("half"), "{msg}: {body}");
+        assert_no_clean_stop(&body);
+        assert!(has_error(&h, "api:a", "mid_stream_error"), "{msg}");
+        assert!(
+            h.router.locks().get("api:a", h.router.now()).is_none(),
+            "{msg}: provider must stay unlocked"
+        );
+        assert!(
+            h.router
+                .locks()
+                .get(&format!("api:a:{OPUS}"), h.router.now())
+                .is_none(),
+            "{msg}: model must stay unlocked"
+        );
+        assert_eq!(
+            h.state.pool.breaker_state("a", OPUS),
+            BreakerState::Closed,
+            "{msg}: breaker must stay closed"
+        );
+        assert_eq!(bound(&h, OPUS), None, "{msg}: sticky binding dropped");
+    }
+}

@@ -1,5 +1,5 @@
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
-import type { Account, ApiProvider, ModelRoute, OverviewResponse, Provider, UsageResponse } from "../api/types"
+import type { Account, AccountAttention, ApiProvider, Attention, ModelRoute, OverviewResponse, Provider, UsageResponse } from "../api/types"
 import { isDemo } from "../api/client"
 import { Icon } from "../components/Icon"
 import { Bar, BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
@@ -132,6 +132,14 @@ function ProviderGroup({
   )
 }
 
+/** Plain-English banner line for an API provider's credit warning. */
+export function creditBanner(p: ApiProvider): string | null {
+  const w = p.health?.credit_warning
+  if (!w) return null
+  const name = p.name || p.id
+  return w.kind === "exhausted" ? `${name} is out of credit` : `${name} is low on credit`
+}
+
 /**
  * A custom API counts as up when it is enabled, not refused provider-wide, and serves at least one
  * of its routes (an API no route uses yet counts as up).
@@ -154,11 +162,14 @@ export function Overview() {
   const runway = [...(data?.summary.runway ?? [])].sort((a, b) => a.days_runway - b.days_runway)
   const lead = runway[0]
   const others = runway.slice(1)
-  const flagged = (data?.summary.attention ?? []).filter((a) => a.kind === "needs_signin" || a.kind === "validation_required")
+  const flagged = (data?.summary.attention ?? []).filter(
+    (a: Attention): a is AccountAttention => a.kind === "needs_signin" || a.kind === "validation_required",
+  )
   const groups = PROVIDERS.filter((p) => accounts.some((a) => a.provider === p))
   const apis = providers.data?.providers ?? []
   const routeList = Object.values(routes)
   const apisUp = apis.filter((p) => isProviderUp(p, routeList)).length
+  const credit = apis.filter((p) => p.health?.credit_warning)
 
   return (
     <>
@@ -243,6 +254,21 @@ export function Overview() {
               </div>
             )
           })}
+
+          {credit.map((p) => (
+            <div className="attn" key={`credit-${p.id}`} role="alert">
+              <span className="msg">
+                <span className="dot dot-sig" />
+                {creditBanner(p)}
+                <span className="mu mono" translate="no">
+                  {p.health?.credit_warning?.model}
+                </span>
+              </span>
+              <Link className="btn btn-sm" to="/accounts">
+                Open accounts
+              </Link>
+            </div>
+          ))}
 
           {groups.length === 0 ? (
             <Empty

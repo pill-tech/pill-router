@@ -33,6 +33,128 @@ impl BreakerState {
     }
 }
 
+/// Shortest cooldown of a per-model credit breaker.
+pub const CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS: i64 = 5;
+/// First cooldown of a per-model credit breaker when the upstream names none.
+pub const CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS: i64 = 60;
+/// Longest cooldown of a per-model credit breaker, whatever the upstream asks.
+pub const CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS: i64 = 300;
+/// How long a credit warning stays visible without a fresh one.
+pub const CREDIT_WARNING_TTL_SECS: i64 = 6 * 3600;
+/// Longest credit warning message kept, in characters.
+pub const CREDIT_WARNING_MAX_CHARS: usize = 240;
+
+/// What an upstream said about its prepaid credit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreditWarningKind {
+    /// Credit is left, but too little for some requests (large ones fail).
+    LowCredit,
+    /// No usable credit is left for the model.
+    Exhausted,
+}
+
+/// The latest credit problem an upstream reported for a provider.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CreditWarning {
+    pub kind: CreditWarningKind,
+    /// Upstream model the failing request was for.
+    pub model: String,
+    pub at: DateTime<Utc>,
+    /// The upstream's message, sanitized (no control characters, no
+    /// key-like strings) and at most [`CREDIT_WARNING_MAX_CHARS`] long.
+    pub message: String,
+    /// HTTP status the upstream answered with, when it was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_status: Option<u16>,
+}
+
+/// A credit failure the pool knows about for one upstream model, for the
+/// all-targets-failed answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CreditSignal {
+    pub kind: CreditWarningKind,
+    pub upstream_status: Option<u16>,
+    /// Time left on the model's credit breaker, when it is open.
+    pub cooldown: Option<Duration>,
+}
+
+/// Whether `word` looks like a credential: a known key prefix, or a long
+/// unbroken run of key characters.
+fn secret_like(word: &str) -> bool {
+    let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let lower = w.to_ascii_lowercase();
+    let prefixed = [
+        "sk-", "sk_", "pk-", "pk_", "rk-", "ak-", "key-", "ghp_", "gho_", "xox", "aiza",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p) && w.len() > p.len() + 3);
+    let long_run = w.len() >= 32
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '='))
+        && w.chars().any(|c| c.is_ascii_digit())
+        && w.chars().any(|c| c.is_ascii_alphabetic());
+    prefixed || long_run
+}
+
+/// Make an upstream message safe to keep and show: control characters
+/// dropped, whitespace collapsed, credentials redacted (the value after
+/// `Bearer`, `Authorization:` or `Token:`, `key=`/`token=`/`secret=`-style
+/// pairs, known key prefixes such as `sk-...`, and long key-like runs), and
+/// cut to [`CREDIT_WARNING_MAX_CHARS`] characters on a character boundary.
+/// Plain words such as "token" or "basic" in a sentence stay as they are.
+pub fn sanitize_credit_message(msg: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for word in msg.split(|c: char| c.is_whitespace() || c.is_control()) {
+        if word.is_empty() {
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        if redact_next {
+            // `Authorization: Bearer <secret>`: keep the scheme, redact after it.
+            if matches!(lower.as_str(), "bearer" | "basic") {
+                words.push(word.to_string());
+                continue;
+            }
+            redact_next = false;
+            words.push("[redacted]".into());
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "bearer" | "authorization:" | "token:" | "x-api-key:" | "api-key:"
+        ) {
+            redact_next = true;
+            words.push(word.to_string());
+            continue;
+        }
+        if let Some((k, v)) = word.split_once('=') {
+            let k = k.to_ascii_lowercase();
+            if !v.is_empty()
+                && ["key", "token", "secret", "password", "authorization"]
+                    .iter()
+                    .any(|n| k.contains(n))
+            {
+                words.push(format!("{}=[redacted]", &word[..word.len() - v.len() - 1]));
+                continue;
+            }
+        }
+        if secret_like(word) {
+            words.push("[redacted]".into());
+        } else {
+            words.push(word.to_string());
+        }
+    }
+    let joined = words.join(" ");
+    if joined.chars().count() <= CREDIT_WARNING_MAX_CHARS {
+        return joined;
+    }
+    let mut out: String = joined.chars().take(CREDIT_WARNING_MAX_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
 /// Circuit breaker of one upstream model on one provider. Only models that
 /// have failed have an entry; a success removes it (back to closed).
 #[derive(Debug, Clone)]
@@ -44,6 +166,9 @@ struct ModelBreaker {
     /// Generation of the probe in flight: a stale admission never releases a
     /// newer probe.
     probe_gen: u64,
+    /// Consecutive out-of-credit trips, counted apart from `failures` so
+    /// transient strikes never lengthen the first credit cooldown.
+    credit_failures: u32,
 }
 
 impl Default for ModelBreaker {
@@ -54,6 +179,7 @@ impl Default for ModelBreaker {
             open_until: None,
             probe_in_flight: false,
             probe_gen: 0,
+            credit_failures: 0,
         }
     }
 }
@@ -72,6 +198,32 @@ struct Runtime {
     /// Provider-wide probe generation counter, so generations never repeat
     /// even after a model's breaker entry is removed and re-created.
     probe_seq: u64,
+    /// Latest credit problem the upstream reported, per upstream model
+    /// (each expires after [`CREDIT_WARNING_TTL_SECS`]).
+    credit_warnings: HashMap<String, CreditWarning>,
+}
+
+impl Runtime {
+    /// Live credit warnings, the expired ones forgotten.
+    fn live_credit_warnings(&mut self, now: DateTime<Utc>) -> &HashMap<String, CreditWarning> {
+        let ttl = Duration::seconds(CREDIT_WARNING_TTL_SECS);
+        self.credit_warnings.retain(|_, w| now - w.at < ttl);
+        &self.credit_warnings
+    }
+
+    /// The most severe live warning (out of credit before low credit, then
+    /// the newest), as the provider's summary.
+    fn worst_credit_warning(&mut self, now: DateTime<Utc>) -> Option<CreditWarning> {
+        self.live_credit_warnings(now)
+            .values()
+            .max_by(|a, b| {
+                (a.kind == CreditWarningKind::Exhausted)
+                    .cmp(&(b.kind == CreditWarningKind::Exhausted))
+                    .then(a.at.cmp(&b.at))
+                    .then(b.model.cmp(&a.model))
+            })
+            .cloned()
+    }
 }
 
 /// Why a provider was skipped.
@@ -132,6 +284,12 @@ pub struct ProviderHealth {
     pub available: bool,
     pub skip_reason: Option<String>,
     pub model_breakers: Vec<ModelBreakerHealth>,
+    /// The most severe live credit problem the upstream reported (see
+    /// [`ApiProviderPool::credit_warnings`] for all of them). A low-credit
+    /// warning leaves the provider `available`: smaller requests still go
+    /// through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_warning: Option<CreditWarning>,
 }
 
 /// Decrements the provider's in-flight counter on drop.
@@ -336,7 +494,8 @@ impl ApiProviderPool {
             let probe = match b.state {
                 BreakerState::Closed => false,
                 BreakerState::Open => {
-                    if b.open_until.is_some_and(|u| now >= u) {
+                    // An open breaker without an end time never locks forever.
+                    if b.open_until.is_none_or(|u| now >= u) {
                         b.state = BreakerState::HalfOpen;
                         b.open_until = None;
                         true
@@ -410,7 +569,7 @@ impl ApiProviderPool {
         let g = self.rt.lock();
         if let Some(b) = g.get(&p.id).and_then(|rt| rt.breakers.get(model)) {
             match b.state {
-                BreakerState::Open if b.open_until.is_none_or(|u| now < u) => {
+                BreakerState::Open if b.open_until.is_some_and(|u| now < u) => {
                     return Err(SkipReason::BreakerOpen);
                 }
                 BreakerState::HalfOpen if b.probe_in_flight => {
@@ -424,10 +583,19 @@ impl ApiProviderPool {
 
     /// A request for upstream `model` succeeded: close (forget) that model's
     /// breaker and feed the provider's latency EWMA.
+    /// An out-of-credit warning for that model is cleared too (a low-credit
+    /// one stays: a small request going through says nothing of a top-up).
     pub fn record_success(&self, id: &str, model: &str, ttft_ms: Option<f64>) {
         let mut g = self.rt.lock();
         let rt = g.entry(id.to_string()).or_default();
         rt.breakers.remove(model);
+        if rt
+            .credit_warnings
+            .get(model)
+            .is_some_and(|w| w.kind == CreditWarningKind::Exhausted)
+        {
+            rt.credit_warnings.remove(model);
+        }
         if let Some(ms) = ttft_ms {
             rt.ewma_ttft_ms = Some(match rt.ewma_ttft_ms {
                 Some(e) => 0.8 * e + 0.2 * ms,
@@ -450,6 +618,127 @@ impl ApiProviderPool {
             b.open_until = Some(now + Duration::seconds(p.breaker.cooldown_secs as i64));
             b.probe_in_flight = false;
         }
+    }
+
+    /// Open the breaker of upstream `model` (and only that model) after the
+    /// upstream said it has no credit left for it. The cooldown is the
+    /// upstream's retry hint clamped to `5..=300` seconds, else a stepped
+    /// backoff of 60s, 120s, 240s, then 300s. Once it ends, `admit` lets a
+    /// single half-open probe through; its success closes the breaker and
+    /// clears the out-of-credit warning. Returns the cooldown.
+    pub fn trip_credit_breaker(
+        &self,
+        p: &ApiProviderConfig,
+        model: &str,
+        retry_hint: Option<Duration>,
+    ) -> Duration {
+        let now = self.now();
+        let mut g = self.rt.lock();
+        let rt = g.entry(p.id.clone()).or_default();
+        let b = rt.breakers.entry(model.to_string()).or_default();
+        b.failures = b.failures.saturating_add(1);
+        b.credit_failures = b.credit_failures.saturating_add(1);
+        let secs = match retry_hint {
+            Some(d) => d.num_seconds().clamp(
+                CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS,
+                CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
+            ),
+            None => {
+                let step = b.credit_failures.saturating_sub(1).min(3);
+                (CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS << step)
+                    .min(CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS)
+            }
+        };
+        let cooldown = Duration::seconds(secs);
+        b.state = BreakerState::Open;
+        b.open_until = Some(now + cooldown);
+        b.probe_in_flight = false;
+        cooldown
+    }
+
+    /// Remember the latest credit problem of upstream `model` on provider
+    /// `id`, replacing that model's earlier one; other models keep theirs.
+    pub fn record_credit_warning(
+        &self,
+        id: &str,
+        kind: CreditWarningKind,
+        model: &str,
+        message: &str,
+        upstream_status: Option<u16>,
+    ) {
+        let now = self.now();
+        let mut g = self.rt.lock();
+        let rt = g.entry(id.to_string()).or_default();
+        rt.live_credit_warnings(now);
+        rt.credit_warnings.insert(
+            model.to_string(),
+            CreditWarning {
+                kind,
+                model: model.to_string(),
+                at: now,
+                message: sanitize_credit_message(message),
+                upstream_status,
+            },
+        );
+    }
+
+    /// The most severe live credit warning of provider `id`, if any.
+    pub fn credit_warning(&self, id: &str) -> Option<CreditWarning> {
+        let now = self.now();
+        self.rt
+            .lock()
+            .get_mut(id)
+            .and_then(|rt| rt.worst_credit_warning(now))
+    }
+
+    /// Every live credit warning of provider `id`, one per upstream model,
+    /// sorted by model.
+    pub fn credit_warnings(&self, id: &str) -> Vec<CreditWarning> {
+        let now = self.now();
+        let mut out: Vec<CreditWarning> = self
+            .rt
+            .lock()
+            .get_mut(id)
+            .map(|rt| rt.live_credit_warnings(now).values().cloned().collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.model.cmp(&b.model));
+        out
+    }
+
+    /// Forget provider `id`'s credit warnings and close its breakers (its
+    /// keys changed or it was deleted, so the old verdicts no longer hold).
+    /// A half-open probe still in flight keeps its breaker until it ends.
+    pub fn clear_credit_state(&self, id: &str) {
+        if let Some(rt) = self.rt.lock().get_mut(id) {
+            rt.credit_warnings.clear();
+            rt.breakers
+                .retain(|_, b| b.state == BreakerState::HalfOpen && b.probe_in_flight);
+        }
+    }
+
+    /// An out-of-credit verdict on upstream `model` of provider `id` whose
+    /// breaker is still open, with the time left on it: the request was
+    /// skipped for lack of credit without an attempt of its own.
+    pub fn credit_signal(&self, id: &str, model: &str) -> Option<CreditSignal> {
+        let now = self.now();
+        let mut g = self.rt.lock();
+        let rt = g.get_mut(id)?;
+        let w = rt.live_credit_warnings(now).get(model)?.clone();
+        if w.kind != CreditWarningKind::Exhausted {
+            return None;
+        }
+        let cooldown = rt
+            .breakers
+            .get(model)
+            .filter(|b| b.state == BreakerState::Open)
+            .and_then(|b| b.open_until)
+            .filter(|u| *u > now)
+            .map(|u| u - now)?;
+        Some(CreditSignal {
+            kind: w.kind,
+            upstream_status: w.upstream_status,
+            cooldown: Some(cooldown),
+        })
     }
 
     /// Release a half-open probe of upstream `model` that ended without a
@@ -633,10 +922,11 @@ impl ApiProviderPool {
             .iter()
             .map(|p| {
                 let routed = routed_models(cfg, p);
-                let (model_breakers, ewma, in_flight) = {
+                let (model_breakers, ewma, in_flight, credit_warning) = {
                     let mut g = self.rt.lock();
                     match g.get_mut(&p.id) {
                         Some(rt) => {
+                            let warning = rt.worst_credit_warning(now);
                             // A breaker of a model no route sends to this
                             // provider any more (route deleted or alias
                             // re-pointed) can never close by success: forget
@@ -651,9 +941,9 @@ impl ApiProviderPool {
                                 .map(|(model, b)| live_breaker(model, b, now))
                                 .collect();
                             mb.sort_by(|a, b| a.model.cmp(&b.model));
-                            (mb, rt.ewma_ttft_ms, rt.in_flight)
+                            (mb, rt.ewma_ttft_ms, rt.in_flight, warning)
                         }
-                        None => (Vec::new(), None, 0),
+                        None => (Vec::new(), None, 0, None),
                     }
                 };
                 let breaker = model_breakers
@@ -692,6 +982,7 @@ impl ApiProviderPool {
                     available: avail.is_ok(),
                     skip_reason: avail.err().map(|r| r.as_str().to_string()),
                     model_breakers,
+                    credit_warning,
                 }
             })
             .collect()
@@ -702,7 +993,7 @@ impl ApiProviderPool {
 /// elapsed shows as half-open (ready to probe), not as a stale open.
 fn live_breaker(model: &str, b: &ModelBreaker, now: DateTime<Utc>) -> ModelBreakerHealth {
     let (breaker, open_until, probe_in_flight) = match b.state {
-        BreakerState::Open if b.open_until.is_some_and(|u| now >= u) => {
+        BreakerState::Open if b.open_until.is_none_or(|u| now >= u) => {
             (BreakerState::HalfOpen, None, false)
         }
         BreakerState::HalfOpen => (BreakerState::HalfOpen, None, b.probe_in_flight),
@@ -729,4 +1020,252 @@ fn routed_models<'a>(cfg: &'a RouterConfig, p: &'a ApiProviderConfig) -> HashSet
         })
         .map(|m| p.upstream_model(&m.model))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pill_router_core::{ManualClock, MasterKey};
+
+    const ID: &str = "usdc";
+
+    fn pool() -> (ApiProviderPool, ManualClock, ApiProviderConfig) {
+        let clock = ManualClock::new(Utc::now());
+        let pool = ApiProviderPool::new(
+            Database::open_in_memory().unwrap(),
+            Arc::new(Vault::new(MasterKey::generate())),
+            Arc::new(clock.clone()),
+        );
+        let p: ApiProviderConfig = serde_json::from_value(serde_json::json!({
+            "id": ID,
+            "dialect": "anthropic_messages",
+            "base_url": "http://127.0.0.1:9",
+            "breaker": {"failure_threshold": 1, "cooldown_secs": 30},
+        }))
+        .unwrap();
+        (pool, clock, p)
+    }
+
+    fn force_open_without_end(pool: &ApiProviderPool, id: &str, model: &str) {
+        let mut g = pool.rt.lock();
+        let b = g
+            .entry(id.to_string())
+            .or_default()
+            .breakers
+            .entry(model.to_string())
+            .or_default();
+        b.state = BreakerState::Open;
+        b.open_until = None;
+    }
+
+    #[test]
+    fn an_open_breaker_without_end_time_never_locks_forever() {
+        let (pool, _, p) = pool();
+        force_open_without_end(&pool, ID, "m");
+        assert_eq!(pool.peek_available(&p, "m"), Ok(()));
+        let probe = pool.admit(&p, "m", 0.0).expect("half-open probe admitted");
+        assert!(probe.is_probe());
+        assert_eq!(pool.breaker_state(ID, "m"), BreakerState::HalfOpen);
+        let health = live_breaker(
+            "m",
+            &ModelBreaker {
+                state: BreakerState::Open,
+                open_until: None,
+                ..Default::default()
+            },
+            pool.now(),
+        );
+        assert_eq!(health.breaker, BreakerState::HalfOpen);
+    }
+
+    #[test]
+    fn credit_breaker_clamps_hints_and_steps_its_backoff() {
+        let (pool, _, p) = pool();
+        let secs = |d: Duration| d.num_seconds();
+        assert_eq!(
+            secs(pool.trip_credit_breaker(&p, "m", Some(Duration::seconds(86_400)))),
+            300
+        );
+        assert_eq!(
+            secs(pool.trip_credit_breaker(&p, "m", Some(Duration::seconds(1)))),
+            5
+        );
+        assert_eq!(
+            secs(pool.trip_credit_breaker(&p, "m", Some(Duration::seconds(42)))),
+            42
+        );
+        pool.record_success(ID, "m", None);
+        let steps: Vec<i64> = (0..5)
+            .map(|_| secs(pool.trip_credit_breaker(&p, "m", None)))
+            .collect();
+        assert_eq!(steps, vec![60, 120, 240, 300, 300]);
+        // Only the failing model is open; its sibling is untouched.
+        assert_eq!(pool.breaker_state(ID, "m"), BreakerState::Open);
+        assert_eq!(pool.breaker_state(ID, "sibling"), BreakerState::Closed);
+        assert!(pool.admit(&p, "sibling", 0.0).is_ok());
+        assert_eq!(
+            pool.admit(&p, "m", 0.0).unwrap_err(),
+            SkipReason::BreakerOpen
+        );
+    }
+
+    #[test]
+    fn transient_strikes_never_lengthen_the_first_credit_cooldown() {
+        let (pool, _, p) = pool();
+        for _ in 0..3 {
+            pool.record_failure(&p, "m");
+        }
+        assert_eq!(pool.trip_credit_breaker(&p, "m", None).num_seconds(), 60);
+        assert_eq!(pool.trip_credit_breaker(&p, "m", None).num_seconds(), 120);
+    }
+
+    #[test]
+    fn credit_breaker_recovers_through_a_single_probe() {
+        let (pool, clock, p) = pool();
+        pool.record_credit_warning(ID, CreditWarningKind::Exhausted, "m", "out", Some(402));
+        let cd = pool.trip_credit_breaker(&p, "m", None);
+        let sig = pool.credit_signal(ID, "m").expect("blocking");
+        assert_eq!(sig.kind, CreditWarningKind::Exhausted);
+        assert_eq!(sig.cooldown, Some(cd));
+        clock.advance(cd);
+        assert!(pool.credit_signal(ID, "m").is_none(), "cooldown over");
+        let probe = pool.admit(&p, "m", 0.0).unwrap();
+        assert!(probe.is_probe());
+        assert_eq!(
+            pool.admit(&p, "m", 0.0).unwrap_err(),
+            SkipReason::BreakerOpen,
+            "single-flight probe"
+        );
+        pool.record_success(ID, "m", None);
+        drop(probe);
+        assert_eq!(pool.breaker_state(ID, "m"), BreakerState::Closed);
+        assert!(pool.credit_warning(ID).is_none());
+    }
+
+    #[test]
+    fn two_exhausted_models_keep_their_own_warnings_and_recover_apart() {
+        let (pool, clock, p) = pool();
+        for (m, hint) in [("a", 30), ("b", 120)] {
+            pool.record_credit_warning(ID, CreditWarningKind::Exhausted, m, "none", Some(402));
+            pool.trip_credit_breaker(&p, m, Some(Duration::seconds(hint)));
+        }
+        let warnings = pool.credit_warnings(ID);
+        assert_eq!(
+            warnings
+                .iter()
+                .map(|w| w.model.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        let cd = |m: &str| pool.credit_signal(ID, m).and_then(|s| s.cooldown);
+        assert_eq!(cd("a"), Some(Duration::seconds(30)));
+        assert_eq!(cd("b"), Some(Duration::seconds(120)));
+
+        clock.advance(Duration::seconds(31));
+        assert!(cd("a").is_none());
+        assert_eq!(cd("b"), Some(Duration::seconds(89)));
+        let probe = pool.admit(&p, "a", 0.0).unwrap();
+        pool.record_success(ID, "a", None);
+        drop(probe);
+        assert_eq!(pool.breaker_state(ID, "a"), BreakerState::Closed);
+        assert_eq!(pool.breaker_state(ID, "b"), BreakerState::Open);
+        let left: Vec<String> = pool
+            .credit_warnings(ID)
+            .into_iter()
+            .map(|w| w.model)
+            .collect();
+        assert_eq!(left, vec!["b"]);
+    }
+
+    #[test]
+    fn exhausted_clears_on_success_low_credit_on_ttl_or_key_change() {
+        let (pool, clock, p) = pool();
+        pool.record_credit_warning(ID, CreditWarningKind::Exhausted, "m", "none", None);
+        pool.record_success(ID, "other", None);
+        assert!(pool.credit_warning(ID).is_some(), "other model's success");
+        pool.record_success(ID, "m", None);
+        assert!(pool.credit_warning(ID).is_none());
+
+        pool.record_credit_warning(ID, CreditWarningKind::LowCredit, "m", "low", Some(402));
+        pool.record_success(ID, "m", None);
+        let w = pool
+            .credit_warning(ID)
+            .expect("low credit survives success");
+        assert_eq!(w.kind, CreditWarningKind::LowCredit);
+        clock.advance(Duration::seconds(CREDIT_WARNING_TTL_SECS - 1));
+        assert!(pool.credit_warning(ID).is_some());
+        clock.advance(Duration::seconds(1));
+        assert!(pool.credit_warning(ID).is_none(), "6h TTL");
+
+        pool.record_credit_warning(ID, CreditWarningKind::LowCredit, "m", "low", None);
+        pool.trip_credit_breaker(&p, "m", None);
+        pool.clear_credit_state(ID);
+        assert!(pool.credit_warning(ID).is_none());
+        assert_eq!(pool.breaker_state(ID, "m"), BreakerState::Closed);
+        // The credit backoff starts over after a key change.
+        assert_eq!(pool.trip_credit_breaker(&p, "m", None).num_seconds(), 60);
+    }
+
+    #[test]
+    fn the_summary_is_the_most_severe_warning() {
+        let (pool, clock, _) = pool();
+        pool.record_credit_warning(ID, CreditWarningKind::Exhausted, "a", "none", None);
+        clock.advance(Duration::seconds(1));
+        pool.record_credit_warning(ID, CreditWarningKind::LowCredit, "b", "low", None);
+        let w = pool.credit_warning(ID).unwrap();
+        assert_eq!(
+            (w.kind, w.model.as_str()),
+            (CreditWarningKind::Exhausted, "a")
+        );
+        assert_eq!(pool.credit_warnings(ID).len(), 2);
+    }
+
+    #[test]
+    fn health_carries_the_warning_and_stays_available_on_low_credit() {
+        let (pool, _, _) = pool();
+        let cfg = RouterConfig::parse(
+            r#"
+            [[api_providers]]
+            id = "usdc"
+            dialect = "anthropic_messages"
+            base_url = "http://127.0.0.1:9"
+            "#,
+        )
+        .unwrap();
+        pool.record_credit_warning(ID, CreditWarningKind::LowCredit, "m", "low", Some(402));
+        let h = pool.status(&cfg).remove(0);
+        assert!(h.available);
+        let w = h.credit_warning.expect("warning in health");
+        assert_eq!(w.kind, CreditWarningKind::LowCredit);
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(v["kind"], "low_credit");
+        assert_eq!(v["upstream_status"], 402);
+    }
+
+    #[test]
+    fn credit_messages_are_sanitized() {
+        let raw = "Insufficient\tcredit\u{0007}  for key sk-abcdef1234567890 Bearer abc.def api_key=xyz \
+                   tok 0123456789abcdefABCDEF0123456789abcdef";
+        let s = sanitize_credit_message(raw);
+        assert!(!s.contains("sk-abc"), "{s}");
+        assert!(!s.contains("abc.def"), "{s}");
+        assert!(!s.contains("xyz"), "{s}");
+        assert!(!s.contains("0123456789abcdef"), "{s}");
+        assert!(!s.chars().any(char::is_control), "{s}");
+        assert!(!s.contains("  "), "{s}");
+        assert!(
+            s.starts_with("Insufficient credit for key [redacted] Bearer [redacted]"),
+            "{s}"
+        );
+        let s = sanitize_credit_message("Authorization: Bearer abc123def Token: xyz789 done");
+        assert_eq!(s, "Authorization: Bearer [redacted] Token: [redacted] done");
+        // Plain words stay readable.
+        let plain = "Needs 1 more token for completion on the Basic plan credit";
+        assert_eq!(sanitize_credit_message(plain), plain);
+        let long = "é".repeat(1000);
+        let cut = sanitize_credit_message(&long);
+        assert_eq!(cut.chars().count(), CREDIT_WARNING_MAX_CHARS);
+        let usdc = "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 1151431";
+        assert_eq!(sanitize_credit_message(usdc), usdc);
+    }
 }

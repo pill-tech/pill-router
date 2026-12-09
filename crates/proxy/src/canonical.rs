@@ -171,6 +171,11 @@ pub enum ErrorKind {
     Invalid,
     /// Anything else.
     Other,
+    /// The upstream account has credit left, but not enough to reserve this
+    /// request (a smaller request on the same model would still be served).
+    CreditReservation,
+    /// The upstream account has no usable credit left.
+    CreditExhausted,
 }
 
 /// Neutral stream event.
@@ -295,6 +300,338 @@ fn is_explicit_quota_exhaustion(s: &str) -> bool {
     .any(|k| s.contains(k))
 }
 
+/// Fields of a JSON credit error that hold the remaining credit (or the
+/// tokens it still affords).
+const CREDIT_JSON_FIELDS: [&str; 6] = [
+    "available",
+    "available_credits",
+    "available_micro_usdc",
+    "available_balance",
+    "affordable_tokens",
+    "remaining_credits",
+];
+
+/// Words that tie a credit error to the size of this one request.
+const RESERVATION_SIGNALS: [&str; 9] = [
+    "reservation",
+    "requires",
+    "required",
+    "needed",
+    "this request",
+    "max_tokens",
+    "input bound",
+    "output bound",
+    "exceeds",
+];
+
+/// Advice to ask for less, which only makes sense while credit remains.
+const MAX_TOKENS_GUIDANCE: [&str; 4] = [
+    "fewer max_tokens",
+    "reduce max_tokens",
+    "lower max_tokens",
+    "fewer tokens",
+];
+
+/// Phrases that say outright that no credit is left.
+const ZERO_CREDIT_PHRASES: [&str; 4] =
+    ["0 credits", "zero credits", "no credits", "out of credits"];
+
+/// Upstream error codes (a stream error's kind, or a JSON body's
+/// `error.type`, `error.code`, `type` or `code`) that mark a credit error.
+/// Matched exactly, never as substrings of a message, so a client cannot
+/// trigger them by naming a field or choosing a value.
+const CREDIT_ERROR_CODES: [&str; 7] = [
+    "insufficient_credit",
+    "insufficient_credits",
+    "insufficient_balance",
+    "credit_balance_too_low",
+    "out_of_credits",
+    "billing_error",
+    "payment_required",
+];
+
+/// Validation codes: an error carrying one is never a credit error, whatever
+/// its message echoes back.
+const NON_CREDIT_CODES: [&str; 3] = [
+    "invalid_value",
+    "invalid_type",
+    "missing_required_parameter",
+];
+
+/// Billing sentences an upstream opens its error message with for an empty
+/// or short balance. Only matched at the start of the message.
+const CREDIT_SENTENCES: [&str; 13] = [
+    "your credit balance is too low",
+    "credit balance is too low",
+    "out of credits",
+    "not enough credits",
+    "insufficient usdc credit",
+    "insufficient credit",
+    "insufficient balance",
+    "you have insufficient credit",
+    "you have insufficient balance",
+    "your account has insufficient",
+    "account has insufficient",
+    "exceeded your current credit",
+    "this request requires more credits",
+];
+
+/// Wording of a validation error, which echoes client-chosen field names or
+/// values and so is never read as a credit error.
+const VALIDATION_FRAMING: [&str; 8] = [
+    "extra inputs",
+    "unrecognized request argument",
+    "unknown field",
+    "invalid parameter",
+    "unexpected keyword",
+    "invalid value",
+    "input tag",
+    "does not match",
+];
+
+/// Whether an error is a validation error (a validation code, or validation
+/// wording in lowercased `s`), which echoes client input.
+fn is_validation_error(kind_hint: &str, s: &str) -> bool {
+    NON_CREDIT_CODES.contains(&kind_hint.trim().to_ascii_lowercase().as_str())
+        || VALIDATION_FRAMING.iter().any(|v| s.contains(v))
+}
+
+/// Whether an error message is itself a billing sentence: it starts with
+/// one (after an optional `error:` prefix) and has no validation wording.
+/// A sentence in the middle of a message, such as a quoted echo of a client
+/// value, never counts.
+pub(crate) fn is_billing_sentence(message: &str) -> bool {
+    let lower = message.trim().to_lowercase();
+    let lead = lower
+        .strip_prefix("error:")
+        .map_or(lower.as_str(), str::trim_start);
+    !VALIDATION_FRAMING.iter().any(|v| lower.contains(v))
+        && CREDIT_SENTENCES.iter().any(|p| lead.starts_with(p))
+}
+
+/// Whether an upstream error is explicitly about prepaid credit, from what
+/// the upstream itself says: an exact credit code (`kind_hint`, or the codes
+/// of a JSON `body`), else a billing sentence that opens the error message.
+/// A validation code always wins, so echoed client input never counts.
+pub(crate) fn is_explicit_credit_error(kind_hint: &str, body: &str) -> bool {
+    let mut codes = vec![kind_hint.trim().to_ascii_lowercase()];
+    if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+        if v.is_object() {
+            codes.extend(
+                [
+                    v.pointer("/error/type"),
+                    v.pointer("/error/code"),
+                    v.get("type"),
+                    v.get("code"),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|c| c.trim().to_ascii_lowercase()),
+            );
+        }
+    }
+    if codes.iter().any(|c| NON_CREDIT_CODES.contains(&c.as_str())) {
+        return false;
+    }
+    codes
+        .iter()
+        .any(|c| CREDIT_ERROR_CODES.contains(&c.as_str()))
+        || is_billing_sentence(&extract_error_message(body))
+}
+
+fn has_reservation_signal(lower: &str) -> bool {
+    RESERVATION_SIGNALS.iter().any(|k| lower.contains(k))
+}
+
+fn json_credit_number(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
+}
+
+/// Structured credit fields of a JSON error body (top level or its `error`
+/// object), if it has any that decide the case.
+fn classify_credit_json(v: &Value, lower: &str) -> Option<ErrorKind> {
+    let top = v.as_object()?;
+    let mut found: Vec<(&str, f64)> = Vec::new();
+    for o in std::iter::once(top).chain(top.get("error").and_then(Value::as_object)) {
+        for f in CREDIT_JSON_FIELDS {
+            if let Some(n) = o.get(f).and_then(json_credit_number) {
+                found.push((f, n));
+            }
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    if found.iter().any(|(_, n)| *n <= 0.0) {
+        return Some(ErrorKind::CreditExhausted);
+    }
+    let affordable = found
+        .iter()
+        .any(|(f, n)| *f == "affordable_tokens" && *n > 0.0);
+    let remaining = found
+        .iter()
+        .any(|(f, n)| *f != "affordable_tokens" && *n > 0.0);
+    if affordable || (remaining && has_reservation_signal(lower)) {
+        return Some(ErrorKind::CreditReservation);
+    }
+    None
+}
+
+/// Leading number of `s` (digits, `.` decimals, `,` thousands separators),
+/// with an optional leading `-` sign, also before a currency sign
+/// (`-2500`, `-$3.20`, `- $3.20`).
+fn leading_number(s: &str) -> Option<f64> {
+    if let Some(rest) = s.strip_prefix('-') {
+        let rest = rest.trim_start_matches(|c: char| c == '$' || c.is_whitespace());
+        return unsigned_number(rest).map(|n| -n);
+    }
+    unsigned_number(s)
+}
+
+fn unsigned_number(s: &str) -> Option<f64> {
+    let raw: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .filter(|c| *c != ',')
+        .collect();
+    let raw = raw.trim_end_matches('.');
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn skip_separators(s: &str) -> &str {
+    s.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | '=' | '$' | ',' | '"' | '\'')
+    })
+}
+
+/// Words that may sit between a credit key and its number
+/// (`available credits: 0`, `balance is 0`). Any other word ends the search,
+/// so `balance: requires $2.00` never reads the requirement as the balance.
+const CREDIT_UNIT_WORDS: [&str; 11] = [
+    "credit",
+    "credits",
+    "usdc",
+    "micro-usdc",
+    "usd",
+    "balance",
+    "funds",
+    "is",
+    "remaining",
+    "left",
+    "now",
+];
+
+/// Numbers that follow each whole-word occurrence of `key` in lowercased `s`,
+/// past separators (`:`, `=`, `$`, `,`, quotes) and at most one unit word
+/// (see [`CREDIT_UNIT_WORDS`]). A leading `-` is read as a sign.
+fn numbers_after(s: &str, key: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = s[from..].find(key) {
+        let at = from + i;
+        from = at + key.len();
+        let boundary = s[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if !boundary {
+            continue;
+        }
+        let rest = &s[from..];
+        if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let rest = skip_separators(rest);
+        if let Some(n) = leading_number(rest) {
+            out.push(n);
+            continue;
+        }
+        let word_end = rest
+            .find(|c: char| !(c.is_ascii_alphabetic() || c == '-' || c == '_'))
+            .unwrap_or(rest.len());
+        if CREDIT_UNIT_WORDS.contains(&&rest[..word_end]) {
+            if let Some(n) = leading_number(skip_separators(&rest[word_end..])) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// Whether lowercased `s` holds `phrase` not glued to a preceding digit
+/// (`10 credits` is not `0 credits`).
+fn has_phrase(s: &str, phrase: &str) -> bool {
+    s.match_indices(phrase).any(|(i, _)| {
+        s[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_digit() && c != '.')
+    })
+}
+
+/// The human-readable message of an upstream error body: JSON
+/// `error.message`, `message`, `detail` or a string `error`, else the body
+/// itself, trimmed.
+pub(crate) fn extract_error_message(body: &str) -> String {
+    let trimmed = body.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let found = [
+            v.pointer("/error/message"),
+            v.get("message"),
+            v.get("detail"),
+            v.get("error"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|m| m.as_str().map(str::trim).filter(|m| !m.is_empty()));
+        if let Some(m) = found {
+            return m.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Classify an upstream credit error (an HTTP `402`, or a `400` / in-stream
+/// error that names credit) into [`ErrorKind::CreditReservation`] (credit is
+/// left, just not enough for this request) or [`ErrorKind::CreditExhausted`]
+/// (none left, or the body does not say). Deterministic and regex-free.
+pub(crate) fn classify_credit_body(body: &str) -> ErrorKind {
+    let lower = body.to_lowercase();
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if let Some(kind) = classify_credit_json(&v, &lower) {
+            return kind;
+        }
+    }
+    let available = numbers_after(&lower, "available");
+    let afford = numbers_after(&lower, "can only afford");
+    let balance = numbers_after(&lower, "balance");
+    let zero = available
+        .iter()
+        .chain(&afford)
+        .chain(&balance)
+        .any(|n| *n <= 0.0)
+        || ZERO_CREDIT_PHRASES.iter().any(|p| has_phrase(&lower, p));
+    if zero {
+        return ErrorKind::CreditExhausted;
+    }
+    if afford.iter().any(|n| *n > 0.0) {
+        return ErrorKind::CreditReservation;
+    }
+    if available.iter().chain(&balance).any(|n| *n > 0.0) && has_reservation_signal(&lower) {
+        return ErrorKind::CreditReservation;
+    }
+    if MAX_TOKENS_GUIDANCE.iter().any(|g| lower.contains(g)) {
+        return ErrorKind::CreditReservation;
+    }
+    ErrorKind::CreditExhausted
+}
+
 /// Classify a free-form upstream error into an [`ErrorKind`].
 ///
 /// Per-minute (TPM/RPM) rate limiting is checked *before* the broad
@@ -303,6 +640,14 @@ fn is_explicit_quota_exhaustion(s: &str) -> bool {
 /// `usage_limit_reached`, daily/weekly limits) always win.
 pub fn classify_error_text(kind_hint: &str, message: &str) -> ErrorKind {
     let s = format!("{kind_hint} {message}").to_ascii_lowercase();
+    if is_explicit_credit_error(kind_hint, message) {
+        return classify_credit_body(&s);
+    }
+    // A validation error echoes client input: nothing in it is a limit, so
+    // a client cannot turn one into a quota lock by choosing the words.
+    if is_validation_error(kind_hint, &s) {
+        return ErrorKind::Invalid;
+    }
     if is_explicit_quota_exhaustion(&s) {
         return ErrorKind::QuotaExhausted;
     }
@@ -379,6 +724,198 @@ mod tests {
             ),
             ErrorKind::Invalid
         );
+    }
+
+    const USDC_RESERVATION_PAYLOAD: &str = "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 1151431 (input bound 1048576, output bound 65536 tokens). Lower max_tokens or shorten the input.";
+
+    #[test]
+    fn credit_bodies_split_reservation_from_exhaustion() {
+        use ErrorKind::{CreditExhausted as Ex, CreditReservation as Res};
+        let cases: &[(&str, ErrorKind)] = &[
+            (USDC_RESERVATION_PAYLOAD, Res),
+            (
+                "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 0 (input bound 1048576, output bound 65536 tokens)",
+                Ex,
+            ),
+            (
+                "This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 12000.",
+                Res,
+            ),
+            (
+                "This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 0.",
+                Ex,
+            ),
+            ("Insufficient credit: available 0.5, requires 1.0", Res),
+            ("available: $1,250.75 but this request requires $2,000", Res),
+            ("", Ex),
+            ("Payment Required", Ex),
+            ("Your credit balance is too low to access the API.", Ex),
+            ("You have 0 credits left", Ex),
+            ("You have 10 credits left", Ex),
+            ("Account is out of credits", Ex),
+            ("Insufficient balance: balance $0.00", Ex),
+            ("Please use fewer max_tokens for this model", Res),
+            (
+                r#"{"error":{"message":"insufficient credit","available_micro_usdc":"0"}}"#,
+                Ex,
+            ),
+            (
+                r#"{"error":{"message":"insufficient credit for this request","available_micro_usdc":1151431}}"#,
+                Res,
+            ),
+            (r#"{"affordable_tokens": 4096, "message": "nope"}"#, Res),
+            (r#"{"remaining_credits": 0}"#, Ex),
+            (r#"{"available": 5, "message": "insufficient credit"}"#, Ex),
+            ("service unavailable", Ex),
+            // Negative balances are empty, whatever the request needs.
+            ("Insufficient credit: available -5", Ex),
+            ("Insufficient credit: available -2500, requires 100", Ex),
+            ("Insufficient balance: balance: -$0.12, requires $1.00", Ex),
+            (
+                "Insufficient credit: available: - $3.20 for this request",
+                Ex,
+            ),
+            // A positive balance short of the request is a reservation.
+            ("Insufficient balance: requires $2.00, balance $1.50", Res),
+            (
+                "Insufficient balance: balance $1.50 but this request requires $2.00",
+                Res,
+            ),
+        ];
+        for (body, want) in cases {
+            assert_eq!(classify_credit_body(body), *want, "{body}");
+        }
+    }
+
+    #[test]
+    fn in_stream_credit_errors_classify_as_credit() {
+        assert_eq!(
+            classify_error_text("payment_required", USDC_RESERVATION_PAYLOAD),
+            ErrorKind::CreditReservation
+        );
+        assert_eq!(
+            classify_error_text("insufficient_credit", "You have no credits"),
+            ErrorKind::CreditExhausted
+        );
+        assert_eq!(
+            classify_error_text("invalid_request_error", "Your credit balance is too low"),
+            ErrorKind::CreditExhausted
+        );
+        // Subscription quota stays quota, not credit.
+        assert_eq!(
+            classify_error_text("insufficient_quota", "You exceeded your current quota"),
+            ErrorKind::QuotaExhausted
+        );
+    }
+
+    #[test]
+    fn in_stream_validation_echoes_never_read_as_credit() {
+        // A client-chosen value echoed back inside a validation error.
+        assert_eq!(
+            classify_error_text(
+                "invalid_request_error",
+                "messages.0.content.0: Input tag 'your credit balance is too low' found using 'type' does not match any of the expected tags"
+            ),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            classify_error_text(
+                "invalid_request_error",
+                "Invalid value: 'out of credits'. Supported values are: 'none', 'auto' and 'required'."
+            ),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            classify_error_text("invalid_value", "Out of credits"),
+            ErrorKind::Invalid,
+            "a validation code wins over the message"
+        );
+        // Nor do echoed limit words become a quota lock.
+        assert_eq!(
+            classify_error_text(
+                "invalid_request_error",
+                "tools.0.type: Input tag 'daily limit reached for billing' found using 'type' does not match any of the expected tags"
+            ),
+            ErrorKind::Invalid
+        );
+        // The upstream's own billing error still is one.
+        assert_eq!(
+            classify_error_text(
+                "invalid_request_error",
+                "Your credit balance is too low to access the API."
+            ),
+            ErrorKind::CreditExhausted
+        );
+        assert_eq!(
+            classify_error_text("", "Error: insufficient credits for this request"),
+            ErrorKind::CreditExhausted
+        );
+    }
+
+    #[test]
+    fn billing_sentences_count_only_at_the_start() {
+        assert!(is_billing_sentence(
+            "Your credit balance is too low to access the API."
+        ));
+        assert!(is_billing_sentence("  error: Out of credits"));
+        assert!(!is_billing_sentence(
+            "tool_choice: 'out of credits' is not one of the choices"
+        ));
+        assert!(!is_billing_sentence("Out of credits: Invalid value"));
+        assert!(!is_billing_sentence(""));
+        assert!(is_explicit_credit_error(
+            "",
+            r#"{"error":{"code":"insufficient_credits"}}"#
+        ));
+        assert!(!is_explicit_credit_error(
+            "",
+            r#"{"error":{"code":"invalid_value","message":"Out of credits"}}"#
+        ));
+    }
+
+    #[test]
+    fn number_scan_respects_word_boundaries() {
+        assert_eq!(
+            numbers_after("unavailable 0", "available"),
+            Vec::<f64>::new()
+        );
+        assert_eq!(
+            numbers_after("available_credits: 0", "available"),
+            Vec::<f64>::new()
+        );
+        assert_eq!(
+            numbers_after("available credits: 0", "available"),
+            vec![0.0]
+        );
+        assert_eq!(
+            numbers_after("available 1151431.", "available"),
+            vec![1151431.0]
+        );
+        assert_eq!(numbers_after("available=0.5", "available"), vec![0.5]);
+        assert_eq!(numbers_after("available -2500", "available"), vec![-2500.0]);
+        assert_eq!(numbers_after("balance: -$0.12", "balance"), vec![-0.12]);
+        assert_eq!(numbers_after("balance is 0", "balance"), vec![0.0]);
+        // Only unit words are skipped: the requirement is not the balance.
+        assert_eq!(
+            numbers_after("balance: requires $2.00", "balance"),
+            Vec::<f64>::new()
+        );
+    }
+
+    #[test]
+    fn error_messages_are_extracted_from_json_envelopes() {
+        assert_eq!(
+            extract_error_message(r#"{"error":{"type":"x","message":" Not enough credits "}}"#),
+            "Not enough credits"
+        );
+        assert_eq!(extract_error_message(r#"{"message":"m"}"#), "m");
+        assert_eq!(extract_error_message(r#"{"detail":"d"}"#), "d");
+        assert_eq!(extract_error_message(r#"{"error":"e"}"#), "e");
+        assert_eq!(
+            extract_error_message(r#"{"error":{"code":402}}"#),
+            r#"{"error":{"code":402}}"#
+        );
+        assert_eq!(extract_error_message("  plain text "), "plain text");
     }
 
     #[test]

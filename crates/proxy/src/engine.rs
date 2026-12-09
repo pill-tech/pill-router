@@ -23,14 +23,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::backend::{CanonicalStream, ExecContext, ExecError};
-use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent, Usage};
+use crate::canonical::{
+    CanonicalRequest, ErrorKind, StreamEvent, Usage, classify_credit_body, extract_error_message,
+    is_explicit_credit_error,
+};
 use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, gemini};
 use crate::oauth::{
     is_anthropic_terse_oauth_429, normalize_oauth_body, oauth_target, parse_codex_headers,
     parse_unified_headers,
 };
-use crate::pool::{Admission, InFlightGuard};
+use crate::pool::{
+    Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
+    CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, sanitize_credit_message,
+};
 use crate::sniff::{BodyKind, sniff_body};
 use crate::sse::SseParser;
 use crate::state::{ProxyState, RequestGuard};
@@ -683,6 +689,264 @@ pub(crate) fn retry_hint(h: &HeaderMap, body: &str) -> Option<ChronoDuration> {
     None
 }
 
+/// Whether an upstream `400` is a credit error (some providers answer an
+/// empty balance with a 400, not a 402). Only the upstream's own credit code,
+/// or a billing sentence that opens the error message, counts (see
+/// [`is_explicit_credit_error`]); a validation error that echoes a client
+/// field or value stays a client error.
+pub(crate) fn is_credit_400(body: &str) -> bool {
+    is_explicit_credit_error("", body)
+}
+
+/// What one request learnt about upstream credit across its targets, for the
+/// all-targets-failed answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct CreditFailure {
+    /// A target had credit, but not enough to reserve this request.
+    pub reservation: bool,
+    /// A target had no usable credit left.
+    pub exhausted: bool,
+    /// An upstream answered with HTTP 402.
+    pub upstream_402: bool,
+    /// Longest credit-breaker cooldown installed or still running.
+    pub cooldown: Option<ChronoDuration>,
+    /// Another target failed in a way a retry may get past (overload, rate
+    /// limit, network), so the client is not told to stop retrying.
+    pub had_retryable_failure: bool,
+}
+
+impl CreditFailure {
+    pub(crate) fn any(&self) -> bool {
+        self.reservation || self.exhausted
+    }
+
+    pub(crate) fn note(
+        &mut self,
+        kind: CreditWarningKind,
+        upstream_status: Option<u16>,
+        cooldown: Option<ChronoDuration>,
+    ) {
+        match kind {
+            CreditWarningKind::LowCredit => self.reservation = true,
+            CreditWarningKind::Exhausted => self.exhausted = true,
+        }
+        self.upstream_402 |= upstream_status == Some(402);
+        if let Some(c) = cooldown {
+            self.cooldown = Some(self.cooldown.map_or(c, |cur| cur.max(c)));
+        }
+    }
+
+    /// Fold in what another target of the same request learnt.
+    pub(crate) fn merge(&mut self, other: &CreditFailure) {
+        self.reservation |= other.reservation;
+        self.exhausted |= other.exhausted;
+        self.upstream_402 |= other.upstream_402;
+        self.had_retryable_failure |= other.had_retryable_failure;
+        if let Some(c) = other.cooldown {
+            self.cooldown = Some(self.cooldown.map_or(c, |cur| cur.max(c)));
+        }
+    }
+
+    /// Fold in out-of-credit breakers that skipped this request's API
+    /// targets outright (no attempt, so no note of their own).
+    pub(crate) fn absorb_pool(&mut self, state: &ProxyState, cfg: &RouterConfig, plan: &RoutePlan) {
+        for tier in &plan.tiers {
+            let PlannedTierKind::Api { providers } = &tier.kind else {
+                continue;
+            };
+            for id in providers {
+                let Some(p) = cfg.api_provider(id) else {
+                    continue;
+                };
+                let model = p.upstream_model(&plan.model);
+                if let Some(sig) = state.pool.credit_signal(&p.id, model) {
+                    self.note(sig.kind, sig.upstream_status, sig.cooldown);
+                }
+            }
+        }
+    }
+
+    /// `Retry-After` seconds for an out-of-credit answer, within `5..=300`.
+    pub(crate) fn retry_after_secs(&self) -> i64 {
+        self.cooldown
+            .map_or(CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, |c| {
+                c.num_seconds() + i64::from(c.subsec_nanos() > 0)
+            })
+            .clamp(
+                CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS,
+                CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
+            )
+    }
+
+    /// The client answer once every target failed and one of them for lack
+    /// of upstream credit: a `503` that blames the upstream, never a raw
+    /// `402` that reads as if the router itself were out of funds. `last`
+    /// is sanitized (no control characters, no key-like strings, bounded).
+    pub(crate) fn response(&self, client: ApiDialect, last: &str) -> Response {
+        let last = sanitize_credit_message(&extract_error_message(last));
+        let msg = if self.reservation {
+            format!(
+                concat!(
+                    "an upstream provider does not have enough credit left to reserve this ",
+                    "request (smaller requests can still go through); try fewer max_tokens ",
+                    "or a shorter input. Last error: {}"
+                ),
+                last
+            )
+        } else {
+            format!(
+                concat!(
+                    "an upstream provider is out of credit for this model; the router keeps ",
+                    "serving other models and retries this one shortly. Last error: {}"
+                ),
+                last
+            )
+        };
+        let mut resp = error_response(
+            client,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            &msg,
+        );
+        let h = resp.headers_mut();
+        if self.upstream_402 {
+            h.insert(
+                "x-pill-router-upstream-status",
+                HeaderValue::from_static("402"),
+            );
+        }
+        if self.reservation {
+            h.insert(
+                "x-pill-router-error",
+                HeaderValue::from_static("upstream_credit_reservation"),
+            );
+            // Retrying the same request only helps where another target
+            // failed for a passing reason.
+            if !self.had_retryable_failure {
+                h.insert("x-should-retry", HeaderValue::from_static("false"));
+            }
+        } else {
+            h.insert(
+                "x-pill-router-error",
+                HeaderValue::from_static("upstream_credit_exhausted"),
+            );
+            h.insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(self.retry_after_secs()),
+            );
+        }
+        resp
+    }
+}
+
+/// Credit failures of one API provider's keys for one request.
+#[derive(Debug, Default)]
+pub(crate) struct KeyCredit {
+    low: bool,
+    none: bool,
+    status: Option<StatusCode>,
+    retry: Option<ChronoDuration>,
+    /// The upstream's error message (not its JSON envelope).
+    message: String,
+}
+
+impl KeyCredit {
+    /// One key answered with a credit error.
+    pub(crate) fn note(
+        &mut self,
+        kind: ErrorKind,
+        status: Option<StatusCode>,
+        headers: &HeaderMap,
+        text: &str,
+    ) {
+        if kind == ErrorKind::CreditReservation {
+            self.low = true;
+        } else {
+            self.none = true;
+            self.retry = retry_hint(headers, text).or(self.retry);
+        }
+        if self.status != Some(StatusCode::PAYMENT_REQUIRED) {
+            self.status = status.or(self.status);
+        }
+        self.message = extract_error_message(text);
+    }
+
+    /// Decide for the provider once it is done with this request.
+    ///
+    /// `complete`: every key answered with a credit (or auth) error. A
+    /// reservation shortfall on any key then records a low-credit warning and
+    /// nothing else: smaller requests and sibling models keep going, so no
+    /// lock and no breaker. Otherwise an out-of-credit key records the
+    /// warning and opens the breaker of this upstream model only (bounded,
+    /// with a half-open probe after), never a provider-wide lock.
+    ///
+    /// Not `complete` (a later key failed for another reason): only a
+    /// reservation shortfall is kept, as a warning; a partial out-of-credit
+    /// verdict trips nothing.
+    ///
+    /// Returns the request's credit note and, when credit decided the
+    /// provider, the failover message.
+    pub(crate) fn finish(
+        &self,
+        state: &ProxyState,
+        p: &ApiProviderConfig,
+        upstream_model: &str,
+        complete: bool,
+    ) -> (CreditFailure, Option<String>) {
+        let mut note = CreditFailure::default();
+        let status = self.status.map(|s| s.as_u16());
+        let (kind, cooldown, what) = if self.low {
+            (
+                CreditWarningKind::LowCredit,
+                None,
+                "lacks credit for this request",
+            )
+        } else if self.none && complete {
+            let cooldown = state
+                .pool
+                .trip_credit_breaker(p, upstream_model, self.retry);
+            (
+                CreditWarningKind::Exhausted,
+                Some(cooldown),
+                "is out of credit",
+            )
+        } else {
+            return (note, None);
+        };
+        state
+            .pool
+            .record_credit_warning(&p.id, kind, upstream_model, &self.message, status);
+        note.note(kind, status, cooldown);
+        (
+            note,
+            Some(format!("provider `{}` {what}: {}", p.id, self.message)),
+        )
+    }
+
+    /// The provider is left early after a failure a retry may get past
+    /// (overload, rate limit, network): settle what earlier keys said (see
+    /// [`KeyCredit::finish`], not `complete`) and mark the request retryable.
+    pub(crate) fn left_early(
+        &self,
+        state: &ProxyState,
+        p: &ApiProviderConfig,
+        upstream_model: &str,
+    ) -> CreditFailure {
+        let (mut note, _) = self.finish(state, p, upstream_model, false);
+        note.had_retryable_failure = true;
+        note
+    }
+}
+
+/// Error event kind for an upstream rejection.
+fn rejection_label(kind: ErrorKind) -> String {
+    match kind {
+        ErrorKind::CreditReservation => "credit_reservation".into(),
+        ErrorKind::CreditExhausted => "credit_exhausted".into(),
+        k => format!("{k:?}").to_lowercase(),
+    }
+}
+
 /// Classify a non-2xx upstream status.
 fn classify_status(
     status: StatusCode,
@@ -694,15 +958,26 @@ fn classify_status(
     if code == 401 || code == 403 {
         return ErrorKind::Auth;
     }
+    // A 402 is always about the upstream's prepaid credit, never the request.
+    if status == StatusCode::PAYMENT_REQUIRED {
+        return classify_credit_body(body);
+    }
+    if status == StatusCode::BAD_REQUEST && is_credit_400(body) {
+        return classify_credit_body(body);
+    }
     if code == 429 {
         let unified_rejected = headers
             .get("anthropic-ratelimit-unified-status")
             .and_then(|v| v.to_str().ok())
             == Some("rejected");
-        let quota_text =
-            crate::canonical::classify_error_text("", body) == ErrorKind::QuotaExhausted;
-        return if unified_rejected || quota_text {
+        let text_kind = crate::canonical::classify_error_text("", body);
+        return if unified_rejected || text_kind == ErrorKind::QuotaExhausted {
             ErrorKind::QuotaExhausted
+        } else if matches!(
+            text_kind,
+            ErrorKind::CreditReservation | ErrorKind::CreditExhausted
+        ) {
+            text_kind
         } else {
             ErrorKind::Transient
         };
@@ -900,6 +1175,9 @@ fn stream_error_status(kind: ErrorKind) -> StatusCode {
         ErrorKind::QuotaExhausted => StatusCode::TOO_MANY_REQUESTS,
         ErrorKind::Invalid => StatusCode::BAD_REQUEST,
         ErrorKind::Transient | ErrorKind::Auth | ErrorKind::Other => StatusCode::BAD_GATEWAY,
+        ErrorKind::CreditReservation | ErrorKind::CreditExhausted => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
 }
 
@@ -917,6 +1195,7 @@ pub(crate) fn assembled_response(
             ErrorKind::Invalid => "invalid_request_error",
             ErrorKind::Auth => "authentication_error",
             ErrorKind::Transient | ErrorKind::Other => "api_error",
+            ErrorKind::CreditReservation | ErrorKind::CreditExhausted => "overloaded_error",
         };
         return error_response(
             client,
@@ -1192,6 +1471,9 @@ impl Settle {
                     );
                 }
             }
+            // A credit error after commit: no lock (as in `Engine::reject`);
+            // the event is recorded above and the session moves off this target.
+            ErrorKind::CreditReservation | ErrorKind::CreditExhausted => {}
             // Not the target's fault: recorded only, as in `Engine::reject`.
             ErrorKind::Invalid | ErrorKind::Other => return,
         }
@@ -1219,6 +1501,8 @@ struct Engine<'a> {
     strip_usage_chunk: bool,
     /// The last attempt failed with a transient error (set by `reject`).
     transient_failure: AtomicBool,
+    /// Upstream credit failures seen by this request, across targets.
+    credit: parking_lot::Mutex<CreditFailure>,
 }
 
 impl<'a> Engine<'a> {
@@ -1302,9 +1586,35 @@ impl<'a> Engine<'a> {
             &self.plan.model,
             Some(&t.key),
             status.map(|s| s.as_u16()),
-            &format!("{kind:?}").to_lowercase(),
+            &rejection_label(kind),
             msg,
         );
+    }
+
+    /// Note an upstream credit failure for the all-targets-failed answer.
+    fn note_credit(
+        &self,
+        kind: CreditWarningKind,
+        status: Option<StatusCode>,
+        cooldown: Option<ChronoDuration>,
+    ) {
+        self.credit
+            .lock()
+            .note(kind, status.map(|s| s.as_u16()), cooldown);
+    }
+
+    /// Settle an API provider's key credit (see [`KeyCredit::finish`]) into
+    /// this request's credit note; the failover message when credit decided.
+    fn finish_credit(
+        &self,
+        credit: &KeyCredit,
+        p: &ApiProviderConfig,
+        upstream_model: &str,
+        complete: bool,
+    ) -> Option<String> {
+        let (note, msg) = credit.finish(self.state, p, upstream_model, complete);
+        self.credit.lock().merge(&note);
+        msg
     }
 
     /// An empty completion from `t`: recorded, but the target is not locked,
@@ -1338,6 +1648,11 @@ impl<'a> Engine<'a> {
         self.record_rejection(t, kind, status, msg);
         self.transient_failure
             .store(kind == ErrorKind::Transient, Ordering::Relaxed);
+        if matches!(kind, ErrorKind::Transient | ErrorKind::QuotaExhausted) {
+            // A retry may get past this one, so a credit answer must not
+            // tell the client to stop retrying.
+            self.credit.lock().had_retryable_failure = true;
+        }
         match kind {
             ErrorKind::QuotaExhausted => {
                 self.state
@@ -1378,6 +1693,15 @@ impl<'a> Engine<'a> {
                         msg,
                     );
                 }
+            }
+            // Subscription targets: no lock (a prepaid-credit error is not a
+            // quota window); the request fails over and the answer says why.
+            // API providers handle credit in `attempt_api` instead.
+            ErrorKind::CreditReservation => {
+                self.note_credit(CreditWarningKind::LowCredit, status, None);
+            }
+            ErrorKind::CreditExhausted => {
+                self.note_credit(CreditWarningKind::Exhausted, status, None);
             }
             // The admission guard releases an undecided half-open probe.
             ErrorKind::Invalid | ErrorKind::Other => {}
@@ -1889,6 +2213,7 @@ impl<'a> Engine<'a> {
                 .collect()
         };
         let mut last = String::new();
+        let mut credit = KeyCredit::default();
         for key in key_iter {
             let headers = auth_headers(p, key.as_deref(), self.ctx.anthropic_beta.as_deref());
             let guard = self.state.pool.start(&p.id);
@@ -1926,19 +2251,40 @@ impl<'a> Engine<'a> {
                     last = text;
                     continue;
                 }
+                // Credit belongs to a key's account: try the next key, then
+                // decide for the provider once every key has answered.
+                Err((
+                    kind @ (ErrorKind::CreditReservation | ErrorKind::CreditExhausted),
+                    status,
+                    headers,
+                    text,
+                )) => {
+                    self.record_rejection(&target, kind, status, &text);
+                    credit.note(kind, status, &headers, &text);
+                    last = text;
+                    continue;
+                }
                 // An invalid request fails the same everywhere: answer the
                 // client now, including an in-stream error before any output
                 // (`status` is then `None`), instead of failing over.
                 Err((ErrorKind::Invalid, status, _, text)) => {
+                    self.finish_credit(&credit, p, &target.upstream_model, false);
                     self.reject(&target, sent_at, ErrorKind::Invalid, status, None, &text);
                     return Outcome::Client(self.invalid_request(status, &text, p.dialect));
                 }
+                // A later key failed for another reason: an earlier key's
+                // reservation shortfall still stays visible.
                 Err((kind, status, headers, text)) => {
+                    self.finish_credit(&credit, p, &target.upstream_model, false);
                     let retry = retry_hint(&headers, &text);
                     self.reject(&target, sent_at, kind, status, retry, &text);
                     return Outcome::Next(text);
                 }
             }
+        }
+        if let Some(msg) = self.finish_credit(&credit, p, &target.upstream_model, true) {
+            drop(admission);
+            return Outcome::Next(msg);
         }
         drop(admission);
         Outcome::Next(format!("all keys rejected: {last}"))
@@ -2609,6 +2955,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         request_guard: Some(guard),
         strip_usage_chunk: false,
         transient_failure: AtomicBool::new(false),
+        credit: parking_lot::Mutex::new(CreditFailure::default()),
     };
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip
@@ -2764,6 +3111,12 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         "all_targets_failed",
         &last,
     );
+    // Targets skipped by an out-of-credit breaker count as credit failures.
+    let mut credit = *engine.credit.lock();
+    credit.absorb_pool(state, &cfg, &plan);
+    if credit.any() {
+        return credit.response(client, &last);
+    }
     error_response(
         client,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -2815,6 +3168,212 @@ mod tests {
                 <= ChronoDuration::days(8)
         );
         assert_eq!(retry_hint(&hdrs(&[("retry-after", "-5")]), ""), None);
+    }
+
+    #[test]
+    fn credit_statuses_classify_as_credit_never_invalid() {
+        let h = HeaderMap::new();
+        let st = |code: u16, body: &str| {
+            classify_status(StatusCode::from_u16(code).unwrap(), &h, body, &[402])
+        };
+        let usdc_reservation_payload = "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 1151431 (input bound 1048576, output bound 65536 tokens)";
+        assert_eq!(
+            st(402, usdc_reservation_payload),
+            ErrorKind::CreditReservation
+        );
+        assert_eq!(
+            st(
+                402,
+                &usdc_reservation_payload.replace("available 1151431", "available 0")
+            ),
+            ErrorKind::CreditExhausted
+        );
+        assert_eq!(
+            st(
+                402,
+                r#"{"error":{"message":"This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 12000.","code":402}}"#
+            ),
+            ErrorKind::CreditReservation
+        );
+        assert_eq!(
+            st(
+                402,
+                r#"{"error":{"message":"This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 0.","code":402}}"#
+            ),
+            ErrorKind::CreditExhausted
+        );
+        assert_eq!(
+            st(402, "Insufficient credit: available 0.5, requires 1.0"),
+            ErrorKind::CreditReservation
+        );
+        assert_eq!(st(402, ""), ErrorKind::CreditExhausted);
+        assert_eq!(st(402, "Payment Required"), ErrorKind::CreditExhausted);
+        assert_eq!(
+            st(
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#
+            ),
+            ErrorKind::CreditExhausted
+        );
+        assert_eq!(
+            st(
+                400,
+                r#"{"error":{"type":"invalid_request_error","message":"max_tokens: must be positive"}}"#
+            ),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            st(
+                429,
+                r#"{"error":{"type":"insufficient_quota","message":"You exceeded your current quota"}}"#
+            ),
+            ErrorKind::QuotaExhausted
+        );
+        // A 429 that names credit is a credit error, never a rate limit.
+        assert_eq!(
+            st(
+                429,
+                r#"{"error":{"type":"rate_limit_error","message":"Your credit balance is too low"}}"#
+            ),
+            ErrorKind::CreditExhausted
+        );
+        assert_eq!(
+            st(429, "You have insufficient credits"),
+            ErrorKind::CreditExhausted
+        );
+        assert_eq!(st(429, "slow down"), ErrorKind::Transient);
+    }
+
+    #[test]
+    fn a_validation_400_that_echoes_a_client_field_is_never_credit() {
+        let st =
+            |body: &str| classify_status(StatusCode::BAD_REQUEST, &HeaderMap::new(), body, &[]);
+        for body in [
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"insufficient_balance: Extra inputs are not permitted"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"Unrecognized request argument supplied: insufficient_credit"}}"#,
+            r#"{"error":{"message":"Unknown field `out_of_credits`: credit balance is too low"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"insufficient_credits must be a string"}}"#,
+            "insufficient_balance: Extra inputs are not permitted",
+            // Echoed client values (Anthropic tag, OpenAI enum value).
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.0: Input tag 'your credit balance is too low' found using 'type' does not match any of the expected tags"}}"#,
+            r#"{"error":{"message":"Invalid value: 'out of credits'. Supported values are: 'none', 'auto' and 'required'.","type":"invalid_request_error","param":"tool_choice","code":"invalid_value"}}"#,
+            r#"{"error":{"message":"Out of credits","type":"invalid_request_error","code":"invalid_value"}}"#,
+            "tool_choice: 'your credit balance is too low' is not valid",
+        ] {
+            assert!(!is_credit_400(body), "{body}");
+            assert_eq!(st(body), ErrorKind::Invalid, "{body}");
+        }
+        for body in [
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#,
+            r#"{"error":{"type":"insufficient_balance","message":"payment needed"}}"#,
+            r#"{"error":{"code":"credit_balance_too_low","message":"x"}}"#,
+            r#"{"code":"BILLING_ERROR"}"#,
+            "Your account has insufficient credits for this model",
+        ] {
+            assert!(is_credit_400(body), "{body}");
+            assert_eq!(st(body), ErrorKind::CreditExhausted, "{body}");
+        }
+    }
+
+    #[test]
+    fn credit_failure_answers_503_with_scoped_headers() {
+        let mut c = CreditFailure::default();
+        assert!(!c.any());
+        c.note(
+            CreditWarningKind::Exhausted,
+            Some(402),
+            Some(ChronoDuration::seconds(86_400)),
+        );
+        let r = c.response(ApiDialect::AnthropicMessages, "boom");
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let hv =
+            |r: &Response, n: &str| r.headers().get(n).map(|v| v.to_str().unwrap().to_string());
+        assert_eq!(
+            hv(&r, "x-pill-router-upstream-status").as_deref(),
+            Some("402")
+        );
+        assert_eq!(
+            hv(&r, "x-pill-router-error").as_deref(),
+            Some("upstream_credit_exhausted")
+        );
+        assert_eq!(hv(&r, "retry-after").as_deref(), Some("300"));
+        assert_eq!(hv(&r, "x-should-retry"), None);
+
+        let mut short = CreditFailure::default();
+        short.note(
+            CreditWarningKind::Exhausted,
+            Some(400),
+            Some(ChronoDuration::milliseconds(1500)),
+        );
+        let r = short.response(ApiDialect::OpenaiChat, "boom");
+        assert_eq!(hv(&r, "retry-after").as_deref(), Some("5"));
+        assert_eq!(hv(&r, "x-pill-router-upstream-status"), None);
+
+        // A reservation shortfall wins over exhaustion elsewhere.
+        c.note(CreditWarningKind::LowCredit, Some(402), None);
+        let r = c.response(ApiDialect::OpenaiChat, "boom");
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            hv(&r, "x-pill-router-error").as_deref(),
+            Some("upstream_credit_reservation")
+        );
+        assert_eq!(hv(&r, "x-should-retry").as_deref(), Some("false"));
+        assert_eq!(hv(&r, "retry-after"), None);
+
+        // Another target failed for a passing reason: retrying may help.
+        let mut retryable = c;
+        retryable.merge(&CreditFailure {
+            had_retryable_failure: true,
+            ..Default::default()
+        });
+        let r = retryable.response(ApiDialect::OpenaiChat, "boom");
+        assert_eq!(hv(&r, "x-should-retry"), None);
+    }
+
+    #[tokio::test]
+    async fn credit_503_copy_is_clean_and_sanitized() {
+        let mut c = CreditFailure::default();
+        c.note(CreditWarningKind::LowCredit, Some(402), None);
+        let last = r#"{"error":{"type":"insufficient_credit","message":"Insufficient USDC credit for the request reservation: requires 5, available 1 (key sk-abcdef1234567890)"}}"#;
+        let v = body_json(c.response(ApiDialect::OpenaiChat, last)).await;
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("  "), "{msg}");
+        assert!(!msg.contains('{'), "{msg}");
+        assert!(!msg.contains("sk-abc"), "{msg}");
+        assert!(
+            msg.ends_with(
+                "Last error: Insufficient USDC credit for the request reservation: requires 5, available 1 (key [redacted]"
+            ),
+            "{msg}"
+        );
+        assert_eq!(v["error"]["type"], "overloaded_error");
+        let mut e = CreditFailure::default();
+        e.note(CreditWarningKind::Exhausted, None, None);
+        let v = body_json(e.response(ApiDialect::OpenaiChat, "gone")).await;
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("  "), "{msg}");
+        assert!(msg.ends_with("Last error: gone"), "{msg}");
+    }
+
+    #[test]
+    fn stream_credit_errors_are_503_overloaded() {
+        assert_eq!(
+            stream_error_status(ErrorKind::CreditReservation),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            stream_error_status(ErrorKind::CreditExhausted),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            rejection_label(ErrorKind::CreditReservation),
+            "credit_reservation"
+        );
+        assert_eq!(
+            rejection_label(ErrorKind::CreditExhausted),
+            "credit_exhausted"
+        );
+        assert_eq!(rejection_label(ErrorKind::QuotaExhausted), "quotaexhausted");
     }
 
     #[test]

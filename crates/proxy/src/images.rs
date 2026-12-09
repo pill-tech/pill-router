@@ -445,7 +445,8 @@ fn openai_images(v: &Value, default_mime: &str) -> Vec<(String, String)> {
 enum Attempt {
     Done(Vec<(String, String)>, Value),
     Client(Response),
-    Next(String),
+    /// The next provider, with what this one's keys said about credit.
+    Next(String, crate::engine::CreditFailure),
 }
 
 /// One provider: rotate keys on 401/403, fail over on 429/5xx/network/empty.
@@ -487,6 +488,7 @@ async fn try_provider(
     };
     let timeout = std::time::Duration::from_secs(p.timeout_secs.max(1));
     let mut last = String::new();
+    let mut credit = crate::engine::KeyCredit::default();
     for secret in secrets {
         // Dialect auth + custom headers, deduplicated case-insensitively.
         let headers = auth_headers(p, secret.as_deref(), None);
@@ -501,7 +503,7 @@ async fn try_provider(
             Err(e) => {
                 state.pool.record_failure(p, &upstream_model);
                 upstream_error(state, model, &key, None, &e.to_string());
-                return Attempt::Next(e.to_string());
+                return Attempt::Next(e.to_string(), credit.left_early(state, p, &upstream_model));
             }
         };
         let status = resp.status().as_u16();
@@ -511,12 +513,15 @@ async fn try_provider(
             Ok(Err(e)) => {
                 state.pool.record_failure(p, &upstream_model);
                 upstream_error(state, model, &key, Some(status), &e.to_string());
-                return Attempt::Next(e.to_string());
+                return Attempt::Next(e.to_string(), credit.left_early(state, p, &upstream_model));
             }
             Err(_) => {
                 state.pool.record_failure(p, &upstream_model);
                 upstream_error(state, model, &key, Some(status), "timed out reading body");
-                return Attempt::Next("timed out reading upstream body".into());
+                return Attempt::Next(
+                    "timed out reading upstream body".into(),
+                    credit.left_early(state, p, &upstream_model),
+                );
             }
         };
         if !(200..300).contains(&status) {
@@ -524,6 +529,18 @@ async fn try_provider(
             match status {
                 401 | 403 => {
                     // Next key of this provider; then the next provider.
+                    last = text;
+                    continue;
+                }
+                // Upstream credit: next key, then fail over (never a raw 402).
+                402 | 400 if status == 402 || crate::engine::is_credit_400(&text) => {
+                    let kind = crate::canonical::classify_credit_body(&text);
+                    credit.note(
+                        kind,
+                        StatusCode::from_u16(status).ok(),
+                        &resp_headers,
+                        &text,
+                    );
                     last = text;
                     continue;
                 }
@@ -537,14 +554,18 @@ async fn try_provider(
                         "429",
                         Some(sent_at),
                     );
-                    return Attempt::Next(text);
+                    return Attempt::Next(text, credit.left_early(state, p, &upstream_model));
                 }
-                408 | 409 | 425 => return Attempt::Next(text),
+                408 | 409 | 425 => {
+                    return Attempt::Next(text, credit.left_early(state, p, &upstream_model));
+                }
                 s if s >= 500 => {
                     state.pool.record_failure(p, &upstream_model);
-                    return Attempt::Next(text);
+                    return Attempt::Next(text, credit.left_early(state, p, &upstream_model));
                 }
                 _ => {
+                    // An earlier key's reservation shortfall stays visible.
+                    credit.finish(state, p, &upstream_model, false);
                     return Attempt::Client(err(
                         StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
                         &text,
@@ -578,7 +599,10 @@ async fn try_provider(
                 Some(status),
                 "upstream returned no images",
             );
-            return Attempt::Next("upstream returned no images".into());
+            return Attempt::Next(
+                "upstream returned no images".into(),
+                credit.left_early(state, p, &upstream_model),
+            );
         }
         if p.dialect != ApiDialect::GeminiNative {
             // The client gets exactly the images that are billed.
@@ -588,7 +612,11 @@ async fn try_provider(
         }
         return Attempt::Done(images, v);
     }
-    Attempt::Next(format!("all keys rejected: {last}"))
+    let (note, msg) = credit.finish(state, p, &upstream_model, true);
+    Attempt::Next(
+        msg.unwrap_or_else(|| format!("all keys rejected: {last}")),
+        note,
+    )
 }
 
 /// A harness failure: lock the account only for quota and rate limits (as
@@ -758,6 +786,8 @@ pub async fn handle_images(
     let mut gemini_parts: Option<Result<Vec<Value>, String>> = None;
     let harness_text = harness_prompt(&prompt, &body);
     let mut last = LastError::new();
+    // What this request's own attempts learnt about upstream credit.
+    let mut credit = crate::engine::CreditFailure::default();
     for tier in &plan.tiers {
         match &tier.kind {
             PlannedTierKind::Api { providers } => {
@@ -829,7 +859,10 @@ pub async fn handle_images(
                             return json_response(StatusCode::OK, out);
                         }
                         Attempt::Client(resp) => return resp,
-                        Attempt::Next(e) => last.failed(e),
+                        Attempt::Next(e, c) => {
+                            last.failed(e);
+                            credit.merge(&c);
+                        }
                     }
                 }
             }
@@ -925,6 +958,11 @@ pub async fn handle_images(
                 }
             }
         }
+    }
+    // Providers skipped by an out-of-credit breaker count too.
+    credit.absorb_pool(state, &cfg, &plan);
+    if credit.any() {
+        return credit.response(ApiDialect::OpenaiChat, &last.msg);
     }
     err(
         StatusCode::SERVICE_UNAVAILABLE,

@@ -80,9 +80,22 @@ export interface Runway {
   reason: string
 }
 
+export type AccountAttention = { kind: "needs_signin" | "validation_required" | "locked"; account_id: string; provider: Provider }
+
+/** One API provider model whose upstream reported a credit problem. */
+export type CreditAttention = {
+  kind: "low_credit" | "credit_exhausted"
+  provider_id: string
+  provider_name: string
+  model: string
+  message: string
+  at: Iso
+}
+
 export type Attention =
-  | { kind: "needs_signin" | "validation_required" | "locked"; account_id: string; provider: Provider }
+  | AccountAttention
   | { kind: "grant_expiring"; grant_id: string; account_id: string; expires_at: Iso }
+  | CreditAttention
 
 export interface ModelPool {
   model: string
@@ -238,6 +251,18 @@ export interface ModelBreakerHealth {
 }
 
 /**
+ * Latest credit problem an API provider's upstream reported. `low_credit`: credit is left but too
+ * little for some requests (the provider stays available). `exhausted`: none left for `model`.
+ */
+export interface CreditWarning {
+  kind: "low_credit" | "exhausted"
+  model: string
+  at: Iso
+  message: string
+  upstream_status?: number
+}
+
+/**
  * `available` / `skip_reason` are provider-wide (disabled, spend caps). Breakers are per upstream
  * model in `model_breakers`; `breaker`, `open_until` and `consecutive_failures` summarise the worst.
  */
@@ -260,6 +285,7 @@ export interface ProviderHealth {
   available: boolean
   skip_reason: string | null
   model_breakers?: ModelBreakerHealth[]
+  credit_warning?: CreditWarning | null
 }
 
 /**

@@ -853,6 +853,11 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
           {b.text}
         </span>
         {b.models && b.models.length > 0 ? <DegradedModels models={b.models} providerName={p.name || p.id} /> : null}
+        {h?.credit_warning ? (
+          <span className="tag tag-crit" title={h.credit_warning.message}>
+            {h.credit_warning.kind === "exhausted" ? "Out of credit" : "Low credit"}
+          </span>
+        ) : null}
       </div>
       <div className="acts">
         <Button className="btn btn-sm" aria-label={`Edit ${p.name || p.id}`} onClick={() => onEdit(p)}>

@@ -483,6 +483,10 @@ impl ControlPlane {
         for key in &u.api_keys {
             self.db.add_api_provider_key(&self.vault, &id, key)?;
         }
+        if !u.api_keys.is_empty() {
+            // New keys may have fresh credit: drop the old credit verdict.
+            self.proxy.pool.clear_credit_state(&id);
+        }
         self.provider_view(p)
     }
 
@@ -518,6 +522,8 @@ impl ControlPlane {
             Ok(())
         })?;
         self.db.delete_api_provider(&id)?;
+        // A provider re-created under this id starts without old verdicts.
+        self.proxy.pool.clear_credit_state(&id);
         Ok(json!({"deleted": id, "routes_updated": referenced}))
     }
 

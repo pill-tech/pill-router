@@ -280,9 +280,13 @@ pub fn is_anthropic_terse_oauth_429(
     {
         return false;
     }
-    if crate::canonical::classify_error_text("", body)
-        == crate::canonical::ErrorKind::QuotaExhausted
-    {
+    // A real limit or a credit error is never the terse transport refusal.
+    if matches!(
+        crate::canonical::classify_error_text("", body),
+        crate::canonical::ErrorKind::QuotaExhausted
+            | crate::canonical::ErrorKind::CreditReservation
+            | crate::canonical::ErrorKind::CreditExhausted
+    ) {
         return false;
     }
     let Ok(v) = serde_json::from_str::<Value>(body) else {

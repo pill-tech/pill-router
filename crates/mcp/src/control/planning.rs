@@ -9,6 +9,7 @@ use pill_router_core::SubscriptionProvider;
 use pill_router_core::routing::{PlannedTierKind, account_key};
 use pill_router_core::usage::UsageTotals;
 use pill_router_planner::{PlannerInput, ResetPlan, plan, provider_name};
+use pill_router_proxy::pool::CreditWarningKind;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
 
@@ -114,6 +115,35 @@ impl ControlPlane {
                     .push(json!({"kind": "locked", "account_id": a.id, "provider": a.provider}));
             }
         }
+        // API provider models whose upstream reported a credit problem: one
+        // flag per (provider, model); the headline counts providers.
+        let mut credit_warnings = 0usize;
+        for prov in &cfg.api_providers {
+            let warnings = self.proxy.pool.credit_warnings(&prov.id);
+            if warnings.is_empty() {
+                continue;
+            }
+            credit_warnings += 1;
+            let name = if prov.name.is_empty() {
+                prov.id.as_str()
+            } else {
+                prov.name.as_str()
+            };
+            for w in warnings {
+                let kind = match w.kind {
+                    CreditWarningKind::LowCredit => "low_credit",
+                    CreditWarningKind::Exhausted => "credit_exhausted",
+                };
+                attention.push(json!({
+                    "kind": kind,
+                    "provider_id": prov.id,
+                    "provider_name": name,
+                    "model": w.model,
+                    "message": w.message,
+                    "at": w.at,
+                }));
+            }
+        }
         for r in &p.recommendations {
             if r.expires_at
                 .is_some_and(|e| e > now && e - now < Duration::hours(48))
@@ -140,6 +170,13 @@ impl ControlPlane {
                 "{needs} account{} need{} sign-in",
                 if needs == 1 { "" } else { "s" },
                 if needs == 1 { "s" } else { "" }
+            ));
+        }
+        if credit_warnings > 0 {
+            parts.push(format!(
+                "{credit_warnings} API provider{} need{} credit",
+                if credit_warnings == 1 { "" } else { "s" },
+                if credit_warnings == 1 { "s" } else { "" }
             ));
         }
         let headline = if parts.is_empty() {

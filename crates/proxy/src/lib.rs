@@ -51,7 +51,8 @@ pub use canonical::{
 pub use capabilities::{Capabilities, capabilities};
 pub use handlers::{PRIVATE_HEADER, router};
 pub use pool::{
-    Admission, ApiProviderPool, BreakerState, ModelBreakerHealth, ProviderHealth, SkipReason,
+    Admission, ApiProviderPool, BreakerState, CreditWarning, CreditWarningKind, ModelBreakerHealth,
+    ProviderHealth, SkipReason,
 };
 pub use prefetch::{ImageFetcher, PrefetchError};
 pub use report::{RouteTestReport, models_list, route_test, route_test_summary};
