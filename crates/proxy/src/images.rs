@@ -12,7 +12,9 @@ use pill_router_core::{ApiDialect, CallerIdentity, RouterConfig};
 use serde_json::{Value, json};
 
 use crate::backend::{ExecContext, ExecError, future_reset};
-use crate::canonical::{CanonMessage, CanonicalRequest, ContentPart, Role, StreamEvent};
+use crate::canonical::{
+    CanonMessage, CanonicalRequest, ContentPart, ImageSource, Role, StreamEvent,
+};
 use crate::dialect;
 use crate::engine::{
     DEFAULT_TRANSIENT_LOCK_SECS, auth_headers, json_response, reference_pricing, retry_hint,
@@ -75,12 +77,14 @@ fn images_json(images: &[(String, String)]) -> Value {
 
 /// Image options a request may carry, forwarded as hints where the upstream
 /// has no native field for them.
-const IMAGE_HINT_FIELDS: [&str; 5] = [
+const IMAGE_HINT_FIELDS: [&str; 7] = [
     "size",
     "aspect_ratio",
     "resolution",
     "background",
     "output_format",
+    "task",
+    "thinking_level",
 ];
 
 /// `output_format` (`png`, `jpeg`, ...) as a MIME type; MIME types pass through.
@@ -106,6 +110,8 @@ fn str_field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
 
 /// Gemini `ImageConfig.imageSize` values.
 const GEMINI_IMAGE_SIZES: [&str; 5] = ["512", "1K", "2K", "4K", "8K"];
+/// Gemini `ImageConfig.imageSize` values for an `UPSCALE` task.
+const GEMINI_UPSCALE_SIZES: [&str; 3] = ["2K", "4K", "8K"];
 /// Gemini `ImageConfig.aspectRatio` values.
 const GEMINI_ASPECT_RATIOS: [&str; 14] = [
     "1:1", "1:4", "4:1", "1:8", "8:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9",
@@ -113,9 +119,12 @@ const GEMINI_ASPECT_RATIOS: [&str; 14] = [
 ];
 /// Gemini `ImageConfig.background` values.
 const GEMINI_BACKGROUNDS: [&str; 3] = ["AUTO", "TRANSPARENT", "OPAQUE"];
-/// Gemini `ImageConfig.task` values. `UPSCALE` needs an input image, and
-/// `input_references` are not sent to Gemini yet.
-const GEMINI_TASKS: [&str; 1] = ["SVG_LAYERING"];
+/// Gemini `ImageConfig.task` values.
+const GEMINI_TASKS: [&str; 2] = ["UPSCALE", "SVG_LAYERING"];
+/// Gemini `ThinkingConfig.thinkingLevel` values for image generation.
+const GEMINI_THINKING_LEVELS: [&str; 3] = ["MINIMAL", "MEDIUM", "HIGH"];
+/// Most reference images one request may carry.
+const MAX_INPUT_REFERENCES: usize = 14;
 
 /// A request option as one of a Gemini enum's values (uppercased), if it is one.
 fn gemini_enum(body: &Value, key: &str, allowed: &[&'static str]) -> Option<&'static str> {
@@ -123,25 +132,170 @@ fn gemini_enum(body: &Value, key: &str, allowed: &[&'static str]) -> Option<&'st
     allowed.iter().copied().find(|a| *a == v)
 }
 
+/// The request's task, if it is a Gemini one (`UPSCALE`, `SVG_LAYERING`).
+fn image_task(body: &Value) -> Option<&'static str> {
+    gemini_enum(body, "task", &GEMINI_TASKS)
+}
+
 /// Gemini native `generationConfig.imageConfig` from the request's image
 /// options. Only `ImageConfig` fields Gemini knows are sent, with known enum
 /// values: Gemini refuses unknown keys and values with a 400 (no failover).
-/// `output_format` has no `ImageConfig` field and is not forwarded.
+/// `output_format` has no `ImageConfig` field and is not forwarded. An
+/// `UPSCALE` keeps its input's shape, so it takes no `aspectRatio`, and only
+/// the larger sizes.
 fn gemini_image_config(body: &Value) -> Option<Value> {
+    let upscale = image_task(body) == Some("UPSCALE");
     let mut cfg = serde_json::Map::new();
-    if let Some(v) = str_field(body, "aspect_ratio").filter(|v| GEMINI_ASPECT_RATIOS.contains(v)) {
+    if let Some(v) =
+        str_field(body, "aspect_ratio").filter(|v| !upscale && GEMINI_ASPECT_RATIOS.contains(v))
+    {
         cfg.insert("aspectRatio".into(), json!(v));
     }
-    if let Some(v) = gemini_enum(body, "resolution", &GEMINI_IMAGE_SIZES) {
+    let sizes: &[&'static str] = if upscale {
+        &GEMINI_UPSCALE_SIZES
+    } else {
+        &GEMINI_IMAGE_SIZES
+    };
+    if let Some(v) = gemini_enum(body, "resolution", sizes) {
         cfg.insert("imageSize".into(), json!(v));
     }
     if let Some(v) = gemini_enum(body, "background", &GEMINI_BACKGROUNDS) {
         cfg.insert("background".into(), json!(v));
     }
-    if let Some(v) = gemini_enum(body, "task", &GEMINI_TASKS) {
+    if let Some(v) = image_task(body) {
         cfg.insert("task".into(), json!(v));
     }
     (!cfg.is_empty()).then_some(Value::Object(cfg))
+}
+
+/// Gemini native `generateContent` body for an image request: reference
+/// images first, then the prompt. An `UPSCALE` sends its images only (Gemini
+/// refuses text there), asks for images only, and takes no thinking level.
+/// `candidateCount` is only sent for more than one image.
+fn gemini_request(body: &Value, prompt: &str, refs: &[ImageSource], n: u64) -> Value {
+    let upscale = image_task(body) == Some("UPSCALE");
+    let mut parts: Vec<Value> = refs
+        .iter()
+        .map(|r| match r {
+            ImageSource::Base64 { media_type, data } => {
+                json!({"inlineData": {"mimeType": media_type, "data": data}})
+            }
+            ImageSource::Url { url } => json!({"fileData": {"fileUri": url}}),
+        })
+        .collect();
+    if !upscale && (refs.is_empty() || !prompt.trim().is_empty()) {
+        parts.push(json!({"text": prompt}));
+    }
+    let mut generation = serde_json::Map::new();
+    let modalities = if upscale {
+        json!(["IMAGE"])
+    } else {
+        json!(["TEXT", "IMAGE"])
+    };
+    generation.insert("responseModalities".into(), modalities);
+    if !upscale && n > 1 {
+        generation.insert("candidateCount".into(), json!(n));
+    }
+    if let Some(cfg) = gemini_image_config(body) {
+        generation.insert("imageConfig".into(), cfg);
+    }
+    if let Some(level) =
+        gemini_enum(body, "thinking_level", &GEMINI_THINKING_LEVELS).filter(|_| !upscale)
+    {
+        generation.insert("thinkingConfig".into(), json!({"thinkingLevel": level}));
+    }
+    json!({
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": Value::Object(generation)
+    })
+}
+
+/// Whether `s` starts with `prefix`, ignoring ASCII case.
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+/// One reference image URL as an image source: a base64 `data:image/...`
+/// URL, or an `https://`, `http://` or `gs://` URL.
+fn reference_source(url: &str) -> Result<ImageSource, &'static str> {
+    let url = url.trim();
+    if starts_with_ci(url, "data:") {
+        let (meta, data) = url[5..]
+            .split_once(',')
+            .ok_or("a data URL needs a `,` before its data")?;
+        let meta = meta.trim().to_ascii_lowercase();
+        let media_type = meta
+            .strip_suffix(";base64")
+            .map(str::trim)
+            .ok_or("a data URL must be base64")?;
+        if !media_type
+            .strip_prefix("image/")
+            .is_some_and(|sub| !sub.is_empty())
+        {
+            return Err("a data URL must hold an image/* type");
+        }
+        let data = data.trim();
+        if data.is_empty() {
+            return Err("a data URL has no data");
+        }
+        return Ok(ImageSource::Base64 {
+            media_type: media_type.to_string(),
+            data: data.to_string(),
+        });
+    }
+    for scheme in ["https://", "http://", "gs://"] {
+        if starts_with_ci(url, scheme) && url.len() > scheme.len() {
+            return Ok(ImageSource::Url {
+                url: url.to_string(),
+            });
+        }
+    }
+    Err("the URL must be a data:image URL or an https, http or gs URL")
+}
+
+/// The URL of one `input_references` entry: `{"type": "image_url",
+/// "image_url": {"url": ..}}`, with `image_url` also as a plain string and
+/// `type` optional, or `{"url": ..}`.
+fn reference_url(item: &Value) -> Option<&str> {
+    let obj = item.as_object()?;
+    if obj
+        .get("type")
+        .is_some_and(|t| t.as_str() != Some("image_url"))
+    {
+        return None;
+    }
+    let url = match obj.get("image_url") {
+        Some(Value::String(u)) => u.as_str(),
+        Some(Value::Object(o)) => o.get("url")?.as_str()?,
+        Some(_) => return None,
+        None => obj.get("url")?.as_str()?,
+    };
+    Some(url.trim()).filter(|u| !u.is_empty())
+}
+
+/// The request's `input_references` as image sources (none when absent).
+fn input_references(body: &Value) -> Result<Vec<ImageSource>, String> {
+    let items = match body.get("input_references") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("input_references must be an array".into()),
+    };
+    if items.len() > MAX_INPUT_REFERENCES {
+        return Err(format!(
+            "at most {MAX_INPUT_REFERENCES} input_references are supported"
+        ));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let url = reference_url(item).ok_or_else(|| {
+                format!("input_references[{i}] must be an image_url or url entry")
+            })?;
+            reference_source(url).map_err(|why| format!("input_references[{i}]: {why}"))
+        })
+        .collect()
 }
 
 /// Longest image option value passed to a harness, in characters.
@@ -167,6 +321,9 @@ fn harness_prompt(prompt: &str, body: &Value) -> String {
         .collect();
     if hints.is_empty() {
         prompt.to_string()
+    } else if prompt.trim().is_empty() {
+        // No prompt (an upscale): the options are the whole instruction.
+        format!("Image options: {}", hints.join(", "))
     } else {
         format!(
             "{}\n\nImage options: {}",
@@ -213,28 +370,21 @@ async fn try_provider(
     model: &str,
     body: &Value,
     prompt: &str,
+    refs: &[ImageSource],
     n: u64,
 ) -> Attempt {
     let key = api_key(&p.id);
     let upstream_model = p.upstream_model(model).to_string();
     let base = p.base_url.trim_end_matches('/');
     let (url, req_body) = match p.dialect {
-        ApiDialect::GeminiNative => {
-            let mut b = json!({
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"], "candidateCount": n}
-            });
-            if let Some(cfg) = gemini_image_config(body) {
-                b["generationConfig"]["imageConfig"] = cfg;
-            }
-            (
-                format!("{base}/v1beta/models/{upstream_model}:generateContent"),
-                b,
-            )
-        }
+        ApiDialect::GeminiNative => (
+            format!("{base}/v1beta/models/{upstream_model}:generateContent"),
+            gemini_request(body, prompt, refs, n),
+        ),
         _ => {
-            // Every other field passes through untouched; `stream: true` was
-            // refused up front, so a leftover `stream` is a no-op to drop.
+            // Every other field (`input_references` too) passes through
+            // untouched; `stream: true` was refused up front, so a leftover
+            // `stream` is a no-op to drop.
             let mut b = body.clone();
             if let Some(o) = b.as_object_mut() {
                 o.remove("stream");
@@ -416,12 +566,14 @@ pub async fn handle_images(
     else {
         return err(StatusCode::BAD_REQUEST, "missing `model`");
     };
-    let Some(prompt) = body
-        .get("prompt")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    else {
-        return err(StatusCode::BAD_REQUEST, "missing `prompt`");
+    let task = image_task(&body);
+    let upscale = task == Some("UPSCALE");
+    // An upscale works on its input images; a prompt is optional there.
+    let prompt = match body.get("prompt") {
+        Some(Value::String(p)) => p.clone(),
+        None | Some(Value::Null) if upscale => String::new(),
+        Some(_) if upscale => return err(StatusCode::BAD_REQUEST, "prompt must be a string"),
+        _ => return err(StatusCode::BAD_REQUEST, "missing `prompt`"),
     };
     match body.get("stream") {
         None | Some(Value::Null | Value::Bool(false)) => {}
@@ -432,6 +584,16 @@ pub async fn handle_images(
             );
         }
         Some(_) => return err(StatusCode::BAD_REQUEST, "stream must be false"),
+    }
+    let refs = match input_references(&body) {
+        Ok(r) => r,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+    };
+    if upscale && refs.is_empty() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            &format!("task UPSCALE requires 1 to {MAX_INPUT_REFERENCES} input_references"),
+        );
     }
     if let Some(c) = &caller {
         if !c.allows(&model) {
@@ -470,7 +632,16 @@ pub async fn handle_images(
         );
     }
     let n = body.get("n").and_then(Value::as_u64).unwrap_or(1);
-    let max_images = usize::try_from(n.max(1)).unwrap_or(usize::MAX);
+    // Images one request may yield: `n`, but an upscale returns one per
+    // input image and SVG layering an SVG plus its PNG preview.
+    let expected = match task {
+        Some("UPSCALE") => n.max(refs.len() as u64).max(1),
+        Some("SVG_LAYERING") => n.max(1).saturating_mul(2),
+        _ => n.max(1),
+    };
+    let max_images = usize::try_from(expected).unwrap_or(usize::MAX);
+    // An upscale is billed per input image even when `n` is lower.
+    let estimate_n = if upscale { n.max(refs.len() as u64) } else { n };
     let harness_text = harness_prompt(&prompt, &body);
     let mut last = String::from("no eligible target");
     for tier in &plan.tiers {
@@ -484,7 +655,7 @@ pub async fn handle_images(
                         last = format!("provider `{id}` cannot generate images");
                         continue;
                     }
-                    let estimate = p.pricing.per_image * n as f64;
+                    let estimate = p.pricing.per_image * estimate_n as f64;
                     let upstream_model = p.upstream_model(&plan.model);
                     // Probe + spend reservation, released on every exit path.
                     let _admission = match state.pool.admit(p, upstream_model, estimate) {
@@ -494,7 +665,7 @@ pub async fn handle_images(
                             continue;
                         }
                     };
-                    match try_provider(state, p, &plan.model, &body, &prompt, n).await {
+                    match try_provider(state, p, &plan.model, &body, &prompt, &refs, n).await {
                         Attempt::Done(images, v) => {
                             let key = api_key(&p.id);
                             state.pool.record_success(&p.id, upstream_model, None);
@@ -531,13 +702,21 @@ pub async fn handle_images(
                         continue;
                     };
                     let key = account_key(&acct.id);
+                    // Reference images first, then the prompt and its options.
+                    let mut content: Vec<ContentPart> = refs
+                        .iter()
+                        .map(|source| ContentPart::Image {
+                            source: source.clone(),
+                        })
+                        .collect();
+                    content.push(ContentPart::Text {
+                        text: harness_text.clone(),
+                    });
                     let req = CanonicalRequest {
                         model: plan.model.clone(),
                         messages: vec![CanonMessage {
                             role: Role::User,
-                            content: vec![ContentPart::Text {
-                                text: harness_text.clone(),
-                            }],
+                            content,
                         }],
                         stream: true,
                         ..Default::default()
@@ -669,12 +848,23 @@ mod tests {
                 "{size}"
             );
         }
-        // `UPSCALE` needs an input image, which is not forwarded yet.
-        for task in ["upscale", "UPSCALE"] {
+        // `UPSCALE` keeps its input's shape: no `aspectRatio`, and only the
+        // larger sizes.
+        for task in ["upscale", "UPSCALE", " Upscale "] {
             assert_eq!(
-                gemini_image_config(&json!({"task": task, "resolution": "2K"})),
-                Some(json!({"imageSize": "2K"})),
+                gemini_image_config(&json!({
+                    "task": task, "resolution": "8k", "aspect_ratio": "16:9",
+                    "background": "opaque"
+                })),
+                Some(json!({"task": "UPSCALE", "imageSize": "8K", "background": "OPAQUE"})),
                 "{task}"
+            );
+        }
+        for size in ["512", "1K"] {
+            assert_eq!(
+                gemini_image_config(&json!({"task": "upscale", "resolution": size})),
+                Some(json!({"task": "UPSCALE"})),
+                "{size}"
             );
         }
         assert_eq!(
@@ -716,6 +906,208 @@ mod tests {
         );
         // Only strings are aspect ratios.
         assert_eq!(gemini_image_config(&json!({"aspect_ratio": 1})), None);
+    }
+
+    fn png_ref(data: &str) -> ImageSource {
+        ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: data.into(),
+        }
+    }
+
+    fn url_ref(url: &str) -> ImageSource {
+        ImageSource::Url { url: url.into() }
+    }
+
+    #[test]
+    fn input_references_accept_every_shape() {
+        let body = json!({"input_references": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "image_url", "image_url": " https://example.invalid/a.png "},
+            {"image_url": {"url": "gs://bucket/b.jpg"}},
+            {"image_url": "http://example.invalid/c.webp"},
+            {"url": "DATA:Image/WEBP;BASE64, BBBB "}
+        ]});
+        assert_eq!(
+            input_references(&body).unwrap(),
+            vec![
+                png_ref("AAAA"),
+                url_ref("https://example.invalid/a.png"),
+                url_ref("gs://bucket/b.jpg"),
+                url_ref("http://example.invalid/c.webp"),
+                ImageSource::Base64 {
+                    media_type: "image/webp".into(),
+                    data: "BBBB".into()
+                },
+            ]
+        );
+        for empty in [json!({}), json!({"input_references": null})] {
+            assert_eq!(input_references(&empty).unwrap(), vec![], "{empty}");
+        }
+        let fourteen: Vec<Value> = (0..14)
+            .map(|i| json!({"url": format!("https://example.invalid/{i}.png")}))
+            .collect();
+        assert_eq!(
+            input_references(&json!({ "input_references": fourteen }))
+                .unwrap()
+                .len(),
+            14
+        );
+    }
+
+    #[test]
+    fn input_references_reject_bad_entries() {
+        let many: Vec<Value> = (0..15)
+            .map(|i| json!({"url": format!("https://example.invalid/{i}.png")}))
+            .collect();
+        assert_eq!(
+            input_references(&json!({ "input_references": many })).unwrap_err(),
+            "at most 14 input_references are supported"
+        );
+        for v in [json!("https://example.invalid/a.png"), json!({}), json!(3)] {
+            assert_eq!(
+                input_references(&json!({ "input_references": v })).unwrap_err(),
+                "input_references must be an array"
+            );
+        }
+        for (entry, why) in [
+            (
+                json!("https://example.invalid/a.png"),
+                "must be an image_url",
+            ),
+            (
+                json!({"type": "input_image", "url": "https://example.invalid/a.png"}),
+                "must be an image_url",
+            ),
+            (json!({"type": "image_url"}), "must be an image_url"),
+            (json!({"image_url": {"url": "  "}}), "must be an image_url"),
+            (json!({"image_url": 7}), "must be an image_url"),
+            (
+                json!({"url": "data:text/plain;base64,AAAA"}),
+                "image/* type",
+            ),
+            (json!({"url": "data:image/;base64,AAAA"}), "image/* type"),
+            (json!({"url": "data:image/png;base64,   "}), "has no data"),
+            (json!({"url": "data:image/png,AAAA"}), "must be base64"),
+            (json!({"url": "data:image/png;base64"}), "needs a `,`"),
+            (
+                json!({"url": "ftp://example.invalid/a.png"}),
+                "https, http or gs",
+            ),
+            (json!({"url": "file:///etc/passwd"}), "https, http or gs"),
+            (json!({"url": "https://"}), "https, http or gs"),
+            (json!({"url": "a.png"}), "https, http or gs"),
+        ] {
+            let body =
+                json!({"input_references": [{"url": "https://example.invalid/ok.png"}, entry]});
+            let e = input_references(&body).unwrap_err();
+            assert!(e.starts_with("input_references[1]"), "{entry}: {e}");
+            assert!(e.contains(why), "{entry}: {e}");
+        }
+    }
+
+    #[test]
+    fn gemini_request_puts_references_before_the_prompt() {
+        let body = json!({
+            "prompt": "make it blue", "resolution": "8k", "aspect_ratio": "21:9",
+            "background": "transparent", "thinking_level": " High "
+        });
+        let refs = [png_ref("AAAA"), url_ref("gs://bucket/b.jpg")];
+        assert_eq!(
+            gemini_request(&body, "make it blue", &refs, 2),
+            json!({
+                "contents": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+                    {"fileData": {"fileUri": "gs://bucket/b.jpg"}},
+                    {"text": "make it blue"}
+                ]}],
+                "generationConfig": {
+                    "responseModalities": ["TEXT", "IMAGE"],
+                    "candidateCount": 2,
+                    "imageConfig": {
+                        "aspectRatio": "21:9", "imageSize": "8K", "background": "TRANSPARENT"
+                    },
+                    "thinkingConfig": {"thinkingLevel": "HIGH"}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn gemini_request_sends_one_candidate_implicitly_and_known_thinking_levels() {
+        for n in [0, 1] {
+            let b = gemini_request(&json!({}), "a cat", &[], n);
+            assert_eq!(
+                b,
+                json!({
+                    "contents": [{"role": "user", "parts": [{"text": "a cat"}]}],
+                    "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}
+                }),
+                "{n}"
+            );
+        }
+        for (level, want) in [
+            ("minimal", Some("MINIMAL")),
+            ("MEDIUM", Some("MEDIUM")),
+            ("high", Some("HIGH")),
+            ("low", None),
+            ("", None),
+            ("max", None),
+        ] {
+            let b = gemini_request(&json!({ "thinking_level": level }), "a cat", &[], 1);
+            assert_eq!(
+                b["generationConfig"].get("thinkingConfig").cloned(),
+                want.map(|w| json!({ "thinkingLevel": w })),
+                "{level}"
+            );
+        }
+        // Reference images with no prompt send no empty text part.
+        let b = gemini_request(&json!({}), "  ", &[png_ref("AAAA")], 1);
+        assert_eq!(
+            b["contents"][0]["parts"],
+            json!([{"inlineData": {"mimeType": "image/png", "data": "AAAA"}}])
+        );
+    }
+
+    #[test]
+    fn gemini_upscale_request_sends_images_only() {
+        let body = json!({
+            "prompt": "ignored", "task": "upscale", "resolution": "4k",
+            "aspect_ratio": "16:9", "thinking_level": "high", "background": "auto"
+        });
+        let refs = [png_ref("AAAA"), url_ref("https://example.invalid/b.png")];
+        assert_eq!(
+            gemini_request(&body, "ignored", &refs, 3),
+            json!({
+                "contents": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+                    {"fileData": {"fileUri": "https://example.invalid/b.png"}}
+                ]}],
+                "generationConfig": {
+                    "responseModalities": ["IMAGE"],
+                    "imageConfig": {"imageSize": "4K", "background": "AUTO", "task": "UPSCALE"}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn harness_prompt_without_a_prompt_is_just_the_options() {
+        assert_eq!(
+            harness_prompt(
+                "",
+                &json!({"task": "upscale", "resolution": "4K", "thinking_level": "high"})
+            ),
+            "Image options: resolution=4K, task=upscale, thinking_level=high"
+        );
+        assert_eq!(
+            harness_prompt(
+                "a fox",
+                &json!({"task": "svg_layering", "thinking_level": "medium"})
+            ),
+            "a fox\n\nImage options: task=svg_layering, thinking_level=medium"
+        );
+        assert_eq!(harness_prompt(" ", &json!({})), " ");
     }
 
     #[test]

@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 use pill_router_core::AccountConfig;
 use pill_router_core::routing::LockKind;
 use pill_router_proxy::{
-    CanonicalRequest, CanonicalStream, ContentPart, ErrorKind, ExecContext, ExecError, StreamEvent,
-    SubscriptionBackend,
+    CanonicalRequest, CanonicalStream, ContentPart, ErrorKind, ExecContext, ExecError, ImageSource,
+    StreamEvent, SubscriptionBackend,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -214,22 +214,49 @@ async fn only_empty_images_everywhere_is_unavailable() {
 }
 
 /// Why a strict Gemini would refuse this `generateContent` body, if it would:
-/// `ImageConfig` has exactly these fields, and its enums only these values.
+/// `ImageConfig` has exactly these fields, and its enums only these values;
+/// `ThinkingConfig` only a known `thinkingLevel`; and an `UPSCALE` takes
+/// images only, no `aspectRatio`, and only the larger sizes.
 fn gemini_rejects(body: &Value) -> Option<String> {
-    let cfg = body["generationConfig"].get("imageConfig")?;
+    let generation = &body["generationConfig"];
+    if let Some(thinking) = generation.get("thinkingConfig") {
+        let Some(t) = thinking.as_object() else {
+            return Some("thinkingConfig is not an object".into());
+        };
+        for (k, v) in t {
+            if k != "thinkingLevel" {
+                return Some(format!(
+                    "Unknown name \"{k}\" at 'generation_config.thinking_config'"
+                ));
+            }
+            if !v
+                .as_str()
+                .is_some_and(|v| ["MINIMAL", "MEDIUM", "HIGH"].contains(&v))
+            {
+                return Some(format!(
+                    "Invalid value at 'generation_config.thinking_config.thinking_level': {v}"
+                ));
+            }
+        }
+    }
+    let cfg = generation.get("imageConfig")?;
     let Some(cfg) = cfg.as_object() else {
         return Some("imageConfig is not an object".into());
     };
+    let upscale = cfg.get("task").and_then(Value::as_str) == Some("UPSCALE");
     for (k, v) in cfg {
         let allowed: &[&str] = match k.as_str() {
+            "aspectRatio" if upscale => {
+                return Some("aspectRatio is not supported for UPSCALE".into());
+            }
             "aspectRatio" => &[
                 "1:1", "1:4", "4:1", "1:8", "8:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4",
                 "9:16", "16:9", "21:9",
             ],
+            "imageSize" if upscale => &["2K", "4K", "8K"],
             "imageSize" => &["512", "1K", "2K", "4K", "8K"],
             "background" => &["AUTO", "TRANSPARENT", "OPAQUE"],
-            // `UPSCALE` needs an input image, which the router does not send.
-            "task" => &["SVG_LAYERING"],
+            "task" => &["UPSCALE", "SVG_LAYERING"],
             _ => {
                 return Some(format!(
                     "Invalid JSON payload received. Unknown name \"{k}\" at \
@@ -243,14 +270,45 @@ fn gemini_rejects(body: &Value) -> Option<String> {
             ));
         }
     }
+    if upscale {
+        let parts = body["contents"][0]["parts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if parts.iter().any(|p| p.get("text").is_some()) {
+            return Some("UPSCALE does not accept text input".into());
+        }
+        let images = parts
+            .iter()
+            .filter(|p| p.get("inlineData").is_some() || p.get("fileData").is_some())
+            .count();
+        if images == 0 {
+            return Some("UPSCALE needs an input image".into());
+        }
+    }
     None
+}
+
+/// The default strict Gemini answer: text, one SVG, and two empty images.
+fn gemini_default_reply() -> Value {
+    json!({"candidates": [{"content": {"role": "model", "parts": [
+        {"text": "here you go"},
+        {"inlineData": {"mimeType": "image/svg+xml", "data": "PHN2Zz4="}},
+        {"inlineData": {"mimeType": "image/png", "data": ""}},
+        {"inlineData": {"mimeType": "image/png", "data": "  "}}
+    ]}}]})
 }
 
 /// A Gemini `generateContent` upstream that refuses unknown `imageConfig`
 /// keys and enum values with `400 INVALID_ARGUMENT`, as Google does.
 fn strict_gemini(rec: Recorder, paths: Arc<Mutex<Vec<String>>>) -> Router {
+    strict_gemini_with(rec, paths, gemini_default_reply())
+}
+
+/// [`strict_gemini`], answering `reply` to every valid request.
+fn strict_gemini_with(rec: Recorder, paths: Arc<Mutex<Vec<String>>>, reply: Value) -> Router {
     Router::new().fallback(post(move |uri: Uri, h: HeaderMap, b: Bytes| {
-        let (rec, paths) = (rec.clone(), paths.clone());
+        let (rec, paths, reply) = (rec.clone(), paths.clone(), reply.clone());
         async move {
             rec.record(&h, &b);
             paths.lock().push(uri.path().to_string());
@@ -261,15 +319,7 @@ fn strict_gemini(rec: Recorder, paths: Arc<Mutex<Vec<String>>>) -> Router {
                     json!({"error": {"code": 400, "message": why, "status": "INVALID_ARGUMENT"}}),
                 );
             }
-            json_resp(
-                200,
-                json!({"candidates": [{"content": {"role": "model", "parts": [
-                    {"text": "here you go"},
-                    {"inlineData": {"mimeType": "image/svg+xml", "data": "PHN2Zz4="}},
-                    {"inlineData": {"mimeType": "image/png", "data": ""}},
-                    {"inlineData": {"mimeType": "image/png", "data": "  "}}
-                ]}}]}),
-            )
+            json_resp(200, reply)
         }
     }))
 }
@@ -302,7 +352,9 @@ async fn strict_gemini_mock_refuses_unknown_image_config() {
         (json!({"aspectRatio": "2:1"}), false),
         (json!({"imageSize": "768"}), false),
         (json!({"imageSize": "1.5K"}), false),
+        // UPSCALE with no input image, or with an aspect ratio.
         (json!({"task": "UPSCALE"}), false),
+        (json!({"task": "UPSCALE", "aspectRatio": "1:1"}), false),
         (json!({"outputMimeType": "image/png"}), false),
         (json!({"background": "transparent"}), false),
         (json!({"imageSize": "2k"}), false),
@@ -315,6 +367,44 @@ async fn strict_gemini_mock_refuses_unknown_image_config() {
             .await
             .unwrap();
         assert_eq!(r.status().is_success(), ok, "{cfg}");
+    }
+    let image = json!({"inlineData": {"mimeType": "image/png", "data": "AAAA"}});
+    for (body, ok) in [
+        (
+            json!({"contents": [{"parts": [image]}],
+                   "generationConfig": {"imageConfig": {"task": "UPSCALE", "imageSize": "8K"}}}),
+            true,
+        ),
+        (
+            json!({"contents": [{"parts": [image, {"text": "sharper"}]}],
+                   "generationConfig": {"imageConfig": {"task": "UPSCALE"}}}),
+            false,
+        ),
+        (
+            json!({"contents": [{"parts": [image]}],
+                   "generationConfig": {"imageConfig": {"task": "UPSCALE", "imageSize": "1K"}}}),
+            false,
+        ),
+        (
+            json!({"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}),
+            true,
+        ),
+        (
+            json!({"generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}}}),
+            false,
+        ),
+        (
+            json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true}}}),
+            false,
+        ),
+    ] {
+        let r = http
+            .post(format!("{base}/v1beta/models/{MODEL}:generateContent"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().is_success(), ok, "{body}");
     }
 }
 
@@ -379,13 +469,13 @@ async fn gemini_native_drops_unknown_image_options() {
             json!({"output_format": "jpeg", "resolution": "2k", "background": "nope"}),
             Some(json!({"imageSize": "2K"})),
         ),
-        // Undocumented sizes and ratios, and `upscale` without an input image.
+        // Undocumented sizes and ratios, and unknown tasks.
         (
-            json!({"resolution": "768", "aspect_ratio": "2:1", "task": "upscale"}),
+            json!({"resolution": "768", "aspect_ratio": "2:1", "task": "inpaint"}),
             None,
         ),
         (
-            json!({"resolution": "1.5K", "aspect_ratio": "9:16", "task": "upscale"}),
+            json!({"resolution": "1.5K", "aspect_ratio": "9:16", "task": "inpaint"}),
             Some(json!({"aspectRatio": "9:16"})),
         ),
         (json!({"resolution": "2.5k", "aspect_ratio": "16:10"}), None),
@@ -973,5 +1063,339 @@ async fn subscription_stale_quota_reset_falls_back_to_the_hour_lock() {
         lock.until > now + chrono::Duration::minutes(59)
             && lock.until <= now + chrono::Duration::hours(1),
         "{lock:?}"
+    );
+}
+
+/// A strict Gemini test harness: the recorder, and a router with a key.
+async fn gemini_case(reply: Value) -> (Harness, Recorder) {
+    let rec = Recorder::default();
+    let base = spawn(strict_gemini_with(rec.clone(), Arc::default(), reply)).await;
+    let h = Harness::new(&gemini_cfg(&base));
+    h.add_key("gem", "gem-test-key-0001");
+    (h, rec)
+}
+
+#[tokio::test]
+async fn gemini_native_edits_with_input_references() {
+    let (h, rec) = gemini_case(gemini_default_reply()).await;
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({
+                "model": MODEL, "prompt": "make the sky purple",
+                "input_references": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    {"image_url": "gs://bucket/ref.jpg"},
+                    {"url": "https://example.invalid/ref.webp"}
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    let sent = rec.last_body();
+    assert_eq!(
+        sent["contents"],
+        json!([{"role": "user", "parts": [
+            {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+            {"fileData": {"fileUri": "gs://bucket/ref.jpg"}},
+            {"fileData": {"fileUri": "https://example.invalid/ref.webp"}},
+            {"text": "make the sky purple"}
+        ]}])
+    );
+    // One image: no `candidateCount`, nothing else to configure.
+    assert_eq!(
+        sent["generationConfig"],
+        json!({"responseModalities": ["TEXT", "IMAGE"]})
+    );
+}
+
+#[tokio::test]
+async fn gemini_native_upscale_sends_images_only() {
+    let (h, rec) = gemini_case(gemini_default_reply()).await;
+    for prompt in [
+        None,
+        Some(Value::Null),
+        Some(json!("")),
+        Some(json!("  ")),
+        Some(json!("make it sharper")),
+    ] {
+        let mut req = json!({
+            "model": MODEL, "task": "upscale", "resolution": "8k", "aspect_ratio": "16:9",
+            "thinking_level": "high", "background": "opaque",
+            "input_references": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/AA=="}},
+                {"url": "gs://bucket/small.png"}
+            ]
+        });
+        if let Some(p) = &prompt {
+            req["prompt"] = p.clone();
+        }
+        let (s, _, body) = h.post("/v1/images/generations", req).await;
+        assert_eq!(s, 200, "{prompt:?}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            rec.last_body(),
+            json!({
+                "contents": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": "image/jpeg", "data": "/9j/AA=="}},
+                    {"fileData": {"fileUri": "gs://bucket/small.png"}}
+                ]}],
+                "generationConfig": {
+                    "responseModalities": ["IMAGE"],
+                    "imageConfig": {"imageSize": "8K", "background": "OPAQUE", "task": "UPSCALE"}
+                }
+            }),
+            "{prompt:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bad_image_inputs_are_refused_before_any_upstream() {
+    let (h, rec) = gemini_case(gemini_default_reply()).await;
+    let fifteen: Vec<Value> = (0..15)
+        .map(|i| json!({"url": format!("https://example.invalid/{i}.png")}))
+        .collect();
+    let one = json!([{"url": "https://example.invalid/a.png"}]);
+    for (req, why) in [
+        (
+            json!({"task": "upscale"}),
+            "task UPSCALE requires 1 to 14 input_references",
+        ),
+        (
+            json!({"task": "UPSCALE", "input_references": [], "prompt": "x"}),
+            "task UPSCALE requires 1 to 14 input_references",
+        ),
+        (
+            json!({"task": "upscale", "input_references": null}),
+            "task UPSCALE requires 1 to 14 input_references",
+        ),
+        (
+            json!({"task": "upscale", "prompt": 5, "input_references": one}),
+            "prompt must be a string",
+        ),
+        (
+            json!({"prompt": "x", "input_references": fifteen}),
+            "at most 14 input_references are supported",
+        ),
+        (
+            json!({"task": "upscale", "input_references": fifteen}),
+            "at most 14 input_references are supported",
+        ),
+        (
+            json!({"prompt": "x", "input_references": "https://example.invalid/a.png"}),
+            "input_references must be an array",
+        ),
+        (
+            json!({"prompt": "x", "input_references": [{"url": "ftp://example.invalid/a.png"}]}),
+            "input_references[0]",
+        ),
+        (
+            json!({"prompt": "x", "input_references": [{"url": "data:text/html;base64,PGI+"}]}),
+            "input_references[0]",
+        ),
+        // Only an upscale may leave out its prompt.
+        (json!({"input_references": one}), "missing `prompt`"),
+    ] {
+        let mut req = req;
+        req["model"] = json!(MODEL);
+        let (s, _, body) = h.post("/v1/images/generations", req.clone()).await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(s, 400, "{req}: {text}");
+        assert!(text.contains(why), "{req}: {text}");
+    }
+    assert_eq!(rec.count(), 0);
+}
+
+#[tokio::test]
+async fn gemini_native_svg_layering_returns_every_answer_image_but_no_drafts() {
+    let reply = json!({"candidates": [{"content": {"role": "model", "parts": [
+        {"text": "Layering the logo.", "thought": true},
+        {"inlineData": {"mimeType": "image/png", "data": "RFJBRlQ="}, "thought": true},
+        {"inlineData": {"mimeType": "image/svg+xml", "data": "PHN2Zz4="}},
+        {"inlineData": {"mimeType": "image/png", "data": " UFJFVklFVw==\n"}}
+    ]}, "finishReason": "STOP"}]});
+    let (h, rec) = gemini_case(reply).await;
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a fox logo", "task": "svg_layering",
+                   "thinking_level": "medium", "output_format": "svg"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        body_json(&body)["data"],
+        json!([
+            {"b64_json": "PHN2Zz4=", "media_type": "image/svg+xml"},
+            {"b64_json": "UFJFVklFVw==", "media_type": "image/png"}
+        ])
+    );
+    let sent = rec.last_body();
+    assert_eq!(
+        sent["generationConfig"],
+        json!({
+            "responseModalities": ["TEXT", "IMAGE"],
+            "imageConfig": {"task": "SVG_LAYERING"},
+            "thinkingConfig": {"thinkingLevel": "MEDIUM"}
+        })
+    );
+}
+
+#[tokio::test]
+async fn gemini_native_8k_with_background_thinking_and_two_candidates() {
+    let (h, rec) = gemini_case(gemini_default_reply()).await;
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a harbour at dusk", "resolution": "8K",
+                   "aspect_ratio": "4:5", "background": "transparent",
+                   "thinking_level": "HIGH", "n": 2}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        rec.last_body()["generationConfig"],
+        json!({
+            "responseModalities": ["TEXT", "IMAGE"],
+            "candidateCount": 2,
+            "imageConfig": {"aspectRatio": "4:5", "imageSize": "8K", "background": "TRANSPARENT"},
+            "thinkingConfig": {"thinkingLevel": "HIGH"}
+        })
+    );
+}
+
+/// A harness that records every image request and answers `count` images:
+/// an SVG, then PNGs.
+struct LayeringHarness {
+    count: usize,
+    seen: Arc<Mutex<Vec<CanonicalRequest>>>,
+}
+
+#[async_trait]
+impl SubscriptionBackend for LayeringHarness {
+    async fn execute(
+        &self,
+        _account: &AccountConfig,
+        req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        self.seen.lock().push(req.clone());
+        let evs: Vec<Result<StreamEvent, ExecError>> = (0..self.count)
+            .map(|i| {
+                Ok(StreamEvent::ImageOutput {
+                    media_type: if i == 0 { "image/svg+xml" } else { "image/png" }.into(),
+                    data: format!("part-{i}"),
+                })
+            })
+            .chain([Ok(StreamEvent::Stop {
+                reason: "end_turn".into(),
+            })])
+            .collect();
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
+fn served(out: &Value) -> Vec<(String, String)> {
+    out["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["media_type"].as_str().unwrap().to_string(),
+                d["b64_json"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn subscription_gets_reference_images_and_task_hints() {
+    let seen: Arc<Mutex<Vec<CanonicalRequest>>> = Arc::default();
+    let c = subscription_case_with(
+        Arc::new(LayeringHarness {
+            count: 3,
+            seen: seen.clone(),
+        }),
+        Arc::default(),
+    )
+    .await;
+    let (s, _, body) =
+        c.h.post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a fox logo", "task": "svg_layering",
+            "thinking_level": "medium",
+            "input_references": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"url": "https://example.invalid/style.png"}
+            ]}),
+        )
+        .await;
+    let out = body_json(&body);
+    assert_eq!(s, 200, "{out}");
+    // SVG layering yields an SVG and its preview: two images for `n: 1`.
+    assert_eq!(
+        served(&out),
+        vec![
+            ("image/svg+xml".to_string(), "part-0".to_string()),
+            ("image/png".to_string(), "part-1".to_string()),
+        ]
+    );
+    assert_eq!(c.api.count(), 0);
+    let seen = seen.lock();
+    assert_eq!(
+        seen[0].messages[0].content,
+        vec![
+            ContentPart::Image {
+                source: ImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into()
+                }
+            },
+            ContentPart::Image {
+                source: ImageSource::Url {
+                    url: "https://example.invalid/style.png".into()
+                }
+            },
+            ContentPart::Text {
+                text: "a fox logo\n\nImage options: task=svg_layering, thinking_level=medium"
+                    .into()
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn subscription_upscale_returns_one_image_per_reference() {
+    let seen: Arc<Mutex<Vec<CanonicalRequest>>> = Arc::default();
+    let c = subscription_case_with(
+        Arc::new(LayeringHarness {
+            count: 4,
+            seen: seen.clone(),
+        }),
+        Arc::default(),
+    )
+    .await;
+    let refs: Vec<Value> = (0..3)
+        .map(|i| json!({"url": format!("https://example.invalid/{i}.png")}))
+        .collect();
+    let (s, _, body) =
+        c.h.post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "task": "upscale", "resolution": "4K",
+                   "input_references": refs}),
+        )
+        .await;
+    let out = body_json(&body);
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(served(&out).len(), 3, "{out}");
+    let seen = seen.lock();
+    let content = &seen[0].messages[0].content;
+    assert_eq!(content.len(), 4);
+    assert_eq!(
+        content[3],
+        ContentPart::Text {
+            text: "Image options: resolution=4K, task=upscale".into()
+        }
     );
 }

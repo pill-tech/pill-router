@@ -204,7 +204,9 @@ impl GeminiDecoder {
                             .to_string(),
                     });
                 }
-                if let Some(d) = part.get("inlineData") {
+                // Interim "thought images" are drafts, not the answer.
+                let thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                if let Some(d) = part.get("inlineData").filter(|_| !thought) {
                     out.push(StreamEvent::ImageOutput {
                         media_type: d
                             .get("mimeType")
@@ -273,6 +275,33 @@ pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
 mod tests {
     use super::*;
     use crate::canonical::CanonMessage;
+
+    #[test]
+    fn thought_images_are_skipped_and_answer_images_kept_in_order() {
+        let v = json!({"candidates": [{"content": {"parts": [
+            {"text": "planning layers", "thought": true},
+            {"inlineData": {"mimeType": "image/png", "data": "RFJBRlQ="}, "thought": true},
+            {"inlineData": {"mimeType": "image/svg+xml", "data": "PHN2Zz4="}},
+            {"inlineData": {"mimeType": "image/png", "data": "UFJFVklFVw=="}, "thought": false}
+        ]}, "finishReason": "STOP"}]});
+        let evs = decode_json(&v);
+        let images: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ImageOutput { media_type, data } => {
+                    Some((media_type.as_str(), data.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            images,
+            vec![("image/svg+xml", "PHN2Zz4="), ("image/png", "UFJFVklFVw==")]
+        );
+        assert!(evs.iter().any(
+            |e| matches!(e, StreamEvent::ThinkingDelta { text } if text == "planning layers")
+        ));
+    }
 
     #[test]
     fn function_call_thought_signature_roundtrips() {
