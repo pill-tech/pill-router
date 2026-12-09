@@ -1,7 +1,8 @@
 //! pill-router HTTP data plane.
 //!
 //! - `/v1/messages`, `/v1/chat/completions`, `/v1/responses`,
-//!   `/v1/responses/compact`, `/v1/images/generations`, `/v1/models`
+//!   `/v1/responses/compact`, `/v1/images/generations`, `/v1/models`,
+//!   `/v1/capabilities`
 //! - custom API provider pool (failover, weighted LB, EWMA latency, lowest cost,
 //!   least active, breakers, daily/monthly spend caps)
 //! - protocol translation with thinking and family-scoped signature preservation
@@ -17,6 +18,7 @@
 
 pub mod backend;
 pub mod canonical;
+pub mod capabilities;
 pub mod dialect;
 pub mod engine;
 pub mod handlers;
@@ -46,6 +48,7 @@ pub use backend::{CanonicalStream, ExecContext, ExecError, SubscriptionBackend};
 pub use canonical::{
     CanonMessage, CanonicalRequest, ContentPart, ErrorKind, ImageSource, Role, StreamEvent, Usage,
 };
+pub use capabilities::{Capabilities, capabilities};
 pub use handlers::{PRIVATE_HEADER, router};
 pub use pool::{
     Admission, ApiProviderPool, BreakerState, ModelBreakerHealth, ProviderHealth, SkipReason,

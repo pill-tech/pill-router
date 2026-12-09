@@ -22,6 +22,7 @@ your origin, your auth settings and one of your routed models already filled in.
 | OpenAI Responses | `http://127.0.0.1:8317/v1/responses` | API key |
 | OpenAI Chat Completions | `http://127.0.0.1:8317/v1/chat/completions` | API key |
 | Anthropic Messages | `http://127.0.0.1:8317/v1/messages` | API key |
+| Capabilities | `http://127.0.0.1:8317/v1/capabilities` | API key |
 | ACP over stdio | `pill-router acp-stdio --url http://127.0.0.1:8317` | API key (`--token` or `PILL_ROUTER_API_KEY`) |
 | MCP, Streamable HTTP | `http://127.0.0.1:8317/mcp` | MCP token |
 | MCP over stdio | `pill-router mcp-stdio --url http://127.0.0.1:8317` | MCP token (`--token` or `PILL_ROUTER_MCP_TOKEN`) |
@@ -508,6 +509,16 @@ curl http://127.0.0.1:8317/v1/chat/completions \
   -H 'Authorization: Bearer <api-key>' \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-5.4","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+### Capabilities
+
+`GET /v1/capabilities` lists the models your key can use, which APIs and clients each one works
+with, whether it is available now, and whether Antigravity token grants are on. It changes nothing
+on the router and is never cached.
+
+```bash
+curl http://127.0.0.1:8317/v1/capabilities -H 'Authorization: Bearer <api-key>'
 ```
 
 ### ACP

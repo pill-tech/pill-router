@@ -1,0 +1,671 @@
+//! `GET /v1/capabilities`: what this router serves, for client setup.
+//!
+//! Strictly read-only. Availability comes from [`route_test_summary`]
+//! (read-only planning: no affinity binds, no round-robin cursor moves, no
+//! breaker probes), account state from the stored account rows and the quota
+//! graph, and the subscription refusal from [`ProxyState::subscription_refusal`]
+//! (never `plan_subscription_refusal`, which records an error event). Nothing
+//! here writes to the database or touches grant leases.
+//!
+//! The body carries no secrets and no account identity: no keys, tokens,
+//! account ids, labels or emails, provider base URLs or headers.
+
+use pill_router_core::config::ApiAuthMode;
+use pill_router_core::routing::{ModelRoute, PlannedTierKind, TierTarget};
+use pill_router_core::{
+    AccountConfig, ApiDialect, CallerIdentity, ModelFamily, RouterConfig, SubscriptionProvider,
+};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+use crate::report::route_test_summary;
+use crate::state::ProxyState;
+
+/// Wire dialects of the HTTP data plane, in canonical order.
+pub const DATA_PLANE_WIRES: [&str; 3] = ["anthropic", "openai_responses", "openai_chat"];
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Capabilities {
+    pub service: &'static str,
+    pub version: &'static str,
+    pub auth: AuthCapabilities,
+    pub wires: Vec<&'static str>,
+    pub grant_brokers: GrantBrokers,
+    pub models: Vec<ModelCapabilities>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AuthCapabilities {
+    pub data_plane_protected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GrantBrokers {
+    pub antigravity: GrantBroker,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GrantBroker {
+    pub available: bool,
+    pub active_accounts: usize,
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelCapabilities {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub image_generation: bool,
+    pub available: bool,
+    pub http_tools_supported: bool,
+    pub wires: Vec<&'static str>,
+    pub recommended_harnesses: Vec<&'static str>,
+}
+
+/// Whether `caller` is limited to specific models.
+fn restricted(caller: Option<&CallerIdentity>) -> bool {
+    caller.is_some_and(|c| !c.allowed_models.is_empty())
+}
+
+/// The name and aliases of `m` this caller may use, or `None` when it may
+/// use none of them. Every returned name passes `caller.allows`.
+fn visible_names(m: &ModelRoute, caller: Option<&CallerIdentity>) -> Option<(String, Vec<String>)> {
+    let Some(c) = caller.filter(|c| !c.allowed_models.is_empty()) else {
+        return Some((m.model.clone(), m.aliases.clone()));
+    };
+    let mut allowed = m.aliases.iter().filter(|a| c.allows(a)).cloned();
+    if c.allows(&m.model) {
+        return Some((m.model.clone(), allowed.collect()));
+    }
+    let id = allowed.next()?;
+    Some((id, allowed.collect()))
+}
+
+/// Enabled, not signed out, not disabled, not waiting on validation. A rate
+/// limited or quota exhausted account still counts: it is configured and
+/// comes back on its own.
+fn account_usable(state: &ProxyState, a: &AccountConfig) -> bool {
+    if !a.enabled {
+        return false;
+    }
+    let status_blocked = state
+        .db
+        .get_account(&a.id)
+        .ok()
+        .flatten()
+        .is_some_and(|r| matches!(r.status.as_str(), "needs_signin" | "disabled"));
+    if status_blocked {
+        return false;
+    }
+    !state
+        .router
+        .quotas()
+        .get(&a.id)
+        .is_some_and(|q| q.needs_signin || q.validation_required)
+}
+
+/// Accounts a subscription tier draws from (empty list: every account of
+/// the provider).
+fn tier_accounts<'a>(
+    cfg: &'a RouterConfig,
+    provider: SubscriptionProvider,
+    accounts: &'a [String],
+) -> Vec<&'a AccountConfig> {
+    if accounts.is_empty() {
+        cfg.accounts
+            .iter()
+            .filter(|a| a.provider == provider)
+            .collect()
+    } else {
+        accounts
+            .iter()
+            .filter_map(|id| cfg.account(id))
+            .filter(|a| a.provider == provider)
+            .collect()
+    }
+}
+
+/// Usable accounts of `provider` across the route's tiers, matching `pred`.
+fn usable_tier_accounts<'a>(
+    state: &ProxyState,
+    cfg: &'a RouterConfig,
+    m: &'a ModelRoute,
+    provider: SubscriptionProvider,
+    pred: impl Fn(&AccountConfig) -> bool,
+) -> Vec<&'a AccountConfig> {
+    let mut out: Vec<&AccountConfig> = Vec::new();
+    for t in &m.tiers {
+        if let TierTarget::SubscriptionPool {
+            provider: p,
+            accounts,
+            ..
+        } = &t.target
+        {
+            if *p != provider {
+                continue;
+            }
+            for a in tier_accounts(cfg, provider, accounts) {
+                if pred(a) && account_usable(state, a) && !out.iter().any(|o| o.id == a.id) {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Enabled API providers of the route's API tiers.
+fn api_dialects(cfg: &RouterConfig, m: &ModelRoute) -> Vec<ApiDialect> {
+    let mut out = Vec::new();
+    for t in &m.tiers {
+        if let TierTarget::ApiProviderPool { providers } = &t.target {
+            for p in providers.iter().filter_map(|id| cfg.api_provider(id)) {
+                if p.enabled {
+                    out.push(p.dialect);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What one route offers, before caller visibility is applied.
+struct RouteFacts {
+    has_api_tier: bool,
+    has_anthropic_api: bool,
+    has_responses_api: bool,
+    has_claude_http_oauth: bool,
+    has_codex_http_oauth: bool,
+    has_antigravity_grant: bool,
+}
+
+fn route_facts(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+    sub_refused: bool,
+) -> RouteFacts {
+    let dialects = api_dialects(cfg, m);
+    let oauth = |provider| {
+        !sub_refused
+            && !usable_tier_accounts(state, cfg, m, provider, |a| a.http_oauth_enabled).is_empty()
+    };
+    RouteFacts {
+        has_api_tier: !dialects.is_empty(),
+        has_anthropic_api: dialects.contains(&ApiDialect::AnthropicMessages),
+        has_responses_api: dialects.contains(&ApiDialect::OpenaiResponses),
+        has_claude_http_oauth: oauth(SubscriptionProvider::ClaudeCode),
+        has_codex_http_oauth: oauth(SubscriptionProvider::Codex),
+        has_antigravity_grant: !m.image_generation
+            && !sub_refused
+            && !usable_tier_accounts(state, cfg, m, SubscriptionProvider::Antigravity, |_| true)
+                .is_empty(),
+    }
+}
+
+/// `(http_tools_supported, wires, recommended_harnesses)` of a route.
+fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'static str>) {
+    if m.image_generation {
+        return (false, Vec::new(), Vec::new());
+    }
+    let family = ModelFamily::classify(&m.model);
+    let http = f.has_api_tier || f.has_claude_http_oauth || f.has_codex_http_oauth;
+    let anthropic = family == ModelFamily::Claude || f.has_claude_http_oauth || f.has_anthropic_api;
+    let responses = family == ModelFamily::Openai || f.has_codex_http_oauth || f.has_responses_api;
+
+    let mut wires = Vec::new();
+    if http {
+        if anthropic {
+            wires.push("anthropic");
+        }
+        if responses {
+            wires.push("openai_responses");
+        }
+        wires.push("openai_chat");
+    }
+    if f.has_antigravity_grant {
+        wires.push("antigravity_grant");
+    }
+
+    let mut harnesses = Vec::new();
+    if http && anthropic {
+        harnesses.push("claude-code");
+    }
+    if http && responses {
+        harnesses.push("codex");
+    }
+    if f.has_antigravity_grant {
+        harnesses.push("antigravity");
+    }
+    if http {
+        harnesses.push("opencode");
+        harnesses.push("pi");
+        if !matches!(family, ModelFamily::Claude | ModelFamily::Openai)
+            && !f.has_claude_http_oauth
+            && !f.has_codex_http_oauth
+        {
+            harnesses.push("muse");
+        }
+    }
+    (http, wires, harnesses)
+}
+
+/// `GET /v1/capabilities` for `caller` (`None`: the data plane is open and no
+/// identity was attached).
+pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capabilities {
+    let cfg = state.config.current();
+    let sub_refused = state.subscription_refusal().is_some();
+
+    let mut models = Vec::new();
+    let mut ag_models = Vec::new();
+    let mut ag_scoped: BTreeSet<String> = BTreeSet::new();
+    for m in &cfg.models {
+        let Some((id, aliases)) = visible_names(m, caller) else {
+            continue;
+        };
+        let facts = route_facts(state, &cfg, m, sub_refused);
+        if facts.has_antigravity_grant {
+            ag_models.push(id.clone());
+            for a in
+                usable_tier_accounts(state, &cfg, m, SubscriptionProvider::Antigravity, |_| true)
+            {
+                ag_scoped.insert(a.id.clone());
+            }
+        }
+        let report = route_test_summary(state, &cfg, &m.model);
+        let plan_has_sub = report.plan.as_ref().is_some_and(|p| {
+            p.tiers
+                .iter()
+                .any(|t| matches!(t.kind, PlannedTierKind::Subscription { .. }))
+        });
+        let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts);
+        models.push(ModelCapabilities {
+            id,
+            aliases,
+            image_generation: m.image_generation,
+            available: report.ok && !(sub_refused && plan_has_sub),
+            http_tools_supported,
+            wires,
+            recommended_harnesses,
+        });
+    }
+
+    let antigravity = if sub_refused {
+        GrantBroker {
+            available: false,
+            active_accounts: 0,
+            models: Vec::new(),
+        }
+    } else {
+        let active_accounts = if restricted(caller) {
+            ag_scoped.len()
+        } else {
+            cfg.accounts
+                .iter()
+                .filter(|a| a.provider == SubscriptionProvider::Antigravity)
+                .filter(|a| account_usable(state, a))
+                .count()
+        };
+        GrantBroker {
+            available: active_accounts > 0,
+            active_accounts,
+            models: ag_models,
+        }
+    };
+
+    Capabilities {
+        service: "pill-router",
+        version: env!("CARGO_PKG_VERSION"),
+        auth: AuthCapabilities {
+            data_plane_protected: cfg.auth.api == ApiAuthMode::ApiKeys,
+        },
+        wires: DATA_PLANE_WIRES.to_vec(),
+        grant_brokers: GrantBrokers { antigravity },
+        models,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ProxyDeps;
+    use pill_router_core::routing::ModelPoolRouter;
+    use pill_router_core::{ConfigStore, Database, MasterKey, Vault};
+    use std::sync::Arc;
+
+    const BASE: &str = r#"
+[[accounts]]
+id = "cc-oauth"
+provider = "claude_code"
+http_oauth_enabled = true
+
+[[accounts]]
+id = "cc-acp"
+provider = "claude_code"
+
+[[accounts]]
+id = "cx-oauth"
+provider = "codex"
+http_oauth_enabled = true
+
+[[accounts]]
+id = "cx-acp"
+provider = "codex"
+
+[[accounts]]
+id = "ag1"
+provider = "antigravity"
+
+[[accounts]]
+id = "ag2"
+provider = "antigravity"
+
+[[accounts]]
+id = "muse1"
+provider = "muse"
+
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+
+[[api_providers]]
+id = "resp"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+
+[[api_providers]]
+id = "off"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+enabled = false
+
+[[models]]
+model = "claude-opus-5-5"
+aliases = ["opus"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc-oauth"] }
+
+[[models]]
+model = "claude-sonnet-acp"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc-acp"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["off"] }
+
+[[models]]
+model = "gpt-6-codex"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx-oauth"] }
+
+[[models]]
+model = "gpt-6-acp"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx-acp"] }
+
+[[models]]
+model = "gpt-6-api"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["resp"] }
+
+[[models]]
+model = "gemini-4-neon"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity" }
+
+[[models]]
+model = "gemini-4-hybrid"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity", accounts = ["ag1"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "llama-4"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "muse-1"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "muse" }
+
+[[models]]
+model = "gemini-image"
+image_generation = true
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity" }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+"#;
+
+    fn state(toml: &str) -> ProxyState {
+        let cfg = RouterConfig::parse(toml).expect("config");
+        let config = ConfigStore::new(cfg, None).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = Arc::new(Vault::new(MasterKey::generate()));
+        let clock = pill_router_core::system_clock();
+        let router = Arc::new(ModelPoolRouter::new(clock.clone()));
+        ProxyState::new(ProxyDeps::new(config, router, db, vault, clock))
+    }
+
+    fn model<'a>(c: &'a Capabilities, id: &str) -> &'a ModelCapabilities {
+        c.models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("{id} missing"))
+    }
+
+    fn caller(models: &[&str]) -> CallerIdentity {
+        CallerIdentity {
+            api_key_id: Some("k".into()),
+            allowed_models: models.iter().map(|s| s.to_string()).collect(),
+            private: false,
+        }
+    }
+
+    #[test]
+    fn top_level_fields() {
+        let s = state(BASE);
+        let c = capabilities(&s, None);
+        assert_eq!(c.service, "pill-router");
+        assert_eq!(c.version, env!("CARGO_PKG_VERSION"));
+        assert!(!c.auth.data_plane_protected);
+        assert_eq!(
+            c.wires,
+            vec!["anthropic", "openai_responses", "openai_chat"]
+        );
+        // Config order is kept.
+        let ids: Vec<_> = c.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids[0], "claude-opus-5-5");
+        assert_eq!(ids.len(), 10);
+        assert_eq!(model(&c, "claude-opus-5-5").aliases, vec!["opus"]);
+    }
+
+    #[test]
+    fn classification_matrix() {
+        let s = state(BASE);
+        let c = capabilities(&s, None);
+        let row = |id: &str| {
+            let m = model(&c, id);
+            (
+                m.http_tools_supported,
+                m.wires.clone(),
+                m.recommended_harnesses.clone(),
+            )
+        };
+        assert_eq!(
+            row("claude-opus-5-5"),
+            (
+                true,
+                vec!["anthropic", "openai_chat"],
+                vec!["claude-code", "opencode", "pi"]
+            )
+        );
+        // Claude over the harness only (its API provider is disabled).
+        assert_eq!(row("claude-sonnet-acp"), (false, vec![], vec![]));
+        assert_eq!(
+            row("gpt-6-codex"),
+            (
+                true,
+                vec!["openai_responses", "openai_chat"],
+                vec!["codex", "opencode", "pi"]
+            )
+        );
+        assert_eq!(row("gpt-6-acp"), (false, vec![], vec![]));
+        assert_eq!(
+            row("gpt-6-api"),
+            (
+                true,
+                vec!["openai_responses", "openai_chat"],
+                vec!["codex", "opencode", "pi"]
+            )
+        );
+        assert_eq!(
+            row("gemini-4-neon"),
+            (false, vec!["antigravity_grant"], vec!["antigravity"])
+        );
+        assert_eq!(
+            row("gemini-4-hybrid"),
+            (
+                true,
+                vec!["openai_chat", "antigravity_grant"],
+                vec!["antigravity", "opencode", "pi", "muse"]
+            )
+        );
+        assert_eq!(
+            row("llama-4"),
+            (true, vec!["openai_chat"], vec!["opencode", "pi", "muse"])
+        );
+        assert_eq!(row("muse-1"), (false, vec![], vec![]));
+        assert_eq!(row("gemini-image"), (false, vec![], vec![]));
+        assert!(model(&c, "gemini-image").image_generation);
+    }
+
+    #[test]
+    fn grant_broker_lists_non_image_antigravity_routes() {
+        let s = state(BASE);
+        let c = capabilities(&s, None);
+        let ag = &c.grant_brokers.antigravity;
+        assert!(ag.available);
+        assert_eq!(ag.active_accounts, 2);
+        assert_eq!(ag.models, vec!["gemini-4-neon", "gemini-4-hybrid"]);
+    }
+
+    #[test]
+    fn unusable_accounts_are_not_counted() {
+        let s = state(BASE);
+        // ag1: needs sign-in in the quota graph; ag2: validation required.
+        for id in ["ag1", "ag2"] {
+            s.router
+                .quotas()
+                .upsert(pill_router_core::quota::AccountQuota::new(
+                    id,
+                    SubscriptionProvider::Antigravity,
+                    chrono::Utc::now(),
+                ));
+        }
+        s.router.quotas().set_flags("ag1", Some(true), None);
+        s.router.quotas().set_flags("ag2", None, Some(true));
+        let c = capabilities(&s, None);
+        let ag = &c.grant_brokers.antigravity;
+        assert_eq!((ag.available, ag.active_accounts), (false, 0));
+        assert!(ag.models.is_empty());
+        assert_eq!(model(&c, "gemini-4-neon").wires, Vec::<&str>::new());
+
+        // Stored status `needs_signin` / `disabled`, and a disabled account.
+        let s = state(BASE);
+        s.db.upsert_account("ag1", SubscriptionProvider::Antigravity, "", "needs_signin")
+            .unwrap();
+        let c = capabilities(&s, None);
+        assert_eq!(c.grant_brokers.antigravity.active_accounts, 1);
+        // ag1 is the hybrid route's only Antigravity account.
+        assert_eq!(c.grant_brokers.antigravity.models, vec!["gemini-4-neon"]);
+        assert_eq!(
+            model(&c, "gemini-4-hybrid").recommended_harnesses,
+            vec!["opencode", "pi", "muse"]
+        );
+        s.db.upsert_account("ag2", SubscriptionProvider::Antigravity, "", "disabled")
+            .unwrap();
+        assert_eq!(
+            capabilities(&s, None)
+                .grant_brokers
+                .antigravity
+                .active_accounts,
+            0
+        );
+
+        let s = state(&BASE.replace(
+            "id = \"ag2\"\nprovider = \"antigravity\"",
+            "id = \"ag2\"\nprovider = \"antigravity\"\nenabled = false",
+        ));
+        assert_eq!(
+            capabilities(&s, None)
+                .grant_brokers
+                .antigravity
+                .active_accounts,
+            1
+        );
+    }
+
+    #[test]
+    fn restricted_callers_see_only_their_models() {
+        let s = state(BASE);
+        // Non-Antigravity model: no grant broker.
+        let c = capabilities(&s, Some(&caller(&["llama-4"])));
+        assert_eq!(c.models.len(), 1);
+        assert_eq!(c.models[0].id, "llama-4");
+        assert_eq!(
+            c.grant_brokers.antigravity,
+            GrantBroker {
+                available: false,
+                active_accounts: 0,
+                models: vec![]
+            }
+        );
+        // Antigravity model scoped to ag1: only that account counts.
+        let c = capabilities(&s, Some(&caller(&["gemini-4-hybrid"])));
+        assert_eq!(c.grant_brokers.antigravity.active_accounts, 1);
+        assert_eq!(c.grant_brokers.antigravity.models, vec!["gemini-4-hybrid"]);
+        let c = capabilities(&s, Some(&caller(&["gemini-4-neon"])));
+        assert_eq!(c.grant_brokers.antigravity.active_accounts, 2);
+        // Alias only: the alias is the id, the canonical name never shows.
+        let c = capabilities(&s, Some(&caller(&["opus"])));
+        assert_eq!(c.models.len(), 1);
+        assert_eq!(c.models[0].id, "opus");
+        assert!(c.models[0].aliases.is_empty());
+        let body = serde_json::to_string(&c).unwrap();
+        assert!(!body.contains("claude-opus-5-5"), "{body}");
+        // Canonical plus alias: both shown.
+        let c = capabilities(&s, Some(&caller(&["claude-opus-5-5", "opus"])));
+        assert_eq!(c.models[0].id, "claude-opus-5-5");
+        assert_eq!(c.models[0].aliases, vec!["opus"]);
+        // An unrestricted identity sees everything.
+        assert_eq!(capabilities(&s, Some(&caller(&[]))).models.len(), 10);
+    }
+
+    #[test]
+    fn subscription_refusal_hides_subscription_paths() {
+        let s = state(BASE);
+        s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+        let c = capabilities(&s, None);
+        assert_eq!(
+            c.grant_brokers.antigravity,
+            GrantBroker {
+                available: false,
+                active_accounts: 0,
+                models: vec![]
+            }
+        );
+        let m = model(&c, "claude-opus-5-5");
+        assert!(!m.available);
+        assert!(!m.http_tools_supported);
+        assert!(m.wires.is_empty());
+        let m = model(&c, "gemini-4-hybrid");
+        assert!(!m.available);
+        assert_eq!(m.wires, vec!["openai_chat"]);
+        assert_eq!(m.recommended_harnesses, vec!["opencode", "pi", "muse"]);
+        // Nothing was recorded.
+        assert!(s.db.recent_errors(100).unwrap().is_empty());
+    }
+}

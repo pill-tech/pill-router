@@ -3,7 +3,7 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
 use pill_router_core::CallerIdentity;
@@ -31,6 +31,7 @@ pub fn router(state: ProxyState) -> Router {
         .route("/v1/responses/compact", post(compact))
         .route("/v1/images/generations", post(images))
         .route("/v1/models", get(models))
+        .route("/v1/capabilities", get(capabilities))
         .layer(axum::extract::DefaultBodyLimit::max(limit))
         .with_state(state)
 }
@@ -166,4 +167,21 @@ async fn images(
 
 async fn models(State(s): State<ProxyState>) -> Response {
     json_response(StatusCode::OK, crate::report::models_list(&s).await)
+}
+
+/// Read-only discovery for client setup; never cached (it reflects live
+/// account state and the caller's model restrictions).
+async fn capabilities(
+    State(s): State<ProxyState>,
+    c: Option<Extension<CallerIdentity>>,
+) -> Response {
+    let caller = c.map(|e| e.0);
+    let body = crate::capabilities::capabilities(&s, caller.as_ref());
+    let mut r = json_response(
+        StatusCode::OK,
+        serde_json::to_value(body).unwrap_or(Value::Null),
+    );
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
 }
