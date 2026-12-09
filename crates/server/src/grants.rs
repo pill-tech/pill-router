@@ -322,17 +322,59 @@ fn admit_caller(
     Ok(())
 }
 
+/// Effort suffixes a client may append to a model name (`<base>-<effort>`).
+const EFFORT_SUFFIXES: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
 /// Whether `route` has a subscription tier served by Antigravity accounts.
-fn antigravity_route<'a>(
-    cfg: &'a RouterConfig,
-    model: Option<&str>,
-) -> Option<&'a pill_router_core::routing::ModelRoute> {
-    let route = cfg.route(model?)?;
+fn serves_antigravity(route: &pill_router_core::routing::ModelRoute) -> bool {
     route
         .tiers
         .iter()
         .any(|t| matches!(&t.target, TierTarget::SubscriptionPool { provider, .. } if *provider == AG))
-        .then_some(route)
+}
+
+/// `model` without a trailing `-<effort>` suffix.
+fn effort_base(model: &str) -> &str {
+    EFFORT_SUFFIXES
+        .iter()
+        .find_map(|e| {
+            model
+                .strip_suffix(e)
+                .and_then(|m| m.strip_suffix('-'))
+                .filter(|m| !m.is_empty())
+        })
+        .unwrap_or(model)
+}
+
+/// The route serving `model` on Antigravity accounts: its own route (name or
+/// alias), else the first configured Antigravity route of the same base
+/// model at another effort (`gemini-4-neon-xhigh` or `gemini-4-neon` resolve
+/// to a configured `gemini-4-neon-high`). Effort is a request setting, not a
+/// different quota, so siblings draw from the same buckets. Admission still
+/// checks the requested name against a restricted key first.
+fn antigravity_route<'a>(
+    cfg: &'a RouterConfig,
+    model: Option<&str>,
+) -> Option<&'a pill_router_core::routing::ModelRoute> {
+    let model = model?;
+    if let Some(route) = cfg.route(model) {
+        return serves_antigravity(route).then_some(route);
+    }
+    let base = effort_base(model);
+    let is_sibling = |name: &str| name == base || effort_base(name) == base;
+    cfg.models.iter().find(|r| {
+        serves_antigravity(r)
+            && (is_sibling(&r.model) || r.aliases.iter().any(|a| is_sibling(a)))
+    })
+}
+
+/// Models of the configured routes Antigravity accounts serve.
+fn antigravity_models(cfg: &RouterConfig) -> Vec<&str> {
+    cfg.models
+        .iter()
+        .filter(|r| serves_antigravity(r))
+        .map(|r| r.model.as_str())
+        .collect()
 }
 
 /// The affinity namespace of a grant (and of its feedback).
@@ -437,9 +479,13 @@ fn model_verdict(q: &AccountQuota, model: &str, now: DateTime<Utc>) -> QuotaVerd
     }
 }
 
-/// Model-independent verdict: eligible while any metered family (bucket
-/// scope) still has every one of its windows open.
-fn overall_verdict(q: &AccountQuota, now: DateTime<Utc>) -> QuotaVerdict {
+/// Model-independent verdict over the families Antigravity routes serve: the
+/// best verdict of `served` (the configured Antigravity route models) among
+/// those metered on this account. A family no route serves (e.g. an unused,
+/// never-drained `claude_gpt`) must never make an account whose served
+/// family is spent look healthy. With no served model metered here, every
+/// family (bucket scope) counts.
+fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> QuotaVerdict {
     if q.needs_signin || q.validation_required {
         return QuotaVerdict {
             eligible: false,
@@ -456,59 +502,99 @@ fn overall_verdict(q: &AccountQuota, now: DateTime<Utc>) -> QuotaVerdict {
             available_at: None,
         };
     }
+    let mut seen: Vec<Vec<pill_router_core::quota::BucketKey>> = Vec::new();
+    let mut verdicts: Vec<QuotaVerdict> = Vec::new();
+    for m in served {
+        let mut keys = q.buckets_for(m);
+        if keys.is_empty() {
+            continue;
+        }
+        keys.sort_by_key(|k| k.to_string());
+        if seen.contains(&keys) {
+            continue;
+        }
+        seen.push(keys);
+        verdicts.push(model_verdict(q, m, now));
+    }
+    if verdicts.is_empty() {
+        return scope_verdict(q, now);
+    }
+    best_of(verdicts)
+}
+
+/// The best of several family verdicts: eligible with the most room when any
+/// is; else exhausted (available at the soonest reset, unknown when any
+/// exhausted one's is) when any is, else ineligible.
+fn best_of(verdicts: Vec<QuotaVerdict>) -> QuotaVerdict {
+    let best = verdicts
+        .iter()
+        .filter(|v| v.eligible)
+        .map(|v| v.remaining_pct)
+        .fold(None, |b: Option<f64>, r| Some(b.map_or(r, |b| b.max(r))));
+    if let Some(rem) = best {
+        return QuotaVerdict {
+            eligible: true,
+            exhausted: false,
+            remaining_pct: rem,
+            available_at: None,
+        };
+    }
+    let exhausted: Vec<&QuotaVerdict> = verdicts.iter().filter(|v| v.exhausted).collect();
+    let available_at = if exhausted.iter().any(|v| v.available_at.is_none()) {
+        None
+    } else {
+        exhausted.iter().filter_map(|v| v.available_at).min()
+    };
+    QuotaVerdict {
+        eligible: false,
+        exhausted: !exhausted.is_empty(),
+        remaining_pct: 0.0,
+        available_at,
+    }
+}
+
+/// Verdict over every metered family (bucket scope): eligible while any
+/// still has every one of its windows open.
+fn scope_verdict(q: &AccountQuota, now: DateTime<Utc>) -> QuotaVerdict {
     let mut scopes: Vec<Option<String>> = Vec::new();
     for b in &q.buckets {
         if !scopes.contains(&b.key.scope) {
             scopes.push(b.key.scope.clone());
         }
     }
-    let mut best: Option<f64> = None;
-    let mut soonest: Option<DateTime<Utc>> = None;
-    let mut any_exhausted = false;
-    let mut unknown_reset = false;
+    let mut verdicts = Vec::new();
     for scope in scopes {
-        let keys: Vec<_> = q
-            .buckets
-            .iter()
-            .filter(|b| b.key.scope == scope)
-            .map(|b| b.key.clone())
-            .collect();
         let group: Vec<_> = q.buckets.iter().filter(|b| b.key.scope == scope).collect();
         if group.iter().any(|b| !b.eligible) {
             continue;
         }
         if group.iter().any(|b| b.exhausted_at(now)) {
-            any_exhausted = true;
-            match exhausted_until(q, &keys, now) {
-                Some(t) => soonest = Some(soonest.map_or(t, |s| s.min(t))),
-                None => unknown_reset = true,
-            }
+            let keys: Vec<_> = group.iter().map(|b| b.key.clone()).collect();
+            verdicts.push(QuotaVerdict {
+                eligible: false,
+                exhausted: true,
+                remaining_pct: 0.0,
+                available_at: exhausted_until(q, &keys, now),
+            });
             continue;
         }
         let rem = group
             .iter()
             .map(|b| b.remaining_at(now))
             .fold(100.0_f64, f64::min);
-        best = Some(best.map_or(rem, |b| b.max(rem)));
-    }
-    match best {
-        Some(rem) => QuotaVerdict {
+        verdicts.push(QuotaVerdict {
             eligible: true,
             exhausted: false,
             remaining_pct: rem,
             available_at: None,
-        },
-        None => QuotaVerdict {
-            eligible: false,
-            exhausted: any_exhausted,
-            remaining_pct: 0.0,
-            available_at: if unknown_reset { None } else { soonest },
-        },
+        });
     }
+    best_of(verdicts)
 }
 
 fn verdict(
     pool: &ModelPoolRouter,
+    cfg: &RouterConfig,
     id: &str,
     model: Option<&str>,
     now: DateTime<Utc>,
@@ -516,7 +602,7 @@ fn verdict(
     match pool.quotas().get(id) {
         Some(q) => match model {
             Some(m) => model_verdict(&q, m, now),
-            None => overall_verdict(&q, now),
+            None => overall_verdict(&q, &antigravity_models(cfg), now),
         },
         None => QuotaVerdict {
             eligible: true,
@@ -573,11 +659,13 @@ fn candidates(
         }
     };
 
-    if let (Some(model), Some(_)) = (model, antigravity_route(cfg, model)) {
+    if let Some(route) = antigravity_route(cfg, model) {
         let sess = session.map(session_key);
-        // `NoCapacity`: every Antigravity account of the route is locked or
-        // ineligible (classified afterwards).
-        if let Ok(plan) = s.pool.plan(cfg, model, sess.as_ref()) {
+        // Planned on the resolved route, so an effort variant without its
+        // own route plans like its configured sibling. `NoCapacity`: every
+        // Antigravity account of the route is locked or ineligible
+        // (classified afterwards).
+        if let Ok(plan) = s.pool.plan(cfg, &route.model, sess.as_ref()) {
             for tier in &plan.tiers {
                 if let PlannedTierKind::Subscription {
                     provider,
@@ -615,7 +703,7 @@ fn candidates(
         if s.pool.locks().get(&account_key(&a.id), now).is_some() {
             continue;
         }
-        let v = verdict(&s.pool, &a.id, model, now);
+        let v = verdict(&s.pool, cfg, &a.id, model, now);
         if !v.eligible {
             continue;
         }
@@ -917,7 +1005,7 @@ async fn grant(
             limited = true;
             until = Some(lock.until);
         } else {
-            let v = verdict(&s.pool, &a.id, verdict_model.as_deref(), now);
+            let v = verdict(&s.pool, &cfg, &a.id, verdict_model.as_deref(), now);
             if v.exhausted {
                 limited = true;
                 until = v.available_at;
@@ -995,6 +1083,31 @@ async fn renew_unnamed_rejection(s: &GrantState, account_id: &str) -> Result<(),
         return Err(LockKind::Transient);
     }
     renew_after_rejection(s, account_id, stored.access_token.expose()).await
+}
+
+/// For quota feedback that names no model: a configured Antigravity route
+/// model standing for the one family the routes draw from on `account_id`.
+/// `None` when they draw from several (the spent one is unknown, and marking
+/// a healthy family could pin it until a far reset: the hard lock covers the
+/// account instead) or from none the account reports.
+fn sole_served_family_model(s: &GrantState, cfg: &RouterConfig, account_id: &str) -> Option<String> {
+    let q = s.pool.quotas().get(account_id)?;
+    let mut pick: Option<(&str, Vec<Option<String>>)> = None;
+    for m in antigravity_models(cfg) {
+        let mut scopes: Vec<Option<String>> =
+            q.buckets_for(m).into_iter().map(|k| k.scope).collect();
+        if scopes.is_empty() {
+            continue;
+        }
+        scopes.sort();
+        scopes.dedup();
+        match &pick {
+            None => pick = Some((m, scopes)),
+            Some((_, seen)) if *seen == scopes => {}
+            Some(_) => return None,
+        }
+    }
+    pick.map(|(m, _)| m.to_string())
 }
 
 /// `POST /v1/grants/antigravity/feedback`.
@@ -1141,7 +1254,8 @@ async fn feedback(
                 );
                 let verdict_model = antigravity_route(&cfg, model.as_deref())
                     .map(|r| r.model.clone())
-                    .or(model.clone());
+                    .or(model.clone())
+                    .or_else(|| sole_served_family_model(&s, &cfg, &account_id));
                 if let Some(m) = verdict_model {
                     // Only the provider's own reset text dates the window; an
                     // explicit retry hint sets the lock, never an earlier reset.
@@ -1241,7 +1355,7 @@ mod tests {
                 Some(reset),
             ),
         ]);
-        let v = overall_verdict(&q, now);
+        let v = overall_verdict(&q, &[], now);
         assert!(v.eligible);
         assert!((v.remaining_pct - 60.0).abs() < 1e-6);
     }
@@ -1263,17 +1377,114 @@ mod tests {
                 Some(soon),
             ),
         ]);
-        let v = overall_verdict(&q, now);
+        let v = overall_verdict(&q, &[], now);
         assert!(!v.eligible);
         assert!(v.exhausted);
         assert_eq!(v.available_at, Some(soon));
+    }
+
+    fn ag_family(gemini_used: f64, gemini_reset: DateTime<Utc>) -> AccountQuota {
+        quota(vec![
+            QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+                gemini_used,
+                Some(gemini_reset),
+            ),
+            QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+                10.0,
+                None,
+            ),
+            QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilyFiveHour, "claude_gpt"),
+                0.0,
+                None,
+            ),
+            QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+                0.0,
+                None,
+            ),
+        ])
+    }
+
+    #[test]
+    fn unserved_family_never_masks_a_spent_served_family() {
+        let now = Utc::now();
+        let reset = now + Duration::minutes(51);
+        let served = ["gemini-4-neon-high", "gemini-4-neon-low"];
+        let spent = ag_family(100.0, reset);
+        // Without routes every family counts: the idle `claude_gpt` masks it.
+        assert!(overall_verdict(&spent, &[], now).eligible);
+        let v = overall_verdict(&spent, &served, now);
+        assert!(!v.eligible);
+        assert!(v.exhausted);
+        assert_eq!(v.available_at, Some(reset));
+        assert_eq!(v.remaining_pct, 0.0);
+
+        let half = ag_family(50.0, reset);
+        let v = overall_verdict(&half, &served, now);
+        assert!(v.eligible);
+        assert!((v.remaining_pct - 50.0).abs() < 1e-6, "{}", v.remaining_pct);
+    }
+
+    #[test]
+    fn served_families_keep_the_best_and_the_soonest_reset() {
+        let now = Utc::now();
+        let soon = now + Duration::minutes(20);
+        let late = now + Duration::hours(4);
+        let mut q = ag_family(100.0, late);
+        let served = ["gemini-4-neon-high", "claude-opus-5-5"];
+        // `claude_gpt` is served too: its room counts.
+        assert!(overall_verdict(&q, &served, now).eligible);
+        for b in q.buckets.iter_mut() {
+            if b.key.scope.as_deref() == Some("claude_gpt")
+                && b.key.kind == BucketKind::FamilyFiveHour
+            {
+                b.used_pct = 100.0;
+                b.resets_at = Some(soon);
+            }
+        }
+        let v = overall_verdict(&q, &served, now);
+        assert!(!v.eligible && v.exhausted);
+        assert_eq!(v.available_at, Some(soon));
+        // An exhausted served family with no known reset: unknown.
+        for b in q.buckets.iter_mut() {
+            b.resets_at = None;
+        }
+        let v = overall_verdict(&q, &served, now);
+        assert!(!v.eligible && v.exhausted);
+        assert_eq!(v.available_at, None);
+    }
+
+    #[test]
+    fn served_models_this_account_does_not_meter_fall_back_to_every_family() {
+        let now = Utc::now();
+        let q = quota(vec![QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "claude_gpt"),
+            20.0,
+            None,
+        )]);
+        let v = overall_verdict(&q, &["gemini-4-neon-high"], now);
+        assert!(v.eligible);
+        assert!((v.remaining_pct - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effort_suffixes_are_stripped_once() {
+        assert_eq!(effort_base("gemini-4-neon-xhigh"), "gemini-4-neon");
+        assert_eq!(effort_base("gemini-4-neon-high"), "gemini-4-neon");
+        assert_eq!(effort_base("ag/gemini-4-neon-minimal"), "ag/gemini-4-neon");
+        assert_eq!(effort_base("gemini-4-neon"), "gemini-4-neon");
+        assert_eq!(effort_base("high"), "high");
+        assert_eq!(effort_base("gemini-4-neonhigh"), "gemini-4-neonhigh");
     }
 
     #[test]
     fn needs_signin_is_not_a_rate_limit() {
         let mut q = quota(Vec::new());
         q.needs_signin = true;
-        let v = overall_verdict(&q, Utc::now());
+        let v = overall_verdict(&q, &[], Utc::now());
         assert!(!v.eligible);
         assert!(!v.exhausted);
     }
