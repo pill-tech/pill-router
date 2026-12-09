@@ -1898,7 +1898,9 @@ impl<'a> Engine<'a> {
             {
                 Ok(o) => {
                     // HTTP OAuth works again for this model: drop any bypass.
-                    if matches!(o, Outcome::Done(_)) {
+                    if acct.provider == SubscriptionProvider::ClaudeCode
+                        && matches!(o, Outcome::Done(_))
+                    {
                         self.state
                             .terse_oauth_memo
                             .evict(&acct.id, &self.plan.model);
@@ -1961,8 +1963,8 @@ impl<'a> Engine<'a> {
                             // treat it as the original 429 below, which records it.
                             Ok(Outcome::Client(_)) | Err(_) => {}
                             Ok(o) => {
-                                // The harness took over: no lock, but the refusal
-                                // stays visible.
+                                // The harness took over (whatever it answered): no
+                                // lock for the 429, but the refusal stays visible.
                                 record_error(
                                     self.state,
                                     ErrorProvenance::Upstream,
@@ -1970,7 +1972,7 @@ impl<'a> Engine<'a> {
                                     Some(&target.key),
                                     Some(429),
                                     "oauth_terse_429_fallback",
-                                    "Anthropic refused HTTP OAuth with a terse 429; served through the ACP harness",
+                                    "Anthropic refused HTTP OAuth with a terse 429; retried through the ACP harness",
                                 );
                                 if matches!(o, Outcome::Done(_)) {
                                     self.state.terse_oauth_memo.record(

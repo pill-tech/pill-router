@@ -1184,7 +1184,9 @@ async fn terse_oauth_429_falls_back_to_acp_on_the_same_account_unlocked() {
     assert_eq!(v["type"], "message", "{text}");
     assert_eq!(v["content"][0]["text"], "via acp cc", "{text}");
 
-    // Streaming client: Anthropic SSE from the harness.
+    // Streaming client: Anthropic SSE from the harness. Forget the refusal
+    // first so this request takes the HTTP OAuth path again.
+    h.state.terse_oauth_memo.evict("cc", "claude-haiku-5-5");
     let (status, hd, body) = h.post("/v1/messages", haiku_request(true)).await;
     let text = String::from_utf8_lossy(&body).to_string();
     assert_eq!(status, 200, "{text}");
@@ -1194,6 +1196,7 @@ async fn terse_oauth_429_falls_back_to_acp_on_the_same_account_unlocked() {
 
     // A translated client (Chat Completions): the raw upstream 429 is still
     // recognised and the harness reply comes back in the client's dialect.
+    h.state.terse_oauth_memo.evict("cc", "claude-haiku-5-5");
     let (status, hd, body) = h
         .post(
             "/v1/chat/completions",
@@ -1212,10 +1215,8 @@ async fn terse_oauth_429_falls_back_to_acp_on_the_same_account_unlocked() {
         "{text}"
     );
 
-    // The first request tried HTTP OAuth once, then the harness on the same
-    // account; the account then remembers the refusal for this model, so the
-    // next two go straight to the harness.
-    assert_eq!(oauth_rec.count(), 1);
+    // Each request tried HTTP OAuth once, then the harness on the same account.
+    assert_eq!(oauth_rec.count(), 3);
     assert_eq!(backend.calls(), ["cc", "cc", "cc"]);
     // Healthy quota: the account is never locked.
     assert_eq!(lock_kind(&h, "acct:cc"), None);
@@ -1299,6 +1300,10 @@ async fn acp_fallback_failure_goes_through_backend_lock_handling() {
         assert_eq!(backend.calls(), ["cc"]);
         assert_eq!(api_rec.count(), 1);
         assert_eq!(lock_kind(&h, "acct:cc"), Some(lock));
+        // The harness took over, so the 429 is recorded as a fallback once;
+        // its failure is not remembered as a working bypass.
+        assert_eq!(errors_of_kind(&h, "oauth_terse_429_fallback"), 1);
+        assert!(!memo_active(&h));
     }
 }
 
