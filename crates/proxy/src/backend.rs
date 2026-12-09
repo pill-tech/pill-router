@@ -51,6 +51,13 @@ impl ExecError {
     }
 }
 
+/// A quota reset that is still ahead of `now`. A reset already in the past
+/// is dropped, so the hard lock falls back to its default length instead of
+/// being installed already expired.
+pub fn future_reset(reset_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    reset_at.filter(|&t| t > now)
+}
+
 /// Why harness (ACP) targets are skipped for requests with client-side tools.
 pub const CLIENT_TOOLS_UNSUPPORTED: &str = "client tools unsupported on subscription harness route";
 

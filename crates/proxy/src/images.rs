@@ -11,7 +11,7 @@ use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{ApiDialect, CallerIdentity, RouterConfig};
 use serde_json::{Value, json};
 
-use crate::backend::{ExecContext, ExecError};
+use crate::backend::{ExecContext, ExecError, future_reset};
 use crate::canonical::{CanonMessage, CanonicalRequest, ContentPart, Role, StreamEvent};
 use crate::dialect;
 use crate::engine::{
@@ -105,12 +105,17 @@ fn str_field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// Gemini `ImageConfig.imageSize` values.
-const GEMINI_IMAGE_SIZES: [&str; 9] =
-    ["512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"];
+const GEMINI_IMAGE_SIZES: [&str; 5] = ["512", "1K", "2K", "4K", "8K"];
+/// Gemini `ImageConfig.aspectRatio` values.
+const GEMINI_ASPECT_RATIOS: [&str; 14] = [
+    "1:1", "1:4", "4:1", "1:8", "8:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9",
+    "21:9",
+];
 /// Gemini `ImageConfig.background` values.
 const GEMINI_BACKGROUNDS: [&str; 3] = ["AUTO", "TRANSPARENT", "OPAQUE"];
-/// Gemini `ImageConfig.task` values.
-const GEMINI_TASKS: [&str; 2] = ["UPSCALE", "SVG_LAYERING"];
+/// Gemini `ImageConfig.task` values. `UPSCALE` needs an input image, and
+/// `input_references` are not sent to Gemini yet.
+const GEMINI_TASKS: [&str; 1] = ["SVG_LAYERING"];
 
 /// A request option as one of a Gemini enum's values (uppercased), if it is one.
 fn gemini_enum(body: &Value, key: &str, allowed: &[&'static str]) -> Option<&'static str> {
@@ -124,7 +129,7 @@ fn gemini_enum(body: &Value, key: &str, allowed: &[&'static str]) -> Option<&'st
 /// `output_format` has no `ImageConfig` field and is not forwarded.
 fn gemini_image_config(body: &Value) -> Option<Value> {
     let mut cfg = serde_json::Map::new();
-    if let Some(v) = str_field(body, "aspect_ratio") {
+    if let Some(v) = str_field(body, "aspect_ratio").filter(|v| GEMINI_ASPECT_RATIOS.contains(v)) {
         cfg.insert("aspectRatio".into(), json!(v));
     }
     if let Some(v) = gemini_enum(body, "resolution", &GEMINI_IMAGE_SIZES) {
@@ -369,7 +374,7 @@ fn harness_error(
                 key,
                 LockKind::Hard,
                 None,
-                *reset_at,
+                future_reset(*reset_at, state.router.now()),
                 &msg,
                 Some(sent_at),
             );
@@ -418,14 +423,15 @@ pub async fn handle_images(
     else {
         return err(StatusCode::BAD_REQUEST, "missing `prompt`");
     };
-    if !matches!(
-        body.get("stream"),
-        None | Some(Value::Null | Value::Bool(false))
-    ) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "streaming is not supported on /v1/images/generations",
-        );
+    match body.get("stream") {
+        None | Some(Value::Null | Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "streaming is not supported on /v1/images/generations",
+            );
+        }
+        Some(_) => return err(StatusCode::BAD_REQUEST, "stream must be false"),
     }
     if let Some(c) = &caller {
         if !c.allows(&model) {
@@ -464,6 +470,7 @@ pub async fn handle_images(
         );
     }
     let n = body.get("n").and_then(Value::as_u64).unwrap_or(1);
+    let max_images = usize::try_from(n.max(1)).unwrap_or(usize::MAX);
     let harness_text = harness_prompt(&prompt, &body);
     let mut last = String::from("no eligible target");
     for tier in &plan.tiers {
@@ -550,12 +557,16 @@ pub async fn handle_images(
                     };
                     let mut images = Vec::new();
                     let mut stream_err: Option<String> = None;
+                    // Drained to the end even once `n` images are in, so the
+                    // turn finishes and a late limit still locks the account.
                     while let Some(ev) = stream.next().await {
                         match ev {
                             Ok(StreamEvent::ImageOutput { media_type, data })
                                 if !data.trim().is_empty() =>
                             {
-                                images.push((media_type, data.trim().to_string()));
+                                if images.len() < max_images {
+                                    images.push((media_type, data.trim().to_string()));
+                                }
                             }
                             Ok(StreamEvent::Error { message, .. }) => {
                                 // Not a limit: skip this account without a lock.
@@ -642,13 +653,29 @@ mod tests {
     fn gemini_image_config_normalizes_and_allowlists_enums() {
         assert_eq!(
             gemini_image_config(&json!({
-                "resolution": "1k", "background": "transparent", "task": "upscale"
+                "resolution": "1k", "background": "transparent", "task": "svg_layering"
             })),
-            Some(json!({"imageSize": "1K", "background": "TRANSPARENT", "task": "UPSCALE"}))
+            Some(json!({"imageSize": "1K", "background": "TRANSPARENT", "task": "SVG_LAYERING"}))
         );
-        for size in ["512", "768", "1K", "1.5k", "2k", "2.5K", "3.5k", "4K", "8k"] {
+        for size in ["512", "1K", "1k", "2k", "4K", "8k"] {
             let cfg = gemini_image_config(&json!({ "resolution": size })).unwrap();
             assert_eq!(cfg["imageSize"], json!(size.to_ascii_uppercase()), "{size}");
+        }
+        // Sizes Gemini does not document are never sent.
+        for size in ["768", "1.5K", "1.5k", "2.5K", "3.5K"] {
+            assert_eq!(
+                gemini_image_config(&json!({ "resolution": size })),
+                None,
+                "{size}"
+            );
+        }
+        // `UPSCALE` needs an input image, which is not forwarded yet.
+        for task in ["upscale", "UPSCALE"] {
+            assert_eq!(
+                gemini_image_config(&json!({"task": task, "resolution": "2K"})),
+                Some(json!({"imageSize": "2K"})),
+                "{task}"
+            );
         }
         assert_eq!(
             gemini_image_config(&json!({"background": "auto", "task": "svg_layering"})),
@@ -668,6 +695,27 @@ mod tests {
             })),
             Some(json!({"background": "OPAQUE"}))
         );
+    }
+
+    #[test]
+    fn gemini_image_config_allowlists_aspect_ratios() {
+        for ratio in GEMINI_ASPECT_RATIOS {
+            let cfg = gemini_image_config(&json!({ "aspect_ratio": format!(" {ratio} ") }));
+            assert_eq!(cfg, Some(json!({ "aspectRatio": ratio })), "{ratio}");
+        }
+        for ratio in ["2:1", "16:10", "1:1:1", "square", "16 : 9", "9x16", "0:0"] {
+            assert_eq!(
+                gemini_image_config(&json!({ "aspect_ratio": ratio })),
+                None,
+                "{ratio}"
+            );
+        }
+        assert_eq!(
+            gemini_image_config(&json!({"aspect_ratio": "7:3", "resolution": "4K"})),
+            Some(json!({"imageSize": "4K"}))
+        );
+        // Only strings are aspect ratios.
+        assert_eq!(gemini_image_config(&json!({"aspect_ratio": 1})), None);
     }
 
     #[test]

@@ -272,6 +272,96 @@ impl SubscriptionBackend for MockBackend {
     }
 }
 
+/// Harness that reports a quota reset already in the past: `acct-1` when it
+/// starts, `acct-2` before its first output; `acct-3` answers.
+struct StaleQuotaBackend;
+
+#[async_trait]
+impl SubscriptionBackend for StaleQuotaBackend {
+    async fn execute(
+        &self,
+        account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        let stale = ExecError::QuotaExhausted {
+            reset_at: Some(chrono::Utc::now() - chrono::Duration::minutes(5)),
+        };
+        let start = Ok(StreamEvent::MessageStart {
+            id: None,
+            model: None,
+        });
+        let evs: Vec<Result<StreamEvent, ExecError>> = match account.id.as_str() {
+            "acct-1" => return Err(stale),
+            "acct-2" => vec![start, Err(stale)],
+            _ => vec![
+                start,
+                Ok(StreamEvent::TextDelta {
+                    text: "from acct-3".into(),
+                }),
+                Ok(StreamEvent::Stop {
+                    reason: "end_turn".into(),
+                }),
+            ],
+        };
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
+#[tokio::test]
+async fn stale_quota_reset_falls_back_to_the_hour_lock() {
+    let toml = r#"
+        [[accounts]]
+        id = "acct-1"
+        provider = "claude_code"
+        [[accounts]]
+        id = "acct-2"
+        provider = "claude_code"
+        [[accounts]]
+        id = "acct-3"
+        provider = "claude_code"
+
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = { kind = "subscription_pool", provider = "claude_code" }
+    "#;
+    let h = Harness::with(
+        toml,
+        HarnessOpts {
+            backend: Some(Arc::new(StaleQuotaBackend)),
+            ..Default::default()
+        },
+    );
+    let (status, _, body) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("from acct-3"));
+    let now = h.router.now();
+    for acct in ["acct:acct-1", "acct:acct-2"] {
+        let lock = h
+            .router
+            .locks()
+            .get(acct, now)
+            .unwrap_or_else(|| panic!("{acct}: a past reset must not leave it unlocked"));
+        assert_eq!(
+            lock.kind,
+            pill_router_core::routing::LockKind::Hard,
+            "{acct}"
+        );
+        assert!(
+            lock.until > now + chrono::Duration::minutes(59)
+                && lock.until <= now + chrono::Duration::hours(1),
+            "{acct}: {lock:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn subscription_backend_fails_over_before_first_output() {
     let toml = r#"

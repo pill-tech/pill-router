@@ -2128,11 +2128,12 @@ impl<'a> Engine<'a> {
                     "quota_exhausted",
                     &e.to_string(),
                 );
+                let now = self.state.router.now();
                 self.state.router.observe_rejection(
                     &target.key,
                     LockKind::Hard,
                     None,
-                    *reset_at,
+                    crate::backend::future_reset(*reset_at, now),
                     "harness quota exhausted",
                 );
                 Outcome::Next(e.to_string())

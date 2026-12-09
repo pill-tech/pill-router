@@ -270,3 +270,85 @@ async fn harness_quota_reset_time_reaches_the_account_lock() {
     let want: chrono::DateTime<chrono::Utc> = "2030-01-01T00:00:00Z".parse().unwrap();
     assert_eq!(lock.until, want);
 }
+
+/// Every event of one backend stream, failing on a stream error.
+async fn drain(stream: pill_router_proxy::CanonicalStream) -> Vec<pill_router_proxy::StreamEvent> {
+    use futures::StreamExt;
+    tokio::time::timeout(Duration::from_secs(30), stream.collect::<Vec<_>>())
+        .await
+        .expect("harness stream must end")
+        .into_iter()
+        .map(|r| r.expect("no stream error"))
+        .collect()
+}
+
+#[tokio::test]
+async fn tool_call_images_reach_image_requests_once_and_never_chat() {
+    use pill_router::acp_backend::AcpBackend;
+    use pill_router_proxy::{
+        CanonMessage, CanonicalRequest, ContentPart, ExecContext, Role, StreamEvent,
+        SubscriptionBackend,
+    };
+    let h = acp_harness().await;
+    let dir = home(&h, "cc-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mock-mode"), "tool_image").unwrap();
+    let backend = AcpBackend::new(h.services.acp.clone());
+    let account = h.services.config.current().account("cc-1").unwrap().clone();
+    let req = CanonicalRequest {
+        model: "claude-opus-5-5".into(),
+        messages: vec![CanonMessage {
+            role: Role::User,
+            content: vec![ContentPart::Text {
+                text: "draw a lighthouse".into(),
+            }],
+        }],
+        stream: true,
+        ..Default::default()
+    };
+    let ctx = ExecContext {
+        private: false,
+        session: None,
+        sent_at: h.services.pool.now(),
+        model: "claude-opus-5-5".into(),
+    };
+    let is_image = |e: &StreamEvent| matches!(e, StreamEvent::ImageOutput { .. });
+    let text = |evs: &[StreamEvent]| {
+        evs.iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+
+    // Chat: tool-call images never become assistant images. The one image
+    // left is the reply's own image chunk (unchanged on chat); a leaked
+    // tool-call image would add three more (chat never dedupes).
+    let chat = drain(backend.execute(&account, &req, &ctx).await.unwrap()).await;
+    assert_eq!(text(&chat), "image ready", "{chat:?}");
+    let chat_images: Vec<_> = chat.iter().filter(|e| is_image(e)).collect();
+    assert_eq!(chat_images.len(), 1, "{chat:?}");
+    assert!(
+        matches!(chat.last(), Some(StreamEvent::Stop { reason }) if reason == "end_turn"),
+        "{chat:?}"
+    );
+
+    // Images: the tool's image once, across both tool calls, the update
+    // that resends it and the reply's echo.
+    let images = drain(backend.execute_images(&account, &req, &ctx).await.unwrap()).await;
+    let got: Vec<_> = images.iter().filter(|e| is_image(e)).cloned().collect();
+    assert_eq!(
+        got,
+        vec![StreamEvent::ImageOutput {
+            media_type: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+        }],
+        "{images:?}"
+    );
+    assert_eq!(text(&images), "image ready", "{images:?}");
+    assert!(
+        matches!(images.last(), Some(StreamEvent::Stop { reason }) if reason == "end_turn"),
+        "{images:?}"
+    );
+}

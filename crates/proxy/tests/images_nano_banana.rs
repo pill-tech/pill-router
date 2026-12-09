@@ -222,10 +222,14 @@ fn gemini_rejects(body: &Value) -> Option<String> {
     };
     for (k, v) in cfg {
         let allowed: &[&str] = match k.as_str() {
-            "aspectRatio" => continue,
-            "imageSize" => &["512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"],
+            "aspectRatio" => &[
+                "1:1", "1:4", "4:1", "1:8", "8:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4",
+                "9:16", "16:9", "21:9",
+            ],
+            "imageSize" => &["512", "1K", "2K", "4K", "8K"],
             "background" => &["AUTO", "TRANSPARENT", "OPAQUE"],
-            "task" => &["UPSCALE", "SVG_LAYERING"],
+            // `UPSCALE` needs an input image, which the router does not send.
+            "task" => &["SVG_LAYERING"],
             _ => {
                 return Some(format!(
                     "Invalid JSON payload received. Unknown name \"{k}\" at \
@@ -294,6 +298,11 @@ async fn strict_gemini_mock_refuses_unknown_image_config() {
     let http = reqwest::Client::new();
     for (cfg, ok) in [
         (json!({"aspectRatio": "1:1", "imageSize": "4K"}), true),
+        (json!({"aspectRatio": "21:9", "imageSize": "512"}), true),
+        (json!({"aspectRatio": "2:1"}), false),
+        (json!({"imageSize": "768"}), false),
+        (json!({"imageSize": "1.5K"}), false),
+        (json!({"task": "UPSCALE"}), false),
         (json!({"outputMimeType": "image/png"}), false),
         (json!({"background": "transparent"}), false),
         (json!({"imageSize": "2k"}), false),
@@ -370,6 +379,20 @@ async fn gemini_native_drops_unknown_image_options() {
             json!({"output_format": "jpeg", "resolution": "2k", "background": "nope"}),
             Some(json!({"imageSize": "2K"})),
         ),
+        // Undocumented sizes and ratios, and `upscale` without an input image.
+        (
+            json!({"resolution": "768", "aspect_ratio": "2:1", "task": "upscale"}),
+            None,
+        ),
+        (
+            json!({"resolution": "1.5K", "aspect_ratio": "9:16", "task": "upscale"}),
+            Some(json!({"aspectRatio": "9:16"})),
+        ),
+        (json!({"resolution": "2.5k", "aspect_ratio": "16:10"}), None),
+        (
+            json!({"resolution": "3.5K", "aspect_ratio": "21:9", "task": "svg_layering"}),
+            Some(json!({"aspectRatio": "21:9", "task": "SVG_LAYERING"})),
+        ),
     ] {
         let mut req = req;
         req["model"] = json!(MODEL);
@@ -394,12 +417,25 @@ async fn non_false_stream_values_are_refused() {
     ))
     .await;
     let h = Harness::new(&openrouter_cfg(&base));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "x", "stream": true}),
+        )
+        .await;
+    assert_eq!(s, 400);
+    assert!(
+        String::from_utf8_lossy(&body)
+            .contains("streaming is not supported on /v1/images/generations")
+    );
+    // Anything but a boolean is a malformed `stream`, not a streaming request.
     for stream in [
         json!("true"),
-        json!(1),
         json!("false"),
+        json!(1),
+        json!(0),
+        json!([]),
         json!({}),
-        json!(true),
     ] {
         let (s, _, body) = h
             .post(
@@ -408,9 +444,11 @@ async fn non_false_stream_values_are_refused() {
             )
             .await;
         assert_eq!(s, 400, "{stream}");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("stream must be false"), "{stream}: {text}");
         assert!(
-            String::from_utf8_lossy(&body)
-                .contains("streaming is not supported on /v1/images/generations")
+            !text.contains("streaming is not supported"),
+            "{stream}: {text}"
         );
     }
     assert_eq!(rec.count(), 0);
@@ -465,6 +503,12 @@ enum Mode {
     StreamTransient,
     /// The harness hits its quota mid-stream.
     StreamQuota,
+    /// The harness hits its quota mid-stream, with a reset already past.
+    StreamQuotaStale,
+    /// The harness's image tool produces this many distinct images.
+    Images(usize),
+    /// The harness produces this many images, then hits its quota.
+    ImagesThenQuota(usize),
     /// The harness refuses to start because of a rate limit.
     StartRateLimited,
     /// The harness refuses to start with a retry time already past.
@@ -475,6 +519,14 @@ enum Mode {
     ImageThenQuota,
     /// The harness answers in text only.
     TextOnly,
+}
+
+/// `count` distinct PNG images: `img-0`, `img-1`, ... as data.
+fn numbered_images(count: usize) -> impl Iterator<Item = StreamEvent> {
+    (0..count).map(|i| StreamEvent::ImageOutput {
+        media_type: "image/png".into(),
+        data: format!("img-{i}"),
+    })
 }
 
 struct MockHarness {
@@ -522,6 +574,22 @@ impl SubscriptionBackend for MockHarness {
                     reset_at: Some(chrono::Utc::now() + chrono::Duration::hours(3)),
                 }),
             ],
+            Mode::StreamQuotaStale => vec![
+                start,
+                Err(ExecError::QuotaExhausted {
+                    reset_at: Some(chrono::Utc::now() - chrono::Duration::minutes(5)),
+                }),
+            ],
+            Mode::Images(count) => std::iter::once(start)
+                .chain(numbered_images(count).map(Ok))
+                .chain([Ok(StreamEvent::Stop {
+                    reason: "end_turn".into(),
+                })])
+                .collect(),
+            Mode::ImagesThenQuota(count) => std::iter::once(start)
+                .chain(numbered_images(count).map(Ok))
+                .chain([Err(ExecError::QuotaExhausted { reset_at: None })])
+                .collect(),
             Mode::StartRateLimited => return Err(ExecError::RateLimited { retry_at: None }),
             Mode::StartRateLimitedStale => {
                 return Err(ExecError::RateLimited {
@@ -600,6 +668,8 @@ async fn subscription_case_with(
             dialect = "openai_chat"
             base_url = "{base}"
             model_aliases = {{ "{MODEL}" = "google/{MODEL}" }}
+            [api_providers.pricing]
+            per_image = 0.25
             [[models]]
             model = "{MODEL}"
             image_generation = true
@@ -811,4 +881,97 @@ async fn image_requests_run_the_backend_image_path() {
     assert_eq!(out["data"][0]["b64_json"], "VE9PTA==");
     assert_eq!(out["data"][0]["media_type"], "image/png");
     assert_eq!(c.api.count(), 0);
+}
+
+async fn generate_n(h: &Harness, n: Option<u64>) -> (u16, Value) {
+    let mut req = json!({"model": MODEL, "prompt": "a red fox"});
+    if let Some(n) = n {
+        req["n"] = json!(n);
+    }
+    let (s, _, body) = h.post("/v1/images/generations", req).await;
+    (s.as_u16(), body_json(&body))
+}
+
+/// The harness account's billed (API-equivalent) spend and request count.
+fn harness_usage(h: &Harness) -> (f64, u64) {
+    let rows =
+        h.db.usage_since(chrono::Utc::now() - chrono::Duration::hours(1))
+            .unwrap();
+    rows.iter()
+        .filter(|r| r.target == "acct:ag-1")
+        .fold((0.0, 0), |(usd, n), r| {
+            (usd + r.api_equiv_usd, n + r.requests)
+        })
+}
+
+#[tokio::test]
+async fn subscription_images_are_capped_at_n() {
+    for (count, n, want) in [
+        (3, Some(2), 2),
+        (2, None, 1),
+        (3, Some(1), 1),
+        (2, Some(5), 2),
+    ] {
+        let c = subscription_case(Mode::Images(count)).await;
+        let (s, out) = generate_n(&c.h, n).await;
+        assert_eq!(s, 200, "{out}");
+        let got: Vec<&str> = out["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["b64_json"].as_str().unwrap())
+            .collect();
+        let expect: Vec<String> = (0..want).map(|i| format!("img-{i}")).collect();
+        assert_eq!(got, expect, "count={count} n={n:?}");
+        let (usd, requests) = harness_usage(&c.h);
+        assert_eq!(requests, 1, "count={count} n={n:?}");
+        assert!(
+            (usd - 0.25 * want as f64).abs() < 1e-9,
+            "count={count} n={n:?}: billed {usd}"
+        );
+        assert_eq!(c.api.count(), 0);
+        assert!(
+            c.h.router
+                .locks()
+                .get("acct:ag-1", c.h.router.now())
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn subscription_cap_still_drains_to_a_late_quota_error() {
+    // `n` images arrive early; the stream keeps going until its quota error,
+    // which still locks the account.
+    let c = subscription_case(Mode::ImagesThenQuota(3)).await;
+    let (s, out) = generate_n(&c.h, Some(2)).await;
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(out["data"].as_array().unwrap().len(), 2, "{out}");
+    assert_eq!(c.api.count(), 0);
+    let now = c.h.router.now();
+    let lock = c.h.router.locks().get("acct:ag-1", now).expect("locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+    let (usd, _) = harness_usage(&c.h);
+    assert!((usd - 0.5).abs() < 1e-9, "billed {usd}");
+}
+
+#[tokio::test]
+async fn subscription_stale_quota_reset_falls_back_to_the_hour_lock() {
+    let c = subscription_case(Mode::StreamQuotaStale).await;
+    let (s, out) = generate(&c.h).await;
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(out["data"][0]["b64_json"], "QVBJ");
+    assert_eq!(c.api.count(), 1);
+    let now = c.h.router.now();
+    let lock =
+        c.h.router
+            .locks()
+            .get("acct:ag-1", now)
+            .expect("a past reset must not leave the account unlocked");
+    assert_eq!(lock.kind, LockKind::Hard);
+    assert!(
+        lock.until > now + chrono::Duration::minutes(59)
+            && lock.until <= now + chrono::Duration::hours(1),
+        "{lock:?}"
+    );
 }

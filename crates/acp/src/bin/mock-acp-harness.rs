@@ -20,6 +20,10 @@
 //!   the same banner chunk, then ends the turn normally.
 //! - `antigravity_quota_banner_split`: sends the banner title and body as two
 //!   separate chunks (not what Antigravity does), then ends the turn.
+//! - `tool_image`: an image tool's output: `tool_call` and `tool_call_update`
+//!   carrying one image (`TOOL_IMAGE`), the same image under a second
+//!   `toolCallId` and again as an assistant image chunk, then the text chunk
+//!   `image ready`, then `end_turn`.
 //!
 //! The banners reset "in 3 days, 59 minutes" unless `$HOME/mock-banner-reset`
 //! names another duration (e.g. `45 minutes`). Usage-limit errors carry
@@ -120,6 +124,51 @@ fn chunk(out: &mut impl Write, sid: &str, text: &str) {
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
         }}),
     );
+}
+
+/// The image (base64 PNG bytes) the `tool_image` mode's tool produces.
+const TOOL_IMAGE: &str = "iVBORw0KGgo=";
+
+fn update(out: &mut impl Write, sid: &str, update: Value) {
+    send(
+        out,
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid, "update": update
+        }}),
+    );
+}
+
+/// The `tool_image` mode's updates (see the module docs).
+fn tool_image(out: &mut impl Write, sid: &str) {
+    let image = json!({"type": "image", "data": TOOL_IMAGE, "mimeType": "image/png"});
+    let content = json!([
+        {"type": "content", "content": {"type": "text", "text": "Generated an image"}},
+        {"type": "content", "content": image}
+    ]);
+    update(
+        out,
+        sid,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "img-1", "title": "generate_image",
+               "status": "in_progress", "content": content}),
+    );
+    update(
+        out,
+        sid,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "img-1",
+               "status": "completed", "content": content}),
+    );
+    update(
+        out,
+        sid,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "img-2",
+               "status": "completed", "content": [image]}),
+    );
+    update(
+        out,
+        sid,
+        json!({"sessionUpdate": "agent_message_chunk", "content": image}),
+    );
+    chunk(out, sid, "image ready");
 }
 
 fn quota_error(out: &mut impl Write, id: &Value) {
@@ -409,6 +458,13 @@ fn main() {
                             &sid,
                             "\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.",
                         );
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "tool_image" => {
+                        tool_image(&mut out, &sid);
                         send(
                             &mut out,
                             json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),

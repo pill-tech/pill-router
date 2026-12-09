@@ -144,11 +144,11 @@ fn tool_call_images(update: &Value) -> Vec<StreamEvent> {
         .collect()
 }
 
-/// Digest of one tool-call image, length-prefixed per field so distinct
-/// `(tool_call_id, media_type, data)` tuples never frame the same bytes.
-fn image_digest(tool_call_id: &str, media_type: &str, data: &str) -> [u8; 32] {
+/// Digest of one image, length-prefixed per field so distinct
+/// `(media_type, data)` pairs never frame the same bytes.
+fn image_digest(media_type: &str, data: &str) -> [u8; 32] {
     let mut h = Sha256::new();
-    for part in [tool_call_id, media_type, data] {
+    for part in [media_type, data] {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
@@ -160,8 +160,9 @@ fn image_digest(tool_call_id: &str, media_type: &str, data: &str) -> [u8; 32] {
 /// Chat mapping (the default) takes text, thoughts and images from agent
 /// message chunks only. Image mapping also takes the images a harness tool
 /// call produced (`tool_call` / `tool_call_update`, as `/v1/images/generations`
-/// needs), once each: ACP resends a tool call's whole `content` array on
-/// every update, so an image already emitted for that call is skipped.
+/// needs), and emits each distinct image once per prompt: ACP resends a tool
+/// call's whole `content` array on every update, and a harness may repeat the
+/// same image under another tool call or in its reply.
 #[derive(Debug, Default)]
 pub struct UpdateMapper {
     tool_images: bool,
@@ -174,7 +175,8 @@ impl UpdateMapper {
         Self::default()
     }
 
-    /// Image-generation mapping: tool-call images are emitted once each.
+    /// Image-generation mapping: tool-call and message images, each distinct
+    /// image once.
     pub fn images() -> Self {
         Self {
             tool_images: true,
@@ -190,18 +192,9 @@ impl UpdateMapper {
             if !self.tool_images {
                 return Vec::new();
             }
-            let id = update
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
             return tool_call_images(update)
                 .into_iter()
-                .filter(|ev| match ev {
-                    StreamEvent::ImageOutput { media_type, data } => {
-                        self.seen.insert(image_digest(id, media_type, data))
-                    }
-                    _ => true,
-                })
+                .filter(|ev| self.first_seen(ev))
                 .collect();
         }
         let content = update.get("content");
@@ -220,10 +213,22 @@ impl UpdateMapper {
             ("agent_thought_chunk", Some("text")) => {
                 text().map(|text| StreamEvent::ThinkingDelta { text })
             }
-            ("agent_message_chunk", Some("image")) => content.and_then(image_block),
+            ("agent_message_chunk", Some("image")) => content
+                .and_then(image_block)
+                .filter(|ev| !self.tool_images || self.first_seen(ev)),
             _ => None,
         };
         ev.into_iter().collect()
+    }
+
+    /// Whether `ev` is not an image already emitted by this mapper.
+    fn first_seen(&mut self, ev: &StreamEvent) -> bool {
+        match ev {
+            StreamEvent::ImageOutput { media_type, data } => {
+                self.seen.insert(image_digest(media_type, data))
+            }
+            _ => true,
+        }
     }
 }
 
@@ -588,15 +593,15 @@ mod tests {
             ))
             .is_empty()
         );
-        // The same bytes from a different tool call are a different image.
-        assert_eq!(
+        // The same image from a different tool call is not emitted again.
+        assert!(
             m.map(&tool_update(
                 "tool_call_update",
                 "call_2",
                 "completed",
                 json!([a])
-            )),
-            vec![img("image/png", "AAAA")]
+            ))
+            .is_empty()
         );
         // A fresh mapper (a new request) starts over.
         assert_eq!(
@@ -634,11 +639,87 @@ mod tests {
     }
 
     #[test]
+    fn image_mode_dedupes_across_tool_calls_and_message_chunks() {
+        let mut m = UpdateMapper::images();
+        let a = json!({"type": "image", "data": "AAAA", "mimeType": "image/png"});
+        let chunk = |data: &str, mime: &str| {
+            json!({"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "image", "data": data, "mimeType": mime}})
+        };
+        assert_eq!(
+            m.map(&tool_update(
+                "tool_call",
+                "call_1",
+                "in_progress",
+                json!([a])
+            )),
+            vec![img("image/png", "AAAA")]
+        );
+        assert!(
+            m.map(&tool_update(
+                "tool_call_update",
+                "call_1",
+                "completed",
+                json!([a])
+            ))
+            .is_empty()
+        );
+        assert!(
+            m.map(&tool_update(
+                "tool_call_update",
+                "call_2",
+                "completed",
+                json!([a])
+            ))
+            .is_empty()
+        );
+        // The reply echoing the tool's image (padded data, upper-case MIME).
+        assert!(m.map(&chunk(" AAAA\n", "IMAGE/PNG")).is_empty());
+        // A new image in the reply is emitted once, then also seen by tools.
+        assert_eq!(
+            m.map(&chunk("BBBB", "image/png")),
+            vec![img("image/png", "BBBB")]
+        );
+        assert!(m.map(&chunk("BBBB", "image/png")).is_empty());
+        assert!(
+            m.map(&tool_update(
+                "tool_call_update",
+                "call_3",
+                "completed",
+                json!([{"type": "image", "data": "BBBB", "mimeType": "image/png"}])
+            ))
+            .is_empty()
+        );
+        // Same bytes under another MIME type are another image.
+        assert_eq!(
+            m.map(&chunk("AAAA", "image/jpeg")),
+            vec![img("image/jpeg", "AAAA")]
+        );
+    }
+
+    #[test]
+    fn chat_mode_keeps_repeated_message_images() {
+        let mut m = UpdateMapper::chat();
+        let u = json!({"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "image", "data": "AAAA", "mimeType": "image/png"}});
+        assert_eq!(m.map(&u), vec![img("image/png", "AAAA")]);
+        assert_eq!(m.map(&u), vec![img("image/png", "AAAA")]);
+        assert!(
+            m.map(&tool_update(
+                "tool_call_update",
+                "call_1",
+                "completed",
+                json!([{"type": "image", "data": "BBBB", "mimeType": "image/png"}])
+            ))
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn image_digest_framing_is_unambiguous() {
-        assert_ne!(image_digest("ab", "c", "d"), image_digest("a", "bc", "d"));
-        assert_ne!(image_digest("a", "b", "cd"), image_digest("a", "bc", "d"));
-        assert_ne!(image_digest("", "", "x"), image_digest("x", "", ""));
-        assert_eq!(image_digest("a", "b", "c"), image_digest("a", "b", "c"));
+        assert_ne!(image_digest("ab", "c"), image_digest("a", "bc"));
+        assert_ne!(image_digest("", "x"), image_digest("x", ""));
+        assert_eq!(image_digest("a", "b"), image_digest("a", "b"));
     }
 
     fn prompt_events() -> Vec<PromptEvent> {
