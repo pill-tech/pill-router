@@ -1048,6 +1048,7 @@ async fn harness_events_truncation_and_in_band_error_penalize_and_unbind() {
         let (kind, msg) = match mode {
             Misbehave::Truncate => ("truncated_stream", TRUNCATED),
             Misbehave::InBandError => ("mid_stream_error", "harness overloaded mid-stream"),
+            Misbehave::QuotaMidStream(_) | Misbehave::RateLimitMidStream(_) => unreachable!(),
         };
         assert_eq!(last["error"]["message"], msg, "{body}");
         assert!(has_error(&h, "acct:acct-1", kind));
