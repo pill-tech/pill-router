@@ -632,6 +632,54 @@ pub(crate) fn classify_credit_body(body: &str) -> ErrorKind {
     ErrorKind::CreditExhausted
 }
 
+/// `subreason` the ChatGPT backend sets when an account's plan does not
+/// include the requested model.
+pub const MODEL_NOT_IN_ACCESSIBLE_CATALOG: &str = "model_not_in_accessible_catalog";
+
+/// Short reason for a Codex refusal recognised by its sentence alone.
+pub const CODEX_CHATGPT_ACCOUNT: &str = "codex_chatgpt_account";
+
+/// Whether an upstream HTTP 400 body says this account's plan does not
+/// include `model` (as opposed to a malformed request). Such a refusal is
+/// scoped to the (account, model) pair: another account may serve it.
+///
+/// Returns a short fixed reason, never upstream text. Only fields the
+/// provider writes are read, so request values echoed back in a validation
+/// error can never match:
+/// - `error.subreason` or `detail.subreason` equal to
+///   [`MODEL_NOT_IN_ACCESSIBLE_CATALOG`];
+/// - a top-level `detail` or `error.message` string that starts with the
+///   Codex sentence naming exactly this model.
+///
+/// A body that is not JSON never matches, nor does `code: model_not_found`
+/// on its own (the generic unknown-model error, which must fail fast).
+pub fn account_model_unsupported(body: &str, model: &str) -> Option<&'static str> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let subreason = |field: &str| {
+        v.get(field)
+            .and_then(|o| o.get("subreason"))
+            .and_then(Value::as_str)
+    };
+    if subreason("error") == Some(MODEL_NOT_IN_ACCESSIBLE_CATALOG)
+        || subreason("detail") == Some(MODEL_NOT_IN_ACCESSIBLE_CATALOG)
+    {
+        return Some(MODEL_NOT_IN_ACCESSIBLE_CATALOG);
+    }
+    let sentence = format!(
+        "the '{}' model is not supported when using codex with a chatgpt account",
+        model.to_ascii_lowercase()
+    );
+    let anchored = |s: Option<&str>| {
+        s.is_some_and(|s| s.trim_start().to_ascii_lowercase().starts_with(&sentence))
+    };
+    if anchored(v.get("detail").and_then(Value::as_str))
+        || anchored(v.pointer("/error/message").and_then(Value::as_str))
+    {
+        return Some(CODEX_CHATGPT_ACCOUNT);
+    }
+    None
+}
+
 /// Classify a free-form upstream error into an [`ErrorKind`].
 ///
 /// Per-minute (TPM/RPM) rate limiting is checked *before* the broad
@@ -684,6 +732,7 @@ pub fn classify_error_text(kind_hint: &str, message: &str) -> ErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn data_url_parses() {
@@ -960,6 +1009,88 @@ mod tests {
             ("", "5-hour limit reached"),
         ] {
             assert_eq!(classify_error_text(k, m), ErrorKind::QuotaExhausted, "{m}");
+        }
+    }
+
+    const TERRA: &str = "gpt-6.1-terra";
+
+    /// The real ChatGPT backend refusal (prose + structured subreason).
+    fn real_codex_refusal(model: &str) -> String {
+        let msg = format!(
+            "The '{model}' model is not supported when using Codex with a ChatGPT account."
+        );
+        json!({
+            "detail": msg,
+            "error": {
+                "type": "invalid_request_error",
+                "code": "model_not_found",
+                "message": msg,
+                "subreason": "model_not_in_accessible_catalog"
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn account_model_unsupported_matches_provider_fields() {
+        assert_eq!(
+            account_model_unsupported(&real_codex_refusal(TERRA), TERRA),
+            Some(MODEL_NOT_IN_ACCESSIBLE_CATALOG)
+        );
+        // The subreason alone, without any prose.
+        for body in [
+            json!({"error": {"type": "invalid_request_error", "code": "model_not_found", "subreason": "model_not_in_accessible_catalog"}}),
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": "no", "subreason": "model_not_in_accessible_catalog"}}),
+            json!({"detail": {"subreason": "model_not_in_accessible_catalog"}}),
+        ] {
+            assert_eq!(
+                account_model_unsupported(&body.to_string(), TERRA),
+                Some(MODEL_NOT_IN_ACCESSIBLE_CATALOG),
+                "{body}"
+            );
+        }
+        // The sentence alone, anchored on this model, in either field.
+        let msg = format!(
+            "The '{TERRA}' model is not supported when using Codex with a ChatGPT account."
+        );
+        for body in [json!({"detail": msg}), json!({"error": {"message": msg}})] {
+            assert_eq!(
+                account_model_unsupported(&body.to_string(), TERRA),
+                Some(CODEX_CHATGPT_ACCOUNT),
+                "{body}"
+            );
+        }
+        // Case-insensitive on the model and the sentence.
+        let upper = json!({"detail": msg.to_uppercase()}).to_string();
+        assert!(account_model_unsupported(&upper, TERRA).is_some());
+    }
+
+    #[test]
+    fn account_model_unsupported_ignores_everything_else() {
+        let other = json!({"detail": "The 'gpt-5.3-codex' model is not supported when using Codex with a ChatGPT account."});
+        for body in [
+            String::new(),
+            "not json: The 'gpt-6.1-terra' model is not supported when using Codex with a ChatGPT account.".to_string(),
+            // The real sentence, but for another model.
+            other.to_string(),
+            // The generic unknown-model error, with no subreason.
+            json!({"error": {"message": "The model `gpt-nope` does not exist", "type": "invalid_request_error", "code": "model_not_found"}}).to_string(),
+            // The catalog string only inside a message.
+            json!({"error": {"message": "subreason: model_not_in_accessible_catalog", "type": "invalid_request_error"}}).to_string(),
+            json!({"detail": "model_not_in_accessible_catalog"}).to_string(),
+            // A subreason that is not the catalog one.
+            json!({"error": {"subreason": "something_else"}}).to_string(),
+            // Echoed request values in validation errors.
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": "messages.0.content.0: Input tag 'requires a paid plan' found using 'type' does not match any of the expected tags"}}).to_string(),
+            json!({"error": {"message": "Invalid value: 'The 'gpt-6.1-terra' model is not supported when using Codex with a ChatGPT account'. Supported values are: 'low', 'high'.", "type": "invalid_request_error", "param": "reasoning.effort"}}).to_string(),
+            json!({"error": {"message": "Invalid parameter: temperature", "type": "invalid_request_error"}}).to_string(),
+            json!({"error": {"code": "context_length_exceeded", "message": "maximum context length"}}).to_string(),
+            json!({"error": {"message": "Invalid assistant tool calls"}}).to_string(),
+            // Feature-level or generic plan phrases are no longer recognised.
+            json!({"error": {"message": "This model is not available on your plan"}}).to_string(),
+            json!({"error": {"message": "Access to this model requires a paid plan"}}).to_string(),
+        ] {
+            assert_eq!(account_model_unsupported(&body, TERRA), None, "{body}");
         }
     }
 }

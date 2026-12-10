@@ -250,6 +250,10 @@ impl ControlPlane {
         let wiped = self.db.delete_account(&id)?;
         self.router.quotas().remove(&id);
         self.router.locks().clear(&account_key(&id));
+        // Its per-model locks too, so a later account with this id starts clean.
+        self.router
+            .locks()
+            .clear_prefix(&format!("{}:", account_key(&id)));
         self.remove_account_home(&id).await;
         Ok(json!({"removed": id, "was_configured": existed, "vault_entry_wiped": wiped}))
     }

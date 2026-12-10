@@ -24,6 +24,13 @@ pub fn account_key(id: &str) -> String {
     format!("acct:{id}")
 }
 
+/// Lock key for one canonical model on a subscription account: a plan that
+/// does not include the model locks only this pair, so the account keeps
+/// serving its other models and other accounts keep serving this model.
+pub fn account_model_key(account_id: &str, canonical_model: &str) -> String {
+    format!("acct:{account_id}:{canonical_model}")
+}
+
 /// Lock/affinity key for a custom API provider (provider-wide: spend ledger,
 /// session affinity, error targets and provider-wide hard locks).
 pub fn api_key(id: &str) -> String {
@@ -110,6 +117,12 @@ pub enum AffinityDecision {
 
 /// Prefix of the skip reason for a transiently locked target.
 const LOCKED_TRANSIENT: &str = "LOCKED:Transient";
+
+/// Prefix of the skip reason for an account whose plan refused this model
+/// (a hard lock on [`account_model_key`]), followed by `:` and the short
+/// reason. Distinct from `LOCKED:` so the proxy can tell "this route cannot
+/// serve the model at all" (a 400) from "out of capacity for now" (a 503).
+pub const MODEL_UNSUPPORTED: &str = "MODEL_UNSUPPORTED";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutePlan {
@@ -399,6 +412,17 @@ impl ModelPoolRouter {
                             excluded.insert(key, DISABLED.to_string());
                             continue;
                         }
+                        // The account's plan refused this model: skip it for
+                        // this model only, whatever its quota or locks say.
+                        let model_lock = self
+                            .locks
+                            .get(&account_model_key(&acct.id, &canonical), now);
+                        if let Some(l) = model_lock.as_ref().filter(|l| l.kind == LockKind::Hard) {
+                            let r = format!("{MODEL_UNSUPPORTED}:{}", l.reason);
+                            skipped.push((key.clone(), r.clone()));
+                            excluded.insert(key, r);
+                            continue;
+                        }
                         let elig = match self.quotas.get(&acct.id) {
                             Some(q) => q.eligibility(&canonical, now),
                             None => Eligibility {
@@ -427,7 +451,10 @@ impl ModelPoolRouter {
                             hint_weight,
                             reason: String::new(),
                         };
-                        if let Some(lock) = self.locks.get(&key, now) {
+                        // The account-wide lock, then any (transient) lock
+                        // on this model for this account, reported under the
+                        // account's key.
+                        if let Some(lock) = self.locks.get(&key, now).or(model_lock) {
                             let r = format!("LOCKED:{:?}:{}", lock.kind, lock.reason);
                             if lock.kind == LockKind::Transient {
                                 let wait = lock.remaining(now).num_milliseconds().max(0) as u64;
@@ -1761,5 +1788,179 @@ mod tests {
                 .as_deref(),
             Some("api:shared")
         );
+    }
+
+    fn two_model_cfg() -> RouterConfig {
+        RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "a"
+            provider = "claude_code"
+            [[accounts]]
+            id = "b"
+            provider = "claude_code"
+
+            [[models]]
+            model = "claude-opus-5-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code" }
+
+            [[models]]
+            model = "claude-sonnet-5-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code" }
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn account_model_key_format() {
+        assert_eq!(account_model_key("a", "gpt-x"), "acct:a:gpt-x");
+        assert_ne!(account_model_key("a", "gpt-x"), account_key("a"));
+    }
+
+    #[test]
+    fn account_model_lock_skips_only_that_pair() {
+        let (r, _) = router();
+        let c = two_model_cfg();
+        r.observe_rejection(
+            &account_model_key("a", "claude-opus-5-5"),
+            LockKind::Hard,
+            Some(Duration::hours(1)),
+            None,
+            "model not on plan",
+        );
+        // This model skips account `a`, reported under the account's key.
+        let plan = r.plan(&c, "claude-opus-5-5", None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:b"]);
+        assert!(
+            plan.tiers[0]
+                .skipped
+                .iter()
+                .any(|(k, why)| k == "acct:a" && why == "MODEL_UNSUPPORTED:model not on plan")
+        );
+        // Another model on the same account is untouched.
+        let plan = r.plan(&c, "claude-sonnet-5-5", None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:b", "acct:a"]);
+        // The account as a whole carries no lock.
+        assert!(r.locks().get("acct:a", t0()).is_none());
+    }
+
+    #[test]
+    fn hard_account_model_lock_fails_over_without_waiting() {
+        let (r, _) = router();
+        let c = two_model_cfg();
+        let s = sess("s1");
+        r.bind("claude-opus-5-5", &s, "acct:a");
+        // A short transient lock on the account alone would be waited on...
+        r.observe_rejection(
+            "acct:a",
+            LockKind::Transient,
+            Some(Duration::seconds(2)),
+            None,
+            "overloaded",
+        );
+        // ...but a hard lock on (account, model) wins: immediate failover.
+        r.observe_rejection(
+            &account_model_key("a", "claude-opus-5-5"),
+            LockKind::Hard,
+            Some(Duration::hours(1)),
+            None,
+            "model not on plan",
+        );
+        let plan = r.plan(&c, "claude-opus-5-5", Some(&s)).unwrap();
+        assert!(
+            matches!(plan.affinity, AffinityDecision::Failover { .. }),
+            "{:?}",
+            plan.affinity
+        );
+        assert_eq!(plan.chain(), vec!["acct:b"]);
+        for t in &plan.tiers {
+            if let PlannedTierKind::Subscription { candidates, .. } = &t.kind {
+                assert!(candidates.iter().all(|c| c.wait_ms.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn model_unsupported_wins_over_quota_and_account_locks() {
+        let (r, _) = router();
+        let c = two_model_cfg();
+        // `a` is out of quota and transiently locked, `b` hard-locked: a pair
+        // lock still names the real reason for this model.
+        let mut q = r.quotas().get("a").unwrap();
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            100.0,
+            Some(t0() + Duration::hours(2)),
+        ));
+        r.quotas().upsert(q);
+        r.observe_rejection("acct:a", LockKind::Transient, None, None, "blip");
+        r.observe_rejection("acct:b", LockKind::Hard, None, None, "429 quota");
+        for id in ["a", "b"] {
+            r.observe_rejection(
+                &account_model_key(id, "claude-opus-5-5"),
+                LockKind::Hard,
+                None,
+                None,
+                "not on plan",
+            );
+        }
+        let Err(RouteError::NoCapacity { skipped, .. }) = r.plan(&c, "claude-opus-5-5", None)
+        else {
+            panic!("expected no capacity");
+        };
+        assert_eq!(
+            skipped,
+            vec![
+                (
+                    "acct:a".to_string(),
+                    "MODEL_UNSUPPORTED:not on plan".to_string()
+                ),
+                (
+                    "acct:b".to_string(),
+                    "MODEL_UNSUPPORTED:not on plan".to_string()
+                ),
+            ]
+        );
+        // The other model still reports the real capacity reasons.
+        let Err(RouteError::NoCapacity { skipped, .. }) = r.plan(&c, "claude-sonnet-5-5", None)
+        else {
+            panic!("expected no capacity");
+        };
+        assert!(
+            skipped
+                .iter()
+                .all(|(_, why)| !why.starts_with(MODEL_UNSUPPORTED))
+        );
+    }
+
+    #[test]
+    fn older_in_flight_success_keeps_a_newer_account_model_lock() {
+        let (r, clock) = router();
+        let c = two_model_cfg();
+        let key = account_model_key("a", "claude-opus-5-5");
+        // A request sent now is still in flight when a later one is refused.
+        let sent_early = r.now();
+        clock.advance(Duration::seconds(5));
+        r.observe_rejection(&key, LockKind::Hard, None, None, "not on plan");
+        clock.advance(Duration::seconds(1));
+        // The early request's success must not lift the newer refusal.
+        assert!(!r.observe_success(&key, sent_early));
+        let plan = r.plan(&c, "claude-opus-5-5", None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:b"]);
+    }
+
+    #[test]
+    fn account_model_lock_clears_on_success() {
+        let (r, clock) = router();
+        let c = two_model_cfg();
+        let key = account_model_key("a", "claude-opus-5-5");
+        r.observe_rejection(&key, LockKind::Hard, None, None, "model not on plan");
+        clock.advance(Duration::seconds(1));
+        assert!(r.observe_success(&key, r.now()));
+        let plan = r.plan(&c, "claude-opus-5-5", None).unwrap();
+        assert!(plan.chain().contains(&"acct:a".to_string()));
     }
 }

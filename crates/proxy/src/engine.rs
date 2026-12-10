@@ -9,9 +9,11 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use pill_router_core::config::{ApiProviderConfig, Pricing};
+use pill_router_core::quota::DISABLED;
 use pill_router_core::routing::{
-    AffinityDecision, LockKind, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey,
-    TierTarget, account_key, api_key, api_model_key, session_hash,
+    AffinityDecision, LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan,
+    SessionGuard, SessionKey, TierTarget, account_key, account_model_key, api_key, api_model_key,
+    session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -19,6 +21,7 @@ use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, OAuthCredential, RouterConfig, SubscriptionProvider,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -172,6 +175,64 @@ pub fn reference_pricing(cfg: &RouterConfig, model: &str) -> Option<Pricing> {
             .map(|p| p.pricing.clone()),
         _ => None,
     })
+}
+
+/// Short, fixed, model-free lock and skip reason for an account whose plan
+/// refused the model (`code` from [`crate::canonical::account_model_unsupported`]).
+fn model_unsupported_reason(code: &str) -> String {
+    format!("plan does not include this model ({code})")
+}
+
+/// The reason to answer a plan refusal (a 400) when no target of the route
+/// can serve the model: every target was skipped as disabled or as
+/// `MODEL_UNSUPPORTED`, or (for `remaining`, the targets planned for this
+/// request) refused it now (`unsupported`, key -> reason). At least one must
+/// have refused. Anything else (quota, locks, sign-in, failures) means the
+/// model is only out of capacity for now: `None`, and the caller answers 503.
+fn model_unsupported_everywhere(
+    skipped: &[(String, String)],
+    remaining: &[String],
+    unsupported: &HashMap<String, String>,
+) -> Option<String> {
+    let mut reason = None;
+    for (_, why) in skipped {
+        match why.strip_prefix(MODEL_UNSUPPORTED) {
+            Some(r) => {
+                reason.get_or_insert_with(|| r.trim_start_matches(':').to_string());
+            }
+            None if why == DISABLED => {}
+            None => return None,
+        }
+    }
+    for key in remaining {
+        reason.get_or_insert(unsupported.get(key)?.clone());
+    }
+    reason
+}
+
+/// The client 400 for a model no account's plan in the route includes.
+fn model_unsupported_response(
+    state: &ProxyState,
+    client: ApiDialect,
+    model: &str,
+    reason: &str,
+) -> Response {
+    let msg = format!("no account in this route can use `{model}`: {reason}");
+    record_error(
+        state,
+        ErrorProvenance::Local,
+        model,
+        None,
+        Some(400),
+        "model_unsupported",
+        &msg,
+    );
+    error_response(
+        client,
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        &msg,
+    )
 }
 
 fn record_error(
@@ -517,6 +578,16 @@ enum Outcome {
     /// The target finished its stream without any output. Not the target's
     /// fault: it is neither locked nor counted as a failure.
     Empty(String),
+    /// The account's plan does not include the requested model (an HTTP 400
+    /// scoped to this account and model). Failover moves to the next
+    /// account; `response` is the client-formatted 400, returned only when
+    /// no target of the route can serve the model (see
+    /// [`model_unsupported_everywhere`]). `reason` is short and fixed, never
+    /// upstream text.
+    ModelUnsupported {
+        response: Response,
+        reason: String,
+    },
 }
 
 /// How the client response is produced from the upstream.
@@ -1398,6 +1469,10 @@ impl Settle {
         let router = &self.state.router;
         if let Some(p) = &self.api {
             router.observe_success(&api_model_key(&p.id, &self.upstream_model), self.sent_at);
+        }
+        if let Some(acct_id) = &self.account_id {
+            // This account serves this model again: drop any plan refusal.
+            router.observe_success(&account_model_key(acct_id, &self.model), self.sent_at);
         }
         router.observe_success(&self.target_key, self.sent_at);
         if let Some(p) = &self.api {
@@ -2514,6 +2589,48 @@ impl<'a> Engine<'a> {
                     }
                     o
                 }
+                Err((ErrorKind::Invalid, Some(StatusCode::BAD_REQUEST), _, text))
+                    if crate::canonical::account_model_unsupported(&text, &self.plan.model)
+                        .is_some() =>
+                {
+                    let code = crate::canonical::account_model_unsupported(&text, &self.plan.model)
+                        .unwrap_or_default();
+                    let reason = model_unsupported_reason(code);
+                    // This account's plan does not include the model: lock
+                    // only the (account, model) pair and try the next
+                    // account. The account keeps serving its other models.
+                    record_error(
+                        self.state,
+                        ErrorProvenance::Upstream,
+                        &self.plan.model,
+                        Some(&target.key),
+                        Some(400),
+                        "model_unsupported",
+                        &text,
+                    );
+                    tracing::warn!(
+                        account = %acct.id,
+                        model = %self.plan.model,
+                        status = 400,
+                        "account plan does not support model; locking (account, model) and failing over"
+                    );
+                    // The lock carries the short reason, never the body.
+                    self.state.router.observe_rejection(
+                        &account_model_key(&acct.id, &self.plan.model),
+                        LockKind::Hard,
+                        Some(ChronoDuration::hours(1)),
+                        None,
+                        &reason,
+                    );
+                    Outcome::ModelUnsupported {
+                        response: self.invalid_request(
+                            Some(StatusCode::BAD_REQUEST),
+                            &text,
+                            ot.dialect,
+                        ),
+                        reason,
+                    }
+                }
                 Err((ErrorKind::Invalid, status, _, text)) => {
                     Outcome::Client(self.invalid_request(status, &text, ot.dialect))
                 }
@@ -2929,6 +3046,16 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 &format!("unknown model `{m}`"),
             );
         }
+        Err(RouteError::NoCapacity { ref skipped, .. })
+            if model_unsupported_everywhere(skipped, &[], &HashMap::new()).is_some() =>
+        {
+            // Every account's plan recently refused this model (and nothing
+            // else is enabled): the same 400 as the refusal itself, never a
+            // retryable 503.
+            let reason =
+                model_unsupported_everywhere(skipped, &[], &HashMap::new()).unwrap_or_default();
+            return model_unsupported_response(state, client, &ctx.model, &reason);
+        }
         Err(e @ RouteError::NoCapacity { .. }) => {
             record_error(
                 state,
@@ -2968,6 +3095,11 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let client_tools = ctx.body.get("tools").is_some()
         && engine.canonical_ref().is_ok_and(|c| !c.tools.is_empty());
     let (mut considered, mut tool_skips) = (0usize, 0usize);
+    // Accounts whose plan refused this model (key -> short reason), and the
+    // last such upstream 400: when no target of the route can serve the
+    // model, the client gets that 400, not a 503.
+    let mut unsupported: HashMap<String, String> = HashMap::new();
+    let mut last_unsupported: Option<Response> = None;
     let sticky = sticky_lead(&plan).map(str::to_string);
     // Time this request may spend waiting on its sticky account's short locks.
     let mut wait_budget_ms = cfg.affinity.short_lock_wait_ms;
@@ -2996,6 +3128,20 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         last = format!("{key} stayed locked past the wait budget");
                         continue;
                     }
+                    // Another request may have found this model off the
+                    // account's plan since the route was planned (or while
+                    // waiting): skip it without another refused round trip.
+                    let pair = account_model_key(&acct.id, &plan.model);
+                    if let Some(l) = state
+                        .router
+                        .locks()
+                        .get(&pair, state.router.now())
+                        .filter(|l| l.kind == LockKind::Hard)
+                    {
+                        last = l.reason.clone();
+                        unsupported.insert(key, l.reason);
+                        continue;
+                    }
                     let mut retried = false;
                     loop {
                         let attempt_at = state.router.now();
@@ -3008,6 +3154,13 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         match outcome {
                             Outcome::Done(r) | Outcome::Client(r) => return r,
                             Outcome::Next(e) => last = e,
+                            // Not a blip: never retried on this account.
+                            Outcome::ModelUnsupported { response, reason } => {
+                                last_unsupported = Some(response);
+                                last = reason.clone();
+                                unsupported.insert(key.clone(), reason);
+                                break;
+                            }
                             // Never retried on the same account: move on, or
                             // stop once the cap is reached.
                             Outcome::Empty(e) => {
@@ -3070,6 +3223,15 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     match engine.attempt_api(p, admission).await {
                         Outcome::Done(r) | Outcome::Client(r) => return r,
                         Outcome::Next(e) => last = e,
+                        // Only subscription accounts report plan refusals;
+                        // an API provider doing so would still count as a
+                        // failure (a 503), never as a plan refusal.
+                        Outcome::ModelUnsupported { reason, .. } => {
+                            if cfg!(debug_assertions) {
+                                unreachable!("API providers never report plan refusals");
+                            }
+                            last = reason;
+                        }
                         Outcome::Empty(e) => {
                             empty_attempts += 1;
                             if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
@@ -3087,6 +3249,17 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 }
             }
         }
+    }
+    let skipped: Vec<(String, String)> = plan
+        .tiers
+        .iter()
+        .flat_map(|t| t.skipped.iter().cloned())
+        .collect();
+    if let Some(reason) = model_unsupported_everywhere(&skipped, &plan.chain(), &unsupported) {
+        return match last_unsupported {
+            Some(r) => r,
+            None => model_unsupported_response(state, client, &ctx.model, &reason),
+        };
     }
     if considered > 0 && tool_skips == considered {
         let msg = "client-side `tools` are not supported on subscription (ACP harness) routes; \

@@ -301,10 +301,24 @@ async fn every_control_tool_works_and_never_leaks_secrets() {
     assert!(!err);
     assert_eq!(v["deleted"], "second");
 
+    // Per-model locks of the removed account go with it; others stay.
+    let now = h.services.pool.now();
+    for key in ["acct:ag-1:gemini-3-pro", "acct:cc-1:gemini-3-pro"] {
+        h.services.pool.locks().observe_rejection(
+            key,
+            pill_router_core::routing::LockKind::Hard,
+            now,
+            now + chrono::Duration::hours(1),
+            "model not on plan",
+        );
+    }
     let (t, (err, _)) = call("account_remove", json!({"account_id": "ag-1"})).await;
     transcript += &t;
     assert!(!err, "{t}");
     assert!(h.services.config.current().account("ag-1").is_none());
+    let locks = h.services.pool.locks();
+    assert!(locks.get("acct:ag-1:gemini-3-pro", now).is_none());
+    assert!(locks.get("acct:cc-1:gemini-3-pro", now).is_some());
 
     // The invariant: nothing any tool returned contains a stored secret.
     assert_no_secrets(&transcript);

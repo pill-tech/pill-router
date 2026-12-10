@@ -205,6 +205,13 @@ impl QuotaLockTable {
         self.locks.write().remove(target);
         self.streaks.write().remove(target);
     }
+
+    /// Clear every lock and streak whose key starts with `prefix`, such as
+    /// all of one account's per-model locks (`acct:{id}:`).
+    pub fn clear_prefix(&self, prefix: &str) {
+        self.locks.write().retain(|k, _| !k.starts_with(prefix));
+        self.streaks.write().retain(|k, _| !k.starts_with(prefix));
+    }
 }
 
 #[cfg(test)]
@@ -378,5 +385,30 @@ mod tests {
         assert_eq!(table.transient_streak("x"), 1);
         // a missing lock clears nothing
         assert!(!table.clear_hard_lock("none", t(30)));
+    }
+
+    #[test]
+    fn clear_prefix_clears_only_matching_keys() {
+        let table = QuotaLockTable::new();
+        for k in [
+            "acct:a",
+            "acct:a:m1",
+            "acct:a:m2",
+            "acct:ab:m1",
+            "acct:b:m1",
+        ] {
+            table.observe_rejection(k, LockKind::Hard, t(0), t(3600), "x");
+        }
+        table.record_transient("acct:a:m1", t(0), t(0));
+        table.record_transient("acct:b:m1", t(0), t(0));
+        table.clear_prefix("acct:a:");
+        assert!(table.get("acct:a:m1", t(1)).is_none());
+        assert!(table.get("acct:a:m2", t(1)).is_none());
+        assert_eq!(table.transient_streak("acct:a:m1"), 0);
+        // The account key itself and other accounts are untouched.
+        assert!(table.get("acct:a", t(1)).is_some());
+        assert!(table.get("acct:ab:m1", t(1)).is_some());
+        assert!(table.get("acct:b:m1", t(1)).is_some());
+        assert_eq!(table.transient_streak("acct:b:m1"), 1);
     }
 }

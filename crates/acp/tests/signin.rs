@@ -565,6 +565,16 @@ async fn resignin_updates_the_existing_account_in_place() {
         now + chrono::Duration::hours(1),
         "auth",
     );
+    // A model the old plan refused, and another account's refusal.
+    for key in ["acct:a1:claude-opus-5-5", "acct:a2:claude-opus-5-5"] {
+        e.pool.locks().observe_rejection(
+            key,
+            LockKind::Hard,
+            now,
+            now + chrono::Duration::hours(1),
+            "model not on plan",
+        );
+    }
     // The harness home still holds the old credential, with a later expiry
     // than the new one: it must not win reconciliation afterwards.
     let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
@@ -648,6 +658,9 @@ async fn resignin_updates_the_existing_account_in_place() {
     assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
     assert!(!e.pool.quotas().get("a1").unwrap().needs_signin);
     assert!(e.pool.locks().get(&account_key("a1"), now).is_none());
+    // The new plan gets a fresh look at every model; other accounts keep theirs.
+    assert!(e.pool.locks().get("acct:a1:claude-opus-5-5", now).is_none());
+    assert!(e.pool.locks().get("acct:a2:claude-opus-5-5", now).is_some());
 }
 
 #[tokio::test]
