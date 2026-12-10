@@ -197,6 +197,8 @@ event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason
     assert_eq!(upb["system"], "sys");
     assert_eq!(upb["thinking"]["type"], "enabled");
     assert_eq!(upb["thinking"]["budget_tokens"], 16000);
+    // No client cap: the model default leaves room above the thinking budget.
+    assert_eq!(upb["max_tokens"], 32000);
     let fr = frames(&out);
     let reasoning: String = fr
         .iter()
@@ -432,6 +434,93 @@ async fn responses_client_to_anthropic_upstream_non_stream() {
     assert_eq!(v["output"][0]["summary"][0]["text"], "hmm");
     assert_eq!(v["output"][2]["call_id"], "tu_1");
     assert_eq!(v["usage"]["input_tokens"], 57);
+}
+
+/// Upstream `(max_tokens, thinking.budget_tokens)` for a Responses request
+/// translated to an Anthropic upstream serving `model`.
+async fn responses_to_anthropic_limits(model: &str, extra: Value) -> (Value, Value) {
+    let streaming = extra.get("stream") == Some(&json!(true));
+    let rec = Recorder::default();
+    let reply = json!({"id": "msg_1", "type": "message", "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}});
+    let base = spawn(mock("/v1/messages", rec.clone(), move || {
+        if streaming {
+            sse(anthropic_text_sse("ok"))
+        } else {
+            json_resp(200, reply.clone())
+        }
+    }))
+    .await;
+    let h = Harness::new(&route("an", "anthropic_messages", &base, model));
+    let mut body = json!({"model": model, "input": "hi"});
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    let (status, _, _) = h.post("/v1/responses", body).await;
+    assert_eq!(status, 200);
+    let upb = rec.last_body();
+    assert_eq!(upb["stream"], json!(streaming), "{upb}");
+    (
+        upb["max_tokens"].clone(),
+        upb["thinking"]["budget_tokens"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn responses_client_without_max_output_tokens_gets_model_default() {
+    // Streaming: the default follows the model and grows to fit the budget.
+    let stream = |effort: Option<&str>| match effort {
+        Some(e) => json!({"stream": true, "reasoning": {"effort": e}}),
+        None => json!({"stream": true}),
+    };
+    let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", stream(None)).await;
+    assert_eq!((m, b), (json!(32000), Value::Null));
+
+    let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", stream(Some("high"))).await;
+    assert_eq!((m, b), (json!(32000), json!(16000)));
+
+    let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", stream(Some("xhigh"))).await;
+    assert_eq!((m, b), (json!(40192), json!(32000)));
+
+    // Opus 4.1 tops out at 32K output: the budget is lowered to fit below it.
+    let (m, b) = responses_to_anthropic_limits("claude-opus-4-1", stream(Some("xhigh"))).await;
+    assert_eq!((m, b), (json!(32000), json!(30976)));
+
+    // Not streaming (explicitly or by omission): the default stays under
+    // Anthropic's non-streaming ceiling.
+    for flag in [json!({"stream": false}), json!({})] {
+        let with = |effort: &str| {
+            let mut v = flag.clone();
+            v["reasoning"] = json!({"effort": effort});
+            v
+        };
+        let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", flag.clone()).await;
+        assert_eq!((m, b), (json!(20480), Value::Null), "{flag}");
+
+        let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", with("high")).await;
+        assert_eq!((m, b), (json!(20480), json!(16000)), "{flag}");
+
+        let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", with("xhigh")).await;
+        assert_eq!((m, b), (json!(20480), json!(19456)), "{flag}");
+
+        let (m, b) = responses_to_anthropic_limits("claude-opus-4-1", with("xhigh")).await;
+        assert_eq!((m, b), (json!(20480), json!(19456)), "{flag}");
+    }
+}
+
+#[tokio::test]
+async fn responses_client_max_output_tokens_is_kept_verbatim() {
+    let (m, b) = responses_to_anthropic_limits(
+        "claude-opus-5-5",
+        json!({"max_output_tokens": 50000, "reasoning": {"effort": "high"}}),
+    )
+    .await;
+    assert_eq!((m, b), (json!(50000), json!(16000)));
+
+    let (m, b) =
+        responses_to_anthropic_limits("claude-opus-5-5", json!({"max_output_tokens": 100000}))
+            .await;
+    assert_eq!((m, b), (json!(100000), Value::Null));
 }
 
 #[tokio::test]

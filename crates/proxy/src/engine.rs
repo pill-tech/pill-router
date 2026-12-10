@@ -1830,9 +1830,11 @@ impl<'a> Engine<'a> {
     }
 
     /// Log an empty completion from `t` with its metadata only (no prompt,
-    /// body bytes or credentials). `from` is `upstream` or `harness`. A body
-    /// that decoded to nothing at all is logged under its own message, so a
-    /// search for empty completions does not count login or error pages.
+    /// body bytes or credentials). `from` is `upstream` or `harness`. An HTTP
+    /// `upstream` body that decoded to nothing at all is logged as a
+    /// "non-API 2xx response", so a search for empty completions does not
+    /// count login or error pages; a harness stream is always an empty
+    /// completion (see [`empty_log_label`]).
     fn log_empty(&self, t: &Target<'_>, info: &EmptyInfo, from: &'static str) {
         let body_kind = if from == "harness" {
             "events"
@@ -1851,11 +1853,7 @@ impl<'a> Engine<'a> {
             events = %info.event_kinds.join(","),
             upstream_request_id = info.upstream_request_id.as_deref().unwrap_or("-"),
             "{} from {from}",
-            if info.decoded {
-                "empty completion"
-            } else {
-                "non-API 2xx response"
-            }
+            empty_log_label(info.decoded, from)
         );
     }
 
@@ -3486,9 +3484,28 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     )
 }
 
+/// Message for an empty completion log line. Only an HTTP `upstream` body
+/// that did not decode as the API is a "non-API 2xx response"; harness
+/// streams and decoded bodies are empty completions.
+fn empty_log_label(decoded: bool, from: &str) -> &'static str {
+    if from == "upstream" && !decoded {
+        "non-API 2xx response"
+    } else {
+        "empty completion"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_log_label_names_non_api_bodies_only_for_upstream() {
+        assert_eq!(empty_log_label(false, "upstream"), "non-API 2xx response");
+        assert_eq!(empty_log_label(true, "upstream"), "empty completion");
+        assert_eq!(empty_log_label(false, "harness"), "empty completion");
+        assert_eq!(empty_log_label(true, "harness"), "empty completion");
+    }
 
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();

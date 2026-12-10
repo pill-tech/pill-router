@@ -220,10 +220,19 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
         };
         messages.push(json!({"role": role, "content": blocks}));
     }
+    // A final tool-calling turn whose leading thinking was stripped (foreign or
+    // unsigned) or never existed would be rejected with thinking on.
+    let raw_budget = req
+        .thinking
+        .as_ref()
+        .filter(|_| !anthropic_tool_turn_lacks_thinking(&messages))
+        .and_then(thinking_budget);
+    let (max_tokens, budget) =
+        output_limits(req.max_tokens, raw_budget, upstream_model, req.stream);
     let mut out = json!({
         "model": upstream_model,
         "messages": messages,
-        "max_tokens": req.max_tokens.unwrap_or(8192),
+        "max_tokens": max_tokens,
         "stream": req.stream,
     });
     let o = out.as_object_mut().expect("object");
@@ -247,21 +256,129 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
     if let Some(tc) = &req.tool_choice {
         o.insert("tool_choice".into(), tc.clone());
     }
-    // A final tool-calling turn whose leading thinking was stripped (foreign or
-    // unsigned) or never existed would be rejected with thinking on.
-    let thinking = req
-        .thinking
-        .as_ref()
-        .filter(|_| !anthropic_tool_turn_lacks_thinking(&messages));
-    if let Some(t) = thinking {
-        if let Some(b) = thinking_budget(t) {
-            o.insert(
-                "thinking".into(),
-                json!({"type": "enabled", "budget_tokens": b}),
-            );
-        }
+    if let Some(b) = budget {
+        o.insert(
+            "thinking".into(),
+            json!({"type": "enabled", "budget_tokens": b}),
+        );
     }
     out
+}
+
+/// Output room kept above the thinking budget when the client sets no cap.
+const THINKING_OUTPUT_HEADROOM: u64 = 8_192;
+
+/// Ceiling on a defaulted `max_tokens` for a non-streaming request. Anthropic
+/// refuses non-streaming requests whose `max_tokens` could run past its
+/// 10-minute limit (about 21,333 tokens); this stays below that and leaves
+/// output room above the `high` effort budget (16,000).
+const NON_STREAMING_DEFAULT_CAP: u64 = 20_480;
+
+/// Smallest thinking budget Anthropic accepts.
+const MIN_THINKING_BUDGET: u64 = 1_024;
+
+/// `(max_tokens, thinking budget)` for an Anthropic request. A cap the client
+/// sent is kept as is, with its budget untouched. Without one, the default
+/// follows the model and grows to fit the thinking budget, up to the model's
+/// output limit (and [`NON_STREAMING_DEFAULT_CAP`] when not streaming); the
+/// budget is raised to Anthropic's minimum and, if it would not fit below that
+/// limit, lowered, as Anthropic rejects `budget_tokens >= max_tokens`.
+fn output_limits(
+    explicit: Option<u64>,
+    budget: Option<u64>,
+    upstream_model: &str,
+    stream: bool,
+) -> (u64, Option<u64>) {
+    if let Some(m) = explicit {
+        return (m, budget);
+    }
+    let (base, mut cap) = default_max_tokens_for_model(upstream_model);
+    if !stream {
+        cap = Some(cap.unwrap_or(u64::MAX).min(NON_STREAMING_DEFAULT_CAP));
+    }
+    let limit = |m: u64| cap.map_or(m, |c| m.min(c));
+    let Some(b) = budget else {
+        return (limit(base), None);
+    };
+    let b = b.max(MIN_THINKING_BUDGET);
+    let max_tokens = limit(base.max(b.saturating_add(THINKING_OUTPUT_HEADROOM)));
+    let b = if b >= max_tokens {
+        max_tokens.saturating_sub(1_024)
+    } else {
+        b
+    };
+    (max_tokens, Some(b))
+}
+
+/// `(default max_tokens, output limit)` for a model with no cap from the
+/// client. Takes plain, namespaced (`anthropic/…`), Bedrock (`us.anthropic.…`)
+/// and Vertex (`…@date`) ids. Models that are not Claude get a conservative
+/// default and no known limit.
+fn default_max_tokens_for_model(upstream_model: &str) -> (u64, Option<u64>) {
+    const UNKNOWN: (u64, Option<u64>) = (8_192, None);
+    const LEGACY: (u64, Option<u64>) = (4_096, Some(4_096));
+    const CLAUDE_3_5: (u64, Option<u64>) = (8_192, Some(8_192));
+    const OPUS_4_0: (u64, Option<u64>) = (32_000, Some(32_000));
+    const MODERN: (u64, Option<u64>) = (32_000, Some(64_000));
+
+    let lower = upstream_model.trim().to_ascii_lowercase();
+    let mut id = lower.rsplit('/').next().unwrap_or_default();
+    if !id.starts_with("claude-") {
+        match id.find(".claude-") {
+            Some(i) => id = &id[i + 1..],
+            None => return UNKNOWN,
+        }
+    }
+    let rest = &id["claude-".len()..];
+    let rest = rest.split(['@', ':', '[']).next().unwrap_or_default();
+    let tokens: Vec<&str> = rest.split('-').collect();
+
+    // One or two digits: a version part, never an 8-digit date.
+    let short_num = |t: &str| -> Option<u64> {
+        if (1..=2).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_digit()) {
+            t.parse().ok()
+        } else {
+            None
+        }
+    };
+    let mut family = None;
+    let mut version: Option<(u64, Option<u64>)> = None;
+    for (i, t) in tokens.iter().enumerate() {
+        if matches!(*t, "opus" | "sonnet" | "haiku" | "instant") {
+            family.get_or_insert(*t);
+            continue;
+        }
+        if version.is_some() {
+            continue;
+        }
+        // Old Bedrock ids spell the major as `v2`.
+        let t = if i == 0 {
+            t.strip_prefix('v').unwrap_or(t)
+        } else {
+            t
+        };
+        if let Some((maj, min)) = t.split_once('.') {
+            if let (Some(maj), Some(min)) = (short_num(maj), short_num(min)) {
+                version = Some((maj, Some(min)));
+            }
+        } else if let Some(maj) = short_num(t) {
+            let min = tokens.get(i + 1).and_then(|n| short_num(n));
+            version = Some((maj, min));
+        }
+    }
+
+    if family == Some("instant") {
+        return LEGACY;
+    }
+    match version {
+        None => UNKNOWN,
+        Some((0..=2, _)) => LEGACY,
+        Some((3, Some(5))) => CLAUDE_3_5,
+        Some((3, Some(7))) => MODERN,
+        Some((3, _)) => LEGACY,
+        Some((4, None | Some(0) | Some(1))) if family == Some("opus") => OPUS_4_0,
+        Some(_) => MODERN,
+    }
 }
 
 fn usage_from(u: &Value) -> Usage {
@@ -916,5 +1033,250 @@ mod writer_tests {
         assert!(evs.iter().any(StreamEvent::is_progress), "{evs:?}");
         let evs = decode_json(&json!({"id": "m", "content": [], "stop_reason": "refusal"}));
         assert!(evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+    }
+}
+
+#[cfg(test)]
+mod max_tokens_tests {
+    use super::*;
+
+    #[test]
+    fn default_max_tokens_follow_the_model() {
+        let legacy = (4_096, Some(4_096));
+        let c35 = (8_192, Some(8_192));
+        let opus40 = (32_000, Some(32_000));
+        let modern = (32_000, Some(64_000));
+        let unknown = (8_192, None);
+        let cases = [
+            ("claude-2", legacy),
+            ("claude-2.1", legacy),
+            ("claude-instant-1.2", legacy),
+            ("anthropic.claude-v2:1", legacy),
+            ("claude-3-opus-20240229", legacy),
+            ("claude-3-sonnet-20240229", legacy),
+            ("claude-3-haiku-20240307", legacy),
+            ("claude-3-5-sonnet-20241022", c35),
+            ("claude-3-5-haiku-latest", c35),
+            ("claude-3.5-sonnet", c35),
+            ("claude-3-7-sonnet-20250219", modern),
+            ("claude-3.7-sonnet", modern),
+            ("claude-opus-4", opus40),
+            ("claude-opus-4-0", opus40),
+            ("claude-opus-4-1", opus40),
+            ("claude-opus-4-20250514", opus40),
+            ("claude-opus-4-1-20250805", opus40),
+            ("claude-4-opus", opus40),
+            ("claude-4.1-opus", opus40),
+            ("claude-opus-4@20250514", opus40),
+            ("us.anthropic.claude-opus-4-20250514-v1:0", opus40),
+            ("claude-sonnet-4-20250514", modern),
+            ("claude-sonnet-4", modern),
+            ("claude-haiku-4-5", modern),
+            ("claude-opus-4-5", modern),
+            ("claude-opus-4-6", modern),
+            ("claude-opus-4-7", modern),
+            ("claude-opus-5-5", modern),
+            ("claude-sonnet-5-5", modern),
+            ("anthropic/claude-opus-4-6", modern),
+            ("  Claude-Opus-4-6[1m] ", modern),
+            ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", modern),
+            ("glm-5", unknown),
+            ("deepseek-chat", unknown),
+            ("minimax-m2", unknown),
+            ("claude-custom", unknown),
+            ("", unknown),
+        ];
+        for (model, want) in cases {
+            assert_eq!(default_max_tokens_for_model(model), want, "{model}");
+        }
+    }
+
+    fn req(max_tokens: Option<u64>, thinking: Option<Value>) -> CanonicalRequest {
+        CanonicalRequest {
+            model: "m".into(),
+            messages: vec![CanonMessage {
+                role: Role::User,
+                content: vec![ContentPart::Text { text: "q".into() }],
+            }],
+            max_tokens,
+            thinking,
+            stream: true,
+            ..Default::default()
+        }
+    }
+
+    fn unstreamed(mut r: CanonicalRequest) -> CanonicalRequest {
+        r.stream = false;
+        r
+    }
+
+    fn limits(r: &CanonicalRequest, model: &str) -> (Value, Value) {
+        let v = build_request(r, model);
+        (
+            v["max_tokens"].clone(),
+            v["thinking"]["budget_tokens"].clone(),
+        )
+    }
+
+    #[test]
+    fn explicit_max_tokens_is_kept_with_its_budget() {
+        for stream in [true, false] {
+            let mut r = req(Some(1_000), Some(json!({"effort": "xhigh"})));
+            r.stream = stream;
+            assert_eq!(limits(&r, "claude-opus-4-1"), (json!(1_000), json!(32_000)));
+            let mut r = req(Some(100_000), None);
+            r.stream = stream;
+            assert_eq!(build_request(&r, "claude-3-haiku")["max_tokens"], 100_000);
+            assert!(
+                build_request(&r, "claude-3-haiku")
+                    .get("thinking")
+                    .is_none()
+            );
+            // An explicit cap keeps the client's budget, even below the floor.
+            let mut r = req(Some(8_000), Some(json!({"effort": "minimal"})));
+            r.stream = stream;
+            assert_eq!(limits(&r, "claude-opus-5-5"), (json!(8_000), json!(512)));
+        }
+    }
+
+    #[test]
+    fn omitted_max_tokens_fits_the_thinking_budget_when_streaming() {
+        let none = req(None, None);
+        assert_eq!(
+            build_request(&none, "claude-opus-5-5")["max_tokens"],
+            32_000
+        );
+        assert_eq!(
+            build_request(&none, "claude-3-5-sonnet")["max_tokens"],
+            8_192
+        );
+        assert_eq!(build_request(&none, "glm-5")["max_tokens"], 8_192);
+        assert!(
+            build_request(&none, "claude-opus-5-5")
+                .get("thinking")
+                .is_none()
+        );
+
+        let high = req(None, Some(json!({"effort": "high"})));
+        let xhigh = req(None, Some(json!({"effort": "xhigh"})));
+        assert_eq!(
+            limits(&high, "claude-opus-5-5"),
+            (json!(32_000), json!(16_000))
+        );
+        assert_eq!(
+            limits(&xhigh, "claude-opus-5-5"),
+            (json!(40_192), json!(32_000))
+        );
+        assert_eq!(
+            limits(&xhigh, "claude-opus-4-1"),
+            (json!(32_000), json!(30_976))
+        );
+        assert_eq!(limits(&high, "glm-5"), (json!(24_192), json!(16_000)));
+        assert_eq!(
+            limits(&high, "claude-3-5-sonnet"),
+            (json!(8_192), json!(7_168))
+        );
+        assert_eq!(
+            limits(&high, "claude-3-haiku"),
+            (json!(4_096), json!(3_072))
+        );
+        let raw = req(None, Some(json!({"budget_tokens": 60_000})));
+        assert_eq!(
+            limits(&raw, "claude-sonnet-4-5"),
+            (json!(64_000), json!(60_000))
+        );
+    }
+
+    #[test]
+    fn omitted_max_tokens_stays_under_the_non_streaming_ceiling() {
+        let none = unstreamed(req(None, None));
+        assert_eq!(
+            build_request(&none, "claude-opus-5-5")["max_tokens"],
+            20_480
+        );
+        // Below the ceiling, the model default stands.
+        assert_eq!(
+            build_request(&none, "claude-3-5-sonnet")["max_tokens"],
+            8_192
+        );
+        assert_eq!(build_request(&none, "glm-5")["max_tokens"], 8_192);
+
+        let high = unstreamed(req(None, Some(json!({"effort": "high"}))));
+        let xhigh = unstreamed(req(None, Some(json!({"effort": "xhigh"}))));
+        assert_eq!(
+            limits(&high, "claude-opus-5-5"),
+            (json!(20_480), json!(16_000))
+        );
+        assert_eq!(
+            limits(&xhigh, "claude-opus-5-5"),
+            (json!(20_480), json!(19_456))
+        );
+        assert_eq!(
+            limits(&xhigh, "claude-opus-4-1"),
+            (json!(20_480), json!(19_456))
+        );
+        assert_eq!(limits(&high, "glm-5"), (json!(20_480), json!(16_000)));
+        assert_eq!(
+            limits(&high, "claude-3-haiku"),
+            (json!(4_096), json!(3_072))
+        );
+        let raw = unstreamed(req(None, Some(json!({"budget_tokens": 60_000}))));
+        assert_eq!(
+            limits(&raw, "claude-sonnet-4-5"),
+            (json!(20_480), json!(19_456))
+        );
+    }
+
+    #[test]
+    fn defaulted_budget_is_raised_to_anthropics_minimum() {
+        for stream in [true, false] {
+            let mut minimal = req(None, Some(json!({"effort": "minimal"})));
+            minimal.stream = stream;
+            assert_eq!(
+                limits(&minimal, "claude-opus-5-5").1,
+                json!(1_024),
+                "stream={stream}"
+            );
+            assert_eq!(
+                limits(&minimal, "claude-3-haiku"),
+                (json!(4_096), json!(1_024)),
+                "stream={stream}"
+            );
+            let mut raw = req(None, Some(json!({"budget_tokens": 100})));
+            raw.stream = stream;
+            assert_eq!(limits(&raw, "glm-5").1, json!(1_024), "stream={stream}");
+        }
+    }
+
+    #[test]
+    fn budget_always_stays_below_max_tokens_when_defaulted() {
+        let models = [
+            "claude-3-haiku",
+            "claude-3-5-sonnet",
+            "claude-3-7-sonnet",
+            "claude-opus-4-1",
+            "claude-opus-5-5",
+            "glm-5",
+        ];
+        for stream in [true, false] {
+            for model in models {
+                for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+                    let mut r = req(None, Some(json!({"effort": effort})));
+                    r.stream = stream;
+                    let v = build_request(&r, model);
+                    let (m, b) = (
+                        v["max_tokens"].as_u64().unwrap(),
+                        v["thinking"]["budget_tokens"].as_u64().unwrap(),
+                    );
+                    assert!(
+                        (1_024..m).contains(&b),
+                        "{model} {effort} stream={stream}: {b} not in 1024..{m}"
+                    );
+                    if !stream {
+                        assert!(m <= 20_480, "{model} {effort}: {m} > 20480");
+                    }
+                }
+            }
+        }
     }
 }
