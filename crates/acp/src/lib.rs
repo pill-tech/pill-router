@@ -12,6 +12,7 @@ pub mod credentials;
 pub mod error;
 pub mod harness;
 pub mod pollers;
+pub mod process;
 pub mod protocol;
 pub mod router;
 pub mod signin;

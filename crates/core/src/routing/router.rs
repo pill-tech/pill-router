@@ -243,6 +243,18 @@ impl ModelPoolRouter {
             .bind(model, &session.value, target_key, self.clock.now());
     }
 
+    /// Drop the session's binding only while it still points at
+    /// `expected_target` (see [`AffinityTable::unbind_if_target`]).
+    pub fn unbind_if_target(
+        &self,
+        model: &str,
+        session: &SessionKey,
+        expected_target: &str,
+    ) -> bool {
+        self.affinity
+            .unbind_if_target(model, &session.value, expected_target)
+    }
+
     /// Successful response for a request stamped `sent_at`.
     pub fn observe_success(&self, target_key: &str, sent_at: DateTime<Utc>) -> bool {
         self.locks.observe_success(target_key, sent_at)

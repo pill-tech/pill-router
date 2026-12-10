@@ -321,6 +321,20 @@ impl AffinityTable {
         }
     }
 
+    /// Remove the binding only while it still points at `expected_target`, so
+    /// a failure on an old target never drops a session that a concurrent
+    /// request has already rebound elsewhere. Returns whether it was removed.
+    pub fn unbind_if_target(&self, model: &str, session: &str, expected_target: &str) -> bool {
+        let mut g = self.inner.lock();
+        let k = key(model, session);
+        if g.map.get(&k).is_some_and(|b| b.target == expected_target) {
+            g.map.remove(&k);
+            g.mark(&k);
+            return true;
+        }
+        false
+    }
+
     /// Re-install a persisted binding (already hashed) after a restart. Never
     /// replaces a binding that is newer, and is not reported as a change.
     pub fn restore(&self, model: &str, session_hash: &str, target: &str, last_used: DateTime<Utc>) {
@@ -675,5 +689,33 @@ mod tests {
         let ttl = Duration::hours(1);
         assert_eq!(t.peek("m", "s3", now, ttl).as_deref(), Some("acct:c"));
         assert_eq!(t.peek("m", "s1", now, ttl).as_deref(), Some("acct:b"));
+    }
+    #[test]
+    fn unbind_if_target_only_drops_the_matching_binding() {
+        let t = AffinityTable::new();
+        let now = Utc::now();
+        let ttl = Duration::hours(1);
+        t.enable_persistence();
+        t.bind("m", "s", "acct:a", now);
+        let _ = t.take_changes();
+        // Rebound elsewhere: a failure on the old target keeps the new binding.
+        t.bind("m", "s", "acct:b", now);
+        let _ = t.take_changes();
+        assert!(!t.unbind_if_target("m", "s", "acct:a"));
+        assert_eq!(t.peek("m", "s", now, ttl).as_deref(), Some("acct:b"));
+        assert!(t.take_changes().is_empty());
+        // Still bound to the failing target: removed and reported.
+        assert!(t.unbind_if_target("m", "s", "acct:b"));
+        assert!(t.peek("m", "s", now, ttl).is_none());
+        assert_eq!(
+            t.take_changes(),
+            vec![AffinityChange::Remove {
+                model: "m".into(),
+                session_hash: session_hash("s"),
+            }]
+        );
+        // No binding at all.
+        assert!(!t.unbind_if_target("m", "s", "acct:b"));
+        assert!(!t.unbind_if_target("other", "s", "acct:b"));
     }
 }

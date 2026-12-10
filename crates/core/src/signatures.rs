@@ -39,6 +39,13 @@ pub fn signature_key(content: &str) -> String {
     hex::encode(&Sha256::digest(content.as_bytes())[..16])
 }
 
+/// Families whose signatures can be replayed, in deterministic lookup order.
+const REPLAYABLE_FAMILIES: [ModelFamily; 3] = [
+    ModelFamily::Claude,
+    ModelFamily::Gemini,
+    ModelFamily::Openai,
+];
+
 pub struct ThoughtSignatureStore {
     lru: Mutex<LruCache<Key, String>>,
     db: Option<Database>,
@@ -129,28 +136,62 @@ impl ThoughtSignatureStore {
 
     /// Which family produced `signature` for `content_key`, if it is known.
     /// Used to strip foreign-family signatures before forwarding a request.
+    ///
+    /// Checks the in-memory LRU first; on a miss in the
+    /// [`SignatureNamespace::Captured`] namespace it falls back to SQLite so a
+    /// restart or an LRU eviction never turns a known foreign signature into an
+    /// unknown one (and gets it forwarded to the wrong family). The
+    /// [`SignatureNamespace::Private`] namespace never touches SQLite.
     pub fn producing_family(
         &self,
         ns: SignatureNamespace,
         content_key: &str,
         signature: &str,
     ) -> Option<ModelFamily> {
-        let g = self.lru.lock();
-        for family in [
-            ModelFamily::Claude,
-            ModelFamily::Gemini,
-            ModelFamily::Openai,
-        ] {
-            let k = Key {
-                ns,
-                family,
-                key: content_key.to_string(),
-            };
-            if g.peek(&k).is_some_and(|s| s == signature) {
-                return Some(family);
+        if signature.is_empty() {
+            return None;
+        }
+        {
+            let g = self.lru.lock();
+            for family in REPLAYABLE_FAMILIES {
+                let k = Key {
+                    ns,
+                    family,
+                    key: content_key.to_string(),
+                };
+                if g.peek(&k).is_some_and(|s| s == signature) {
+                    return Some(family);
+                }
             }
         }
-        None
+        if ns != SignatureNamespace::Captured {
+            return None;
+        }
+        let db = self.db.as_ref()?;
+        let names = REPLAYABLE_FAMILIES.map(|f| f.as_str());
+        let rows = match db.signatures_for_key(&names, content_key) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "thought-signature family lookup failed");
+                return None;
+            }
+        };
+        let family = REPLAYABLE_FAMILIES.into_iter().find(|f| {
+            rows.iter()
+                .any(|(name, sig)| name == f.as_str() && sig == signature)
+        })?;
+        let k = Key {
+            ns,
+            family,
+            key: content_key.to_string(),
+        };
+        let mut g = self.lru.lock();
+        // A concurrent capture may have stored a newer signature for this key
+        // while SQLite was read; never overwrite it with the persisted one.
+        if !g.contains(&k) {
+            g.put(k, signature.to_string());
+        }
+        Some(family)
     }
 
     /// Drop persisted captures older than `older_than` (bounded growth).
@@ -299,5 +340,126 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+    #[test]
+    fn producing_family_falls_back_to_sqlite_after_restart_and_eviction() {
+        let db = Database::open_in_memory().unwrap();
+        let ns = SignatureNamespace::Captured;
+        let cases = [
+            (ModelFamily::Claude, "claude thoughts", "c-sig"),
+            (ModelFamily::Gemini, "gemini thoughts", "g-sig"),
+            (ModelFamily::Openai, "openai thoughts", "o-sig"),
+        ];
+        // LRU eviction: capacity 1, every later capture evicts the earlier one.
+        let s = ThoughtSignatureStore::new(1, Some(db.clone()));
+        for (family, text, sig) in cases {
+            s.capture_family(ns, family, &signature_key(text), sig)
+                .unwrap();
+        }
+        s.capture_family(ns, ModelFamily::Claude, "evictor", "e-sig")
+            .unwrap();
+        assert_eq!(s.len(), 1);
+        for (family, text, sig) in cases {
+            let k = signature_key(text);
+            assert_eq!(s.producing_family(ns, &k, sig), Some(family));
+            // backfilled into the LRU (capacity 1 keeps the latest backfill)
+            assert!(s.lru.lock().contains(&Key {
+                ns,
+                family,
+                key: k.clone(),
+            }));
+        }
+
+        // Restart: a fresh store over the same database.
+        let fresh = ThoughtSignatureStore::new(8, Some(db));
+        assert!(fresh.is_empty());
+        for (family, text, sig) in cases {
+            let k = signature_key(text);
+            assert_eq!(fresh.producing_family(ns, &k, sig), Some(family));
+        }
+        assert_eq!(fresh.len(), 3);
+    }
+
+    #[test]
+    fn producing_family_backfill_never_overwrites_a_newer_lru_entry() {
+        let db = Database::open_in_memory().unwrap();
+        let ns = SignatureNamespace::Captured;
+        let k = signature_key("raced");
+        db.put_signature("gemini", &k, "old-sig").unwrap();
+        let s = ThoughtSignatureStore::new(8, Some(db));
+        // A newer in-memory capture that has not reached SQLite yet.
+        s.lru.lock().put(
+            Key {
+                ns,
+                family: ModelFamily::Gemini,
+                key: k.clone(),
+            },
+            "new-sig".into(),
+        );
+        assert_eq!(
+            s.producing_family(ns, &k, "old-sig"),
+            Some(ModelFamily::Gemini)
+        );
+        assert_eq!(
+            s.lookup(ns, "gemini-4-neon", &k).unwrap().as_deref(),
+            Some("new-sig")
+        );
+    }
+
+    #[test]
+    fn private_producing_family_never_reads_sqlite() {
+        let db = Database::open_in_memory().unwrap();
+        let k = signature_key("shared text");
+        let s = ThoughtSignatureStore::new(4, Some(db.clone()));
+        s.capture_family(
+            SignatureNamespace::Captured,
+            ModelFamily::Gemini,
+            &k,
+            "g-sig",
+        )
+        .unwrap();
+        // A fresh store: the captured row exists only in SQLite.
+        let fresh = ThoughtSignatureStore::new(4, Some(db.clone()));
+        assert_eq!(
+            fresh.producing_family(SignatureNamespace::Private, &k, "g-sig"),
+            None
+        );
+        assert!(fresh.is_empty(), "private lookups never backfill");
+        // A private capture never reaches SQLite either.
+        fresh
+            .capture_family(
+                SignatureNamespace::Private,
+                ModelFamily::Claude,
+                "p",
+                "p-sig",
+            )
+            .unwrap();
+        assert!(db.get_signature("claude", "p").unwrap().is_none());
+        let other = ThoughtSignatureStore::new(4, Some(db));
+        assert_eq!(
+            other.producing_family(SignatureNamespace::Private, "p", "p-sig"),
+            None
+        );
+        assert_eq!(
+            other.producing_family(SignatureNamespace::Captured, "p", "p-sig"),
+            None
+        );
+    }
+
+    #[test]
+    fn producing_family_rejects_mismatched_or_empty_signatures() {
+        let db = Database::open_in_memory().unwrap();
+        let ns = SignatureNamespace::Captured;
+        let k = signature_key("text");
+        let s = ThoughtSignatureStore::new(4, Some(db.clone()));
+        s.capture_family(ns, ModelFamily::Gemini, &k, "g-sig")
+            .unwrap();
+        assert_eq!(s.producing_family(ns, &k, "other-sig"), None);
+        assert_eq!(s.producing_family(ns, &k, ""), None);
+        let fresh = ThoughtSignatureStore::new(4, Some(db));
+        assert_eq!(fresh.producing_family(ns, &k, "other-sig"), None);
+        assert_eq!(fresh.producing_family(ns, &k, ""), None);
+        assert_eq!(fresh.producing_family(ns, "unknown-key", "g-sig"), None);
+        assert!(fresh.is_empty());
     }
 }

@@ -962,7 +962,7 @@ enum Drained {
         /// The upstream's own Responses object, when collected losslessly.
         lossless: Option<ResponsesCollector>,
     },
-    /// The SSE stream ended cleanly without a terminal event.
+    /// The stream ended cleanly without a terminal event.
     Truncated,
     /// More than the assembly cap was buffered.
     TooLarge,
@@ -983,7 +983,8 @@ async fn drain_non_stream(
     mut lossless: Option<ResponsesCollector>,
     cap: usize,
 ) -> Drained {
-    let sse = source.body_kind() == BodyKind::Sse;
+    // A stream (SSE or harness events) must end with a stop or an error.
+    let expects_terminal = matches!(source, Source::Sse { .. } | Source::Events(_));
     let capped = source.body_kind() != BodyKind::Json;
     let mut assembled = dialect::Assembled::default();
     let mut bytes = 0usize;
@@ -1024,7 +1025,7 @@ async fn drain_non_stream(
     if let Some(c) = lossless.as_mut() {
         c.finish();
     }
-    if sse && !terminal {
+    if expects_terminal && !terminal {
         return Drained::Truncated;
     }
     Drained::Done {
@@ -1070,6 +1071,136 @@ fn drained_response(
             assembled_response(client, model, &assembled)
         }
     }
+}
+
+/// The first typed error a harness stream yielded (lock kind, reset time),
+/// which its in-band [`StreamEvent::Error`] only carries as text.
+type TypedErrorSlot = std::sync::Arc<std::sync::Mutex<Option<ExecError>>>;
+
+/// Message for a committed stream that ended without a terminal event.
+const TRUNCATED_STREAM_MSG: &str = "upstream stream ended before completion";
+
+/// The verdict on a committed attempt, settled once the stream ends.
+///
+/// The target is only credited (lock streak cleared, breaker closed) once the
+/// stream completes cleanly, and is penalized like [`Engine::reject`] (error
+/// event, lock, breaker strike, sticky unbind) when it fails or is cut short
+/// after commit. It settles at most once; a stream the client abandons never
+/// reaches a verdict, so the target is neither credited nor penalized.
+struct Settle {
+    state: ProxyState,
+    model: String,
+    target_key: String,
+    api: Option<ApiProviderConfig>,
+    upstream_model: String,
+    account_id: Option<String>,
+    session: Option<SessionKey>,
+    sent_at: DateTime<Utc>,
+    ttft_ms: f64,
+    typed: Option<TypedErrorSlot>,
+    settled: bool,
+}
+
+impl Settle {
+    /// The stream completed cleanly: clear this target's lock and streak
+    /// (for API targets, this model's only) and close its breaker.
+    fn record_clean_success(&mut self) {
+        if std::mem::replace(&mut self.settled, true) {
+            return;
+        }
+        let router = &self.state.router;
+        if let Some(p) = &self.api {
+            router.observe_success(&api_model_key(&p.id, &self.upstream_model), self.sent_at);
+        }
+        router.observe_success(&self.target_key, self.sent_at);
+        if let Some(p) = &self.api {
+            self.state
+                .pool
+                .record_success(&p.id, &self.upstream_model, Some(self.ttft_ms));
+        }
+    }
+
+    /// The stream failed after commit: record it and apply the same lock and
+    /// breaker penalty as a rejection before commit, then drop the session's
+    /// binding to this target so its next turn fails over.
+    fn penalize(&mut self, kind: ErrorKind, code: &str, msg: &str) {
+        if std::mem::replace(&mut self.settled, true) {
+            return;
+        }
+        record_error(
+            &self.state,
+            ErrorProvenance::Upstream,
+            &self.model,
+            Some(&self.target_key),
+            None,
+            code,
+            msg,
+        );
+        let typed = self
+            .typed
+            .as_ref()
+            .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).clone())
+            .filter(|e| e.kind() == kind);
+        let router = &self.state.router;
+        let now = router.now();
+        match kind {
+            ErrorKind::QuotaExhausted => {
+                let until = match typed {
+                    Some(ExecError::QuotaExhausted { reset_at }) => {
+                        crate::backend::future_reset(reset_at, now)
+                    }
+                    _ => None,
+                };
+                router.observe_rejection(&self.target_key, LockKind::Hard, None, until, msg);
+            }
+            ErrorKind::Transient => {
+                let retry = match typed {
+                    Some(ExecError::RateLimited { retry_at: Some(at) }) => {
+                        Some(at - now).filter(|d| *d > ChronoDuration::zero())
+                    }
+                    _ => None,
+                }
+                .or(Some(ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS)));
+                let key = match &self.api {
+                    Some(p) => {
+                        self.state.pool.record_failure(p, &self.upstream_model);
+                        api_model_key(&p.id, &self.upstream_model)
+                    }
+                    None => self.target_key.clone(),
+                };
+                router.observe_rejection_at(
+                    &key,
+                    LockKind::Transient,
+                    retry,
+                    None,
+                    msg,
+                    Some(self.sent_at),
+                );
+            }
+            ErrorKind::Auth => {
+                if let Some(id) = &self.account_id {
+                    router.quotas().set_flags(id, Some(true), None);
+                    router.observe_rejection(
+                        &self.target_key,
+                        LockKind::Hard,
+                        Some(ChronoDuration::minutes(5)),
+                        None,
+                        msg,
+                    );
+                }
+            }
+            // Not the target's fault: recorded only, as in `Engine::reject`.
+            ErrorKind::Invalid | ErrorKind::Other => return,
+        }
+        if let Some(s) = &self.session {
+            router.unbind_if_target(&self.model, s, &self.target_key);
+        }
+    }
+}
+
+/// Whether raw SSE bytes end on a frame boundary (a blank line).
+fn ends_frame(raw: &[u8]) -> bool {
+    raw.ends_with(b"\n\n") || raw.ends_with(b"\r\n\r\n") || raw.ends_with(b"\r\r")
 }
 
 /// Per-request engine context.
@@ -1251,6 +1382,9 @@ impl<'a> Engine<'a> {
     }
 
     /// Turn a committed source into the client response.
+    ///
+    /// The target's latency and the session binding are recorded now; its
+    /// success is only recorded once the stream completes (see [`Settle`]).
     #[allow(clippy::too_many_arguments)]
     async fn commit(
         &mut self,
@@ -1262,25 +1396,26 @@ impl<'a> Engine<'a> {
         ttft_ms: f64,
         provider_guard: Option<InFlightGuard>,
         admission: Option<Admission>,
+        typed: Option<TypedErrorSlot>,
     ) -> Response {
         let state = self.state.clone();
-        if let Some(p) = t.api {
-            // Clears this model's lock and streak (never its siblings') and
-            // any older provider-wide lock.
-            state
-                .router
-                .observe_success(&api_model_key(&p.id, &t.upstream_model), sent_at);
-        }
-        state.router.observe_success(&t.key, sent_at);
         state.router.record_latency(&t.key, ttft_ms);
-        if let Some(p) = t.api {
-            state
-                .pool
-                .record_success(&p.id, &t.upstream_model, Some(ttft_ms));
-        }
         if let Some(s) = &self.ctx.session {
             state.router.bind(&self.plan.model, s, &t.key);
         }
+        let mut settle = Settle {
+            state: state.clone(),
+            model: self.plan.model.clone(),
+            target_key: t.key.clone(),
+            api: t.api.cloned(),
+            upstream_model: t.upstream_model.clone(),
+            account_id: t.account.map(|a| a.id.clone()),
+            session: self.ctx.session.clone(),
+            sent_at,
+            ttft_ms,
+            typed,
+            settled: false,
+        };
         let producer = committed_family(t, &buffered);
         let paid = t.api.map(|p| p.pricing.clone());
         let mut tracker = Tracker {
@@ -1306,30 +1441,93 @@ impl<'a> Engine<'a> {
         let client = self.client();
         let model = self.plan.model.clone();
         let kind = source.body_kind();
+        // A stream must end with a stop or an error event; a whole JSON body
+        // needs none.
+        let expects_terminal = matches!(source, Source::Sse { .. } | Source::Events(_));
         match mode {
             Mode::Passthrough => {
                 let content_type = kind.content_type();
-                let strip_usage = self.strip_usage_chunk && kind == BodyKind::Sse;
+                let sse = kind == BodyKind::Sse;
+                let strip_usage = self.strip_usage_chunk && sse;
                 let body = async_stream::stream! {
                     let mut strip = UsageStripper::new(strip_usage);
-                    for chunk in buffered {
-                        for ev in &chunk.events { tracker.observe(ev); }
-                        if let Some(raw) = chunk.raw.and_then(|r| strip.filter(r)) {
-                            yield Ok::<Bytes, std::io::Error>(raw);
-                        }
-                    }
+                    let mut terminal = false;
+                    let mut saw_error = false;
+                    // Whether the bytes sent so far end on an SSE frame boundary.
+                    let mut at_boundary = true;
+                    let mut chunks = buffered.into_iter();
                     let mut failed = false;
-                    while let Some(next) = source.next().await {
-                        match next {
-                            Ok(chunk) => {
-                                for ev in &chunk.events { tracker.observe(ev); }
-                                if let Some(raw) = chunk.raw.and_then(|r| strip.filter(r)) { yield Ok(raw); }
+                    loop {
+                        let chunk = match chunks.next() {
+                            Some(c) => c,
+                            None => match source.next().await {
+                                Some(Ok(c)) => c,
+                                Some(Err(e)) => {
+                                    failed = true;
+                                    settle.penalize(ErrorKind::Transient, "mid_stream_error", &e);
+                                    if sse {
+                                        let mut frame = Vec::new();
+                                        if !at_boundary {
+                                            frame.extend_from_slice(b"\n\n");
+                                        }
+                                        frame.extend_from_slice(&dialect::sse_error_frame(client, &e));
+                                        yield Ok::<Bytes, std::io::Error>(Bytes::from(frame));
+                                    }
+                                    yield Err(std::io::Error::other(e));
+                                    break;
+                                }
+                                None => break,
+                            },
+                        };
+                        for ev in &chunk.events {
+                            tracker.observe(ev);
+                            match ev {
+                                StreamEvent::Stop { .. } => terminal = true,
+                                StreamEvent::Error { kind, message } => {
+                                    // The upstream's own error frame is forwarded verbatim.
+                                    terminal = true;
+                                    saw_error = true;
+                                    settle.penalize(*kind, "mid_stream_error", message);
+                                }
+                                _ => {}
                             }
-                            Err(e) => { failed = true; yield Err(std::io::Error::other(e)); break; }
+                        }
+                        if let Some(raw) = chunk.raw.and_then(|r| strip.filter(r)) {
+                            if !raw.is_empty() {
+                                at_boundary = ends_frame(&raw);
+                            }
+                            yield Ok(raw);
                         }
                     }
                     if !failed {
-                        if let Some(rest) = strip.finish() { yield Ok(rest); }
+                        if let Some(rest) = strip.finish() {
+                            if !rest.is_empty() {
+                                at_boundary = ends_frame(&rest);
+                            }
+                            yield Ok(rest);
+                        }
+                        if !saw_error {
+                            if expects_terminal && !terminal {
+                                settle.penalize(
+                                    ErrorKind::Transient,
+                                    "truncated_stream",
+                                    TRUNCATED_STREAM_MSG,
+                                );
+                                if sse {
+                                    let mut frame = Vec::new();
+                                    if !at_boundary {
+                                        frame.extend_from_slice(b"\n\n");
+                                    }
+                                    frame.extend_from_slice(&dialect::sse_error_frame(
+                                        client,
+                                        TRUNCATED_STREAM_MSG,
+                                    ));
+                                    yield Ok(Bytes::from(frame));
+                                }
+                            } else {
+                                settle.record_clean_success();
+                            }
+                        }
                     }
                     drop(tracker);
                 };
@@ -1341,26 +1539,50 @@ impl<'a> Engine<'a> {
             Mode::Translate if self.ctx.client_stream => {
                 let mut writer = dialect::writer_for_producer(client, &model, producer);
                 let body = async_stream::stream! {
-                    for chunk in buffered {
+                    let mut terminal = false;
+                    let mut failed = false;
+                    let mut chunks = buffered.into_iter();
+                    'read: loop {
+                        let chunk = match chunks.next() {
+                            Some(c) => c,
+                            None => match source.next().await {
+                                Some(Ok(c)) => c,
+                                Some(Err(e)) => {
+                                    failed = true;
+                                    settle.penalize(ErrorKind::Transient, "mid_stream_error", &e);
+                                    let ev = StreamEvent::Error { kind: ErrorKind::Transient, message: e };
+                                    for b in writer.write(&ev) { yield Ok::<Bytes, std::io::Error>(b); }
+                                    break 'read;
+                                }
+                                None => break 'read,
+                            },
+                        };
                         for ev in &chunk.events {
                             tracker.observe(ev);
-                            for b in writer.write(ev) { yield Ok::<Bytes, std::io::Error>(b); }
-                        }
-                    }
-                    while let Some(next) = source.next().await {
-                        match next {
-                            Ok(chunk) => for ev in &chunk.events {
-                                tracker.observe(ev);
+                            if let StreamEvent::Error { kind, message } = ev {
+                                // An error ends the reply: never follow it with a clean stop.
+                                failed = true;
+                                settle.penalize(*kind, "mid_stream_error", message);
                                 for b in writer.write(ev) { yield Ok(b); }
-                            },
-                            Err(e) => {
-                                let ev = StreamEvent::Error { kind: ErrorKind::Transient, message: e };
-                                for b in writer.write(&ev) { yield Ok(b); }
-                                break;
+                                break 'read;
                             }
+                            terminal |= matches!(ev, StreamEvent::Stop { .. });
+                            for b in writer.write(ev) { yield Ok(b); }
                         }
                     }
-                    for b in writer.finish() { yield Ok(b); }
+                    if !failed {
+                        if expects_terminal && !terminal {
+                            settle.penalize(ErrorKind::Transient, "truncated_stream", TRUNCATED_STREAM_MSG);
+                            let ev = StreamEvent::Error {
+                                kind: ErrorKind::Transient,
+                                message: TRUNCATED_STREAM_MSG.into(),
+                            };
+                            for b in writer.write(&ev) { yield Ok(b); }
+                        } else {
+                            settle.record_clean_success();
+                            for b in writer.finish() { yield Ok(b); }
+                        }
+                    }
                     drop(tracker);
                 };
                 let mut resp = Response::new(Body::from_stream(body));
@@ -1393,6 +1615,19 @@ impl<'a> Engine<'a> {
                     MAX_NON_STREAM_ASSEMBLE_BYTES,
                 )
                 .await;
+                match &drained {
+                    Drained::Truncated => settle.penalize(
+                        ErrorKind::Transient,
+                        "truncated_stream",
+                        TRUNCATED_STREAM_MSG,
+                    ),
+                    Drained::Done { assembled, .. } => match &assembled.error {
+                        Some((ek, msg)) => settle.penalize(*ek, "mid_stream_error", msg),
+                        None => settle.record_clean_success(),
+                    },
+                    // Too large to assemble is no verdict on the target.
+                    Drained::TooLarge => {}
+                }
                 drop(tracker);
                 drained_response(client, &model, keep, drained)
             }
@@ -1514,6 +1749,7 @@ impl<'a> Engine<'a> {
                                 ttft_ms,
                                 provider_guard,
                                 admission.take(),
+                                None,
                             )
                             .await,
                         ))
@@ -2095,6 +2331,7 @@ impl<'a> Engine<'a> {
                     ttft_ms,
                     None,
                     None,
+                    Some(first_err.clone()),
                 )
                 .await,
             ),

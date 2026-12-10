@@ -21,10 +21,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{AcpError, AcpResult};
+use crate::process::OwnedChild;
 use crate::protocol::{Message, PROTOCOL_VERSION, RequestId, RpcError, methods};
 use crate::signin::{SigninEndpoints, SigninSettings};
 use crate::util::{create_private_dir, write_private_file};
@@ -74,6 +75,10 @@ pub const ANTIGRAVITY_AUTH_METHOD: &str = "oauth-personal";
 /// discarded (and logged) instead of growing memory without bound.
 pub const MAX_HARNESS_LINE: usize = 32 * 1024 * 1024;
 
+/// How long a stopped harness (and its helpers) gets to exit on SIGTERM
+/// before the rest of its process group is killed.
+pub const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+
 /// Per-session buffer of harness events awaiting the router's forwarder.
 const SUBSCRIBER_CAPACITY: usize = 4096;
 
@@ -82,9 +87,14 @@ const SUBSCRIBER_CAPACITY: usize = 4096;
 /// set, so no router secret (master key, API keys, tokens) can leak into a
 /// child. Every child spawn in this crate goes through here (see
 /// [`provider_command`] for the per-provider variables).
+///
+/// On Unix the child leads its own process group, so [`OwnedChild`] can end
+/// it together with every helper it starts.
 pub fn scrubbed_command(binary: &str, home: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.current_dir(home).env_clear().kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     for k in ENV_PASSTHROUGH {
         if let Ok(v) = std::env::var(k) {
             cmd.env(k, v);
@@ -812,8 +822,8 @@ pub struct AcpChild {
     /// Retired by the manager while idle (see [`HarnessManager::retire_if_idle`]).
     retired: AtomicBool,
     token: Mutex<TokenWatch>,
-    // Dropping the child kills the process (kill_on_drop).
-    process: tokio::sync::Mutex<Child>,
+    // Dropping the child kills its whole process group (see [`OwnedChild`]).
+    process: tokio::sync::Mutex<OwnedChild>,
 }
 
 impl std::fmt::Debug for AcpChild {
@@ -840,9 +850,10 @@ impl AcpChild {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AcpError::Harness(format!("failed to spawn `{binary}`: {e}")))?;
+        let mut child = OwnedChild::new(
+            cmd.spawn()
+                .map_err(|e| AcpError::Harness(format!("failed to spawn `{binary}`: {e}")))?,
+        );
         let stdin = child
             .stdin
             .take()
@@ -965,12 +976,14 @@ impl AcpChild {
         true
     }
 
-    /// Stop the harness process. Every holder of this child then sees
-    /// `!is_alive()` and rebinds; only call it on an idle harness (see
-    /// [`HarnessManager::retire_if_idle`]), since in-flight requests fail.
+    /// Stop the harness process and everything it started (SIGTERM, then
+    /// SIGKILL after [`TERMINATE_GRACE`]), and reap it. Every holder of this
+    /// child then sees `!is_alive()` and rebinds; only call it on an idle
+    /// harness (see [`HarnessManager::retire_if_idle`]), since in-flight
+    /// requests fail.
     pub async fn terminate(&self) {
         self.shared.alive.store(false, Ordering::SeqCst);
-        let _ = self.process.lock().await.start_kill();
+        self.process.lock().await.shutdown(TERMINATE_GRACE).await;
     }
 
     /// Remember the access-token expiry the harness was started with.
@@ -1663,7 +1676,11 @@ impl HarnessManager {
                 read_home_credential(account.provider, &home).and_then(|(c, _)| c.expires_at),
             );
         }
-        child.initialize().await?;
+        if let Err(e) = child.initialize().await {
+            // A failed cold start leaves no process (or helper) behind.
+            child.terminate().await;
+            return Err(e);
+        }
         self.children
             .lock()
             .insert(account.id.clone(), child.clone());
@@ -1715,14 +1732,19 @@ impl HarnessManager {
         ids
     }
 
-    /// Stop one account's harness (e.g. after removal or sign-out).
+    /// Stop one account's harness (e.g. after removal or sign-out), and
+    /// everything it started.
     pub async fn stop(&self, account_id: &str) {
-        self.children.lock().remove(account_id);
+        let child = self.children.lock().remove(account_id);
+        if let Some(child) = child {
+            child.terminate().await;
+        }
     }
 
-    /// Stop every harness process.
+    /// Stop every harness process, and everything they started.
     pub async fn shutdown(&self) {
-        self.children.lock().clear();
+        let children: Vec<Arc<AcpChild>> = self.children.lock().drain().map(|(_, c)| c).collect();
+        futures::future::join_all(children.iter().map(|c| c.terminate())).await;
     }
 }
 
@@ -2317,5 +2339,126 @@ mod tests {
         assert_eq!(v["tokens"]["refresh_token"], "");
         assert_eq!(jwt_claims(&v["tokens"]["id_token"]), claims);
         assert_eq!(v["tokens"]["access_token"], access.as_str());
+    }
+    #[cfg(unix)]
+    mod process_lifecycle {
+        use crate::harness::{AcpChild, HarnessManager, TERMINATE_GRACE};
+        use crate::process::tests::{assert_gone, read_pid, running};
+        use pill_router_core::config::AccountConfig;
+        use pill_router_core::{
+            ConfigStore, Database, MasterKey, RouterConfig, SubscriptionProvider, Vault,
+        };
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        /// A script that starts a long-running grandchild in its own process
+        /// group, records its pid in `file`, then waits on it.
+        fn spawns_grandchild(file: &Path) -> String {
+            format!(
+                "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}'; wait",
+                file.display()
+            )
+        }
+
+        fn sh_child(dir: &Path, id: &str, script: &str) -> AcpChild {
+            AcpChild::spawn(
+                id,
+                SubscriptionProvider::ClaudeCode,
+                dir,
+                "sh",
+                &["-c".to_string(), script.to_string()],
+            )
+            .unwrap()
+        }
+
+        async fn pid_of(child: &AcpChild) -> i32 {
+            child.process.lock().await.id().unwrap() as i32
+        }
+
+        fn manager(data: &Path, script: Option<String>) -> HarnessManager {
+            let mut cfg = RouterConfig::default();
+            if let Some(script) = script {
+                cfg.harness.binaries.insert(
+                    SubscriptionProvider::ClaudeCode,
+                    pill_router_core::config::HarnessBinary {
+                        path: "sh".into(),
+                        args: vec!["-c".into(), script],
+                    },
+                );
+            }
+            HarnessManager::new(
+                ConfigStore::new(cfg, None).unwrap(),
+                Database::open_in_memory().unwrap(),
+                Arc::new(Vault::new(MasterKey::generate())),
+                data,
+            )
+        }
+
+        #[tokio::test]
+        async fn terminate_reaps_the_harness_and_its_grandchild() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("gc.pid");
+            let child = sh_child(dir.path(), "a", &spawns_grandchild(&file));
+            let pid = pid_of(&child).await;
+            let gc = read_pid(&file).await;
+            assert!(running(gc).await);
+            let started = std::time::Instant::now();
+            child.terminate().await;
+            assert!(!child.is_alive());
+            // `sh` and `sleep` exit on SIGTERM: well within the grace.
+            assert!(started.elapsed() < TERMINATE_GRACE);
+            assert_gone(&[pid, gc], Duration::from_secs(5)).await;
+        }
+
+        #[tokio::test]
+        async fn stop_and_shutdown_terminate_live_harnesses() {
+            let dir = tempfile::tempdir().unwrap();
+            let m = manager(dir.path(), None);
+            let mut grandchildren = Vec::new();
+            let mut pids = Vec::new();
+            for id in ["a", "b", "c"] {
+                let file = dir.path().join(format!("{id}.pid"));
+                let child = Arc::new(sh_child(dir.path(), id, &spawns_grandchild(&file)));
+                pids.push(pid_of(&child).await);
+                grandchildren.push(read_pid(&file).await);
+                m.children.lock().insert(id.to_string(), child);
+            }
+            m.stop("a").await;
+            assert_gone(&[pids[0], grandchildren[0]], Duration::from_secs(5)).await;
+            for &p in &[pids[1], pids[2], grandchildren[1], grandchildren[2]] {
+                assert!(running(p).await, "stop(a) touched {p}");
+            }
+            assert_eq!(m.running().await, vec!["b".to_string(), "c".to_string()]);
+            m.shutdown().await;
+            assert!(m.children.lock().is_empty());
+            assert_gone(
+                &[pids[1], pids[2], grandchildren[1], grandchildren[2]],
+                Duration::from_secs(5),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn failed_initialize_leaves_no_process_behind() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("gc.pid");
+            // Starts a helper, reads `initialize`, then exits without answering.
+            let script = format!(
+                "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}'; read -r _line; exit 1",
+                file.display()
+            );
+            let m = manager(&dir.path().join("data"), Some(script));
+            let account: AccountConfig =
+                toml::from_str("id = \"a\"\nprovider = \"claude_code\"").unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(20), m.child(&account))
+                .await
+                .expect("a harness that exits must fail initialize promptly")
+                .unwrap_err();
+            assert!(err.to_string().contains("initialize failed"), "{err}");
+            let gc = read_pid(&file).await;
+            assert_gone(&[gc], Duration::from_secs(5)).await;
+            assert!(!m.is_live("a"));
+        }
     }
 }

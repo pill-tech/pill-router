@@ -380,7 +380,7 @@ enum FlowKind {
         endpoints: SigninEndpoints,
     },
     Device {
-        child: tokio::process::Child,
+        child: crate::process::OwnedChild,
         account_id: String,
         home: PathBuf,
     },
@@ -744,14 +744,16 @@ impl SigninManager {
         let home = account_home(&self.data_dir, provider, &account_id);
         create_private_dir(&home)?;
         let bin = self.config.current().harness.binary_for(provider);
-        let mut child = crate::harness::provider_command(provider, &bin.path, &home)?
-            .args(&self.settings().muse_login_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| AcpError::Signin(format!("cannot start `{}` login: {e}", bin.path)))?;
+        let mut child = crate::process::OwnedChild::new(
+            crate::harness::provider_command(provider, &bin.path, &home)?
+                .args(&self.settings().muse_login_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| AcpError::Signin(format!("cannot start `{}` login: {e}", bin.path)))?,
+        );
         let stdout = child
             .stdout
             .take()

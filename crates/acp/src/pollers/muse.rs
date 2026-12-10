@@ -189,7 +189,7 @@ impl MusePoller {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let out = tokio::time::timeout(self.timeout, cmd.output())
+        let out = crate::process::output_within(&mut cmd, self.timeout)
             .await
             .map_err(|_| PollError::Transport("muse usage timed out".into()))?
             .map_err(|e| PollError::Other(format!("cannot run `{}`: {e}", bin.path)))?;

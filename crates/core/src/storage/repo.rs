@@ -835,6 +835,30 @@ impl Database {
         })
     }
 
+    /// Every persisted `(family, signature)` captured for `key`, across the
+    /// given families (one indexed lookup per family via the primary key).
+    pub fn signatures_for_key(
+        &self,
+        families: &[&str],
+        key: &str,
+    ) -> CoreResult<Vec<(String, String)>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT signature FROM thought_signatures WHERE family=?1 AND sig_key=?2",
+            )?;
+            let mut out = Vec::new();
+            for family in families {
+                if let Some(sig) = stmt
+                    .query_row(params![family, key], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    out.push(((*family).to_string(), sig));
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub fn prune_signatures(&self, older_than: DateTime<Utc>) -> CoreResult<usize> {
         self.with(|c| {
             c.execute(

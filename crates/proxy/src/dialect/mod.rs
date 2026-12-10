@@ -169,6 +169,39 @@ pub fn error_body(client: ApiDialect, kind: &str, message: &str) -> Value {
     }
 }
 
+/// A client-dialect SSE error event, for a stream that fails after the
+/// response was committed (no `message_start` or sequence number of its own).
+pub fn sse_error_frame(client: ApiDialect, message: &str) -> Bytes {
+    let (event, data) = match client {
+        ApiDialect::AnthropicMessages => (
+            Some("error"),
+            json!({"type": "error", "error": {"type": "api_error", "message": message}}),
+        ),
+        ApiDialect::OpenaiChat => (
+            None,
+            json!({"error": {"message": message, "type": "upstream_error"}}),
+        ),
+        ApiDialect::OpenaiResponses => (
+            Some("error"),
+            json!({"type": "error", "code": "upstream_error", "message": message}),
+        ),
+        ApiDialect::GeminiNative => (
+            None,
+            json!({"error": {"status": "UNAVAILABLE", "message": message}}),
+        ),
+    };
+    let mut out = String::new();
+    if let Some(e) = event {
+        out.push_str("event: ");
+        out.push_str(e);
+        out.push('\n');
+    }
+    out.push_str("data: ");
+    out.push_str(&data.to_string());
+    out.push_str("\n\n");
+    Bytes::from(out)
+}
+
 /// One assembled output part.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutPart {
@@ -487,5 +520,33 @@ mod tests {
         assert!(
             !Assembled::from_events(&[StreamEvent::RefusalDelta { text: "".into() }]).has_output()
         );
+    }
+    #[test]
+    fn sse_error_frames_are_dialect_native() {
+        let parse = |b: Bytes| {
+            let mut p = crate::sse::SseParser::new();
+            let frames = p.push(&b);
+            assert_eq!(frames.len(), 1, "{b:?}");
+            assert!(p.finish().is_none());
+            let f = frames.into_iter().next().unwrap();
+            (f.event, serde_json::from_str::<Value>(&f.data).unwrap())
+        };
+        let (e, v) = parse(sse_error_frame(ApiDialect::AnthropicMessages, "cut"));
+        assert_eq!(e.as_deref(), Some("error"));
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "api_error");
+        assert_eq!(v["error"]["message"], "cut");
+        let (e, v) = parse(sse_error_frame(ApiDialect::OpenaiChat, "cut"));
+        assert_eq!(e, None);
+        assert_eq!(v["error"]["type"], "upstream_error");
+        assert_eq!(v["error"]["message"], "cut");
+        let (e, v) = parse(sse_error_frame(ApiDialect::OpenaiResponses, "cut"));
+        assert_eq!(e.as_deref(), Some("error"));
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["code"], "upstream_error");
+        assert!(v.get("sequence_number").is_none());
+        let (e, v) = parse(sse_error_frame(ApiDialect::GeminiNative, "cut"));
+        assert_eq!(e, None);
+        assert_eq!(v["error"]["status"], "UNAVAILABLE");
     }
 }

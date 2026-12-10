@@ -830,7 +830,7 @@ impl AntigravityPoller {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let out = tokio::time::timeout(self.timeout, cmd.output())
+        let out = crate::process::output_within(&mut cmd, self.timeout)
             .await
             .map_err(|_| PollError::Transport("antigravity status probe timed out".into()))?
             .map_err(|e| PollError::Other(format!("cannot run `{}`: {e}", probe.path)))?;
@@ -1200,16 +1200,17 @@ impl AntigravityPoller {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| PollError::Other(format!("cannot start `{}`: {e}", path.display())))?;
+        let mut child =
+            crate::process::OwnedChild::new(cmd.spawn().map_err(|e| {
+                PollError::Other(format!("cannot start `{}`: {e}", path.display()))
+            })?);
         let outcome = tokio::time::timeout(
             self.probe_timeout,
             drive_probe(&mut child, &dir.path().display().to_string()),
         )
         .await;
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        // The probe server and its helpers (`agy_acp_server`) all go.
+        child.shutdown(Duration::from_millis(500)).await;
         clear_dir_contents(&unpack);
         drop(dir);
         let outcome = outcome.map_err(|_| {

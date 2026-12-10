@@ -616,6 +616,89 @@ mod tests {
         assert_eq!(body["input"][0]["encrypted_content"], "openai-blob");
     }
 
+    /// A store whose captured entries survive only in SQLite: capacity-1 LRU
+    /// with every entry evicted, or a fresh store over the same database.
+    fn evicted_and_restarted_stores(
+        captures: &[(ModelFamily, &str, &str)],
+    ) -> [ThoughtSignatureStore; 2] {
+        let db = pill_router_core::storage::Database::open_in_memory().unwrap();
+        let ns = SignatureNamespace::Captured;
+        let evicted = ThoughtSignatureStore::new(1, Some(db.clone()));
+        for (family, text, sig) in captures {
+            evicted
+                .capture_family(ns, *family, &signature_key(text), sig)
+                .unwrap();
+        }
+        evicted
+            .capture_family(ns, ModelFamily::Claude, "evictor", "e-sig")
+            .unwrap();
+        let restarted = ThoughtSignatureStore::new(64, Some(db));
+        [evicted, restarted]
+    }
+
+    #[test]
+    fn foreign_signatures_stripped_after_eviction_and_restart() {
+        let ns = SignatureNamespace::Captured;
+        for store in evicted_and_restarted_stores(&[
+            (ModelFamily::Gemini, "t", "g-sig"),
+            (ModelFamily::Claude, "r", "c-sig"),
+        ]) {
+            // Translated: a Gemini signature echoed on an Anthropic request to Claude.
+            let mut r = CanonicalRequest {
+                messages: vec![CanonMessage {
+                    role: Role::Assistant,
+                    content: vec![ContentPart::Thinking {
+                        text: "t".into(),
+                        signature: Some("g-sig".into()),
+                    }],
+                }],
+                origin: Some(ApiDialect::AnthropicMessages),
+                ..Default::default()
+            };
+            sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
+            assert!(matches!(
+                &r.messages[0].content[0],
+                ContentPart::Thinking {
+                    signature: None,
+                    ..
+                }
+            ));
+
+            // Passthrough Anthropic: the Gemini-signed thinking block is dropped.
+            let mut body = json!({"messages": [{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t", "signature": "g-sig"},
+                {"type": "text", "text": "hi"}
+            ]}]});
+            let n = sanitize_passthrough_json(
+                &mut body,
+                ApiDialect::AnthropicMessages,
+                ModelFamily::Claude,
+                ns,
+                &store,
+            );
+            assert_eq!(n, 1);
+            let blocks = body["messages"][0]["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0]["type"], "text");
+
+            // Passthrough Responses: Claude-produced reasoning to an OpenAI target.
+            let mut body = json!({"input": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "r"}], "encrypted_content": "c-sig"},
+                {"type": "message", "role": "user", "content": "hi"}
+            ]});
+            let n = sanitize_passthrough_json(
+                &mut body,
+                ApiDialect::OpenaiResponses,
+                ModelFamily::Openai,
+                ns,
+                &store,
+            );
+            assert_eq!(n, 1);
+            assert_eq!(body["input"].as_array().unwrap().len(), 1);
+            assert_eq!(body["input"][0]["type"], "message");
+        }
+    }
+
     /// A Gemini-produced tool-calling turn (foreign thinking, unsigned call)
     /// followed by its tool result, as the client replays it.
     fn cross_family_tool_turn(thinking: Option<Value>) -> CanonicalRequest {
