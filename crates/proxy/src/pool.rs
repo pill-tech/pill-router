@@ -170,6 +170,26 @@ impl Admission {
     pub fn reserved_usd(&self) -> f64 {
         self.reserved_usd
     }
+
+    /// Free the half-open probe slot this admission holds, leaving the
+    /// breaker half-open: the probe has shown progress, so the next request
+    /// may probe too while this one's verdict (success closes the breaker,
+    /// failure reopens it) is still pending. A no-op for a non-probe.
+    pub fn release_probe(&mut self) {
+        let Some(g) = self.probe_gen.take() else {
+            return;
+        };
+        if let Some(b) = self
+            .inner
+            .lock()
+            .get_mut(&self.id)
+            .and_then(|rt| rt.breakers.get_mut(&self.model))
+        {
+            if b.state == BreakerState::HalfOpen && b.probe_in_flight && b.probe_gen == g {
+                b.probe_in_flight = false;
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for Admission {

@@ -336,12 +336,27 @@ fn image_event(img: &Value) -> Option<StreamEvent> {
 #[derive(Default)]
 pub struct ChatDecoder {
     started: bool,
+    /// A `finish_reason` (or `[DONE]`) has ended the reply.
+    stopped: bool,
     tools: HashMap<u64, String>,
 }
 
 impl Decoder for ChatDecoder {
     fn frame(&mut self, f: &SseFrame) -> Vec<StreamEvent> {
         if f.data.trim() == "[DONE]" {
+            // Some OpenAI-compatible upstreams never send a `finish_reason`:
+            // `[DONE]` still ends the reply (never a second stop).
+            if self.started && !self.stopped {
+                self.stopped = true;
+                let reason = if self.tools.is_empty() {
+                    "end_turn"
+                } else {
+                    "tool_use"
+                };
+                return vec![StreamEvent::Stop {
+                    reason: reason.into(),
+                }];
+            }
             return Vec::new();
         }
         let Ok(v) = serde_json::from_str::<Value>(&f.data) else {
@@ -423,6 +438,7 @@ impl Decoder for ChatDecoder {
                 out.extend(image_event(img));
             }
             if let Some(r) = choice.get("finish_reason").and_then(Value::as_str) {
+                self.stopped = true;
                 out.push(StreamEvent::Stop {
                     reason: norm_stop(r),
                 });
@@ -434,6 +450,58 @@ impl Decoder for ChatDecoder {
             });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod done_tests {
+    use super::*;
+
+    fn data(d: &str) -> SseFrame {
+        SseFrame {
+            event: None,
+            data: d.to_string(),
+        }
+    }
+
+    fn stops(evs: &[StreamEvent]) -> Vec<String> {
+        evs.iter()
+            .filter_map(|e| match e {
+                StreamEvent::Stop { reason } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const DELTA: &str =
+        r#"{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]}"#;
+
+    #[test]
+    fn done_without_finish_reason_ends_the_reply() {
+        let mut d = ChatDecoder::default();
+        assert!(stops(&d.frame(&data(DELTA))).is_empty());
+        assert_eq!(stops(&d.frame(&data("[DONE]"))), vec!["end_turn"]);
+        // A repeated `[DONE]` never stops twice.
+        assert!(d.frame(&data("[DONE]")).is_empty());
+    }
+
+    #[test]
+    fn done_after_finish_reason_adds_no_second_stop() {
+        let mut d = ChatDecoder::default();
+        d.frame(&data(DELTA));
+        let fin = r#"{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+        assert_eq!(stops(&d.frame(&data(fin))).len(), 1);
+        assert!(d.frame(&data("[DONE]")).is_empty());
+    }
+
+    #[test]
+    fn done_after_tool_calls_stops_for_tool_use_and_never_before_start() {
+        let mut d = ChatDecoder::default();
+        // `[DONE]` alone (no reply at all) is not a completion.
+        assert!(d.frame(&data("[DONE]")).is_empty());
+        let call = r#"{"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]}}]}"#;
+        d.frame(&data(call));
+        assert_eq!(stops(&d.frame(&data("[DONE]"))), vec!["tool_use"]);
     }
 }
 

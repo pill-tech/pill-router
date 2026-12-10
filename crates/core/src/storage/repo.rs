@@ -835,27 +835,32 @@ impl Database {
         })
     }
 
-    /// Every persisted `(family, signature)` captured for `key`, across the
-    /// given families (one indexed lookup per family via the primary key).
+    /// Every persisted `(family, signature)` captured for `key` across the
+    /// given families: one statement (one connection lock), resolved through
+    /// the `(family, sig_key)` primary key.
     pub fn signatures_for_key(
         &self,
         families: &[&str],
         key: &str,
     ) -> CoreResult<Vec<(String, String)>> {
+        if families.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (0..families.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT family, signature FROM thought_signatures WHERE sig_key=?1 AND family IN ({placeholders})"
+        );
         self.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT signature FROM thought_signatures WHERE family=?1 AND sig_key=?2",
-            )?;
-            let mut out = Vec::new();
-            for family in families {
-                if let Some(sig) = stmt
-                    .query_row(params![family, key], |r| r.get::<_, String>(0))
-                    .optional()?
-                {
-                    out.push(((*family).to_string(), sig));
-                }
-            }
-            Ok(out)
+            let mut stmt = c.prepare_cached(&sql)?;
+            let args = std::iter::once(key).chain(families.iter().copied());
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let out: rusqlite::Result<Vec<_>> = rows.collect();
+            out
         })
     }
 

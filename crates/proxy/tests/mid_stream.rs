@@ -435,6 +435,11 @@ async fn translated_stream_body_error_ends_with_error_only() {
         .await;
 }
 
+fn messages_req(stream: bool) -> Value {
+    json!({"model": OPUS, "max_tokens": 8, "stream": stream,
+        "messages": [{"role": "user", "content": "x"}]})
+}
+
 #[tokio::test]
 async fn passthrough_body_error_appends_error_frame_and_penalizes() {
     let ra = Recorder::default();
@@ -449,32 +454,18 @@ async fn passthrough_body_error_appends_error_frame_and_penalizes() {
     let req = Request::post("/v1/messages")
         .header("content-type", "application/json")
         .header("x-session-id", SESSION)
-        .body(Body::from(
-            json!({"model": OPUS, "max_tokens": 8, "stream": true,
-                "messages": [{"role": "user", "content": "x"}]})
-            .to_string(),
-        ))
+        .body(Body::from(messages_req(true).to_string()))
         .unwrap();
     let resp = h.app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), 200);
-    // Read frame by frame: the body ends with an error frame, then aborts.
-    let mut body = resp.into_body();
-    let mut seen = Vec::new();
-    let mut aborted = false;
-    while let Some(f) = body.frame().await {
-        match f {
-            Ok(f) => {
-                if let Ok(d) = f.into_data() {
-                    seen.extend_from_slice(&d);
-                }
-            }
-            Err(_) => {
-                aborted = true;
-                break;
-            }
-        }
-    }
-    assert!(aborted, "a broken upstream body aborts the client body");
+    // The body ends cleanly right after the error event: an abort behind it
+    // would keep a real client from ever seeing the frame.
+    let seen = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("the body ends cleanly")
+        .to_bytes();
     let seen = text(&seen);
     assert!(seen.contains("half"), "{seen}");
     let (event, last) = frames(seen.as_bytes()).pop().unwrap();
@@ -485,9 +476,279 @@ async fn passthrough_body_error_appends_error_frame_and_penalizes() {
             .unwrap()
             .contains("upstream stream error")
     );
+    assert_no_clean_stop(&seen);
     assert!(has_error(&h, "api:a", "mid_stream_error"));
     assert!(transient_lock(&h, "api:a:claude-opus-5-5"));
     assert_eq!(bound(&h, OPUS), None);
+}
+
+/// Over a real HTTP/1.1 socket (through hyper), the dialect-native error
+/// event of a broken passthrough stream reaches the client.
+#[tokio::test]
+async fn passthrough_body_error_frame_reaches_a_real_socket_client() {
+    let ra = Recorder::default();
+    let a = scripted("/v1/messages", ra.clone(), anthropic_partial(), End::Error).await;
+    let h = Harness::new(&two_tiers(
+        "anthropic_messages",
+        OPUS,
+        &a,
+        "http://127.0.0.1:9",
+        "",
+    ));
+    let base = spawn(h.app.clone()).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/messages"))
+        .header("x-session-id", SESSION)
+        .json(&messages_req(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut stream = resp.bytes_stream();
+    let mut seen = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        seen.extend_from_slice(&chunk.expect("the socket body ends cleanly"));
+    }
+    let seen = text(&seen);
+    assert!(seen.contains("half"), "{seen}");
+    let (event, last) = frames(seen.as_bytes()).pop().unwrap();
+    assert_eq!(event.as_deref(), Some("error"), "{seen}");
+    assert_eq!(last["type"], "error");
+    assert_eq!(last["error"]["type"], "api_error");
+    assert!(
+        last["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("upstream stream error")
+    );
+    assert!(has_error(&h, "api:a", "mid_stream_error"));
+}
+
+/// A transport error after the reply's stop event (a dropped final chunk, a
+/// reset after the last event) is no failure: the reply completes, the target
+/// is credited and the session stays bound.
+#[tokio::test]
+async fn a_transport_error_after_the_stop_event_completes_cleanly() {
+    // Passthrough: Anthropic <- Anthropic.
+    let ra = Recorder::default();
+    let a = scripted(
+        "/v1/messages",
+        ra.clone(),
+        anthropic_text_sse("whole"),
+        End::Error,
+    )
+    .await;
+    let h = Harness::new(&two_tiers(
+        "anthropic_messages",
+        OPUS,
+        &a,
+        "http://127.0.0.1:9",
+        "",
+    ));
+    let (s, _, body) = h
+        .post_with(
+            "/v1/messages",
+            messages_req(true),
+            &[("x-session-id", SESSION)],
+        )
+        .await;
+    assert_eq!(s, 200);
+    let body = text(&body);
+    assert!(body.contains("message_stop"), "{body}");
+    assert!(!body.contains("event: error"), "{body}");
+    assert!(h.db.recent_errors(10).unwrap().is_empty());
+    assert!(!transient_lock(&h, "api:a:claude-opus-5-5"));
+    assert_eq!(bound(&h, OPUS).as_deref(), Some("api:a"));
+
+    // Translate (stream): Anthropic client <- OpenAI chat upstream.
+    let finished = format!(
+        "{}data: {}\n\n",
+        chat_partial(OPUS),
+        json!({"id": "c1", "object": "chat.completion.chunk", "model": OPUS,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    );
+    let ra = Recorder::default();
+    let a = scripted(
+        "/v1/chat/completions",
+        ra.clone(),
+        finished.clone(),
+        End::Error,
+    )
+    .await;
+    let h = Harness::new(&two_tiers(
+        "openai_chat",
+        OPUS,
+        &format!("{a}/v1"),
+        "http://127.0.0.1:9/v1",
+        "",
+    ));
+    let (s, _, body) = h
+        .post_with(
+            "/v1/messages",
+            messages_req(true),
+            &[("x-session-id", SESSION)],
+        )
+        .await;
+    assert_eq!(s, 200);
+    let body = text(&body);
+    assert!(body.contains("half"), "{body}");
+    // `writer.finish()` ran: a clean Anthropic completion, no error event.
+    assert!(body.contains("message_stop"), "{body}");
+    assert!(!body.contains("event: error"), "{body}");
+    assert!(h.db.recent_errors(10).unwrap().is_empty());
+    assert!(!transient_lock(&h, "api:a:claude-opus-5-5"));
+    assert_eq!(bound(&h, OPUS).as_deref(), Some("api:a"));
+
+    // Translate (non-stream): chat client <- Anthropic upstream, drained.
+    let ra = Recorder::default();
+    let a = scripted(
+        "/v1/messages",
+        ra.clone(),
+        anthropic_text_sse("whole"),
+        End::Error,
+    )
+    .await;
+    let h = Harness::new(&two_tiers(
+        "anthropic_messages",
+        OPUS,
+        &a,
+        "http://127.0.0.1:9",
+        "",
+    ));
+    let (s, _, body) = h
+        .post_with(
+            "/v1/chat/completions",
+            json!({"model": OPUS, "stream": false, "messages": [{"role": "user", "content": "x"}]}),
+            &[("x-session-id", SESSION)],
+        )
+        .await;
+    assert_eq!(s, 200, "{}", text(&body));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "whole");
+    assert!(h.db.recent_errors(10).unwrap().is_empty());
+    assert_eq!(bound(&h, OPUS).as_deref(), Some("api:a"));
+}
+
+/// A half-open probe frees its slot once it commits, so other requests can
+/// probe during a long stream; the stream's verdict still decides the
+/// breaker (failure reopens it, a clean end closes it).
+#[tokio::test]
+async fn a_committed_probe_frees_its_slot_and_its_verdict_decides_the_breaker() {
+    let breaker = "[api_providers.breaker]\nfailure_threshold = 1\ncooldown_secs = 10";
+    let open_then_cool = |h: &Harness, clock: &ManualClock| {
+        let cfg = h.state.config.current();
+        h.state
+            .pool
+            .record_failure(cfg.api_provider("a").unwrap(), OPUS);
+        assert_eq!(h.state.pool.breaker_state("a", OPUS), BreakerState::Open);
+        clock.advance(Duration::seconds(11));
+    };
+
+    // Still streaming: the breaker is half-open with its probe slot free.
+    let clock = ManualClock::new(Utc::now());
+    let a = scripted(
+        "/v1/messages",
+        Recorder::default(),
+        anthropic_partial(),
+        End::Stall,
+    )
+    .await;
+    let h = Harness::with(
+        &two_tiers(
+            "anthropic_messages",
+            OPUS,
+            &a,
+            "http://127.0.0.1:9",
+            breaker,
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            ..Default::default()
+        },
+    );
+    open_then_cool(&h, &clock);
+    let req = Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(messages_req(true).to_string()))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), body.frame())
+        .await
+        .expect("first frame")
+        .unwrap()
+        .unwrap();
+    assert!(first.is_data());
+    assert_eq!(
+        h.state.pool.breaker_state("a", OPUS),
+        BreakerState::HalfOpen
+    );
+    let cfg = h.state.config.current();
+    let next = h
+        .state
+        .pool
+        .check_available(cfg.api_provider("a").unwrap(), OPUS)
+        .expect("the probe slot is free while the committed probe streams");
+    assert!(next.is_probe());
+    drop(next);
+    drop(body);
+
+    // Cut short after commit: the half-open breaker reopens at once.
+    let clock = ManualClock::new(Utc::now());
+    let a = scripted(
+        "/v1/messages",
+        Recorder::default(),
+        anthropic_partial(),
+        End::Eof,
+    )
+    .await;
+    let h = Harness::with(
+        &two_tiers(
+            "anthropic_messages",
+            OPUS,
+            &a,
+            "http://127.0.0.1:9",
+            breaker,
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            ..Default::default()
+        },
+    );
+    open_then_cool(&h, &clock);
+    let (s, _, body) = h.post("/v1/messages", messages_req(true)).await;
+    assert_eq!(s, 200);
+    assert!(text(&body).contains(TRUNCATED));
+    assert_eq!(h.state.pool.breaker_state("a", OPUS), BreakerState::Open);
+
+    // A clean end closes it.
+    let clock = ManualClock::new(Utc::now());
+    let a = scripted(
+        "/v1/messages",
+        Recorder::default(),
+        anthropic_text_sse("whole"),
+        End::Eof,
+    )
+    .await;
+    let h = Harness::with(
+        &two_tiers(
+            "anthropic_messages",
+            OPUS,
+            &a,
+            "http://127.0.0.1:9",
+            breaker,
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            ..Default::default()
+        },
+    );
+    open_then_cool(&h, &clock);
+    let (s, _, body) = h.post("/v1/messages", messages_req(true)).await;
+    assert_eq!(s, 200);
+    assert!(text(&body).contains("message_stop"));
+    assert_eq!(h.state.pool.breaker_state("a", OPUS), BreakerState::Closed);
 }
 
 #[tokio::test]
@@ -684,6 +945,10 @@ enum Misbehave {
     Truncate,
     /// One delta, then an in-band transient error.
     InBandError,
+    /// One delta, then a typed quota error resetting at this time.
+    QuotaMidStream(chrono::DateTime<Utc>),
+    /// One delta, then a typed rate limit lifting at this time.
+    RateLimitMidStream(chrono::DateTime<Utc>),
 }
 
 #[async_trait]
@@ -701,6 +966,16 @@ impl SubscriptionBackend for Scripted {
         let delta = |t: &str| Ok(StreamEvent::TextDelta { text: t.into() });
         let evs: Vec<Result<StreamEvent, ExecError>> = match (account.id.as_str(), self.mode) {
             ("acct-1", Misbehave::Truncate) => vec![start, delta("half")],
+            ("acct-1", Misbehave::QuotaMidStream(at)) => vec![
+                start,
+                delta("half"),
+                Err(ExecError::QuotaExhausted { reset_at: Some(at) }),
+            ],
+            ("acct-1", Misbehave::RateLimitMidStream(at)) => vec![
+                start,
+                delta("half"),
+                Err(ExecError::RateLimited { retry_at: Some(at) }),
+            ],
             ("acct-1", Misbehave::InBandError) => vec![
                 start,
                 delta("half"),
@@ -820,4 +1095,55 @@ async fn repeated_harness_truncations_escalate_the_account_streak() {
     let lock = h.router.locks().get("acct:acct-1", now).unwrap();
     assert_eq!(lock.kind, LockKind::Transient);
     assert!(lock.until >= now + Duration::seconds(TRANSIENT_ESCALATED_LOCK_SECS));
+}
+
+#[tokio::test]
+async fn typed_harness_errors_mid_stream_lock_until_their_reset_and_unbind() {
+    let t0 = Utc::now();
+    let reset = t0 + Duration::hours(2);
+    let retry = t0 + Duration::seconds(90);
+    for stream in [true, false] {
+        for mode in [
+            Misbehave::QuotaMidStream(reset),
+            Misbehave::RateLimitMidStream(retry),
+        ] {
+            let clock = ManualClock::new(t0);
+            let h = harness_backend(mode, Some(clock));
+            let (s, _, body) = h
+                .post_with(
+                    "/v1/chat/completions",
+                    chat_req(stream),
+                    &[("x-session-id", SESSION)],
+                )
+                .await;
+            let body = text(&body);
+            let lock = h.router.locks().get("acct:acct-1", t0).unwrap();
+            match mode {
+                Misbehave::QuotaMidStream(at) => {
+                    assert_eq!(lock.kind, LockKind::Hard, "{body}");
+                    assert_eq!(lock.until, at);
+                }
+                Misbehave::RateLimitMidStream(at) => {
+                    assert_eq!(lock.kind, LockKind::Transient, "{body}");
+                    assert_eq!(lock.until, at);
+                }
+                _ => unreachable!(),
+            }
+            if stream {
+                assert_eq!(s, 200);
+                assert!(body.contains("half"), "{body}");
+                assert_no_clean_stop(&body);
+                let (_, last) = frames(body.as_bytes()).pop().unwrap();
+                assert!(last.get("error").is_some(), "{body}");
+            } else {
+                let want = match mode {
+                    Misbehave::QuotaMidStream(_) => 429,
+                    _ => 502,
+                };
+                assert_eq!(s, want, "{body}");
+            }
+            assert!(has_error(&h, "acct:acct-1", "mid_stream_error"));
+            assert_eq!(bound(&h, OPUS), None, "sticky binding dropped");
+        }
+    }
 }

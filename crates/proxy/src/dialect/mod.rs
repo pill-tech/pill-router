@@ -187,7 +187,7 @@ pub fn sse_error_frame(client: ApiDialect, message: &str) -> Bytes {
         ),
         ApiDialect::GeminiNative => (
             None,
-            json!({"error": {"status": "UNAVAILABLE", "message": message}}),
+            json!({"error": {"code": 503, "message": message, "status": "UNAVAILABLE"}}),
         ),
     };
     let mut out = String::new();
@@ -548,5 +548,7 @@ mod tests {
         let (e, v) = parse(sse_error_frame(ApiDialect::GeminiNative, "cut"));
         assert_eq!(e, None);
         assert_eq!(v["error"]["status"], "UNAVAILABLE");
+        assert_eq!(v["error"]["code"], 503);
+        assert_eq!(v["error"]["message"], "cut");
     }
 }

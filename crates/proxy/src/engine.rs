@@ -995,6 +995,9 @@ async fn drain_non_stream(
             Some(c) => c,
             None => match source.next().await {
                 Some(Ok(c)) => c,
+                // The reply already completed: a transport error after its
+                // stop event (a dropped final chunk, an idle peer) is no failure.
+                Some(Err(_)) if terminal && assembled.error.is_none() => break,
                 Some(Err(e)) => {
                     assembled.push(&StreamEvent::Error {
                         kind: ErrorKind::Transient,
@@ -1046,7 +1049,7 @@ fn drained_response(
             client,
             StatusCode::BAD_GATEWAY,
             "upstream_error",
-            "upstream stream ended before completion",
+            TRUNCATED_STREAM_MSG,
         ),
         Drained::TooLarge => error_response(
             client,
@@ -1403,6 +1406,14 @@ impl<'a> Engine<'a> {
         if let Some(s) = &self.ctx.session {
             state.router.bind(&self.plan.model, s, &t.key);
         }
+        // A half-open probe that made progress frees its slot now, so other
+        // requests are not refused for a whole (possibly long) stream. The
+        // breaker stays half-open until the stream's verdict closes it (clean
+        // end) or reopens it (failure after commit).
+        let mut admission = admission;
+        if let Some(a) = admission.as_mut() {
+            a.release_probe();
+        }
         let mut settle = Settle {
             state: state.clone(),
             model: self.plan.model.clone(),
@@ -1462,18 +1473,25 @@ impl<'a> Engine<'a> {
                             Some(c) => c,
                             None => match source.next().await {
                                 Some(Ok(c)) => c,
+                                // Completed already: a transport error after
+                                // the stop event is no failure (see below).
+                                Some(Err(_)) if terminal && !saw_error => break,
                                 Some(Err(e)) => {
                                     failed = true;
                                     settle.penalize(ErrorKind::Transient, "mid_stream_error", &e);
                                     if sse {
+                                        // End the body cleanly after the error
+                                        // event: an `Err` right behind it makes
+                                        // hyper abort before the frame is flushed.
                                         let mut frame = Vec::new();
                                         if !at_boundary {
                                             frame.extend_from_slice(b"\n\n");
                                         }
                                         frame.extend_from_slice(&dialect::sse_error_frame(client, &e));
                                         yield Ok::<Bytes, std::io::Error>(Bytes::from(frame));
+                                    } else {
+                                        yield Err(std::io::Error::other(e));
                                     }
-                                    yield Err(std::io::Error::other(e));
                                     break;
                                 }
                                 None => break,
@@ -1547,6 +1565,8 @@ impl<'a> Engine<'a> {
                             Some(c) => c,
                             None => match source.next().await {
                                 Some(Ok(c)) => c,
+                                // Completed already: finish cleanly below.
+                                Some(Err(_)) if terminal => break 'read,
                                 Some(Err(e)) => {
                                     failed = true;
                                     settle.penalize(ErrorKind::Transient, "mid_stream_error", &e);

@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::CoreResult;
 use crate::provider::ModelFamily;
@@ -46,9 +47,28 @@ const REPLAYABLE_FAMILIES: [ModelFamily; 3] = [
     ModelFamily::Openai,
 ];
 
+/// Content keys whose recent captured-signature misses are remembered.
+const NEGATIVE_CAPACITY: usize = 4096;
+/// Distinct missed signatures remembered per content key.
+const NEGATIVE_PER_KEY: usize = 4;
+
+/// Short digest of a signature (signatures can be kilobytes long).
+fn sig_digest(signature: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&Sha256::digest(signature.as_bytes())[..16]);
+    out
+}
+
 pub struct ThoughtSignatureStore {
     lru: Mutex<LruCache<Key, String>>,
     db: Option<Database>,
+    /// Captured `(content_key, signature)` pairs SQLite did not know, so a
+    /// signature that is unknown (never captured, pruned) costs one query, not
+    /// one per turn. A capture for a content key drops its entry.
+    misses: Mutex<LruCache<String, Vec<[u8; 16]>>>,
+    /// Bumped by every capture: a miss read from SQLite while a capture ran
+    /// is not remembered (it may predate that capture).
+    captures: AtomicU64,
 }
 
 impl ThoughtSignatureStore {
@@ -58,6 +78,10 @@ impl ThoughtSignatureStore {
                 NonZeroUsize::new(capacity.max(1)).expect("non-zero"),
             )),
             db,
+            misses: Mutex::new(LruCache::new(
+                NonZeroUsize::new(NEGATIVE_CAPACITY).expect("non-zero"),
+            )),
+            captures: AtomicU64::new(0),
         }
     }
 
@@ -87,6 +111,8 @@ impl ThoughtSignatureStore {
         if family == ModelFamily::Other || signature.is_empty() {
             return Ok(false);
         }
+        self.captures.fetch_add(1, Ordering::SeqCst);
+        self.misses.lock().pop(content_key);
         self.lru.lock().put(
             Key {
                 ns,
@@ -168,6 +194,16 @@ impl ThoughtSignatureStore {
             return None;
         }
         let db = self.db.as_ref()?;
+        let digest = sig_digest(signature);
+        if self
+            .misses
+            .lock()
+            .get(content_key)
+            .is_some_and(|m| m.contains(&digest))
+        {
+            return None;
+        }
+        let epoch = self.captures.load(Ordering::SeqCst);
         let names = REPLAYABLE_FAMILIES.map(|f| f.as_str());
         let rows = match db.signatures_for_key(&names, content_key) {
             Ok(rows) => rows,
@@ -176,10 +212,14 @@ impl ThoughtSignatureStore {
                 return None;
             }
         };
-        let family = REPLAYABLE_FAMILIES.into_iter().find(|f| {
+        let found = REPLAYABLE_FAMILIES.into_iter().find(|f| {
             rows.iter()
                 .any(|(name, sig)| name == f.as_str() && sig == signature)
-        })?;
+        });
+        let Some(family) = found else {
+            self.remember_miss(content_key, digest, epoch);
+            return None;
+        };
         let k = Key {
             ns,
             family,
@@ -192,6 +232,28 @@ impl ThoughtSignatureStore {
             g.put(k, signature.to_string());
         }
         Some(family)
+    }
+
+    /// Remember that SQLite holds no `digest` for `content_key`, unless a
+    /// capture ran since `epoch` (the read may predate it).
+    fn remember_miss(&self, content_key: &str, digest: [u8; 16], epoch: u64) {
+        let mut g = self.misses.lock();
+        if self.captures.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        match g.get_mut(content_key) {
+            Some(m) => {
+                if !m.contains(&digest) {
+                    if m.len() >= NEGATIVE_PER_KEY {
+                        m.remove(0);
+                    }
+                    m.push(digest);
+                }
+            }
+            None => {
+                g.put(content_key.to_string(), vec![digest]);
+            }
+        }
     }
 
     /// Drop persisted captures older than `older_than` (bounded growth).
@@ -461,5 +523,75 @@ mod tests {
         assert_eq!(fresh.producing_family(ns, &k, ""), None);
         assert_eq!(fresh.producing_family(ns, "unknown-key", "g-sig"), None);
         assert!(fresh.is_empty());
+    }
+    #[test]
+    fn repeated_misses_skip_sqlite_until_a_capture_for_the_key() {
+        let db = Database::open_in_memory().unwrap();
+        let ns = SignatureNamespace::Captured;
+        let k = signature_key("unknown text");
+        let s = ThoughtSignatureStore::new(8, Some(db.clone()));
+        assert_eq!(s.producing_family(ns, &k, "g-sig"), None);
+        // Seeded behind the store's back: the remembered miss is not re-read.
+        db.put_signature("gemini", &k, "g-sig").unwrap();
+        assert_eq!(s.producing_family(ns, &k, "g-sig"), None);
+        // Other signatures for the key are still looked up.
+        db.put_signature("claude", &k, "c-sig").unwrap();
+        assert_eq!(
+            s.producing_family(ns, &k, "c-sig"),
+            Some(ModelFamily::Claude)
+        );
+        // Any capture for the key drops its remembered misses.
+        s.capture_family(ns, ModelFamily::Openai, &k, "o-sig")
+            .unwrap();
+        s.lru.lock().clear();
+        assert_eq!(
+            s.producing_family(ns, &k, "g-sig"),
+            Some(ModelFamily::Gemini)
+        );
+        // A capture for another key leaves this key's misses alone.
+        let k2 = signature_key("other unknown");
+        assert_eq!(s.producing_family(ns, &k2, "x-sig"), None);
+        db.put_signature("gemini", &k2, "x-sig").unwrap();
+        s.capture_family(ns, ModelFamily::Claude, "unrelated", "u")
+            .unwrap();
+        assert_eq!(s.producing_family(ns, &k2, "x-sig"), None);
+    }
+
+    #[test]
+    fn a_miss_read_while_a_capture_ran_is_not_remembered() {
+        let db = Database::open_in_memory().unwrap();
+        let ns = SignatureNamespace::Captured;
+        let k = signature_key("raced miss");
+        let s = ThoughtSignatureStore::new(8, Some(db.clone()));
+        let epoch = s.captures.load(Ordering::SeqCst);
+        s.capture_family(ns, ModelFamily::Claude, "elsewhere", "e")
+            .unwrap();
+        s.remember_miss(&k, sig_digest("g-sig"), epoch);
+        db.put_signature("gemini", &k, "g-sig").unwrap();
+        assert_eq!(
+            s.producing_family(ns, &k, "g-sig"),
+            Some(ModelFamily::Gemini)
+        );
+    }
+
+    #[test]
+    fn remembered_misses_are_bounded_per_key() {
+        let db = Database::open_in_memory().unwrap();
+        let ns = SignatureNamespace::Captured;
+        let k = signature_key("many misses");
+        let s = ThoughtSignatureStore::new(8, Some(db.clone()));
+        for i in 0..=NEGATIVE_PER_KEY {
+            assert_eq!(s.producing_family(ns, &k, &format!("sig-{i}")), None);
+        }
+        assert_eq!(
+            s.misses.lock().peek(&k).map(Vec::len),
+            Some(NEGATIVE_PER_KEY)
+        );
+        // The oldest miss was dropped: it is read from SQLite again.
+        db.put_signature("claude", &k, "sig-0").unwrap();
+        assert_eq!(
+            s.producing_family(ns, &k, "sig-0"),
+            Some(ModelFamily::Claude)
+        );
     }
 }

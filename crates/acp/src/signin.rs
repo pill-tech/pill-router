@@ -884,7 +884,12 @@ impl SigninManager {
             } => {
                 let wait = std::time::Duration::from_secs(self.settings().device_wait_secs);
                 let status = match tokio::time::timeout(wait, child.wait()).await {
-                    Ok(s) => s?,
+                    Ok(s) => {
+                        // The login exited: end what is left of its process
+                        // group now, while its group id is still its own.
+                        drop(child);
+                        s?
+                    }
                     Err(_) => {
                         self.flows.lock().await.insert(
                             flow_id.to_string(),

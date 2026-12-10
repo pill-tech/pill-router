@@ -14,7 +14,7 @@ use std::ops::{Deref, DerefMut};
 use std::process::Output;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
 /// How often a shutdown checks whether the process group has exited.
@@ -22,6 +22,8 @@ use tokio::process::{Child, Command};
 const POLL: Duration = Duration::from_millis(20);
 /// Bound on reaping the direct child once it has been killed.
 const REAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long [`OwnedChild::output`] keeps reading pipes after the child exits.
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// A child process that owns its process group.
 pub struct OwnedChild {
@@ -48,6 +50,9 @@ impl OwnedChild {
     /// SIGKILL to whatever of the group is left after `grace`, the direct
     /// child reaped (bounded), then descendants that left the group, by the
     /// same TERM-then-KILL steps.
+    ///
+    /// The group id stays recorded until the group has been killed, so a
+    /// shutdown cancelled mid-grace still leaves [`Drop`] to end the group.
     pub async fn shutdown(&mut self, grace: Duration) {
         #[cfg(unix)]
         let snapshot = match (self.pgid, self.inner.id()) {
@@ -55,22 +60,23 @@ impl OwnedChild {
             _ => Vec::new(),
         };
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid.take() {
-            use rustix::process::{Signal, kill_process_group};
+        if let Some(pgid) = self.pgid {
+            use rustix::process::{Signal, kill_process_group, test_kill_process_group};
             let _ = kill_process_group(pgid, Signal::TERM);
             let deadline = tokio::time::Instant::now() + grace;
             loop {
                 // Reap the leader as soon as it exits: a zombie still counts
                 // as a member of its group.
                 let _ = self.inner.try_wait();
-                if !tree::group_alive(pgid) {
-                    break;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    let _ = kill_process_group(pgid, Signal::KILL);
+                if !tree::group_alive(pgid).await || tokio::time::Instant::now() >= deadline {
                     break;
                 }
                 tokio::time::sleep(POLL).await;
+            }
+            // Whatever is still in the group (past the grace, or a member the
+            // process table could not show) is killed.
+            if test_kill_process_group(pgid).is_ok() {
+                let _ = kill_process_group(pgid, Signal::KILL);
             }
         }
         if !matches!(self.inner.try_wait(), Ok(Some(_))) {
@@ -78,36 +84,77 @@ impl OwnedChild {
             let _ = tokio::time::timeout(REAP_TIMEOUT, self.inner.wait()).await;
         }
         #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+        #[cfg(unix)]
         tree::terminate(&snapshot, grace).await;
     }
 
     /// Wait for the child to exit and collect its output (like
     /// [`Command::output`], for a child spawned with piped stdout/stderr).
-    /// The process group is ended once the child exits; on error or a
-    /// dropped future, [`Drop`] ends it.
+    ///
+    /// Pipes are read while waiting, but the reply is the child's: once it
+    /// exits, the rest of its process group is killed (a helper that keeps
+    /// stdout open cannot hold the call) and the pipes are drained for at
+    /// most [`DRAIN_TIMEOUT`]. On error or a dropped future, [`Drop`] ends
+    /// the group.
     pub async fn output(mut self) -> std::io::Result<Output> {
         let mut stdout = self.inner.stdout.take();
         let mut stderr = self.inner.stderr.take();
-        let read_out = async {
-            let mut buf = Vec::new();
-            if let Some(s) = stdout.as_mut() {
-                s.read_to_end(&mut buf).await?;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (mut obuf, mut ebuf) = ([0u8; 8192], [0u8; 8192]);
+        let status = loop {
+            tokio::select! {
+                r = self.inner.wait() => break r?,
+                r = read_some(&mut stdout, &mut obuf) => keep(r?, &mut stdout, &obuf, &mut out),
+                r = read_some(&mut stderr, &mut ebuf) => keep(r?, &mut stderr, &ebuf, &mut err),
             }
-            Ok::<_, std::io::Error>(buf)
         };
-        let read_err = async {
-            let mut buf = Vec::new();
-            if let Some(s) = stderr.as_mut() {
-                s.read_to_end(&mut buf).await?;
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+            while stdout.is_some() || stderr.is_some() {
+                tokio::select! {
+                    r = read_some(&mut stdout, &mut obuf) => match r {
+                        Ok(n) => keep(n, &mut stdout, &obuf, &mut out),
+                        Err(_) => stdout = None,
+                    },
+                    r = read_some(&mut stderr, &mut ebuf) => match r {
+                        Ok(n) => keep(n, &mut stderr, &ebuf, &mut err),
+                        Err(_) => stderr = None,
+                    },
+                }
             }
-            Ok::<_, std::io::Error>(buf)
-        };
-        let (status, out, err) = tokio::join!(self.inner.wait(), read_out, read_err);
-        Ok(Output {
-            status: status?,
-            stdout: out?,
-            stderr: err?,
         })
+        .await;
+        Ok(Output {
+            status,
+            stdout: out,
+            stderr: err,
+        })
+    }
+}
+
+/// One read from a pipe that is still open; never resolves once it closed.
+async fn read_some<R: AsyncRead + Unpin>(
+    pipe: &mut Option<R>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match pipe {
+        Some(p) => p.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Keep the `n` bytes just read into `buf`, closing `pipe` at EOF.
+fn keep<R>(n: usize, pipe: &mut Option<R>, buf: &[u8], dst: &mut Vec<u8>) {
+    if n == 0 {
+        *pipe = None;
+    } else {
+        dst.extend_from_slice(&buf[..n]);
     }
 }
 
@@ -182,6 +229,10 @@ mod tree {
     }
 
     /// Every live descendant of `root` from one process-table snapshot.
+    ///
+    /// Descendants are found by parent pid, so a daemon that double-forked
+    /// (and was reparented to init before the snapshot) is not found; its
+    /// own process group is not ended unless it stayed in the child's.
     pub(super) async fn descendants(root: u32) -> Vec<Tracked> {
         let Ok(root) = i32::try_from(root) else {
             return Vec::new();
@@ -217,6 +268,17 @@ mod tree {
         ps_table().await
     }
 
+    /// Bound on one `ps` run, so a wedged `ps` cannot hang a shutdown.
+    const PS_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// `/proc/<pid>/stat`, decoded lossily: a command name that is not UTF-8
+    /// must not hide a live process.
+    #[cfg(target_os = "linux")]
+    fn read_stat(pid: i32) -> std::io::Result<Option<Stat>> {
+        let raw = std::fs::read(format!("/proc/{pid}/stat"))?;
+        Ok(parse_stat(&String::from_utf8_lossy(&raw)))
+    }
+
     #[cfg(target_os = "linux")]
     fn proc_stats() -> Vec<(i32, Stat)> {
         let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -224,10 +286,7 @@ mod tree {
         };
         dir.flatten()
             .filter_map(|d| d.file_name().to_str()?.parse::<i32>().ok())
-            .filter_map(|pid| {
-                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                Some((pid, parse_stat(&stat)?))
-            })
+            .filter_map(|pid| Some((pid, read_stat(pid).ok()??)))
             .collect()
     }
 
@@ -281,17 +340,22 @@ mod tree {
     }
 
     /// Whether any process of group `pgid` is still running. On Linux an
-    /// exited member that nobody has reaped yet (a zombie) does not count.
-    pub(super) fn group_alive(pgid: Pid) -> bool {
+    /// exited member that nobody has reaped yet (a zombie) does not count;
+    /// the `/proc` scan runs off the async workers.
+    pub(super) async fn group_alive(pgid: Pid) -> bool {
         if test_kill_process_group(pgid).is_err() {
             return false;
         }
         #[cfg(target_os = "linux")]
         {
-            let stats = proc_stats();
-            if !stats.is_empty() {
-                let g = pgid.as_raw_pid();
-                return stats.iter().any(|(_, s)| s.pgrp == g && !s.exited());
+            let g = pgid.as_raw_pid();
+            let scan = tokio::task::spawn_blocking(move || {
+                let stats = proc_stats();
+                (!stats.is_empty()).then(|| stats.iter().any(|(_, s)| s.pgrp == g && !s.exited()))
+            })
+            .await;
+            if let Ok(Some(alive)) = scan {
+                return alive;
             }
         }
         true
@@ -309,7 +373,8 @@ mod tree {
     }
 
     async fn ps_table() -> Vec<Entry> {
-        let Ok(out) = ps().args(["-A", "-o", "pid=,ppid=,lstart="]).output().await else {
+        let run = ps().args(["-A", "-o", "pid=,ppid=,lstart="]).output();
+        let Ok(Ok(out)) = tokio::time::timeout(PS_TIMEOUT, run).await else {
             tracing::warn!("no process table (/proc or ps): harness descendants cannot be traced");
             return Vec::new();
         };
@@ -333,14 +398,20 @@ mod tree {
     /// it has exited (a zombie included).
     async fn start_time(pid: i32) -> Option<String> {
         #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return parse_stat(&stat).filter(|s| !s.exited()).map(|s| s.start);
+        match read_stat(pid) {
+            Ok(stat) => return stat.filter(|s| !s.exited()).map(|s| s.start),
+            // Gone. Only a missing `/proc` itself falls back to `ps`.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::path::Path::new("/proc/self/stat").exists() =>
+            {
+                return None;
+            }
+            Err(_) => {}
         }
-        let out = ps()
-            .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
-            .output()
-            .await
-            .ok()?;
+        let pid_arg = pid.to_string();
+        let run = ps().args(["-o", "stat=,lstart=", "-p", &pid_arg]).output();
+        let out = tokio::time::timeout(PS_TIMEOUT, run).await.ok()?.ok()?;
         let line = String::from_utf8_lossy(&out.stdout);
         let mut cols = line.split_whitespace();
         if cols.next()?.starts_with('Z') {
@@ -417,7 +488,7 @@ mod tree {
     /// have been reused during the grace).
     async fn current(target: Target, t: &Tracked) -> bool {
         match target {
-            Target::Group(g) => group_alive(g),
+            Target::Group(g) => group_alive(g).await,
             Target::Process(_) => still_same(t).await,
         }
     }
@@ -614,6 +685,60 @@ pub(crate) mod tests {
             "escalation too slow: {took:?}"
         );
         assert_gone(&[pid, gc], Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_shutdown_still_ends_the_group_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gc.pid");
+        let mut child = sh(
+            dir.path(),
+            &format!(
+                "trap '' TERM; sleep 60 & echo $! > '{}'; wait",
+                file.display()
+            ),
+        );
+        let pid = child.id().unwrap() as i32;
+        let gc = read_pid(&file).await;
+        // Cancelled mid-grace: TERM is ignored, the KILL step never runs.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(300),
+            child.shutdown(Duration::from_secs(30)),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert!(running(gc).await, "the grace never ran out");
+        drop(child);
+        assert_gone(&[pid, gc], Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn output_returns_when_the_child_exits_even_if_a_helper_holds_its_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gc.pid");
+        let mut cmd = crate::harness::scrubbed_command("sh", dir.path());
+        // The helper inherits stdout/stderr and would keep them open for 60s.
+        cmd.args([
+            "-c",
+            &format!("sleep 60 & echo $! > '{}'; echo ok", file.display()),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let started = Instant::now();
+        let out = output_within(&mut cmd, Duration::from_secs(20))
+            .await
+            .expect("returns when the child exits, not at the limit")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"ok\n");
+        let gc = read_pid(&file).await;
+        assert_gone(&[gc], Duration::from_secs(5)).await;
     }
 
     #[tokio::test]
