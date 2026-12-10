@@ -11,7 +11,7 @@
 //! account ids, labels or emails, provider base URLs or headers.
 
 use pill_router_core::config::ApiAuthMode;
-use pill_router_core::routing::{ModelRoute, PlannedTierKind, TierTarget};
+use pill_router_core::routing::{ModelRoute, TierTarget};
 use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, ModelFamily, RouterConfig, SubscriptionProvider,
 };
@@ -19,7 +19,7 @@ use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
-use crate::report::route_test_summary;
+use crate::report::{route_test_summary, visible_names};
 use crate::state::ProxyState;
 
 /// Wire dialects of the HTTP data plane, in canonical order.
@@ -66,29 +66,6 @@ pub struct ModelCapabilities {
 /// Whether `caller` is limited to specific models.
 fn restricted(caller: Option<&CallerIdentity>) -> bool {
     caller.is_some_and(|c| !c.allowed_models.is_empty())
-}
-
-/// The name and aliases of `m` this caller may use, canonical name first, or
-/// `None` when it may use none of them. Every returned name passes
-/// `caller.allows` and resolves to `m` (an alias that collides with another
-/// route's name or alias reaches that route instead, so it is left out).
-fn visible_names(
-    cfg: &RouterConfig,
-    m: &ModelRoute,
-    caller: Option<&CallerIdentity>,
-) -> Option<(String, Vec<String>)> {
-    let mut names: Vec<String> = Vec::new();
-    for name in std::iter::once(&m.model).chain(&m.aliases) {
-        if caller.is_none_or(|c| c.allows(name))
-            && cfg.route(name).is_some_and(|r| r.model == m.model)
-            && !names.contains(name)
-        {
-            names.push(name.clone());
-        }
-    }
-    let mut names = names.into_iter();
-    let id = names.next()?;
-    Some((id, names.collect()))
 }
 
 /// Enabled, not signed out, not disabled, not waiting on validation. A rate
@@ -315,17 +292,12 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             ag_scoped.extend(facts.antigravity_accounts.iter().cloned());
         }
         let report = route_test_summary(state, &cfg, &m.model);
-        let plan_has_sub = report.plan.as_ref().is_some_and(|p| {
-            p.tiers
-                .iter()
-                .any(|t| matches!(t.kind, PlannedTierKind::Subscription { .. }))
-        });
         let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts);
         models.push(ModelCapabilities {
             id,
             aliases,
             image_generation: m.image_generation,
-            available: report.ok && !(sub_refused && plan_has_sub),
+            available: report.ok && !(sub_refused && report.has_subscription_tier()),
             http_tools_supported,
             wires,
             recommended_harnesses,

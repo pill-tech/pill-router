@@ -165,8 +165,11 @@ async fn images(
     crate::images::handle_images(&s, value, caller, private).await
 }
 
-async fn models(State(s): State<ProxyState>) -> Response {
-    json_response(StatusCode::OK, crate::report::models_list(&s).await)
+/// The routes this caller may use, with live health; never cached (it
+/// reflects live target state and the caller's model restrictions).
+async fn models(State(s): State<ProxyState>, c: Option<Extension<CallerIdentity>>) -> Response {
+    let caller = c.map(|e| e.0);
+    no_store(crate::report::models_list(&s, caller.as_ref()))
 }
 
 /// Read-only discovery for client setup; never cached (it reflects live
@@ -176,8 +179,12 @@ async fn capabilities(
     c: Option<Extension<CallerIdentity>>,
 ) -> Response {
     let caller = c.map(|e| e.0);
-    let body = crate::capabilities::capabilities(&s, caller.as_ref());
-    // `Json` answers 500 itself if serialization ever fails.
+    no_store(crate::capabilities::capabilities(&s, caller.as_ref()))
+}
+
+/// `200 OK` JSON with `Cache-Control: no-store`. `Json` answers 500 itself if
+/// serialization ever fails.
+fn no_store(body: impl serde::Serialize) -> Response {
     let mut r = (StatusCode::OK, axum::Json(body)).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

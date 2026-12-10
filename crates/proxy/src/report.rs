@@ -1,11 +1,11 @@
-//! `/v1/models` listing and `route_test` dry-run reports.
+//! `GET /v1/models` listing and `route_test` dry-run reports.
 
-use pill_router_core::RouterConfig;
 use pill_router_core::routing::{
-    AffinityDecision, PlannedTierKind, RoutePlan, RoutingStrategy, SessionKey, SessionKeySource,
+    AffinityDecision, ModelRoute, PlannedTierKind, RoutePlan, RoutingStrategy, SessionKey,
+    SessionKeySource,
 };
+use pill_router_core::{CallerIdentity, RouterConfig};
 use serde::Serialize;
-use serde_json::{Value, json};
 
 use crate::pool::ProviderHealth;
 use crate::state::ProxyState;
@@ -36,6 +36,18 @@ pub struct RouteTestReport {
     pub api_tiers: Vec<ApiTierReport>,
     pub skipped: Vec<(String, String)>,
     pub providers: Vec<ProviderHealth>,
+}
+
+impl RouteTestReport {
+    /// Whether the planned route would run a subscription (harness) tier, the
+    /// ones a subscription refusal blocks. `false` when planning failed.
+    pub(crate) fn has_subscription_tier(&self) -> bool {
+        self.plan.as_ref().is_some_and(|p| {
+            p.tiers
+                .iter()
+                .any(|t| matches!(t.kind, PlannedTierKind::Subscription { .. }))
+        })
+    }
 }
 
 /// Plan `model` (optionally for `session`) without sending anything.
@@ -131,9 +143,7 @@ fn route_test_with_cfg(
                 model: plan.model.clone(),
                 session: session.map(str::to_string),
                 ok: !chain.is_empty(),
-                error: chain
-                    .is_empty()
-                    .then(|| "no target is currently available".to_string()),
+                error: chain.is_empty().then(|| NO_TARGET_AVAILABLE.to_string()),
                 affinity: Some(plan.affinity.clone()),
                 selected: chain.first().cloned(),
                 chain,
@@ -146,27 +156,519 @@ fn route_test_with_cfg(
     }
 }
 
-/// `GET /v1/models` body: canonical models with live health.
-pub async fn models_list(state: &ProxyState) -> Value {
+/// The name and aliases of `m` this caller may use, canonical name first, or
+/// `None` when it may use none of them. Every returned name passes
+/// `caller.allows` and resolves to `m` (an alias that collides with another
+/// route's name or alias reaches that route instead, so it is left out).
+///
+/// Shared by `GET /v1/models` and `GET /v1/capabilities`, so both list the
+/// same routes under the same names for every caller.
+pub(crate) fn visible_names(
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+    caller: Option<&CallerIdentity>,
+) -> Option<(String, Vec<String>)> {
+    let mut names: Vec<String> = Vec::new();
+    for name in std::iter::once(&m.model).chain(&m.aliases) {
+        if caller.is_none_or(|c| c.allows(name))
+            && cfg.route(name).is_some_and(|r| r.model == m.model)
+            && !names.contains(name)
+        {
+            names.push(name.clone());
+        }
+    }
+    let mut names = names.into_iter();
+    let id = names.next()?;
+    Some((id, names.collect()))
+}
+
+/// Neutral `health.error` of a route with no usable target. Never the
+/// planner's own message: that one names the canonical model, which an
+/// alias-only key must not learn.
+pub const NO_TARGET_AVAILABLE: &str = "no target is currently available";
+
+/// `GET /v1/models` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelsList {
+    pub object: &'static str,
+    pub data: Vec<ModelEntry>,
+}
+
+/// One route as the caller may name it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelEntry {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub owned_by: &'static str,
+    pub aliases: Vec<String>,
+    pub image_generation: bool,
+    pub health: ModelHealth,
+}
+
+/// Live availability of a route. Carries no target identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelHealth {
+    pub available: bool,
+    pub available_targets: usize,
+    pub tiers: usize,
+    pub error: Option<String>,
+}
+
+/// `GET /v1/models` for `caller` (`None`: the data plane is open and no
+/// identity was attached): the routes it may use, in config order, under the
+/// names it may use, with live health.
+///
+/// Strictly read-only, like `GET /v1/capabilities`: availability comes from
+/// [`route_test_summary`] and the refusal from
+/// [`ProxyState::subscription_refusal`] (never `plan_subscription_refusal`,
+/// which records an error event). The body holds no account or provider ids.
+pub fn models_list(state: &ProxyState, caller: Option<&CallerIdentity>) -> ModelsList {
     let cfg = state.config.current();
+    let sub_refusal = state.subscription_refusal();
     let mut data = Vec::new();
     for m in &cfg.models {
+        let Some((id, aliases)) = visible_names(&cfg, m, caller) else {
+            continue;
+        };
         let report = route_test_summary(state, &cfg, &m.model);
-        data.push(json!({
-            "id": m.model,
-            "object": "model",
-            "created": 0,
-            "owned_by": "pill-router",
-            "aliases": m.aliases,
-            "image_generation": m.image_generation,
-            "health": {
-                "available": report.ok,
-                "available_targets": report.chain.len(),
-                "tiers": m.tiers.len(),
-                "selected": report.selected,
-                "error": report.error,
-            }
-        }));
+        let (available, available_targets, error) =
+            if sub_refusal.is_some() && report.has_subscription_tier() {
+                (false, 0, sub_refusal.clone())
+            } else if report.ok {
+                (true, report.chain.len(), None)
+            } else {
+                (false, 0, Some(NO_TARGET_AVAILABLE.to_string()))
+            };
+        data.push(ModelEntry {
+            id,
+            object: "model",
+            created: 0,
+            owned_by: "pill-router",
+            aliases,
+            image_generation: m.image_generation,
+            health: ModelHealth {
+                available,
+                available_targets,
+                tiers: m.tiers.len(),
+                error,
+            },
+        });
     }
-    json!({"object": "list", "data": data})
+    ModelsList {
+        object: "list",
+        data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ProxyDeps;
+    use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key, api_key};
+    use pill_router_core::{ConfigStore, Database, MasterKey, Vault};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    const CFG: &str = r#"
+[[accounts]]
+id = "acct-sentinel"
+provider = "claude_code"
+label = "label-sentinel@example.invalid"
+
+[[api_providers]]
+id = "prov-sentinel"
+dialect = "openai_chat"
+base_url = "http://base-sentinel.invalid/v1"
+api_keys = ["sk-sentinel-0123456789"]
+
+[[api_providers]]
+id = "prov-two"
+dialect = "openai_chat"
+base_url = "http://base-sentinel.invalid/v1"
+
+[[models]]
+model = "claude-opus-5-5"
+aliases = ["opus", "opus-latest"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", accounts = ["acct-sentinel"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["prov-sentinel"] }
+
+[[models]]
+model = "llama-4"
+aliases = ["llama"]
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["prov-sentinel", "prov-two"] }
+
+[[models]]
+model = "claude-haiku-5"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "gemini-image"
+image_generation = true
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["prov-two"] }
+"#;
+
+    /// Strings no `GET /v1/models` body may hold.
+    const SENTINELS: &[&str] = &[
+        "acct:",
+        "api:",
+        "acct-sentinel",
+        "prov-sentinel",
+        "prov-two",
+        "label-sentinel",
+        "base-sentinel",
+        "sk-sentinel",
+        "selected",
+    ];
+
+    fn state(toml: &str) -> ProxyState {
+        let cfg = RouterConfig::parse(toml).expect("config");
+        let config = ConfigStore::new(cfg, None).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = Arc::new(Vault::new(MasterKey::generate()));
+        let clock = pill_router_core::system_clock();
+        let router = Arc::new(ModelPoolRouter::new(clock.clone()));
+        ProxyState::new(ProxyDeps::new(config, router, db, vault, clock))
+    }
+
+    fn caller(models: &[&str]) -> CallerIdentity {
+        CallerIdentity {
+            api_key_id: Some("k".into()),
+            allowed_models: models.iter().map(|s| s.to_string()).collect(),
+            private: false,
+        }
+    }
+
+    fn body(l: &ModelsList) -> String {
+        let text = serde_json::to_string(l).unwrap();
+        for s in SENTINELS {
+            assert!(!text.contains(s), "`{s}` leaked: {text}");
+        }
+        text
+    }
+
+    fn entry<'a>(l: &'a ModelsList, id: &str) -> &'a ModelEntry {
+        l.data
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("{id} missing: {l:?}"))
+    }
+
+    fn ids(l: &ModelsList) -> Vec<&str> {
+        l.data.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    fn health(available: bool, targets: usize, tiers: usize, error: Option<&str>) -> ModelHealth {
+        ModelHealth {
+            available,
+            available_targets: targets,
+            tiers,
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn lock_everything(s: &ProxyState) {
+        for k in [
+            account_key("acct-sentinel"),
+            api_key("prov-sentinel"),
+            api_key("prov-two"),
+        ] {
+            s.router
+                .observe_rejection(&k, LockKind::Hard, None, None, "x");
+        }
+    }
+
+    fn sorted_keys(v: &Value) -> Vec<String> {
+        let mut k: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    }
+
+    #[test]
+    fn unrestricted_callers_see_every_route_in_config_order() {
+        let s = state(CFG);
+        let l = models_list(&s, None);
+        body(&l);
+        assert_eq!(l.object, "list");
+        assert_eq!(
+            ids(&l),
+            [
+                "claude-opus-5-5",
+                "llama-4",
+                "claude-haiku-5",
+                "gemini-image"
+            ]
+        );
+        assert_eq!(
+            *entry(&l, "claude-opus-5-5"),
+            ModelEntry {
+                id: "claude-opus-5-5".into(),
+                object: "model",
+                created: 0,
+                owned_by: "pill-router",
+                aliases: vec!["opus".into(), "opus-latest".into()],
+                image_generation: false,
+                health: health(true, 2, 2, None),
+            }
+        );
+        assert_eq!(entry(&l, "llama-4").aliases, vec!["llama"]);
+        assert_eq!(entry(&l, "llama-4").health, health(true, 2, 1, None));
+        assert_eq!(entry(&l, "claude-haiku-5").health, health(true, 1, 1, None));
+        let img = entry(&l, "gemini-image");
+        assert!(img.image_generation);
+        assert_eq!(img.health, health(true, 1, 1, None));
+        // An identity with no allowlist is unrestricted too.
+        assert_eq!(models_list(&s, Some(&caller(&[]))), l);
+    }
+
+    #[test]
+    fn canonical_restricted_callers_see_only_allowed_names() {
+        let s = state(CFG);
+        let l = models_list(&s, Some(&caller(&["claude-opus-5-5"])));
+        body(&l);
+        assert_eq!(ids(&l), ["claude-opus-5-5"]);
+        assert!(l.data[0].aliases.is_empty());
+        let l = models_list(&s, Some(&caller(&["opus-latest", "claude-opus-5-5"])));
+        assert_eq!(ids(&l), ["claude-opus-5-5"]);
+        assert_eq!(l.data[0].aliases, vec!["opus-latest"]);
+        let l = models_list(&s, Some(&caller(&["llama-4", "gemini-image"])));
+        assert_eq!(ids(&l), ["llama-4", "gemini-image"]);
+        assert!(l.data[0].aliases.is_empty());
+    }
+
+    #[test]
+    fn alias_only_callers_never_see_the_canonical_name() {
+        let s = state(CFG);
+        let l = models_list(&s, Some(&caller(&["opus"])));
+        let text = body(&l);
+        assert_eq!(ids(&l), ["opus"]);
+        assert!(l.data[0].aliases.is_empty());
+        assert_eq!(l.data[0].health, health(true, 2, 2, None));
+        assert!(!text.contains("claude-opus-5-5"), "{text}");
+
+        // Several aliases, canonical not allowed: the first in config order
+        // is the id, the rest follow in config order.
+        let l = models_list(&s, Some(&caller(&["opus-latest", "opus"])));
+        let text = body(&l);
+        assert_eq!(ids(&l), ["opus"]);
+        assert_eq!(l.data[0].aliases, vec!["opus-latest"]);
+        assert!(!text.contains("claude-opus-5-5"), "{text}");
+    }
+
+    #[test]
+    fn locked_alias_only_route_reports_a_neutral_error() {
+        let s = state(CFG);
+        lock_everything(&s);
+        let cfg = s.config.current();
+        // The planner's own message names the canonical model...
+        let report = route_test_summary(&s, &cfg, "claude-opus-5-5");
+        assert!(!report.ok);
+        assert!(report.plan.is_none(), "{report:?}");
+        assert!(
+            report.error.as_deref().unwrap().contains("claude-opus-5-5"),
+            "{report:?}"
+        );
+        // ...which the listing never forwards.
+        let l = models_list(&s, Some(&caller(&["opus"])));
+        let text = body(&l);
+        assert_eq!(ids(&l), ["opus"]);
+        assert_eq!(
+            l.data[0].health,
+            health(false, 0, 2, Some(NO_TARGET_AVAILABLE))
+        );
+        assert!(!text.contains("claude-opus-5-5"), "{text}");
+        assert!(!text.contains("no capacity"), "{text}");
+
+        // Unrestricted: every route is down with the same neutral error.
+        let l = models_list(&s, None);
+        body(&l);
+        for m in &l.data {
+            assert!(!m.health.available, "{}", m.id);
+            assert_eq!(m.health.available_targets, 0, "{}", m.id);
+            assert_eq!(m.health.error.as_deref(), Some(NO_TARGET_AVAILABLE));
+        }
+    }
+
+    #[test]
+    fn breaker_open_route_reports_a_neutral_error() {
+        // A planned route whose only provider is skipped by the pool (not by
+        // the planner): `ok` is false with a plan.
+        let s = state(CFG);
+        let cfg = s.config.current();
+        let p = cfg.api_provider("prov-two").unwrap();
+        for _ in 0..p.breaker.failure_threshold.max(1) {
+            s.pool.record_failure(p, "gemini-image");
+        }
+        let l = models_list(&s, None);
+        body(&l);
+        assert_eq!(
+            entry(&l, "gemini-image").health,
+            health(false, 0, 1, Some(NO_TARGET_AVAILABLE))
+        );
+        // The sibling route on the same provider keeps its other target.
+        assert_eq!(entry(&l, "llama-4").health, health(true, 2, 1, None));
+    }
+
+    #[test]
+    fn unknown_only_callers_get_an_empty_list() {
+        let s = state(CFG);
+        let l = models_list(&s, Some(&caller(&["nope", "claude-opus-4"])));
+        assert!(l.data.is_empty());
+        assert_eq!(
+            serde_json::to_value(&l).unwrap(),
+            json!({"object": "list", "data": []})
+        );
+    }
+
+    #[test]
+    fn colliding_aliases_only_name_the_route_they_reach() {
+        let s = state(
+            r#"
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+
+[[models]]
+model = "alpha"
+aliases = ["shared", "alpha-latest"]
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "beta-model"
+aliases = ["shared", "alpha", "beta-latest"]
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+"#,
+        );
+        let l = models_list(&s, None);
+        assert_eq!(entry(&l, "alpha").aliases, vec!["shared", "alpha-latest"]);
+        assert_eq!(entry(&l, "beta-model").aliases, vec!["beta-latest"]);
+        let l = models_list(&s, Some(&caller(&["shared", "alpha"])));
+        assert_eq!(ids(&l), ["alpha"]);
+        assert_eq!(l.data[0].aliases, vec!["shared"]);
+        let l = models_list(&s, Some(&caller(&["shared", "alpha", "beta-latest"])));
+        assert_eq!(ids(&l), ["alpha", "beta-latest"]);
+        assert!(l.data[1].aliases.is_empty());
+        // Only the colliding alias: it reaches `alpha`, which is listed under
+        // that alias (its canonical name is not allowed, so it never shows);
+        // `beta-model` is not reachable by it.
+        let l = models_list(&s, Some(&caller(&["shared"])));
+        assert_eq!(ids(&l), ["shared"]);
+        assert!(l.data[0].aliases.is_empty());
+        let text = serde_json::to_string(&l).unwrap();
+        assert!(!text.contains("alpha") && !text.contains("beta"), "{text}");
+    }
+
+    #[test]
+    fn subscription_refusal_blocks_subscription_routes_without_recording() {
+        let s = state(CFG);
+        s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+        let l = models_list(&s, None);
+        body(&l);
+        // A subscription tier anywhere in the plan blocks the route, as a
+        // real request would be refused 403.
+        assert_eq!(
+            entry(&l, "claude-opus-5-5").health,
+            health(false, 0, 2, Some("refused"))
+        );
+        assert_eq!(
+            entry(&l, "claude-haiku-5").health,
+            health(false, 0, 1, Some("refused"))
+        );
+        // API-only routes are untouched.
+        assert_eq!(entry(&l, "llama-4").health, health(true, 2, 1, None));
+        assert_eq!(entry(&l, "gemini-image").health, health(true, 1, 1, None));
+        // Same for an alias-only caller.
+        let l = models_list(&s, Some(&caller(&["opus"])));
+        assert_eq!(l.data[0].health, health(false, 0, 2, Some("refused")));
+        // Reading the refusal recorded nothing.
+        assert!(s.db.recent_errors(100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn json_key_sets_are_pinned() {
+        let s = state(CFG);
+        lock_everything(&s);
+        let mut views = vec![serde_json::to_value(models_list(&s, None)).unwrap()];
+        let s = state(CFG);
+        views.push(serde_json::to_value(models_list(&s, None)).unwrap());
+        s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+        views.push(serde_json::to_value(models_list(&s, None)).unwrap());
+        let mut saw_null = false;
+        let mut saw_error = false;
+        for v in &views {
+            assert_eq!(sorted_keys(v), ["data", "object"]);
+            assert_eq!(v["object"], "list");
+            for m in v["data"].as_array().unwrap() {
+                assert_eq!(
+                    sorted_keys(m),
+                    [
+                        "aliases",
+                        "created",
+                        "health",
+                        "id",
+                        "image_generation",
+                        "object",
+                        "owned_by"
+                    ]
+                );
+                assert_eq!(
+                    sorted_keys(&m["health"]),
+                    ["available", "available_targets", "error", "tiers"]
+                );
+                saw_null |= m["health"]["error"].is_null();
+                saw_error |= m["health"]["error"].is_string();
+            }
+        }
+        assert!(saw_null && saw_error);
+    }
+
+    #[test]
+    fn matches_capabilities_for_every_caller() {
+        for refused in [false, true] {
+            let s = state(CFG);
+            if refused {
+                s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+            }
+            for allowed in [
+                &[][..],
+                &["claude-opus-5-5"][..],
+                &["opus"][..],
+                &["opus-latest", "opus"][..],
+                &["llama", "gemini-image"][..],
+                &["nope"][..],
+            ] {
+                let c = (!allowed.is_empty()).then(|| caller(allowed));
+                let ours: Vec<_> = models_list(&s, c.as_ref())
+                    .data
+                    .into_iter()
+                    .map(|m| (m.id, m.aliases, m.image_generation, m.health.available))
+                    .collect();
+                let theirs: Vec<_> = crate::capabilities::capabilities(&s, c.as_ref())
+                    .models
+                    .into_iter()
+                    .map(|m| (m.id, m.aliases, m.image_generation, m.available))
+                    .collect();
+                assert_eq!(ours, theirs, "refused={refused} {allowed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn has_subscription_tier_follows_the_plan() {
+        let s = state(CFG);
+        let cfg = s.config.current();
+        assert!(route_test_summary(&s, &cfg, "claude-opus-5-5").has_subscription_tier());
+        assert!(route_test_summary(&s, &cfg, "claude-haiku-5").has_subscription_tier());
+        assert!(!route_test_summary(&s, &cfg, "llama-4").has_subscription_tier());
+        // No plan (unknown model): no subscription tier.
+        assert!(!route_test_summary(&s, &cfg, "nope").has_subscription_tier());
+    }
 }

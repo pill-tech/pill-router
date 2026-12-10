@@ -288,6 +288,20 @@ async fn models_listing_route_test_and_per_key_allowlist_and_spend() {
         private: false,
     };
     let app = h.app.clone().layer(axum::Extension(caller));
+    // The listing follows the allowlist and names no target.
+    let (s, hdrs, body) = send(
+        app.clone(),
+        Request::get("/v1/models").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(hdrs["cache-control"], "no-store");
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["data"].as_array().unwrap().len(), 1);
+    assert_eq!(v["data"][0]["id"], "claude-opus-5-5");
+    assert_eq!(v["data"][0]["aliases"], json!([]));
+    assert!(v["data"][0]["health"].get("selected").is_none());
+    assert!(!String::from_utf8_lossy(&body).contains("api:p"));
     let mk = |model: &str| {
         Request::post("/v1/messages")
             .header("content-type", "application/json")
