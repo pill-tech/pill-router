@@ -2938,7 +2938,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 client,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overloaded_error",
-                &e.to_string(),
+                &e.client_message(&ctx.model),
             );
         }
     };

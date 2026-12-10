@@ -764,7 +764,9 @@ pub async fn handle_images(
         Err(RouteError::UnknownModel(m)) => {
             return err(StatusCode::NOT_FOUND, &format!("unknown model `{m}`"));
         }
-        Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+        Err(e @ RouteError::NoCapacity { .. }) => {
+            return err(StatusCode::SERVICE_UNAVAILABLE, &e.client_message(&model));
+        }
     };
     if let Some(msg) = state.plan_subscription_refusal(&plan) {
         return json_response(

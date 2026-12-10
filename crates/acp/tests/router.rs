@@ -1666,3 +1666,87 @@ async fn antigravity_authenticates_with_oauth_personal_when_offered() {
     let log = std::fs::read_to_string(cc_home.join("mock-methods.log")).unwrap();
     assert!(!log.contains("authenticate"));
 }
+
+/// Canonical route names an alias-only caller must never see.
+const CANON_SUB: &str = "canonical-acp-sentinel";
+const CANON_API: &str = "canonical-api-only-sentinel";
+
+/// `public-acp-alias` resolves to a route whose only account is disabled
+/// (`RouteError::NoCapacity`); `public-api-alias` to an API-only route (no
+/// subscription candidates for ACP).
+fn alias_no_capacity_env() -> common::Env {
+    let cfg = pill_router_core::RouterConfig::parse(&format!(
+        r#"
+        [[accounts]]
+        id = "a1"
+        provider = "claude_code"
+        enabled = false
+
+        [[api_providers]]
+        id = "api-x"
+        dialect = "openai_chat"
+        base_url = "http://127.0.0.1:9/v1"
+
+        [[models]]
+        model = "{CANON_SUB}"
+        aliases = ["public-acp-alias"]
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code", accounts = ["a1"] }}
+
+        [[models]]
+        model = "{CANON_API}"
+        aliases = ["public-api-alias"]
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["api-x"] }}
+        "#
+    ))
+    .unwrap();
+    common::env_with(cfg)
+}
+
+#[tokio::test]
+async fn session_new_no_capacity_echoes_the_alias_never_the_canonical_name() {
+    let e = alias_no_capacity_env();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let narrow = caller("k-alias", &["public-acp-alias", "public-api-alias"]);
+    for alias in ["public-acp-alias", "public-api-alias"] {
+        let err = call_as(
+            &e,
+            &narrow,
+            &tx,
+            "session/new",
+            json!({"cwd": "/tmp", "mcpServers": [], "model": alias}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, codes::NO_CAPACITY, "{alias}: {}", err.message);
+        assert_eq!(
+            err.message,
+            format!("no subscription capacity for `{alias}`")
+        );
+        let full = serde_json::to_string(&err).unwrap();
+        for canon in [CANON_SUB, CANON_API] {
+            assert!(!full.contains(canon), "{alias} leaked `{canon}`: {full}");
+        }
+    }
+
+    // Asked by its canonical name, the wording is unchanged.
+    let open = caller("k-open", &[]);
+    for canon in [CANON_SUB, CANON_API] {
+        let err = call_as(
+            &e,
+            &open,
+            &tx,
+            "session/new",
+            json!({"cwd": "/tmp", "mcpServers": [], "model": canon}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, codes::NO_CAPACITY);
+        assert_eq!(
+            err.message,
+            format!("no subscription capacity for `{canon}`")
+        );
+    }
+    assert!(e.router.sessions().is_empty());
+}

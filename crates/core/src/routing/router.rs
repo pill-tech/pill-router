@@ -150,6 +150,20 @@ pub enum RouteError {
     },
 }
 
+impl RouteError {
+    /// The message for a data-plane caller. It names only the model the
+    /// caller asked for (which may be an alias), never the resolved route
+    /// name; `Display` keeps the resolved name for operator diagnostics.
+    pub fn client_message(&self, requested_model: &str) -> String {
+        match self {
+            RouteError::UnknownModel(m) => format!("unknown model `{m}`"),
+            RouteError::NoCapacity { .. } => format!(
+                "no capacity for `{requested_model}`: every tier is exhausted or ineligible"
+            ),
+        }
+    }
+}
+
 /// Decrements the active-session counter when dropped.
 pub struct SessionGuard {
     key: String,
@@ -1122,6 +1136,29 @@ mod tests {
             r.plan(&cfg(), "claude-opus-5-5", None),
             Err(RouteError::NoCapacity { .. })
         ));
+    }
+
+    #[test]
+    fn client_message_names_only_the_requested_model() {
+        let e = RouteError::NoCapacity {
+            model: "canonical-secret".into(),
+            skipped: vec![("acct:a".into(), "DISABLED".into())],
+        };
+        let client = e.client_message("public-alias");
+        assert_eq!(
+            client,
+            "no capacity for `public-alias`: every tier is exhausted or ineligible"
+        );
+        assert!(!client.contains("canonical-secret"), "{client}");
+        // Operator diagnostics keep the resolved route name.
+        let operator = e.to_string();
+        assert!(operator.contains("canonical-secret"), "{operator}");
+        // Asked by its canonical name, the wording is unchanged.
+        assert_eq!(e.client_message("canonical-secret"), operator);
+
+        let e = RouteError::UnknownModel("nope".into());
+        assert_eq!(e.client_message("ignored"), "unknown model `nope`");
+        assert_eq!(e.client_message("ignored"), e.to_string());
     }
 
     const M: &str = "claude-opus-5-5";

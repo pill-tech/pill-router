@@ -903,7 +903,7 @@ impl AcpRouter {
             .plan(&cfg, &model, opts.session_key.as_ref())
             .map_err(|e| match e {
                 RouteError::UnknownModel(m) => AcpError::UnknownModel(m),
-                RouteError::NoCapacity { model, .. } => AcpError::NoCapacity(model),
+                RouteError::NoCapacity { .. } => AcpError::NoCapacity(model.clone()),
             })?;
         let mut candidates = VecDeque::new();
         for tier in &plan.tiers {
@@ -920,7 +920,7 @@ impl AcpRouter {
             }
         }
         if candidates.is_empty() {
-            return Err(AcpError::NoCapacity(plan.model));
+            return Err(AcpError::NoCapacity(model));
         }
         self.open_session(plan.model.clone(), opts, candidates, false)
             .await
