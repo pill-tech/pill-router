@@ -195,9 +195,10 @@ event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason
     assert_eq!(status, 200);
     let upb = rec.last_body();
     assert_eq!(upb["system"], "sys");
-    assert_eq!(upb["thinking"]["type"], "enabled");
-    assert_eq!(upb["thinking"]["budget_tokens"], 16000);
-    // No client cap: the model default leaves room above the thinking budget.
+    // Claude 5.5 takes adaptive thinking with an effort, never a budget.
+    assert_eq!(upb["thinking"], json!({"type": "adaptive"}), "{upb}");
+    assert_eq!(upb["output_config"], json!({"effort": "high"}), "{upb}");
+    // No client cap: the model default.
     assert_eq!(upb["max_tokens"], 32000);
     let fr = frames(&out);
     let reasoning: String = fr
@@ -436,91 +437,222 @@ async fn responses_client_to_anthropic_upstream_non_stream() {
     assert_eq!(v["usage"]["input_tokens"], 57);
 }
 
-/// Upstream `(max_tokens, thinking.budget_tokens)` for a Responses request
-/// translated to an Anthropic upstream serving `model`.
-async fn responses_to_anthropic_limits(model: &str, extra: Value) -> (Value, Value) {
+/// How a mock Anthropic upstream answers.
+#[derive(Clone, Copy, PartialEq)]
+enum Reply {
+    Sse,
+    /// A gateway that ignores `stream: true` and answers JSON.
+    Json,
+}
+
+/// The upstream body of a request to `path` translated to an Anthropic
+/// upstream serving `model`, after checking the client got a 200 in its own
+/// mode: SSE when it streamed, assembled JSON otherwise.
+async fn to_anthropic(path: &str, model: &str, extra: Value, reply: Reply) -> Value {
     let streaming = extra.get("stream") == Some(&json!(true));
     let rec = Recorder::default();
-    let reply = json!({"id": "msg_1", "type": "message", "content": [{"type": "text", "text": "ok"}],
+    let json_reply = json!({"id": "msg_1", "type": "message", "content": [{"type": "text", "text": "ok"}],
         "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}});
-    let base = spawn(mock("/v1/messages", rec.clone(), move || {
-        if streaming {
-            sse(anthropic_text_sse("ok"))
-        } else {
-            json_resp(200, reply.clone())
-        }
+    let base = spawn(mock("/v1/messages", rec.clone(), move || match reply {
+        Reply::Sse => sse(anthropic_text_sse("ok")),
+        Reply::Json => json_resp(200, json_reply.clone()),
     }))
     .await;
     let h = Harness::new(&route("an", "anthropic_messages", &base, model));
-    let mut body = json!({"model": model, "input": "hi"});
+    let mut body = if path == "/v1/responses" {
+        json!({"model": model, "input": "hi"})
+    } else {
+        json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})
+    };
     for (k, v) in extra.as_object().unwrap() {
         body[k] = v.clone();
     }
-    let (status, _, _) = h.post("/v1/responses", body).await;
-    assert_eq!(status, 200);
+    let (status, hdrs, out) = h.post(path, body).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(status, 200, "{text}");
+    let ctype = hdrs
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    if streaming {
+        assert!(ctype.starts_with("text/event-stream"), "{ctype}");
+    } else {
+        assert!(ctype.starts_with("application/json"), "{ctype}: {text}");
+        let v: Value = serde_json::from_slice(&out).expect("assembled JSON");
+        let answer = if path == "/v1/responses" {
+            v["output"][0]["content"][0]["text"].clone()
+        } else {
+            v["choices"][0]["message"]["content"].clone()
+        };
+        assert_eq!(answer, "ok", "{v}");
+    }
     let upb = rec.last_body();
-    assert_eq!(upb["stream"], json!(streaming), "{upb}");
+    // Translated Anthropic requests always stream upstream.
+    assert_eq!(upb["stream"], json!(true), "{upb}");
+    upb
+}
+
+/// `(max_tokens, thinking, output_config)` of a Responses request translated
+/// to an Anthropic upstream serving `model`.
+async fn responses_to_anthropic(model: &str, extra: Value) -> (Value, Value, Value) {
+    let upb = to_anthropic("/v1/responses", model, extra, Reply::Sse).await;
     (
         upb["max_tokens"].clone(),
-        upb["thinking"]["budget_tokens"].clone(),
+        upb.get("thinking").cloned().unwrap_or(Value::Null),
+        upb.get("output_config").cloned().unwrap_or(Value::Null),
     )
+}
+
+fn enabled(budget: u64) -> Value {
+    json!({"type": "enabled", "budget_tokens": budget})
+}
+
+fn adaptive_effort(effort: &str) -> (Value, Value) {
+    (json!({"type": "adaptive"}), json!({ "effort": effort }))
 }
 
 #[tokio::test]
 async fn responses_client_without_max_output_tokens_gets_model_default() {
-    // Streaming: the default follows the model and grows to fit the budget.
-    let stream = |effort: Option<&str>| match effort {
-        Some(e) => json!({"stream": true, "reasoning": {"effort": e}}),
-        None => json!({"stream": true}),
-    };
-    let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", stream(None)).await;
-    assert_eq!((m, b), (json!(32000), Value::Null));
-
-    let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", stream(Some("high"))).await;
-    assert_eq!((m, b), (json!(32000), json!(16000)));
-
-    let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", stream(Some("xhigh"))).await;
-    assert_eq!((m, b), (json!(40192), json!(32000)));
-
-    // Opus 4.1 tops out at 32K output: the budget is lowered to fit below it.
-    let (m, b) = responses_to_anthropic_limits("claude-opus-4-1", stream(Some("xhigh"))).await;
-    assert_eq!((m, b), (json!(32000), json!(30976)));
-
-    // Not streaming (explicitly or by omission): the default stays under
-    // Anthropic's non-streaming ceiling.
-    for flag in [json!({"stream": false}), json!({})] {
+    // Streaming or not, the request streams upstream, so the default follows
+    // the model (no non-streaming ceiling).
+    for flag in [json!({"stream": true}), json!({"stream": false}), json!({})] {
         let with = |effort: &str| {
             let mut v = flag.clone();
-            v["reasoning"] = json!({"effort": effort});
+            v["reasoning"] = json!({ "effort": effort });
             v
         };
-        let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", flag.clone()).await;
-        assert_eq!((m, b), (json!(20480), Value::Null), "{flag}");
+        let got = responses_to_anthropic("claude-opus-5-5", flag.clone()).await;
+        assert_eq!(got, (json!(32000), Value::Null, Value::Null), "{flag}");
 
-        let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", with("high")).await;
-        assert_eq!((m, b), (json!(20480), json!(16000)), "{flag}");
+        // Claude 5.5: adaptive thinking with an effort.
+        let (m, t, oc) = responses_to_anthropic("claude-opus-5-5", with("high")).await;
+        assert_eq!(
+            (m, (t, oc)),
+            (json!(32000), adaptive_effort("high")),
+            "{flag}"
+        );
+        let (m, t, oc) = responses_to_anthropic("claude-opus-5-5", with("xhigh")).await;
+        assert_eq!(
+            (m, (t, oc)),
+            (json!(40192), adaptive_effort("xhigh")),
+            "{flag}"
+        );
+        let (m, t, oc) = responses_to_anthropic("claude-opus-5-5", with("minimal")).await;
+        assert_eq!(
+            (m, (t, oc)),
+            (json!(32000), adaptive_effort("low")),
+            "{flag}"
+        );
 
-        let (m, b) = responses_to_anthropic_limits("claude-opus-5-5", with("xhigh")).await;
-        assert_eq!((m, b), (json!(20480), json!(19456)), "{flag}");
+        // Claude 4.5: a thinking budget, with room above it.
+        let got = responses_to_anthropic("claude-sonnet-4-5", with("high")).await;
+        assert_eq!(got, (json!(32000), enabled(16000), Value::Null), "{flag}");
+        let got = responses_to_anthropic("claude-sonnet-4-5", with("xhigh")).await;
+        assert_eq!(got, (json!(40192), enabled(32000), Value::Null), "{flag}");
 
-        let (m, b) = responses_to_anthropic_limits("claude-opus-4-1", with("xhigh")).await;
-        assert_eq!((m, b), (json!(20480), json!(19456)), "{flag}");
+        // Opus 4.1 tops out at 32K output: the budget is lowered to fit.
+        let got = responses_to_anthropic("claude-opus-4-1", with("xhigh")).await;
+        assert_eq!(got, (json!(32000), enabled(30976), Value::Null), "{flag}");
+    }
+}
+
+#[tokio::test]
+async fn chat_client_reasoning_reaches_each_claude_generation_in_its_shape() {
+    for flag in [json!({"stream": true}), json!({"stream": false}), json!({})] {
+        let mut req = flag.clone();
+        req["reasoning_effort"] = json!("high");
+        let upb = to_anthropic(
+            "/v1/chat/completions",
+            "claude-opus-5-5",
+            req.clone(),
+            Reply::Sse,
+        )
+        .await;
+        assert_eq!(upb["thinking"], json!({"type": "adaptive"}), "{upb}");
+        assert_eq!(upb["output_config"], json!({"effort": "high"}), "{upb}");
+        assert!(upb.pointer("/thinking/budget_tokens").is_none(), "{upb}");
+        assert_eq!(upb["max_tokens"], 32000);
+
+        let upb = to_anthropic(
+            "/v1/chat/completions",
+            "claude-sonnet-4-5",
+            req.clone(),
+            Reply::Sse,
+        )
+        .await;
+        assert_eq!(upb["thinking"], enabled(16000), "{upb}");
+        assert!(upb.get("output_config").is_none(), "{upb}");
+        assert_eq!(upb["max_tokens"], 32000);
+
+        // `none` turns thinking off where leaving it out does ...
+        req["reasoning_effort"] = json!("none");
+        for model in ["claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-5"] {
+            let upb = to_anthropic("/v1/chat/completions", model, req.clone(), Reply::Sse).await;
+            assert!(upb.get("thinking").is_none(), "{model}: {upb}");
+            assert!(upb.get("output_config").is_none(), "{model}: {upb}");
+        }
+        // ... and down to the lowest effort on models that think by default.
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-mythos-preview",
+            "claude-fable",
+        ] {
+            let upb = to_anthropic("/v1/chat/completions", model, req.clone(), Reply::Sse).await;
+            assert!(upb.get("thinking").is_none(), "{model}: {upb}");
+            assert_eq!(
+                upb["output_config"],
+                json!({"effort": "low"}),
+                "{model}: {upb}"
+            );
+            assert_eq!(upb["max_tokens"], 32000, "{model}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_that_answers_json_to_a_stream_request_still_serves_every_client() {
+    for path in ["/v1/chat/completions", "/v1/responses"] {
+        for flag in [json!({"stream": true}), json!({"stream": false}), json!({})] {
+            let upb = to_anthropic(path, "glm-5", flag.clone(), Reply::Json).await;
+            assert_eq!(upb["max_tokens"], 8192, "{path} {flag}");
+        }
     }
 }
 
 #[tokio::test]
 async fn responses_client_max_output_tokens_is_kept_verbatim() {
-    let (m, b) = responses_to_anthropic_limits(
-        "claude-opus-5-5",
-        json!({"max_output_tokens": 50000, "reasoning": {"effort": "high"}}),
-    )
-    .await;
-    assert_eq!((m, b), (json!(50000), json!(16000)));
+    for flag in [json!({"stream": true}), json!({})] {
+        let with = |extra: Value| {
+            let mut v = flag.clone();
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v
+        };
+        let got = responses_to_anthropic(
+            "claude-opus-5-5",
+            with(json!({"max_output_tokens": 50000, "reasoning": {"effort": "high"}})),
+        )
+        .await;
+        let (t, oc) = adaptive_effort("high");
+        assert_eq!(got, (json!(50000), t, oc), "{flag}");
 
-    let (m, b) =
-        responses_to_anthropic_limits("claude-opus-5-5", json!({"max_output_tokens": 100000}))
-            .await;
-    assert_eq!((m, b), (json!(100000), Value::Null));
+        let got = responses_to_anthropic(
+            "claude-sonnet-4-5",
+            with(json!({"max_output_tokens": 50000, "reasoning": {"effort": "high"}})),
+        )
+        .await;
+        assert_eq!(got, (json!(50000), enabled(16000), Value::Null), "{flag}");
+
+        let got = responses_to_anthropic(
+            "claude-opus-5-5",
+            with(json!({"max_output_tokens": 100000})),
+        )
+        .await;
+        assert_eq!(got, (json!(100000), Value::Null, Value::Null), "{flag}");
+    }
 }
 
 #[tokio::test]
@@ -551,6 +683,7 @@ async fn cross_family_tool_loop_survives_thinking_signature_stripping() {
     assert_eq!(status, 200);
     let upb = rec.last_body();
     assert!(upb.get("thinking").is_none(), "{upb}");
+    assert!(upb.get("output_config").is_none(), "{upb}");
     assert_eq!(upb["messages"][1]["content"][0]["type"], "tool_use");
 
     // Gemini target: a Claude-produced tool call has no Gemini signature, so

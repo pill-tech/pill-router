@@ -27,8 +27,8 @@ use std::time::Instant;
 
 use crate::backend::{CanonicalStream, ExecContext, ExecError};
 use crate::canonical::{
-    CanonicalRequest, ErrorKind, StreamEvent, Usage, classify_credit_body, extract_error_message,
-    is_explicit_credit_error,
+    CanonicalRequest, ErrorKind, StreamEvent, Usage, classify_credit_body,
+    credit_affordable_tokens, extract_error_message, is_explicit_credit_error,
 };
 use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, gemini};
@@ -1206,6 +1206,13 @@ fn apply_transforms(body: &mut Value, p: &ApiProviderConfig) {
         if let Some(gc) = o.get_mut("generationConfig").and_then(Value::as_object_mut) {
             gc.remove("thinkingConfig");
         }
+        // Anthropic's effort; sibling keys such as `format` stay.
+        if let Some(oc) = o.get_mut("output_config").and_then(Value::as_object_mut) {
+            oc.remove("effort");
+            if oc.is_empty() {
+                o.remove("output_config");
+            }
+        }
     }
     if let Some(tier) = &t.enforce_service_tier {
         if p.dialect != ApiDialect::GeminiNative {
@@ -1220,6 +1227,85 @@ fn apply_transforms(body: &mut Value, p: &ApiProviderConfig) {
             dialect::openai_chat::split_oversized_tool_calls(body, max);
         }
     }
+}
+
+/// Apply `p`'s transforms to a built API body. `defaulted`: the router chose
+/// its `max_tokens` (see [`Engine::upstream_body`]). Returns whether it still
+/// did afterwards: a dropped `max_tokens` is the upstream's own default. When
+/// the transforms removed Anthropic thinking from such a body, `max_tokens`
+/// goes back to the model default without thinking room.
+fn prepare_api_body(
+    body: &mut Value,
+    p: &ApiProviderConfig,
+    upstream_model: &str,
+    defaulted: bool,
+) -> bool {
+    let had_thinking = body.get("thinking").is_some();
+    apply_transforms(body, p);
+    let defaulted = defaulted && body.get("max_tokens").is_some_and(Value::is_u64);
+    if defaulted
+        && p.dialect == ApiDialect::AnthropicMessages
+        && had_thinking
+        && body.get("thinking").is_none()
+    {
+        body["max_tokens"] = json!(dialect::anthropic::default_max_tokens(upstream_model));
+    }
+    defaulted
+}
+
+/// `max_tokens` for the one retry after a credit-reservation 402 on a
+/// router-chosen cap with no usable affordable count.
+const DEFAULT_402_RETRY_MAX_TOKENS: u64 = 8_192;
+
+/// Smallest affordable `max_tokens` worth retrying at.
+const MIN_402_RETRY_MAX_TOKENS: u64 = 256;
+
+/// Below this retry cap, an `xhigh` / `max` effort could spend all of it on
+/// thinking and leave no answer, so the retry asks for `medium`.
+const RETRY_HIGH_EFFORT_MIN_TOKENS: u64 = 16_384;
+
+/// The body to resend once after a credit-reservation error on a body whose
+/// `max_tokens` the router chose, or `None` when no smaller cap is worth
+/// trying.
+///
+/// The new cap is the affordable token count the error names when it is
+/// below the current cap, else [`DEFAULT_402_RETRY_MAX_TOKENS`] when that is
+/// below it. A named count under [`MIN_402_RETRY_MAX_TOKENS`] is not retried.
+/// Under [`RETRY_HIGH_EFFORT_MIN_TOKENS`], an `xhigh` / `max` effort steps
+/// down to `medium`. A thinking budget that no longer fits is halved to the
+/// new cap (at least Anthropic's 1,024), or thinking dropped when even that
+/// does not fit. `body` is left as is, so the next key still gets the full
+/// default.
+fn credit_retry_body(body: &Value, error_text: &str) -> Option<Value> {
+    let current = body.get("max_tokens")?.as_u64()?;
+    let cap = match credit_affordable_tokens(error_text) {
+        Some(n) if n < MIN_402_RETRY_MAX_TOKENS => return None,
+        Some(n) if n < current => n,
+        _ if DEFAULT_402_RETRY_MAX_TOKENS < current => DEFAULT_402_RETRY_MAX_TOKENS,
+        _ => return None,
+    };
+    let mut retry = body.clone();
+    retry["max_tokens"] = json!(cap);
+    if cap < RETRY_HIGH_EFFORT_MIN_TOKENS {
+        if let Some(effort) = retry.pointer_mut("/output_config/effort") {
+            if matches!(effort.as_str(), Some("xhigh" | "max")) {
+                *effort = json!("medium");
+            }
+        }
+    }
+    if let Some(b) = retry
+        .pointer("/thinking/budget_tokens")
+        .and_then(Value::as_u64)
+    {
+        if b >= cap {
+            if cap >= 2_048 {
+                retry["thinking"]["budget_tokens"] = json!((cap / 2).max(1_024));
+            } else if let Some(o) = retry.as_object_mut() {
+                o.remove("thinking");
+            }
+        }
+    }
+    Some(retry)
 }
 
 fn api_url(
@@ -1744,6 +1830,14 @@ impl<'a> Engine<'a> {
 
     /// Build the upstream body for `dialect`: passthrough of the client body or a translation.
     /// `producer` is the family of the upstream model that will answer.
+    ///
+    /// Also returns whether the router chose the body's `max_tokens` (a
+    /// translation whose client set no cap); a client's own cap is never
+    /// changed.
+    ///
+    /// A translation to Anthropic always streams upstream: a non-streaming
+    /// client gets the reply assembled as JSON (see [`Self::mode_for`]), and
+    /// the idle timeout, not the first-progress one, bounds a long answer.
     async fn upstream_body(
         &mut self,
         dialect: ApiDialect,
@@ -1751,7 +1845,7 @@ impl<'a> Engine<'a> {
         producer: pill_router_core::ModelFamily,
         passthrough: bool,
         inline_images: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, bool), String> {
         self.strip_usage_chunk = false;
         if passthrough {
             let mut b = self.ctx.body.clone();
@@ -1769,10 +1863,10 @@ impl<'a> Engine<'a> {
             if dialect == ApiDialect::OpenaiChat && self.ctx.client_stream {
                 self.strip_usage_chunk = ensure_stream_usage(&mut b);
             }
-            return Ok(b);
+            return Ok((b, false));
         }
         let mut c = self.canonical()?;
-        c.stream = self.ctx.client_stream;
+        c.stream = self.ctx.client_stream || dialect == ApiDialect::AnthropicMessages;
         sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures);
         if inline_images || dialect == ApiDialect::GeminiNative {
             self.state
@@ -1781,7 +1875,9 @@ impl<'a> Engine<'a> {
                 .await
                 .map_err(|e| format!("image prefetch failed: {e}"))?;
         }
-        Ok(dialect::build_request(dialect, &c, upstream_model))
+        let body = dialect::build_request(dialect, &c, upstream_model);
+        let defaulted = c.max_tokens.is_none() && body.get("max_tokens").is_some_and(Value::is_u64);
+        Ok((body, defaulted))
     }
 
     /// Record an upstream rejection for `target` without locking it.
@@ -2430,7 +2526,7 @@ impl<'a> Engine<'a> {
             account: None,
         };
         let passthrough = p.dialect == self.client() && !p.transforms.inline_remote_images;
-        let mut body = match self
+        let (mut body, defaulted) = match self
             .upstream_body(
                 p.dialect,
                 &upstream_model,
@@ -2459,7 +2555,7 @@ impl<'a> Engine<'a> {
                 ));
             }
         };
-        apply_transforms(&mut body, p);
+        let defaulted = prepare_api_body(&mut body, p, &upstream_model, defaulted);
         let body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(p.timeout_secs);
         let keys = self.state.pool.keys(&p.id);
@@ -2474,26 +2570,69 @@ impl<'a> Engine<'a> {
         let mut credit = KeyCredit::default();
         for key in key_iter {
             let headers = auth_headers(p, key.as_deref(), self.ctx.anthropic_beta.as_deref());
-            let guard = self.state.pool.start(&p.id);
-            let sent_at = self.state.router.now();
-            let started = Instant::now();
-            let deadline = tokio::time::Instant::now() + timeouts.first_progress;
-            let sent = send(self.state, &url, &headers, body_bytes.clone(), deadline).await;
-            match self
-                .finish_http(
-                    &target,
-                    sent,
-                    sent_at,
-                    started,
-                    passthrough,
-                    &p.retry_statuses,
-                    Some(guard),
-                    &mut admission,
-                    timeouts,
+            let mut payload = body_bytes.clone();
+            // A router-chosen cap the key's credit cannot reserve gets one
+            // smaller try on the same key; the client's own cap never does.
+            let mut may_shrink = defaulted;
+            let (result, sent_at) = loop {
+                let guard = self.state.pool.start(&p.id);
+                let sent_at = self.state.router.now();
+                let started = Instant::now();
+                let deadline = tokio::time::Instant::now() + timeouts.first_progress;
+                let sent = send(
+                    self.state,
+                    &url,
+                    &headers,
+                    std::mem::take(&mut payload),
                     deadline,
                 )
-                .await
-            {
+                .await;
+                let result = self
+                    .finish_http(
+                        &target,
+                        sent,
+                        sent_at,
+                        started,
+                        passthrough,
+                        &p.retry_statuses,
+                        Some(guard),
+                        &mut admission,
+                        timeouts,
+                        deadline,
+                    )
+                    .await;
+                if let Err((ErrorKind::CreditReservation, status, _, text)) = &result {
+                    if std::mem::take(&mut may_shrink) {
+                        if let Some(retry) = credit_retry_body(&body, text) {
+                            tracing::info!(
+                                provider = %p.id,
+                                model = %target.upstream_model,
+                                from = body["max_tokens"].as_u64().unwrap_or_default(),
+                                to = retry["max_tokens"].as_u64().unwrap_or_default(),
+                                "credit cannot reserve the default max_tokens; retrying this key once with a smaller cap"
+                            );
+                            self.record_rejection(
+                                &target,
+                                ErrorKind::CreditReservation,
+                                *status,
+                                text,
+                            );
+                            // A warning only: no lock, no breaker.
+                            self.state.pool.record_credit_warning(
+                                &p.id,
+                                CreditWarningKind::LowCredit,
+                                &target.upstream_model,
+                                &extract_error_message(text),
+                                status.map(|s| s.as_u16()),
+                            );
+                            payload = retry.to_string().into_bytes();
+                            continue;
+                        }
+                    }
+                }
+                break (result, sent_at);
+            };
+            match result {
                 Ok(o) => return o,
                 Err((ErrorKind::Auth, status, _, text)) => {
                     // Try the next key of the same provider.
@@ -2654,7 +2793,7 @@ impl<'a> Engine<'a> {
             account: Some(acct),
         };
         let passthrough = ot.dialect == self.client();
-        let mut body = match self
+        let (mut body, _) = match self
             .upstream_body(
                 ot.dialect,
                 &self.plan.model.clone(),
@@ -3505,6 +3644,156 @@ mod tests {
         assert_eq!(empty_log_label(true, "upstream"), "empty completion");
         assert_eq!(empty_log_label(false, "harness"), "empty completion");
         assert_eq!(empty_log_label(true, "harness"), "empty completion");
+    }
+
+    fn provider(dialect: &str, transforms: Value) -> ApiProviderConfig {
+        serde_json::from_value(json!({
+            "id": "p", "dialect": dialect, "base_url": "http://upstream.invalid",
+            "transforms": transforms
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn stripping_thinking_fields_drops_the_effort_but_keeps_output_format() {
+        let p = provider("anthropic_messages", json!({"strip_thinking_fields": true}));
+        let mut body = json!({"thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high", "format": {"type": "json_schema"}}});
+        apply_transforms(&mut body, &p);
+        assert_eq!(
+            body,
+            json!({"output_config": {"format": {"type": "json_schema"}}})
+        );
+        let mut body =
+            json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}});
+        apply_transforms(&mut body, &p);
+        assert_eq!(body, json!({}));
+        // Without the transform, both stay.
+        let p = provider("anthropic_messages", json!({}));
+        let mut body = json!({"output_config": {"effort": "low"}});
+        apply_transforms(&mut body, &p);
+        assert_eq!(body, json!({"output_config": {"effort": "low"}}));
+    }
+
+    #[test]
+    fn a_defaulted_cap_loses_its_thinking_room_with_the_thinking() {
+        let strip = provider("anthropic_messages", json!({"strip_thinking_fields": true}));
+        let thinking = || {
+            json!({"max_tokens": 40_192, "thinking": {"type": "adaptive"},
+                   "output_config": {"effort": "xhigh"}})
+        };
+        let mut body = thinking();
+        assert!(prepare_api_body(&mut body, &strip, "claude-opus-5-5", true));
+        assert_eq!(body, json!({"max_tokens": 32_000}));
+        let mut body = json!({"max_tokens": 24_192,
+            "thinking": {"type": "enabled", "budget_tokens": 16_000}});
+        assert!(prepare_api_body(&mut body, &strip, "glm-5", true));
+        assert_eq!(body, json!({"max_tokens": 8_192}));
+        // A client's own cap is never changed.
+        let mut body = thinking();
+        assert!(!prepare_api_body(
+            &mut body,
+            &strip,
+            "claude-opus-5-5",
+            false
+        ));
+        assert_eq!(body, json!({"max_tokens": 40_192}));
+        // Thinking kept: so is the cap.
+        let keep = provider("anthropic_messages", json!({}));
+        let mut body = thinking();
+        assert!(prepare_api_body(&mut body, &keep, "claude-opus-5-5", true));
+        assert_eq!(body, thinking());
+        // A dropped `max_tokens` is no longer the router's.
+        let drop = provider("anthropic_messages", json!({"drop_fields": ["max_tokens"]}));
+        let mut body = thinking();
+        assert!(!prepare_api_body(&mut body, &drop, "claude-opus-5-5", true));
+        assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn a_credit_retry_shrinks_only_to_an_affordable_or_safe_cap() {
+        const OPENROUTER: &str = r#"{"error":{"code":402,"message":"This request requires more credits, or fewer max_tokens. You requested up to 40192 tokens, but can only afford 12000."}}"#;
+        const USDC: &str = "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 1151431";
+        let afford = |n: u64| OPENROUTER.replace("afford 12000", &format!("afford {n}"));
+        let adaptive = json!({"max_tokens": 40_192, "thinking": {"type": "adaptive"},
+                              "output_config": {"effort": "xhigh", "format": {"type": "json_schema"}}});
+        let retry = credit_retry_body(&adaptive, OPENROUTER).unwrap();
+        assert_eq!(retry["max_tokens"], 12_000);
+        assert_eq!(retry["thinking"], adaptive["thinking"]);
+        // A small cap would all go on `xhigh` thinking: the retry asks for
+        // `medium`, keeping the client's other `output_config` keys.
+        assert_eq!(
+            retry["output_config"],
+            json!({"effort": "medium", "format": {"type": "json_schema"}})
+        );
+        assert_eq!(adaptive["max_tokens"], 40_192, "the original is untouched");
+        assert_eq!(adaptive["output_config"]["effort"], "xhigh");
+        let retry = credit_retry_body(&adaptive, USDC).unwrap();
+        assert_eq!(retry["max_tokens"], 8_192);
+        assert_eq!(retry["output_config"]["effort"], "medium");
+        let max = json!({"max_tokens": 40_192, "output_config": {"effort": "max"}});
+        let retry = credit_retry_body(&max, USDC).unwrap();
+        assert_eq!(retry["output_config"]["effort"], "medium");
+        // Room enough, or a lower effort already: the effort stays.
+        let big = json!({"max_tokens": 64_000, "output_config": {"effort": "xhigh"}});
+        let retry = credit_retry_body(&big, &afford(16_384)).unwrap();
+        assert_eq!(
+            (&retry["max_tokens"], &retry["output_config"]["effort"]),
+            (&json!(16_384), &json!("xhigh"))
+        );
+        let high = json!({"max_tokens": 32_000, "output_config": {"effort": "high"}});
+        let retry = credit_retry_body(&high, USDC).unwrap();
+        assert_eq!(retry["output_config"]["effort"], "high");
+
+        // A budget that no longer fits is halved to the new cap.
+        let budget = json!({"max_tokens": 40_192,
+                            "thinking": {"type": "enabled", "budget_tokens": 32_000}});
+        let retry = credit_retry_body(&budget, USDC).unwrap();
+        assert_eq!(
+            (&retry["max_tokens"], &retry["thinking"]["budget_tokens"]),
+            (&json!(8_192), &json!(4_096))
+        );
+        let retry = credit_retry_body(&budget, OPENROUTER).unwrap();
+        assert_eq!(
+            (&retry["max_tokens"], &retry["thinking"]["budget_tokens"]),
+            (&json!(12_000), &json!(6_000))
+        );
+        let retry = credit_retry_body(&budget, &afford(2_048)).unwrap();
+        assert_eq!(
+            (&retry["max_tokens"], &retry["thinking"]["budget_tokens"]),
+            (&json!(2_048), &json!(1_024))
+        );
+        let retry = credit_retry_body(&budget, &afford(1_500)).unwrap();
+        assert_eq!(retry["max_tokens"], 1_500);
+        assert!(retry.get("thinking").is_none(), "no valid budget fits");
+        // A budget that still fits is kept.
+        let low = json!({"max_tokens": 32_000,
+                         "thinking": {"type": "enabled", "budget_tokens": 2_048}});
+        let retry = credit_retry_body(&low, USDC).unwrap();
+        assert_eq!(retry["thinking"]["budget_tokens"], 2_048);
+
+        // A named count too small to answer in: no retry at all.
+        for n in [1, 100, 255] {
+            assert!(credit_retry_body(&adaptive, &afford(n)).is_none(), "{n}");
+        }
+        assert_eq!(
+            credit_retry_body(&adaptive, &afford(256)).unwrap()["max_tokens"],
+            256
+        );
+        // A named count not below the cap: the safe cap.
+        assert_eq!(
+            credit_retry_body(&adaptive, &afford(50_000)).unwrap()["max_tokens"],
+            8_192
+        );
+        // Nothing smaller worth trying.
+        let at_default = json!({"max_tokens": 8_192});
+        assert!(credit_retry_body(&at_default, USDC).is_none());
+        assert!(credit_retry_body(&json!({"max_tokens": 4_096}), USDC).is_none());
+        assert!(credit_retry_body(&json!({}), USDC).is_none());
+        assert_eq!(
+            credit_retry_body(&json!({"max_tokens": 8_193}), USDC).unwrap()["max_tokens"],
+            8_192
+        );
     }
 
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {

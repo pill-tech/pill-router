@@ -402,22 +402,41 @@ pub(crate) fn budget_to_effort(budget: u64) -> &'static str {
     }
 }
 
+/// Whether an effort turns thinking off (`"none"`, any case or padding).
+pub(crate) fn effort_is_none(effort: &str) -> bool {
+    effort.trim().eq_ignore_ascii_case("none")
+}
+
+/// Whether a neutral thinking config only asks for adaptive thinking, with
+/// no effort or budget of its own.
+fn adaptive_only(t: &Value) -> bool {
+    t.get("adaptive").and_then(Value::as_bool) == Some(true)
+        && t.get("effort").is_none()
+        && t.get("budget_tokens").is_none()
+}
+
+/// OpenAI reasoning effort. `"none"` is passed on as is: OpenAI takes it as
+/// "no reasoning", which dropping the field would not mean.
 pub(crate) fn thinking_effort(t: &Value) -> Option<String> {
     if let Some(e) = t.get("effort").and_then(Value::as_str) {
         return Some(e.to_string());
     }
-    t.get("budget_tokens")
-        .and_then(Value::as_u64)
-        .map(|b| budget_to_effort(b).to_string())
+    if let Some(b) = t.get("budget_tokens").and_then(Value::as_u64) {
+        return Some(budget_to_effort(b).to_string());
+    }
+    adaptive_only(t).then(|| "medium".to_string())
 }
 
+/// Thinking token budget (Anthropic budget mode, Gemini). `effort: "none"`
+/// means no thinking.
 pub(crate) fn thinking_budget(t: &Value) -> Option<u64> {
     if let Some(b) = t.get("budget_tokens").and_then(Value::as_u64) {
         return Some(b);
     }
-    t.get("effort")
-        .and_then(Value::as_str)
-        .map(effort_to_budget)
+    if let Some(e) = t.get("effort").and_then(Value::as_str) {
+        return (!effort_is_none(e)).then(|| effort_to_budget(e));
+    }
+    adaptive_only(t).then_some(6_000)
 }
 
 /// Canonical tool_choice is Anthropic-shaped: `{type: auto|any|tool|none, name?}`.
@@ -470,6 +489,44 @@ pub(crate) fn parse_args(s: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_none_turns_budget_thinking_off_but_reaches_openai() {
+        for e in ["none", " NONE ", "None"] {
+            assert_eq!(thinking_budget(&json!({"effort": e})), None, "{e:?}");
+        }
+        // OpenAI reads `none` as "no reasoning": it is passed on.
+        assert_eq!(
+            thinking_effort(&json!({"effort": "none"})).as_deref(),
+            Some("none")
+        );
+        let req = CanonicalRequest {
+            thinking: Some(json!({"effort": "none"})),
+            ..Default::default()
+        };
+        let body = gemini::build_request(&req);
+        assert!(
+            body.pointer("/generationConfig/thinkingConfig").is_none(),
+            "{body}"
+        );
+        assert_eq!(thinking_budget(&json!({"effort": "high"})), Some(16_000));
+        assert_eq!(thinking_budget(&json!({"effort": "minimal"})), Some(512));
+        assert_eq!(thinking_budget(&json!({})), None);
+        assert_eq!(thinking_effort(&json!({})), None);
+    }
+
+    #[test]
+    fn adaptive_thinking_has_a_neutral_default_in_every_dialect() {
+        let bare = json!({"adaptive": true});
+        assert_eq!(thinking_budget(&bare), Some(6_000));
+        assert_eq!(thinking_effort(&bare).as_deref(), Some("medium"));
+        let low = json!({"adaptive": true, "effort": "low"});
+        assert_eq!(thinking_budget(&low), Some(2_048));
+        assert_eq!(thinking_effort(&low).as_deref(), Some("low"));
+        let off = json!({"adaptive": false});
+        assert_eq!(thinking_budget(&off), None);
+        assert_eq!(thinking_effort(&off), None);
+    }
 
     #[test]
     fn assembled_reduces_events() {

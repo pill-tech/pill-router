@@ -637,6 +637,30 @@ pub(crate) fn classify_credit_body(body: &str) -> ErrorKind {
     ErrorKind::CreditExhausted
 }
 
+/// Output tokens a credit-reservation error says the account can still
+/// afford: a positive `affordable_tokens` (top level or in `error`), else the
+/// number after "can only afford" (OpenRouter). Deterministic and regex-free.
+pub(crate) fn credit_affordable_tokens(body: &str) -> Option<u64> {
+    // Whole tokens only: `0.5` affords none.
+    let tokens = |n: f64| (n.is_finite() && n >= 1.0).then_some(n as u64);
+    if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+        if let Some(top) = v.as_object() {
+            for o in std::iter::once(top).chain(top.get("error").and_then(Value::as_object)) {
+                let found = o
+                    .get("affordable_tokens")
+                    .and_then(json_credit_number)
+                    .and_then(tokens);
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+    }
+    numbers_after(&body.to_lowercase(), "can only afford")
+        .into_iter()
+        .find_map(tokens)
+}
+
 /// `subreason` the ChatGPT backend sets when an account's plan does not
 /// include the requested model.
 pub const MODEL_NOT_IN_ACCESSIBLE_CATALOG: &str = "model_not_in_accessible_catalog";
@@ -925,6 +949,43 @@ mod tests {
             "",
             r#"{"error":{"code":"invalid_value","message":"Out of credits"}}"#
         ));
+    }
+
+    #[test]
+    fn affordable_tokens_are_read_from_json_or_the_openrouter_sentence() {
+        let cases: &[(&str, Option<u64>)] = &[
+            (
+                "This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 12000.",
+                Some(12_000),
+            ),
+            (
+                r#"{"error":{"code":402,"message":"This request requires more credits, or fewer max_tokens. You requested up to 32000 tokens, but can only afford 12,345. To increase, visit https://example.com/credits"}}"#,
+                Some(12_345),
+            ),
+            (
+                r#"{"affordable_tokens": 4096, "message": "nope"}"#,
+                Some(4_096),
+            ),
+            (r#"{"error": {"affordable_tokens": "2048"}}"#, Some(2_048)),
+            (r#"{"error": {"affordable_tokens": 1500.9}}"#, Some(1_500)),
+            // JSON wins over the sentence.
+            (
+                r#"{"affordable_tokens": 3000, "message": "can only afford 9000"}"#,
+                Some(3_000),
+            ),
+            // Nothing affordable, or nothing said.
+            ("but can only afford 0.", None),
+            ("but can only afford 0.5 tokens", None),
+            (r#"{"affordable_tokens": 0}"#, None),
+            (r#"{"affordable_tokens": -5}"#, None),
+            (USDC_RESERVATION_PAYLOAD, None),
+            ("Payment Required", None),
+            ("", None),
+            ("you can only afford_more 500", None),
+        ];
+        for (body, want) in cases {
+            assert_eq!(credit_affordable_tokens(body), *want, "{body}");
+        }
     }
 
     #[test]

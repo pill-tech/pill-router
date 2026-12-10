@@ -755,6 +755,7 @@ mod tests {
         let body =
             crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5");
         assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
         let turn = &body["messages"][1]["content"];
         assert_eq!(turn[0]["type"], "tool_use");
         assert!(!body.to_string().contains("g-sig"));
@@ -770,9 +771,18 @@ mod tests {
             .unwrap();
         let mut r = cross_family_tool_turn(Some(json!({"budget_tokens": 4096})));
         sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
+        // Claude 5.5 takes adaptive thinking with an effort ...
         let body =
             crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5");
-        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}), "{body}");
+        assert_eq!(body["output_config"]["effort"], "low", "{body}");
+        assert_eq!(body["messages"][1]["content"][0]["signature"], "c-sig");
+        // ... and Claude 4.5 a thinking budget.
+        let body =
+            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-sonnet-4-5");
+        assert_eq!(body["thinking"]["type"], "enabled", "{body}");
+        assert_eq!(body["thinking"]["budget_tokens"], 4096, "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
         assert_eq!(body["messages"][1]["content"][0]["signature"], "c-sig");
     }
 

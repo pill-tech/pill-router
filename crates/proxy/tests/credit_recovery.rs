@@ -33,6 +33,11 @@ enum Rule {
     Status(u16, Value),
     /// A 200 stream whose first event is this Anthropic error object.
     StreamError(Value),
+    /// OpenRouter-style 402 naming the tokens it affords, when `max_tokens`
+    /// is above the limit.
+    AffordAbove(u64, u64),
+    /// 402 reservation shortfall whatever the request asks for.
+    AlwaysShort,
 }
 
 /// An upstream answering per upstream model, recording `(model, key)` hits.
@@ -42,6 +47,8 @@ struct Upstream {
     /// Rules for one key of a model, ahead of the model's rule.
     key_rules: Arc<Mutex<HashMap<(String, String), Rule>>>,
     hits: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(key, body)` of every request.
+    sent: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl Upstream {
@@ -57,6 +64,26 @@ impl Upstream {
 
     fn hits(&self, model: &str) -> usize {
         self.hits.lock().iter().filter(|(m, _)| m == model).count()
+    }
+
+    /// `max_tokens` of each request `key` sent, in order.
+    fn caps(&self, key: &str) -> Vec<u64> {
+        self.sent
+            .lock()
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, b)| b["max_tokens"].as_u64().unwrap_or(0))
+            .collect()
+    }
+
+    /// The body of each request `key` sent, in order.
+    fn bodies(&self, key: &str) -> Vec<Value> {
+        self.sent
+            .lock()
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, b)| b.clone())
+            .collect()
     }
 
     fn keys(&self, model: &str) -> Vec<String> {
@@ -102,6 +129,7 @@ impl Upstream {
             .trim_start_matches("Bearer ")
             .to_string();
         self.hits.lock().push((model.clone(), key.clone()));
+        self.sent.lock().push((key.clone(), v.clone()));
         let keyed = self.key_rules.lock().get(&(model.clone(), key)).cloned();
         let rule = keyed
             .or_else(|| self.rules.lock().get(&model).cloned())
@@ -123,6 +151,16 @@ impl Upstream {
                 }
                 r
             }
+            Rule::AffordAbove(limit, afford) if max_tokens > limit => json_resp(
+                402,
+                json!({"error": {"code": 402, "message": format!(
+                    "This request requires more credits, or fewer max_tokens. You requested up to {max_tokens} tokens, but can only afford {afford}."
+                )}}),
+            ),
+            Rule::AlwaysShort => json_resp(
+                402,
+                json!({"error": {"type": "insufficient_credit", "message": USDC_RESERVATION}}),
+            ),
             Rule::Status(code, body) => json_resp(code, body),
             Rule::StreamError(error) => sse(format!(
                 "event: error\ndata: {}\n\n",
@@ -753,4 +791,179 @@ async fn image_credit_is_judged_per_request_not_from_shared_state() {
     assert_eq!((a.hits("pix"), b.hits("pix")), (2, 2), "both tried again");
     assert_eq!(header(&hdrs, "x-pill-router-error"), None);
     assert_eq!(header(&hdrs, "x-should-retry"), None);
+}
+
+/// `primary` (two keys) alone serves the Claude models, under their own ids.
+async fn claude_setup() -> (Harness, Upstream) {
+    let up = Upstream::default();
+    let base = up.spawn().await;
+    let mut toml = format!(
+        r#"
+        [[api_providers]]
+        id = "primary"
+        dialect = "anthropic_messages"
+        base_url = "{base}"
+        "#
+    );
+    for model in ["claude-opus-5-5", "claude-sonnet-4-5"] {
+        toml.push_str(&format!(
+            r#"
+        [[models]]
+        model = "{model}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["primary"] }}
+        "#
+        ));
+    }
+    let h = Harness::new(&toml);
+    h.add_key("primary", "primary-key-1");
+    h.add_key("primary", "primary-key-2");
+    (h, up)
+}
+
+/// A Chat request with no `max_tokens`: translated, so the router picks it.
+fn chat_no_cap(model: &str) -> Value {
+    json!({"model": model, "stream": true, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+const KEYS: [&str; 2] = ["primary-key-1", "primary-key-2"];
+
+#[tokio::test]
+async fn a_router_chosen_cap_retries_once_at_the_tokens_credit_affords() {
+    let (h, up) = claude_setup().await;
+    up.set("claude-opus-5-5", Rule::AffordAbove(12_000, 12_000));
+
+    let (st, _, body) = h
+        .post("/v1/chat/completions", chat_no_cap("claude-opus-5-5"))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("from claude-opus-5-5"));
+    // One key: the full default, then once at what credit affords.
+    let tried: Vec<Vec<u64>> = KEYS.iter().map(|k| up.caps(k)).collect();
+    assert!(
+        tried.contains(&vec![32_000, 12_000]) && tried.contains(&vec![]),
+        "{tried:?}"
+    );
+
+    // At `xhigh`, a small retry cap would go on thinking: it asks for `medium`.
+    let mut req = chat_no_cap("claude-opus-5-5");
+    req["reasoning_effort"] = json!("xhigh");
+    let (st, _, body) = h.post("/v1/chat/completions", req).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    // Requests in the order sent: the first two were the request above.
+    let efforts: Vec<(Value, Value)> = up.sent.lock()[2..]
+        .iter()
+        .map(|(_, b)| {
+            (
+                b["max_tokens"].clone(),
+                b["output_config"]["effort"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        efforts,
+        vec![
+            (json!(40_192), json!("xhigh")),
+            (json!(12_000), json!("medium"))
+        ]
+    );
+    // A warning only: no breaker, no lock.
+    assert_eq!(
+        h.state.pool.credit_warning("primary").map(|w| w.kind),
+        Some(CreditWarningKind::LowCredit)
+    );
+    assert_eq!(
+        h.state.pool.breaker_state("primary", "claude-opus-5-5"),
+        BreakerState::Closed
+    );
+    let now = h.router.now();
+    assert!(h.router.locks().get("api:primary", now).is_none());
+    assert!(
+        h.router
+            .locks()
+            .get("api:primary:claude-opus-5-5", now)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_shortfall_without_a_count_retries_at_8192_with_the_budget_below_it() {
+    let (h, up) = claude_setup().await;
+    up.set("claude-sonnet-4-5", Rule::ReserveAbove(10_000));
+    let mut req = chat_no_cap("claude-sonnet-4-5");
+    req["reasoning_effort"] = json!("xhigh");
+
+    let (st, _, body) = h.post("/v1/chat/completions", req).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let tried: Vec<Vec<Value>> = KEYS.iter().map(|k| up.bodies(k)).collect();
+    let used = tried.iter().find(|b| !b.is_empty()).unwrap();
+    assert_eq!(used.len(), 2, "{tried:?}");
+    let pair = |b: &Value| {
+        (
+            b["max_tokens"].clone(),
+            b["thinking"]["budget_tokens"].clone(),
+        )
+    };
+    assert_eq!(pair(&used[0]), (json!(40_192), json!(32_000)));
+    // The budget is halved to the new cap, leaving room for the answer.
+    assert_eq!(pair(&used[1]), (json!(8_192), json!(4_096)));
+    assert!(
+        tried.iter().any(Vec::is_empty),
+        "the other key was not needed"
+    );
+}
+
+#[tokio::test]
+async fn a_client_cap_is_never_shrunk() {
+    let (h, up) = claude_setup().await;
+    up.set("claude-opus-5-5", Rule::ReserveAbove(10_000));
+    let mut req = chat_no_cap("claude-opus-5-5");
+    req["max_tokens"] = json!(32_000);
+
+    let (st, hdrs, _) = h.post("/v1/chat/completions", req).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        header(&hdrs, "x-pill-router-error"),
+        Some("upstream_credit_reservation")
+    );
+    for k in KEYS {
+        assert_eq!(up.caps(k), vec![32_000], "{k}");
+    }
+}
+
+#[tokio::test]
+async fn the_next_key_gets_the_full_default_and_each_key_retries_once() {
+    // A short key, then a key with credit: the second still gets the full
+    // default, not the first key's retry cap.
+    let (h, up) = claude_setup().await;
+    up.set_for_key("claude-opus-5-5", "primary-key-1", Rule::AlwaysShort);
+    for _ in 0..2 {
+        let (st, _, body) = h
+            .post("/v1/chat/completions", chat_no_cap("claude-opus-5-5"))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    // Rotation puts the short key first on one of the two requests.
+    assert_eq!(up.caps("primary-key-1"), vec![32_000, 8_192]);
+    assert_eq!(up.caps("primary-key-2"), vec![32_000, 32_000]);
+
+    // Every key short: each is retried exactly once, then the request fails
+    // over (here, to nothing) with the shortfall named.
+    let (h, up) = claude_setup().await;
+    up.set("claude-opus-5-5", Rule::AlwaysShort);
+    let (st, hdrs, _) = h
+        .post("/v1/chat/completions", chat_no_cap("claude-opus-5-5"))
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        header(&hdrs, "x-pill-router-error"),
+        Some("upstream_credit_reservation")
+    );
+    for k in KEYS {
+        assert_eq!(up.caps(k), vec![32_000, 8_192], "{k}");
+    }
+    assert_eq!(
+        h.state.pool.breaker_state("primary", "claude-opus-5-5"),
+        BreakerState::Closed
+    );
 }
