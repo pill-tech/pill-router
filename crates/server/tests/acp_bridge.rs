@@ -311,6 +311,7 @@ async fn tool_call_images_reach_image_requests_once_and_never_chat() {
         session: None,
         sent_at: h.services.pool.now(),
         model: "claude-opus-5-5".into(),
+        requested_model: "claude-opus-5-5".into(),
     };
     let is_image = |e: &StreamEvent| matches!(e, StreamEvent::ImageOutput { .. });
     let text = |evs: &[StreamEvent]| {
@@ -351,4 +352,215 @@ async fn tool_call_images_reach_image_requests_once_and_never_chat() {
         matches!(images.last(), Some(StreamEvent::Stop { reason }) if reason == "end_turn"),
         "{images:?}"
     );
+}
+
+/// Canonical route names an alias-only key must never see.
+const CANON_CHAT: &str = "canonical-bridge-secret";
+const CANON_IMAGE: &str = "canonical-image-secret";
+const ALIAS_CHAT: &str = "public-alias";
+const ALIAS_IMAGE: &str = "public-image-alias";
+
+/// The ACP harness behind alias-only routes, with data-plane keys required.
+/// Returns the bearer header of a key allowed only the two aliases.
+async fn alias_bridge() -> (Harness, String) {
+    use pill_router_core::config::ApiAuthMode;
+    use pill_router_core::storage::NewApiKey;
+    let h = acp_harness().await;
+    h.services
+        .config
+        .update(|c| {
+            c.auth.api = ApiAuthMode::ApiKeys;
+            let m = c
+                .models
+                .iter_mut()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap();
+            m.model = CANON_CHAT.into();
+            m.aliases = vec![ALIAS_CHAT.into()];
+            let mut img = m.clone();
+            img.model = CANON_IMAGE.into();
+            img.aliases = vec![ALIAS_IMAGE.into()];
+            img.image_generation = true;
+            c.models.push(img);
+            Ok(())
+        })
+        .unwrap();
+    let (_, key) = h
+        .services
+        .db
+        .create_api_key(&NewApiKey {
+            name: "alias-only".into(),
+            allowed_models: vec![ALIAS_CHAT.into(), ALIAS_IMAGE.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let bearer = format!("Bearer {}", key.expose());
+    (h, bearer)
+}
+
+fn assert_no_internal_names(what: &str, text: &str) {
+    for name in [CANON_CHAT, CANON_IMAGE, "cc-1", "acct:"] {
+        assert!(!text.contains(name), "{what} leaked `{name}`: {text}");
+    }
+    assert_no_secrets(text);
+}
+
+/// `(path, body)` of a chat, responses, messages and images request for `alias`.
+fn alias_requests(prompt: &str) -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        (
+            "/v1/chat/completions",
+            json!({"model": ALIAS_CHAT, "messages": [{"role": "user", "content": prompt}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": ALIAS_CHAT, "input": prompt}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": ALIAS_CHAT, "max_tokens": 64,
+                   "messages": [{"role": "user", "content": prompt}]}),
+        ),
+        (
+            "/v1/images/generations",
+            json!({"model": ALIAS_IMAGE, "prompt": prompt}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn alias_only_key_bridge_success_echoes_the_alias() {
+    let (h, bearer) = alias_bridge().await;
+    for (path, body) in alias_requests("hello alias __echo_model__") {
+        if path == "/v1/images/generations" {
+            continue;
+        }
+        let r = tokio::time::timeout(
+            Duration::from_secs(30),
+            send(
+                &h.app,
+                json_req("POST", path, body, &[("authorization", &bearer)]),
+            ),
+        )
+        .await
+        .expect("bridge request must not hang");
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+        assert_eq!(r.body["model"], ALIAS_CHAT, "{path}: {}", r.text);
+        // The harness itself still runs the canonical model.
+        assert!(
+            r.text.contains(&format!("model={CANON_CHAT}")),
+            "{path}: {}",
+            r.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn alias_only_key_bridge_failures_never_name_the_canonical_model_or_account() {
+    for (path, body) in alias_requests("hi") {
+        // A fresh router per endpoint: no lock left by an earlier failure.
+        let (h, bearer) = alias_bridge().await;
+        // Every harness rejects the configured harness model.
+        h.services
+            .config
+            .update(|c| {
+                for m in &mut c.models {
+                    for t in &mut m.tiers {
+                        if let pill_router_core::routing::TierTarget::SubscriptionPool {
+                            harness_model,
+                            ..
+                        } = &mut t.target
+                        {
+                            *harness_model = Some("bad-harness-secret".into());
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let alias = body["model"].as_str().unwrap().to_string();
+        let r = tokio::time::timeout(
+            Duration::from_secs(30),
+            send(
+                &h.app,
+                json_req("POST", path, body, &[("authorization", &bearer)]),
+            ),
+        )
+        .await
+        .expect("bridge request must not hang");
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}: {}",
+            r.text
+        );
+        assert!(r.text.contains(&alias), "{path}: {}", r.text);
+        assert!(!r.text.contains("bad-harness-secret"), "{path}: {}", r.text);
+        assert_no_internal_names(path, &r.text);
+        // Operators keep the full detail.
+        let errs = h.services.db.recent_errors(100).unwrap();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("bad-harness-secret")),
+            "{path}: {errs:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bridge_on_a_disabled_or_unknown_account_never_names_it() {
+    use pill_router::acp_backend::AcpBackend;
+    use pill_router_proxy::{
+        CanonMessage, CanonicalRequest, ContentPart, ExecContext, ExecError, Role,
+        SubscriptionBackend,
+    };
+    let (h, _) = alias_bridge().await;
+    let backend = AcpBackend::new(h.services.acp.clone());
+    let req = CanonicalRequest {
+        model: CANON_CHAT.into(),
+        messages: vec![CanonMessage {
+            role: Role::User,
+            content: vec![ContentPart::Text { text: "hi".into() }],
+        }],
+        stream: true,
+        ..Default::default()
+    };
+    let ctx = ExecContext {
+        private: false,
+        session: None,
+        sent_at: h.services.pool.now(),
+        model: CANON_CHAT.into(),
+        requested_model: ALIAS_CHAT.into(),
+    };
+    let mut account = h.services.config.current().account("cc-1").unwrap().clone();
+
+    // Unknown to the live config.
+    account.id = "cc-1-gone".into();
+    let Err(err) = backend.execute(&account, &req, &ctx).await else {
+        panic!("an unknown account must fail");
+    };
+    let msg = err.to_string();
+    assert!(matches!(err, ExecError::Transient(_)), "{msg}");
+    assert!(!msg.contains("cc-1-gone"), "{msg}");
+    assert_no_internal_names("unknown account", &msg);
+
+    // Disabled in the live config.
+    h.services
+        .config
+        .update(|c| {
+            c.accounts
+                .iter_mut()
+                .find(|a| a.id == "cc-1")
+                .unwrap()
+                .enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    account.id = "cc-1".into();
+    let Err(err) = backend.execute(&account, &req, &ctx).await else {
+        panic!("a disabled account must fail");
+    };
+    let msg = err.to_string();
+    assert!(msg.contains(ALIAS_CHAT), "{msg}");
+    assert_no_internal_names("disabled account", &msg);
 }

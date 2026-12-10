@@ -903,6 +903,7 @@ pub async fn handle_images(
                         session: None,
                         sent_at: state.router.now(),
                         model: plan.model.clone(),
+                        requested_model: model.clone(),
                     };
                     let mut stream = match backend.execute_images(acct, &req, &ctx).await {
                         Ok(s) => s,

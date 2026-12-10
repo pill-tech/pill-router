@@ -402,7 +402,11 @@ impl Drop for Binding {
 
 struct RoutedSession {
     id: String,
+    /// Canonical model: routing, harness selection and operator records.
     model: String,
+    /// Model name the client asked for (canonical or alias): admission and
+    /// every client-facing message.
+    requested_model: String,
     cwd: String,
     mcp_servers: Value,
     session_key: Option<SessionKey>,
@@ -670,9 +674,7 @@ impl AcpRouter {
                     .map(str::to_string);
                 let model = match model {
                     Some(m) => m,
-                    None => self.default_model().ok_or_else(|| {
-                        AcpError::Config("no model route with a subscription tier".into()).to_rpc()
-                    })?,
+                    None => self.default_model(&ctx.caller)?,
                 };
                 self.admit(&ctx.caller, &model)?;
                 let (cwd, scratch) = self
@@ -700,7 +702,7 @@ impl AcpRouter {
                     .map_err(|e| e.to_rpc())?;
                 Ok(json!({
                     "sessionId": session.id,
-                    "_meta": {"pillRouter": {"model": session.model, "accountId": session.account_id()}}
+                    "_meta": {"pillRouter": {"model": session.requested_model, "accountId": session.account_id()}}
                 }))
             }
             methods::SESSION_PROMPT => {
@@ -718,7 +720,7 @@ impl AcpRouter {
                 let session = self
                     .owned_session(sid, ctx)
                     .ok_or_else(|| AcpError::SessionNotFound(sid.to_string()).to_rpc())?;
-                self.admit(&ctx.caller, &session.model)?;
+                self.admit(&ctx.caller, &session.requested_model)?;
                 if let Some(s) = sink {
                     let attached = session
                         .outbox
@@ -880,16 +882,40 @@ impl AcpRouter {
         ids.iter().filter(|id| self.close_session(id)).count()
     }
 
-    fn default_model(&self) -> Option<String> {
+    /// Model for a `session/new` that names none: the first subscription-backed
+    /// route `caller` may use, by its canonical name or else by one of its
+    /// aliases. A restricted key that may use none of them is refused without
+    /// naming any route it cannot see.
+    fn default_model(&self, caller: &CallerIdentity) -> Result<String, RpcError> {
         let cfg = self.config.current();
-        cfg.models
+        let mut routes = cfg
+            .models
             .iter()
-            .find(|m| {
+            .filter(|m| {
                 m.tiers
                     .iter()
                     .any(|t| matches!(t.target, TierTarget::SubscriptionPool { .. }))
             })
-            .map(|m| m.model.clone())
+            .peekable();
+        if routes.peek().is_none() {
+            return Err(
+                AcpError::Config("no model route with a subscription tier".into()).to_rpc(),
+            );
+        }
+        routes
+            .find_map(|m| {
+                if caller.allows(&m.model) {
+                    Some(m.model.clone())
+                } else {
+                    m.aliases.iter().find(|a| caller.allows(a)).cloned()
+                }
+            })
+            .ok_or_else(|| {
+                RpcError::new(
+                    codes::FORBIDDEN,
+                    "this API key may not use any available subscription model",
+                )
+            })
     }
 
     async fn create_session(
@@ -922,13 +948,16 @@ impl AcpRouter {
         if candidates.is_empty() {
             return Err(AcpError::NoCapacity(model));
         }
-        self.open_session(plan.model.clone(), opts, candidates, false)
+        self.open_session(plan.model.clone(), model, opts, candidates, false)
             .await
     }
 
+    /// `model` is the canonical route name; `requested_model` is what the
+    /// client asked for and the only one shown back to it.
     async fn open_session(
         self: &Arc<Self>,
         model: String,
+        requested_model: String,
         opts: SessionOpts,
         candidates: VecDeque<Candidate>,
         pinned: bool,
@@ -936,6 +965,7 @@ impl AcpRouter {
         let session = Arc::new(RoutedSession {
             id: format!("pr-{}", uuid::Uuid::new_v4().simple()),
             model,
+            requested_model,
             cwd: opts.cwd,
             mcp_servers: opts.mcp_servers,
             session_key: opts.session_key,
@@ -1038,7 +1068,17 @@ impl AcpRouter {
 
     /// Record why `account_id` could not open a harness session; a limit
     /// error locks the account (unless the caller pinned it).
-    fn note_failure(&self, session: &RoutedSession, account_id: &str, what: &str, e: &RpcError) {
+    ///
+    /// `client_message` replaces the harness text in what the client may later
+    /// see; the operator record always keeps the full message.
+    fn note_failure(
+        &self,
+        session: &RoutedSession,
+        account_id: &str,
+        what: &str,
+        e: &RpcError,
+        client_message: Option<String>,
+    ) {
         let failure = match e.lock_kind() {
             Some(kind) => {
                 if !session.pinned {
@@ -1058,7 +1098,7 @@ impl AcpRouter {
                     ErrorProvenance::Upstream,
                     &e.message,
                 );
-                Failure::Other(e.message.clone())
+                Failure::Other(client_message.unwrap_or_else(|| e.message.clone()))
             }
         };
         *session.last_error.lock() = Some(failure);
@@ -1079,16 +1119,16 @@ impl AcpRouter {
                     }) => AcpError::Quota {
                         message: format!(
                             "every account for `{}` is exhausted ({message})",
-                            session.model
+                            session.requested_model
                         ),
                         kind,
                         resets_at,
                     },
                     Some(Failure::Other(e)) => AcpError::Unavailable(format!(
                         "no harness could serve `{}` ({e})",
-                        session.model
+                        session.requested_model
                     )),
-                    None => AcpError::NoCapacity(session.model.clone()),
+                    None => AcpError::NoCapacity(session.requested_model.clone()),
                 });
             };
             let key = account_key(&cand.account_id);
@@ -1111,7 +1151,7 @@ impl AcpRouter {
             }
             let child = match self.harness.child(&account).await {
                 Ok(c) => c,
-                Err(e @ AcpError::NeedsSignin { .. }) => {
+                Err(AcpError::NeedsSignin { account_id, reason }) => {
                     // The credential was rejected: keep every later session
                     // off this account until it is signed in again (the
                     // planner skips accounts flagged `needs_signin`).
@@ -1122,15 +1162,21 @@ impl AcpRouter {
                     q.needs_signin = true;
                     q.updated_at = now;
                     self.pool.quotas().upsert(q);
-                    let msg = e.to_string();
+                    let full = AcpError::NeedsSignin {
+                        account_id,
+                        reason: reason.clone(),
+                    }
+                    .to_string();
                     self.record_error(
                         &session.model,
                         &key,
                         "needs_signin",
                         ErrorProvenance::Local,
-                        &msg,
+                        &full,
                     );
-                    *session.last_error.lock() = Some(Failure::Other(msg));
+                    // The client sees the reason, never the internal account id.
+                    *session.last_error.lock() =
+                        Some(Failure::Other(format!("account needs sign-in: {reason}")));
                     continue;
                 }
                 Err(e) => {
@@ -1175,7 +1221,7 @@ impl AcpRouter {
                     }
                 },
                 Err(e) => {
-                    self.note_failure(session, &account.id, "session_new", &e);
+                    self.note_failure(session, &account.id, "session_new", &e, None);
                     continue;
                 }
             };
@@ -1250,14 +1296,22 @@ impl AcpRouter {
                     },
                 };
                 if let Err(mut e) = set {
+                    // The operator record names the harness model; the client
+                    // only ever sees the model it asked for.
+                    let mut client = None;
                     if !e.is_quota() {
-                        e.message = if e.code == codes::METHOD_NOT_FOUND {
-                            format!("harness cannot select model `{hm}` (no {method})")
+                        let asked = &session.requested_model;
+                        if e.code == codes::METHOD_NOT_FOUND {
+                            e.message = format!("harness cannot select model `{hm}` (no {method})");
+                            client = Some(format!(
+                                "harness cannot select model `{asked}` (no {method})"
+                            ));
                         } else {
-                            format!("harness rejected model `{hm}`: {}", e.message)
-                        };
+                            e.message = format!("harness rejected model `{hm}`: {}", e.message);
+                            client = Some(format!("harness rejected model `{asked}`"));
+                        }
                     }
-                    self.note_failure(session, &account.id, "set_model", &e);
+                    self.note_failure(session, &account.id, "set_model", &e, client);
                     continue;
                 }
             }
@@ -1598,14 +1652,27 @@ impl AcpRouter {
         model: &str,
         prompt: Vec<Value>,
     ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
+        self.run_prompt_on_account_for_client(account_id, model, model, prompt)
+            .await
+    }
+
+    /// [`AcpRouter::run_prompt_on_account`] for a client that asked for
+    /// `requested_model` (canonical name or alias), which `model` (canonical)
+    /// routes to. Errors the client may see name only `requested_model`, never
+    /// the canonical model or the internal account id.
+    pub async fn run_prompt_on_account_for_client(
+        self: &Arc<Self>,
+        account_id: &str,
+        model: &str,
+        requested_model: &str,
+        prompt: Vec<Value>,
+    ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
         let cfg = self.config.current();
         let account = cfg
             .account(account_id)
-            .ok_or_else(|| AcpError::Config(format!("unknown account `{account_id}`")))?;
+            .ok_or_else(|| AcpError::Config("subscription account is not configured".into()))?;
         if !account.enabled {
-            return Err(AcpError::NoCapacity(format!(
-                "{model} (account `{account_id}` is disabled)"
-            )));
+            return Err(AcpError::NoCapacity(requested_model.to_string()));
         }
         let cand = Candidate {
             account_id: account.id.clone(),
@@ -1620,6 +1687,7 @@ impl AcpRouter {
         let session = self
             .open_session(
                 model.to_string(),
+                requested_model.to_string(),
                 SessionOpts {
                     cwd,
                     scratch,

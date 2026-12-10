@@ -2016,7 +2016,9 @@ impl<'a> Engine<'a> {
             _admission: admission,
         };
         let client = self.client();
-        let model = self.plan.model.clone();
+        // Only a translated reply falls back to this when upstream names no
+        // model: echo what the client asked for (passthrough is verbatim).
+        let model = self.ctx.model.clone();
         let kind = source.body_kind();
         // A stream must end with a stop or an error event; a whole JSON body
         // needs none.
@@ -2941,6 +2943,7 @@ impl<'a> Engine<'a> {
             session: self.ctx.session.clone(),
             sent_at,
             model: self.plan.model.clone(),
+            requested_model: self.ctx.model.clone(),
         };
         let target = Target {
             key: key.clone(),

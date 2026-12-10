@@ -447,6 +447,38 @@ async fn read_only_vs_admin_scopes() {
     )
     .await;
     assert_eq!(denied.body["error"]["code"], -32003);
+    let models = mcp(
+        &h.app,
+        "tools/call",
+        json!({"name": "models_list", "arguments": {}}),
+        Some(key.expose()),
+    )
+    .await;
+    assert_eq!(models.status, 200, "{}", models.text);
+    assert_eq!(models.body["result"]["isError"], false, "{}", models.text);
+
+    // A model-restricted key never reaches the control plane: its read tools
+    // would reveal models and routes outside the key's allowlist.
+    let (_, narrow) = h
+        .services
+        .db
+        .create_api_key(&NewApiKey {
+            name: "narrow".into(),
+            allowed_models: vec!["public-alias".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    for (method, params) in [
+        ("ping", json!({})),
+        (
+            "tools/call",
+            json!({"name": "models_list", "arguments": {}}),
+        ),
+    ] {
+        let r = mcp(&h.app, method, params, Some(narrow.expose())).await;
+        assert_eq!(r.status, 401, "{method}: {}", r.text);
+        assert!(!r.text.contains("claude-opus-5-5"), "{method}: {}", r.text);
+    }
 }
 
 #[tokio::test]

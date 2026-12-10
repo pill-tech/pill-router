@@ -147,6 +147,8 @@ NetValue(schedule) =
 
 Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-router mcp-stdio --url <router-url>`.
 
+**Auth:** with `auth.mcp = "bearer_tokens"`, callers present an MCP token (scope `read_only` or `admin`). With `auth.mcp_accept_api_keys = true`, an unrestricted data-plane API key (one with no `allowed_models`) is also accepted, with `read_only` scope; a model-restricted key is always refused with `401`, so it cannot read models or routes outside its allowlist through control-plane tools.
+
 ### Tool Catalog (Full Control-Plane Parity)
 - **Accounts & Sign-In:**
   - `accounts_list` — list all subscription accounts, status, `needs_signin`, `validation_required`, `expiring_soon`, active buckets

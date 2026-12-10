@@ -17,8 +17,11 @@ pub struct ExecContext {
     pub session: Option<SessionKey>,
     /// Stamp for the monotonic 429 lock guard.
     pub sent_at: DateTime<Utc>,
-    /// Canonical model requested by the client.
+    /// Canonical model the request routes to.
     pub model: String,
+    /// Model name the client asked for (canonical name or alias): the only
+    /// model name client-facing messages and synthesized fields may carry.
+    pub requested_model: String,
 }
 
 #[derive(Debug, Clone, Error, PartialEq)]

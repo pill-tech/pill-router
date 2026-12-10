@@ -1174,10 +1174,14 @@ async fn rejected_config_option_model_fails_over_with_a_clear_error() {
         .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
         .await
         .unwrap_err();
+    // The client sees the model it asked for; the operator record keeps the
+    // harness model.
     assert!(
-        matches!(&err, pill_router_acp::AcpError::Unavailable(m) if m.contains("bad-model")),
+        matches!(&err, pill_router_acp::AcpError::Unavailable(m)
+            if m.contains("claude-opus-5-5") && !m.contains("bad-model")),
         "{err:?}"
     );
+    assert!(operator_errors_mention(&e, "bad-model"));
     // Not an advertised value: selected (and rejected) through set_model.
     let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap();
     assert!(log.contains("session/set_model"), "{log}");
@@ -1241,6 +1245,14 @@ async fn refused_model_config_option_call_retries_with_session_set_model() {
 
 /// Model options the way claude-agent-acp advertises them: short aliases,
 /// not the full model ids it also accepts.
+/// Whether any operator error record names `needle`.
+fn operator_errors_mention(e: &common::Env, needle: &str) -> bool {
+    e.db.recent_errors(50)
+        .unwrap()
+        .iter()
+        .any(|x| x.message.contains(needle))
+}
+
 fn alias_model_config_options() -> String {
     serde_json::json!([
         {"id": "model", "name": "Model", "category": "model", "type": "select",
@@ -1305,7 +1317,9 @@ async fn failed_model_option_retry_names_set_config_option_and_fails_over() {
         let pill_router_acp::AcpError::Unavailable(msg) = &err else {
             panic!("{code}: {err:?}");
         };
-        assert!(msg.contains("claude-haiku-5-5"), "{code}: {msg}");
+        assert!(msg.contains("claude-opus-5-5"), "{code}: {msg}");
+        assert!(!msg.contains("claude-haiku-5-5"), "{code}: {msg}");
+        assert!(operator_errors_mention(&e, "claude-haiku-5-5"), "{code}");
         if code == codes::METHOD_NOT_FOUND {
             assert!(msg.contains("session/set_config_option"), "{msg}");
         }
@@ -1390,9 +1404,11 @@ async fn rejected_harness_model_fails_over_without_locking() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, pill_router_acp::AcpError::Unavailable(m) if m.contains("bad-model")),
+        matches!(&err, pill_router_acp::AcpError::Unavailable(m)
+            if m.contains("claude-opus-5-5") && !m.contains("bad-model")),
         "{err:?}"
     );
+    assert!(operator_errors_mention(&e, "bad-model"));
     // Pooled path: every account rejects the model; nobody is locked.
     let err = e
         .router
@@ -1749,4 +1765,304 @@ async fn session_new_no_capacity_echoes_the_alias_never_the_canonical_name() {
         );
     }
     assert!(e.router.sessions().is_empty());
+}
+
+/// Canonical route name behind `public-acp-alias`; an alias-only key must
+/// never see it, nor the internal account ids below.
+const CANON_SECRET: &str = "canonical-acp-secret";
+const ALIAS: &str = "public-acp-alias";
+const INTERNAL_IDS: [&str; 2] = ["sub-internal-1", "sub-internal-2"];
+
+/// Two Claude Code accounts behind `canonical-acp-secret` (alias
+/// `public-acp-alias`), served by the mock harness.
+fn alias_env() -> common::Env {
+    let mut cfg = common::base_config("strict_priority");
+    let [a, b] = INTERNAL_IDS;
+    let parsed = pill_router_core::RouterConfig::parse(&format!(
+        r#"
+        [[accounts]]
+        id = "{a}"
+        provider = "claude_code"
+        [[accounts]]
+        id = "{b}"
+        provider = "claude_code"
+
+        [[models]]
+        model = "{CANON_SECRET}"
+        aliases = ["{ALIAS}"]
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "claude_code", accounts = ["{a}", "{b}"] }}
+        "#
+    ))
+    .unwrap();
+    cfg.accounts = parsed.accounts;
+    cfg.models = parsed.models;
+    common::env_with(cfg)
+}
+
+/// Fails unless `text` is free of the canonical name and internal account ids.
+fn assert_no_internal_names(what: &str, text: &str) {
+    assert!(
+        !text.contains(CANON_SECRET),
+        "{what} leaked the canonical model: {text}"
+    );
+    for id in INTERNAL_IDS {
+        assert!(!text.contains(id), "{what} leaked account `{id}`: {text}");
+    }
+}
+
+fn new_session_params(model: Option<&str>) -> Value {
+    let mut p = json!({"cwd": "/tmp", "mcpServers": []});
+    if let Some(m) = model {
+        p["model"] = json!(m);
+    }
+    p
+}
+
+#[tokio::test]
+async fn alias_only_key_opens_and_prompts_sessions_by_its_alias() {
+    let e = alias_env();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let narrow = caller("k-alias", &[ALIAS]);
+
+    for model in [Some(ALIAS), None] {
+        let r = call_as(&e, &narrow, &tx, "session/new", new_session_params(model))
+            .await
+            .unwrap_or_else(|err| panic!("{model:?}: {err:?}"));
+        assert_eq!(r["_meta"]["pillRouter"]["model"], ALIAS, "{model:?}: {r}");
+        assert_eq!(r["_meta"]["pillRouter"]["accountId"], INTERNAL_IDS[0]);
+        assert!(!r.to_string().contains(CANON_SECRET), "{r}");
+        let sid = r["sessionId"].as_str().unwrap().to_string();
+
+        // The prompt is admitted by the alias the key was given, and the
+        // harness still runs the canonical model.
+        let p = call_as(
+            &e,
+            &narrow,
+            &tx,
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hi __echo_model__"}]}),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{model:?}: {err:?}"));
+        assert_eq!(p["stopReason"], "end_turn");
+        let mut msgs = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            msgs.push(m);
+        }
+        let texts = chunk_texts(&msgs);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains(&format!("model={CANON_SECRET}"))),
+            "{texts:?}"
+        );
+    }
+
+    // Operator views keep the canonical model.
+    let sessions = e.router.sessions();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|s| s.model == CANON_SECRET));
+
+    // An unrestricted key still defaults to the canonical name.
+    let open = caller("k-open", &[]);
+    let r = call_as(&e, &open, &tx, "session/new", new_session_params(None))
+        .await
+        .unwrap();
+    assert_eq!(r["_meta"]["pillRouter"]["model"], CANON_SECRET);
+}
+
+#[tokio::test]
+async fn default_model_for_a_key_without_any_subscription_model_is_forbidden() {
+    let e = alias_env();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let narrow = caller("k-other", &["some-other-model"]);
+    let err = call_as(&e, &narrow, &tx, "session/new", new_session_params(None))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::FORBIDDEN);
+    assert_eq!(
+        err.message,
+        "this API key may not use any available subscription model"
+    );
+    assert_no_internal_names("forbidden default", &serde_json::to_string(&err).unwrap());
+    assert!(e.router.sessions().is_empty());
+
+    // With no subscription route at all the configuration error is unchanged.
+    e.config
+        .update(|c| {
+            c.models.clear();
+            Ok(())
+        })
+        .unwrap();
+    let err = call_as(&e, &narrow, &tx, "session/new", new_session_params(None))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message
+            .contains("no model route with a subscription tier"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn alias_session_quota_exhaustion_names_only_the_alias() {
+    let e = alias_env();
+    for id in INTERNAL_IDS {
+        e.set_mode(id, "quota_new");
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let narrow = caller("k-alias", &[ALIAS]);
+    let err = call_as(
+        &e,
+        &narrow,
+        &tx,
+        "session/new",
+        new_session_params(Some(ALIAS)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, codes::QUOTA_EXHAUSTED, "{err:?}");
+    assert!(
+        err.message
+            .contains(&format!("every account for `{ALIAS}` is exhausted")),
+        "{err:?}"
+    );
+    assert_no_internal_names("quota", &serde_json::to_string(&err).unwrap());
+    // Operators still see the canonical model.
+    let errs = e.db.recent_errors(20).unwrap();
+    assert!(
+        errs.iter()
+            .any(|x| x.kind == "quota_exhausted" && x.model.as_deref() == Some(CANON_SECRET)),
+        "{errs:?}"
+    );
+}
+
+#[tokio::test]
+async fn alias_session_rejected_harness_model_never_names_the_harness_model() {
+    // An invalid-params rejection and a harness without any model selection.
+    for (harness_model, forced) in [
+        ("bad-harness-x", None),
+        ("harness-x", Some(codes::METHOD_NOT_FOUND)),
+    ] {
+        let e = alias_env();
+        set_harness_model(&e, Some(harness_model));
+        if let Some(code) = forced {
+            for id in INTERNAL_IDS {
+                let home = e.home(SubscriptionProvider::ClaudeCode, id);
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::write(home.join("mock-set-model-error"), code.to_string()).unwrap();
+            }
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let narrow = caller("k-alias", &[ALIAS]);
+        let err = call_as(
+            &e,
+            &narrow,
+            &tx,
+            "session/new",
+            new_session_params(Some(ALIAS)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, codes::NO_CAPACITY, "{harness_model}: {err:?}");
+        let full = serde_json::to_string(&err).unwrap();
+        assert!(
+            err.message
+                .contains(&format!("no harness could serve `{ALIAS}`")),
+            "{full}"
+        );
+        assert!(err.message.contains(&format!("model `{ALIAS}`")), "{full}");
+        assert!(
+            !full.contains(harness_model),
+            "{harness_model} leaked: {full}"
+        );
+        assert_no_internal_names(harness_model, &full);
+
+        // The pinned bridge path gives the same client-safe error.
+        let perr = e
+            .router
+            .run_prompt_on_account_for_client(INTERNAL_IDS[0], CANON_SECRET, ALIAS, text("hi"))
+            .await
+            .unwrap_err();
+        let pmsg = perr.to_string();
+        assert!(
+            matches!(perr, pill_router_acp::AcpError::Unavailable(_)),
+            "{pmsg}"
+        );
+        assert!(pmsg.contains(ALIAS), "{pmsg}");
+        assert!(!pmsg.contains(harness_model), "{pmsg}");
+        assert_no_internal_names("pinned", &pmsg);
+
+        // Operators keep the full detail, recorded under the canonical model.
+        let errs = e.db.recent_errors(50).unwrap();
+        assert!(
+            errs.iter().any(|x| x.kind == "set_model"
+                && x.message.contains(harness_model)
+                && x.model.as_deref() == Some(CANON_SECRET)),
+            "{errs:?}"
+        );
+        assert!(
+            e.pool
+                .locks()
+                .get("acct:sub-internal-1", e.pool.now())
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn pinned_client_prompt_errors_never_name_the_account_or_canonical_model() {
+    let e = alias_env();
+    // Unknown account.
+    let err = e
+        .router
+        .run_prompt_on_account_for_client("sub-internal-missing", CANON_SECRET, ALIAS, text("hi"))
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, pill_router_acp::AcpError::Config(_)), "{msg}");
+    assert!(!msg.contains("sub-internal-missing"), "{msg}");
+    assert_no_internal_names("unknown account", &msg);
+
+    // Disabled account.
+    e.config
+        .update(|c| {
+            c.accounts[0].enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    let err = e
+        .router
+        .run_prompt_on_account_for_client(INTERNAL_IDS[0], CANON_SECRET, ALIAS, text("hi"))
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        matches!(err, pill_router_acp::AcpError::NoCapacity(_)),
+        "{msg}"
+    );
+    assert_eq!(msg, format!("no subscription capacity for `{ALIAS}`"));
+    assert_no_internal_names("disabled account", &msg);
+
+    // A healthy pinned prompt still runs the canonical model on the harness.
+    let events = collect(
+        e.router
+            .run_prompt_on_account_for_client(
+                INTERNAL_IDS[1],
+                CANON_SECRET,
+                ALIAS,
+                text("hi __echo_model__"),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        update_texts(&events)
+            .iter()
+            .any(|t| t.contains(&format!("model={CANON_SECRET}"))),
+        "{events:?}"
+    );
 }

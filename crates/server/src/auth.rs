@@ -480,8 +480,13 @@ pub async fn mcp_gate(
             match auth.db.verify_mcp_token(&token) {
                 Ok(Some(t)) if !t.expires_at.is_some_and(|e| auth.clock.now() >= e) => t.scope,
                 Ok(_) => {
+                    // Only unrestricted keys: control-plane read tools would
+                    // otherwise reveal models a restricted key may not use.
                     let api_ok = cfg.auth.mcp_accept_api_keys
-                        && matches!(auth.db.verify_api_key(&token), Ok(Some(k)) if !k.expired_at(auth.clock.now()));
+                        && matches!(
+                            auth.db.verify_api_key(&token),
+                            Ok(Some(k)) if !k.expired_at(auth.clock.now()) && k.allowed_models.is_empty()
+                        );
                     if api_ok {
                         McpScope::ReadOnly
                     } else {

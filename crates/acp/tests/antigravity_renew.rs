@@ -321,6 +321,99 @@ async fn rejected_renewal_marks_needs_signin_and_never_spawns() {
     }
 }
 
+/// A rejected renewal reaches an alias-only client as "needs sign-in" naming
+/// only the alias it asked for; the operator record keeps the account id and
+/// the canonical model.
+#[tokio::test]
+async fn needs_signin_reaches_alias_clients_without_internal_names() {
+    const CANON: &str = "canonical-acp-secret";
+    const ALIAS: &str = "public-acp-alias";
+    let (base, mock) = token_mock().await;
+    let e = ag_env(&base);
+    // Parsed with its account so the route validates; only the route is used.
+    let route = RouterConfig::parse(&format!(
+        r#"
+        [[accounts]]
+        id = "ag1"
+        provider = "antigravity"
+
+        [[models]]
+        model = "{CANON}"
+        aliases = ["{ALIAS}"]
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "antigravity", accounts = ["ag1"] }}
+        "#
+    ))
+    .unwrap()
+    .models;
+    e.config
+        .update(|c| {
+            c.models = route.clone();
+            Ok(())
+        })
+        .unwrap();
+    *mock.reply.lock() = (
+        401,
+        json!({"error": "invalid_grant", "error_description": "Token has been expired or revoked."}),
+    );
+    let exp = expiring_in(-600);
+    store(&e, "expired-at", "rt-1", exp);
+    write_token_file(&e, &base, "expired-at", "rt-1", exp);
+
+    let assert_client_safe = |what: &str, msg: &str| {
+        assert!(msg.contains("needs sign-in"), "{what}: {msg}");
+        assert!(msg.contains(ALIAS), "{what}: {msg}");
+        assert!(
+            !msg.contains(CANON),
+            "{what} leaked the canonical model: {msg}"
+        );
+        assert!(!msg.contains("ag1"), "{what} leaked the account id: {msg}");
+        assert!(!msg.contains("rt-1"), "{what} leaked a secret: {msg}");
+    };
+
+    // Pooled ACP session for an alias-only key.
+    let ctx = pill_router_acp::ConnCtx::connection(
+        "ws",
+        pill_router_core::CallerIdentity {
+            api_key_id: Some("k-alias".into()),
+            allowed_models: vec![ALIAS.into()],
+            private: false,
+        },
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let msg = pill_router_acp::Message::request(
+        pill_router_acp::RequestId::Num(1),
+        "session/new",
+        json!({"cwd": "/tmp", "mcpServers": [], "model": ALIAS}),
+    );
+    let err = match e.router.handle_with(msg, Some(&tx), &ctx).await {
+        Some(pill_router_acp::Message::Response { result, .. }) => result.unwrap_err(),
+        other => panic!("{other:?}"),
+    };
+    assert_client_safe("session/new", &serde_json::to_string(&err).unwrap());
+
+    // Pinned bridge path.
+    let err = e
+        .router
+        .run_prompt_on_account_for_client("ag1", CANON, ALIAS, vec![])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, pill_router_acp::AcpError::Unavailable(_)),
+        "{err:?}"
+    );
+    assert_client_safe("pinned", &err.to_string());
+
+    // The operator record keeps both.
+    let errs = e.db.recent_errors(20).unwrap();
+    assert!(
+        errs.iter().any(|x| x.kind == "needs_signin"
+            && x.message.contains("`ag1`")
+            && x.model.as_deref() == Some(CANON)),
+        "{errs:?}"
+    );
+}
+
 #[tokio::test]
 async fn server_error_falls_through_and_still_spawns() {
     let (base, mock) = token_mock().await;

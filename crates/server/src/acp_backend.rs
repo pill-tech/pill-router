@@ -313,7 +313,12 @@ impl AcpBackend {
         }
         let rx = self
             .acp
-            .run_prompt_on_account(&account.id, &ctx.model, to_acp_prompt(req))
+            .run_prompt_on_account_for_client(
+                &account.id,
+                &ctx.model,
+                &ctx.requested_model,
+                to_acp_prompt(req),
+            )
             .await
             .map_err(|e| match e {
                 AcpError::Quota {
@@ -321,7 +326,7 @@ impl AcpBackend {
                 } => limit_error(kind, resets_at),
                 other => ExecError::Transient(other.to_string()),
             })?;
-        let model = ctx.model.clone();
+        let model = ctx.requested_model.clone();
         let head = futures::stream::once(async move {
             Ok(StreamEvent::MessageStart {
                 id: None,
