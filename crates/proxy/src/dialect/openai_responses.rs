@@ -829,6 +829,8 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
     // `incomplete_details.reason`, so the two always go together.
     let incomplete_reason = match a.stop.as_deref() {
         Some("max_tokens") => Some("max_output_tokens"),
+        // A policy refusal is how OpenAI reports a blocked answer.
+        Some("refusal") => Some("content_filter"),
         _ => None,
     };
     let mut out = json!({

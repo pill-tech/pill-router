@@ -250,6 +250,21 @@ impl GeminiDecoder {
                 usage: usage_from(u),
             });
         }
+        // A prompt blocked for policy has no candidates, only a block reason.
+        let no_candidates = v
+            .get("candidates")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        let blocked = v
+            .get("promptFeedback")
+            .and_then(|f| f.get("blockReason"))
+            .and_then(Value::as_str)
+            .is_some_and(|r| !r.is_empty());
+        if no_candidates && blocked {
+            out.push(StreamEvent::Stop {
+                reason: "refusal".into(),
+            });
+        }
         out
     }
 }
@@ -342,5 +357,69 @@ mod tests {
             "sig-part"
         );
         assert_eq!(body["contents"][0]["parts"][0]["functionCall"]["name"], "f");
+    }
+
+    #[test]
+    fn blocked_prompt_is_a_refusal_with_usage() {
+        let v = json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+            "usageMetadata": {"promptTokenCount": 7}, "modelVersion": "g"});
+        let evs = decode_json(&v);
+        assert!(
+            evs.iter().any(|e| matches!(e, StreamEvent::Usage { .. })),
+            "{evs:?}"
+        );
+        assert_eq!(
+            evs.last(),
+            Some(&StreamEvent::Stop {
+                reason: "refusal".into()
+            })
+        );
+        assert!(evs.iter().any(StreamEvent::is_progress));
+        // Streamed, with an explicit empty candidate list.
+        let mut d = GeminiDecoder::default();
+        let evs = d.chunk(&json!({"candidates": [],
+            "promptFeedback": {"blockReason": "SAFETY"}}));
+        assert!(evs.contains(&StreamEvent::Stop {
+            reason: "refusal".into()
+        }));
+    }
+
+    #[test]
+    fn candidate_policy_finish_reasons_are_refusals() {
+        for r in [
+            "SAFETY",
+            "PROHIBITED_CONTENT",
+            "BLOCKLIST",
+            "SPII",
+            "RECITATION",
+            "IMAGE_SAFETY",
+            "IMAGE_PROHIBITED_CONTENT",
+            "IMAGE_RECITATION",
+        ] {
+            let v = json!({"candidates": [{"content": {"parts": []}, "finishReason": r}]});
+            assert!(
+                decode_json(&v).contains(&StreamEvent::Stop {
+                    reason: "refusal".into()
+                }),
+                "{r}"
+            );
+        }
+    }
+
+    #[test]
+    fn feedback_without_a_block_reason_is_not_a_refusal() {
+        let v = json!({"candidates": [{"content": {"parts": [{"text": "hi"}]},
+            "finishReason": "STOP"}], "promptFeedback": {"safetyRatings": []}});
+        assert!(
+            !decode_json(&v)
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Stop { reason } if reason == "refusal"))
+        );
+        let v = json!({"usageMetadata": {"promptTokenCount": 7}});
+        assert!(
+            !decode_json(&v)
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Stop { .. }))
+        );
     }
 }

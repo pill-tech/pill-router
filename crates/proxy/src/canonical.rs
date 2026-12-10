@@ -238,8 +238,13 @@ pub enum StreamEvent {
 
 impl StreamEvent {
     /// Real user-visible progress: commits a stream to the client.
+    ///
+    /// A policy refusal (`Stop { reason: "refusal" }`) is a final answer even
+    /// with no content: it commits, so it reaches the client as is instead of
+    /// being taken for an empty completion and retried on another target.
     pub fn is_progress(&self) -> bool {
         match self {
+            StreamEvent::Stop { reason } => reason == "refusal",
             StreamEvent::TextDelta { text } => !text.is_empty(),
             StreamEvent::ThinkingDelta { text } => !text.is_empty(),
             StreamEvent::RefusalDelta { text } => !text.is_empty(),
@@ -977,6 +982,21 @@ mod tests {
         );
         assert!(StreamEvent::RefusalDelta { text: "No.".into() }.is_progress());
         assert!(!StreamEvent::RefusalDelta { text: "".into() }.is_progress());
+    }
+
+    #[test]
+    fn only_a_refusal_stop_is_progress() {
+        let stop = |r: &str| StreamEvent::Stop { reason: r.into() };
+        assert!(stop("refusal").is_progress());
+        for r in ["end_turn", "max_tokens", "tool_use", "stop_sequence", ""] {
+            assert!(!stop(r).is_progress(), "{r}");
+        }
+        assert!(
+            !StreamEvent::Usage {
+                usage: Usage::default()
+            }
+            .is_progress()
+        );
     }
 
     #[test]

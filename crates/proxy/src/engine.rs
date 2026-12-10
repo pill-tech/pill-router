@@ -408,12 +408,142 @@ enum Peek {
         kind: ErrorKind,
         message: String,
     },
-    /// The body ended without progress. `decoded`: it held at least one
-    /// protocol event (a real, content-free completion) rather than bytes
-    /// that are not an API response at all (an HTML page, an empty body).
-    Empty {
-        decoded: bool,
-    },
+    /// The body ended without progress (see [`EmptyInfo::decoded`]).
+    Empty(EmptyInfo),
+}
+
+/// Upstream response headers that may carry the upstream's request id.
+const REQUEST_ID_HEADERS: [&str; 3] = ["request-id", "x-request-id", "anthropic-request-id"];
+/// Longest upstream request id or stop reason kept in a diagnostic.
+const MAX_DIAG_ID: usize = 128;
+
+/// What an empty completion looked like, for logs and error events. It holds
+/// only metadata: never prompt text, body bytes, tokens or credentials.
+#[derive(Debug, Clone, PartialEq)]
+struct EmptyInfo {
+    /// The body held at least one protocol event (a real, content-free
+    /// completion) rather than bytes that are not an API response at all
+    /// (an HTML page, an empty body).
+    decoded: bool,
+    /// The last stop reason the upstream sent.
+    stop_reason: Option<String>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    body_kind: BodyKind,
+    /// Raw body bytes received.
+    buffered_bytes: usize,
+    /// Kinds of the decoded events, each once, in arrival order.
+    event_kinds: Vec<&'static str>,
+    upstream_request_id: Option<String>,
+}
+
+impl EmptyInfo {
+    fn from_buffered(buffered: &[Chunk], body_kind: BodyKind) -> Self {
+        let mut info = EmptyInfo {
+            decoded: false,
+            stop_reason: None,
+            input_tokens: None,
+            output_tokens: None,
+            body_kind,
+            buffered_bytes: buffered
+                .iter()
+                .map(|c| c.raw.as_ref().map_or(0, Bytes::len))
+                .sum(),
+            event_kinds: Vec::new(),
+            upstream_request_id: None,
+        };
+        for ev in buffered.iter().flat_map(|c| &c.events) {
+            // JSON decoders open every object with a synthesized MessageStart, so only
+            // an event beyond it (Usage, Stop, ...) shows the body was an API response.
+            info.decoded |= !matches!(ev, StreamEvent::MessageStart { .. });
+            let kind = event_kind(ev);
+            if !info.event_kinds.contains(&kind) {
+                info.event_kinds.push(kind);
+            }
+            match ev {
+                StreamEvent::Stop { reason } => info.stop_reason = sanitize_diag(reason),
+                StreamEvent::Usage { usage } => {
+                    let max = |a: Option<u64>, b: u64| Some(a.map_or(b, |a| a.max(b)));
+                    info.input_tokens = max(info.input_tokens, usage.input_tokens);
+                    info.output_tokens = max(info.output_tokens, usage.output_tokens);
+                }
+                _ => {}
+            }
+        }
+        info
+    }
+
+    /// ` (stop_reason=..., output_tokens=..., body=..., bytes=..., request_id=...)`,
+    /// omitting what is unknown; empty when nothing is known. `with_body`:
+    /// the target answered with a byte body (an HTTP target, not a harness).
+    fn suffix(&self, with_body: bool) -> String {
+        let mut parts = Vec::new();
+        if let Some(r) = &self.stop_reason {
+            parts.push(format!("stop_reason={r}"));
+        }
+        if let Some(n) = self.output_tokens {
+            parts.push(format!("output_tokens={n}"));
+        }
+        if with_body {
+            parts.push(format!("body={}", body_label(self.body_kind)));
+            parts.push(format!("bytes={}", self.buffered_bytes));
+        }
+        if let Some(id) = &self.upstream_request_id {
+            parts.push(format!("request_id={id}"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join(", "))
+        }
+    }
+}
+
+fn body_label(kind: BodyKind) -> &'static str {
+    match kind {
+        BodyKind::Sse => "sse",
+        BodyKind::Json => "json",
+        BodyKind::Unknown => "unknown",
+    }
+}
+
+fn event_kind(ev: &StreamEvent) -> &'static str {
+    match ev {
+        StreamEvent::MessageStart { .. } => "message_start",
+        StreamEvent::TextDelta { .. } => "text_delta",
+        StreamEvent::ThinkingDelta { .. } => "thinking_delta",
+        StreamEvent::SignatureDelta { .. } => "signature_delta",
+        StreamEvent::ToolCallStart { .. } => "tool_call_start",
+        StreamEvent::ToolCallDelta { .. } => "tool_call_delta",
+        StreamEvent::ImageOutput { .. } => "image_output",
+        StreamEvent::Usage { .. } => "usage",
+        StreamEvent::Stop { .. } => "stop",
+        StreamEvent::Error { .. } => "error",
+        StreamEvent::RawItem { .. } => "raw_item",
+        StreamEvent::RefusalDelta { .. } => "refusal_delta",
+        StreamEvent::Progress => "progress",
+    }
+}
+
+/// Printable ASCII only (no spaces), at most [`MAX_DIAG_ID`] characters;
+/// `None` when nothing is left.
+fn sanitize_diag(s: &str) -> Option<String> {
+    let clean: String = s
+        .chars()
+        .filter(char::is_ascii_graphic)
+        .take(MAX_DIAG_ID)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// The upstream's own request id, from the first header that carries one.
+fn upstream_request_id(headers: &HeaderMap) -> Option<String> {
+    REQUEST_ID_HEADERS.iter().find_map(|h| {
+        headers
+            .get(*h)
+            .and_then(|v| v.to_str().ok())
+            .and_then(sanitize_diag)
+    })
 }
 
 async fn peek(
@@ -447,13 +577,7 @@ async fn peek(
                         ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
                     };
                 }
-                // JSON decoders open every object with a synthesized MessageStart, so only
-                // an event beyond it (Usage, Stop, ...) shows the body was an API response.
-                let decoded = buffered
-                    .iter()
-                    .flat_map(|c| &c.events)
-                    .any(|e| !matches!(e, StreamEvent::MessageStart { .. }));
-                return Peek::Empty { decoded };
+                return Peek::Empty(EmptyInfo::from_buffered(&buffered, source.body_kind()));
             }
             Some(Err(e)) => {
                 return Peek::Failed {
@@ -1697,6 +1821,36 @@ impl<'a> Engine<'a> {
         msg
     }
 
+    /// Log an empty completion from `t` with its metadata only (no prompt,
+    /// body bytes or credentials). `from` is `upstream` or `harness`. A body
+    /// that decoded to nothing at all is logged under its own message, so a
+    /// search for empty completions does not count login or error pages.
+    fn log_empty(&self, t: &Target<'_>, info: &EmptyInfo, from: &'static str) {
+        let body_kind = if from == "harness" {
+            "events"
+        } else {
+            body_label(info.body_kind)
+        };
+        tracing::warn!(
+            target = %t.key,
+            model = %self.plan.model,
+            decoded = info.decoded,
+            stop_reason = info.stop_reason.as_deref().unwrap_or("-"),
+            input_tokens = ?info.input_tokens,
+            output_tokens = ?info.output_tokens,
+            body_kind,
+            buffered_bytes = info.buffered_bytes,
+            events = %info.event_kinds.join(","),
+            upstream_request_id = info.upstream_request_id.as_deref().unwrap_or("-"),
+            "{} from {from}",
+            if info.decoded {
+                "empty completion"
+            } else {
+                "non-API 2xx response"
+            }
+        );
+    }
+
     /// An empty completion from `t`: recorded, but the target is not locked,
     /// gets no transient strike or breaker failure, and is not retried warm.
     fn empty_completion(&self, t: &Target<'_>, msg: &str) -> Outcome {
@@ -2059,20 +2213,22 @@ impl<'a> Engine<'a> {
     }
 
     /// Wrap a successful HTTP response into a source (sniffing the body regardless of headers).
+    /// Also returns the sniffed kind: an unrecognized body is read as SSE, so
+    /// the source alone cannot say it was not one.
     async fn http_source(
         &self,
         resp: reqwest::Response,
         dialect: ApiDialect,
         timeouts: Timeouts,
         deadline: tokio::time::Instant,
-    ) -> Result<Source, String> {
+    ) -> Result<(Source, BodyKind), String> {
         let stream = resp.bytes_stream().boxed();
         let (kind, body) = match tokio::time::timeout_at(deadline, sniff_body(stream)).await {
             Err(_) => return Err("timed out waiting for the upstream body".into()),
             Ok(r) => r.map_err(|e| format!("upstream body error: {e}"))?,
         };
         let idle = timeouts.idle;
-        Ok(match kind {
+        let source = match kind {
             BodyKind::Sse => Source::Sse {
                 body,
                 parser: SseParser::new(),
@@ -2095,7 +2251,8 @@ impl<'a> Engine<'a> {
                     idle,
                 }
             }
-        })
+        };
+        Ok((source, kind))
     }
 
     fn mode_for(
@@ -2153,7 +2310,8 @@ impl<'a> Engine<'a> {
                 Err((kind, Some(status), headers, text))
             }
             Sent::Ok(resp) => {
-                let mut source = self
+                let request_id = upstream_request_id(resp.headers());
+                let (mut source, sniffed) = self
                     .http_source(resp, dialect, timeouts, deadline)
                     .await
                     .map_err(|e| (ErrorKind::Transient, None, HeaderMap::new(), e))?;
@@ -2179,17 +2337,29 @@ impl<'a> Engine<'a> {
                         ))
                     }
                     Peek::Failed { kind, message } => Err((kind, None, HeaderMap::new(), message)),
-                    Peek::Empty { decoded: true } => {
-                        Ok(self.empty_completion(t, "empty completion from upstream"))
+                    Peek::Empty(mut info) => {
+                        info.upstream_request_id = request_id;
+                        info.body_kind = sniffed;
+                        self.log_empty(t, &info, "upstream");
+                        let suffix = info.suffix(true);
+                        if info.decoded {
+                            Ok(self.empty_completion(
+                                t,
+                                &format!("empty completion from upstream{suffix}"),
+                            ))
+                        } else {
+                            // Not an API response: a misbehaving target, handled like
+                            // any transient upstream failure (lock, strike, breaker).
+                            Err((
+                                ErrorKind::Transient,
+                                None,
+                                HeaderMap::new(),
+                                format!(
+                                    "upstream returned a 2xx body that is not an API response{suffix}"
+                                ),
+                            ))
+                        }
                     }
-                    // Not an API response: a misbehaving target, handled like
-                    // any transient upstream failure (lock, strike, breaker).
-                    Peek::Empty { decoded: false } => Err((
-                        ErrorKind::Transient,
-                        None,
-                        HeaderMap::new(),
-                        "upstream returned a 2xx body that is not an API response".into(),
-                    )),
                 }
             }
         }
@@ -2831,7 +3001,13 @@ impl<'a> Engine<'a> {
                 self.reject(&target, sent_at, kind, None, None, &message);
                 Outcome::Next(message)
             }
-            Peek::Empty { .. } => self.empty_completion(&target, "empty completion from harness"),
+            Peek::Empty(info) => {
+                self.log_empty(&target, &info, "harness");
+                self.empty_completion(
+                    &target,
+                    &format!("empty completion from harness{}", info.suffix(false)),
+                )
+            }
         })
     }
 
@@ -3865,5 +4041,155 @@ mod tests {
             let r = drained_response(ApiDialect::OpenaiResponses, "m", true, d);
             assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         }
+    }
+
+    fn anthropic_source(body: &str) -> Source {
+        let parts: Vec<Result<Bytes, reqwest::Error>> = vec![Ok(Bytes::from(body.to_string()))];
+        Source::Sse {
+            body: futures::stream::iter(parts).boxed(),
+            parser: SseParser::new(),
+            decoder: dialect::decoder_for(ApiDialect::AnthropicMessages),
+            done: false,
+            idle: std::time::Duration::from_secs(5),
+        }
+    }
+
+    fn anthropic_sse(frames: &[Value]) -> String {
+        frames
+            .iter()
+            .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+            .collect()
+    }
+
+    fn content_free(stop: &str, output_tokens: u64) -> String {
+        anthropic_sse(&[
+            json!({"type": "message_start", "message": {"id": "msg_1", "model": "m",
+                "usage": {"input_tokens": 12}}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": stop},
+                "usage": {"output_tokens": output_tokens}}),
+            json!({"type": "message_stop"}),
+        ])
+    }
+
+    async fn peek_body(body: &str) -> Peek {
+        let mut src = anthropic_source(body);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        peek(&mut src, true, Instant::now(), deadline).await
+    }
+
+    #[tokio::test]
+    async fn content_free_refusal_commits_instead_of_being_empty() {
+        match peek_body(&content_free("refusal", 0)).await {
+            Peek::Committed { buffered, .. } => {
+                let stopped = buffered
+                    .iter()
+                    .flat_map(|c| &c.events)
+                    .any(|e| matches!(e, StreamEvent::Stop { reason } if reason == "refusal"));
+                assert!(stopped);
+            }
+            _ => panic!("a refusal must commit"),
+        }
+    }
+
+    #[tokio::test]
+    async fn genuine_empty_end_turn_is_empty_with_diagnostics() {
+        let body = content_free("end_turn", 0);
+        let Peek::Empty(info) = peek_body(&body).await else {
+            panic!("an empty end_turn must stay empty");
+        };
+        assert!(info.decoded);
+        assert_eq!(info.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(info.input_tokens, Some(12));
+        assert_eq!(info.output_tokens, Some(0));
+        assert_eq!(info.body_kind, BodyKind::Sse);
+        assert_eq!(info.buffered_bytes, body.len());
+        assert_eq!(info.event_kinds, ["message_start", "usage", "stop"]);
+        assert_eq!(info.upstream_request_id, None);
+        assert_eq!(
+            info.suffix(true),
+            format!(
+                " (stop_reason=end_turn, output_tokens=0, body=sse, bytes={})",
+                body.len()
+            )
+        );
+        assert_eq!(
+            info.suffix(false),
+            " (stop_reason=end_turn, output_tokens=0)"
+        );
+    }
+
+    #[tokio::test]
+    async fn opaque_blocks_commit_but_empty_redacted_thinking_does_not() {
+        let start = json!({"type": "message_start", "message": {"id": "msg_1"}});
+        let stop = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}});
+        let block = |b: Value| {
+            anthropic_sse(&[
+                start.clone(),
+                json!({"type": "content_block_start", "index": 0, "content_block": b}),
+                json!({"type": "content_block_stop", "index": 0}),
+                stop.clone(),
+            ])
+        };
+        let committed = [
+            json!({"type": "redacted_thinking", "data": "EmwKAhgBEgy"}),
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
+            json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}),
+            json!({"type": "compaction", "content": "summary"}),
+        ];
+        for b in committed {
+            assert!(
+                matches!(peek_body(&block(b.clone())).await, Peek::Committed { .. }),
+                "{b}"
+            );
+        }
+        for b in [
+            json!({"type": "redacted_thinking", "data": ""}),
+            json!({"type": "compaction"}),
+        ] {
+            assert!(
+                matches!(peek_body(&block(b.clone())).await, Peek::Empty(_)),
+                "{b}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_non_api_body_is_empty_but_not_decoded() {
+        let Peek::Empty(info) = peek_body("<!doctype html><p>Sign in</p>").await else {
+            panic!("an HTML page has no progress");
+        };
+        assert!(!info.decoded);
+        assert_eq!(info.stop_reason, None);
+        assert_eq!(info.output_tokens, None);
+        assert!(info.event_kinds.is_empty());
+        assert_eq!(info.suffix(false), "");
+    }
+
+    #[test]
+    fn upstream_request_id_is_bounded_printable_ascii() {
+        assert_eq!(
+            upstream_request_id(&hdrs(&[("request-id", "req_01abc")])).as_deref(),
+            Some("req_01abc")
+        );
+        assert_eq!(
+            upstream_request_id(&hdrs(&[("x-request-id", "id 1 2")])).as_deref(),
+            Some("id12")
+        );
+        assert_eq!(
+            upstream_request_id(&hdrs(&[("anthropic-request-id", "a")])).as_deref(),
+            Some("a")
+        );
+        let long = "r".repeat(500);
+        assert_eq!(
+            upstream_request_id(&hdrs(&[("request-id", long.as_str())]))
+                .unwrap()
+                .len(),
+            MAX_DIAG_ID
+        );
+        assert_eq!(upstream_request_id(&hdrs(&[("request-id", "   ")])), None);
+        assert_eq!(
+            upstream_request_id(&hdrs(&[("authorization", "Bearer x")])),
+            None
+        );
     }
 }

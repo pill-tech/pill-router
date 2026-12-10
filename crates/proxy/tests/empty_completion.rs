@@ -29,6 +29,12 @@ const ACCOUNTS: [&str; 4] = ["a", "b", "c", "d"];
 /// An Anthropic stream that starts and stops without any output.
 const EMPTY_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
+/// A content-free policy refusal: no blocks, `stop_reason: "refusal"`.
+const REFUSAL_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// A genuine empty turn: `end_turn` with zero output tokens.
+const EMPTY_END_TURN_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
 fn token(acct: &str) -> String {
     format!("at-empty-acct-{acct}-0001")
 }
@@ -38,6 +44,8 @@ fn token(acct: &str) -> String {
 #[derive(Clone, Default)]
 struct Upstream {
     empty: Arc<Mutex<HashSet<String>>>,
+    /// Accounts that answer with a content-free policy refusal.
+    refuse: Arc<Mutex<HashSet<String>>>,
     hits: Arc<Mutex<Vec<String>>>,
 }
 
@@ -71,6 +79,8 @@ impl Upstream {
                     up.hits.lock().unwrap().push(acct.to_string());
                     if up.empty.lock().unwrap().contains(acct) {
                         sse(EMPTY_SSE)
+                    } else if up.refuse.lock().unwrap().contains(acct) {
+                        sse(REFUSAL_SSE)
                     } else {
                         sse(anthropic_text_sse(&format!("from {acct}")))
                     }
@@ -92,6 +102,11 @@ enum ApiReply {
     Empty,
     /// A normal text stream naming the provider.
     Good(&'static str),
+    /// A content-free policy refusal (`stop_reason: "refusal"`).
+    Refusal,
+    /// A well-formed `end_turn` stream with no output, sent with an
+    /// upstream request id header.
+    EmptyWithId(&'static str),
 }
 
 /// Serves `reply` on both the Anthropic (`/v1/messages`) and the OpenAI
@@ -110,6 +125,12 @@ async fn api_with(reply: ApiReply) -> (String, Recorder) {
                 ApiReply::JsonOk => json_resp(200, json!({"status": "ok"})),
                 ApiReply::Empty => sse(EMPTY_SSE),
                 ApiReply::Good(name) => sse(anthropic_text_sse(&format!("from {name}"))),
+                ApiReply::Refusal => sse(REFUSAL_SSE),
+                ApiReply::EmptyWithId(id) => {
+                    let mut r = sse(EMPTY_END_TURN_SSE);
+                    r.headers_mut().insert("request-id", id.parse().unwrap());
+                    r
+                }
             }
         }
     });
@@ -804,4 +825,343 @@ async fn non_api_json_2xx_bodies_are_transient_failures_in_every_dialect() {
         );
     }
     assert!(!errors.iter().any(|e| e.status == Some(502)), "{errors:?}");
+}
+
+/// Two Anthropic API providers in priority order: `first` answers with
+/// `reply`, `second` with a good stream.
+async fn two_providers(reply: ApiReply) -> (Harness, Recorder, Recorder) {
+    let (first, first_rec) = api_with(reply).await;
+    let (second, second_rec) = api_with(ApiReply::Good("second")).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "first"
+        dialect = "anthropic_messages"
+        base_url = "{first}"
+        priority = 0
+        [[api_providers]]
+        id = "second"
+        dialect = "anthropic_messages"
+        base_url = "{second}"
+        priority = 1
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["first", "second"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("first", "sk-test-first-000000001");
+    h.add_key("second", "sk-test-second-000000001");
+    (h, first_rec, second_rec)
+}
+
+const PROMPT: &str = "prompt-marker-do-not-log";
+
+fn request(path: &str, stream: bool) -> Value {
+    match path {
+        "/v1/responses" => json!({"model": OPUS, "stream": stream, "input": PROMPT}),
+        "/v1/chat/completions" => json!({"model": OPUS, "stream": stream,
+            "messages": [{"role": "user", "content": PROMPT}]}),
+        _ => json!({"model": OPUS, "max_tokens": 8, "stream": stream,
+            "messages": [{"role": "user", "content": PROMPT}]}),
+    }
+}
+
+/// The final client-visible answer: the JSON body, or for a stream the
+/// last SSE frame holding a stop reason / final status.
+fn stop_of(path: &str, stream: bool, body: &[u8]) -> Value {
+    if !stream {
+        let v: Value = serde_json::from_slice(body).unwrap();
+        return match path {
+            "/v1/responses" => json!([v["status"], v["incomplete_details"]["reason"]]),
+            "/v1/chat/completions" => v["choices"][0]["finish_reason"].clone(),
+            _ => v["stop_reason"].clone(),
+        };
+    }
+    let fs = frames(body);
+    match path {
+        "/v1/responses" => {
+            // A refusal ends with `response.incomplete`, never `response.completed`.
+            assert!(
+                !fs.iter().any(|(_, v)| v["type"] == "response.completed"),
+                "{fs:?}"
+            );
+            let done = fs
+                .iter()
+                .map(|(_, v)| v)
+                .find(|v| v["type"] == "response.incomplete")
+                .expect("final response event");
+            json!([
+                done["response"]["status"],
+                done["response"]["incomplete_details"]["reason"]
+            ])
+        }
+        "/v1/chat/completions" => fs
+            .iter()
+            .map(|(_, v)| &v["choices"][0]["finish_reason"])
+            .find(|r| r.is_string())
+            .cloned()
+            .unwrap_or(Value::Null),
+        _ => fs
+            .iter()
+            .map(|(_, v)| &v["delta"]["stop_reason"])
+            .find(|r| r.is_string())
+            .cloned()
+            .unwrap_or(Value::Null),
+    }
+}
+
+#[tokio::test]
+async fn a_content_free_refusal_commits_on_the_first_target_in_every_dialect() {
+    let cases = [
+        ("/v1/messages", json!("refusal")),
+        ("/v1/chat/completions", json!("content_filter")),
+        ("/v1/responses", json!(["incomplete", "content_filter"])),
+    ];
+    for (path, want) in cases {
+        for stream in [true, false] {
+            let (h, first, second) = two_providers(ApiReply::Refusal).await;
+            let (st, _, body) = h.post(path, request(path, stream)).await;
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(st.as_u16(), 200, "{path} stream={stream}: {text}");
+            assert_eq!(
+                stop_of(path, stream, &body),
+                want,
+                "{path} stream={stream}: {text}"
+            );
+            // no failover to a second target
+            assert_eq!((first.count(), second.count()), (1, 0), "{path} {stream}");
+            assert!(!text.contains("from second"), "{text}");
+            let errors = h.db.recent_errors(20).unwrap();
+            assert!(errors.is_empty(), "{path} stream={stream}: {errors:?}");
+            for k in ["api:first".to_string(), format!("api:first:{OPUS}")] {
+                assert!(h.router.locks().get(&k, h.router.now()).is_none(), "{k}");
+                assert_eq!(h.router.locks().transient_streak(&k), 0, "{k}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_passthrough_refusal_reaches_the_client_byte_for_byte() {
+    let (h, first, second) = two_providers(ApiReply::Refusal).await;
+    let (st, _, body) = h.post("/v1/messages", request("/v1/messages", true)).await;
+    assert_eq!(st.as_u16(), 200);
+    assert_eq!(String::from_utf8_lossy(&body), REFUSAL_SSE);
+    assert_eq!((first.count(), second.count()), (1, 0));
+}
+
+#[tokio::test]
+async fn empty_completions_carry_secret_free_diagnostics_into_events_and_the_502() {
+    let (a, a_rec) = api_with(ApiReply::EmptyWithId("req_01first")).await;
+    let (b, b_rec) = api_with(ApiReply::EmptyWithId("req_01second")).await;
+    let (g, g_rec) = api_with(ApiReply::Good("good")).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "a"
+        dialect = "anthropic_messages"
+        base_url = "{a}"
+        [[api_providers]]
+        id = "b"
+        dialect = "anthropic_messages"
+        base_url = "{b}"
+        [[api_providers]]
+        id = "g"
+        dialect = "anthropic_messages"
+        base_url = "{g}"
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["a"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["b"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["g"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("a", "sk-test-secret-a-000000001");
+    h.add_key("b", "sk-test-secret-b-000000001");
+    let (st, headers, body) = h.post("/v1/messages", request("/v1/messages", true)).await;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    // the genuine empty turn still fails fast after two targets
+    assert_eq!(st.as_u16(), 502, "{text}");
+    assert_eq!(headers["x-should-retry"], "false");
+    assert_eq!((a_rec.count(), b_rec.count(), g_rec.count()), (1, 1, 0));
+    let bytes = EMPTY_END_TURN_SSE.len();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!(
+            "(last: empty completion from upstream (stop_reason=end_turn, output_tokens=0, \
+             body=sse, bytes={bytes}, request_id=req_01second))"
+        )),
+        "{msg}"
+    );
+    let errors = h.db.recent_errors(20).unwrap();
+    assert!(
+        errors.iter().any(|e| e.target.as_deref() == Some("api:a")
+            && e.kind == "empty_completion"
+            && e.message
+                == format!(
+                    "empty completion from upstream (stop_reason=end_turn, output_tokens=0, \
+                     body=sse, bytes={bytes}, request_id=req_01first)"
+                )),
+        "{errors:?}"
+    );
+    for e in &errors {
+        for secret in [PROMPT, "sk-test-secret", "Bearer", "x-api-key"] {
+            assert!(!e.message.contains(secret), "{secret} in {e:?}");
+        }
+    }
+    assert!(!text.contains(PROMPT) && !text.contains("sk-test-secret"));
+}
+
+#[tokio::test]
+async fn a_non_api_2xx_body_names_its_shape_but_stays_transient() {
+    let (html, _) = api_with(ApiReply::Html).await;
+    let (good, _) = api_with(ApiReply::Good("good")).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "html"
+        dialect = "anthropic_messages"
+        base_url = "{html}"
+        priority = 0
+        [[api_providers]]
+        id = "good"
+        dialect = "anthropic_messages"
+        base_url = "{good}"
+        priority = 1
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["html", "good"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    let (st, _, body) = h.post("/v1/messages", request("/v1/messages", true)).await;
+    assert_eq!(st.as_u16(), 200, "{}", String::from_utf8_lossy(&body));
+    let errors = h.db.recent_errors(20).unwrap();
+    let e = errors
+        .iter()
+        .find(|e| e.target.as_deref() == Some("api:html"))
+        .expect("html error");
+    assert_eq!(e.kind, "transient");
+    assert!(
+        e.message.starts_with(
+            "upstream returned a 2xx body that is not an API response (body=unknown, bytes="
+        ),
+        "{e:?}"
+    );
+    assert!(!e.message.contains("Sign in"), "{e:?}");
+    assert!(
+        !errors.iter().any(|e| e.kind == "empty_completion"),
+        "{errors:?}"
+    );
+}
+
+/// Harness backend whose every account refuses without content.
+struct RefusingBackend(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl SubscriptionBackend for RefusingBackend {
+    async fn execute(
+        &self,
+        account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        self.0.lock().unwrap().push(account.id.clone());
+        let evs: Vec<Result<StreamEvent, ExecError>> = vec![
+            Ok(StreamEvent::MessageStart {
+                id: None,
+                model: None,
+            }),
+            Ok(StreamEvent::Stop {
+                reason: "refusal".into(),
+            }),
+        ];
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
+#[tokio::test]
+async fn a_harness_refusal_commits_on_the_first_account() {
+    let (api, api_rec) = api_mock().await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut toml = format!(
+        r#"
+        [[api_providers]]
+        id = "an"
+        dialect = "anthropic_messages"
+        base_url = "{api}"
+        "#
+    );
+    for id in ACCOUNTS {
+        toml.push_str(&format!(
+            "\n[[accounts]]\nid = \"{id}\"\nprovider = \"claude_code\"\n"
+        ));
+    }
+    toml.push_str(&format!(
+        r#"
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["an"] }}
+        "#
+    ));
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            backend: Some(Arc::new(RefusingBackend(calls.clone()))),
+            ..Default::default()
+        },
+    );
+    let (st, _, body) = chat(&h).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(
+        stop_of("/v1/chat/completions", true, body.as_bytes()),
+        "content_filter"
+    );
+    assert_eq!(*calls.lock().unwrap(), ["a"]);
+    assert_eq!(api_rec.count(), 0);
+    assert!(h.db.recent_errors(20).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn harness_empty_completions_carry_their_stop_reason() {
+    let (api, _) = api_mock().await;
+    let backend = AcpBackend::with_empty(&["a"]);
+    let h = acp_harness(&api, backend.clone());
+    let (st, _, body) = chat(&h).await;
+    assert_eq!(st, 200, "{body}");
+    let errors = h.db.recent_errors(20).unwrap();
+    assert!(
+        errors.iter().any(|e| e.target.as_deref() == Some("acct:a")
+            && e.message == "empty completion from harness (stop_reason=end_turn)"),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_oauth_account_refusal_commits_without_trying_another_account() {
+    let up = Upstream::default();
+    let (api, api_rec) = api_mock().await;
+    let h = oauth_harness(&up.spawn().await, &api);
+    up.refuse.lock().unwrap().insert("a".to_string());
+    let (st, _, body) = ask(&h, "oauth-refusal").await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains(r#""stop_reason":"refusal""#), "{body}");
+    // the incident's path: one account, no failover, no fake 502
+    assert_eq!(up.hits(), ["a".to_string()]);
+    assert_eq!(api_rec.count(), 0);
+    assert_nothing_locked(&h, &all_keys());
+    assert!(h.db.recent_errors(20).unwrap().is_empty());
+    assert_eq!(bound(&h, "oauth-refusal").as_deref(), Some("acct:a"));
 }

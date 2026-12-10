@@ -339,7 +339,17 @@ pub fn norm_stop(reason: &str) -> String {
         "length" | "max_tokens" | "MAX_TOKENS" | "max_output_tokens" => "max_tokens",
         "tool_calls" | "function_call" | "tool_use" => "tool_use",
         "stop_sequence" => "stop_sequence",
-        "content_filter" | "SAFETY" | "refusal" => "refusal",
+        // Gemini blocks a candidate for policy under several reasons.
+        "content_filter"
+        | "SAFETY"
+        | "refusal"
+        | "PROHIBITED_CONTENT"
+        | "BLOCKLIST"
+        | "SPII"
+        | "RECITATION"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION" => "refusal",
         other => other,
     }
     .to_string()
@@ -550,5 +560,117 @@ mod tests {
         assert_eq!(v["error"]["status"], "UNAVAILABLE");
         assert_eq!(v["error"]["code"], 503);
         assert_eq!(v["error"]["message"], "cut");
+    }
+
+    #[test]
+    fn gemini_policy_reasons_are_refusals() {
+        for r in [
+            "content_filter",
+            "SAFETY",
+            "refusal",
+            "PROHIBITED_CONTENT",
+            "BLOCKLIST",
+            "SPII",
+            "RECITATION",
+            "IMAGE_SAFETY",
+            "IMAGE_PROHIBITED_CONTENT",
+            "IMAGE_RECITATION",
+        ] {
+            assert_eq!(norm_stop(r), "refusal", "{r}");
+        }
+        assert_eq!(norm_stop("STOP"), "end_turn");
+        assert_eq!(norm_stop("MAX_TOKENS"), "max_tokens");
+    }
+
+    fn content_free_refusal() -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::MessageStart {
+                id: Some("m1".into()),
+                model: None,
+            },
+            StreamEvent::Usage {
+                usage: Usage {
+                    input_tokens: 9,
+                    ..Default::default()
+                },
+            },
+            StreamEvent::Stop {
+                reason: "refusal".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn content_free_refusal_assembles_for_every_client() {
+        let evs = content_free_refusal();
+        let a = assemble(ApiDialect::AnthropicMessages, "m", &evs);
+        assert_eq!(a["stop_reason"], "refusal");
+        assert_eq!(a["content"], json!([]));
+        let c = assemble(ApiDialect::OpenaiChat, "m", &evs);
+        assert_eq!(c["choices"][0]["finish_reason"], "content_filter");
+        let r = assemble(ApiDialect::OpenaiResponses, "m", &evs);
+        assert_eq!(r["status"], "incomplete");
+        assert_eq!(r["incomplete_details"]["reason"], "content_filter");
+    }
+
+    #[test]
+    fn content_free_refusal_streams_for_every_client() {
+        let evs = content_free_refusal();
+        let stream = |client: ApiDialect| {
+            let mut w = writer_for_producer(client, "m", pill_router_core::ModelFamily::Claude);
+            let mut s = String::new();
+            for e in &evs {
+                for b in w.write(e) {
+                    s.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            for b in w.finish() {
+                s.push_str(&String::from_utf8_lossy(&b));
+            }
+            crate::sse::SseParser::new()
+                .push(s.as_bytes())
+                .into_iter()
+                .filter_map(|f| serde_json::from_str::<Value>(&f.data).ok())
+                .collect::<Vec<Value>>()
+        };
+        let a = stream(ApiDialect::AnthropicMessages);
+        assert!(
+            a.iter()
+                .any(|f| f["type"] == "message_delta" && f["delta"]["stop_reason"] == "refusal"),
+            "{a:?}"
+        );
+        let c = stream(ApiDialect::OpenaiChat);
+        assert!(
+            c.iter()
+                .any(|f| f["choices"][0]["finish_reason"] == "content_filter"),
+            "{c:?}"
+        );
+        let r = stream(ApiDialect::OpenaiResponses);
+        assert!(
+            !r.iter().any(|f| f["type"] == "response.completed"),
+            "{r:?}"
+        );
+        let done = r
+            .iter()
+            .find(|f| f["type"] == "response.incomplete")
+            .expect("final response event");
+        assert_eq!(done["response"]["status"], "incomplete");
+        assert_eq!(
+            done["response"]["incomplete_details"]["reason"],
+            "content_filter"
+        );
+    }
+
+    #[test]
+    fn end_turn_responses_shape_is_unchanged() {
+        let ok = assemble(
+            ApiDialect::OpenaiResponses,
+            "m",
+            &[StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }],
+        );
+        assert_eq!(ok["status"], "completed");
+        assert!(ok.get("incomplete_details").is_none(), "{ok}");
     }
 }

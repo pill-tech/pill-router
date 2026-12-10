@@ -285,6 +285,48 @@ fn error_event(v: &Value) -> StreamEvent {
     }
 }
 
+/// Server-side, MCP, code execution and compaction blocks: real model output
+/// with no neutral form. Passthrough forwards them as they are.
+const OPAQUE_BLOCKS: [&str; 10] = [
+    "server_tool_use",
+    "web_search_tool_result",
+    "web_fetch_tool_result",
+    "tool_search_tool_result",
+    "mcp_tool_use",
+    "mcp_tool_result",
+    "code_execution_tool_result",
+    "bash_code_execution_tool_result",
+    "text_editor_code_execution_tool_result",
+    "compaction",
+];
+
+fn has_value(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+/// Whether a content block with no neutral form is still real output: a
+/// `redacted_thinking` block with data, or an opaque block holding anything
+/// beyond its `type`. Its content arrives later or not at all, so it shows up
+/// as [`StreamEvent::Progress`].
+fn opaque_block_is_output(b: &Value) -> bool {
+    match b.get("type").and_then(Value::as_str) {
+        Some("redacted_thinking") => b
+            .get("data")
+            .and_then(Value::as_str)
+            .is_some_and(|d| !d.is_empty()),
+        Some(t) if OPAQUE_BLOCKS.contains(&t) => b
+            .as_object()
+            .is_some_and(|o| o.iter().any(|(k, v)| k != "type" && has_value(v))),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub struct AnthropicDecoder {
     tools: HashMap<u64, String>,
@@ -353,6 +395,7 @@ impl Decoder for AnthropicDecoder {
                             });
                         }
                     }
+                    _ if opaque_block_is_output(b) => out.push(StreamEvent::Progress),
                     _ => {}
                 }
             }
@@ -377,6 +420,10 @@ impl Decoder for AnthropicDecoder {
                         id: self.tools.get(&idx).cloned().unwrap_or_default(),
                         arguments: s("partial_json"),
                     }),
+                    // Compaction content may stream after an empty start block.
+                    Some("compaction_delta") if !s("content").is_empty() => {
+                        out.push(StreamEvent::Progress)
+                    }
                     _ => {}
                 }
             }
@@ -437,6 +484,7 @@ pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
                     arguments: input.to_string(),
                 });
             }
+            _ if opaque_block_is_output(b) => out.push(StreamEvent::Progress),
             _ => {}
         }
     }
@@ -770,5 +818,103 @@ mod writer_tests {
             &evs,
         );
         assert!(s.contains("gemini-sig"));
+    }
+
+    fn decode_stream(frames: &[Value]) -> Vec<StreamEvent> {
+        let mut d = AnthropicDecoder::default();
+        frames
+            .iter()
+            .flat_map(|v| {
+                d.frame(&SseFrame {
+                    event: v["type"].as_str().map(str::to_string),
+                    data: v.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    fn start(b: Value) -> Value {
+        json!({"type": "content_block_start", "index": 0, "content_block": b})
+    }
+
+    #[test]
+    fn opaque_blocks_are_progress_when_they_hold_something() {
+        let output = [
+            json!({"type": "redacted_thinking", "data": "EmwKAhgBEgy"}),
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
+            json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+                "content": [{"type": "web_search_result", "url": "https://example.com"}]}),
+            json!({"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "f", "server_name": "s"}),
+            json!({"type": "mcp_tool_result", "tool_use_id": "mcptoolu_1", "content": []}),
+            json!({"type": "code_execution_tool_result", "tool_use_id": "t", "content": {}}),
+            json!({"type": "bash_code_execution_tool_result", "tool_use_id": "t"}),
+            json!({"type": "text_editor_code_execution_tool_result", "tool_use_id": "t"}),
+            json!({"type": "compaction", "content": "summary"}),
+            json!({"type": "web_fetch_tool_result", "tool_use_id": "srvtoolu_2",
+                "content": {"type": "web_fetch_result", "url": "https://example.com"}}),
+            json!({"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_3",
+                "content": {"type": "tool_search_tool_search_result", "tool_references": []}}),
+        ];
+        for b in output {
+            assert_eq!(
+                decode_stream(&[start(b.clone())]),
+                vec![StreamEvent::Progress],
+                "{b}"
+            );
+            let evs = decode_json(&json!({"id": "m", "content": [b.clone()],
+                "stop_reason": "end_turn"}));
+            assert!(evs.contains(&StreamEvent::Progress), "{b}: {evs:?}");
+        }
+    }
+
+    #[test]
+    fn empty_opaque_blocks_and_content_free_turns_are_not_progress() {
+        for b in [
+            json!({"type": "redacted_thinking", "data": ""}),
+            json!({"type": "redacted_thinking"}),
+            json!({"type": "compaction"}),
+            json!({"type": "compaction", "content": ""}),
+            json!({"type": "server_tool_use", "input": {}}),
+            json!({"type": "some_future_block", "data": "x"}),
+            json!({"type": "text", "text": ""}),
+        ] {
+            assert!(
+                !decode_stream(&[start(b.clone())])
+                    .iter()
+                    .any(StreamEvent::is_progress),
+                "{b}"
+            );
+            let evs = decode_json(&json!({"id": "m", "content": [b.clone()],
+                "stop_reason": "end_turn", "usage": {"output_tokens": 0}}));
+            assert!(!evs.iter().any(StreamEvent::is_progress), "{b}: {evs:?}");
+        }
+        let turn = decode_stream(&[
+            json!({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 3}}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 0}}),
+            json!({"type": "message_stop"}),
+        ]);
+        assert!(!turn.iter().any(StreamEvent::is_progress), "{turn:?}");
+    }
+
+    #[test]
+    fn compaction_deltas_with_content_are_progress() {
+        let delta = |c: &str| {
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "compaction_delta", "content": c}})
+        };
+        assert_eq!(decode_stream(&[delta("sum")]), vec![StreamEvent::Progress]);
+        assert!(decode_stream(&[delta("")]).is_empty());
+    }
+
+    #[test]
+    fn refusal_stop_is_progress_in_stream_and_json() {
+        let evs = decode_stream(&[
+            json!({"type": "message_start", "message": {"id": "m"}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "refusal"}}),
+        ]);
+        assert!(evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        let evs = decode_json(&json!({"id": "m", "content": [], "stop_reason": "refusal"}));
+        assert!(evs.iter().any(StreamEvent::is_progress), "{evs:?}");
     }
 }
