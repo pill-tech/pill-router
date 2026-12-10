@@ -139,6 +139,9 @@ fn route_test_with_cfg(
                     }
                 }
             }
+            // A sticky target waiting out a short lock leads the plan but
+            // keeps its skip in its own tier: it is not skipped.
+            skipped.retain(|(k, _)| !chain.contains(k));
             RouteTestReport {
                 model: plan.model.clone(),
                 session: session.map(str::to_string),

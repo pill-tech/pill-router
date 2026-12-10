@@ -32,6 +32,11 @@ export interface QuotaLock {
   reason: string
 }
 
+/** A lock on one model of an account, such as a model its plan does not include. */
+export interface ModelQuotaLock extends QuotaLock {
+  model: string
+}
+
 export type GrantScope = { type: "all_models" } | { type: "scoped"; value: string }
 
 export interface AccountGrant {
@@ -65,6 +70,7 @@ export interface Account {
   credential_expires_at: Iso | null
   buckets: QuotaBucket[]
   lock: QuotaLock | null
+  model_locks?: ModelQuotaLock[]
   active_sessions: number
   grants: AccountGrant[]
 }

@@ -11,7 +11,7 @@ use axum::routing::post;
 use chrono::Duration;
 use common::*;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
-use pill_router_core::routing::{LockKind, account_model_key};
+use pill_router_core::routing::{AffinityDecision, LockKind, account_model_key};
 use pill_router_core::usage::ErrorProvenance;
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde_json::{Value, json};
@@ -536,6 +536,126 @@ async fn pinned_session_fails_over_rebinds_and_stays_without_waiting() {
     assert_eq!(up.hits_for("a"), 2);
     assert_eq!(up.hits().last(), Some(&("b".into(), TERRA.into())));
     assert_eq!(refusals(&h), 1);
+}
+
+#[tokio::test]
+async fn pinned_session_waiting_out_a_short_lock_then_refused_is_400_at_once() {
+    // `b` either is already known to refuse the model (pair-locked, never
+    // asked) or refuses it on this request.
+    for b_locked in [true, false] {
+        let up = Upstream::default();
+        let h = harness(&up.spawn().await);
+        let session = [("x-session-id", "s1")];
+        let (st, body) = ask_with(&h, TERRA, &session).await;
+        assert_eq!(st, 200, "{body}");
+        assert!(body.contains("from a"), "{body}");
+
+        up.refuse("a", TERRA);
+        up.refuse("b", TERRA);
+        let locks = h.router.locks();
+        let now = h.router.now();
+        if b_locked {
+            locks.observe_rejection(
+                &account_model_key("b", TERRA),
+                LockKind::Hard,
+                now,
+                now + Duration::hours(1),
+                "plan does not include this model (model_not_in_accessible_catalog)",
+            );
+        }
+        // A short lock on the pinned account: the session waits for it,
+        // and its plan skip stays behind in the account's own tier.
+        locks.observe_rejection(
+            "acct:a",
+            LockKind::Transient,
+            now,
+            now + Duration::milliseconds(300),
+            "529",
+        );
+
+        // The first request after waiting is the plan refusal, not a 503.
+        let started = Instant::now();
+        let (st, body) = ask_with(&h, TERRA, &session).await;
+        assert_eq!(st, 400, "b_locked={b_locked}: {body}");
+        assert!(
+            body.contains("not supported when using Codex with a ChatGPT account"),
+            "{body}"
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+        assert_eq!(up.hits_for("a"), 2, "b_locked={b_locked}");
+        assert_eq!(up.hits_for("b"), usize::from(!b_locked));
+        let errors = h.db.recent_errors(20).unwrap();
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.kind == "all_targets_failed" || e.kind == "no_capacity"),
+            "{errors:?}"
+        );
+        assert_eq!(
+            lock_kind(&h, &account_model_key("a", TERRA)),
+            Some(LockKind::Hard)
+        );
+
+        // Later requests get the same 400 without asking either account.
+        let (st, body) = ask_with(&h, TERRA, &session).await;
+        assert_eq!(st, 400, "{body}");
+        assert!(body.contains("no account in this route can use"), "{body}");
+        assert_eq!(up.hits_for("a"), 2);
+        assert_eq!(up.hits_for("b"), usize::from(!b_locked));
+    }
+}
+
+#[tokio::test]
+async fn route_test_never_lists_the_waiting_sticky_target_as_skipped() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await);
+    let (st, body) = ask_with(&h, TERRA, &[("x-session-id", "s1")]).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("from a"), "{body}");
+
+    let locks = h.router.locks();
+    let now = h.router.now();
+    // The pinned account is briefly locked (the session waits for it); `b`
+    // is out of quota and stays skipped.
+    locks.observe_rejection(
+        "acct:a",
+        LockKind::Transient,
+        now,
+        now + Duration::seconds(5),
+        "529",
+    );
+    locks.observe_rejection(
+        "acct:b",
+        LockKind::Hard,
+        now,
+        now + Duration::hours(1),
+        "quota",
+    );
+
+    let report = pill_router_proxy::route_test(&h.state, TERRA, Some("s1")).await;
+    assert!(
+        matches!(
+            &report.affinity,
+            Some(AffinityDecision::WaitThenUse { target, .. }) if target == "acct:a"
+        ),
+        "{:?}",
+        report.affinity
+    );
+    assert_eq!(report.selected.as_deref(), Some("acct:a"));
+    assert_eq!(report.chain, ["acct:a"]);
+    assert!(
+        report.skipped.iter().all(|(k, _)| k != "acct:a"),
+        "{:?}",
+        report.skipped
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|(k, why)| k == "acct:b" && why.starts_with("LOCKED:Hard")),
+        "{:?}",
+        report.skipped
+    );
 }
 
 #[tokio::test]

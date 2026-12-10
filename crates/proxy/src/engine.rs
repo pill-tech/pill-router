@@ -189,13 +189,21 @@ fn model_unsupported_reason(code: &str) -> String {
 /// request) refused it now (`unsupported`, key -> reason). At least one must
 /// have refused. Anything else (quota, locks, sign-in, failures) means the
 /// model is only out of capacity for now: `None`, and the caller answers 503.
+///
+/// A skip for a target that is also in `remaining` is stale: the target was
+/// promoted into the plan anyway (a sticky session waiting out a short lock
+/// keeps its `LOCKED:Transient` skip in its own tier), so it is judged only
+/// by how this request went for it.
 fn model_unsupported_everywhere(
     skipped: &[(String, String)],
     remaining: &[String],
     unsupported: &HashMap<String, String>,
 ) -> Option<String> {
     let mut reason = None;
-    for (_, why) in skipped {
+    for (key, why) in skipped {
+        if remaining.contains(key) {
+            continue;
+        }
         match why.strip_prefix(MODEL_UNSUPPORTED) {
             Some(r) => {
                 reason.get_or_insert_with(|| r.trim_start_matches(':').to_string());
@@ -2759,12 +2767,15 @@ impl<'a> Engine<'a> {
                     }
                     o
                 }
-                Err((ErrorKind::Invalid, Some(StatusCode::BAD_REQUEST), _, text))
-                    if crate::canonical::account_model_unsupported(&text, &self.plan.model)
-                        .is_some() =>
-                {
-                    let code = crate::canonical::account_model_unsupported(&text, &self.plan.model)
-                        .unwrap_or_default();
+                Err((ErrorKind::Invalid, status, _, text)) => {
+                    let refused = if status == Some(StatusCode::BAD_REQUEST) {
+                        crate::canonical::account_model_unsupported(&text, &self.plan.model)
+                    } else {
+                        None
+                    };
+                    let Some(code) = refused else {
+                        return Outcome::Client(self.invalid_request(status, &text, ot.dialect));
+                    };
                     let reason = model_unsupported_reason(code);
                     // This account's plan does not include the model: lock
                     // only the (account, model) pair and try the next
@@ -2800,9 +2811,6 @@ impl<'a> Engine<'a> {
                         ),
                         reason,
                     }
-                }
-                Err((ErrorKind::Invalid, status, _, text)) => {
-                    Outcome::Client(self.invalid_request(status, &text, ot.dialect))
                 }
                 Err((ErrorKind::QuotaExhausted, status, headers, text))
                     if scoped_rejection.is_some() =>
@@ -3222,17 +3230,13 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 &format!("unknown model `{m}`"),
             );
         }
-        Err(RouteError::NoCapacity { ref skipped, .. })
-            if model_unsupported_everywhere(skipped, &[], &HashMap::new()).is_some() =>
-        {
-            // Every account's plan recently refused this model (and nothing
-            // else is enabled): the same 400 as the refusal itself, never a
-            // retryable 503.
-            let reason =
-                model_unsupported_everywhere(skipped, &[], &HashMap::new()).unwrap_or_default();
-            return model_unsupported_response(state, client, &ctx.model, &reason);
-        }
-        Err(e @ RouteError::NoCapacity { .. }) => {
+        Err(ref e @ RouteError::NoCapacity { ref skipped, .. }) => {
+            if let Some(reason) = model_unsupported_everywhere(skipped, &[], &HashMap::new()) {
+                // Every account's plan recently refused this model (and
+                // nothing else is enabled): the same 400 as the refusal
+                // itself, never a retryable 503.
+                return model_unsupported_response(state, client, &ctx.model, &reason);
+            }
             record_error(
                 state,
                 ErrorProvenance::Local,
@@ -3492,6 +3496,53 @@ mod tests {
             );
         }
         h
+    }
+
+    #[test]
+    fn a_stale_skip_for_a_target_that_was_tried_does_not_hide_its_refusal() {
+        let plan_reason = "plan does not include this model (model_not_in_accessible_catalog)";
+        let refused = format!("{MODEL_UNSUPPORTED}:{plan_reason}");
+        let skipped = vec![
+            // A sticky account waiting out a short lock keeps this skip in
+            // its own tier while it is promoted into the plan and tried.
+            ("acct:a".to_string(), "LOCKED:Transient:529".to_string()),
+            ("acct:b".to_string(), refused.clone()),
+        ];
+        let remaining = vec!["acct:a".to_string()];
+        let unsupported = HashMap::from([("acct:a".to_string(), plan_reason.to_string())]);
+        assert_eq!(
+            model_unsupported_everywhere(&skipped, &remaining, &unsupported).as_deref(),
+            Some(plan_reason)
+        );
+        // Tried but not refused (it stayed locked, or failed): still a 503.
+        assert_eq!(
+            model_unsupported_everywhere(&skipped, &remaining, &HashMap::new()),
+            None
+        );
+        // A transient skip for a target that was never tried: a 503.
+        let skipped = vec![
+            ("acct:a".to_string(), refused.clone()),
+            ("acct:c".to_string(), "LOCKED:Transient:529".to_string()),
+        ];
+        assert_eq!(
+            model_unsupported_everywhere(&skipped, &remaining, &unsupported),
+            None
+        );
+        // Disabled targets never count either way.
+        let skipped = vec![
+            ("acct:c".to_string(), DISABLED.to_string()),
+            ("acct:b".to_string(), refused),
+        ];
+        assert_eq!(
+            model_unsupported_everywhere(&skipped, &[], &HashMap::new()).as_deref(),
+            Some(plan_reason)
+        );
+        // Nothing refused at all: a 503.
+        let skipped = vec![("acct:c".to_string(), DISABLED.to_string())];
+        assert_eq!(
+            model_unsupported_everywhere(&skipped, &[], &HashMap::new()),
+            None
+        );
     }
 
     #[test]

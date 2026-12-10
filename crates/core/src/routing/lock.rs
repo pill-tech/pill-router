@@ -201,6 +201,20 @@ impl QuotaLockTable {
             .collect()
     }
 
+    /// Active locks whose key starts with `prefix`, such as one account's
+    /// per-model locks (`acct:{id}:`), sorted by key.
+    pub fn snapshot_prefix(&self, prefix: &str, now: DateTime<Utc>) -> Vec<(String, QuotaLock)> {
+        let mut out: Vec<(String, QuotaLock)> = self
+            .locks
+            .read()
+            .iter()
+            .filter(|(k, l)| k.starts_with(prefix) && l.active_at(now))
+            .map(|(k, l)| (k.clone(), l.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     pub fn clear(&self, target: &str) {
         self.locks.write().remove(target);
         self.streaks.write().remove(target);
@@ -410,5 +424,34 @@ mod tests {
         assert!(table.get("acct:ab:m1", t(1)).is_some());
         assert!(table.get("acct:b:m1", t(1)).is_some());
         assert_eq!(table.transient_streak("acct:b:m1"), 1);
+    }
+
+    #[test]
+    fn snapshot_prefix_lists_active_matching_locks_in_key_order() {
+        let table = QuotaLockTable::new();
+        table.observe_rejection("acct:a:m2", LockKind::Hard, t(0), t(3600), "plan");
+        table.observe_rejection("acct:a:m1", LockKind::Transient, t(0), t(30), "529");
+        table.observe_rejection("acct:a:m3", LockKind::Hard, t(0), t(5), "short");
+        table.observe_rejection("acct:a", LockKind::Hard, t(0), t(3600), "quota");
+        table.observe_rejection("acct:ab:m1", LockKind::Hard, t(0), t(3600), "x");
+        table.observe_rejection("acct:b:m1", LockKind::Hard, t(0), t(3600), "x");
+        let keys = |now| {
+            table
+                .snapshot_prefix("acct:a:", now)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        // `acct:a:` never matches `acct:ab:m1` nor the account key itself.
+        assert_eq!(keys(t(1)), ["acct:a:m1", "acct:a:m2", "acct:a:m3"]);
+        // Expired locks drop out.
+        assert_eq!(keys(t(10)), ["acct:a:m1", "acct:a:m2"]);
+        assert_eq!(keys(t(30)), ["acct:a:m2"]);
+        let l = &table.snapshot_prefix("acct:a:", t(30))[0].1;
+        assert_eq!((l.kind, l.reason.as_str()), (LockKind::Hard, "plan"));
+        // Cleared locks drop out too.
+        table.clear_prefix("acct:a:");
+        assert!(keys(t(1)).is_empty());
+        assert_eq!(table.snapshot_prefix("acct:ab:", t(1)).len(), 1);
     }
 }

@@ -93,6 +93,22 @@ impl ControlPlane {
         let now = self.clock.now();
         let quota = self.router.quotas().get(id);
         let lock = self.router.locks().get(&account_key(id), now);
+        // Locks on single models of this account (`acct:{id}:{model}`), such
+        // as a model its plan does not include.
+        let prefix = format!("{}:", account_key(id));
+        let model_locks: Vec<Value> = self
+            .router
+            .locks()
+            .snapshot_prefix(&prefix, now)
+            .into_iter()
+            .map(|(key, l)| {
+                json!({
+                    "model": key.strip_prefix(&prefix).unwrap_or(&key),
+                    "kind": l.kind, "rejected_at": l.rejected_at,
+                    "until": l.until, "reason": l.reason,
+                })
+            })
+            .collect();
         let grants: Vec<Value> = self
             .db
             .list_grants()?
@@ -140,6 +156,7 @@ impl ControlPlane {
             "credential_expires_at": rec.as_ref().and_then(|r| r.credential_expires_at),
             "buckets": quota.as_ref().map(|q| q.buckets.clone()).unwrap_or_default(),
             "lock": lock,
+            "model_locks": model_locks,
             "active_sessions": self.router.active_sessions(&account_key(id)),
             "grants": grants,
         }))

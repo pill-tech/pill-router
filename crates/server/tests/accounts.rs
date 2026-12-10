@@ -717,3 +717,100 @@ async fn health_check_keeps_the_configured_plan_when_the_profile_fails() {
     assert_eq!(h.services.config.revision(), rev, "no config write");
     assert!(config_file(&h).contains("plan_tier = \"max_20x\""));
 }
+
+#[tokio::test]
+async fn listed_accounts_show_their_own_per_model_locks() {
+    use chrono::Duration;
+    use pill_router_core::routing::{LockKind, account_key, account_model_key};
+    let h = harness().await;
+    // `cc-1b` shares the `cc-1` prefix: its locks must never show on `cc-1`.
+    add_account(&h, "cc-1b", "claude_code", "Prefix twin");
+    let locks = h.services.pool.locks();
+    let now = h.services.pool.now();
+    let plan = "plan does not include this model (model_not_supported)";
+    locks.observe_rejection(
+        &account_model_key("cc-1", "claude-opus-5-5"),
+        LockKind::Hard,
+        now,
+        now + Duration::hours(1),
+        plan,
+    );
+    locks.observe_rejection(
+        &account_model_key("cc-1", "claude-fable-5-1"),
+        LockKind::Transient,
+        now,
+        now + Duration::minutes(5),
+        "529",
+    );
+    // Already expired: never listed.
+    locks.observe_rejection(
+        &account_model_key("cc-1", "claude-haiku-5-5"),
+        LockKind::Hard,
+        now - Duration::hours(2),
+        now - Duration::hours(1),
+        "old",
+    );
+    locks.observe_rejection(
+        &account_model_key("cc-1b", "claude-opus-5-5"),
+        LockKind::Hard,
+        now,
+        now + Duration::hours(1),
+        "twin",
+    );
+    // The account-wide lock stays under `lock`, not `model_locks`.
+    locks.observe_rejection(
+        &account_key("cc-1"),
+        LockKind::Transient,
+        now,
+        now + Duration::minutes(1),
+        "busy",
+    );
+
+    let a = listed(&h, "cc-1").await;
+    assert_eq!(a["lock"]["reason"], "busy");
+    let ml = a["model_locks"].as_array().unwrap();
+    let models: Vec<&str> = ml.iter().map(|l| l["model"].as_str().unwrap()).collect();
+    assert_eq!(models, ["claude-fable-5-1", "claude-opus-5-5"]);
+    assert_eq!(ml[1]["kind"], "hard");
+    assert_eq!(ml[1]["reason"], plan);
+    assert!(ml[1]["rejected_at"].is_string() && ml[1]["until"].is_string());
+    assert_eq!(ml[0]["kind"], "transient");
+
+    let twin = listed(&h, "cc-1b").await;
+    let tl = twin["model_locks"].as_array().unwrap();
+    assert_eq!(tl.len(), 1);
+    assert_eq!(
+        (&tl[0]["model"], &tl[0]["reason"]),
+        (&json!("claude-opus-5-5"), &json!("twin"))
+    );
+    assert_eq!(listed(&h, "ag-1").await["model_locks"], json!([]));
+
+    // MCP `accounts_list` carries the same view.
+    let r = mcp(
+        &h.app,
+        "tools/call",
+        json!({"name": "accounts_list", "arguments": {}}),
+        None,
+    )
+    .await;
+    let via_mcp = r.body["result"]["structuredContent"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "cc-1")
+        .cloned()
+        .unwrap();
+    assert_eq!(via_mcp["model_locks"], a["model_locks"]);
+
+    // Cleared locks drop out; the twin's stays.
+    locks.clear(&account_model_key("cc-1", "claude-opus-5-5"));
+    locks.clear(&account_model_key("cc-1", "claude-fable-5-1"));
+    assert_eq!(listed(&h, "cc-1").await["model_locks"], json!([]));
+    assert_eq!(
+        listed(&h, "cc-1b").await["model_locks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}

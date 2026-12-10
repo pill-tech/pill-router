@@ -217,7 +217,21 @@ export function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`
 }
 
+/** `code` is `PREFIX` or `PREFIX:detail`; returns the detail ("" when bare), or null for another code. */
+function codeDetail(code: string, prefix: string): string | null {
+  if (code === prefix) return ""
+  return code.startsWith(`${prefix}:`) ? code.slice(prefix.length + 1) : null
+}
+
 export function skipReason(code: string): string {
+  // Lock details can hold raw upstream bodies: never shown here.
+  if (codeDetail(code, "MODEL_UNSUPPORTED") !== null) return "Plan doesn't include this model"
+  if (codeDetail(code, "LOCKED:Hard") !== null) return "Out of quota"
+  if (codeDetail(code, "LOCKED:Transient") !== null) return "Cooling down"
+  const exhausted = codeDetail(code, "EXHAUSTED")
+  if (exhausted !== null) return exhausted ? `Out of quota (${bucketLabel(exhausted)})` : "Out of quota"
+  const ineligible = codeDetail(code, "INELIGIBLE")
+  if (ineligible !== null) return ineligible ? `Not eligible (${bucketLabel(ineligible)})` : "Not eligible"
   const map: Record<string, string> = {
     DISABLED: "Disabled",
     BREAKER_OPEN: "Breaker open",
@@ -226,6 +240,7 @@ export function skipReason(code: string): string {
     NO_KEYS: "No keys",
     NEEDS_SIGNIN: "Needs sign-in",
     VALIDATION_REQUIRED: "Needs verification",
+    UNKNOWN: "Not configured",
   }
   return map[code] ?? code.replace(/_/g, " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase())
 }

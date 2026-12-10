@@ -68,4 +68,29 @@ describe("format", () => {
     expect(skipReason("BREAKER_OPEN")).toBe("Breaker open")
     expect(skipReason("DAILY_SPEND_CAP")).toBe("Daily cap reached")
   })
+
+  test("a plan refusal reads in plain English, with or without its detail", () => {
+    expect(skipReason("MODEL_UNSUPPORTED")).toBe("Plan doesn't include this model")
+    expect(skipReason("MODEL_UNSUPPORTED:plan does not include this model (model_not_in_accessible_catalog)")).toBe(
+      "Plan doesn't include this model"
+    )
+  })
+
+  test("locks, exhausted and ineligible quotas read in plain English", () => {
+    expect(skipReason("LOCKED:Hard")).toBe("Out of quota")
+    expect(skipReason("LOCKED:Hard:unified rate limit rejected")).toBe("Out of quota")
+    const raw = skipReason('LOCKED:Hard:{"type":"error","error":{"type":"rate_limit_error"}}')
+    expect(raw).toBe("Out of quota")
+    expect(raw).not.toMatch(/[{}"]|rate.limit/)
+    expect(skipReason("LOCKED:Transient")).toBe("Cooling down")
+    expect(skipReason("LOCKED:Transient:529")).toBe("Cooling down")
+    expect(skipReason("EXHAUSTED")).toBe("Out of quota")
+    expect(skipReason("EXHAUSTED:five_hour")).toBe("Out of quota (5 hour)")
+    expect(skipReason("EXHAUSTED:scoped_weekly:fable")).toBe("Out of quota (Fable weekly)")
+    expect(skipReason("INELIGIBLE")).toBe("Not eligible")
+    expect(skipReason("INELIGIBLE:seven_day")).toBe("Not eligible (Weekly)")
+    expect(skipReason("UNKNOWN")).toBe("Not configured")
+    expect(skipReason("target no longer in route")).toBe("Target no longer in route")
+    expect(skipReason("NEEDS_SIGNIN")).toBe("Needs sign-in")
+  })
 })
