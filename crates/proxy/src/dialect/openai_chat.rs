@@ -420,6 +420,75 @@ fn image_event(img: &Value) -> Option<StreamEvent> {
     }
 }
 
+/// Reasoning carried by a Chat Completions `delta` or `message`.
+///
+/// The plain `reasoning_content` / `reasoning` string wins; the structured
+/// `reasoning_details` array (`reasoning.text`, `reasoning.summary`,
+/// `reasoning.encrypted`) supplies text only when no plain string is present,
+/// since upstreams that send both mirror the same text in each. An opaque
+/// entry with no readable text but a non-empty payload (encrypted `data`, or
+/// only a thinking `signature`) is still real output: it yields a
+/// [`StreamEvent::Progress`] marker. Gemini thought signatures (`format`
+/// `google-gemini*`) are the exception: Gemini can end an empty reply with a
+/// signed empty part, which must stay an empty completion, as it does for
+/// native Gemini. Readable text counts whatever the `format`.
+fn reasoning_events(m: &Value, out: &mut Vec<StreamEvent>) {
+    fn non_empty(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+    let plain = non_empty(m.get("reasoning_content")).or_else(|| non_empty(m.get("reasoning")));
+    if let Some(r) = plain {
+        out.push(StreamEvent::ThinkingDelta {
+            text: r.to_string(),
+        });
+        return;
+    }
+    let mut text = String::new();
+    let mut opaque = false;
+    for e in m
+        .get("reasoning_details")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(t) = non_empty(e.get("text")).or_else(|| non_empty(e.get("summary"))) {
+            text.push_str(t);
+        } else if (non_empty(e.get("data")).is_some() || non_empty(e.get("signature")).is_some())
+            && !is_gemini_format(e)
+        {
+            opaque = true;
+        }
+    }
+    if !text.is_empty() {
+        out.push(StreamEvent::ThinkingDelta { text });
+    } else if opaque {
+        out.push(StreamEvent::Progress);
+    }
+}
+
+/// A `reasoning_details` entry produced by a Gemini model (`format`
+/// `google-gemini-v1`, `google-gemini-v2`, ...).
+fn is_gemini_format(e: &Value) -> bool {
+    const PREFIX: &str = "google-gemini";
+    e.get("format")
+        .and_then(Value::as_str)
+        .and_then(|f| f.get(..PREFIX.len()))
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+}
+
+/// A refusal carried by a Chat Completions `delta` or `message`.
+fn refusal_event(m: &Value, out: &mut Vec<StreamEvent>) {
+    if let Some(r) = m
+        .get("refusal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(StreamEvent::RefusalDelta {
+            text: r.to_string(),
+        });
+    }
+}
+
 #[derive(Default)]
 pub struct ChatDecoder {
     started: bool,
@@ -467,16 +536,7 @@ impl Decoder for ChatDecoder {
             .flatten()
         {
             let d = choice.get("delta").unwrap_or(&Value::Null);
-            if let Some(r) = d
-                .get("reasoning_content")
-                .or_else(|| d.get("reasoning"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                out.push(StreamEvent::ThinkingDelta {
-                    text: r.to_string(),
-                });
-            }
+            reasoning_events(d, &mut out);
             if let Some(t) = d
                 .get("content")
                 .and_then(Value::as_str)
@@ -486,6 +546,7 @@ impl Decoder for ChatDecoder {
                     text: t.to_string(),
                 });
             }
+            refusal_event(d, &mut out);
             for tc in d
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -556,16 +617,7 @@ pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
         .flatten()
     {
         let m = choice.get("message").unwrap_or(&Value::Null);
-        if let Some(r) = m
-            .get("reasoning_content")
-            .or_else(|| m.get("reasoning"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            out.push(StreamEvent::ThinkingDelta {
-                text: r.to_string(),
-            });
-        }
+        reasoning_events(m, &mut out);
         if let Some(t) = m
             .get("content")
             .and_then(Value::as_str)
@@ -575,6 +627,7 @@ pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
                 text: t.to_string(),
             });
         }
+        refusal_event(m, &mut out);
         for tc in m
             .get("tool_calls")
             .and_then(Value::as_array)
@@ -869,6 +922,196 @@ mod done_tests {
         let call = r#"{"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]}}]}"#;
         d.frame(&data(call));
         assert_eq!(stops(&d.frame(&data("[DONE]"))), vec!["tool_use"]);
+    }
+}
+
+#[cfg(test)]
+mod reasoning_and_refusal_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Content events of one streamed delta (no `MessageStart`).
+    fn delta(d: Value) -> Vec<StreamEvent> {
+        let mut dec = ChatDecoder::default();
+        let chunk = json!({"id": "c", "model": "m", "choices": [{"index": 0, "delta": d}]});
+        dec.frame(&SseFrame {
+            event: None,
+            data: chunk.to_string(),
+        })
+        .into_iter()
+        .filter(|e| !matches!(e, StreamEvent::MessageStart { .. }))
+        .collect()
+    }
+
+    /// Content events of one non-streaming message.
+    fn message(m: Value) -> Vec<StreamEvent> {
+        decode_json(&json!({"id": "c", "model": "m", "choices": [{"index": 0, "message": m, "finish_reason": "stop"}]}))
+            .into_iter()
+            .filter(|e| !matches!(e, StreamEvent::MessageStart { .. } | StreamEvent::Stop { .. }))
+            .collect()
+    }
+
+    fn thinking(t: &str) -> StreamEvent {
+        StreamEvent::ThinkingDelta { text: t.into() }
+    }
+
+    fn refusal(t: &str) -> StreamEvent {
+        StreamEvent::RefusalDelta { text: t.into() }
+    }
+
+    #[test]
+    fn refusals_decode_in_stream_and_json() {
+        assert_eq!(
+            delta(json!({"refusal": "I can't help."})),
+            [refusal("I can't help.")]
+        );
+        assert_eq!(
+            message(json!({"content": null, "refusal": "No."})),
+            [refusal("No.")]
+        );
+        assert!(delta(json!({"refusal": ""})).is_empty());
+        assert!(delta(json!({"refusal": null})).is_empty());
+        assert!(message(json!({"content": "", "refusal": null})).is_empty());
+        assert!(
+            delta(json!({"refusal": "No."}))
+                .iter()
+                .any(StreamEvent::is_progress)
+        );
+    }
+
+    #[test]
+    fn refusals_round_trip_through_the_chat_writer() {
+        let mut w = ChatWriter::new("m");
+        let bytes: Vec<u8> = w
+            .write(&refusal("No."))
+            .into_iter()
+            .chain(w.finish())
+            .flat_map(|b| b.to_vec())
+            .collect();
+        let mut dec = ChatDecoder::default();
+        let evs: Vec<StreamEvent> = crate::sse::SseParser::new()
+            .push(&bytes)
+            .iter()
+            .flat_map(|f| dec.frame(f))
+            .collect();
+        assert!(evs.contains(&refusal("No.")), "{evs:?}");
+    }
+
+    #[test]
+    fn reasoning_details_text_and_summary_are_thinking() {
+        let d = json!({"reasoning_details": [
+            {"type": "reasoning.text", "text": "step one. ", "index": 0},
+            {"type": "reasoning.summary", "summary": "short", "index": 1}
+        ]});
+        assert_eq!(delta(d.clone()), [thinking("step one. short")]);
+        assert_eq!(message(d), [thinking("step one. short")]);
+    }
+
+    #[test]
+    fn opaque_reasoning_details_with_a_payload_are_progress() {
+        for d in [
+            json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "gAAAA"}]}),
+            json!({"reasoning_details": [{"type": "x", "data": "opaque"}]}),
+            // A signature-only entry (Claude thinking with its text omitted).
+            json!({"reasoning_details": [{"type": "reasoning.text", "signature": "EqQBCkgIBRAB"}]}),
+            json!({"reasoning_details": [{"type": "reasoning.text", "text": "", "signature": "EqQ"}]}),
+        ] {
+            assert_eq!(delta(d.clone()), [StreamEvent::Progress], "{d}");
+            assert_eq!(message(d.clone()), [StreamEvent::Progress], "{d}");
+        }
+        // Empty entries are nothing.
+        for d in [
+            json!({"reasoning_details": []}),
+            json!({"reasoning_details": [{"type": "reasoning.text", "text": ""}]}),
+            json!({"reasoning_details": [{"type": "x", "data": ""}]}),
+            json!({"reasoning_details": [{"type": "reasoning.encrypted"}]}),
+            json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": ""}]}),
+            json!({"reasoning_details": [{"type": "reasoning.text", "signature": ""}]}),
+        ] {
+            assert!(delta(d.clone()).is_empty(), "{d}");
+            assert!(message(d.clone()).is_empty(), "{d}");
+        }
+    }
+
+    #[test]
+    fn gemini_thought_signatures_in_reasoning_details_are_not_progress() {
+        for d in [
+            json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "EtcMsig",
+                "format": "google-gemini-v1", "index": 0}]}),
+            json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "EtcMsig",
+                "format": "google-gemini-v2", "index": 0}]}),
+            json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "EtcMsig",
+                "format": "Google-Gemini-V1"}]}),
+            json!({"reasoning_details": [{"type": "reasoning.text", "signature": "EtcMsig",
+                "format": "google-gemini-v1"}]}),
+        ] {
+            assert!(delta(d.clone()).is_empty(), "{d}");
+            assert!(message(d.clone()).is_empty(), "{d}");
+        }
+        // Readable Gemini reasoning is still thinking.
+        for e in [
+            json!({"type": "reasoning.text", "text": "plan", "format": "google-gemini-v1"}),
+            json!({"type": "reasoning.summary", "summary": "plan", "format": "google-gemini-v1"}),
+        ] {
+            let d = json!({"reasoning_details": [e]});
+            assert_eq!(delta(d.clone()), [thinking("plan")], "{d}");
+            assert_eq!(message(d.clone()), [thinking("plan")], "{d}");
+        }
+        // A signed Gemini answer is just its content.
+        let d = json!({"content": "hi", "reasoning_details": [{"type": "reasoning.encrypted",
+            "data": "EtcMsig", "format": "google-gemini-v1"}]});
+        let hi = [StreamEvent::TextDelta { text: "hi".into() }];
+        assert_eq!(delta(d.clone()), hi);
+        assert_eq!(message(d), hi);
+        // Other formats keep their opaque payload as progress.
+        for d in [
+            json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "x",
+                "format": "anthropic-claude-v1"}]}),
+            json!({"reasoning_details": [{"type": "reasoning.text", "signature": "EqQ",
+                "format": "anthropic-claude-v1"}]}),
+            json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "x",
+                "format": "openai-responses-v1"}]}),
+            json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "x",
+                "format": "gemini"}]}),
+            json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "x"}]}),
+        ] {
+            assert_eq!(delta(d.clone()), [StreamEvent::Progress], "{d}");
+            assert_eq!(message(d.clone()), [StreamEvent::Progress], "{d}");
+        }
+    }
+
+    #[test]
+    fn reasoning_details_never_double_the_plain_reasoning() {
+        for key in ["reasoning", "reasoning_content"] {
+            let d = json!({
+                key: "think",
+                "reasoning_details": [{"type": "reasoning.text", "text": "think"}]
+            });
+            assert_eq!(delta(d.clone()), [thinking("think")], "{key}");
+            assert_eq!(message(d), [thinking("think")], "{key}");
+        }
+        // Plain text plus an encrypted entry: just the text.
+        let d = json!({
+            "reasoning": "think",
+            "reasoning_details": [{"type": "reasoning.encrypted", "data": "gAAAA"}]
+        });
+        assert_eq!(delta(d), [thinking("think")]);
+    }
+
+    #[test]
+    fn reasoning_then_content_then_refusal_keep_their_order() {
+        assert_eq!(
+            delta(json!({
+                "reasoning_details": [{"type": "reasoning.text", "text": "t"}],
+                "content": "c",
+                "refusal": "r"
+            })),
+            [
+                thinking("t"),
+                StreamEvent::TextDelta { text: "c".into() },
+                refusal("r")
+            ]
+        );
     }
 }
 

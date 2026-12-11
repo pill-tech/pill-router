@@ -35,6 +35,42 @@ const REFUSAL_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start
 /// A genuine empty turn: `end_turn` with zero output tokens.
 const EMPTY_END_TURN_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
+/// A `max_tokens` truncation that spent one output token but streamed no
+/// content (a hidden reasoning token, or a `max_tokens: 1` probe).
+const MAX_TOKENS_SPENT_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// Omitted thinking cut at `max_tokens`: an empty thinking block whose only
+/// payload is its signature.
+const OMITTED_THINKING_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"EqQBCkgIBRABGAIiQOmitted\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":32000}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// `max_tokens` with zero output tokens: still an empty completion.
+const MAX_TOKENS_ZERO_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// `max_tokens` with no usage reported at all: still an empty completion.
+const MAX_TOKENS_NO_USAGE_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// `end_turn` that reports an output token but streamed nothing.
+const END_TURN_SPENT_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// Chat Completions `length` stop after one hidden output token.
+const CHAT_LENGTH_SPENT_SSE: &str = "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+
+/// Chat Completions `length` stop with zero output tokens.
+const CHAT_LENGTH_ZERO_SSE: &str = "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n";
+
+/// Chat Completions refusal carried in `delta.refusal`.
+const CHAT_REFUSAL_SSE: &str = "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"refusal\":\"I can't help with that.\"}}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+/// Chat Completions reply whose only output is encrypted reasoning.
+const CHAT_ENCRYPTED_REASONING_SSE: &str = "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"gAAAAB\"}]}}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+/// Gemini behind Chat Completions: only a signed empty part (an encrypted
+/// `google-gemini-v1` thought signature), no content.
+const CHAT_GEMINI_SIGNATURE_ONLY_SSE: &str = "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"EtcMsignature\",\"format\":\"google-gemini-v1\",\"index\":0}]}}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":812}}\n\ndata: [DONE]\n\n";
+
+/// The same signed Gemini part beside a real answer.
+const CHAT_GEMINI_SIGNED_ANSWER_SSE: &str = "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\",\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"EtcMsignature\",\"format\":\"google-gemini-v1\",\"index\":0}]}}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
 fn token(acct: &str) -> String {
     format!("at-empty-acct-{acct}-0001")
 }
@@ -91,7 +127,8 @@ impl Upstream {
     }
 }
 
-/// How a mock Anthropic API provider answers every request.
+/// How a mock API provider answers every request (an Anthropic body, or any
+/// raw SSE body with [`ApiReply::Raw`]).
 #[derive(Clone, Copy)]
 enum ApiReply {
     /// A `200 text/html` page: not an API response at all.
@@ -107,10 +144,12 @@ enum ApiReply {
     /// A well-formed `end_turn` stream with no output, sent with an
     /// upstream request id header.
     EmptyWithId(&'static str),
+    /// This exact SSE body.
+    Raw(&'static str),
 }
 
-/// Serves `reply` on both the Anthropic (`/v1/messages`) and the OpenAI
-/// Responses (`/responses`) paths.
+/// Serves `reply` on the Anthropic (`/v1/messages`), OpenAI Chat Completions
+/// (`/v1/chat/completions`) and OpenAI Responses (`/responses`) paths.
 async fn api_with(reply: ApiReply) -> (String, Recorder) {
     let rec = Recorder::default();
     let handler = post({
@@ -131,11 +170,13 @@ async fn api_with(reply: ApiReply) -> (String, Recorder) {
                     r.headers_mut().insert("request-id", id.parse().unwrap());
                     r
                 }
+                ApiReply::Raw(body) => sse(body),
             }
         }
     });
     let app = Router::new()
         .route("/v1/messages", handler.clone())
+        .route("/v1/chat/completions", handler.clone())
         .route("/responses", handler);
     (spawn(app).await, rec)
 }
@@ -1164,4 +1205,170 @@ async fn an_oauth_account_refusal_commits_without_trying_another_account() {
     assert_nothing_locked(&h, &all_keys());
     assert!(h.db.recent_errors(20).unwrap().is_empty());
     assert_eq!(bound(&h, "oauth-refusal").as_deref(), Some("acct:a"));
+}
+
+#[tokio::test]
+async fn a_max_tokens_truncation_that_spent_tokens_commits_on_the_first_target() {
+    let cases = [
+        ("/v1/messages", json!("max_tokens")),
+        ("/v1/chat/completions", json!("length")),
+        ("/v1/responses", json!(["incomplete", "max_output_tokens"])),
+    ];
+    for reply in [MAX_TOKENS_SPENT_SSE, OMITTED_THINKING_SSE] {
+        for (path, want) in &cases {
+            for stream in [true, false] {
+                let (h, first, second) = two_providers(ApiReply::Raw(reply)).await;
+                let (st, headers, body) = h.post(path, request(path, stream)).await;
+                let text = String::from_utf8_lossy(&body);
+                assert_eq!(st.as_u16(), 200, "{path} stream={stream}: {text}");
+                assert!(headers.get("x-should-retry").is_none());
+                assert_eq!(
+                    &stop_of(path, stream, &body),
+                    want,
+                    "{path} stream={stream}: {text}"
+                );
+                // no retry on a second target, no failure recorded
+                assert_eq!((first.count(), second.count()), (1, 0), "{path} {stream}");
+                assert!(!text.contains("from second"), "{text}");
+                let errors = h.db.recent_errors(20).unwrap();
+                assert!(errors.is_empty(), "{path} stream={stream}: {errors:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_passthrough_omitted_thinking_reply_reaches_the_client_byte_for_byte() {
+    let (h, first, second) = two_providers(ApiReply::Raw(OMITTED_THINKING_SSE)).await;
+    let (st, _, body) = h.post("/v1/messages", request("/v1/messages", true)).await;
+    assert_eq!(st.as_u16(), 200);
+    assert_eq!(String::from_utf8_lossy(&body), OMITTED_THINKING_SSE);
+    assert_eq!((first.count(), second.count()), (1, 0));
+}
+
+#[tokio::test]
+async fn content_free_stops_without_spent_tokens_still_fail_over_as_empty() {
+    for reply in [
+        MAX_TOKENS_ZERO_SSE,
+        MAX_TOKENS_NO_USAGE_SSE,
+        END_TURN_SPENT_SSE,
+    ] {
+        let (h, first, second) = two_providers(ApiReply::Raw(reply)).await;
+        let (st, _, body) = h.post("/v1/messages", request("/v1/messages", true)).await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(st.as_u16(), 200, "{text}");
+        assert!(text.contains("from second"), "{text}");
+        assert_eq!((first.count(), second.count()), (1, 1), "{reply}");
+        let errors = h.db.recent_errors(20).unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.target.as_deref() == Some("api:first") && e.kind == "empty_completion"),
+            "{reply}: {errors:?}"
+        );
+    }
+}
+
+/// One OpenAI-compatible Chat Completions provider, the only target.
+async fn solo_chat(reply: &'static str) -> (Harness, Recorder) {
+    let (base, rec) = api_with(ApiReply::Raw(reply)).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "chat"
+        dialect = "openai_chat"
+        base_url = "{base}/v1"
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["chat"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("chat", "sk-test-chat-000000001");
+    (h, rec)
+}
+
+#[tokio::test]
+async fn a_chat_length_stop_with_a_spent_token_is_a_200_not_a_503() {
+    for stream in [true, false] {
+        let path = "/v1/chat/completions";
+        let (h, rec) = solo_chat(CHAT_LENGTH_SPENT_SSE).await;
+        let (st, _, body) = h.post(path, request(path, stream)).await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(st.as_u16(), 200, "stream={stream}: {text}");
+        assert_eq!(stop_of(path, stream, &body), json!("length"), "{text}");
+        assert_eq!(rec.count(), 1);
+        assert!(h.db.recent_errors(20).unwrap().is_empty());
+    }
+    // With no output token it is still an empty completion (a retryable 503
+    // on a single-target route).
+    let (h, rec) = solo_chat(CHAT_LENGTH_ZERO_SSE).await;
+    let (st, _, body) = h
+        .post(
+            "/v1/chat/completions",
+            request("/v1/chat/completions", true),
+        )
+        .await;
+    assert_eq!(st.as_u16(), 503, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(rec.count(), 1);
+    let errors = h.db.recent_errors(20).unwrap();
+    assert!(
+        errors.iter().any(|e| e.kind == "empty_completion"),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_refusals_and_encrypted_reasoning_commit_on_the_only_target() {
+    for (reply, want) in [
+        (CHAT_REFUSAL_SSE, Some("I can't help with that.")),
+        (CHAT_ENCRYPTED_REASONING_SSE, None),
+    ] {
+        for stream in [true, false] {
+            let path = "/v1/chat/completions";
+            let (h, rec) = solo_chat(reply).await;
+            let (st, _, body) = h.post(path, request(path, stream)).await;
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(st.as_u16(), 200, "stream={stream}: {text}");
+            if let Some(want) = want {
+                assert!(text.contains(want), "stream={stream}: {text}");
+            }
+            assert_eq!(rec.count(), 1);
+            let errors = h.db.recent_errors(20).unwrap();
+            assert!(errors.is_empty(), "stream={stream}: {errors:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_gemini_signature_only_chat_reply_is_still_an_empty_completion() {
+    let path = "/v1/chat/completions";
+    let (h, rec) = solo_chat(CHAT_GEMINI_SIGNATURE_ONLY_SSE).await;
+    let (st, headers, body) = h.post(path, request(path, true)).await;
+    let text = String::from_utf8_lossy(&body);
+    // A single-target route ends in the retryable 503, never an empty 200.
+    assert_eq!(st.as_u16(), 503, "{text}");
+    assert!(headers.get("x-should-retry").is_none());
+    assert_eq!(rec.count(), 1);
+    let errors = h.db.recent_errors(20).unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.target.as_deref() == Some("api:chat") && e.kind == "empty_completion"),
+        "{errors:?}"
+    );
+    // The same signature beside a real answer, and a non-Gemini encrypted
+    // entry, both commit.
+    for reply in [CHAT_GEMINI_SIGNED_ANSWER_SSE, CHAT_ENCRYPTED_REASONING_SSE] {
+        let (h, rec) = solo_chat(reply).await;
+        let (st, _, body) = h.post(path, request(path, true)).await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(st.as_u16(), 200, "{text}");
+        assert_eq!(rec.count(), 1);
+        assert!(h.db.recent_errors(20).unwrap().is_empty(), "{text}");
+        if reply == CHAT_GEMINI_SIGNED_ANSWER_SSE {
+            assert!(text.contains("\"hi\""), "{text}");
+        }
+    }
 }

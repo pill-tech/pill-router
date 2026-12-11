@@ -515,7 +515,7 @@ pub async fn serve(
     }
 
     let app = build_router(&services);
-    let listener = tokio::net::TcpListener::bind(&bind)
+    let listener = bind_listener(&bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
     let listen_addr_file = ListenAddrFile::write(&cfg.server.data_dir, &listener);
@@ -544,6 +544,46 @@ pub async fn serve(
     services.harness.shutdown().await;
     drop(listen_addr_file);
     Ok(())
+}
+
+/// Connections the listen socket may queue before they are accepted. The OS
+/// caps it at its own limit (`net.core.somaxconn` on Linux); the standard
+/// `TcpListener::bind` asks for only 128, which a burst of agent turns
+/// opening connections at once can overflow (refused or stalled connects).
+const LISTEN_BACKLOG: u32 = 1024;
+
+/// Bind `bind` (`host:port`, IPv4, `[IPv6]:port` or a host name; port `0`
+/// picks a free one) and listen with [`LISTEN_BACKLOG`]. Like
+/// `TcpListener::bind`, each resolved address is tried in turn and the first
+/// that binds wins.
+pub async fn bind_listener(bind: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let mut last = None;
+    for addr in tokio::net::lookup_host(bind).await? {
+        match listen_on(addr) {
+            Ok(l) => return Ok(l),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "could not resolve to any address",
+        )
+    }))
+}
+
+fn listen_on(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    // As the standard listener does: a restart can rebind at once while old
+    // connections sit in TIME_WAIT.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(LISTEN_BACKLOG)
 }
 
 /// File name (under `<data_dir>/private`) holding the address `serve` is
@@ -607,6 +647,75 @@ mod tests {
         [[models.tiers]]
         target = { kind = "subscription_pool", provider = "claude_code" }
     "#;
+
+    #[tokio::test]
+    async fn bind_listener_takes_ipv4_ephemeral_ports_and_accepts() {
+        let l = bind_listener("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        assert!(addr.is_ipv4() && addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+        let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
+        let (_, peer) = accepted.unwrap();
+        assert_eq!(peer, client.unwrap().local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn bind_listener_takes_ipv6_and_host_names() {
+        // IPv6 may be off in a sandbox: only assert when loopback v6 exists.
+        if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            let addr = bind_listener("[::1]:0")
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            assert!(addr.is_ipv6() && addr.ip().is_loopback());
+            assert_ne!(addr.port(), 0);
+        }
+        let addr = bind_listener("localhost:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+    }
+
+    #[tokio::test]
+    async fn bind_listener_rejects_bad_addresses_and_taken_ports() {
+        for bad in ["", "127.0.0.1", "not an address", "127.0.0.1:99999"] {
+            assert!(bind_listener(bad).await.is_err(), "{bad:?}");
+        }
+        let held = bind_listener("127.0.0.1:0").await.unwrap();
+        let taken = held.local_addr().unwrap().to_string();
+        let err = bind_listener(&taken).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+    }
+
+    /// Linux only: more connections than the old 128 backlog all complete
+    /// their handshake while nothing accepts them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bind_listener_queues_more_than_128_pending_connections() {
+        const N: usize = 200;
+        let somaxconn = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if somaxconn <= N {
+            return;
+        }
+        let l = bind_listener("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let connects = (0..N).map(|_| {
+            tokio::time::timeout(
+                Duration::from_millis(2000),
+                tokio::net::TcpStream::connect(addr),
+            )
+        });
+        let results = futures::future::join_all(connects).await;
+        let ok = results.iter().filter(|r| matches!(r, Ok(Ok(_)))).count();
+        assert_eq!(ok, N);
+    }
 
     fn sess(v: &str) -> SessionKey {
         SessionKey {

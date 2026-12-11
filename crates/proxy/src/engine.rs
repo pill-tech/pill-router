@@ -411,6 +411,10 @@ enum Peek {
     Committed {
         buffered: Vec<Chunk>,
         ttft_ms: f64,
+        /// Set when the reply streamed no content but stopped on its token
+        /// budget after spending output tokens (see
+        /// [`EmptyInfo::is_token_budget_stop`]): its metadata, for the log.
+        budget_stop: Option<EmptyInfo>,
     },
     Failed {
         kind: ErrorKind,
@@ -479,6 +483,17 @@ impl EmptyInfo {
             }
         }
         info
+    }
+
+    /// A real API reply that spent output tokens and stopped on its token
+    /// budget: a truncation the caller must see (`max_tokens` / `length`),
+    /// not an empty completion to retry elsewhere. The tokens may be hidden
+    /// reasoning or a single token of a `max_tokens: 1` probe. Without any
+    /// output tokens reported it stays an empty completion.
+    fn is_token_budget_stop(&self) -> bool {
+        self.decoded
+            && self.stop_reason.as_deref() == Some("max_tokens")
+            && self.output_tokens.is_some_and(|n| n > 0)
     }
 
     /// ` (stop_reason=..., output_tokens=..., body=..., bytes=..., request_id=...)`,
@@ -583,9 +598,18 @@ async fn peek(
                     return Peek::Committed {
                         buffered,
                         ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        budget_stop: None,
                     };
                 }
-                return Peek::Empty(EmptyInfo::from_buffered(&buffered, source.body_kind()));
+                let info = EmptyInfo::from_buffered(&buffered, source.body_kind());
+                if info.is_token_budget_stop() {
+                    return Peek::Committed {
+                        buffered,
+                        ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        budget_stop: Some(info),
+                    };
+                }
+                return Peek::Empty(info);
             }
             Some(Err(e)) => {
                 return Peek::Failed {
@@ -621,6 +645,7 @@ async fn peek(
                     return Peek::Committed {
                         buffered,
                         ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        budget_stop: None,
                     };
                 }
             }
@@ -1961,6 +1986,22 @@ impl<'a> Engine<'a> {
         );
     }
 
+    /// A reply that streamed no content but stopped on its token budget
+    /// after spending output tokens: committed (the caller sees the real
+    /// `max_tokens` / `length` stop), logged so a target that truncates at a
+    /// token or two stays visible. Metadata only: no body bytes or text.
+    fn log_budget_stop(&self, t: &Target<'_>, info: &EmptyInfo, from: &'static str) {
+        tracing::info!(
+            target = %t.key,
+            model = %self.plan.model,
+            stop_reason = info.stop_reason.as_deref().unwrap_or("-"),
+            input_tokens = ?info.input_tokens,
+            output_tokens = ?info.output_tokens,
+            upstream_request_id = info.upstream_request_id.as_deref().unwrap_or("-"),
+            "committed a content-free token-budget stop from {from}"
+        );
+    }
+
     /// An empty completion from `t`: recorded, but the target is not locked,
     /// gets no transient strike or breaker failure, and is not retried warm.
     fn empty_completion(&self, t: &Target<'_>, msg: &str) -> Outcome {
@@ -2430,7 +2471,15 @@ impl<'a> Engine<'a> {
                     .map_err(|e| (ErrorKind::Transient, None, HeaderMap::new(), e))?;
                 let require_progress = self.ctx.endpoint != Endpoint::Compact;
                 match peek(&mut source, require_progress, started, deadline).await {
-                    Peek::Committed { buffered, ttft_ms } => {
+                    Peek::Committed {
+                        buffered,
+                        ttft_ms,
+                        budget_stop,
+                    } => {
+                        if let Some(mut info) = budget_stop {
+                            info.upstream_request_id = request_id;
+                            self.log_budget_stop(t, &info, "upstream");
+                        }
                         let producer = committed_family(t, &buffered);
                         let mode =
                             self.mode_for(dialect, source.body_kind(), passthrough_body, producer);
@@ -3139,7 +3188,14 @@ impl<'a> Engine<'a> {
             };
         let mut source = Source::Events(stream);
         Ok(match peek(&mut source, true, started, deadline).await {
-            Peek::Committed { buffered, ttft_ms } => Outcome::Done(
+            Peek::Committed {
+                buffered,
+                ttft_ms,
+                budget_stop,
+            } => Outcome::Done({
+                if let Some(info) = &budget_stop {
+                    self.log_budget_stop(&target, info, "harness");
+                }
                 self.commit(
                     &target,
                     source,
@@ -3151,8 +3207,8 @@ impl<'a> Engine<'a> {
                     None,
                     Some(first_err.clone()),
                 )
-                .await,
-            ),
+                .await
+            }),
             Peek::Failed { kind, message } => {
                 let typed = first_err.lock().unwrap_or_else(|p| p.into_inner()).take();
                 if let Some(e) = typed {
@@ -4536,11 +4592,15 @@ mod tests {
     }
 
     fn anthropic_source(body: &str) -> Source {
+        dialect_source(body, ApiDialect::AnthropicMessages)
+    }
+
+    fn dialect_source(body: &str, dialect: ApiDialect) -> Source {
         let parts: Vec<Result<Bytes, reqwest::Error>> = vec![Ok(Bytes::from(body.to_string()))];
         Source::Sse {
             body: futures::stream::iter(parts).boxed(),
             parser: SseParser::new(),
-            decoder: dialect::decoder_for(ApiDialect::AnthropicMessages),
+            decoder: dialect::decoder_for(dialect),
             done: false,
             idle: std::time::Duration::from_secs(5),
         }
@@ -4643,6 +4703,128 @@ mod tests {
                 "{b}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_max_tokens_stop_that_spent_tokens_commits() {
+        for n in [1, 32000] {
+            let Peek::Committed {
+                budget_stop: Some(info),
+                ..
+            } = peek_body(&content_free("max_tokens", n)).await
+            else {
+                panic!("max_tokens with {n} output tokens must commit as a budget stop");
+            };
+            assert_eq!(info.stop_reason.as_deref(), Some("max_tokens"));
+            assert_eq!(info.output_tokens, Some(n));
+            assert_eq!(info.input_tokens, Some(12));
+        }
+        // A reply with content commits on its progress, not as a budget stop.
+        let text = anthropic_sse(&[
+            json!({"type": "message_start", "message": {"id": "msg_1"}}),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": "cut of"}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                "usage": {"output_tokens": 2}}),
+        ]);
+        let Peek::Committed { budget_stop, .. } = peek_body(&text).await else {
+            panic!("text must commit");
+        };
+        assert!(budget_stop.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_gemini_reply_with_only_a_trailing_signature_stays_empty() {
+        let peek_gemini = |chunks: &[Value]| {
+            let body: String = chunks.iter().map(|v| format!("data: {v}\n\n")).collect();
+            async move {
+                let mut src = dialect_source(&body, ApiDialect::GeminiNative);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                peek(&mut src, true, Instant::now(), deadline).await
+            }
+        };
+        let usage = json!({"promptTokenCount": 5, "candidatesTokenCount": 0,
+            "thoughtsTokenCount": 812});
+        for part in [
+            json!({"text": "", "thoughtSignature": "AYsignature"}),
+            json!({"text": "", "thought": true, "thoughtSignature": "AYsignature"}),
+        ] {
+            let chunk = json!({"candidates": [{"content": {"role": "model", "parts": [part]},
+                "finishReason": "STOP"}], "usageMetadata": usage});
+            let Peek::Empty(info) = peek_gemini(&[chunk]).await else {
+                panic!("a signed empty Gemini reply must fail over: {part}");
+            };
+            assert!(info.decoded);
+            assert!(info.event_kinds.contains(&"signature_delta"), "{part}");
+        }
+        // The same signature on a real answer still commits.
+        let chunk = json!({"candidates": [{"content": {"role": "model", "parts": [
+            {"text": "hi", "thoughtSignature": "AYsignature"}]}, "finishReason": "STOP"}],
+            "usageMetadata": usage});
+        assert!(matches!(
+            peek_gemini(&[chunk]).await,
+            Peek::Committed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn content_free_stops_without_a_spent_budget_stay_empty() {
+        // max_tokens with no output tokens, or no usage at all.
+        let Peek::Empty(info) = peek_body(&content_free("max_tokens", 0)).await else {
+            panic!("max_tokens with 0 output tokens must stay empty");
+        };
+        assert_eq!(info.stop_reason.as_deref(), Some("max_tokens"));
+        let no_usage = anthropic_sse(&[
+            json!({"type": "message_start", "message": {"id": "msg_1"}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}),
+            json!({"type": "message_stop"}),
+        ]);
+        let Peek::Empty(info) = peek_body(&no_usage).await else {
+            panic!("max_tokens with no usage must stay empty");
+        };
+        assert_eq!(info.output_tokens, None);
+        // Any other stop with output tokens but no content stays empty.
+        for stop in ["end_turn", "tool_use", "stop_sequence"] {
+            assert!(
+                matches!(peek_body(&content_free(stop, 1)).await, Peek::Empty(_)),
+                "{stop}"
+            );
+        }
+        let no_stop = anthropic_sse(&[
+            json!({"type": "message_start", "message": {"id": "msg_1",
+                "usage": {"input_tokens": 3, "output_tokens": 5}}}),
+            json!({"type": "message_stop"}),
+        ]);
+        assert!(matches!(peek_body(&no_stop).await, Peek::Empty(_)));
+    }
+
+    #[tokio::test]
+    async fn omitted_thinking_with_only_a_signature_commits() {
+        let body = |sig: &str| {
+            anthropic_sse(&[
+                json!({"type": "message_start", "message": {"id": "msg_1", "model": "m",
+                    "usage": {"input_tokens": 3}}}),
+                json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "thinking", "thinking": ""}}),
+                json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": ""}}),
+                json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "signature_delta", "signature": sig}}),
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 0}}),
+                json!({"type": "message_stop"}),
+            ])
+        };
+        // Stop reason and usage are set so only the signature can commit it.
+        let sig = "S".repeat(140 * 1024);
+        assert!(matches!(
+            peek_body(&body(&sig)).await,
+            Peek::Committed { .. }
+        ));
+        assert!(matches!(peek_body(&body("")).await, Peek::Empty(_)));
     }
 
     #[tokio::test]

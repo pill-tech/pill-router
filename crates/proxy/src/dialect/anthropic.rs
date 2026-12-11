@@ -776,9 +776,15 @@ impl Decoder for AnthropicDecoder {
                     Some("thinking_delta") => out.push(StreamEvent::ThinkingDelta {
                         text: s("thinking"),
                     }),
-                    Some("signature_delta") => out.push(StreamEvent::SignatureDelta {
-                        signature: s("signature"),
-                    }),
+                    Some("signature_delta") => {
+                        let signature = s("signature");
+                        // With omitted thinking the signature is the only
+                        // payload of real reasoning output.
+                        if !signature.is_empty() {
+                            out.push(StreamEvent::Progress);
+                        }
+                        out.push(StreamEvent::SignatureDelta { signature });
+                    }
                     Some("input_json_delta") => out.push(StreamEvent::ToolCallDelta {
                         id: self.tools.get(&idx).cloned().unwrap_or_default(),
                         arguments: s("partial_json"),
@@ -832,6 +838,9 @@ pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
             Some(ContentPart::Thinking { text, signature }) => {
                 out.push(StreamEvent::ThinkingDelta { text });
                 if let Some(s) = signature {
+                    if !s.is_empty() {
+                        out.push(StreamEvent::Progress);
+                    }
                     out.push(StreamEvent::SignatureDelta { signature: s });
                 }
             }
@@ -890,6 +899,9 @@ pub struct AnthropicWriter {
     /// not Claude: a foreign signature echoed back to a Claude upstream breaks
     /// the conversation (the router re-injects it for the right family itself).
     keep_signatures: bool,
+    /// The open thinking block has a signature: it takes further signature
+    /// chunks and closes on the next event of any other kind.
+    signed: bool,
 }
 
 impl AnthropicWriter {
@@ -903,6 +915,7 @@ impl AnthropicWriter {
             stop: None,
             saw_tool: false,
             keep_signatures: true,
+            signed: false,
         }
     }
 
@@ -931,6 +944,7 @@ impl AnthropicWriter {
     }
 
     fn close(&mut self, out: &mut Vec<Bytes>) {
+        self.signed = false;
         if let Some((_, idx, _)) = self.open.take() {
             out.push(frame(
                 Some("content_block_stop"),
@@ -983,6 +997,17 @@ impl AnthropicWriter {
 impl Writer for AnthropicWriter {
     fn write(&mut self, ev: &StreamEvent) -> Vec<Bytes> {
         let mut out = Vec::new();
+        // A signed thinking block ends at the first event that is not another
+        // chunk of its signature (thinking after a signature is a new block).
+        // `Progress` writes nothing and comes with every signature chunk.
+        if self.signed
+            && !matches!(
+                ev,
+                StreamEvent::SignatureDelta { .. } | StreamEvent::Progress
+            )
+        {
+            self.close(&mut out);
+        }
         match ev {
             StreamEvent::MessageStart { id, .. } => self.ensure_started(id.as_deref(), &mut out),
             StreamEvent::TextDelta { text } => {
@@ -1015,7 +1040,9 @@ impl Writer for AnthropicWriter {
                     idx,
                     json!({"type": "signature_delta", "signature": signature}),
                 ));
-                self.close(&mut out);
+                // Kept open so a signature streamed in several chunks stays
+                // on one block; the next other event (or `finish`) closes it.
+                self.signed = true;
             }
             StreamEvent::ToolCallStart { id, name } => {
                 self.ensure_started(None, &mut out);
@@ -1183,6 +1210,151 @@ mod writer_tests {
         assert!(s.contains("gemini-sig"));
     }
 
+    /// The `data:` JSON payloads of a written stream, in order.
+    fn data(s: &str) -> Vec<Value> {
+        s.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str(d).ok())
+            .collect()
+    }
+
+    fn kinds(vs: &[Value]) -> Vec<String> {
+        vs.iter()
+            .map(|v| {
+                let ty = v["type"].as_str().unwrap_or_default();
+                match v["delta"]["type"].as_str() {
+                    Some(d) if ty == "content_block_delta" => format!("{}:{d}", v["index"]),
+                    _ if ty.starts_with("content_block") => format!("{ty}:{}", v["index"]),
+                    _ => ty.to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn sig(s: &str) -> StreamEvent {
+        StreamEvent::SignatureDelta {
+            signature: s.into(),
+        }
+    }
+
+    #[test]
+    fn a_multi_chunk_signature_stays_on_one_thinking_block() {
+        let s = out(
+            &mut AnthropicWriter::for_producer("m", ModelFamily::Claude),
+            &[
+                StreamEvent::ThinkingDelta { text: "".into() },
+                sig("AAA"),
+                sig("BBB"),
+                sig("CCC"),
+                StreamEvent::Usage {
+                    usage: Usage::default(),
+                },
+                StreamEvent::Stop {
+                    reason: "max_tokens".into(),
+                },
+            ],
+        );
+        let vs = data(&s);
+        assert_eq!(
+            kinds(&vs),
+            [
+                "message_start",
+                "content_block_start:0",
+                "0:thinking_delta",
+                "0:signature_delta",
+                "0:signature_delta",
+                "0:signature_delta",
+                "content_block_stop:0",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        let joined: String = vs
+            .iter()
+            .filter_map(|v| v["delta"]["signature"].as_str())
+            .collect();
+        assert_eq!(joined, "AAABBBCCC");
+        assert_eq!(vs[7]["delta"]["stop_reason"], "max_tokens");
+    }
+
+    #[test]
+    fn a_signed_thinking_block_closes_on_the_next_other_event() {
+        // Thinking after a signature is a new block; text and tools close it.
+        let s = out(
+            &mut AnthropicWriter::for_producer("m", ModelFamily::Claude),
+            &[
+                StreamEvent::ThinkingDelta { text: "a".into() },
+                sig("s1"),
+                StreamEvent::ThinkingDelta { text: "b".into() },
+                sig("s2"),
+                StreamEvent::TextDelta { text: "hi".into() },
+                StreamEvent::ThinkingDelta { text: "c".into() },
+                sig("s3"),
+                StreamEvent::ToolCallStart {
+                    id: "t1".into(),
+                    name: "f".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            kinds(&data(&s)),
+            [
+                "message_start",
+                "content_block_start:0",
+                "0:thinking_delta",
+                "0:signature_delta",
+                "content_block_stop:0",
+                "content_block_start:1",
+                "1:thinking_delta",
+                "1:signature_delta",
+                "content_block_stop:1",
+                "content_block_start:2",
+                "2:text_delta",
+                "content_block_stop:2",
+                "content_block_start:3",
+                "3:thinking_delta",
+                "3:signature_delta",
+                "content_block_stop:3",
+                "content_block_start:4",
+                "content_block_stop:4",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+    }
+
+    #[test]
+    fn omitted_thinking_round_trips_through_the_writer() {
+        // An omitted-thinking upstream stream: an empty thinking block whose
+        // only payload is a (large) signature, cut at max_tokens.
+        let big = "S".repeat(140 * 1024);
+        let evs = decode_stream(&[
+            json!({"type": "message_start", "message": {"id": "msg_1", "model": "m", "usage": {"input_tokens": 3, "output_tokens": 1}}}),
+            start(json!({"type": "thinking", "thinking": ""})),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": big}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 32000}}),
+            json!({"type": "message_stop"}),
+        ]);
+        assert!(evs.iter().any(StreamEvent::is_progress));
+        let s = out(
+            &mut AnthropicWriter::for_producer("m", ModelFamily::Claude),
+            &evs,
+        );
+        let vs = data(&s);
+        assert_eq!(
+            vs.iter()
+                .filter(|v| v["type"] == "content_block_start")
+                .count(),
+            1
+        );
+        assert!(vs.iter().any(|v| v["delta"]["signature"] == big.as_str()));
+        let md = vs.iter().find(|v| v["type"] == "message_delta").unwrap();
+        assert_eq!(md["delta"]["stop_reason"], "max_tokens");
+        assert_eq!(md["usage"]["output_tokens"], 32000);
+    }
+
     fn decode_stream(frames: &[Value]) -> Vec<StreamEvent> {
         let mut d = AnthropicDecoder::default();
         frames
@@ -1198,6 +1370,87 @@ mod writer_tests {
 
     fn start(b: Value) -> Value {
         json!({"type": "content_block_start", "index": 0, "content_block": b})
+    }
+
+    #[test]
+    fn non_empty_signatures_decode_with_a_progress_marker() {
+        let sig = |s: &str| {
+            decode_stream(&[
+                json!({"type": "message_start", "message": {"id": "m"}}),
+                start(json!({"type": "thinking", "thinking": ""})),
+                json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "signature_delta", "signature": s}}),
+            ])
+        };
+        let evs = sig("EqQBCkgIBRAB");
+        let at = evs
+            .iter()
+            .position(|e| matches!(e, StreamEvent::SignatureDelta { .. }))
+            .unwrap();
+        assert_eq!(evs[at - 1], StreamEvent::Progress, "{evs:?}");
+        assert!(!sig("").iter().any(StreamEvent::is_progress));
+        // Non-streaming: a signed thinking block, signed or not.
+        let json_evs = |s: Option<&str>| {
+            let mut b = json!({"type": "thinking", "thinking": ""});
+            if let Some(s) = s {
+                b["signature"] = json!(s);
+            }
+            decode_json(&json!({"id": "m", "content": [b], "stop_reason": "max_tokens"}))
+        };
+        let evs = json_evs(Some("EqQBCkgIBRAB"));
+        assert!(evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        assert!(evs.contains(&sig_ev("EqQBCkgIBRAB")));
+        for s in [Some(""), None] {
+            assert!(!json_evs(s).iter().any(StreamEvent::is_progress), "{s:?}");
+        }
+    }
+
+    fn sig_ev(s: &str) -> StreamEvent {
+        StreamEvent::SignatureDelta {
+            signature: s.into(),
+        }
+    }
+
+    #[test]
+    fn a_decoded_multi_chunk_signature_stays_on_one_block() {
+        let evs = decode_stream(&[
+            json!({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 3}}}),
+            start(json!({"type": "thinking", "thinking": ""})),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "signature_delta", "signature": "AAA"}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "signature_delta", "signature": "BBB"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                "usage": {"output_tokens": 32000}}),
+        ]);
+        // Each chunk comes with its own progress marker.
+        assert_eq!(
+            evs.iter()
+                .filter(|e| matches!(e, StreamEvent::Progress))
+                .count(),
+            2
+        );
+        let s = out(
+            &mut AnthropicWriter::for_producer("m", ModelFamily::Claude),
+            &evs,
+        );
+        let vs = data(&s);
+        assert_eq!(
+            kinds(&vs),
+            [
+                "message_start",
+                "content_block_start:0",
+                "0:thinking_delta",
+                "0:signature_delta",
+                "0:signature_delta",
+                "content_block_stop:0",
+                "message_delta",
+                "message_stop",
+            ]
+        );
     }
 
     #[test]

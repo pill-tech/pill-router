@@ -388,6 +388,10 @@ impl StreamEvent {
     /// A policy refusal (`Stop { reason: "refusal" }`) is a final answer even
     /// with no content: it commits, so it reaches the client as is instead of
     /// being taken for an empty completion and retried on another target.
+    ///
+    /// A thinking signature alone is not progress: Gemini can end an empty
+    /// reply with a signed empty part. A decoder whose signature is real
+    /// output (Anthropic omitted thinking) emits [`StreamEvent::Progress`].
     pub fn is_progress(&self) -> bool {
         match self {
             StreamEvent::Stop { reason } => reason == "refusal",
@@ -1335,6 +1339,23 @@ mod tests {
         );
         assert!(StreamEvent::RefusalDelta { text: "No.".into() }.is_progress());
         assert!(!StreamEvent::RefusalDelta { text: "".into() }.is_progress());
+    }
+
+    #[test]
+    fn signatures_alone_are_not_progress() {
+        assert!(
+            !StreamEvent::SignatureDelta {
+                signature: "EqQBCkgIBRAB".into()
+            }
+            .is_progress()
+        );
+        assert!(
+            !StreamEvent::SignatureDelta {
+                signature: String::new()
+            }
+            .is_progress()
+        );
+        assert!(!StreamEvent::ThinkingDelta { text: "".into() }.is_progress());
     }
 
     #[test]
