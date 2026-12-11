@@ -50,6 +50,9 @@ pub struct Services {
     pub control: Arc<ControlPlane>,
     pub scheduler: Arc<AutoConsumeScheduler>,
     pub auth: AuthState,
+    /// The shared upstream client (no redirects, no ambient proxy env), also
+    /// used for the grant endpoint's Cloud Code project lookups.
+    pub http: reqwest::Client,
 }
 
 /// Re-polls one account's grants (without the post-poll planner hook, which
@@ -270,7 +273,7 @@ pub fn bootstrap(
             .with_redeemer(
                 SubscriptionProvider::Codex,
                 Arc::new(
-                    OpenAiRedeemer::new(http, config.clone(), db.clone(), vault.clone())
+                    OpenAiRedeemer::new(http.clone(), config.clone(), db.clone(), vault.clone())
                         .with_refresher(refresher.clone()),
                 ),
             ),
@@ -327,6 +330,7 @@ pub fn bootstrap(
         control,
         scheduler,
         auth,
+        http,
     })
 }
 
@@ -341,7 +345,7 @@ pub fn build_router(s: &Services) -> Router {
         harness: s.harness.clone(),
         auth: s.auth.clone(),
         leases: crate::grants::LeaseLedger::shared(),
-        http: reqwest::Client::new(),
+        http: s.http.clone(),
         project_retry: crate::grants::ProjectRetry::shared(),
     });
     let data_plane = pill_router_proxy::router(s.proxy.clone())

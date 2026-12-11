@@ -27,7 +27,7 @@ use super::{
     AnthropicPoller, AntigravityPoller, META_ORG_REF, MusePoller, OpenAiPoller, PollError,
     PollResult, PollerRegistry, QuotaPoller,
 };
-use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID};
+use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID, NO_PROJECT_PROBLEM};
 
 /// Default per-account poll budget: one slow upstream cannot stall a pass.
 pub const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(25);
@@ -73,6 +73,10 @@ pub fn apply_poll_result(
     if let Some(org) = &r.org_ref {
         db.set_account_meta(&account.id, META_ORG_REF, org)?;
     }
+    let has_project = r
+        .project_id
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
     if let Some(p) = r
         .project_id
         .as_deref()
@@ -119,7 +123,9 @@ pub fn apply_poll_result(
             .quotas()
             .get(&account.id)
             .unwrap_or_else(|| AccountQuota::new(&account.id, account.provider, now));
-        if q.needs_signin {
+        // A block set only because Google had no project ends once a poll
+        // finds it (the DB is read only here, for a blocked account).
+        if q.needs_signin && !(has_project && no_project_block(db, account)?) {
             // A passive poll cannot tell whether a rejected credential works
             // again: keep the account out of routing (and its DB status and
             // last error) until a sign-in clears the flag.
@@ -160,6 +166,20 @@ pub fn apply_poll_result(
     };
     db.set_account_status(&account.id, status, why.as_deref())?;
     Ok(status.to_string())
+}
+
+/// Whether the account's sign-in block was set only because Google had no
+/// Cloud Code project for it (never one for a rejected credential, which
+/// keeps its own reason): a poll that finds the project lifts it.
+fn no_project_block(db: &Database, account: &AccountConfig) -> CoreResult<bool> {
+    Ok(db
+        .get_account(&account.id)?
+        .and_then(|a| a.last_error)
+        .as_deref()
+        == Some(NO_PROJECT_PROBLEM)
+        && db
+            .account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)?
+            .is_none())
 }
 
 /// `account` with the label it has in the live config now: a rename made

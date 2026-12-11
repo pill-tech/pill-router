@@ -16,7 +16,9 @@
 //!
 //! Discovery is single-flight per account ([`discovery_lock`]): concurrent
 //! grants and polls of an account without a project wait for one lookup (and
-//! at most one onboarding) instead of each asking Google.
+//! at most one onboarding) instead of each asking Google. Those that queued
+//! behind a lookup that found nothing take its answer
+//! ([`DiscoveryAttempt`]) rather than repeating it back to back.
 
 use parking_lot::Mutex;
 use pill_router_core::Database;
@@ -34,10 +36,31 @@ pub const META_PROJECT_ID: &str = "project_id";
 /// that later finds the project lifts it.
 pub const LOCK_REASON_NO_PROJECT: &str = "grant:needs_signin: no Cloud Code project";
 
+/// The reason an account shows when Google has no project for it (a poll
+/// marks it `needs_signin`). A later poll that finds the project, even a
+/// passive one, lifts that block.
+pub const NO_PROJECT_PROBLEM: &str =
+    "Google has not set up a project for this account, so it can't be used yet";
+
+/// The last project lookup that ended without a project, kept per account
+/// home under its [`discovery_lock`]: a discovery that queued while it ran
+/// with the same access token takes its answer instead of asking Google
+/// again.
+#[derive(Debug, Clone)]
+pub(crate) struct DiscoveryAttempt {
+    /// When the lookup ended.
+    pub(crate) ended: std::time::Instant,
+    /// In-memory fingerprint of the access token it used (never the token).
+    pub(crate) token: u64,
+    pub(crate) lookup: crate::pollers::ProjectLookup,
+}
+
 /// Per-account-home lock serializing project discovery (separate from the
-/// token renewal lock, which only ever guards short file writes).
-pub(crate) fn discovery_lock(home: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+/// token renewal lock, which only ever guards short file writes). It guards
+/// the home's last unsuccessful attempt.
+pub(crate) fn discovery_lock(home: &Path) -> Arc<tokio::sync::Mutex<Option<DiscoveryAttempt>>> {
+    type Locks = Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<Option<DiscoveryAttempt>>>>>;
+    static LOCKS: std::sync::LazyLock<Locks> =
         std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     LOCKS.lock().entry(home.to_path_buf()).or_default().clone()
 }

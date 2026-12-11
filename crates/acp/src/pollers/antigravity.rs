@@ -50,11 +50,13 @@
 //!    nor moves Gemini between families;
 //! 4. otherwise passive harness-observed state.
 //!
-//! Every poll but a status-command one also makes sure the account has a
-//! Cloud Code project (`cloudaicompanionProject`): the one `loadCodeAssist`
-//! names, else the stored one, else one discovered with `loadCodeAssist` and,
-//! for an account never onboarded, `/v1internal:onboardUser` (see
-//! [`discover_antigravity_project`]). It is persisted in the account meta and
+//! Every poll, a status-command one included, also makes sure the account
+//! has a Cloud Code project (`cloudaicompanionProject`): the one
+//! `loadCodeAssist` names, else the stored one, else one discovered (with
+//! the account's token, renewed first when it is expiring) with
+//! `loadCodeAssist` and, for an account never onboarded,
+//! `/v1internal:onboardUser` (see [`discover_antigravity_project`]). It is
+//! persisted in the account meta and
 //! `acp_token.json` ([`crate::antigravity_project`]); an account without one
 //! is reported `needs_signin` (Cloud Code has none for it) or `error`
 //! (unknown for now), never healthy.
@@ -1392,9 +1394,7 @@ impl ProjectLookup {
     pub fn problem(&self) -> Option<String> {
         let s = match self {
             ProjectLookup::Found(_) => return None,
-            ProjectLookup::Missing(_) => {
-                "Google has not set up a project for this account, so it can't be used yet"
-            }
+            ProjectLookup::Missing(_) => crate::antigravity_project::NO_PROJECT_PROBLEM,
             ProjectLookup::ValidationRequired => {
                 "Google asks to verify this account before it can be used"
             }
@@ -1652,8 +1652,9 @@ async fn project_from_assist(
 /// The Cloud Code project of the account holding `token`: the one
 /// `loadCodeAssist` names, else, for an account on a managed tier, the one
 /// `onboardUser` sets up (which changes the Google account; see
-/// [`onboard_user`]). Never used for completions. Callers gate it on
-/// [`antigravity_cloud_code_enabled`]; [`ProjectDiscovery`] does.
+/// [`onboard_user`]). Never used for completions. With
+/// `pollers.antigravity_quota_summary` off it makes no call and answers
+/// [`ProjectLookup::Disabled`].
 pub async fn discover_antigravity_project(
     http: &reqwest::Client,
     config: &ConfigStore,
@@ -1661,6 +1662,9 @@ pub async fn discover_antigravity_project(
     token: &str,
     pacing: OnboardPacing,
 ) -> ProjectLookup {
+    if !antigravity_cloud_code_enabled(config) {
+        return ProjectLookup::Disabled;
+    }
     if endpoints.is_empty() {
         return ProjectLookup::Failed("no Cloud Code endpoint configured".into());
     }
@@ -1762,13 +1766,27 @@ impl ProjectDiscovery {
         let this = self.clone();
         let (id, token) = (account_id.to_string(), token.to_string());
         let task = tokio::spawn(async move {
+            let queued = std::time::Instant::now();
+            let fingerprint = token_fingerprint(&token);
             let lock = crate::antigravity_project::discovery_lock(&home);
-            let _one_at_a_time = lock.lock().await;
+            let mut last = lock.lock().await;
             // Another grant or poll may have found it meanwhile.
             if let Some(p) =
                 crate::antigravity_project::stored_project(this.db.as_ref(), &home, &id)
             {
                 return ProjectLookup::Found(p);
+            }
+            // The switch may have been turned off while this one waited.
+            if !antigravity_cloud_code_enabled(&this.config) {
+                return ProjectLookup::Disabled;
+            }
+            // A lookup with the same token ended without a project while
+            // this one waited: its answer stands (no identical call again).
+            if let Some(a) = last
+                .as_ref()
+                .filter(|a| a.ended > queued && a.token == fingerprint)
+            {
+                return a.lookup.clone();
             }
             let lookup = match known {
                 Some(a) => {
@@ -1794,12 +1812,19 @@ impl ProjectDiscovery {
                 }
             };
             if let ProjectLookup::Found(p) = &lookup {
+                *last = None;
                 if let Err(e) =
                     crate::antigravity_project::persist_project(this.db.as_ref(), &home, &id, p)
                         .await
                 {
                     tracing::warn!(account = %id, error = %e, "cannot persist the Antigravity Cloud Code project");
                 }
+            } else {
+                *last = Some(crate::antigravity_project::DiscoveryAttempt {
+                    ended: std::time::Instant::now(),
+                    token: fingerprint,
+                    lookup: lookup.clone(),
+                });
             }
             lookup
         });
@@ -2303,8 +2328,27 @@ impl QuotaPoller for AntigravityPoller {
             // still needs a project to be healthy.
             let r = self.status_command(account, &probe).await?;
             let stored = self.stored_project(account);
+            // Discovery calls Cloud Code with the token: renew an expiring
+            // one first, as the other modes do. Not for an account the
+            // status command already flagged (no discovery runs for it).
+            let discovers = stored.is_none()
+                && !r.needs_signin
+                && !r.validation_required
+                && antigravity_cloud_code_enabled(&self.config);
+            let effective = if discovers {
+                match self.effective_credential(account, credential).await {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(done)) => return Ok(done),
+                    Err(e) => {
+                        tracing::warn!(account = %account.id, error = %e, "antigravity token renewal failed; looking up the project with the stored token");
+                        credential.clone()
+                    }
+                }
+            } else {
+                credential.clone()
+            };
             return Ok(self
-                .resolve_project(account, credential, stored, None, r)
+                .resolve_project(account, &effective, stored, None, r)
                 .await);
         }
         let mut effective = match self.effective_credential(account, credential).await? {
@@ -3535,5 +3579,69 @@ mod tests {
             }
         }
         assert_eq!(ProjectLookup::Found("p".into()).problem(), None);
+    }
+
+    /// The poller path (`ensure_with` reusing its `loadCodeAssist` answer)
+    /// reaches `onboardUser` without the free function's switch check: the
+    /// check inside the lock is what stops a waiter queued before the switch
+    /// was turned off.
+    #[tokio::test]
+    async fn a_queued_known_answer_never_onboards_once_the_switch_is_off() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().fallback({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({"done": true,
+                        "response": {"cloudaicompanionProject": "p-onboarded"}}))
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let data = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(Default::default(), None).unwrap();
+        assert!(antigravity_cloud_code_enabled(&cfg));
+        let d = ProjectDiscovery::new(
+            reqwest::Client::new(),
+            cfg.clone(),
+            None,
+            data.path(),
+            Duration::from_secs(10),
+        )
+        .with_endpoints(vec![base])
+        .with_pacing(OnboardPacing {
+            attempts: 1,
+            interval: Duration::ZERO,
+        });
+        let home = account_home(data.path(), SubscriptionProvider::Antigravity, "ag1");
+        let lock = crate::antigravity_project::discovery_lock(&home);
+        let held = lock.lock().await;
+        let known = CodeAssist::Loaded {
+            project: None,
+            tier: None,
+            onboard: OnboardPlan::Managed(FREE_TIER.into()),
+        };
+        let queued = tokio::spawn({
+            let d = d.clone();
+            async move { d.ensure_with("ag1", "tok", Some(known)).await }
+        });
+        // Let it pass the outer check and queue on the held lock.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!queued.is_finished());
+        cfg.update(|c| {
+            c.pollers.antigravity_quota_summary = false;
+            Ok(())
+        })
+        .unwrap();
+        drop(held);
+        assert_eq!(queued.await.unwrap(), ProjectLookup::Disabled);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no onboardUser call");
     }
 }

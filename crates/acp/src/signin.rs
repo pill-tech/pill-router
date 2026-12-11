@@ -1026,6 +1026,10 @@ impl SigninManager {
     /// the old identity, so it is dropped before the new credential is
     /// written (which would restore it) and the first probe finds the new
     /// identity's own.
+    ///
+    /// An old vault entry that can't be read (it fails to decrypt or parse)
+    /// never aborts the re-sign-in, which is how such an account recovers:
+    /// its identity is unknown, so the project is dropped too.
     fn forget_project_of_another_identity(
         &self,
         account: &AccountConfig,
@@ -1034,19 +1038,31 @@ impl SigninManager {
         if account.provider != SubscriptionProvider::Antigravity {
             return Ok(());
         }
-        let old = crate::credentials::load_vault_credential(
+        let forget = match crate::credentials::load_vault_credential(
             &self.db,
             &self.vault,
             account.provider,
             &account.id,
-        )?
-        .and_then(|c| c.account_ref);
-        let changed = match (old.as_deref(), cred.account_ref.as_deref()) {
-            (Some(a), Some(b)) => a != b,
-            _ => false,
+        ) {
+            Ok(old) => {
+                let changed = match (
+                    old.and_then(|c| c.account_ref).as_deref(),
+                    cred.account_ref.as_deref(),
+                ) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => false,
+                };
+                if changed {
+                    tracing::info!(account = %account.id, "re-signed in as another Google identity; its Cloud Code project is looked up again");
+                }
+                changed
+            }
+            Err(e) => {
+                tracing::warn!(account = %account.id, error = %e, "the replaced credential could not be read; its Cloud Code project is looked up again");
+                true
+            }
         };
-        if changed {
-            tracing::info!(account = %account.id, "re-signed in as another Google identity; its Cloud Code project is looked up again");
+        if forget {
             self.db
                 .delete_account_meta(&account.id, crate::antigravity_project::META_PROJECT_ID)?;
         }

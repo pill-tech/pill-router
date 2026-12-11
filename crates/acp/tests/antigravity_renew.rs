@@ -2631,3 +2631,253 @@ async fn pinned_rebind_after_token_expiry_reuses_its_own_slot_at_the_cap() {
             .any(|x| x.kind == "session_limit")
     );
 }
+
+#[tokio::test]
+async fn resignin_over_an_unreadable_vault_entry_recovers_and_drops_the_project() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    write_token_file(&e, &base, "old-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-old");
+    seed_project(&e, "p-old");
+    // The stored credential is sealed but not a credential any more.
+    e.db.set_account_credential(&e.vault, "ag1", &"not a credential".into(), None)
+        .unwrap();
+    assert!(load_vault_credential(&e.db, &e.vault, AG, "ag1").is_err());
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    cc.reply(LOAD_PATH, 500, json!({"error": {"message": "backend"}}));
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": "new-at", "refresh_token": "rt-new", "expires_in": 3599}),
+    );
+    let m = signin_manager(&e, &base);
+    let s = m.start(AG, "", Some("ag1")).await.unwrap();
+    m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    // The re-sign-in went through and replaced the broken entry...
+    assert_eq!(vault(&e).access_token.expose(), "new-at");
+    // ...and the unknown old identity's project is not kept.
+    assert_eq!(meta_project(&e, "ag1"), None);
+    assert!(token_file(&e).get("project_id").is_none());
+}
+
+#[tokio::test]
+async fn queued_discoveries_take_a_failed_lookups_answer_instead_of_repeating_it() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    cc.reply(LOAD_PATH, 503, json!({"error": {"message": "backend"}}));
+    *cc.delay.lock() = std::time::Duration::from_millis(300);
+    let d = discovery(&e, &cc_base, 10_000);
+    let (x, y, z) = tokio::join!(
+        d.ensure("ag1", "tok"),
+        d.ensure("ag1", "tok"),
+        d.ensure("ag1", "tok")
+    );
+    for l in [&x, &y, &z] {
+        assert!(matches!(l, ProjectLookup::Failed(_)), "{l:?}");
+    }
+    assert_eq!(y, x, "the queued ones share the first answer");
+    assert_eq!(z, x);
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 1, "one lookup for all three");
+    // A discovery that starts after it ended asks again.
+    *cc.delay.lock() = std::time::Duration::ZERO;
+    assert!(matches!(
+        d.ensure("ag1", "tok").await,
+        ProjectLookup::Failed(_)
+    ));
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 2);
+    // So does one queued with another token (its answer may differ).
+    *cc.delay.lock() = std::time::Duration::from_millis(300);
+    cc.queue(LOAD_PATH, 503, json!({"error": {"message": "backend"}}));
+    cc.queue(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-new", "currentTier": {"id": "free-tier"}}),
+    );
+    let (a, b) = tokio::join!(d.ensure("ag1", "tok"), async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        d.ensure("ag1", "tok-renewed").await
+    });
+    assert!(matches!(a, ProjectLookup::Failed(_)), "{a:?}");
+    assert_eq!(b, ProjectLookup::Found("p-new".into()));
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 4);
+}
+
+#[tokio::test]
+async fn a_queued_discovery_stops_when_the_switch_is_turned_off_meanwhile() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    cc.reply(LOAD_PATH, 503, json!({"error": {"message": "backend"}}));
+    *cc.delay.lock() = std::time::Duration::from_millis(400);
+    let d = discovery(&e, &cc_base, 10_000);
+    let first = tokio::spawn({
+        let d = d.clone();
+        async move { d.ensure("ag1", "tok").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Another token, so it would not take the first one's answer.
+    let queued = tokio::spawn({
+        let d = d.clone();
+        async move { d.ensure("ag1", "tok-other").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_quota_summary = false;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(first.await.unwrap(), ProjectLookup::Failed(_)));
+    assert_eq!(queued.await.unwrap(), ProjectLookup::Disabled);
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 1, "no call once it is off");
+    // The free function honours the switch by itself too.
+    assert_eq!(discover(&e, &[&cc_base]).await, ProjectLookup::Disabled);
+    assert_eq!(cc.calls.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn status_command_mode_renews_an_expired_token_before_looking_up_the_project() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "expired-at", "rt-1", expiring_in(-600));
+    write_token_file(&e, &base, "expired-at", "rt-1", expiring_in(-600));
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_status_command = Some(HarnessBinary {
+                path: mock_bin(),
+                args: vec!["ag-status".into()],
+            });
+            Ok(())
+        })
+        .unwrap();
+    cc.rejected.lock().push("expired-at".into());
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-status", "currentTier": {"id": "free-tier"}}),
+    );
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.problem, None, "{r:?}");
+    assert_eq!(r.project_id.as_deref(), Some("p-status"));
+    assert_eq!(meta_project(&e, "ag1").as_deref(), Some("p-status"));
+    assert!(!mock.posts.lock().is_empty(), "the token was renewed");
+    let calls = cc.calls_to(LOAD_PATH);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer fresh-at")
+    );
+    assert_eq!(vault(&e).access_token.expose(), "fresh-at");
+}
+
+#[tokio::test]
+async fn a_passive_poll_that_finds_the_project_lifts_a_no_project_signin_block() {
+    let e = ag_env("http://127.0.0.1:9");
+    let acct = account(&e);
+    // A poll found no project: the account was marked `needs_signin`.
+    let r = pill_router_acp::PollResult {
+        needs_signin: true,
+        problem: Some(pill_router_acp::antigravity_project::NO_PROJECT_PROBLEM.into()),
+        ..Default::default()
+    };
+    let s = pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &acct, &r).unwrap();
+    assert_eq!(s, "needs_signin");
+    // A passive poll without a project keeps it blocked.
+    let passive = pill_router_acp::PollResult {
+        passive: true,
+        ..Default::default()
+    };
+    let s = pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &acct, &passive).unwrap();
+    assert_eq!(s, "needs_signin");
+    // One that finds the project lifts it, in the quota graph and the DB.
+    let found = pill_router_acp::PollResult {
+        passive: true,
+        project_id: Some("p-1".into()),
+        ..Default::default()
+    };
+    let s = pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &acct, &found).unwrap();
+    assert_eq!(s, "active");
+    assert!(!e.pool.quotas().get("ag1").unwrap().needs_signin);
+    let rec = e.db.get_account("ag1").unwrap().unwrap();
+    assert_eq!(rec.status, "active");
+    assert_eq!(rec.last_error, None);
+}
+
+#[tokio::test]
+async fn a_passive_poll_keeps_a_rejected_credential_blocked_even_with_a_project() {
+    let e = ag_env("http://127.0.0.1:9");
+    let acct = account(&e);
+    let r = pill_router_acp::PollResult::unauthorized();
+    let s = pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &acct, &r).unwrap();
+    assert_eq!(s, "needs_signin");
+    let found = pill_router_acp::PollResult {
+        passive: true,
+        project_id: Some("p-1".into()),
+        ..Default::default()
+    };
+    let s = pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &acct, &found).unwrap();
+    assert_eq!(s, "needs_signin");
+    assert!(e.pool.quotas().get("ag1").unwrap().needs_signin);
+}
+
+/// `ag1` with an expired token, polled through the mock status command.
+fn status_command_env(base: &str, cc_base: &str) -> Env {
+    let e = ag_env(base);
+    store(&e, "expired-at", "rt-1", expiring_in(-600));
+    write_token_file(&e, base, "expired-at", "rt-1", expiring_in(-600));
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_status_command = Some(HarnessBinary {
+                path: mock_bin(),
+                args: vec!["ag-status".into()],
+            });
+            Ok(())
+        })
+        .unwrap();
+    use_cloud_code(&e, cc_base);
+    e
+}
+
+#[tokio::test]
+async fn status_command_mode_renews_only_when_it_looks_up_a_project() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    // A stored project: nothing to look up, so nothing is renewed.
+    let e = status_command_env(&base, &cc_base);
+    seed_project(&e, "p-stored");
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.project_id.as_deref(), Some("p-stored"), "{r:?}");
+    assert_eq!(r.problem, None, "{r:?}");
+    // An account the status command already flagged: no lookup either.
+    let e = status_command_env(&base, &cc_base);
+    std::fs::write(home(&e).join("mock-ag-blocked"), "").unwrap();
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(r.validation_required, "{r:?}");
+    assert!(mock.posts.lock().is_empty(), "no renewal");
+    assert!(cc.calls.lock().is_empty(), "no Cloud Code call");
+}
+
+#[tokio::test]
+async fn status_command_mode_stops_at_a_credential_whose_renewal_was_rejected() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = status_command_env(&base, &cc_base);
+    e.db.set_account_meta(
+        "ag1",
+        pill_router_acp::credentials::META_RENEWAL_REJECTED,
+        "the token endpoint refused this credential",
+    )
+    .unwrap();
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(r.needs_signin, "{r:?}");
+    assert_eq!(r.project_id, None);
+    assert!(mock.posts.lock().is_empty(), "no renewal");
+    assert!(cc.calls.lock().is_empty(), "no Cloud Code call");
+}
