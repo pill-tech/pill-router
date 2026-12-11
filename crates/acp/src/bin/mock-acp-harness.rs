@@ -9,6 +9,8 @@
 //! - `quota_text`: reports the usage limit as the first assistant message chunk.
 //! - `quota_after_output`: streams `partial`, then fails with a usage-limit error.
 //! - `slow`: like `ok`, with a delay before each chunk.
+//! - `burst`: streams the chunks `b0`, `b1`, ... at once (as many as
+//!   `$HOME/mock-burst-count` says, default 100), then `end_turn`.
 //! - `permission`: asks the client `session/request_permission` and echoes the outcome.
 //! - `hang`: answers `session/prompt` only when the turn is cancelled
 //!   (`session/cancel`), with `stopReason: cancelled` (timeout tests).
@@ -526,6 +528,19 @@ fn main() {
                     }
                     "tool_image" => {
                         tool_image(&mut out, &sid);
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "burst" => {
+                        let n: usize = std::fs::read_to_string(home().join("mock-burst-count"))
+                            .ok()
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(100);
+                        for i in 0..n {
+                            chunk(&mut out, &sid, &format!("b{i}"));
+                        }
                         send(
                             &mut out,
                             json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),

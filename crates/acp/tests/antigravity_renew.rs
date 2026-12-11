@@ -2558,3 +2558,76 @@ async fn resignin_as_another_google_identity_drops_the_old_project() {
     assert_eq!(r.status, "error", "{r:?}");
     assert!(r.probe_error.is_some());
 }
+
+#[tokio::test]
+async fn pinned_rebind_after_token_expiry_reuses_its_own_slot_at_the_cap() {
+    let (base, mock) = token_mock().await;
+    let e = ag_pool_env(&base, &["a1"]);
+    // One session slot, and a slow `session/new`: the token renewed at spawn
+    // enters the refresh skew while the session is being opened.
+    e.config
+        .update(|c| {
+            c.acp.max_concurrent_sessions_per_account = 1;
+            c.harness.binaries.insert(
+                AG,
+                HarnessBinary {
+                    path: mock_bin(),
+                    args: vec!["--mock-ag-delay-ms".into(), "3500".into()],
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    short_lived(&mock, "fresh-at-1");
+    store_for(&e, "a1", "expired-at", expiring_in(-600));
+
+    let run = {
+        let r = e.router.clone();
+        tokio::spawn(async move {
+            let mut rx = r
+                .run_prompt_on_account("a1", AG_MODEL, vec![json!({"type": "text", "text": "hi"})])
+                .await
+                .unwrap();
+            let mut events = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                events.push(ev);
+            }
+            events
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while mock.posts.lock().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no renewal at spawn");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    long_lived(&mock, "fresh-at-2");
+
+    // The expiring harness is retired before the turn and the pinned session
+    // binds the same account again on the slot it already holds, instead of
+    // being refused by its own slot.
+    let events = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+        .await
+        .expect("the turn ends")
+        .unwrap();
+    match events.last() {
+        Some(pill_router_acp::PromptEvent::Done { account_id, .. }) => {
+            assert_eq!(account_id, "a1")
+        }
+        other => panic!("{other:?} in {events:?}"),
+    }
+    assert_eq!(spawns(&e, "a1"), 2);
+    assert_eq!(mock.posts.lock().len(), 2);
+    assert_eq!(auth_token_of(&e, "a1"), "fresh-at-2");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while e.router.sessions_in_use("a1") != 0 {
+        assert!(std::time::Instant::now() < deadline, "slot never released");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !e.db
+            .recent_errors(50)
+            .unwrap()
+            .iter()
+            .any(|x| x.kind == "session_limit")
+    );
+}

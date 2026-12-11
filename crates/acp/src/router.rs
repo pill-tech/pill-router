@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
@@ -63,9 +63,12 @@ const PERMIT_RECHECK: Duration = Duration::from_secs(1);
 /// While waiting on several full accounts, how long one wait on the
 /// preferred account lasts before the others are tried again.
 const FULL_POLL: Duration = Duration::from_millis(250);
-/// After a one-shot prompt ends, how long its remaining events may take to
-/// reach a caller that stopped reading.
+/// After a one-shot prompt ends, how long each of its remaining events may
+/// wait for room in the caller's channel: a caller that keeps reading gets
+/// all of them, one that stopped reading is given up on after this long.
 const TAIL_SEND_GRACE: Duration = Duration::from_secs(5);
+/// Events of a one-shot prompt buffered for a caller that reads slowly.
+const STREAM_CAPACITY: usize = 256;
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// ACP session modes preferred for headless (HTTP bridge) sessions, in order:
 /// the read-only planning mode where advertised, else a read-only mode
@@ -451,6 +454,14 @@ struct ChildLease {
 
 impl Drop for ChildLease {
     fn drop(&mut self) {
+        // Already torn down inline (see `Binding::teardown_keeping_permit`).
+        if !self.opening
+            && self.guard.is_none()
+            && self.child_sid.is_none()
+            && self.permit.is_none()
+        {
+            return;
+        }
         if self.opening {
             self.child.note_unclosed_session();
         }
@@ -503,6 +514,43 @@ impl Drop for Binding {
         self.child.unsubscribe(&self.child_sid);
         // Dropped mid-turn (caller gone, timeout): stop the turn first.
         self.lease.cancel_first = self.gate.state.lock().active;
+    }
+}
+
+impl Binding {
+    /// Tear the binding down for a rebind on the same account, keeping its
+    /// concurrency slot for the new binding: the forwarder stops, the
+    /// harness session is closed, its count on the harness ends and the
+    /// recycle policy runs, all before this returns. The slot thus changes
+    /// hands without `acp.max_concurrent_sessions_per_account` ever being
+    /// exceeded, and the rebind never waits on (or is refused by) its own
+    /// slot. Cancelled midway, the binding's drop finishes the teardown and
+    /// frees the slot. Returns the account and its slot.
+    async fn teardown_keeping_permit(mut self) -> Option<(String, SessionPermit)> {
+        self.forwarder.abort();
+        self.child.unsubscribe(&self.child_sid);
+        let cancel_first = self.gate.state.lock().active;
+        let lease = &mut self.lease;
+        lease.cancel_first = cancel_first;
+        if let Some(sid) = lease.child_sid.clone() {
+            if cancel_first {
+                lease
+                    .child
+                    .notify(methods::SESSION_CANCEL, json!({"sessionId": sid}));
+            }
+            let outcome = lease.child.close_session(&sid).await;
+            tracing::debug!(account = %lease.account_id, ?outcome, "closed harness session before a rebind");
+            // Only once closed: a cancelled close is retried by the drop.
+            lease.child_sid = None;
+            lease.cancel_first = false;
+        }
+        drop(lease.guard.take());
+        lease
+            .harness
+            .after_session_end(&lease.account_id, &lease.child)
+            .await;
+        let permit = lease.permit.take()?;
+        Some((lease.account_id.clone(), permit))
     }
 }
 
@@ -634,6 +682,10 @@ pub struct AcpRouter {
     policy: Mutex<Option<Arc<dyn CallerPolicy>>>,
     /// Per-account admission of concurrent harness sessions.
     gates: Mutex<HashMap<String, Arc<AccountGate>>>,
+    /// Per-event stall timeout after a one-shot prompt ends ([`TAIL_SEND_GRACE`]).
+    tail_grace: Mutex<Duration>,
+    /// Event buffer of a one-shot prompt ([`STREAM_CAPACITY`]).
+    stream_capacity: AtomicUsize,
 }
 
 impl AcpRouter {
@@ -653,7 +705,30 @@ impl AcpRouter {
             next_agent_req: AtomicU64::new(1),
             policy: Mutex::new(None),
             gates: Mutex::new(HashMap::new()),
+            tail_grace: Mutex::new(TAIL_SEND_GRACE),
+            stream_capacity: AtomicUsize::new(STREAM_CAPACITY),
         })
+    }
+
+    /// Test hook: how long each event left after a one-shot prompt ends may
+    /// wait for a caller that is slow to read (default 5s).
+    #[doc(hidden)]
+    pub fn set_tail_send_grace(&self, grace: Duration) {
+        *self.tail_grace.lock() = grace;
+    }
+
+    /// Test hook: how many events of a one-shot prompt are buffered for a
+    /// caller that is slow to read (default 256, at least 1).
+    #[doc(hidden)]
+    pub fn set_stream_capacity(&self, capacity: usize) {
+        self.stream_capacity
+            .store(capacity.max(1), Ordering::SeqCst);
+    }
+
+    /// Harness sessions holding a concurrency slot across every account
+    /// (open, or still being torn down). Never blocks on a session.
+    pub fn total_sessions_in_use(&self) -> usize {
+        self.gates.lock().values().map(|g| *g.in_use.lock()).sum()
     }
 
     /// Harness sessions currently holding a concurrency slot on `account_id`
@@ -1317,14 +1392,18 @@ impl AcpRouter {
 
     /// Wait (at most [`PERMIT_WAIT`]) for a slot on one of the candidates
     /// that were full, once no other candidate is left. Candidates that
-    /// became disabled or locked meanwhile are dropped. `None` (with a
-    /// `session_limit` record) when no slot freed up in time.
+    /// became disabled or locked meanwhile are dropped (checked at least
+    /// every [`PERMIT_RECHECK`]). `None` when no slot freed up in time
+    /// (with a `session_limit` record), or when every candidate was dropped
+    /// (not a capacity problem: nothing is recorded).
     async fn wait_for_full(
         &self,
         session: &RoutedSession,
         deferred: &mut Vec<Candidate>,
     ) -> Option<(Candidate, AccountConfig, SessionPermit)> {
-        let first_key = account_key(&deferred.first()?.account_id);
+        if deferred.is_empty() {
+            return None;
+        }
         let deadline = tokio::time::Instant::now() + PERMIT_WAIT;
         loop {
             let cfg = self.config.current();
@@ -1352,7 +1431,7 @@ impl AcpRouter {
             }
             if found.is_none() {
                 let wait = if deferred.len() == 1 {
-                    left
+                    left.min(PERMIT_RECHECK)
                 } else {
                     left.min(FULL_POLL)
                 };
@@ -1367,6 +1446,9 @@ impl AcpRouter {
                 }
             }
         }
+        // Every candidate became disabled or locked while waiting: whatever
+        // happened to them is already recorded, it is not a full account.
+        let first_key = account_key(&deferred.first()?.account_id);
         deferred.clear();
         let msg = "account is at its concurrent session limit";
         self.record_error(
@@ -1382,11 +1464,25 @@ impl AcpRouter {
 
     /// Bind the session to the next usable candidate account.
     async fn bind_next(self: &Arc<Self>, session: &Arc<RoutedSession>) -> AcpResult<Binding> {
+        self.bind_next_with_permit(session, None).await
+    }
+
+    /// [`AcpRouter::bind_next`] with the concurrency slot of a binding just
+    /// torn down for a rebind on the same account (see
+    /// `Binding::teardown_keeping_permit`): the next candidate uses it when
+    /// it is that account; otherwise the slot is freed.
+    async fn bind_next_with_permit(
+        self: &Arc<Self>,
+        session: &Arc<RoutedSession>,
+        mut reused: Option<(String, SessionPermit)>,
+    ) -> AcpResult<Binding> {
         // Candidates that were at their concurrent session limit: skipped
         // for the others, and waited on only once those are used up.
         let mut deferred_full: Vec<Candidate> = Vec::new();
         loop {
             let popped = session.candidates.lock().pop_front();
+            // Offered to the first candidate only: skipping it frees the slot.
+            let reuse = reused.take();
             let (cand, account, permit) = match popped {
                 Some(cand) => {
                     let key = account_key(&cand.account_id);
@@ -1407,7 +1503,14 @@ impl AcpRouter {
                     if !account.enabled {
                         continue;
                     }
-                    match self.acquire_permit(&account.id, Duration::ZERO).await {
+                    let permit = match reuse {
+                        Some((id, permit)) if id == account.id => Some(permit),
+                        other => {
+                            drop(other);
+                            self.acquire_permit(&account.id, Duration::ZERO).await
+                        }
+                    };
+                    match permit {
                         Some(permit) => (cand, account, permit),
                         // Pinned (the proxy's `/v1` path): never wait, the
                         // proxy moves to its next account at once.
@@ -1422,10 +1525,13 @@ impl AcpRouter {
                         }
                     }
                 }
-                None => match self.wait_for_full(session, &mut deferred_full).await {
-                    Some(found) => found,
-                    None => return Err(Self::bind_error(session)),
-                },
+                None => {
+                    drop(reuse);
+                    match self.wait_for_full(session, &mut deferred_full).await {
+                        Some(found) => found,
+                        None => return Err(Self::bind_error(session)),
+                    }
+                }
             };
             let key = account_key(&cand.account_id);
             let now = self.pool.now();
@@ -1689,17 +1795,18 @@ impl AcpRouter {
             *slot = None;
             *session.current.lock() = None;
         }
+        // A same-account rebind hands its concurrency slot to the new binding.
+        let mut reused: Option<(String, SessionPermit)> = None;
         // An idle Antigravity harness whose access token is about to expire
         // is retired before this turn: the same account is bound again, which
         // renews the token, respawns the harness and replays the history.
-        if let Some(b) = slot.as_ref().filter(|b| b.child.token_expiring()) {
-            if self.harness.retire_if_idle(&b.account.id, &b.child).await {
-                session
-                    .candidates
-                    .lock()
-                    .push_front(rebind_candidate(&b.account));
-                *slot = None;
-                *session.current.lock() = None;
+        let expiring = slot
+            .as_ref()
+            .filter(|b| b.child.token_expiring())
+            .map(|b| (b.account.id.clone(), b.child.clone()));
+        if let Some((account_id, child)) = expiring {
+            if self.harness.retire_if_idle(&account_id, &child).await {
+                reused = self.rebind_same_account(session, &mut slot).await;
             }
         }
         // Retirements that lose the race against this turn's request (another
@@ -1707,7 +1814,11 @@ impl AcpRouter {
         let mut retired_retry = true;
         loop {
             if slot.is_none() {
-                *slot = Some(self.bind_next(session).await.map_err(|e| e.to_rpc())?);
+                *slot = Some(
+                    self.bind_next_with_permit(session, reused.take())
+                        .await
+                        .map_err(|e| e.to_rpc())?,
+                );
             }
             session.turn_text.lock().clear();
             let (
@@ -1782,13 +1893,7 @@ impl AcpRouter {
             if retired && !committed && retired_retry && matches!(result, Some(Err(_))) {
                 // The harness was retired before this prompt reached it.
                 retired_retry = false;
-                if let Some(b) = slot.take() {
-                    session
-                        .candidates
-                        .lock()
-                        .push_front(rebind_candidate(&b.account));
-                }
-                *session.current.lock() = None;
+                reused = self.rebind_same_account(session, &mut slot).await;
                 continue;
             }
 
@@ -1901,6 +2006,23 @@ impl AcpRouter {
                 }
             };
         }
+    }
+
+    /// Queue the binding's own account to be bound again (its harness was
+    /// retired) and tear the binding down, keeping its concurrency slot for
+    /// the next [`AcpRouter::bind_next_with_permit`].
+    async fn rebind_same_account(
+        &self,
+        session: &RoutedSession,
+        slot: &mut Option<Binding>,
+    ) -> Option<(String, SessionPermit)> {
+        *session.current.lock() = None;
+        let b = slot.take()?;
+        session
+            .candidates
+            .lock()
+            .push_front(rebind_candidate(&b.account));
+        b.teardown_keeping_permit().await
     }
 
     /// Record one ACP prompt in the usage ledger (token counts estimated from text).
@@ -2031,8 +2153,9 @@ impl AcpRouter {
         mut sink_rx: mpsc::UnboundedReceiver<Value>,
         prompt: Vec<Value>,
     ) -> mpsc::Receiver<PromptEvent> {
-        let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(self.stream_capacity.load(Ordering::SeqCst).max(1));
         let router = self.clone();
+        let tail_grace = *self.tail_grace.lock();
         let limit = Duration::from_secs(self.config.current().acp.prompt_timeout_secs.max(1));
         tokio::spawn(async move {
             let mut fut = Box::pin(router.prompt_session(&session, prompt));
@@ -2081,14 +2204,14 @@ impl AcpRouter {
                 router.close_session(&session.id);
                 return;
             }
-            // The rest goes out within a short grace, so a caller that
-            // stopped reading cannot hold the session either.
-            let tail = tokio::time::Instant::now() + TAIL_SEND_GRACE;
+            // The rest goes out with a stall timeout per event: a caller
+            // still reading (however slowly) gets every event and the end of
+            // the turn, one that stopped reading cannot hold the session
+            // longer than `tail_grace`.
             let mut deliver = true;
             while let Ok(v) = sink_rx.try_recv() {
                 if let Some(u) = update_of(&v) {
-                    let sent = tokio::time::timeout_at(tail, tx.send(PromptEvent::Update(u))).await;
-                    if !matches!(sent, Ok(Ok(()))) {
+                    if !send_within(&tx, PromptEvent::Update(u), tail_grace).await {
                         deliver = false;
                         break;
                     }
@@ -2111,7 +2234,7 @@ impl AcpRouter {
                 },
             };
             if deliver {
-                let _ = tokio::time::timeout_at(tail, tx.send(ev)).await;
+                send_within(&tx, ev, tail_grace).await;
             }
             router.close_session(&session.id);
         });
@@ -2168,6 +2291,12 @@ fn headless_answer(method: &str) -> Result<Value, RpcError> {
     } else {
         Err(RpcError::method_not_found(method))
     }
+}
+
+/// Send `ev` to a one-shot prompt's caller, waiting at most `grace` for
+/// room in its channel. Whether it was sent.
+async fn send_within(tx: &mpsc::Sender<PromptEvent>, ev: PromptEvent, grace: Duration) -> bool {
+    matches!(tokio::time::timeout(grace, tx.send(ev)).await, Ok(Ok(())))
 }
 
 fn update_of(notification: &Value) -> Option<Value> {

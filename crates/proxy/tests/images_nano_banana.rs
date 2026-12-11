@@ -702,6 +702,8 @@ enum Mode {
     ImageThenQuota,
     /// The harness answers in text only.
     TextOnly,
+    /// The account is at its concurrent session limit (busy, not failing).
+    StartBusy,
 }
 
 /// `count` distinct PNG images: `img-0`, `img-1`, ... as data.
@@ -774,6 +776,9 @@ impl SubscriptionBackend for MockHarness {
                 .chain([Err(ExecError::QuotaExhausted { reset_at: None })])
                 .collect(),
             Mode::StartRateLimited => return Err(ExecError::RateLimited { retry_at: None }),
+            Mode::StartBusy => {
+                return Err(ExecError::Busy(format!("`{MODEL}` is at capacity")));
+            }
             Mode::StartRateLimitedStale => {
                 return Err(ExecError::RateLimited {
                     retry_at: Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
@@ -1793,4 +1798,121 @@ async fn skip_reasons_never_hide_an_upstream_error() {
     assert_eq!(s, 503, "{text}");
     assert!(text.contains("cannot run task UPSCALE"), "{text}");
     assert_eq!((gem.count(), or.count()), (1, 0));
+}
+
+/// Runs each account in its own [`Mode`].
+struct PerAccountHarness {
+    modes: Vec<(&'static str, Mode)>,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl SubscriptionBackend for PerAccountHarness {
+    async fn execute(
+        &self,
+        account: &AccountConfig,
+        req: &CanonicalRequest,
+        ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        let mode = self
+            .modes
+            .iter()
+            .find(|(id, _)| *id == account.id)
+            .map(|(_, m)| m.clone())
+            .expect("a mode for every account");
+        MockHarness {
+            mode,
+            prompts: self.prompts.clone(),
+        }
+        .execute(account, req, ctx)
+        .await
+    }
+}
+
+/// Harness accounts `ids` (in priority order) behind the image model, with
+/// no API fallback, each running in its own mode.
+fn subscription_only(modes: Vec<(&'static str, Mode)>) -> Harness {
+    let accounts: String = modes
+        .iter()
+        .map(|(id, _)| format!("[[accounts]]\nid = \"{id}\"\nprovider = \"antigravity\"\n"))
+        .collect();
+    let list = modes
+        .iter()
+        .map(|(id, _)| format!("\"{id}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Harness::with(
+        &format!(
+            r#"
+            {accounts}
+            [[models]]
+            model = "{MODEL}"
+            image_generation = true
+            [[models.tiers]]
+            strategy = "strict_priority"
+            target = {{ kind = "subscription_pool", provider = "antigravity", accounts = [{list}] }}
+            "#
+        ),
+        HarnessOpts {
+            backend: Some(Arc::new(PerAccountHarness {
+                modes,
+                prompts: Arc::default(),
+            })),
+            ..Default::default()
+        },
+    )
+}
+
+fn image_generation_rows(h: &Harness, target: &str) -> usize {
+    h.db.recent_errors(50)
+        .unwrap()
+        .iter()
+        .filter(|e| e.target.as_deref() == Some(target) && e.kind == "image_generation")
+        .count()
+}
+
+#[tokio::test]
+async fn subscription_busy_fails_over_without_a_lock_or_an_error_record() {
+    let c = subscription_case(Mode::StartBusy).await;
+    let (s, out) = generate(&c.h).await;
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(out["data"][0]["b64_json"], "QVBJ");
+    assert_eq!(c.api.count(), 1);
+    let now = c.h.router.now();
+    assert!(c.h.router.locks().get("acct:ag-1", now).is_none());
+    let errors = c.h.db.recent_errors(10).unwrap();
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.target.as_deref() == Some("acct:ag-1")),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn all_busy_reports_busy_and_never_hides_a_real_failure() {
+    // Every account busy: the busy message is reported, nothing is recorded.
+    let h = subscription_only(vec![("ag-1", Mode::StartBusy), ("ag-2", Mode::StartBusy)]);
+    let (s, out) = generate(&h).await;
+    assert_eq!(s, 503, "{out}");
+    assert!(out.to_string().contains("at capacity"), "{out}");
+    for id in ["acct:ag-1", "acct:ag-2"] {
+        assert_eq!(image_generation_rows(&h, id), 0);
+        assert!(h.router.locks().get(id, h.router.now()).is_none());
+    }
+
+    // A real failure on one account is reported over a later busy one.
+    let h = subscription_only(vec![
+        ("ag-1", Mode::StreamTransient),
+        ("ag-2", Mode::StartBusy),
+    ]);
+    let (s, out) = generate(&h).await;
+    assert_eq!(s, 503, "{out}");
+    assert!(
+        out.to_string().contains("harness exited unexpectedly"),
+        "{out}"
+    );
+    assert_eq!(image_generation_rows(&h, "acct:ag-1"), 1);
+    assert_eq!(image_generation_rows(&h, "acct:ag-2"), 0);
+    assert!(h.router.locks().get("acct:ag-2", h.router.now()).is_none());
 }

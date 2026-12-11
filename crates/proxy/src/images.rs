@@ -622,16 +622,28 @@ async fn try_provider(
     )
 }
 
+/// What a failed harness attempt leaves as the request's last error.
+enum HarnessFailure {
+    /// The harness (or its upstream) failed.
+    Failed(String),
+    /// The account had no free session slot: not a failure of the account.
+    Busy(String),
+}
+
 /// A harness failure: lock the account only for quota and rate limits (as
 /// the chat engine's `backend_error` does), record it, and return the
-/// message to carry as the last error.
+/// message to carry as the last error. A busy account (at its concurrent
+/// session limit) is neither locked nor recorded, as in the chat engine.
 fn harness_error(
     state: &ProxyState,
     model: &str,
     key: &str,
     e: &ExecError,
     sent_at: chrono::DateTime<chrono::Utc>,
-) -> String {
+) -> HarnessFailure {
+    if let ExecError::Busy(m) = e {
+        return HarnessFailure::Busy(m.clone());
+    }
     let msg = e.to_string();
     let kind = match e {
         ExecError::QuotaExhausted { reset_at } => {
@@ -664,7 +676,7 @@ fn harness_error(
         _ => "image_generation",
     };
     record_upstream(state, model, key, None, kind, &msg);
-    msg
+    HarnessFailure::Failed(msg)
 }
 
 /// The error a request reports when every target fails: the last real
@@ -693,6 +705,14 @@ impl LastError {
     fn failed(&mut self, msg: String) {
         self.msg = msg;
         self.upstream = true;
+    }
+
+    /// A harness attempt failed, or found its account busy (a skip).
+    fn harness(&mut self, f: HarnessFailure) {
+        match f {
+            HarnessFailure::Failed(msg) => self.failed(msg),
+            HarnessFailure::Busy(msg) => self.skip(msg),
+        }
     }
 }
 
@@ -911,12 +931,12 @@ pub async fn handle_images(
                     let mut stream = match backend.execute_images(acct, &req, &ctx).await {
                         Ok(s) => s,
                         Err(e) => {
-                            last.failed(harness_error(state, &plan.model, &key, &e, ctx.sent_at));
+                            last.harness(harness_error(state, &plan.model, &key, &e, ctx.sent_at));
                             continue;
                         }
                     };
                     let mut images = Vec::new();
-                    let mut stream_err: Option<String> = None;
+                    let mut stream_err: Option<HarnessFailure> = None;
                     // Drained to the end even once the expected images are in, so the
                     // turn finishes and a late limit still locks the account.
                     while let Some(ev) = stream.next().await {
@@ -931,7 +951,7 @@ pub async fn handle_images(
                             Ok(StreamEvent::Error { message, .. }) => {
                                 // Not a limit: skip this account without a lock.
                                 upstream_error(state, &plan.model, &key, None, &message);
-                                stream_err = Some(message);
+                                stream_err = Some(HarnessFailure::Failed(message));
                                 break;
                             }
                             Err(e) => {
@@ -944,10 +964,10 @@ pub async fn handle_images(
                     }
                     if images.is_empty() {
                         // Keep the harness's own error; else say why it failed.
-                        last.failed(stream_err.unwrap_or_else(|| {
+                        last.harness(stream_err.unwrap_or_else(|| {
                             let msg = "harness returned no images";
                             upstream_error(state, &plan.model, &key, None, msg);
-                            msg.into()
+                            HarnessFailure::Failed(msg.into())
                         }));
                         continue;
                     }

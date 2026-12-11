@@ -11,10 +11,14 @@ mod common;
 
 use common::{Env, env};
 use pill_router_acp::protocol::codes;
-use pill_router_acp::{AcpError, CloseOutcome, ConnCtx, Message, PromptEvent, RequestId, RpcError};
+use pill_router_acp::{
+    AcpError, CloseOutcome, ConnCtx, HarnessAccountMetrics, HarnessMetrics, Message, PromptEvent,
+    RequestId, RpcError,
+};
 use pill_router_core::config::AccountConfig;
+use pill_router_core::config::HarnessBinary;
 use pill_router_core::routing::{LockKind, account_key};
-use pill_router_core::{CallerIdentity, SubscriptionProvider};
+use pill_router_core::{CallerIdentity, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -949,4 +953,317 @@ async fn stop_and_shutdown_end_draining_and_cached_harnesses() {
     assert_gone(&pids).await;
     assert_eq!(e.harness.draining_count(), 0);
     assert!(e.harness.running().await.is_empty());
+}
+
+fn lock_hard(e: &Env, id: &str) {
+    let until = e.pool.now() + chrono::Duration::hours(1);
+    e.pool
+        .observe_rejection(&account_key(id), LockKind::Hard, None, Some(until), "test");
+}
+
+fn update_text(ev: &PromptEvent) -> Option<String> {
+    match ev {
+        PromptEvent::Update(u) => u
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_slow_but_steady_reader_gets_every_tail_event_and_the_end() {
+    let e = env("strict_priority");
+    let grace = Duration::from_millis(250);
+    e.router.set_tail_send_grace(grace);
+    // One buffered event: every send waits for the caller's next read.
+    e.router.set_stream_capacity(1);
+    e.set_mode("a1", "burst");
+    let n = 80;
+    std::fs::write(home(&e, "a1").join("mock-burst-count"), n.to_string()).unwrap();
+
+    let mut rx = e
+        .router
+        .run_prompt_on_account("a1", MODEL, text("go"))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let mut texts = Vec::new();
+    let mut end = None;
+    while let Some(ev) = rx.recv().await {
+        match update_text(&ev) {
+            Some(t) => {
+                texts.push(t);
+                // Steady, but far slower than the harness: the turn ends
+                // long before the caller has read its output.
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            None => end = Some(ev),
+        }
+    }
+    // The drain took several times the grace, yet nothing was cut off.
+    assert!(started.elapsed() > grace * 3, "{:?}", started.elapsed());
+    let want: Vec<String> = (0..n).map(|i| format!("b{i}")).collect();
+    assert_eq!(texts, want);
+    assert!(matches!(end, Some(PromptEvent::Done { .. })), "{end:?}");
+    wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
+    wait_for("mock-1 closed", || {
+        lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
+    })
+    .await;
+    assert!(e.router.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn a_reader_that_stops_reading_is_given_up_after_the_tail_grace() {
+    let e = env("strict_priority");
+    let grace = Duration::from_millis(300);
+    e.router.set_tail_send_grace(grace);
+    e.router.set_stream_capacity(1);
+    // `ok` streams two chunks, then ends the turn.
+    let mut rx = e
+        .router
+        .run_prompt_on_account("a1", MODEL, text("stall"))
+        .await
+        .unwrap();
+    let first = rx.recv().await.expect("first chunk");
+    assert_eq!(update_text(&first).as_deref(), Some("echo: stall"));
+    // The caller stops reading but keeps its end open: the second chunk
+    // fills the buffer and the end of the turn has nowhere to go.
+    let stalled = Instant::now();
+    wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
+    let waited = stalled.elapsed();
+    assert!(waited >= grace / 2, "{waited:?}");
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+    wait_for("mock-1 closed", || {
+        lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
+    })
+    .await;
+    assert!(e.router.sessions().is_empty());
+    // What was buffered is still there; the end was dropped with the session.
+    let second = rx.recv().await.expect("buffered chunk");
+    assert!(update_text(&second).unwrap().starts_with("home: "));
+    assert!(rx.recv().await.is_none());
+}
+
+/// Three Claude Code accounts `a0`, `a1`, `a2` behind `claude-opus-5-5`, in
+/// strict priority order.
+fn three_account_env() -> Env {
+    let mut cfg = RouterConfig::parse(
+        r#"
+        [[accounts]]
+        id = "a0"
+        provider = "claude_code"
+        [[accounts]]
+        id = "a1"
+        provider = "claude_code"
+        [[accounts]]
+        id = "a2"
+        provider = "claude_code"
+
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = { kind = "subscription_pool", provider = "claude_code", accounts = ["a0", "a1", "a2"] }
+        "#,
+    )
+    .unwrap();
+    cfg.harness.binaries.insert(
+        SubscriptionProvider::ClaudeCode,
+        HarnessBinary {
+            path: common::mock_bin(),
+            args: vec![],
+        },
+    );
+    common::env_with(cfg)
+}
+
+#[tokio::test]
+async fn a_planned_account_locked_later_is_skipped_while_a_full_one_is_waited_on() {
+    let e = three_account_env();
+    set_cap(&e, 1);
+    // Planned while every account was usable: a0, then a1, then a2.
+    let mut c = Conn::new(&e, "k1");
+    let sid = c.open().await;
+    assert_eq!(account_of(&e, &sid).as_deref(), Some("a0"));
+    // Another session fills a1 (a0 being full).
+    let mut other = Conn::new(&e, "k2");
+    let holder = other.open().await;
+    assert_eq!(account_of(&e, &holder).as_deref(), Some("a1"));
+    // After planning: a2 is locked, and a0's next turn hits its limit.
+    lock_hard(&e, "a2");
+    e.set_mode("a0", "quota");
+    let prompt = {
+        let sid = sid.clone();
+        tokio::spawn(async move {
+            c.call(
+                "session/prompt",
+                json!({"sessionId": sid, "prompt": [{"type": "text", "text": "move"}]}),
+            )
+            .await
+        })
+    };
+    // Waiting on full a1; locked a2 is never tried.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!prompt.is_finished());
+    assert!(
+        e.pool
+            .locks()
+            .get(&account_key("a0"), e.pool.now())
+            .is_some()
+    );
+    assert_eq!(count(&e, "a2", "session/new"), 0);
+    assert_eq!(count(&e, "a1", "session/new"), 1);
+
+    other.close(&holder).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(10), prompt)
+        .await
+        .expect("bound once a1 freed up")
+        .unwrap();
+    assert_eq!(r.unwrap()["stopReason"], "end_turn");
+    assert_eq!(account_of(&e, &sid).as_deref(), Some("a1"));
+    assert_eq!(count(&e, "a2", "session/new"), 0);
+    assert_eq!(session_limit_rows(&e), 0);
+}
+
+#[tokio::test]
+async fn a_waited_on_account_that_becomes_unusable_ends_the_wait_without_a_capacity_record() {
+    for how in ["locked", "disabled"] {
+        let e = env("strict_priority");
+        set_cap(&e, 1);
+        // a2 is out before planning, a1's only slot is held.
+        lock_hard(&e, "a2");
+        e.set_mode("a1", "hang");
+        let _hold = e
+            .router
+            .run_prompt_on_account("a1", MODEL, text("hold"))
+            .await
+            .unwrap();
+        let waiting = {
+            let r = e.router.clone();
+            tokio::spawn(async move { r.run_prompt(MODEL, None, text("wait")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "{how}");
+
+        let started = Instant::now();
+        match how {
+            "locked" => lock_hard(&e, "a1"),
+            _ => {
+                e.config
+                    .update(|c| {
+                        for a in &mut c.accounts {
+                            if a.id == "a1" {
+                                a.enabled = false;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+        let err = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the wait ends")
+            .unwrap()
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{how}");
+        assert!(matches!(err, AcpError::NoCapacity(_)), "{how}: {err:?}");
+        assert_eq!(session_limit_rows(&e), 0, "{how}");
+        assert_eq!(count(&e, "a1", "session/new"), 1, "{how}");
+    }
+}
+
+#[tokio::test]
+async fn harness_metrics_count_sessions_draining_and_unclosed_per_account() {
+    let e = env("strict_priority");
+    e.config
+        .update(|c| {
+            c.acp.max_unclosed_sessions_per_harness = 3;
+            c.acp.max_sessions_per_harness = 3;
+            Ok(())
+        })
+        .unwrap();
+    flag(&e, "a1", "mock-close-unsupported");
+    let zero = HarnessAccountMetrics::default();
+    assert_eq!(e.harness.account_metrics("a1"), zero);
+    assert_eq!(e.harness.metrics(), HarnessMetrics::default());
+    assert_eq!(e.router.total_sessions_in_use(), 0);
+
+    let mut c = Conn::new(&e, "k1");
+    let s1 = c.open().await;
+    let s2 = c.open().await;
+    assert_eq!(
+        e.harness.account_metrics("a1"),
+        HarnessAccountMetrics {
+            active_sessions: 2,
+            ..zero
+        }
+    );
+    assert_eq!(e.harness.account_metrics("a2"), zero);
+    assert_eq!(e.router.total_sessions_in_use(), 2);
+
+    // A harness without `session/close` keeps the closed session.
+    c.close(&s1).await.unwrap();
+    wait_for("one unclosed", || {
+        e.harness.account_metrics("a1").unclosed_sessions == 1
+    })
+    .await;
+    wait_for("one slot in use", || e.router.total_sessions_in_use() == 1).await;
+    assert_eq!(e.harness.account_metrics("a1").active_sessions, 1);
+
+    // The third session reaches the per-harness cap: the harness drains but
+    // still counts for its account.
+    let s3 = c.open().await;
+    let want = HarnessAccountMetrics {
+        active_sessions: 2,
+        draining_count: 1,
+        unclosed_sessions: 1,
+        abnormal_unclosed_sessions: 0,
+    };
+    assert_eq!(e.harness.account_metrics("a1"), want);
+    assert_eq!(
+        e.harness.metrics(),
+        HarnessMetrics {
+            active_sessions: 2,
+            draining_count: 1,
+            unclosed_sessions: 1,
+            abnormal_unclosed_sessions: 0,
+        }
+    );
+    assert_eq!(e.router.total_sessions_in_use(), 2);
+
+    c.close(&s2).await.unwrap();
+    c.close(&s3).await.unwrap();
+    wait_for("drained harness stopped", || {
+        e.harness.account_metrics("a1") == zero
+    })
+    .await;
+    assert_eq!(e.harness.metrics(), HarnessMetrics::default());
+    wait_for("slots released", || e.router.total_sessions_in_use() == 0).await;
+
+    // Failed closes are abnormal: counted until the harness is recycled.
+    let e = env("strict_priority");
+    flag(&e, "a1", "mock-close-error");
+    let mut c = Conn::new(&e, "k1");
+    let s1 = c.open().await;
+    let s2 = c.open().await;
+    c.close(&s1).await.unwrap();
+    wait_for("one abnormal", || {
+        e.harness.account_metrics("a1").abnormal_unclosed_sessions == 1
+    })
+    .await;
+    assert_eq!(
+        e.harness.account_metrics("a1"),
+        HarnessAccountMetrics {
+            active_sessions: 1,
+            draining_count: 0,
+            unclosed_sessions: 1,
+            abnormal_unclosed_sessions: 1,
+        }
+    );
+    c.close(&s2).await.unwrap();
+    wait_for("recycled", || e.harness.account_metrics("a1") == zero).await;
+    assert_eq!(e.harness.metrics(), HarnessMetrics::default());
 }

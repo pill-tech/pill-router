@@ -158,6 +158,7 @@ impl ControlPlane {
             "lock": lock,
             "model_locks": model_locks,
             "active_sessions": self.router.active_sessions(&account_key(id)),
+            "harness": self.harness.account_metrics(id),
             "grants": grants,
         }))
     }

@@ -1733,6 +1733,31 @@ async fn renew_antigravity_token_inner(
     Ok(Some(fresh))
 }
 
+/// Harness counters of one account, summed over its live harnesses (the
+/// cached one and any still draining). Counts only, never ids or secrets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HarnessAccountMetrics {
+    /// Client sessions open on the account's harnesses.
+    pub active_sessions: u64,
+    /// The account's harnesses that are draining (evicted, still serving).
+    pub draining_count: usize,
+    /// Sessions the account's harnesses may still hold although their
+    /// client is gone (see [`AcpChild::unclosed_sessions`]).
+    pub unclosed_sessions: u64,
+    /// Of those, the ones left unclosed because something went wrong (see
+    /// [`AcpChild::abnormal_unclosed_sessions`]).
+    pub abnormal_unclosed_sessions: u64,
+}
+
+/// [`HarnessAccountMetrics`] summed over every account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HarnessMetrics {
+    pub active_sessions: u64,
+    pub draining_count: usize,
+    pub unclosed_sessions: u64,
+    pub abnormal_unclosed_sessions: u64,
+}
+
 /// Spawns and caches one harness process per account.
 pub struct HarnessManager {
     config: ConfigStore,
@@ -2073,6 +2098,54 @@ impl HarnessManager {
         }
         self.draining.lock().retain(|(_, c)| c.is_alive());
         stopped
+    }
+
+    /// Every live harness (cached or draining) with its account and
+    /// whether it is draining, read without waiting on any harness.
+    fn live_harnesses(&self) -> Vec<(String, Arc<AcpChild>, bool)> {
+        let mut out: Vec<(String, Arc<AcpChild>, bool)> = self
+            .children
+            .lock()
+            .iter()
+            .filter(|(_, c)| c.is_alive())
+            .map(|(id, c)| (id.clone(), c.clone(), false))
+            .collect();
+        for (id, c) in self.draining.lock().iter() {
+            if c.is_alive() && !out.iter().any(|(_, o, _)| Arc::ptr_eq(o, c)) {
+                out.push((id.clone(), c.clone(), true));
+            }
+        }
+        out
+    }
+
+    /// Harness counters of `account_id` (see [`HarnessAccountMetrics`]).
+    /// Never blocks on a harness.
+    pub fn account_metrics(&self, account_id: &str) -> HarnessAccountMetrics {
+        let mut m = HarnessAccountMetrics::default();
+        for (_, c, draining) in self
+            .live_harnesses()
+            .into_iter()
+            .filter(|(id, _, _)| id == account_id)
+        {
+            m.active_sessions += c.active_sessions();
+            m.draining_count += usize::from(draining);
+            m.unclosed_sessions += c.unclosed_sessions();
+            m.abnormal_unclosed_sessions += c.abnormal_unclosed_sessions();
+        }
+        m
+    }
+
+    /// Harness counters over every account (see [`HarnessMetrics`]). Never
+    /// blocks on a harness.
+    pub fn metrics(&self) -> HarnessMetrics {
+        let mut m = HarnessMetrics::default();
+        for (_, c, draining) in self.live_harnesses() {
+            m.active_sessions += c.active_sessions();
+            m.draining_count += usize::from(draining);
+            m.unclosed_sessions += c.unclosed_sessions();
+            m.abnormal_unclosed_sessions += c.abnormal_unclosed_sessions();
+        }
+        m
     }
 
     /// Live harnesses that are draining (evicted, still serving sessions).

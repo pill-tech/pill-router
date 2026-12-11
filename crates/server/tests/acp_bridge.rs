@@ -648,3 +648,75 @@ async fn bridge_on_a_disabled_or_unknown_account_never_names_it() {
     assert!(msg.contains(ALIAS_CHAT), "{msg}");
     assert_no_internal_names("disabled account", &msg);
 }
+
+#[tokio::test]
+async fn healthz_and_accounts_report_harness_metrics_without_account_ids_on_healthz() {
+    let h = acp_harness().await;
+    let health = send(&h.app, get("/healthz", &[])).await;
+    assert_eq!(health.status, StatusCode::OK);
+    assert_eq!(
+        health.body,
+        json!({"ok": true, "in_flight": 0,
+               "acp": {"sessions_in_use": 0, "draining_count": 0, "unclosed_sessions": 0}})
+    );
+
+    // A turn that does not end holds one harness session on cc-1.
+    let dir = home(&h, "cc-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mock-mode"), "hang").unwrap();
+    let busy = h
+        .services
+        .acp
+        .run_prompt_on_account(
+            "cc-1",
+            "claude-opus-5-5",
+            vec![json!({"type": "text", "text": "busy"})],
+        )
+        .await
+        .unwrap();
+
+    let health = send(&h.app, get("/healthz", &[])).await;
+    assert_eq!(health.status, StatusCode::OK);
+    assert_eq!(health.body["ok"], true);
+    assert!(health.body["in_flight"].is_u64(), "{}", health.text);
+    assert_eq!(
+        health.body["acp"],
+        json!({"sessions_in_use": 1, "draining_count": 0, "unclosed_sessions": 0})
+    );
+    // Aggregates only: no account id, label or provider leaks unauthenticated.
+    let keys: Vec<&String> = health.body.as_object().unwrap().keys().collect();
+    assert_eq!(keys.len(), 3, "{}", health.text);
+    for leak in ["cc-1", "claude_code", "account"] {
+        assert!(!health.text.contains(leak), "{leak} in {}", health.text);
+    }
+
+    // The authenticated account view adds per-account harness counters.
+    let r = send(&h.app, get("/api/accounts", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let accounts = r.body["accounts"].as_array().unwrap();
+    let cc1 = accounts.iter().find(|a| a["id"] == "cc-1").unwrap();
+    assert_eq!(
+        cc1["harness"],
+        json!({"active_sessions": 1, "draining_count": 0,
+               "unclosed_sessions": 0, "abnormal_unclosed_sessions": 0})
+    );
+    // Existing fields are unchanged.
+    for field in ["status", "lock", "model_locks", "active_sessions", "grants"] {
+        assert!(cc1.get(field).is_some(), "{field} missing: {cc1}");
+    }
+    for other in accounts.iter().filter(|a| a["id"] != "cc-1") {
+        assert_eq!(other["harness"]["active_sessions"], 0, "{other}");
+    }
+
+    // The caller leaves: the session is closed and its slot freed.
+    drop(busy);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let health = send(&h.app, get("/healthz", &[])).await;
+        if health.body["acp"]["sessions_in_use"] == 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{}", health.text);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

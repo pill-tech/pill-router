@@ -366,12 +366,26 @@ pub fn build_router(s: &Services) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(CONTROL_BODY_LIMIT));
 
     let proxy = s.proxy.clone();
+    let acp = s.acp.clone();
     Router::new()
         .route(
             "/healthz",
             get(move || {
                 let inflight = proxy.inflight.count();
-                async move { axum::Json(json!({"ok": true, "in_flight": inflight})) }
+                // Unauthenticated: aggregate counts only, never account ids.
+                let harness = acp.harness().metrics();
+                let sessions_in_use = acp.total_sessions_in_use();
+                async move {
+                    axum::Json(json!({
+                        "ok": true,
+                        "in_flight": inflight,
+                        "acp": {
+                            "sessions_in_use": sessions_in_use,
+                            "draining_count": harness.draining_count,
+                            "unclosed_sessions": harness.unclosed_sessions,
+                        },
+                    }))
+                }
             }),
         )
         .merge(data_plane)
