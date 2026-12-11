@@ -49,6 +49,7 @@ impl std::fmt::Debug for SharedCalibration {
 fn same_observation(a: &CalibrationSample, b: &CalibrationSample) -> bool {
     a.account_id == b.account_id
         && a.kind == b.kind
+        && a.scope == b.scope
         && (a.utilization_frac - b.utilization_frac).abs() < 0.01
 }
 

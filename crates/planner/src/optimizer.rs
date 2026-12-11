@@ -41,7 +41,7 @@ use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::routing::{RoutingHint, RoutingHintKind};
 
 use crate::calibration::{Calibration, WindowKind, derive_samples, tier_key};
-use crate::demand::DemandProfile;
+use crate::demand::{DemandProfile, quota_observed_rates};
 use crate::simulator::{
     DRY_FRAC, Schedule, SimResult, WindowSel, World, attach_grants, build_accounts, clear_targets,
     recoverable,
@@ -449,6 +449,7 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
                 let dup = samples.iter().any(|x| {
                     x.account_id == s.account_id
                         && x.kind == s.kind
+                        && x.scope == s.scope
                         && (x.utilization_frac - s.utilization_frac).abs() < 0.01
                 });
                 if !dup {
@@ -458,13 +459,20 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         }
     }
     let calibration = Calibration::from_samples(&samples);
-    let demand = DemandProfile::build(
+    let mut demand = DemandProfile::build(
         now,
         &input.usage,
         &input.accounts,
         &input.quotas,
         input.config.horizon_days,
     );
+    demand.add_observed_quota_burn(&quota_observed_rates(
+        &input.accounts,
+        &input.quotas,
+        &input.usage,
+        &calibration,
+        now,
+    ));
     let hours = demand.horizon_hours.max(1) as usize;
     let accounts = build_accounts(&input.accounts, &input.quotas, &calibration, now);
     let grants = attach_grants(&accounts, &input.grants);
@@ -868,7 +876,8 @@ fn runway(
         };
         let name = provider_name(*p);
         let total_demand: f64 = base.demand_usd.iter().sum();
-        let reason = if total_demand <= 0.0 {
+        let has_demand = total_demand > 0.0;
+        let reason = if !has_demand {
             format!("{name}: no recent demand recorded.")
         } else {
             match (b, w) {
@@ -902,9 +911,36 @@ fn runway(
             hours_gained,
             api_usd_saved: api_saved,
             reason,
+            has_demand,
+            horizon_days,
         });
     }
     out
+}
+
+/// Headline parts for a runway list: `"3.8 days Claude Code"` for providers
+/// that run dry (soonest first), `"14+ days Codex"` for those covering the
+/// horizon, and one `"No recent usage: …"` for the rest.
+pub fn runway_parts(runway: &[RunwaySummary], with_resets: bool) -> Vec<String> {
+    let mut sorted: Vec<&RunwaySummary> = runway.iter().collect();
+    sorted.sort_by(|a, b| {
+        let (sa, da) = a.lead_order(with_resets);
+        let (sb, db) = b.lead_order(with_resets);
+        sa.cmp(&sb)
+            .then(da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut parts = Vec::new();
+    let mut idle = Vec::new();
+    for r in sorted {
+        match r.runway_label(with_resets) {
+            Some(label) => parts.push(format!("{label} {}", provider_name(r.provider))),
+            None => idle.push(provider_name(r.provider)),
+        }
+    }
+    if !idle.is_empty() {
+        parts.push(format!("No recent usage: {}", idle.join(", ")));
+    }
+    parts
 }
 
 fn forecast(world: &World, baseline: &SimResult, best: &SimResult) -> Forecast {
@@ -937,16 +973,7 @@ fn summary(
     value: &ValueBreakdown,
     api: bool,
 ) -> String {
-    let mut parts: Vec<String> = runway
-        .iter()
-        .map(|r| {
-            format!(
-                "{:.1} days {}",
-                r.days_runway_with_resets,
-                provider_name(r.provider)
-            )
-        })
-        .collect();
+    let mut parts = runway_parts(runway, true);
     if parts.is_empty() {
         parts.push("No subscription accounts".into());
     }

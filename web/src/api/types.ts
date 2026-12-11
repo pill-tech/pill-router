@@ -84,6 +84,10 @@ export interface Runway {
   hours_gained: number
   api_usd_saved: number
   reason: string
+  /** False when no usage is forecast; `days_runway` is then not a countdown. Missing on older routers. */
+  has_demand?: boolean
+  /** Length of the planning horizon in days. Missing on older routers. */
+  horizon_days?: number
 }
 
 export type AccountAttention = { kind: "needs_signin" | "validation_required" | "locked"; account_id: string; provider: Provider }

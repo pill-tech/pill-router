@@ -976,9 +976,8 @@ pub async fn handle_images(
                     if stream_err.is_none() {
                         state.router.observe_success(&key, ctx.sent_at);
                     }
-                    let equiv = reference_pricing(&cfg, &plan.model)
-                        .map(|p| p.per_image * images.len() as f64)
-                        .unwrap_or(0.0);
+                    let equiv =
+                        reference_pricing(&cfg, &plan.model).per_image * images.len() as f64;
                     record(state, &plan.model, &key, images.len() as u64, 0.0, equiv);
                     return json_response(StatusCode::OK, images_json(&images));
                 }

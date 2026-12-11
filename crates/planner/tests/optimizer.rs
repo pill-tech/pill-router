@@ -1001,3 +1001,254 @@ fn one_post_restart_sample_is_not_measured_and_augment_never_double_counts() {
     // Clones share one history.
     assert_eq!(cal.clone().samples().len(), 2);
 }
+
+/// One provider runs dry, one covers the horizon, one has no demand at all.
+#[test]
+fn runway_reports_depleting_covered_and_no_demand_honestly() {
+    let cc = SubscriptionProvider::ClaudeCode;
+    let cx = SubscriptionProvider::Codex;
+    let mu = SubscriptionProvider::Muse;
+    let mut usage = flat_usage("acct:cc", "claude-opus-5-5", 1.0);
+    usage.extend(flat_usage("acct:cx", "gpt-6.1-terra", 0.01));
+    let i = input(
+        vec![account("cc", cc), account("cx", cx), account("mu", mu)],
+        vec![
+            quota("cc", cc, (0.0, 3), (95.0, 96)),
+            quota("cx", cx, (0.0, 3), (1.0, 100)),
+            quota("mu", mu, (0.0, 3), (0.0, 100)),
+        ],
+        vec![],
+        usage,
+    );
+    let plan = plan(&i);
+    let get = |p| plan.runway.iter().find(|r| r.provider == p).unwrap();
+
+    let dry = get(cc);
+    assert!(dry.has_demand);
+    assert!(dry.runs_dry_at.is_some());
+    assert!(dry.days_runway < 14.0);
+    assert_eq!(dry.state(false), RunwayState::Depletes);
+    assert_eq!(
+        dry.runway_label(false),
+        Some(format!("{:.1} days", dry.days_runway))
+    );
+
+    let covered = get(cx);
+    assert!(covered.has_demand);
+    assert!(covered.runs_dry_at.is_none());
+    assert_eq!(covered.horizon_days, 14.0);
+    assert_eq!(covered.state(false), RunwayState::CoversHorizon);
+    assert_eq!(covered.runway_label(false).as_deref(), Some("14+ days"));
+
+    let idle = get(mu);
+    assert!(!idle.has_demand);
+    assert!(idle.runs_dry_at.is_none());
+    assert_eq!(idle.state(false), RunwayState::NoDemand);
+    assert_eq!(idle.runway_label(false), None);
+    assert!(idle.reason.contains("no recent demand"), "{}", idle.reason);
+
+    let parts = runway_parts(&plan.runway, false);
+    assert!(parts[0].ends_with("days Claude Code"), "{parts:?}");
+    assert_eq!(parts[1], "14+ days Codex");
+    assert_eq!(parts[2], "No recent usage: Muse");
+    assert!(!plan.summary.contains("14.0 days"), "{}", plan.summary);
+    assert!(plan.summary.contains("14+ days Codex"), "{}", plan.summary);
+
+    // Older JSON without the new fields still parses.
+    let mut old = serde_json::to_value(dry).unwrap();
+    let obj = old.as_object_mut().unwrap();
+    obj.remove("has_demand");
+    obj.remove("horizon_days");
+    let back: RunwaySummary = serde_json::from_value(old).unwrap();
+    assert!(!back.has_demand);
+}
+
+/// Antigravity used through direct token leases records no proxied usage,
+/// yet its family windows show real depletion.
+#[test]
+fn grant_leased_antigravity_gets_runway_from_live_quota() {
+    let ag = SubscriptionProvider::Antigravity;
+    let family = |used_week: f64, week_left_h: i64| {
+        let mut q = AccountQuota::new("ag", ag, now());
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+            used_week,
+            Some(now() + Duration::hours(week_left_h)),
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "claude_gpt"),
+            0.0,
+            Some(now() + Duration::hours(4)),
+        ));
+        q
+    };
+
+    // Heavy: 60% gone after one day of the week, runs dry within the horizon.
+    let heavy = plan(&input(
+        vec![account("ag", ag)],
+        vec![family(60.0, 144)],
+        vec![],
+        vec![],
+    ));
+    let rw = heavy.runway.iter().find(|r| r.provider == ag).unwrap();
+    assert!(rw.has_demand, "{}", rw.reason);
+    assert!(rw.runs_dry_at.is_some(), "{}", rw.reason);
+    assert!(
+        rw.days_runway > 0.0 && rw.days_runway < 2.0,
+        "{}",
+        rw.days_runway
+    );
+
+    // Light: 30% halfway through the week refills before it runs out.
+    let light = plan(&input(
+        vec![account("ag", ag)],
+        vec![family(30.0, 84)],
+        vec![],
+        vec![],
+    ));
+    let rw = light.runway.iter().find(|r| r.provider == ag).unwrap();
+    assert!(rw.has_demand, "{}", rw.reason);
+    assert!(rw.runs_dry_at.is_none(), "{}", rw.reason);
+    assert_eq!(rw.runway_label(false).as_deref(), Some("14+ days"));
+
+    // Untouched windows: still no demand.
+    let none = plan(&input(
+        vec![account("ag", ag)],
+        vec![family(0.0, 84)],
+        vec![],
+        vec![],
+    ));
+    let rw = none.runway.iter().find(|r| r.provider == ag).unwrap();
+    assert!(!rw.has_demand);
+}
+
+/// Rollups recorded without any value (older releases) still drive runway.
+#[test]
+fn unvalued_token_rollups_drive_runway() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let usage: Vec<UsageRollup> = (1..=168)
+        .map(|h| UsageRollup {
+            hour: now() - Duration::hours(h),
+            model: "claude-opus-5-5".into(),
+            target: "acct:a".into(),
+            requests: 5,
+            input_tokens: 200_000,
+            output_tokens: 40_000,
+            ..Default::default()
+        })
+        .collect();
+    let plan = plan(&input(
+        vec![account("a", p)],
+        vec![quota("a", p, (0.0, 3), (0.0, 168))],
+        vec![],
+        usage,
+    ));
+    let rw = &plan.runway[0];
+    assert!(rw.has_demand, "{}", rw.reason);
+    assert!(!rw.reason.contains("no recent demand"), "{}", rw.reason);
+}
+
+/// A directly leased Antigravity account with one small recorded prompt still
+/// runs dry on its live quota (the prompt explains well under 10% of it).
+#[test]
+fn a_stray_prompt_on_a_leased_account_keeps_the_quota_runway() {
+    let ag = SubscriptionProvider::Antigravity;
+    let mut q = AccountQuota::new("ag", ag, now());
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+        80.0,
+        Some(now() + Duration::hours(84)),
+    ));
+    let stray = vec![UsageRollup {
+        hour: now() - Duration::hours(10),
+        model: "claude-opus-5-5".into(),
+        target: "acct:ag".into(),
+        requests: 1,
+        api_equiv_usd: 0.035,
+        ..Default::default()
+    }];
+    let mut i = input(vec![account("ag", ag)], vec![q], vec![], stray);
+    // Earlier planner runs saw the same stray prompt at lower utilization.
+    let cal = SharedCalibration::new(8);
+    for used in [70.0, 75.0] {
+        let mut earlier = i.clone();
+        earlier.quotas[0].upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+            used,
+            Some(now() + Duration::hours(84)),
+        ));
+        cal.augment(&mut earlier, now());
+    }
+    cal.augment(&mut i, now());
+    let plan = plan(&i);
+    let rw = plan.runway.iter().find(|r| r.provider == ag).unwrap();
+    assert!(rw.has_demand, "{}", rw.reason);
+    assert!(rw.runs_dry_at.is_some(), "{}", rw.reason);
+    assert!(rw.days_runway < 2.0, "{}", rw.days_runway);
+}
+
+/// Review 2, P2-A: $0.40 recorded early in the week calibrates
+/// `antigravity:pro` just above the floor (readings at 5% and 6% used value a
+/// full window at $8.00 and $6.67, Measured at ~$7.33). Grant leases then take
+/// the family to 50% in 48h with nothing more recorded. The same $0.40 passes
+/// the 10% explained-share check (10% of 0.5 × $7.33 ≈ $0.37) but values a
+/// full window far below the floor, so the burn must stay: about 2 days, not
+/// "14+ days".
+#[test]
+fn early_small_readings_do_not_let_a_dollar_hide_a_leased_window() {
+    let ag = SubscriptionProvider::Antigravity;
+    let fam = |used: f64| CalibrationSample {
+        account_id: "ag".into(),
+        tier_key: "antigravity:pro".into(),
+        kind: WindowKind::SevenDay,
+        scope: Some("claude_gpt".into()),
+        spent_usd: 0.40,
+        utilization_frac: used,
+        observed_at: now() - Duration::hours(40),
+    };
+    let history = vec![fam(0.05), fam(0.06)];
+    let cal = Calibration::from_samples(&history);
+    let c = cal.capacity("antigravity:pro", WindowKind::SevenDay);
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!((c.usd_per_window - (8.0 + 0.40 / 0.06) / 2.0).abs() < 1e-9);
+
+    let mut q = AccountQuota::new("ag", ag, now());
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+        50.0,
+        Some(now() + Duration::hours(120)),
+    ));
+    let early = vec![UsageRollup {
+        hour: now() - Duration::hours(47),
+        model: "claude-opus-5-5".into(),
+        target: "acct:ag".into(),
+        requests: 3,
+        api_equiv_usd: 0.40,
+        ..Default::default()
+    }];
+    let accounts = vec![account("ag", ag)];
+    let quotas = vec![q];
+    let observed = quota_observed_rates(&accounts, &quotas, &early, &cal, now());
+    let key = StreamKey {
+        provider: ag,
+        scope: Some("claude_gpt".into()),
+    };
+    let want = (0.5 * c.usd_per_window - 0.40) / 48.0;
+    assert!(
+        (observed.get(&key).copied().unwrap_or(0.0) - want).abs() < 1e-9,
+        "{observed:?}"
+    );
+
+    let mut i = input(accounts, quotas, vec![], early);
+    i.calibration_samples = history;
+    let plan = plan(&i);
+    let rw = plan.runway.iter().find(|r| r.provider == ag).unwrap();
+    assert!(rw.has_demand, "{}", rw.reason);
+    assert!(rw.runs_dry_at.is_some(), "{}", rw.reason);
+    assert!(
+        rw.days_runway < 2.5,
+        "{} days: {}",
+        rw.days_runway,
+        rw.reason
+    );
+}

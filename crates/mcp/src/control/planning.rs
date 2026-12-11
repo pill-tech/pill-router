@@ -8,7 +8,7 @@ use std::sync::Weak;
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::routing::{PlannedTierKind, account_key};
 use pill_router_core::usage::UsageTotals;
-use pill_router_planner::{PlannerInput, ResetPlan, plan, provider_name};
+use pill_router_planner::{PlannerInput, ResetPlan, plan, runway_parts};
 use pill_router_proxy::pool::CreditWarningKind;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
@@ -152,12 +152,9 @@ impl ControlPlane {
             }
         }
 
-        // Plain-English headline: "3.8 days Claude Code · 5.2 days Codex · 87% cache hit".
-        let mut parts: Vec<String> = p
-            .runway
-            .iter()
-            .map(|r| format!("{:.1} days {}", r.days_runway, provider_name(r.provider)))
-            .collect();
+        // Plain-English headline: "3.8 days Claude Code · 14+ days Codex ·
+        // No recent usage: Antigravity · 87% cache hit".
+        let mut parts = runway_parts(&p.runway, false);
         if totals.requests > 0 {
             parts.push(format!("{:.0}% cache hit", cache * 100.0));
         }

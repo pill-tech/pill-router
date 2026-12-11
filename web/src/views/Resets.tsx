@@ -22,6 +22,7 @@ import { RunwayChart } from "../components/RunwayChart"
 import { BlockError, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, notifyInfo, notifyOk, notifyWarn, run } from "../components/ui"
 import { accountName, ago, hours, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
 import { invalidate, useNow, useResource } from "../lib/resource"
+import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
 import { providerGroups } from "./Accounts"
 
 interface GrantRow {
@@ -221,7 +222,7 @@ export function Resets() {
     }, ok)
 
   const plan = resets.data?.plan
-  const runway = [...(plan?.runway ?? forecast.data?.runway ?? [])].sort((a, b) => a.days_runway - b.days_runway)
+  const runway = sortRunway(plan?.runway ?? forecast.data?.runway ?? [])
   const leadProvider = picked ?? runway[0]?.provider ?? null
   const lead = runway.find((r) => r.provider === leadProvider)
   const series = leadProvider ? forecast.data?.series[leadProvider] : undefined
@@ -277,15 +278,20 @@ export function Resets() {
         <div className="answer">
           <h2 className="lead">
             {lead ? (
-              lead.hours_gained > 0 ? (
+              runwayState(lead) === "idle" ? (
+                <span className="rest">No usage yet</span>
+              ) : lead.hours_gained > 0 ? (
                 <>
-                  <span className="hit">{lead.days_runway_with_resets.toFixed(1)} days</span>{" "}
+                  <span className="hit">{runwayLabel(lead, true)}</span>{" "}
                   <span className="rest">with smart resets</span>
                 </>
               ) : (
                 <>
-                  <span className="hit">{lead.days_runway.toFixed(1)} days</span>{" "}
-                  <span className="rest">of {providerShort[lead.provider]} left</span>
+                  <span className="hit">{runwayLabel(lead)}</span>{" "}
+                  <span className="rest">
+                    of {providerShort[lead.provider]}
+                    {runwayState(lead) === "depletes" ? " left" : ""}
+                  </span>
                 </>
               )
             ) : (
@@ -296,7 +302,7 @@ export function Resets() {
             <p className="also">
               {lead.hours_gained > 0 ? (
                 <span>
-                  <b>+{hours(lead.hours_gained)}</b> on {lead.days_runway.toFixed(1)} days
+                  <b>+{hours(lead.hours_gained)}</b> on {runwayLabel(lead)}
                 </span>
               ) : (
                 <span>No reset needed</span>

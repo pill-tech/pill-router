@@ -1,3 +1,5 @@
+import { providerName } from "../lib/format"
+import { runwayLabel, sortRunway } from "../lib/runway"
 import { ApiError } from "./errors"
 import type {
   Account,
@@ -407,24 +409,45 @@ function accountsView(): Account[] {
   }))
 }
 
+/** Planning horizon of the demo plan, in days. */
+const HORIZON_DAYS = 14
+
 function runway(): Runway[] {
-  const r = (provider: Provider, d: number, gain: number, saved: number, reason: string): Runway => ({
-    provider,
-    days_runway: d,
-    runs_dry_at: d >= 7 ? null : at(d * 24),
-    days_runway_with_resets: +(d + gain / 24).toFixed(1),
-    runs_dry_at_with_resets: d + gain / 24 >= 7 ? null : at(d * 24 + gain),
-    hours_gained: gain,
-    api_usd_saved: saved,
-    reason,
-  })
+  const r = (provider: Provider, d: number, gain: number, saved: number, reason: string): Runway => {
+    const withResets = Math.min(HORIZON_DAYS, +(d + gain / 24).toFixed(1))
+    return {
+      provider,
+      days_runway: Math.min(HORIZON_DAYS, d),
+      runs_dry_at: d >= HORIZON_DAYS ? null : at(d * 24),
+      days_runway_with_resets: withResets,
+      runs_dry_at_with_resets: withResets >= HORIZON_DAYS ? null : at(d * 24 + gain),
+      hours_gained: gain,
+      api_usd_saved: saved,
+      reason,
+      has_demand: true,
+      horizon_days: HORIZON_DAYS,
+    }
+  }
   const has = (p: Provider) => state.accounts.some((a) => a.provider === p && a.buckets.length)
   return [
     has("claude_code") && r("claude_code", CLAUDE_DRY_H / 24, CLAUDE_GAIN_H, 210, "Weekly pool runs dry before the next natural refill"),
     has("codex") && r("codex", CODEX_DRY_H / 24, CODEX_GAIN_H, 95, "Weekly pool runs dry a few hours before refill"),
-    has("antigravity") && r("antigravity", 6.4, 0, 0, "Family buckets refill before they run dry"),
-    has("muse") && r("muse", 7, 0, 0, "Allowance outlasts the week"),
+    has("antigravity") && r("antigravity", 153.6 / 24, 0, 0, "Family pool runs dry before the next refill"),
+    has("muse") && r("muse", HORIZON_DAYS, 0, 0, "Allowance outlasts the forecast"),
   ].filter(Boolean) as Runway[]
+}
+
+/** Headline runway parts, worded like the router's: soonest-dry first, then "14+ days", then no usage. */
+function runwayParts(rw: Runway[]): string[] {
+  const parts: string[] = []
+  const idle: string[] = []
+  for (const x of sortRunway(rw)) {
+    const label = runwayLabel(x)
+    if (label) parts.push(`${label} ${providerName[x.provider]}`)
+    else idle.push(providerName[x.provider])
+  }
+  if (idle.length) parts.push(`No recent usage: ${idle.join(", ")}`)
+  return parts
 }
 
 function recommendations(): Recommendation[] {
@@ -453,8 +476,7 @@ function summary() {
     return out
   })
   const rw = runway()
-  const names: Record<Provider, string> = { claude_code: "Claude Code", codex: "Codex", antigravity: "Antigravity", muse: "Muse" }
-  const parts = rw.map((r) => `${r.days_runway.toFixed(1)} days ${names[r.provider]}`)
+  const parts = runwayParts(rw)
   parts.push(`${Math.round(cacheHit() * 100)}% cache hit`)
   const needs = attention.filter((a) => a.kind === "needs_signin").length
   if (needs) parts.push(`${needs} account${needs === 1 ? "" : "s"} need${needs === 1 ? "s" : ""} sign-in`)

@@ -946,6 +946,8 @@ async fn caller_policy_model_allowlist_and_session_ownership() {
     assert_eq!(usage.iter().map(|u| u.requests).sum::<u64>(), 1);
     assert_eq!(usage[0].target, "acct:a1");
     assert!(usage[0].input_tokens > 0 && usage[0].output_tokens > 0);
+    // Valued at reference prices even without a priced API tier in the route.
+    assert!(usage[0].api_equiv_usd > 0.0, "{:?}", usage[0]);
 }
 
 #[tokio::test]

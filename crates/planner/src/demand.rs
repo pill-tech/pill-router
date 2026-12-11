@@ -4,21 +4,40 @@
 //! scope (Antigravity quota family, or a scoped weekly allowance such as a
 //! single-model weekly share). The base rate blends the last 24h (60%) with the
 //! last 7d (40%) and is shaped by the 7-day hour-of-day curve.
+//!
+//! Rows recorded without an API-equivalent value are valued from their tokens
+//! at reference prices. Use that never passes through the router (direct token
+//! leases) still shows in the live quota: when the value recorded in an
+//! account's active window explains less than [`MIN_EXPLAINED_SHARE`] of what
+//! the window's used share is worth, or values a full window below the tier's
+//! calibration floor, the unexplained part is added as a steady burn
+//! ([`quota_observed_rates`], [`DemandProfile::add_observed_quota_burn`]).
 
 use chrono::{DateTime, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use pill_router_core::config::AccountConfig;
+use pill_router_core::pricing::rollup_value_usd;
 use pill_router_core::provider::{ModelFamily, SubscriptionProvider, antigravity_family};
-use pill_router_core::quota::{AccountQuota, BucketKind};
+use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
 use pill_router_core::usage::UsageRollup;
+
+use crate::calibration::{
+    Calibration, MIN_CALIBRATION_NOMINAL_SHARE, WindowKind, active_window, nominal_window_usd,
+    tier_key,
+};
 
 pub const WEIGHT_24H: f64 = 0.6;
 pub const WEIGHT_7D: f64 = 0.4;
 /// Distinct non-zero hours needed before an hour-of-day shape is trusted.
 pub const MIN_SHAPE_HOURS: usize = 24;
 pub const MAX_HORIZON_DAYS: u32 = 30;
+/// Recorded value explaining at least this share of what a window's used
+/// share is worth means the router meters that account; below it, the
+/// unexplained part is usage the router never saw (direct token leases, or
+/// only small estimated rows such as interactive prompts).
+pub const MIN_EXPLAINED_SHARE: f64 = 0.10;
 
 /// A demand stream: provider plus optional scope (family or scoped allowance).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -44,6 +63,10 @@ pub struct StreamDemand {
     pub base_usd_per_hour: f64,
     /// Hour-of-day multipliers (UTC), mean 1.0.
     pub hour_shape: Vec<f64>,
+    /// Part of `base_usd_per_hour` added from live quota windows for usage
+    /// the router did not record (0 when none).
+    #[serde(default)]
+    pub observed_usd_per_hour: f64,
 }
 
 impl StreamDemand {
@@ -174,12 +197,124 @@ impl<'a> StreamClassifier<'a> {
     }
 }
 
-fn row_value(r: &UsageRollup) -> f64 {
-    if r.api_equiv_usd > 0.0 {
-        r.api_equiv_usd
-    } else {
-        r.actual_api_usd
+/// Steady USD/h implied by one active quota window read at `at`: the share
+/// used so far over the window's age, times the value of a full window. The
+/// age is at least 1h for a 5h window and 6h for a weekly one. `None` when
+/// [`active_window`] does not read it as an active window (not a 5h / 7d
+/// window, ineligible, no reset after `at`, or a reset further away than one
+/// window).
+pub fn observed_burn_usd_per_hour(
+    bucket: &QuotaBucket,
+    window_usd: f64,
+    at: DateTime<Utc>,
+) -> Option<f64> {
+    let w = active_window(bucket, at, at)?;
+    if !window_usd.is_finite() || window_usd <= 0.0 {
+        return Some(0.0);
     }
+    Some(w.used_frac * window_usd / w.elapsed_hours())
+}
+
+/// Steady USD/h burned by usage the router did not record, per stream, summed
+/// over enabled, signed-in accounts.
+///
+/// For each account lane the active window ([`active_window`], read at the
+/// quota snapshot) is worth `used share × calibrated window value`. The
+/// router meters the account, and nothing is added, only when the value
+/// recorded for that bucket since the window opened passes both checks:
+///
+/// - it explains at least [`MIN_EXPLAINED_SHARE`] of that worth (turning a
+///   metered account's quota share into dollars would only restate the
+///   capacity estimate), and
+/// - it values a full window at least at the calibration floor
+///   ([`MIN_CALIBRATION_NOMINAL_SHARE`] of the tier's default window value).
+///   Without this, a tier calibrated just above the floor from small early
+///   readings would let a dollar of recorded use hide a window used mostly
+///   outside the router.
+///
+/// Otherwise the unexplained part over the window's age is added.
+///
+/// Per-family windows (Antigravity) feed that family's stream; account-wide
+/// windows feed the provider's base stream. The weekly window is preferred;
+/// the 5h window is used only without one.
+pub fn quota_observed_rates(
+    accounts: &[AccountConfig],
+    quotas: &[AccountQuota],
+    usage: &[UsageRollup],
+    calibration: &Calibration,
+    now: DateTime<Utc>,
+) -> BTreeMap<StreamKey, f64> {
+    let mut out: BTreeMap<StreamKey, f64> = BTreeMap::new();
+    for a in accounts.iter().filter(|a| a.enabled) {
+        let Some(q) = quotas.iter().find(|q| q.account_id == a.id) else {
+            continue;
+        };
+        if q.needs_signin || q.validation_required {
+            continue;
+        }
+        let families: BTreeSet<String> = q
+            .buckets
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.key.kind,
+                    BucketKind::FamilyFiveHour | BucketKind::FamilySevenDay
+                )
+            })
+            .filter_map(|b| b.key.scope.clone())
+            .collect();
+        let lanes: Vec<(Option<String>, BucketKind, BucketKind)> = if families.is_empty() {
+            vec![(None, BucketKind::SevenDay, BucketKind::FiveHour)]
+        } else {
+            families
+                .into_iter()
+                .map(|f| {
+                    (
+                        Some(f),
+                        BucketKind::FamilySevenDay,
+                        BucketKind::FamilyFiveHour,
+                    )
+                })
+                .collect()
+        };
+        let cap7 = calibration.account_capacity(a, WindowKind::SevenDay);
+        let cap5 = calibration.account_capacity(a, WindowKind::FiveHour);
+        for (scope, week, five) in lanes {
+            let pick = |kind: BucketKind| {
+                q.buckets
+                    .iter()
+                    .filter(|b| b.key.kind == kind && b.key.scope == scope)
+                    .find_map(|b| active_window(b, q.updated_at, now).map(|w| (b, w)))
+            };
+            let (bucket, w, cap) = match pick(week) {
+                Some((b, w)) => (b, w, cap7),
+                None => match pick(five) {
+                    Some((b, w)) => (b, w, cap5),
+                    None => continue,
+                },
+            };
+            let implied = w.used_frac * cap;
+            if !implied.is_finite() || implied <= 0.0 {
+                continue;
+            }
+            let recorded = w.recorded_usd(a, q, bucket, usage);
+            let nominal_floor = MIN_CALIBRATION_NOMINAL_SHARE
+                * nominal_window_usd(&tier_key(a.provider, &a.plan_tier), w.kind);
+            if recorded >= MIN_EXPLAINED_SHARE * implied && recorded >= w.used_frac * nominal_floor
+            {
+                continue;
+            }
+            let rate = (implied - recorded).max(0.0) / w.elapsed_hours();
+            if rate > 0.0 {
+                *out.entry(StreamKey {
+                    provider: a.provider,
+                    scope,
+                })
+                .or_default() += rate;
+            }
+        }
+    }
+    out
 }
 
 impl DemandProfile {
@@ -205,7 +340,7 @@ impl DemandProfile {
             let Some(key) = classifier.classify(&r.model, &r.target) else {
                 continue;
             };
-            let v = row_value(r);
+            let v = rollup_value_usd(r);
             *sum7.entry(key.clone()).or_default() += v;
             if r.hour >= since_24 {
                 *sum24.entry(key.clone()).or_default() += v;
@@ -236,6 +371,7 @@ impl DemandProfile {
                     rate_7d,
                     base_usd_per_hour: WEIGHT_24H * rate_24h + WEIGHT_7D * rate_7d,
                     hour_shape,
+                    observed_usd_per_hour: 0.0,
                 },
             );
         }
@@ -243,6 +379,30 @@ impl DemandProfile {
             start: pill_router_core::usage::floor_hour(now),
             horizon_hours: clamp_horizon_days(horizon_days) as i64 * 24,
             streams,
+        }
+    }
+
+    /// Add the burn of usage the router did not record (`observed`, from
+    /// [`quota_observed_rates`]) to each stream. It is only the part recorded
+    /// rows do not explain, so it adds to, never replaces, the recorded
+    /// demand. Streams created here have a flat hour-of-day shape.
+    pub fn add_observed_quota_burn(&mut self, observed: &BTreeMap<StreamKey, f64>) {
+        for (key, rate) in observed {
+            if !rate.is_finite() || *rate <= 0.0 {
+                continue;
+            }
+            let stream = self
+                .streams
+                .entry(key.clone())
+                .or_insert_with(|| StreamDemand {
+                    rate_24h: 0.0,
+                    rate_7d: 0.0,
+                    base_usd_per_hour: 0.0,
+                    hour_shape: flat_shape(),
+                    observed_usd_per_hour: 0.0,
+                });
+            stream.observed_usd_per_hour += rate;
+            stream.base_usd_per_hour += rate;
         }
     }
 
@@ -398,5 +558,330 @@ mod tests {
         assert!(
             c.classify("gpt-6", "api:x").unwrap().provider == SubscriptionProvider::Antigravity
         );
+    }
+    #[test]
+    fn unvalued_token_rows_count_as_demand() {
+        let accounts = vec![acct("a", SubscriptionProvider::ClaudeCode)];
+        // Rows from releases that recorded tokens but no value.
+        let usage: Vec<UsageRollup> = (1..=24)
+            .map(|h| UsageRollup {
+                hour: now() - Duration::hours(h),
+                model: "claude-opus-5-5".into(),
+                target: "acct:a".into(),
+                requests: 10,
+                input_tokens: 100_000,
+                output_tokens: 20_000,
+                cache_read_tokens: 1_000_000,
+                ..Default::default()
+            })
+            .collect();
+        let p = DemandProfile::build(now(), &usage, &accounts, &[], 14);
+        let s = &p.streams[&StreamKey::base(SubscriptionProvider::ClaudeCode)];
+        let per_hour = rollup_value_usd(&usage[0]);
+        assert!(per_hour > 0.0);
+        assert!((s.rate_24h - per_hour).abs() < 1e-9, "{}", s.rate_24h);
+        assert!(s.base_usd_per_hour > 0.0);
+    }
+
+    fn bucket(kind: BucketKind, scope: Option<&str>, used: f64, resets_in_h: f64) -> QuotaBucket {
+        use pill_router_core::quota::BucketKey;
+        let key = match scope {
+            Some(s) => BucketKey::scoped(kind, s),
+            None => BucketKey::new(kind),
+        };
+        QuotaBucket::new(
+            key,
+            used,
+            Some(now() + Duration::seconds((resets_in_h * 3600.0) as i64)),
+        )
+    }
+
+    #[test]
+    fn observed_burn_is_used_share_over_window_age() {
+        // 30% used halfway through a 7d window of $1000: 0.3 / 84h * 1000.
+        let b = bucket(BucketKind::SevenDay, None, 30.0, 84.0);
+        let r = observed_burn_usd_per_hour(&b, 1000.0, now()).unwrap();
+        assert!((r - 300.0 / 84.0).abs() < 1e-9, "{r}");
+        // A window that opened a minute ago is read as at least an hour old.
+        let fresh = bucket(
+            BucketKind::FamilyFiveHour,
+            Some("gemini"),
+            2.0,
+            5.0 - 1.0 / 60.0,
+        );
+        let r = observed_burn_usd_per_hour(&fresh, 100.0, now()).unwrap();
+        assert!((r - 2.0).abs() < 1e-9, "{r}");
+        // Nothing used, a past reset, or a non-window bucket: no burn.
+        let unused = bucket(BucketKind::FamilySevenDay, Some("gemini"), 0.0, 10.0);
+        assert_eq!(observed_burn_usd_per_hour(&unused, 100.0, now()), Some(0.0));
+        let past = bucket(BucketKind::SevenDay, None, 50.0, -1.0);
+        assert_eq!(observed_burn_usd_per_hour(&past, 100.0, now()), None);
+        let scoped = bucket(BucketKind::ScopedWeekly, Some("fable"), 50.0, 10.0);
+        assert_eq!(observed_burn_usd_per_hour(&scoped, 100.0, now()), None);
+    }
+
+    #[test]
+    fn grant_leased_antigravity_gets_demand_from_family_quota() {
+        let accounts = vec![
+            acct("ag1", SubscriptionProvider::Antigravity),
+            acct("ag2", SubscriptionProvider::Antigravity),
+        ];
+        let mut quotas = Vec::new();
+        for id in ["ag1", "ag2"] {
+            let mut q = AccountQuota::new(id, SubscriptionProvider::Antigravity, now());
+            q.upsert_bucket(bucket(
+                BucketKind::FamilySevenDay,
+                Some("claude_gpt"),
+                30.0,
+                84.0,
+            ));
+            q.upsert_bucket(bucket(
+                BucketKind::FamilyFiveHour,
+                Some("claude_gpt"),
+                90.0,
+                1.0,
+            ));
+            q.upsert_bucket(bucket(
+                BucketKind::FamilyFiveHour,
+                Some("gemini"),
+                10.0,
+                4.0,
+            ));
+            quotas.push(q);
+        }
+        let cal = Calibration::default();
+        let observed = quota_observed_rates(&accounts, &quotas, &[], &cal, now());
+        let cap7 = cal.account_capacity(&accounts[0], WindowKind::SevenDay);
+        let cap5 = cal.account_capacity(&accounts[0], WindowKind::FiveHour);
+        let claude = StreamKey {
+            provider: SubscriptionProvider::Antigravity,
+            scope: Some("claude_gpt".into()),
+        };
+        let gemini = StreamKey {
+            provider: SubscriptionProvider::Antigravity,
+            scope: Some("gemini".into()),
+        };
+        // The weekly window wins over the 5h one; both accounts add up.
+        assert!((observed[&claude] - 2.0 * 0.3 / 84.0 * cap7).abs() < 1e-9);
+        // No weekly window for gemini: the 5h one (1h old) is used.
+        assert!((observed[&gemini] - 2.0 * 0.1 / 1.0 * cap5).abs() < 1e-9);
+
+        // No proxied rollups at all: demand still appears.
+        let mut p = DemandProfile::build(now(), &[], &accounts, &quotas, 14);
+        assert!(p.streams.is_empty());
+        p.add_observed_quota_burn(&observed);
+        assert!((p.streams[&claude].base_usd_per_hour - observed[&claude]).abs() < 1e-9);
+        assert!(p.provider_total(SubscriptionProvider::Antigravity, now()) > 0.0);
+
+        // Disabled or signed-out accounts do not count.
+        let mut off = accounts.clone();
+        off[0].enabled = false;
+        quotas[1].needs_signin = true;
+        assert!(quota_observed_rates(&off, &quotas, &[], &cal, now()).is_empty());
+    }
+
+    #[test]
+    fn only_unrecorded_accounts_add_quota_burn() {
+        let accounts = vec![
+            acct("proxied", SubscriptionProvider::ClaudeCode),
+            acct("leased", SubscriptionProvider::ClaudeCode),
+        ];
+        let quotas: Vec<AccountQuota> = ["proxied", "leased"]
+            .iter()
+            .map(|id| {
+                let mut q = AccountQuota::new(*id, SubscriptionProvider::ClaudeCode, now());
+                q.upsert_bucket(bucket(BucketKind::SevenDay, None, 40.0, 84.0));
+                q
+            })
+            .collect();
+        // Only `proxied` went through the router in this window (and one row
+        // from before the window opened for `leased` does not count).
+        let usage = vec![
+            row(2, "claude-opus-5-5", "acct:proxied", 24.0),
+            row(100, "claude-opus-5-5", "acct:leased", 5.0),
+        ];
+        let cal = Calibration::default();
+        let observed = quota_observed_rates(&accounts, &quotas, &usage, &cal, now());
+        let base = StreamKey::base(SubscriptionProvider::ClaudeCode);
+        let cap7 = cal.account_capacity(&accounts[1], WindowKind::SevenDay);
+        assert_eq!(observed.len(), 1);
+        assert!((observed[&base] - 0.4 / 84.0 * cap7).abs() < 1e-9);
+
+        // The burn adds to the recorded demand; scoped streams are untouched.
+        let mut p = DemandProfile::build(now(), &usage, &accounts, &quotas, 14);
+        let recorded = p.streams[&base].base_usd_per_hour;
+        p.add_observed_quota_burn(&observed);
+        let s = &p.streams[&base];
+        assert!((s.base_usd_per_hour - (recorded + observed[&base])).abs() < 1e-9);
+        assert!((s.observed_usd_per_hour - observed[&base]).abs() < 1e-12);
+
+        // Every account metered in its window (recorded value explains at
+        // least 10% of what its used share is worth): nothing is added.
+        let both = vec![
+            row(2, "claude-opus-5-5", "acct:proxied", 24.0),
+            row(3, "claude-opus-5-5", "acct:leased", 0.11 * 0.4 * cap7),
+        ];
+        assert!(quota_observed_rates(&accounts, &quotas, &both, &cal, now()).is_empty());
+    }
+    fn ag_quota(id: &str, buckets: Vec<QuotaBucket>) -> AccountQuota {
+        let mut q = AccountQuota::new(id, SubscriptionProvider::Antigravity, now());
+        for b in buckets {
+            q.upsert_bucket(b);
+        }
+        q
+    }
+
+    #[test]
+    fn a_stray_recorded_row_does_not_hide_quota_burn() {
+        use crate::calibration::{CalibrationSource, derive_samples};
+        let accounts = vec![acct("ag", SubscriptionProvider::Antigravity)];
+        // Weekly `claude_gpt` window 80% used, 84h old, all through direct leases.
+        let q = ag_quota(
+            "ag",
+            vec![bucket(
+                BucketKind::FamilySevenDay,
+                Some("claude_gpt"),
+                80.0,
+                84.0,
+            )],
+        );
+        let cal = Calibration::default();
+        let cap7 = cal.account_capacity(&accounts[0], WindowKind::SevenDay);
+        let key = StreamKey {
+            provider: SubscriptionProvider::Antigravity,
+            scope: Some("claude_gpt".into()),
+        };
+        // One small interactive prompt 10h ago (~$0.035).
+        let stray = vec![row(10, "claude-opus-5-5", "acct:ag", 0.035)];
+        let observed =
+            quota_observed_rates(&accounts, std::slice::from_ref(&q), &stray, &cal, now());
+        let want = (0.8 * cap7 - 0.035) / 84.0;
+        assert!((observed[&key] - want).abs() < 1e-9, "{observed:?}");
+
+        // Rows explaining at least 10% of the window: the router meters it.
+        let metered = vec![row(10, "claude-opus-5-5", "acct:ag", 0.12 * 0.8 * cap7)];
+        assert!(
+            quota_observed_rates(&accounts, std::slice::from_ref(&q), &metered, &cal, now())
+                .is_empty()
+        );
+
+        // The stray row cannot calibrate the tier down to cents per week.
+        let mut later = q.clone();
+        later.upsert_bucket(bucket(
+            BucketKind::FamilySevenDay,
+            Some("claude_gpt"),
+            85.0,
+            84.0,
+        ));
+        let mut samples = derive_samples(&accounts[0], &q, &stray, now());
+        samples.extend(derive_samples(&accounts[0], &later, &stray, now()));
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|s| s.full_window_usd().is_none()));
+        let cal = Calibration::from_samples(&samples);
+        let c = cal.capacity(&samples[0].tier_key, WindowKind::SevenDay);
+        assert_eq!(c.source, CalibrationSource::Nominal);
+        assert!((c.usd_per_window - cap7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flagship_gemini_rows_count_against_the_shared_gemini_window() {
+        use crate::calibration::derive_samples;
+        let accounts = vec![acct("ag", SubscriptionProvider::Antigravity)];
+        // Google reports one `gemini` group; `gemini-4-neon` draws from it.
+        let q = ag_quota(
+            "ag",
+            vec![bucket(
+                BucketKind::FamilySevenDay,
+                Some("gemini"),
+                50.0,
+                84.0,
+            )],
+        );
+        let usage = vec![row(5, "gemini-4-neon", "acct:ag", 30.0)];
+        let cal = Calibration::default();
+        // Recorded neon use explains the window: no extra burn on top of it.
+        assert!(
+            quota_observed_rates(&accounts, std::slice::from_ref(&q), &usage, &cal, now())
+                .is_empty()
+        );
+        // And it is the spend the `gemini` sample is calibrated from.
+        let samples = derive_samples(&accounts[0], &q, &usage, now());
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].scope.as_deref(), Some("gemini"));
+        assert!((samples[0].spent_usd - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_reset_further_away_than_the_window_is_not_read_as_that_window() {
+        use crate::calibration::derive_samples;
+        let accounts = vec![acct("ag", SubscriptionProvider::Antigravity)];
+        // A 5h family bucket carrying the weekly limit's reset, 100h away.
+        let b = bucket(BucketKind::FamilyFiveHour, Some("gemini"), 100.0, 100.0);
+        assert_eq!(observed_burn_usd_per_hour(&b, 12.0, now()), None);
+        let q = ag_quota("ag", vec![b]);
+        let cal = Calibration::default();
+        assert!(
+            quota_observed_rates(&accounts, std::slice::from_ref(&q), &[], &cal, now()).is_empty()
+        );
+        assert!(derive_samples(&accounts[0], &q, &[], now()).is_empty());
+        // Within the 15-minute tolerance it still counts.
+        let edge = bucket(BucketKind::FamilyFiveHour, Some("gemini"), 50.0, 5.2);
+        assert!(observed_burn_usd_per_hour(&edge, 12.0, now()).is_some());
+    }
+
+    #[test]
+    fn window_age_is_read_at_the_snapshot_and_stale_snapshots_are_skipped() {
+        let accounts = vec![acct("a", SubscriptionProvider::ClaudeCode)];
+        let cal = Calibration::default();
+        let cap7 = cal.account_capacity(&accounts[0], WindowKind::SevenDay);
+        let base = StreamKey::base(SubscriptionProvider::ClaudeCode);
+        // Read 24h ago, when the window was 84h old and 42% used.
+        let taken = now() - Duration::hours(24);
+        let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, taken);
+        q.upsert_bucket(QuotaBucket::new(
+            pill_router_core::quota::BucketKey::new(BucketKind::SevenDay),
+            42.0,
+            Some(taken + Duration::hours(84)),
+        ));
+        let observed = quota_observed_rates(&accounts, std::slice::from_ref(&q), &[], &cal, now());
+        assert!(
+            (observed[&base] - 0.42 * cap7 / 84.0).abs() < 1e-9,
+            "{observed:?}"
+        );
+        // A snapshot older than the window says nothing about it now. Its
+        // reset was 84h ahead when taken, so only the staleness check (not the
+        // reset-distance check) can reject it.
+        let stale_at = now() - Duration::hours(200);
+        let mut stale = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, stale_at);
+        stale.upsert_bucket(QuotaBucket::new(
+            pill_router_core::quota::BucketKey::new(BucketKind::SevenDay),
+            42.0,
+            Some(stale_at + Duration::hours(84)),
+        ));
+        assert!(active_window(&stale.buckets[0], stale_at, stale_at).is_some());
+        assert!(active_window(&stale.buckets[0], stale_at, now()).is_none());
+        assert!(quota_observed_rates(&accounts, &[stale], &[], &cal, now()).is_empty());
+    }
+
+    #[test]
+    fn ineligible_windows_add_no_burn() {
+        let accounts = vec![acct("ag", SubscriptionProvider::Antigravity)];
+        let mut b = bucket(BucketKind::FamilySevenDay, Some("claude_gpt"), 70.0, 84.0);
+        b.eligible = false;
+        let q = ag_quota("ag", vec![b]);
+        let cal = Calibration::default();
+        assert!(quota_observed_rates(&accounts, &[q], &[], &cal, now()).is_empty());
+    }
+
+    #[test]
+    fn minimum_window_age_is_6h_weekly_and_1h_for_5h() {
+        // Weekly window opened 1h ago: read as 6h old.
+        let week = bucket(BucketKind::SevenDay, None, 6.0, 167.0);
+        let r = observed_burn_usd_per_hour(&week, 120.0, now()).unwrap();
+        assert!((r - 0.06 * 120.0 / 6.0).abs() < 1e-9, "{r}");
+        // 5h window opened 30 minutes ago: read as 1h old.
+        let five = bucket(BucketKind::FiveHour, None, 10.0, 4.5);
+        let r = observed_burn_usd_per_hour(&five, 12.0, now()).unwrap();
+        assert!((r - 0.1 * 12.0).abs() < 1e-9, "{r}");
     }
 }

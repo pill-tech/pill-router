@@ -17,6 +17,7 @@ import {
   until,
 } from "../lib/format"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
+import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
 import { useNow, useResource } from "../lib/resource"
 import { Link } from "../lib/router"
 import { useRoutes } from "../lib/routes"
@@ -159,7 +160,7 @@ export function Overview() {
 
   const data = ov.data
   const accounts = data?.accounts ?? []
-  const runway = [...(data?.summary.runway ?? [])].sort((a, b) => a.days_runway - b.days_runway)
+  const runway = sortRunway(data?.summary.runway ?? [])
   const lead = runway[0]
   const others = runway.slice(1)
   const flagged = (data?.summary.attention ?? []).filter(
@@ -192,10 +193,15 @@ export function Overview() {
         <>
           <div className="answer">
             <h2 className="lead">
-              {lead ? (
+              {lead && runwayState(lead) === "idle" ? (
+                <span className="rest">No usage yet</span>
+              ) : lead ? (
                 <>
-                  <span className="hit">{lead.days_runway.toFixed(1)} days</span>{" "}
-                  <span className="rest">of {providerShort[lead.provider]} left</span>
+                  <span className="hit">{runwayLabel(lead)}</span>{" "}
+                  <span className="rest">
+                    of {providerShort[lead.provider]}
+                    {runwayState(lead) === "depletes" ? " left" : ""}
+                  </span>
                 </>
               ) : (
                 <span className="rest">No subscription accounts yet</span>
@@ -205,7 +211,7 @@ export function Overview() {
               <p className="also">
                 {others.map((r) => (
                   <span key={r.provider}>
-                    {providerShort[r.provider]} <b>{r.days_runway.toFixed(1)} days</b>
+                    {providerShort[r.provider]} <b>{runwayLabel(r) ?? "—"}</b>
                   </span>
                 ))}
               </p>

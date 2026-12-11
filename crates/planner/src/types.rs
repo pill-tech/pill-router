@@ -104,7 +104,10 @@ impl GrantRecommendation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunwaySummary {
     pub provider: SubscriptionProvider,
-    /// Days until subscriptions first fail to cover demand (capped at the horizon).
+    /// Days until subscriptions first fail to cover demand. Equals
+    /// `horizon_days` when they never do inside the horizon (`runs_dry_at` is
+    /// `None`) or when there is no demand (`has_demand` is false); check those
+    /// two fields before reading this as a countdown.
     pub days_runway: f64,
     pub runs_dry_at: Option<DateTime<Utc>>,
     pub days_runway_with_resets: f64,
@@ -112,6 +115,64 @@ pub struct RunwaySummary {
     pub hours_gained: f64,
     pub api_usd_saved: f64,
     pub reason: String,
+    /// Any demand is forecast for this provider inside the horizon.
+    #[serde(default)]
+    pub has_demand: bool,
+    /// Length of the simulated horizon, in days.
+    #[serde(default)]
+    pub horizon_days: f64,
+}
+
+/// How a provider's runway reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RunwayState {
+    /// Runs dry inside the horizon.
+    Depletes,
+    /// Covers demand for the whole horizon.
+    CoversHorizon,
+    /// No demand to cover.
+    NoDemand,
+}
+
+impl RunwaySummary {
+    pub fn state(&self, with_resets: bool) -> RunwayState {
+        let dry = if with_resets {
+            self.runs_dry_at_with_resets
+        } else {
+            self.runs_dry_at
+        };
+        match (self.has_demand, dry) {
+            (false, _) => RunwayState::NoDemand,
+            (true, Some(_)) => RunwayState::Depletes,
+            (true, None) => RunwayState::CoversHorizon,
+        }
+    }
+
+    /// `"3.8 days"` when it runs dry, `"14+ days"` when it covers the horizon,
+    /// `None` without demand.
+    pub fn runway_label(&self, with_resets: bool) -> Option<String> {
+        let days = if with_resets {
+            self.days_runway_with_resets
+        } else {
+            self.days_runway
+        };
+        match self.state(with_resets) {
+            RunwayState::Depletes => Some(format!("{days:.1} days")),
+            RunwayState::CoversHorizon => Some(format!("{:.0}+ days", self.horizon_days)),
+            RunwayState::NoDemand => None,
+        }
+    }
+
+    /// Sort key: depleting providers first (soonest first), then
+    /// horizon-covered, then those without demand.
+    pub fn lead_order(&self, with_resets: bool) -> (RunwayState, f64) {
+        let days = if with_resets {
+            self.days_runway_with_resets
+        } else {
+            self.days_runway
+        };
+        (self.state(with_resets), days)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

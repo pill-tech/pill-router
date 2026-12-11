@@ -22,6 +22,9 @@ describe("demo data adds up", () => {
     expect(claude.days_runway_with_resets.toFixed(1)).toBe("4.6")
     expect(Math.round(ov.summary.cache_hit_rate_24h * 100)).toBe(87)
     expect(ov.summary.headline).toContain("3.8 days Claude Code")
+    expect(claude.has_demand).toBe(true)
+    expect(ov.summary.headline).toContain("14+ days Muse")
+    expect(ov.summary.headline).not.toContain("14.0 days")
     expect(ov.summary.attention.map((a) => a.kind).sort()).toEqual(["needs_signin", "validation_required"])
   })
 

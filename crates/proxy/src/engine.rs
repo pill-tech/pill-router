@@ -12,8 +12,7 @@ use pill_router_core::config::{ApiProviderConfig, Pricing};
 use pill_router_core::quota::DISABLED;
 use pill_router_core::routing::{
     AffinityDecision, LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan,
-    SessionGuard, SessionKey, TierTarget, account_key, account_model_key, api_key, api_model_key,
-    session_hash,
+    SessionGuard, SessionKey, account_key, account_model_key, api_key, api_model_key, session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -148,33 +147,20 @@ pub(crate) fn error_response(
 /// USD cost of `usage` at `pricing`. Unpriced cache tokens fall back to the
 /// common convention (reads at 10% of input, writes at 125%).
 pub fn cost_usd(pricing: &Pricing, u: &Usage) -> f64 {
-    let cr = if pricing.cache_read_per_mtok > 0.0 {
-        pricing.cache_read_per_mtok
-    } else {
-        pricing.input_per_mtok * 0.1
-    };
-    let cw = if pricing.cache_write_per_mtok > 0.0 {
-        pricing.cache_write_per_mtok
-    } else {
-        pricing.input_per_mtok * 1.25
-    };
-    (u.input_tokens as f64 * pricing.input_per_mtok
-        + u.output_tokens as f64 * pricing.output_per_mtok
-        + u.cache_read_tokens as f64 * cr
-        + u.cache_write_tokens as f64 * cw)
-        / 1_000_000.0
+    pill_router_core::pricing::token_cost_usd(
+        pricing,
+        u.input_tokens,
+        u.output_tokens,
+        u.cache_read_tokens,
+        u.cache_write_tokens,
+    )
 }
 
-/// Reference API pricing for a model: the first API provider in its route.
-pub fn reference_pricing(cfg: &RouterConfig, model: &str) -> Option<Pricing> {
-    let route = cfg.route(model)?;
-    route.tiers.iter().find_map(|t| match &t.target {
-        TierTarget::ApiProviderPool { providers } => providers
-            .iter()
-            .find_map(|p| cfg.api_provider(p))
-            .map(|p| p.pricing.clone()),
-        _ => None,
-    })
+/// Reference API pricing for a model: the first API provider in its route,
+/// or built-in list prices when none is configured (or its token prices are
+/// all zero).
+pub fn reference_pricing(cfg: &RouterConfig, model: &str) -> Pricing {
+    pill_router_core::pricing::reference_pricing(cfg, model)
 }
 
 /// Short, fixed, model-free lock and skip reason for an account whose plan
@@ -2143,7 +2129,7 @@ impl<'a> Engine<'a> {
             model: self.plan.model.clone(),
             target: t.key.clone(),
             equiv_pricing: if paid.is_none() {
-                reference_pricing(self.cfg, &self.plan.model)
+                Some(reference_pricing(self.cfg, &self.plan.model))
             } else {
                 None
             },
@@ -4313,6 +4299,26 @@ mod tests {
             pass.filter(Bytes::from(u.to_string())).unwrap(),
             Bytes::from(u.to_string())
         );
+    }
+
+    #[test]
+    fn subscription_only_models_are_valued_at_builtin_prices() {
+        let cfg = RouterConfig::default();
+        for m in [
+            "claude-opus-5-5",
+            "gpt-6.1-terra",
+            "gemini-4-neon",
+            "mystery-model",
+        ] {
+            let p = reference_pricing(&cfg, m);
+            assert_eq!(p, pill_router_core::pricing::builtin_reference_pricing(m));
+            let u = Usage {
+                input_tokens: 1000,
+                output_tokens: 500,
+                ..Default::default()
+            };
+            assert!(cost_usd(&p, &u) > 0.0, "{m}");
+        }
     }
 
     #[test]

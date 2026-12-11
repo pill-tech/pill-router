@@ -9,6 +9,7 @@ pub mod credentials;
 pub mod error;
 pub mod grants;
 pub mod layout;
+pub mod pricing;
 pub mod provider;
 pub mod quota;
 pub mod routing;

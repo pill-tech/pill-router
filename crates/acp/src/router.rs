@@ -24,6 +24,7 @@
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
+use pill_router_core::pricing::{reference_pricing, token_cost_usd};
 use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::{
     Candidate, LockKind, ModelPoolRouter, PlannedTierKind, RouteError, SessionGuard, SessionKey,
@@ -2048,17 +2049,20 @@ impl AcpRouter {
     /// Record one ACP prompt in the usage ledger (token counts estimated from text).
     fn record_prompt_usage(&self, model: &str, account_id: &str, input: &str, output: &str) {
         let est = |s: &str| (s.chars().count() as u64).div_ceil(4);
+        let (input_tokens, output_tokens) = (est(input), est(output));
+        let pricing = reference_pricing(&self.config.current(), model);
+        let api_equiv_usd = token_cost_usd(&pricing, input_tokens, output_tokens, 0, 0);
         let _ = self.db.record_usage(&UsageRecord {
             ts: Utc::now(),
             model: model.to_string(),
             target: account_key(account_id),
             requests: 1,
-            input_tokens: est(input),
-            output_tokens: est(output),
+            input_tokens,
+            output_tokens,
             reasoning_tokens: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
-            api_equiv_usd: 0.0,
+            api_equiv_usd,
             actual_api_usd: 0.0,
             bucket_delta_pct: 0.0,
         });

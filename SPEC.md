@@ -117,8 +117,11 @@ Each subscription account exposes 0..N normalized `BankedGrant` records:
 - `starts_at`, `expires_at`, `cooldown_until`, `usable_now`, `paused`, `unavailable_reason`, `resets_left`
 
 ### Capacity Calibration & Demand Forecast
-- Learns API-equivalent USD per full 7d and 5h window per plan tier from measured history (`spent_since_window_open / utilization_frac`, median across accounts), falling back to nominal tier weights until calibrated.
+- Values usage at API-equivalent list prices: a route's configured API provider pricing when it has token prices, otherwise built-in reference prices per model family. Subscription usage recorded without a value is valued from its tokens; free API providers stay free.
+- Learns API-equivalent USD per full 7d and 5h window per plan tier from measured history (`spent_since_window_open / utilization_frac`, median across accounts), falling back to nominal tier weights until calibrated. Antigravity calibrates per quota family; readings count per account and family, family tiers never set the ratio other tiers borrow, and readings below 5% of the tier's nominal window value are ignored.
 - Builds an hourly demand profile over a 14-day (or 30-day) horizon blending 24h recent burn (60%) and 7d baseline (40%) modulated by the 7-day hour-of-day shape.
+- Adds quota-observed burn for usage the router never sees (direct token leases): when an account's active window shows use that the value recorded in it does not explain (under 10% of `used share × window value`, or a full window valued below the 5% nominal floor), the unexplained part is added as a steady burn over the window's age.
+- Runway reads honestly: `"3.8 days"` when subscriptions run dry inside the horizon, `"14+ days"` when they cover it, and no countdown without demand (`"No usage yet"` in the portal, `"No recent usage: …"` in the planner summary and `quotas_summary` headline). Providers that run dry are listed first.
 
 ### Horizon Beam-Search Optimizer
 Runs every 5 minutes (and on demand after quota changes). Searches grant-redemption schedules over the planning horizon with bounded beam width (`W = 24`) to maximize:
