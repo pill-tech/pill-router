@@ -990,10 +990,20 @@ async fn a_slow_but_steady_reader_gets_every_tail_event_and_the_end() {
     let started = Instant::now();
     let mut texts = Vec::new();
     let mut end = None;
+    // How many chunks the caller had read once the turn's slot was free and
+    // its harness session closed.
+    let mut released_after = None;
     while let Some(ev) = rx.recv().await {
         match update_text(&ev) {
             Some(t) => {
                 texts.push(t);
+                if released_after.is_none()
+                    && e.router.sessions_in_use("a1") == 0
+                    && lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
+                {
+                    released_after = Some(texts.len());
+                    assert!(e.router.sessions().is_empty());
+                }
                 // Steady, but far slower than the harness: the turn ends
                 // long before the caller has read its output.
                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -1001,23 +1011,28 @@ async fn a_slow_but_steady_reader_gets_every_tail_event_and_the_end() {
             None => end = Some(ev),
         }
     }
+    // The slot and the harness session were freed while the caller was
+    // still near the start of the output, not held for the whole drain.
+    let released_after = released_after.expect("released before the drain ended");
+    assert!(
+        released_after < n / 2,
+        "released after {released_after} of {n}"
+    );
     // The drain took several times the grace, yet nothing was cut off.
     assert!(started.elapsed() > grace * 3, "{:?}", started.elapsed());
     let want: Vec<String> = (0..n).map(|i| format!("b{i}")).collect();
     assert_eq!(texts, want);
-    assert!(matches!(end, Some(PromptEvent::Done { .. })), "{end:?}");
-    wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
-    wait_for("mock-1 closed", || {
-        lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
-    })
-    .await;
-    assert!(e.router.sessions().is_empty());
+    match end {
+        Some(PromptEvent::Done { account_id, .. }) => assert_eq!(account_id, "a1"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.router.sessions_in_use("a1"), 0);
 }
 
 #[tokio::test]
 async fn a_reader_that_stops_reading_is_given_up_after_the_tail_grace() {
     let e = env("strict_priority");
-    let grace = Duration::from_millis(300);
+    let grace = Duration::from_secs(1);
     e.router.set_tail_send_grace(grace);
     e.router.set_stream_capacity(1);
     // `ok` streams two chunks, then ends the turn.
@@ -1031,19 +1046,25 @@ async fn a_reader_that_stops_reading_is_given_up_after_the_tail_grace() {
     // The caller stops reading but keeps its end open: the second chunk
     // fills the buffer and the end of the turn has nowhere to go.
     let stalled = Instant::now();
+    // The turn is over: its slot and harness session are freed at once,
+    // without waiting for the stalled caller.
     wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
-    let waited = stalled.elapsed();
-    assert!(waited >= grace / 2, "{waited:?}");
-    assert!(waited < Duration::from_secs(3), "{waited:?}");
     wait_for("mock-1 closed", || {
         lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
     })
     .await;
+    assert!(stalled.elapsed() < grace, "{:?}", stalled.elapsed());
     assert!(e.router.sessions().is_empty());
-    // What was buffered is still there; the end was dropped with the session.
+    // Past the grace the stream is given up on: what was buffered is still
+    // there, then the stream ends without the end of the turn.
+    tokio::time::sleep_until((stalled + grace * 2).into()).await;
     let second = rx.recv().await.expect("buffered chunk");
     assert!(update_text(&second).unwrap().starts_with("home: "));
-    assert!(rx.recv().await.is_none());
+    let last = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        .await
+        .expect("the stream already ended");
+    assert!(last.is_none(), "{last:?}");
+    assert_eq!(e.router.sessions_in_use("a1"), 0);
 }
 
 /// Three Claude Code accounts `a0`, `a1`, `a2` behind `claude-opus-5-5`, in

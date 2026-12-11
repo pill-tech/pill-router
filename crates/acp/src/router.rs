@@ -1441,13 +1441,31 @@ impl AcpRouter {
             }
             if let Some((i, permit)) = found {
                 let cand = deferred.remove(i);
-                if let Some(account) = cfg.account(&cand.account_id).cloned() {
-                    return Some((cand, account, permit));
+                // Checked again after the wait: an account disabled, removed
+                // or locked while its slot freed up is not bound.
+                let cfg = self.config.current();
+                let now = self.pool.now();
+                let usable = cfg
+                    .account(&cand.account_id)
+                    .filter(|a| a.enabled)
+                    .filter(|_| {
+                        self.pool
+                            .locks()
+                            .get(&account_key(&cand.account_id), now)
+                            .is_none()
+                    })
+                    .cloned();
+                match usable {
+                    Some(account) => return Some((cand, account, permit)),
+                    None => drop(permit),
                 }
             }
         }
-        // Every candidate became disabled or locked while waiting: whatever
-        // happened to them is already recorded, it is not a full account.
+        // No candidate left: every one became disabled, was removed from the
+        // config or got locked while waiting. Whatever happened to them is
+        // already recorded; it is not a full account, so `None` without a
+        // `session_limit` record. Otherwise the wait timed out on accounts
+        // still full: a genuine capacity limit, recorded below.
         let first_key = account_key(&deferred.first()?.account_id);
         deferred.clear();
         let msg = "account is at its concurrent session limit";
@@ -1482,6 +1500,8 @@ impl AcpRouter {
         loop {
             let popped = session.candidates.lock().pop_front();
             // Offered to the first candidate only: skipping it frees the slot.
+            // Reusing it keeps the session's slot across a same-account rebind,
+            // like any open session: a cap lowered by a reload is not re-applied.
             let reuse = reused.take();
             let (cand, account, permit) = match popped {
                 Some(cand) => {
@@ -2200,14 +2220,22 @@ impl AcpRouter {
             // Stop waiting on an abandoned turn: this releases the session's
             // binding (its harness session is then closed).
             drop(fut);
+            // The turn is over: release its harness session, concurrency slot
+            // and registry entry now, however slowly the caller reads what is
+            // left. Every update sent before the turn's answer is already in
+            // `sink_rx` (the turn flushed them); a timed-out turn is cancelled
+            // before it is closed, and its forwarder stops.
+            let account_id = session.account_id().unwrap_or_default();
+            drop(session.binding.lock().await.take());
+            router.close_session(&session.id);
+            drop(session);
             if caller_gone {
-                router.close_session(&session.id);
                 return;
             }
             // The rest goes out with a stall timeout per event: a caller
             // still reading (however slowly) gets every event and the end of
-            // the turn, one that stopped reading cannot hold the session
-            // longer than `tail_grace`.
+            // the turn, one that stopped reading is given up on after
+            // `tail_grace`.
             let mut deliver = true;
             while let Ok(v) = sink_rx.try_recv() {
                 if let Some(u) = update_of(&v) {
@@ -2224,7 +2252,7 @@ impl AcpRouter {
                         .and_then(Value::as_str)
                         .unwrap_or("end_turn")
                         .to_string(),
-                    account_id: session.account_id().unwrap_or_default(),
+                    account_id,
                 },
                 Err(e) => PromptEvent::Error {
                     quota: e.is_quota(),
@@ -2236,7 +2264,6 @@ impl AcpRouter {
             if deliver {
                 send_within(&tx, ev, tail_grace).await;
             }
-            router.close_session(&session.id);
         });
         rx
     }
