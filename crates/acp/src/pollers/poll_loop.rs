@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::BankedGrant;
-use pill_router_core::quota::{AccountQuota, QuotaBucket};
-use pill_router_core::routing::{ModelPoolRouter, account_key};
+use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
+use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::{
     ConfigStore, CoreResult, CredentialRefresher, Database, OAuthCredential, SubscriptionProvider,
@@ -62,12 +62,48 @@ pub struct AccountHealth {
     pub checked_at: DateTime<Utc>,
 }
 
+/// A fresh active poll clears a stale account-wide quota lock only while
+/// every general window it reports is below this share used (well clear of
+/// 100%, so the lock cannot flap on an account that is nearly out).
+///
+/// Third rung of the threshold ladder; see
+/// [`pill_router_core::quota::SCOPED_FALLBACK_GENERAL_FULL_PCT`].
+pub const POLL_CLEAR_MAX_GENERAL_PCT: f64 = 98.0;
+
+/// Locks whose reason starts with this belong to the grant lifecycle
+/// (sign-in, token, project setup), not to a quota window, so a clean quota
+/// poll never clears them.
+const GRANT_LOCK_REASON_PREFIX: &str = "grant:";
+
 /// Apply a poll result to the live quota graph and the database. Returns the account status.
+///
+/// Without the poll's start time, a stale account-wide quota lock is never
+/// cleared; see [`apply_poll_result_at`].
 pub fn apply_poll_result(
     pool: &ModelPoolRouter,
     db: &Database,
     account: &AccountConfig,
     r: &PollResult,
+) -> CoreResult<String> {
+    apply_poll_result_at(pool, db, account, r, None)
+}
+
+/// [`apply_poll_result`] for a poll sent at `poll_started_at`.
+///
+/// An active poll that answered cleanly (no sign-in, validation or other
+/// problem) is ground truth about the account's quota: when every general
+/// window it reports (`five_hour`, `seven_day`, `spend_cap`) is eligible and
+/// below [`POLL_CLEAR_MAX_GENERAL_PCT`], an account-wide hard lock installed
+/// at or before `poll_started_at` is cleared. Scoped buckets the poll
+/// reports exhausted keep their models off the account on their own. A lock
+/// installed after the poll was sent, a transient lock (and its streak) and
+/// a missing-project lock are never cleared here.
+pub fn apply_poll_result_at(
+    pool: &ModelPoolRouter,
+    db: &Database,
+    account: &AccountConfig,
+    r: &PollResult,
+    poll_started_at: Option<DateTime<Utc>>,
 ) -> CoreResult<String> {
     let now = pool.now();
     if let Some(org) = &r.org_ref {
@@ -155,6 +191,11 @@ pub fn apply_poll_result(
         });
         db.save_buckets(&account.id, &r.buckets)?;
         db.save_grants(&account.id, &r.grants)?;
+        if let Some(started) =
+            poll_started_at.filter(|_| !r.validation_required && r.problem.is_none())
+        {
+            clear_stale_quota_lock(pool, account, &r.buckets, started, now);
+        }
     }
     db.upsert_account(&account.id, account.provider, &account.label, status)?;
     // A sign-in block caused by a rejected token renewal keeps saying why.
@@ -166,6 +207,61 @@ pub fn apply_poll_result(
     };
     db.set_account_status(&account.id, status, why.as_deref())?;
     Ok(status.to_string())
+}
+
+/// Clear `account`'s account-wide hard lock when a poll sent at `started`
+/// (after the lock was installed) reports every general window eligible and
+/// below [`POLL_CLEAR_MAX_GENERAL_PCT`]. See [`apply_poll_result_at`].
+fn clear_stale_quota_lock(
+    pool: &ModelPoolRouter,
+    account: &AccountConfig,
+    buckets: &[QuotaBucket],
+    started: DateTime<Utc>,
+    now: DateTime<Utc>,
+) {
+    let key = account_key(&account.id);
+    let Some(lock) = pool.locks().get(&key, now) else {
+        return;
+    };
+    if lock.kind != LockKind::Hard
+        || lock.rejected_at > started
+        || lock.reason.starts_with(LOCK_REASON_NO_PROJECT)
+        || lock.reason.starts_with(GRANT_LOCK_REASON_PREFIX)
+    {
+        return;
+    }
+    let general: Vec<&QuotaBucket> = buckets
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.key.kind,
+                BucketKind::FiveHour | BucketKind::SevenDay | BucketKind::SpendCap
+            )
+        })
+        .collect();
+    let healthy = !general.is_empty()
+        && general
+            .iter()
+            .all(|b| b.eligible && b.used_pct < POLL_CLEAR_MAX_GENERAL_PCT);
+    if !healthy {
+        return;
+    }
+    if pool.clear_hard_lock(&key, started) {
+        let pct = |kind: BucketKind| {
+            general
+                .iter()
+                .find(|b| b.key.kind == kind && b.key.scope.is_none())
+                .map(|b| b.used_pct)
+        };
+        tracing::info!(
+            account = %account.id,
+            five_hour_pct = ?pct(BucketKind::FiveHour),
+            seven_day_pct = ?pct(BucketKind::SevenDay),
+            locked_at = %lock.rejected_at,
+            locked_until = %lock.until,
+            "quota poll shows headroom; cleared the stale account-wide quota lock"
+        );
+    }
 }
 
 /// Whether the account's sign-in block was set only because Google had no
@@ -469,6 +565,7 @@ impl PollerLoop {
             .ok_or_else(|| AcpError::Config(format!("no poller for {}", account.provider)))?;
         let timeout = self.timeout_for(account.provider);
         let _slot = self.probe_slot(account.provider).await;
+        let poll_started_at = self.pool.now();
         let r = tokio::time::timeout(timeout, self.run_poller(&poller, &account))
             .await
             .map_err(|_| AcpError::Harness(format!("poll of `{account_id}` timed out")))?
@@ -479,7 +576,7 @@ impl PollerLoop {
             )));
         }
         let live = with_current_label(&self.config, &account);
-        apply_poll_result(&self.pool, &self.db, &live, &r)?;
+        apply_poll_result_at(&self.pool, &self.db, &live, &r, Some(poll_started_at))?;
         if let Some(p) = plan_tier_change(&account, r.plan_tier.as_deref()) {
             persist_plan_tiers(&self.config, vec![(account.id.clone(), p)]);
         }
@@ -509,25 +606,31 @@ impl PollerLoop {
             health.error = Some(format!("no poller for {}", account.provider));
             return health;
         };
+        // Taken before the poll is sent: only locks installed before it can
+        // be cleared by what it reports.
+        let poll_started_at = self.pool.now();
         let result = self.run_poller(&poller, account).await;
         // Written with the label the account has now, not the snapshot.
         let account = &with_current_label(&self.config, account);
         match result {
-            Ok(r) => match apply_poll_result(&self.pool, &self.db, account, &r) {
-                Ok(status) => {
-                    health.needs_signin = r.needs_signin || status == "needs_signin";
-                    health.status = status;
-                    health.validation_required = r.validation_required;
-                    health.buckets = r.buckets;
-                    health.grants = r.grants.len();
-                    health.plan_tier = r.plan_tier;
-                    health.error = r.problem;
+            Ok(r) => {
+                match apply_poll_result_at(&self.pool, &self.db, account, &r, Some(poll_started_at))
+                {
+                    Ok(status) => {
+                        health.needs_signin = r.needs_signin || status == "needs_signin";
+                        health.status = status;
+                        health.validation_required = r.validation_required;
+                        health.buckets = r.buckets;
+                        health.grants = r.grants.len();
+                        health.plan_tier = r.plan_tier;
+                        health.error = r.problem;
+                    }
+                    Err(e) => {
+                        health.status = "error".into();
+                        health.error = Some(e.to_string());
+                    }
                 }
-                Err(e) => {
-                    health.status = "error".into();
-                    health.error = Some(e.to_string());
-                }
-            },
+            }
             Err(e) => {
                 let msg = e.to_string();
                 let _ = self.db.record_error(&ErrorEvent {

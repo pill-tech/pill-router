@@ -330,10 +330,28 @@ pub fn parse_codex_headers(h: &HeaderMap, now: DateTime<Utc>) -> UnifiedRateLimi
     }
 }
 
-/// Model families a weekly `representative_claim` can be scoped to.
-const MODEL_SCOPES: &[&str] = &["opus", "sonnet", "haiku"];
+/// Model families a weekly `representative_claim` can be scoped to (the
+/// Claude families of the Anthropic dialect).
+const MODEL_SCOPES: &[&str] = &["opus", "sonnet", "haiku", "fable", "mythos"];
 /// `seven_day_*` suffixes that are not model scopes.
-const NON_MODEL_CLAIM_SUFFIXES: &[&str] = &["oauth_apps", "overage_included"];
+const NON_MODEL_CLAIM_SUFFIXES: &[&str] = &["oauth_apps", "overage_included", "scoped"];
+/// Claims that name a window shared by every model on the account.
+const ACCOUNT_WIDE_CLAIMS: &[&str] = &[
+    "five_hour",
+    "5h",
+    "seven_day",
+    "7d",
+    "seven_day_oauth_apps",
+    "7d_oauth_apps",
+];
+/// Claims that name a scoped weekly allowance without naming its model.
+const SCOPED_MARKER_CLAIMS: &[&str] = &[
+    "seven_day_scoped",
+    "7d_scoped",
+    "seven_day_overage_included",
+    "7d_overage_included",
+    "overage_included",
+];
 
 /// The quota scope a rejected `representative_claim` names, when it is
 /// model-scoped (`seven_day_sonnet` -> `sonnet`). `known_scopes` are the
@@ -350,6 +368,89 @@ pub fn model_scoped_claim(claim: &str, known_scopes: &[String]) -> Option<String
     let known = known_scopes.iter().any(|k| k.eq_ignore_ascii_case(scope))
         || MODEL_SCOPES.iter().any(|m| scope.contains(m));
     known.then(|| scope.to_string())
+}
+
+/// Whether `claim` names a window shared by every model on the account.
+fn claim_is_account_wide(claim: &str) -> bool {
+    ACCOUNT_WIDE_CLAIMS.contains(&claim.trim().to_ascii_lowercase().as_str())
+}
+
+/// Whether `claim` names a scoped weekly allowance without naming its model.
+fn claim_is_scoped_marker(claim: &str) -> bool {
+    SCOPED_MARKER_CLAIMS.contains(&claim.trim().to_ascii_lowercase().as_str())
+}
+
+/// The scoped weekly bucket a quota rejection most likely hit, when nothing
+/// says the whole account is out of quota.
+///
+/// Used when a rejection names no model scope (an absent, generic or
+/// overage-included `representative_claim`, a plain `429` without unified
+/// headers, or a harness quota error). Returns the scope only when:
+///
+/// - `rl` (when given) is not a rejection naming an account-wide window
+///   (`five_hour`, `seven_day`, `oauth_apps`) and reports neither window at
+///   100% (an allowed snapshot's claim only names the binding window, so it
+///   is ignored);
+/// - the account's general buckets (`five_hour`, `seven_day`) are each below
+///   `general_full_pct` as of now;
+/// - `model` draws on one of the account's scoped weekly buckets, or no
+///   model is known, the claim is a scoped marker
+///   (`seven_day_overage_included`, ...) and the account has exactly one
+///   scoped weekly bucket.
+///
+/// Anything else (`None`) keeps the account-wide lock.
+pub fn infer_scoped_weekly_rejection(
+    router: &ModelPoolRouter,
+    account_id: &str,
+    model: Option<&str>,
+    rl: Option<&UnifiedRateLimit>,
+    general_full_pct: f64,
+) -> Option<String> {
+    // On an allowed snapshot `representative_claim` only names the binding
+    // window (Anthropic sends `five_hour`/`seven_day` on nearly every
+    // response), so only a rejected snapshot's claim says what ran out.
+    let claim = rl
+        .filter(|r| r.rejected())
+        .and_then(|r| r.representative_claim.as_deref());
+    if claim.is_some_and(claim_is_account_wide) {
+        return None;
+    }
+    if let Some(r) = rl {
+        let full = |w: &Option<WindowStatus>| w.as_ref().is_some_and(|w| w.utilization >= 1.0);
+        if full(&r.five_hour) || full(&r.seven_day) {
+            return None;
+        }
+    }
+    let now = router.now();
+    let quotas = router.quotas();
+    match model {
+        // A known model only ever pauses its own family's bucket: the sole
+        // bucket of another family is never the one this request hit.
+        Some(m) => quotas.scoped_weekly_for_model(account_id, m, now, general_full_pct),
+        None => claim
+            .is_some_and(claim_is_scoped_marker)
+            .then(|| quotas.sole_scoped_weekly(account_id, now, general_full_pct))
+            .flatten(),
+    }
+}
+
+/// Mark the account's `scope` scoped weekly bucket exhausted, leaving every
+/// other bucket and the account's locks alone. See
+/// [`pill_router_core::quota::QuotaGraph::mark_scoped_weekly_exhausted`].
+pub fn mark_scoped_weekly_exhausted(
+    router: &ModelPoolRouter,
+    account_id: &str,
+    provider: SubscriptionProvider,
+    scope: &str,
+    named_reset: Option<DateTime<Utc>>,
+) {
+    router.quotas().mark_scoped_weekly_exhausted(
+        account_id,
+        provider,
+        scope,
+        router.now(),
+        named_reset,
+    );
 }
 
 /// What [`RateLimitApplier::apply_detailed`] did with a header snapshot.
@@ -395,22 +496,39 @@ impl RateLimitApplier {
         out.applied
     }
 
-    /// Apply a snapshot to the quota graph and report a model-scoped rejection.
-    ///
-    /// A rejection whose `representative_claim` is scoped to one model family
-    /// (e.g. `seven_day_sonnet`) only exhausts that family's scoped weekly
-    /// bucket, so other models on the account keep their sessions. Any other
-    /// rejection locks the whole account until its reset.
-    ///
-    /// Never reports success: a response can carry `allowed` headers and still
-    /// fail (a 5xx, or a 200 whose stream then errors). On the request path
-    /// only a committed response clears locks and transient streaks.
+    /// [`RateLimitApplier::apply_detailed_for_model`] without a requested
+    /// model: only an explicit model-scoped claim (or a scoped marker on an
+    /// account with a single scoped weekly bucket) avoids the account lock.
     pub fn apply_detailed(
         &self,
         router: &ModelPoolRouter,
         account: &AccountConfig,
         rl: &UnifiedRateLimit,
         sent_at: DateTime<Utc>,
+    ) -> RateLimitOutcome {
+        self.apply_detailed_for_model(router, account, rl, sent_at, None)
+    }
+
+    /// Apply a snapshot to the quota graph and report a model-scoped rejection.
+    ///
+    /// A rejection whose `representative_claim` is scoped to one model family
+    /// (e.g. `seven_day_sonnet`) only exhausts that family's scoped weekly
+    /// bucket, so other models on the account keep their sessions. A
+    /// rejection naming no model scope is treated the same way when
+    /// [`infer_scoped_weekly_rejection`] finds the requested `model`'s scoped
+    /// weekly bucket and no sign that the account's general windows are out.
+    /// Any other rejection locks the whole account until its reset.
+    ///
+    /// Never reports success: a response can carry `allowed` headers and still
+    /// fail (a 5xx, or a 200 whose stream then errors). On the request path
+    /// only a committed response clears locks and transient streaks.
+    pub fn apply_detailed_for_model(
+        &self,
+        router: &ModelPoolRouter,
+        account: &AccountConfig,
+        rl: &UnifiedRateLimit,
+        sent_at: DateTime<Utc>,
+        model: Option<&str>,
     ) -> RateLimitOutcome {
         let mut out = RateLimitOutcome::default();
         if rl.is_empty() {
@@ -432,39 +550,26 @@ impl RateLimitApplier {
             rl.representative_claim
                 .as_deref()
                 .and_then(|c| model_scoped_claim(c, &known))
+                .or_else(|| {
+                    // Rung 1 of the threshold ladder (100%): see
+                    // `SCOPED_FALLBACK_GENERAL_FULL_PCT`.
+                    infer_scoped_weekly_rejection(router, &account.id, model, Some(rl), 100.0)
+                })
         } else {
             None
         };
         if let Some(scope) = &scoped {
-            // A rejection is always fresh information about *now*.
-            let now = router.now();
-            let mut q = router
-                .quotas()
-                .get(&account.id)
-                .unwrap_or_else(|| AccountQuota::new(account.id.clone(), account.provider, now));
-            let k = BucketKey::scoped(BucketKind::ScopedWeekly, scope.clone());
-            let mut b = q
-                .bucket(&k)
-                .cloned()
-                .unwrap_or_else(|| QuotaBucket::new(k.clone(), 0.0, None));
-            b.used_pct = 100.0;
-            // Keep a known future reset unless the rejection names a later one;
-            // with neither, retry the scope in an hour.
-            let named = rl
-                .reset
-                .or(rl.seven_day.as_ref().and_then(|w| w.reset))
-                .filter(|r| *r > now);
-            let known = b.resets_at.filter(|r| *r > now);
-            b.resets_at = match (known, named) {
-                (Some(k), Some(n)) => Some(k.max(n)),
-                (k, n) => k.or(n).or(Some(now + Duration::hours(1))),
-            };
-            q.upsert_bucket(b);
-            q.updated_at = now;
-            router.quotas().upsert(q);
+            mark_scoped_weekly_exhausted(
+                router,
+                &account.id,
+                account.provider,
+                scope,
+                rl.reset.or(rl.seven_day.as_ref().and_then(|w| w.reset)),
+            );
             tracing::info!(
                 account = %account.id,
                 scope = %scope,
+                representative_claim = rl.representative_claim.as_deref().unwrap_or(""),
                 "model-scoped rate limit rejected; only that model family is paused on this account"
             );
             out.scoped_rejection = Some(scope.clone());
@@ -475,6 +580,14 @@ impl RateLimitApplier {
                 _ => rl.five_hour.as_ref().or(rl.seven_day.as_ref()),
             };
             let until = rl.reset.or(window.and_then(|w| w.reset));
+            tracing::warn!(
+                account = %account.id,
+                representative_claim = rl.representative_claim.as_deref().unwrap_or(""),
+                five_hour_util = ?rl.five_hour.as_ref().map(|w| w.utilization),
+                seven_day_util = ?rl.seven_day.as_ref().map(|w| w.utilization),
+                until = ?until,
+                "unified rate limit rejected; pausing the whole account"
+            );
             router.observe_rejection(
                 &key,
                 LockKind::Hard,

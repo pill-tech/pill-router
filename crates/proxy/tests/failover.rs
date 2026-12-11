@@ -362,6 +362,151 @@ async fn stale_quota_reset_falls_back_to_the_hour_lock() {
     }
 }
 
+/// Harness whose `acct-1` answers its first request, then reports a quota
+/// error resetting at `reset` before any output; any other account answers.
+struct QuotaAfterFirstBackend {
+    reset: chrono::DateTime<chrono::Utc>,
+    acct1_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl SubscriptionBackend for QuotaAfterFirstBackend {
+    async fn execute(
+        &self,
+        account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        use std::sync::atomic::Ordering;
+        if account.id == "acct-1" && self.acct1_calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Err(ExecError::QuotaExhausted {
+                reset_at: Some(self.reset),
+            });
+        }
+        let evs: Vec<Result<StreamEvent, ExecError>> = vec![
+            Ok(StreamEvent::MessageStart {
+                id: None,
+                model: None,
+            }),
+            Ok(StreamEvent::TextDelta {
+                text: format!("from {}", account.id),
+            }),
+            Ok(StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        ];
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
+/// Two Claude accounts on a manual clock; `acct-1` has general windows at
+/// `general_pct` and a `scoped_weekly:opus` allowance resetting before the
+/// harness's quota reset. A session is first served (and bound) by `acct-1`,
+/// whose next answer is a harness quota error.
+async fn harness_quota_on_a_bound_session(
+    general_pct: f64,
+) -> (Harness, chrono::DateTime<chrono::Utc>) {
+    use pill_router_core::SubscriptionProvider;
+    use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+    let t0 = chrono::Utc::now();
+    let reset = t0 + chrono::Duration::days(3);
+    let toml = r#"
+        [[accounts]]
+        id = "acct-1"
+        provider = "claude_code"
+        [[accounts]]
+        id = "acct-2"
+        provider = "claude_code"
+
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = { kind = "subscription_pool", provider = "claude_code" }
+    "#;
+    let h = Harness::with(
+        toml,
+        HarnessOpts {
+            backend: Some(Arc::new(QuotaAfterFirstBackend {
+                reset,
+                acct1_calls: Default::default(),
+            })),
+            clock: Some(Arc::new(pill_router_core::ManualClock::new(t0))),
+        },
+    );
+    let mut q = AccountQuota::new("acct-1", SubscriptionProvider::ClaudeCode, t0);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        general_pct.min(40.0),
+        Some(t0 + chrono::Duration::hours(3)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        general_pct,
+        Some(t0 + chrono::Duration::days(4)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "opus"),
+        60.0,
+        Some(t0 + chrono::Duration::days(1)),
+    ));
+    h.router.quotas().upsert(q);
+    for want in ["from acct-1", "from acct-2"] {
+        let (status, _, body) = h
+            .post_with(
+                "/v1/chat/completions",
+                json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "hi"}]}),
+                &[("x-session-id", "sess-scoped")],
+            )
+            .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert!(String::from_utf8_lossy(&body).contains(want), "{want}");
+    }
+    (h, reset)
+}
+
+fn bound_to(h: &Harness) -> Option<String> {
+    h.router.affinity().peek(
+        "claude-opus-5-5",
+        "sess-scoped",
+        h.router.now(),
+        chrono::Duration::hours(1),
+    )
+}
+
+fn opus_scoped(h: &Harness) -> (f64, Option<chrono::DateTime<chrono::Utc>>) {
+    use pill_router_core::quota::{BucketKey, BucketKind};
+    let q = h.router.quotas().get("acct-1").unwrap();
+    let b = q
+        .bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "opus"))
+        .unwrap();
+    (b.used_pct, b.resets_at)
+}
+
+#[tokio::test]
+async fn harness_quota_before_output_for_a_scoped_model_pauses_only_that_family() {
+    let (h, reset) = harness_quota_on_a_bound_session(66.0).await;
+    let now = h.router.now();
+    assert!(
+        h.router.locks().get("acct:acct-1", now).is_none(),
+        "a scoped harness quota error must not lock the whole account"
+    );
+    assert_eq!(opus_scoped(&h), (100.0, Some(reset)));
+    // The session left acct-1 and is bound to the account that served it.
+    assert_eq!(bound_to(&h).as_deref(), Some("acct:acct-2"));
+}
+
+#[tokio::test]
+async fn harness_quota_before_output_with_a_nearly_full_general_window_locks_the_account() {
+    let (h, reset) = harness_quota_on_a_bound_session(99.0).await;
+    let now = h.router.now();
+    let lock = h.router.locks().get("acct:acct-1", now).unwrap();
+    assert_eq!(lock.kind, pill_router_core::routing::LockKind::Hard);
+    assert_eq!(lock.until, reset);
+    assert_eq!(opus_scoped(&h).0, 60.0, "the scoped bucket is untouched");
+    assert_eq!(bound_to(&h).as_deref(), Some("acct:acct-2"));
+}
+
 #[tokio::test]
 async fn subscription_backend_fails_over_before_first_output() {
     let toml = r#"

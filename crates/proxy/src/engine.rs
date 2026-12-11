@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use pill_router_core::config::{ApiProviderConfig, Pricing};
-use pill_router_core::quota::DISABLED;
+use pill_router_core::quota::{DISABLED, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
     AffinityDecision, LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan,
     SessionGuard, SessionKey, account_key, account_model_key, api_key, api_model_key, session_hash,
@@ -32,7 +32,8 @@ use crate::canonical::{
 use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, gemini};
 use crate::oauth::{
-    is_anthropic_terse_oauth_429, normalize_oauth_body, oauth_target, parse_codex_headers,
+    UnifiedRateLimit, infer_scoped_weekly_rejection, is_anthropic_terse_oauth_429,
+    mark_scoped_weekly_exhausted, normalize_oauth_body, oauth_target, parse_codex_headers,
     parse_unified_headers,
 };
 use crate::pool::{
@@ -1152,6 +1153,47 @@ impl KeyCredit {
     }
 }
 
+/// A Claude Code quota rejection that names no model scope (a plain `429`
+/// without unified rejection headers, or a harness quota error): when `model`
+/// draws on one of the account's scoped weekly buckets and its general
+/// windows are below [`SCOPED_FALLBACK_GENERAL_FULL_PCT`] (and `rl`, when
+/// given, does not name or fill an account-wide window), only that bucket is
+/// marked exhausted and its scope returned. The caller then skips the
+/// account-wide lock. `None` leaves the rejection account-wide.
+fn scoped_quota_fallback(
+    state: &ProxyState,
+    account_id: &str,
+    provider: SubscriptionProvider,
+    model: &str,
+    rl: Option<&UnifiedRateLimit>,
+    named_reset: Option<DateTime<Utc>>,
+) -> Option<String> {
+    if provider != SubscriptionProvider::ClaudeCode {
+        return None;
+    }
+    let scope = infer_scoped_weekly_rejection(
+        &state.router,
+        account_id,
+        Some(model),
+        rl,
+        SCOPED_FALLBACK_GENERAL_FULL_PCT,
+    )?;
+    if !model
+        .to_ascii_lowercase()
+        .contains(&scope.to_ascii_lowercase())
+    {
+        return None;
+    }
+    mark_scoped_weekly_exhausted(&state.router, account_id, provider, &scope, named_reset);
+    tracing::info!(
+        account = %account_id,
+        model,
+        scope = %scope,
+        "quota rejection matches this model's scoped weekly limit; only that model family is paused on this account"
+    );
+    Some(scope)
+}
+
 /// Error event kind for an upstream rejection.
 fn rejection_label(kind: ErrorKind) -> String {
     match kind {
@@ -1688,6 +1730,7 @@ struct Settle {
     api: Option<ApiProviderConfig>,
     upstream_model: String,
     account_id: Option<String>,
+    account_provider: Option<SubscriptionProvider>,
     session: Option<SessionKey>,
     sent_at: DateTime<Utc>,
     ttft_ms: f64,
@@ -1749,7 +1792,15 @@ impl Settle {
                     }
                     _ => None,
                 };
-                router.observe_rejection(&self.target_key, LockKind::Hard, None, until, msg);
+                let scoped = match (&self.account_id, self.account_provider) {
+                    (Some(id), Some(provider)) => {
+                        scoped_quota_fallback(&self.state, id, provider, &self.model, None, until)
+                    }
+                    _ => None,
+                };
+                if scoped.is_none() {
+                    router.observe_rejection(&self.target_key, LockKind::Hard, None, until, msg);
+                }
             }
             ErrorKind::Transient => {
                 let retry = match typed {
@@ -2116,6 +2167,7 @@ impl<'a> Engine<'a> {
             api: t.api.cloned(),
             upstream_model: t.upstream_model.clone(),
             account_id: t.account.map(|a| a.id.clone()),
+            account_provider: t.account.map(|a| a.provider),
             session: self.ctx.session.clone(),
             sent_at,
             ttft_ms,
@@ -2867,6 +2919,7 @@ impl<'a> Engine<'a> {
         let mut refreshed = false;
         loop {
             let mut scoped_rejection: Option<String> = None;
+            let mut unified: Option<UnifiedRateLimit> = None;
             let sent_at = self.state.router.now();
             let started = Instant::now();
             let deadline = tokio::time::Instant::now() + timeouts.first_progress;
@@ -2892,8 +2945,15 @@ impl<'a> Engine<'a> {
                 scoped_rejection = self
                     .state
                     .rate_limits
-                    .apply_detailed(&self.state.router, acct, &rl, sent_at)
+                    .apply_detailed_for_model(
+                        &self.state.router,
+                        acct,
+                        &rl,
+                        sent_at,
+                        Some(&self.plan.model),
+                    )
                     .scoped_rejection;
+                unified = Some(rl).filter(|r| !r.is_empty());
             }
             // A 401 gets exactly one single-flight refresh + resend.
             if !refreshed {
@@ -3070,6 +3130,26 @@ impl<'a> Engine<'a> {
                             }
                         }
                     }
+                    // A quota rejection the unified headers did not reject
+                    // (they already decided the lock scope when they did):
+                    // when it matches this model's scoped weekly limit and
+                    // the account's general windows have room, pause only
+                    // that model family on the account.
+                    if kind == ErrorKind::QuotaExhausted
+                        && !unified.as_ref().is_some_and(UnifiedRateLimit::rejected)
+                        && scoped_quota_fallback(
+                            self.state,
+                            &acct.id,
+                            acct.provider,
+                            &self.plan.model,
+                            unified.as_ref(),
+                            None,
+                        )
+                        .is_some()
+                    {
+                        self.record_rejection(&target, ErrorKind::QuotaExhausted, status, &text);
+                        return Outcome::Next(text);
+                    }
                     let retry = retry_hint(&headers, &text);
                     self.reject(&target, sent_at, kind, status, retry, &text);
                     Outcome::Next(text)
@@ -3232,13 +3312,26 @@ impl<'a> Engine<'a> {
                     &e.to_string(),
                 );
                 let now = self.state.router.now();
-                self.state.router.observe_rejection(
-                    &target.key,
-                    LockKind::Hard,
-                    None,
-                    crate::backend::future_reset(*reset_at, now),
-                    "harness quota exhausted",
-                );
+                let until = crate::backend::future_reset(*reset_at, now);
+                let scoped = target.account.and_then(|a| {
+                    scoped_quota_fallback(
+                        self.state,
+                        &a.id,
+                        a.provider,
+                        &self.plan.model,
+                        None,
+                        until,
+                    )
+                });
+                if scoped.is_none() {
+                    self.state.router.observe_rejection(
+                        &target.key,
+                        LockKind::Hard,
+                        None,
+                        until,
+                        "harness quota exhausted",
+                    );
+                }
                 Outcome::Next(e.to_string())
             }
             ExecError::RateLimited { retry_at } => {

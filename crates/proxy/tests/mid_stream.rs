@@ -1200,3 +1200,90 @@ async fn mid_stream_credit_error_leaves_no_lock_and_unbinds() {
         assert_eq!(bound(&h, OPUS), None, "{msg}: sticky binding dropped");
     }
 }
+
+/// Seed `acct-1` with general windows at `general_pct` used and a
+/// `scoped_weekly:opus` allowance whose reset comes before `reset`.
+fn seed_scoped_opus(h: &Harness, general_pct: f64) {
+    use pill_router_core::SubscriptionProvider;
+    use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+    let now = h.router.now();
+    let mut q = AccountQuota::new("acct-1", SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        general_pct.min(40.0),
+        Some(now + Duration::hours(3)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        general_pct,
+        Some(now + Duration::days(4)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "opus"),
+        60.0,
+        Some(now + Duration::minutes(30)),
+    ));
+    h.router.quotas().upsert(q);
+}
+
+fn opus_scoped_pct(h: &Harness) -> (f64, Option<chrono::DateTime<Utc>>) {
+    use pill_router_core::quota::{BucketKey, BucketKind};
+    let q = h.router.quotas().get("acct-1").unwrap();
+    let b = q
+        .bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "opus"))
+        .unwrap();
+    (b.used_pct, b.resets_at)
+}
+
+#[tokio::test]
+async fn mid_stream_harness_quota_for_a_scoped_model_pauses_only_that_family() {
+    let t0 = Utc::now();
+    let reset = t0 + Duration::hours(2);
+    let h = harness_backend(Misbehave::QuotaMidStream(reset), Some(ManualClock::new(t0)));
+    seed_scoped_opus(&h, 66.0);
+    let (s, _, body) = h
+        .post_with(
+            "/v1/chat/completions",
+            chat_req(true),
+            &[("x-session-id", SESSION)],
+        )
+        .await;
+    let body = text(&body);
+    assert_eq!(s, 200);
+    assert!(body.contains("half"), "{body}");
+    assert_no_clean_stop(&body);
+    assert!(
+        h.router.locks().get("acct:acct-1", t0).is_none(),
+        "a scoped quota error must not lock the whole account"
+    );
+    assert_eq!(opus_scoped_pct(&h), (100.0, Some(reset)));
+    assert!(has_error(&h, "acct:acct-1", "mid_stream_error"));
+    assert_eq!(bound(&h, OPUS), None, "sticky binding dropped");
+}
+
+#[tokio::test]
+async fn mid_stream_harness_quota_with_a_nearly_full_general_window_locks_the_account() {
+    let t0 = Utc::now();
+    let reset = t0 + Duration::hours(2);
+    let h = harness_backend(Misbehave::QuotaMidStream(reset), Some(ManualClock::new(t0)));
+    seed_scoped_opus(&h, 99.0);
+    let (s, _, body) = h
+        .post_with(
+            "/v1/chat/completions",
+            chat_req(true),
+            &[("x-session-id", SESSION)],
+        )
+        .await;
+    let body = text(&body);
+    assert_eq!(s, 200);
+    assert_no_clean_stop(&body);
+    let lock = h.router.locks().get("acct:acct-1", t0).unwrap();
+    assert_eq!(lock.kind, LockKind::Hard, "{body}");
+    assert_eq!(lock.until, reset);
+    assert_eq!(
+        opus_scoped_pct(&h).0,
+        60.0,
+        "the scoped bucket is untouched"
+    );
+    assert_eq!(bound(&h, OPUS), None, "sticky binding dropped");
+}

@@ -110,6 +110,82 @@ async fn fails_over_on_quota_error_before_first_output() {
 }
 
 #[tokio::test]
+async fn quota_error_for_a_scoped_model_pauses_only_that_family() {
+    let e = env("strict_priority");
+    let now = e.pool.now();
+    let mut q = AccountQuota::new("a1", SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        60.0,
+        Some(now + chrono::Duration::days(4)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "opus"),
+        50.0,
+        None,
+    ));
+    e.pool.quotas().upsert(q);
+    e.set_mode("a1", "quota");
+    let mut c = Client::new(e.router.clone());
+    let (sid, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a1");
+    let r = c.prompt(&sid, "work").await.unwrap();
+    assert_eq!(r["stopReason"], "end_turn");
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+
+    // Only the scoped allowance is spent: the account itself stays unlocked.
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    let q = e.pool.quotas().get("a1").unwrap();
+    let opus = q
+        .bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "opus"))
+        .unwrap();
+    assert_eq!(opus.used_pct, 100.0);
+    assert_eq!(
+        opus.resets_at.unwrap().to_rfc3339(),
+        "2030-01-01T00:00:00+00:00"
+    );
+    assert_eq!(
+        q.bucket(&BucketKey::new(BucketKind::SevenDay))
+            .unwrap()
+            .used_pct,
+        60.0
+    );
+    let errs = e.db.recent_errors(10).unwrap();
+    assert!(
+        errs.iter()
+            .any(|x| x.kind == "quota_exhausted" && x.target.as_deref() == Some("acct:a1"))
+    );
+}
+
+#[tokio::test]
+async fn quota_error_with_a_nearly_full_general_window_locks_the_account() {
+    let e = env("strict_priority");
+    let now = e.pool.now();
+    let mut q = AccountQuota::new("a1", SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        99.0,
+        Some(now + chrono::Duration::hours(2)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "opus"),
+        50.0,
+        None,
+    ));
+    e.pool.quotas().upsert(q);
+    e.set_mode("a1", "quota");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "work").await.unwrap();
+    let lock = e
+        .pool
+        .locks()
+        .get("acct:a1", e.pool.now())
+        .expect("a1 locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+}
+
+#[tokio::test]
 async fn usage_limit_text_from_the_assistant_is_forwarded_and_never_locks() {
     // Assistant prose that mentions a usage limit is not a quota signal.
     let e = env("strict_priority");

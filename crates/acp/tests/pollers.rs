@@ -1499,3 +1499,242 @@ async fn a_failed_plan_lookup_never_downgrades_a_configured_plan() {
     let r = openai.poll(&blank, Some(&coarse("plus"))).await.unwrap();
     assert_eq!(r.plan_tier.as_deref(), Some("plus"));
 }
+
+/// A clean active Claude poll: `five_hour` (when given), `seven_day` and a
+/// spent `scoped_weekly:fable` allowance.
+fn claude_poll(five_hour: Option<f64>, seven_day: f64) -> pill_router_acp::PollResult {
+    use pill_router_core::quota::{BucketKey, QuotaBucket};
+    let reset = chrono::Utc::now() + chrono::Duration::days(3);
+    let mut buckets = Vec::new();
+    if let Some(p) = five_hour {
+        buckets.push(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            p,
+            Some(reset),
+        ));
+    }
+    buckets.push(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        seven_day,
+        Some(reset),
+    ));
+    buckets.push(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+        100.0,
+        Some(reset),
+    ));
+    pill_router_acp::PollResult {
+        buckets,
+        ..Default::default()
+    }
+}
+
+/// Install a week-long account-wide hard (quota) lock on `id` with `reason`;
+/// returns when it was installed.
+fn hard_lock(e: &common::Env, id: &str, reason: &str) -> chrono::DateTime<chrono::Utc> {
+    use pill_router_core::routing::LockKind;
+    let key = format!("acct:{id}");
+    e.pool.observe_rejection(
+        &key,
+        LockKind::Hard,
+        None,
+        Some(e.pool.now() + chrono::Duration::days(6)),
+        reason,
+    );
+    e.pool.locks().get(&key, e.pool.now()).unwrap().rejected_at
+}
+
+#[tokio::test]
+async fn active_poll_after_a_stale_hard_lock_clears_it_and_keeps_scoped_exhaustion() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    let (e, _) = setup().await;
+    let a = account("a1", SubscriptionProvider::ClaudeCode);
+    let locked_at = hard_lock(&e, "a1", "unified rate limit rejected");
+    let r = claude_poll(None, 66.0);
+    let status = apply_poll_result_at(
+        &e.pool,
+        &e.db,
+        &a,
+        &r,
+        Some(locked_at + chrono::Duration::seconds(1)),
+    )
+    .unwrap();
+    assert_eq!(status, "active");
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    let q = e.pool.quotas().get("a1").unwrap();
+    let fable = q
+        .bucket(&pill_router_core::quota::BucketKey::scoped(
+            BucketKind::ScopedWeekly,
+            "fable",
+        ))
+        .unwrap();
+    assert_eq!(fable.used_pct, 100.0);
+    let now = e.pool.now();
+    assert!(!q.eligibility("claude-fable-5-2", now).eligible);
+    for m in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+        assert!(q.eligibility(m, now).eligible, "{m}");
+    }
+}
+
+#[tokio::test]
+async fn active_poll_sent_before_the_lock_never_clears_it() {
+    use pill_router_acp::pollers::{apply_poll_result, apply_poll_result_at};
+    let (e, _) = setup().await;
+    let a = account("a1", SubscriptionProvider::ClaudeCode);
+    let locked_at = hard_lock(&e, "a1", "unified rate limit rejected");
+    let r = claude_poll(Some(10.0), 50.0);
+    apply_poll_result_at(
+        &e.pool,
+        &e.db,
+        &a,
+        &r,
+        Some(locked_at - chrono::Duration::seconds(1)),
+    )
+    .unwrap();
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_some());
+    // Without a known send time, nothing is cleared either.
+    apply_poll_result(&e.pool, &e.db, &a, &r).unwrap();
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_some());
+}
+
+#[tokio::test]
+async fn nearly_full_or_ineligible_general_windows_keep_the_lock() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    use pill_router_core::quota::{BucketKey, QuotaBucket};
+    let (e, _) = setup().await;
+    let a = account("a1", SubscriptionProvider::ClaudeCode);
+    let locked_at = hard_lock(&e, "a1", "unified rate limit rejected");
+    let after = Some(locked_at + chrono::Duration::seconds(1));
+    let mut ineligible = claude_poll(Some(10.0), 50.0);
+    ineligible.buckets[1].eligible = false;
+    let mut scoped_only = claude_poll(None, 50.0);
+    scoped_only
+        .buckets
+        .retain(|b| b.key.kind == BucketKind::ScopedWeekly);
+    let mut spend_cap_full = claude_poll(Some(10.0), 50.0);
+    spend_cap_full.buckets.push(QuotaBucket::new(
+        BucketKey::new(BucketKind::SpendCap),
+        100.0,
+        None,
+    ));
+    for (what, r) in [
+        ("five_hour at 99%", claude_poll(Some(99.0), 50.0)),
+        ("seven_day at 100%", claude_poll(None, 100.0)),
+        ("seven_day at 98%", claude_poll(Some(10.0), 98.0)),
+        ("an ineligible general window", ineligible),
+        ("no general window", scoped_only),
+        ("a full spend cap", spend_cap_full),
+    ] {
+        apply_poll_result_at(&e.pool, &e.db, &a, &r, after).unwrap();
+        assert!(
+            e.pool.locks().get("acct:a1", e.pool.now()).is_some(),
+            "{what}"
+        );
+    }
+    // A poll that reports a problem or needs validation clears nothing.
+    for r in [
+        pill_router_acp::PollResult {
+            problem: Some("not healthy".into()),
+            ..claude_poll(Some(10.0), 50.0)
+        },
+        pill_router_acp::PollResult {
+            validation_required: true,
+            ..claude_poll(Some(10.0), 50.0)
+        },
+    ] {
+        apply_poll_result_at(&e.pool, &e.db, &a, &r, after).unwrap();
+        assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_some());
+    }
+}
+
+#[tokio::test]
+async fn transient_and_no_project_locks_survive_a_healthy_poll() {
+    use pill_router_acp::antigravity_project::LOCK_REASON_NO_PROJECT;
+    use pill_router_acp::pollers::apply_poll_result_at;
+    use pill_router_core::routing::LockKind;
+    let (e, _) = setup().await;
+    let a = account("a1", SubscriptionProvider::ClaudeCode);
+    e.pool.observe_rejection(
+        "acct:a1",
+        LockKind::Transient,
+        Some(chrono::Duration::seconds(60)),
+        None,
+        "overloaded",
+    );
+    assert_eq!(e.pool.locks().transient_streak("acct:a1"), 1);
+    let later = Some(e.pool.now() + chrono::Duration::seconds(1));
+    apply_poll_result_at(&e.pool, &e.db, &a, &claude_poll(None, 50.0), later).unwrap();
+    let lock = e.pool.locks().get("acct:a1", e.pool.now()).unwrap();
+    assert_eq!(lock.kind, LockKind::Transient);
+    assert_eq!(e.pool.locks().transient_streak("acct:a1"), 1);
+
+    let locked_at = hard_lock(&e, "a2", LOCK_REASON_NO_PROJECT);
+    apply_poll_result_at(
+        &e.pool,
+        &e.db,
+        &account("a2", SubscriptionProvider::ClaudeCode),
+        &claude_poll(None, 50.0),
+        Some(locked_at + chrono::Duration::seconds(1)),
+    )
+    .unwrap();
+    let lock = e.pool.locks().get("acct:a2", e.pool.now()).unwrap();
+    assert_eq!(lock.kind, LockKind::Hard);
+    assert!(lock.reason.starts_with(LOCK_REASON_NO_PROJECT));
+}
+
+#[tokio::test]
+async fn grant_lifecycle_locks_survive_a_healthy_poll() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    use pill_router_core::routing::LockKind;
+    for reason in [
+        "grant:needs_signin",
+        "grant:token_unavailable",
+        "grant:unauthorized",
+        "grant:quota_exhausted",
+    ] {
+        let (e, _) = setup().await;
+        let a = account("a1", SubscriptionProvider::ClaudeCode);
+        let locked_at = hard_lock(&e, "a1", reason);
+        apply_poll_result_at(
+            &e.pool,
+            &e.db,
+            &a,
+            &claude_poll(Some(10.0), 50.0),
+            Some(locked_at + chrono::Duration::seconds(1)),
+        )
+        .unwrap();
+        let lock = e
+            .pool
+            .locks()
+            .get("acct:a1", e.pool.now())
+            .unwrap_or_else(|| panic!("{reason}: the grant lock must stay"));
+        assert_eq!(lock.kind, LockKind::Hard, "{reason}");
+        assert_eq!(lock.reason, reason);
+    }
+}
+
+#[tokio::test]
+async fn poller_loop_clears_a_stale_quota_lock_once_the_poll_shows_headroom() {
+    let (e, _) = setup().await;
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "good");
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        PollerLoop::default_pollers(
+            &e.config,
+            &e.data_dir(),
+            reqwest::Client::new(),
+            &e.db,
+            &e.vault,
+        ),
+    );
+    hard_lock(&e, "a1", "unified rate limit rejected");
+    // The mock reports five_hour 30%, seven_day 50%.
+    let h = lp
+        .check_account(&account("a1", SubscriptionProvider::ClaudeCode))
+        .await;
+    assert_eq!(h.status, "active");
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+}

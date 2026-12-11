@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
-use pill_router_core::quota::AccountQuota;
+use pill_router_core::quota::{AccountQuota, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
     Candidate, LockKind, ModelPoolRouter, PlannedTierKind, RouteError, SessionGuard, SessionKey,
     SessionKeySource, TierTarget, account_key,
@@ -1287,6 +1287,16 @@ impl AcpRouter {
         let now = self.pool.now();
         // A reset already in the past falls back to the default lock length.
         let resets_at = resets_at.filter(|r| *r > now);
+        if kind == LockKind::Hard && self.pause_scoped_weekly(model, account_id, now, resets_at) {
+            self.record_error(
+                model,
+                &key,
+                "quota_exhausted",
+                ErrorProvenance::Upstream,
+                reason,
+            );
+            return;
+        }
         // A transient lock never inherits a far-future provider reset time.
         let until = match kind {
             LockKind::Hard => resets_at,
@@ -1324,6 +1334,48 @@ impl AcpRouter {
             ?kind,
             "account limited; failing over"
         );
+    }
+
+    /// A Claude Code quota limit for `model`, when `model` draws on one of the
+    /// account's scoped weekly buckets and the account's general windows have
+    /// room: mark only that bucket exhausted (no account lock), so the
+    /// account keeps serving its other models. Returns whether it did.
+    fn pause_scoped_weekly(
+        &self,
+        model: &str,
+        account_id: &str,
+        now: DateTime<Utc>,
+        resets_at: Option<DateTime<Utc>>,
+    ) -> bool {
+        let quotas = self.pool.quotas();
+        if !quotas
+            .get(account_id)
+            .is_some_and(|q| q.provider == SubscriptionProvider::ClaudeCode)
+        {
+            return false;
+        }
+        let Some(scope) = quotas.scoped_weekly_for_model(
+            account_id,
+            model,
+            now,
+            SCOPED_FALLBACK_GENERAL_FULL_PCT,
+        ) else {
+            return false;
+        };
+        quotas.mark_scoped_weekly_exhausted(
+            account_id,
+            SubscriptionProvider::ClaudeCode,
+            &scope,
+            now,
+            resets_at,
+        );
+        tracing::info!(
+            account = account_id,
+            model,
+            scope = %scope,
+            "quota limit matches this model's scoped weekly limit; only that model family is paused on this account"
+        );
+        true
     }
 
     /// Record why `account_id` could not open a harness session; a limit

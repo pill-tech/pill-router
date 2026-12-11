@@ -16,13 +16,17 @@ use pill_router_core::routing::{
     AffinityDecision, LockKind, RoutingHint, RoutingHintKind, SessionKey, SessionKeySource,
 };
 use pill_router_core::{Clock, ManualClock, OAuthCredential, SubscriptionProvider};
-use pill_router_proxy::oauth::{RateLimitApplier, model_scoped_claim, parse_unified_headers};
+use pill_router_proxy::oauth::{
+    RateLimitApplier, UnifiedRateLimit, model_scoped_claim, parse_unified_headers,
+};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const OPUS: &str = "claude-opus-5-5";
 const SONNET: &str = "claude-sonnet-5-5";
+const HAIKU: &str = "claude-haiku-5-5";
+const FABLE: &str = "claude-fable-5-2";
 const TOKEN_A: &str = "at-affinity-acct-a-0001";
 const TOKEN_B: &str = "at-affinity-acct-b-0002";
 
@@ -127,6 +131,14 @@ fn harness(base: &str, clock: Option<ManualClock>) -> Harness {
         target = {{ kind = "subscription_pool", provider = "claude_code" }}
         [[models]]
         model = "{SONNET}"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        [[models]]
+        model = "{HAIKU}"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        [[models]]
+        model = "{FABLE}"
         [[models.tiers]]
         target = {{ kind = "subscription_pool", provider = "claude_code" }}
         "#
@@ -235,7 +247,11 @@ fn model_scoped_claims_are_recognized_and_account_wide_ones_are_not() {
         ("seven_day", None),
         ("five_hour", None),
         ("seven_day_oauth_apps", None),
+        ("seven_day_fable", Some("fable")),
+        ("seven_day_mythos", Some("mythos")),
+        ("7d_fable", Some("fable")),
         ("seven_day_overage_included", None),
+        ("seven_day_scoped", None),
         ("seven_day_mystery", None),
         ("", None),
     ] {
@@ -341,6 +357,498 @@ fn scoped_rejection_marks_only_its_bucket_and_never_locks_the_account() {
     assert_eq!(
         router.locks().get("acct:a", t0).unwrap().kind,
         LockKind::Hard
+    );
+}
+
+fn claude_account(id: &str) -> pill_router_core::AccountConfig {
+    pill_router_core::AccountConfig {
+        id: id.into(),
+        provider: SubscriptionProvider::ClaudeCode,
+        label: String::new(),
+        enabled: true,
+        http_oauth_enabled: true,
+        plan_tier: String::new(),
+        priority: 0,
+        weight: 1,
+    }
+}
+
+/// A Claude account's quota: `seven_day` (and `five_hour` when given) plus a
+/// `scoped_weekly:fable` allowance at `fable_pct`.
+fn claude_quota(
+    id: &str,
+    now: chrono::DateTime<Utc>,
+    five_hour: Option<f64>,
+    seven_day: f64,
+    fable_pct: Option<f64>,
+) -> AccountQuota {
+    let mut q = AccountQuota::new(id, SubscriptionProvider::ClaudeCode, now);
+    if let Some(p) = five_hour {
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            p,
+            Some(now + Duration::hours(3)),
+        ));
+    }
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        seven_day,
+        Some(now + Duration::days(4)),
+    ));
+    if let Some(p) = fable_pct {
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+            p,
+            Some(now + Duration::days(5)),
+        ));
+    }
+    q
+}
+
+/// A router at `t0` whose account `a` has `seven_day` used (and `five_hour`
+/// when given) and a `scoped_weekly:fable` allowance at 40%.
+fn scoped_router(
+    t0: chrono::DateTime<Utc>,
+    five_hour: Option<f64>,
+    seven_day: f64,
+) -> pill_router_core::routing::ModelPoolRouter {
+    let router = pill_router_core::routing::ModelPoolRouter::new(Arc::new(ManualClock::new(t0)));
+    router
+        .quotas()
+        .upsert(claude_quota("a", t0, five_hour, seven_day, Some(40.0)));
+    router
+}
+
+fn rejection(pairs: &[(&'static str, String)]) -> UnifiedRateLimit {
+    let mut h = HeaderMap::new();
+    h.insert(
+        "anthropic-ratelimit-unified-status",
+        "rejected".parse().unwrap(),
+    );
+    for (k, v) in pairs {
+        h.insert(*k, v.parse().unwrap());
+    }
+    parse_unified_headers(&h)
+}
+
+#[test]
+fn unnamed_scoped_rejection_pauses_only_the_requested_family() {
+    let t0 = Utc::now();
+    let reset = t0 + Duration::days(6);
+    for claim in [
+        Some("seven_day_overage_included"),
+        Some("overage_included"),
+        None,
+    ] {
+        let router = scoped_router(t0, None, 66.0);
+        let mut pairs = vec![
+            (
+                "anthropic-ratelimit-unified-reset",
+                reset.timestamp().to_string(),
+            ),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.66".into()),
+        ];
+        if let Some(c) = claim {
+            pairs.push((
+                "anthropic-ratelimit-unified-representative-claim",
+                c.to_string(),
+            ));
+        }
+        let out = RateLimitApplier::new().apply_detailed_for_model(
+            &router,
+            &claude_account("a"),
+            &rejection(&pairs),
+            t0,
+            Some(FABLE),
+        );
+        assert_eq!(out.scoped_rejection.as_deref(), Some("fable"), "{claim:?}");
+        assert!(
+            router.locks().get("acct:a", t0).is_none(),
+            "{claim:?}: the whole account must stay unlocked"
+        );
+        let q = router.quotas().get("a").unwrap();
+        let fable = q
+            .bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "fable"))
+            .unwrap();
+        assert_eq!(fable.used_pct, 100.0);
+        assert_eq!(fable.resets_at.unwrap().timestamp(), reset.timestamp());
+        assert_eq!(
+            q.bucket(&BucketKey::new(BucketKind::SevenDay))
+                .unwrap()
+                .used_pct,
+            66.0
+        );
+        for m in [OPUS, SONNET, HAIKU] {
+            assert!(q.eligibility(m, t0).eligible, "{claim:?}: {m}");
+        }
+        assert!(!q.eligibility(FABLE, t0).eligible);
+    }
+
+    // Without a requested model, a scoped marker names the account's only
+    // scoped weekly bucket.
+    let router = scoped_router(t0, None, 66.0);
+    let out = RateLimitApplier::new().apply_detailed(
+        &router,
+        &claude_account("a"),
+        &rejection(&[(
+            "anthropic-ratelimit-unified-representative-claim",
+            "seven_day_overage_included".into(),
+        )]),
+        t0,
+    );
+    assert_eq!(out.scoped_rejection.as_deref(), Some("fable"));
+    assert!(router.locks().get("acct:a", t0).is_none());
+}
+
+/// What a case names, the account's `five_hour` and `seven_day` use, the
+/// requested model and the rejection.
+type WideCase = (
+    &'static str,
+    Option<f64>,
+    f64,
+    Option<&'static str>,
+    UnifiedRateLimit,
+);
+
+#[test]
+fn account_wide_rejections_still_lock_the_whole_account() {
+    let t0 = Utc::now();
+    let claim = |c: &str| {
+        (
+            "anthropic-ratelimit-unified-representative-claim",
+            c.to_string(),
+        )
+    };
+    let cases: Vec<WideCase> = vec![
+        (
+            "seven_day claim",
+            None,
+            66.0,
+            Some(FABLE),
+            rejection(&[claim("seven_day")]),
+        ),
+        (
+            "five_hour claim",
+            Some(40.0),
+            66.0,
+            Some(FABLE),
+            rejection(&[claim("five_hour")]),
+        ),
+        (
+            "7d claim",
+            None,
+            66.0,
+            Some(FABLE),
+            rejection(&[claim("7d")]),
+        ),
+        (
+            "seven_day_oauth_apps claim",
+            None,
+            66.0,
+            Some(FABLE),
+            rejection(&[claim("seven_day_oauth_apps")]),
+        ),
+        (
+            "7d_oauth_apps claim",
+            None,
+            66.0,
+            Some(FABLE),
+            rejection(&[claim("7d_oauth_apps")]),
+        ),
+        (
+            "seven_day at 100% in the headers",
+            None,
+            66.0,
+            Some(FABLE),
+            rejection(&[("anthropic-ratelimit-unified-7d-utilization", "1.0".into())]),
+        ),
+        (
+            "five_hour at 100% in the headers",
+            None,
+            66.0,
+            Some(FABLE),
+            rejection(&[
+                claim("seven_day_overage_included"),
+                ("anthropic-ratelimit-unified-5h-utilization", "1.0".into()),
+            ]),
+        ),
+        (
+            "seven_day at 100% in the quota graph",
+            None,
+            100.0,
+            Some(FABLE),
+            rejection(&[claim("seven_day_overage_included")]),
+        ),
+        (
+            "five_hour at 100% in the quota graph",
+            Some(100.0),
+            66.0,
+            Some(FABLE),
+            rejection(&[]),
+        ),
+        (
+            "a model without a scoped weekly bucket",
+            None,
+            66.0,
+            Some(OPUS),
+            rejection(&[]),
+        ),
+        (
+            "no model and no scoped marker",
+            None,
+            66.0,
+            None,
+            rejection(&[]),
+        ),
+    ];
+    for (what, five, seven, model, rl) in cases {
+        let router = scoped_router(t0, five, seven);
+        let out = RateLimitApplier::new().apply_detailed_for_model(
+            &router,
+            &claude_account("a"),
+            &rl,
+            t0,
+            model,
+        );
+        assert!(out.scoped_rejection.is_none(), "{what}");
+        assert_eq!(
+            router.locks().get("acct:a", t0).map(|l| l.kind),
+            Some(LockKind::Hard),
+            "{what}"
+        );
+        let q = router.quotas().get("a").unwrap();
+        assert_eq!(
+            q.bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "fable"))
+                .unwrap()
+                .used_pct,
+            40.0,
+            "{what}: the scoped bucket is untouched"
+        );
+    }
+}
+
+#[test]
+fn scoped_marker_for_another_familys_sole_bucket_locks_the_account() {
+    // A sonnet request rejected with a scoped marker on an account whose only
+    // scoped weekly bucket is fable: fable is not what ran out, so its bucket
+    // stays as it was and the whole account is locked (a clean poll heals it).
+    let t0 = Utc::now();
+    let router = scoped_router(t0, None, 66.0);
+    let out = RateLimitApplier::new().apply_detailed_for_model(
+        &router,
+        &claude_account("a"),
+        &rejection(&[
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "seven_day_overage_included".into(),
+            ),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.66".into()),
+        ]),
+        t0,
+        Some(SONNET),
+    );
+    assert!(out.scoped_rejection.is_none());
+    assert_eq!(
+        router.locks().get("acct:a", t0).map(|l| l.kind),
+        Some(LockKind::Hard)
+    );
+    let q = router.quotas().get("a").unwrap();
+    assert_eq!(
+        q.bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "fable"))
+            .unwrap()
+            .used_pct,
+        40.0,
+        "another family's scoped bucket is never exhausted"
+    );
+}
+
+/// Seed `a` with `seven_day` used and a `scoped_weekly:fable` allowance, and
+/// `b` nearly out (`b_seven_day`), so new conversations try `a` first.
+fn seed_scoped(h: &Harness, a_seven_day: f64, b_seven_day: f64) {
+    let now = h.router.now();
+    h.router
+        .quotas()
+        .upsert(claude_quota("a", now, None, a_seven_day, Some(50.0)));
+    h.router
+        .quotas()
+        .upsert(claude_quota("b", now, None, b_seven_day, None));
+}
+
+fn weekly_limit_429() -> Reply {
+    status(
+        429,
+        json!({"type": "error", "error": {"type": "rate_limit_error", "message": "Weekly usage limit reached"}}),
+    )
+}
+
+#[tokio::test]
+async fn plain_429_for_a_scoped_model_pauses_only_that_family() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    seed_scoped(&h, 80.0, 97.0);
+    up.push(TOKEN_A, weekly_limit_429());
+    let (st, body) = ask(&h, FABLE, "s-fable").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    assert_eq!(up.hits()[0], ("a".to_string(), FABLE.to_string()));
+    assert!(
+        h.router.locks().get("acct:a", h.router.now()).is_none(),
+        "a plain scoped 429 must not lock the whole account"
+    );
+    let q = h.router.quotas().get("a").unwrap();
+    assert_eq!(
+        q.bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "fable"))
+            .unwrap()
+            .used_pct,
+        100.0
+    );
+    for (m, s) in [(OPUS, "s-opus"), (SONNET, "s-sonnet"), (HAIKU, "s-haiku")] {
+        let (st, body) = ask(&h, m, s).await;
+        assert_eq!(st, 200, "{m}");
+        assert!(body.contains("from a"), "{m}: {body}");
+    }
+    // A new fable conversation skips `a` without calling it.
+    let before = up.hits().len();
+    let (_, body) = ask(&h, FABLE, "s-fable-2").await;
+    assert!(body.contains("from b"), "{body}");
+    assert_eq!(up.hits()[before..], [("b".to_string(), FABLE.to_string())]);
+}
+
+/// A quota `429` whose unified headers are `allowed`: the claim names only the
+/// binding window, so it says nothing about what ran out.
+fn allowed_quota_429(five_hour: &str, seven_day: &str) -> Reply {
+    let mut r = weekly_limit_429();
+    r.headers = vec![
+        ("anthropic-ratelimit-unified-status", "allowed".into()),
+        (
+            "anthropic-ratelimit-unified-representative-claim",
+            "five_hour".into(),
+        ),
+        (
+            "anthropic-ratelimit-unified-5h-utilization",
+            five_hour.into(),
+        ),
+        (
+            "anthropic-ratelimit-unified-7d-utilization",
+            seven_day.into(),
+        ),
+    ];
+    r
+}
+
+#[tokio::test]
+async fn allowed_header_quota_429_for_a_scoped_model_pauses_only_that_family() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    seed_scoped(&h, 66.0, 97.0);
+    up.push(TOKEN_A, allowed_quota_429("0.10", "0.66"));
+    let (st, body) = ask(&h, FABLE, "s-fable").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    assert_eq!(up.hits()[0], ("a".to_string(), FABLE.to_string()));
+    assert!(
+        h.router.locks().get("acct:a", h.router.now()).is_none(),
+        "an allowed five_hour claim must not lock the whole account"
+    );
+    let q = h.router.quotas().get("a").unwrap();
+    assert_eq!(
+        q.bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "fable"))
+            .unwrap()
+            .used_pct,
+        100.0
+    );
+    for (m, s) in [(OPUS, "s-opus"), (SONNET, "s-sonnet"), (HAIKU, "s-haiku")] {
+        let (st, body) = ask(&h, m, s).await;
+        assert_eq!(st, 200, "{m}");
+        assert!(body.contains("from a"), "{m}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn allowed_header_quota_429_with_a_full_five_hour_window_locks_the_account() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    seed_scoped(&h, 66.0, 97.0);
+    up.push(TOKEN_A, allowed_quota_429("1.0", "0.66"));
+    let (st, body) = ask(&h, FABLE, "s-fable").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    assert_eq!(up.hits()[0], ("a".to_string(), FABLE.to_string()));
+    assert_eq!(
+        h.router
+            .locks()
+            .get("acct:a", h.router.now())
+            .map(|l| l.kind),
+        Some(LockKind::Hard)
+    );
+    let q = h.router.quotas().get("a").unwrap();
+    assert_eq!(
+        q.bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "fable"))
+            .unwrap()
+            .used_pct,
+        50.0
+    );
+}
+
+#[tokio::test]
+async fn unified_overage_included_rejection_keeps_other_models_on_the_account() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    seed_scoped(&h, 66.0, 97.0);
+    up.push(
+        TOKEN_A,
+        unified_rejection("seven_day_overage_included", Utc::now() + Duration::days(3)),
+    );
+    let (st, body) = ask(&h, FABLE, "s-fable").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    assert!(h.router.locks().get("acct:a", h.router.now()).is_none());
+    let (st, body) = ask(&h, OPUS, "s-opus").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from a"), "{body}");
+}
+
+#[tokio::test]
+async fn plain_429_with_a_nearly_full_general_window_locks_the_account() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    seed_scoped(&h, 99.5, 99.8);
+    up.push(TOKEN_A, weekly_limit_429());
+    let (st, body) = ask(&h, FABLE, "s-fable").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    assert_eq!(up.hits()[0], ("a".to_string(), FABLE.to_string()));
+    assert_eq!(
+        h.router
+            .locks()
+            .get("acct:a", h.router.now())
+            .map(|l| l.kind),
+        Some(LockKind::Hard)
+    );
+    let q = h.router.quotas().get("a").unwrap();
+    assert_eq!(
+        q.bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "fable"))
+            .unwrap()
+            .used_pct,
+        50.0
+    );
+}
+
+#[tokio::test]
+async fn plain_429_for_a_model_without_a_scoped_bucket_locks_the_account() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    seed_scoped(&h, 80.0, 97.0);
+    up.push(TOKEN_A, weekly_limit_429());
+    let (st, body) = ask(&h, OPUS, "s-opus").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    assert_eq!(
+        h.router
+            .locks()
+            .get("acct:a", h.router.now())
+            .map(|l| l.kind),
+        Some(LockKind::Hard)
     );
 }
 

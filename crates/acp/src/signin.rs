@@ -41,7 +41,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use crate::error::{AcpError, AcpResult};
 use crate::harness::{MUSE_CREDENTIAL_FILE, account_home};
 use crate::pollers::{
-    PollerRegistry, apply_poll_result, persist_plan_tiers, plan_tier_change, with_current_label,
+    PollerRegistry, apply_poll_result_at, persist_plan_tiers, plan_tier_change, with_current_label,
 };
 use crate::util::create_private_dir;
 
@@ -1159,6 +1159,7 @@ impl SigninManager {
         let mut probe_error = None;
         let mut plan = cred.and_then(|c| c.plan_tier.clone());
         if let Some(poller) = self.pollers.get(&provider) {
+            let poll_started_at = self.pool.now();
             match poller.poll(&account, cred).await {
                 Ok(r) => {
                     // A blank probed plan never overrides the token's.
@@ -1172,7 +1173,13 @@ impl SigninManager {
                     // Written with the label the account has now (a rename
                     // during the probe wins over the snapshot).
                     let live = with_current_label(&self.config, &account);
-                    status = apply_poll_result(&self.pool, &self.db, &live, &r)?;
+                    status = apply_poll_result_at(
+                        &self.pool,
+                        &self.db,
+                        &live,
+                        &r,
+                        Some(poll_started_at),
+                    )?;
                     // E.g. an Antigravity account without a Cloud Code project.
                     probe_error = r.problem.clone();
                 }

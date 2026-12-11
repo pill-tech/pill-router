@@ -14,6 +14,33 @@ use crate::provider::{SubscriptionProvider, antigravity_family};
 pub const VALIDATION_REQUIRED: &str = "VALIDATION_REQUIRED";
 pub const NEEDS_SIGNIN: &str = "NEEDS_SIGNIN";
 pub const DISABLED: &str = "DISABLED";
+/// A quota rejection naming no model scope stays account-wide when one of the
+/// account's general windows (`five_hour`, `seven_day`) is at or above this
+/// share used; below it, a model drawing on a scoped weekly bucket only
+/// exhausts that bucket.
+///
+/// # Threshold ladder (intentional, do not unify)
+///
+/// Three general-window thresholds decide between pausing one model family
+/// and locking the whole account. They step down on purpose:
+///
+/// 1. **100%**: a *rejected* unified-header snapshot is inferred as scoped
+///    only while no general window is full (`RateLimitApplier` in the proxy's
+///    `oauth.rs`, which passes `100.0` to `infer_scoped_weekly_rejection`).
+///    The headers are fresh, so only a full window proves an account-wide
+///    limit.
+/// 2. **99%** (this constant): a quota error *without* rejected headers (a
+///    plain `429` or a harness quota error) is inferred as scoped only below
+///    99%. There is less evidence, so a nearly full account is locked.
+/// 3. **98%**: an active poll clears a stale account-wide hard lock only when
+///    every general window is below 98% (`POLL_CLEAR_MAX_GENERAL_PCT` in the
+///    acp crate's `pollers/poll_loop.rs`).
+///
+/// The gap between rungs 2 and 3 is hysteresis: an account locked with a
+/// general window at 99% or more stays locked until a poll shows it below
+/// 98%, so a lock that the next request would reinstall is never cleared and
+/// the account cannot flap between locked and unlocked.
+pub const SCOPED_FALLBACK_GENERAL_FULL_PCT: f64 = 99.0;
 /// Antigravity's flagship Gemini quota family.
 pub const ANTIGRAVITY_GEMINI_ARGON: &str = "gemini_argon";
 /// Antigravity's general Gemini quota family (the `gemini_argon` fallback).
@@ -489,6 +516,98 @@ impl QuotaGraph {
             }
         }
     }
+
+    /// The scope of a scoped weekly bucket `model` draws on at `account_id`,
+    /// when the account's general windows (`five_hour`, `seven_day`) are each
+    /// below `general_full_pct` as of `now`. A general window at or above it
+    /// (or an account the graph does not know) gives `None`: a quota
+    /// rejection then may be account-wide.
+    pub fn scoped_weekly_for_model(
+        &self,
+        account_id: &str,
+        model: &str,
+        now: DateTime<Utc>,
+        general_full_pct: f64,
+    ) -> Option<String> {
+        let g = self.inner.read();
+        let q = g.get(account_id)?;
+        if !general_windows_below(q, now, general_full_pct) {
+            return None;
+        }
+        q.buckets_for(model)
+            .into_iter()
+            .filter(|k| k.kind == BucketKind::ScopedWeekly)
+            .find_map(|k| k.scope)
+    }
+
+    /// The account's only scoped weekly bucket's scope, when the account's
+    /// general windows are each below `general_full_pct` as of `now` and it
+    /// has exactly one scoped weekly bucket.
+    pub fn sole_scoped_weekly(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+        general_full_pct: f64,
+    ) -> Option<String> {
+        let g = self.inner.read();
+        let q = g.get(account_id)?;
+        if !general_windows_below(q, now, general_full_pct) {
+            return None;
+        }
+        let mut scoped = q
+            .buckets
+            .iter()
+            .filter(|b| b.key.kind == BucketKind::ScopedWeekly)
+            .filter_map(|b| b.key.scope.clone());
+        match (scoped.next(), scoped.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Mark the `scope` scoped weekly bucket of `account_id` exhausted (the
+    /// account is added when the graph does not know it), leaving every other
+    /// bucket alone.
+    ///
+    /// A known future reset is kept unless `named_reset` is later; with
+    /// neither, the scope is retried in an hour. Past timestamps are ignored.
+    pub fn mark_scoped_weekly_exhausted(
+        &self,
+        account_id: &str,
+        provider: SubscriptionProvider,
+        scope: &str,
+        now: DateTime<Utc>,
+        named_reset: Option<DateTime<Utc>>,
+    ) {
+        let mut g = self.inner.write();
+        let q = g
+            .entry(account_id.to_string())
+            .or_insert_with(|| AccountQuota::new(account_id, provider, now));
+        let k = BucketKey::scoped(BucketKind::ScopedWeekly, scope.to_string());
+        let named = named_reset.filter(|r| *r > now);
+        if q.bucket(&k).is_none() {
+            q.buckets.push(QuotaBucket::new(k.clone(), 0.0, None));
+        }
+        let Some(b) = q.bucket_mut(&k) else {
+            return;
+        };
+        b.used_pct = 100.0;
+        let known = b.resets_at.filter(|r| *r > now);
+        b.resets_at = match (known, named) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y).or(Some(now + Duration::hours(1))),
+        };
+        q.updated_at = now;
+    }
+}
+
+/// Whether every general window (`five_hour`, `seven_day`) on `q` is below
+/// `full_pct` as of `now` (a window whose reset has passed counts as fresh).
+fn general_windows_below(q: &AccountQuota, now: DateTime<Utc>, full_pct: f64) -> bool {
+    q.buckets
+        .iter()
+        .filter(|b| matches!(b.key.kind, BucketKind::FiveHour | BucketKind::SevenDay))
+        .all(|b| b.used_at(now) < full_pct)
 }
 
 #[cfg(test)]
@@ -499,6 +618,84 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn scoped_weekly_helpers_respect_general_windows() {
+        let t = now();
+        let g = QuotaGraph::new();
+        let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, t);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            66.0,
+            Some(t + Duration::days(3)),
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+            40.0,
+            Some(t + Duration::days(5)),
+        ));
+        g.upsert(q);
+        let pct = SCOPED_FALLBACK_GENERAL_FULL_PCT;
+        assert_eq!(
+            g.scoped_weekly_for_model("a", "claude-fable-5-2", t, pct)
+                .as_deref(),
+            Some("fable")
+        );
+        assert_eq!(
+            g.scoped_weekly_for_model("a", "claude-opus-5-5", t, pct),
+            None
+        );
+        assert_eq!(
+            g.scoped_weekly_for_model("zz", "claude-fable-5-2", t, pct),
+            None
+        );
+        assert_eq!(g.sole_scoped_weekly("a", t, pct).as_deref(), Some("fable"));
+
+        // An earlier named reset keeps the known later one; the rest is untouched.
+        g.mark_scoped_weekly_exhausted(
+            "a",
+            SubscriptionProvider::ClaudeCode,
+            "fable",
+            t,
+            Some(t + Duration::days(1)),
+        );
+        let q = g.get("a").unwrap();
+        let fable = q
+            .bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "fable"))
+            .unwrap();
+        assert_eq!(fable.used_pct, 100.0);
+        assert_eq!(fable.resets_at, Some(t + Duration::days(5)));
+        assert_eq!(
+            q.bucket(&BucketKey::new(BucketKind::SevenDay))
+                .unwrap()
+                .used_pct,
+            66.0
+        );
+
+        // A general window at the threshold keeps a rejection account-wide;
+        // one whose reset has passed counts as fresh.
+        g.mark_exhausted("a", &BucketKey::new(BucketKind::SevenDay), None);
+        assert_eq!(
+            g.scoped_weekly_for_model("a", "claude-fable-5-2", t, pct),
+            None
+        );
+        assert_eq!(g.sole_scoped_weekly("a", t, pct), None);
+        let later = t + Duration::days(4);
+        assert_eq!(
+            g.scoped_weekly_for_model("a", "claude-fable-5-2", later, pct)
+                .as_deref(),
+            Some("fable")
+        );
+
+        // An unknown account gets the bucket (with the default hour).
+        g.mark_scoped_weekly_exhausted("n", SubscriptionProvider::ClaudeCode, "opus", t, None);
+        let n = g.get("n").unwrap();
+        let opus = n
+            .bucket(&BucketKey::scoped(BucketKind::ScopedWeekly, "opus"))
+            .unwrap();
+        assert_eq!(opus.used_pct, 100.0);
+        assert_eq!(opus.resets_at, Some(t + Duration::hours(1)));
     }
 
     #[test]
