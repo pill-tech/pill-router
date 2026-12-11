@@ -61,6 +61,14 @@ use_keychain = false  # macOS Keychain for the master key (else PILL_ROUTER_MAST
 allow_client_cwd = false
 # scratch_dir = "/var/tmp/pill-router-sessions"
 prompt_timeout_secs = 600
+# Harness sessions open at once per account (0 = unlimited); more wait for a slot.
+max_concurrent_sessions_per_account = 8
+# Stop a harness with no open session after this many seconds (0 = never).
+idle_harness_ttl_secs = 300
+# Replace a harness after it served this many sessions (0 = never).
+max_sessions_per_harness = 64
+# Replace a harness once this many sessions could not be closed (0 = no cap).
+max_unclosed_sessions_per_harness = 4
 
 [affinity]
 short_lock_wait_ms = 8000

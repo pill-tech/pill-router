@@ -57,6 +57,15 @@
 //! result's `configOptions` in place of `mock-config-options`. Every request
 //! method is appended to `mock-methods.log`.
 //!
+//! `session/close` ends a session: its id is appended to `mock-closed-sessions`
+//! and `{}` returned (an unknown id fails with `-32002`). `mock-close-unsupported`
+//! makes it fail with `-32601` (method not found), `mock-close-error` with
+//! `-32603`, and `mock-close-hang` leaves it unanswered; in all three the
+//! session stays open. With `mock-spawn-child`, every `session/new` starts a
+//! real `sleep 60` worker process (its pid appended to `mock-child-pids`), the
+//! way `claude-agent-acp` starts one `claude` process per session; a
+//! successful `session/close` kills and reaps it.
+//!
 //! Subcommands: `login [args]` (records its arguments in `$HOME/mock-login-args`,
 //! prints a verification URL + user code, writes
 //! `$HOME/.muse/credentials.json`, exits 0), `usage [--json]` (prints usage
@@ -83,6 +92,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
@@ -109,6 +119,34 @@ fn config_options() -> Option<Value> {
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_array)
+}
+
+fn flag_file(name: &str) -> bool {
+    home().join(name).exists()
+}
+
+fn append_line(name: &str, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home().join(name))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// A per-session worker process (see `mock-spawn-child`), in the harness's
+/// own process group so stopping the harness ends it too.
+fn spawn_worker() -> Option<Child> {
+    let child = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    append_line("mock-child-pids", &child.id().to_string());
+    Some(child)
 }
 
 fn send(out: &mut impl Write, v: Value) {
@@ -305,6 +343,7 @@ fn main() {
     let mut next_session = 0u32;
     let mut next_req = 1000i64;
     let mut sessions: HashMap<String, (Option<String>, String)> = HashMap::new();
+    let mut workers: HashMap<String, Child> = HashMap::new();
     while let Some(Ok(line)) = lines.next() {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -381,6 +420,11 @@ fn main() {
                     .unwrap_or("")
                     .to_string();
                 sessions.insert(sid.clone(), (model, cwd));
+                if flag_file("mock-spawn-child") {
+                    if let Some(w) = spawn_worker() {
+                        workers.insert(sid.clone(), w);
+                    }
+                }
                 let mut result = json!({"sessionId": sid});
                 if let Some(ids) = std::fs::read_to_string(home().join("mock-modes"))
                     .ok()
@@ -653,6 +697,43 @@ fn main() {
                 );
             }
             "session/cancel" => {}
+            "session/close" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if flag_file("mock-close-hang") {
+                    continue;
+                }
+                if flag_file("mock-close-unsupported") {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found: session/close"}}),
+                    );
+                    continue;
+                }
+                if flag_file("mock-close-error") {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "close failed"}}),
+                    );
+                    continue;
+                }
+                if sessions.remove(&sid).is_none() {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32002, "message": format!("session not found: {sid}")}}),
+                    );
+                    continue;
+                }
+                if let Some(mut w) = workers.remove(&sid) {
+                    let _ = w.kill();
+                    let _ = w.wait();
+                }
+                append_line("mock-closed-sessions", &sid);
+                send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+            }
             _ if !id.is_null() && msg.get("method").is_some() => send(
                 &mut out,
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found"}}),

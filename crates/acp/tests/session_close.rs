@@ -1,0 +1,629 @@
+//! Harness sessions are closed (ACP `session/close`) however a routed session
+//! ends, harness workers are recycled when sessions cannot be closed, and
+//! concurrent sessions per account are bounded.
+//!
+//! The mock harness runs a real `sleep` worker per session (`mock-spawn-child`),
+//! the way `claude-agent-acp` runs one `claude` process per session, so every
+//! test checks that no worker outlives its session.
+#![cfg(unix)]
+
+mod common;
+
+use common::{Env, env};
+use pill_router_acp::protocol::codes;
+use pill_router_acp::{ConnCtx, Message, PromptEvent, RequestId, RpcError};
+use pill_router_core::config::AccountConfig;
+use pill_router_core::{CallerIdentity, SubscriptionProvider};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MODEL: &str = "claude-opus-5-5";
+
+fn home(e: &Env, id: &str) -> PathBuf {
+    e.home(SubscriptionProvider::ClaudeCode, id)
+}
+
+/// Create a marker file in `id`'s home.
+fn flag(e: &Env, id: &str, name: &str) {
+    let h = home(e, id);
+    std::fs::create_dir_all(&h).unwrap();
+    std::fs::write(h.join(name), "1").unwrap();
+}
+
+fn lines(e: &Env, id: &str, name: &str) -> Vec<String> {
+    std::fs::read_to_string(home(e, id).join(name))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn count(e: &Env, id: &str, method: &str) -> usize {
+    lines(e, id, "mock-methods.log")
+        .iter()
+        .filter(|m| *m == method)
+        .count()
+}
+
+fn worker_pids(e: &Env, id: &str) -> Vec<i32> {
+    lines(e, id, "mock-child-pids")
+        .iter()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
+fn account(e: &Env, id: &str) -> AccountConfig {
+    e.config.current().account(id).cloned().unwrap()
+}
+
+fn text(t: &str) -> Vec<Value> {
+    vec![json!({"type": "text", "text": t})]
+}
+
+async fn collect(mut rx: tokio::sync::mpsc::Receiver<PromptEvent>) -> Vec<PromptEvent> {
+    let mut v = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        v.push(ev);
+    }
+    v
+}
+
+fn is_done(events: &[PromptEvent]) -> bool {
+    matches!(events.last(), Some(PromptEvent::Done { .. }))
+}
+
+/// Whether `pid` is a running (not exited, not zombie) process.
+async fn running(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                let state = stat
+                    .rfind(')')
+                    .and_then(|i| stat[i + 1..].split_whitespace().next())
+                    .unwrap_or("");
+                state != "Z" && state != "X"
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = tokio::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .await
+            .unwrap();
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        !s.is_empty() && !s.starts_with('Z')
+    }
+}
+
+async fn assert_gone(pids: &[i32]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut alive = Vec::new();
+        for &p in pids {
+            if running(p).await {
+                alive.push(p);
+            }
+        }
+        if alive.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "still running: {alive:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Poll `cond` until it holds (or fail after 10s with `what`).
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn caller(key: &str) -> ConnCtx {
+    ConnCtx::connection(
+        "ws",
+        CallerIdentity {
+            api_key_id: Some(key.into()),
+            allowed_models: vec![],
+            private: false,
+        },
+    )
+}
+
+/// An interactive ACP client on its own connection.
+struct Conn {
+    e_router: Arc<pill_router_acp::AcpRouter>,
+    ctx: ConnCtx,
+    tx: pill_router_acp::ClientSink,
+    _rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    next: i64,
+}
+
+impl Conn {
+    fn new(e: &Env, key: &str) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            e_router: e.router.clone(),
+            ctx: caller(key),
+            tx,
+            _rx: rx,
+            next: 0,
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.next += 1;
+        let msg = Message::request(RequestId::Num(self.next), method, params);
+        match self
+            .e_router
+            .handle_with(msg, Some(&self.tx), &self.ctx)
+            .await
+        {
+            Some(Message::Response { result, .. }) => result,
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    async fn open(&mut self) -> String {
+        let r = self
+            .call("session/new", json!({"cwd": "/tmp", "mcpServers": []}))
+            .await
+            .expect("session/new");
+        r["sessionId"].as_str().unwrap().to_string()
+    }
+
+    async fn close(&mut self, sid: &str) -> Result<Value, RpcError> {
+        self.call("session/close", json!({"sessionId": sid})).await
+    }
+}
+
+#[tokio::test]
+async fn one_shot_prompts_close_their_session_and_keep_the_harness_warm() {
+    let e = env("strict_priority");
+    flag(&e, "a1", "mock-spawn-child");
+
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", MODEL, text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(is_done(&events), "{events:?}");
+    wait_for("mock-1 closed", || {
+        lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
+    })
+    .await;
+    assert_gone(&worker_pids(&e, "a1")).await;
+    let child = e.harness.current("a1").expect("harness stays warm");
+    wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
+    assert_eq!(child.active_sessions(), 0);
+    assert_eq!(child.unclosed_sessions(), 0);
+
+    // The pooled bridge closes its session too, on the same warm harness.
+    let events = collect(
+        e.router
+            .run_prompt(MODEL, None, text("again"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(is_done(&events), "{events:?}");
+    wait_for("mock-2 closed", || {
+        lines(&e, "a1", "mock-closed-sessions") == ["mock-1", "mock-2"]
+    })
+    .await;
+    let pids = worker_pids(&e, "a1");
+    assert_eq!(pids.len(), 2);
+    assert_gone(&pids).await;
+    assert!(Arc::ptr_eq(&child, &e.harness.current("a1").unwrap()));
+    assert_eq!(count(&e, "a1", "initialize"), 1);
+    assert!(e.router.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn caller_disconnect_and_timeout_cancel_then_close_the_session() {
+    let e = env("strict_priority");
+    flag(&e, "a1", "mock-spawn-child");
+    e.set_mode("a1", "hang");
+
+    // The caller goes away mid-turn.
+    let rx = e
+        .router
+        .run_prompt_on_account("a1", MODEL, text("x"))
+        .await
+        .unwrap();
+    wait_for("prompt sent", || count(&e, "a1", "session/prompt") == 1).await;
+    let child = e.harness.current("a1").unwrap();
+    let started = Instant::now();
+    drop(rx);
+    wait_for("mock-1 closed", || {
+        lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
+    })
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let log = lines(&e, "a1", "mock-methods.log");
+    let cancel = log.iter().position(|m| m == "session/cancel").unwrap();
+    let close = log.iter().position(|m| m == "session/close").unwrap();
+    assert!(cancel < close, "{log:?}");
+    assert_gone(&worker_pids(&e, "a1")).await;
+    wait_for("session dropped", || e.router.sessions().is_empty()).await;
+    // The abandoned prompt no longer counts as in flight.
+    assert!(!child.has_in_flight());
+
+    // A prompt that times out is cancelled and closed the same way.
+    e.config
+        .update(|c| {
+            c.acp.prompt_timeout_secs = 1;
+            Ok(())
+        })
+        .unwrap();
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", MODEL, text("y"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    match events.last().unwrap() {
+        PromptEvent::Error { message, .. } => assert!(message.contains("timed out"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    wait_for("mock-2 closed", || {
+        lines(&e, "a1", "mock-closed-sessions") == ["mock-1", "mock-2"]
+    })
+    .await;
+    assert_gone(&worker_pids(&e, "a1")).await;
+    wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
+    assert!(Arc::ptr_eq(&child, &e.harness.current("a1").unwrap()));
+    assert!(!child.has_in_flight());
+}
+
+#[tokio::test]
+async fn abandoned_sessions_after_a_refused_model_or_failover_are_closed() {
+    // A refused harness model abandons the fresh harness session.
+    let e = env("strict_priority");
+    flag(&e, "a1", "mock-spawn-child");
+    e.config
+        .update(|c| {
+            for m in &mut c.models {
+                for t in &mut m.tiers {
+                    if let pill_router_core::routing::TierTarget::SubscriptionPool {
+                        harness_model,
+                        ..
+                    } = &mut t.target
+                    {
+                        *harness_model = Some("bad-model".into());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let err = e
+        .router
+        .run_prompt_on_account("a1", MODEL, text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, pill_router_acp::AcpError::Unavailable(_)),
+        "{err:?}"
+    );
+    wait_for("refused session closed", || {
+        lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
+    })
+    .await;
+    assert_gone(&worker_pids(&e, "a1")).await;
+    wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
+
+    // A limit before any output moves the session to a2; a1's session is closed.
+    let e = env("strict_priority");
+    flag(&e, "a1", "mock-spawn-child");
+    flag(&e, "a2", "mock-spawn-child");
+    e.set_mode("a1", "quota");
+    let mut c = common::Client::new(e.router.clone());
+    let (sid, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a1");
+    c.prompt(&sid, "work").await.unwrap();
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+    wait_for("a1 session closed", || {
+        lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
+    })
+    .await;
+    assert_gone(&worker_pids(&e, "a1")).await;
+    assert!(lines(&e, "a2", "mock-closed-sessions").is_empty());
+    assert_eq!(worker_pids(&e, "a2").len(), 1);
+    assert!(running(worker_pids(&e, "a2")[0]).await);
+    wait_for("a1 slot released", || e.router.sessions_in_use("a1") == 0).await;
+    assert_eq!(e.router.sessions_in_use("a2"), 1);
+}
+
+#[tokio::test]
+async fn client_session_close_is_advertised_owned_and_closes_the_harness_session() {
+    let e = env("strict_priority");
+    flag(&e, "a1", "mock-spawn-child");
+    let mut owner = Conn::new(&e, "k1");
+    let mut other = Conn::new(&e, "k2");
+
+    let init = owner
+        .call("initialize", json!({"protocolVersion": 1}))
+        .await
+        .unwrap();
+    assert_eq!(
+        init["agentCapabilities"]["sessionCapabilities"]["close"],
+        json!({})
+    );
+
+    let sid = owner.open().await;
+    // Another key cannot see (or close) the session.
+    let err = other.close(&sid).await.unwrap_err();
+    assert_eq!(err.code, codes::SESSION_NOT_FOUND);
+    assert!(e.router.has_session(&sid));
+    let err = owner.call("session/close", json!({})).await.unwrap_err();
+    assert_eq!(err.code, codes::INVALID_PARAMS);
+
+    assert_eq!(owner.close(&sid).await.unwrap(), json!({}));
+    assert!(!e.router.has_session(&sid));
+    wait_for("mock-1 closed", || {
+        lines(&e, "a1", "mock-closed-sessions") == ["mock-1"]
+    })
+    .await;
+    assert_gone(&worker_pids(&e, "a1")).await;
+    let err = owner.close(&sid).await.unwrap_err();
+    assert_eq!(err.code, codes::SESSION_NOT_FOUND);
+    wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
+    assert!(e.harness.is_live("a1"));
+}
+
+#[tokio::test]
+async fn harness_without_session_close_is_asked_once_and_recycled_when_unused() {
+    let e = env("strict_priority");
+    flag(&e, "a1", "mock-spawn-child");
+    flag(&e, "a1", "mock-close-unsupported");
+    let child = e.harness.child(&account(&e, "a1")).await.unwrap();
+    let mut c = Conn::new(&e, "k1");
+    let s1 = c.open().await;
+    let s2 = c.open().await;
+    assert_eq!(child.active_sessions(), 2);
+    let pids = worker_pids(&e, "a1");
+    assert_eq!(pids.len(), 2);
+
+    c.close(&s1).await.unwrap();
+    wait_for("first close refused", || child.unclosed_sessions() == 1).await;
+    assert!(child.close_unsupported());
+    // Still serving s2: kept.
+    assert!(child.is_alive());
+    assert!(running(pids[1]).await);
+
+    c.close(&s2).await.unwrap();
+    wait_for("harness recycled", || !child.is_alive()).await;
+    assert!(child.was_retired());
+    assert_eq!(child.unclosed_sessions(), 2);
+    // `session/close` was not sent again once the harness refused it.
+    assert_eq!(count(&e, "a1", "session/close"), 1);
+    // Stopping the harness ended the workers it could not close.
+    assert_gone(&pids).await;
+    assert!(!e.harness.is_live("a1"));
+    wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
+
+    // The next request starts a fresh harness without errors.
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", MODEL, text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(is_done(&events), "{events:?}");
+    assert_eq!(count(&e, "a1", "initialize"), 2);
+    wait_for("second harness recycled", || !e.harness.is_live("a1")).await;
+    assert_gone(&worker_pids(&e, "a1")).await;
+}
+
+#[tokio::test]
+async fn dirty_harness_drains_at_the_unclosed_cap_and_ends_with_its_last_session() {
+    let e = env("strict_priority");
+    e.config
+        .update(|c| {
+            c.acp.max_unclosed_sessions_per_harness = 2;
+            Ok(())
+        })
+        .unwrap();
+    flag(&e, "a1", "mock-spawn-child");
+    flag(&e, "a1", "mock-close-error");
+    let old = e.harness.child(&account(&e, "a1")).await.unwrap();
+    let mut c = Conn::new(&e, "k1");
+    let s1 = c.open().await;
+    let s2 = c.open().await;
+    let s3 = c.open().await;
+    let old_pids = worker_pids(&e, "a1");
+    assert_eq!(old_pids.len(), 3);
+
+    c.close(&s1).await.unwrap();
+    wait_for("one unclosed", || old.unclosed_sessions() == 1).await;
+    assert!(Arc::ptr_eq(&old, &e.harness.current("a1").unwrap()));
+    c.close(&s2).await.unwrap();
+    wait_for("draining", || old.is_draining()).await;
+    assert_eq!(e.harness.draining_count(), 1);
+    // Evicted, but s3 still runs on it.
+    assert!(old.is_alive());
+    assert!(e.harness.current("a1").is_none());
+
+    // New sessions start a fresh harness while the old one drains.
+    let s4 = c.open().await;
+    let new = e.harness.current("a1").unwrap();
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert_eq!(new.active_sessions(), 1);
+    assert_eq!(count(&e, "a1", "initialize"), 2);
+
+    // The draining harness ends with its last session, workers included.
+    c.close(&s3).await.unwrap();
+    wait_for("old harness stopped", || !old.is_alive()).await;
+    assert_gone(&old_pids).await;
+    assert_eq!(e.harness.draining_count(), 0);
+    assert!(new.is_alive());
+    assert!(e.router.has_session(&s4));
+    let new_pid = *worker_pids(&e, "a1").last().unwrap();
+    assert!(running(new_pid).await);
+
+    // `stop` ends the cached and the draining harnesses alike.
+    let _s5 = c.open().await;
+    e.harness.stop("a1").await;
+    assert!(!new.is_alive());
+    assert_gone(&[new_pid]).await;
+}
+
+#[tokio::test]
+async fn concurrent_sessions_per_account_are_capped_and_queued() {
+    let e = env("strict_priority");
+    e.config
+        .update(|c| {
+            c.acp.max_concurrent_sessions_per_account = 2;
+            Ok(())
+        })
+        .unwrap();
+    flag(&e, "a1", "mock-spawn-child");
+    e.set_mode("a1", "hang");
+    let r = e.router.clone();
+    let rx1 = r
+        .run_prompt_on_account("a1", MODEL, text("1"))
+        .await
+        .unwrap();
+    let rx2 = r
+        .run_prompt_on_account("a1", MODEL, text("2"))
+        .await
+        .unwrap();
+    assert_eq!(e.router.sessions_in_use("a1"), 2);
+
+    // A third waits for a slot without reaching the harness...
+    let queued = {
+        let r = r.clone();
+        tokio::spawn(async move { r.run_prompt_on_account("a1", MODEL, text("3")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!queued.is_finished());
+    assert_eq!(count(&e, "a1", "session/new"), 2);
+    // ...and a waiting caller that gives up takes nothing.
+    queued.abort();
+    let _ = queued.await;
+    assert_eq!(e.router.sessions_in_use("a1"), 2);
+
+    let waiting = {
+        let r = r.clone();
+        tokio::spawn(async move { r.run_prompt_on_account("a1", MODEL, text("4")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+    // The first caller leaves: its slot goes to the waiting one.
+    drop(rx1);
+    let rx4 = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("admitted once a slot freed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(count(&e, "a1", "session/new"), 3);
+    assert_eq!(e.router.sessions_in_use("a1"), 2);
+    assert_eq!(lines(&e, "a1", "mock-closed-sessions"), ["mock-1"]);
+
+    drop(rx4);
+    drop(rx2);
+    wait_for("all slots released", || e.router.sessions_in_use("a1") == 0).await;
+    assert_gone(&worker_pids(&e, "a1")).await;
+}
+
+#[tokio::test]
+async fn idle_harnesses_are_pruned_but_never_with_open_sessions() {
+    let e = env("strict_priority");
+    flag(&e, "a1", "mock-spawn-child");
+    let mut c = Conn::new(&e, "k1");
+    let sid = c.open().await;
+    let a1 = e.harness.current("a1").unwrap();
+
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a2", MODEL, text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(is_done(&events), "{events:?}");
+    wait_for("a2 slot released", || e.router.sessions_in_use("a2") == 0).await;
+
+    // a1 serves an open (idle) multi-turn session: never pruned.
+    assert_eq!(e.harness.prune_idle_harnesses(Duration::ZERO).await, 1);
+    assert!(!e.harness.is_live("a2"));
+    assert!(a1.is_alive());
+    assert!(running(worker_pids(&e, "a1")[0]).await);
+    // A long TTL spares a recently used harness.
+    assert_eq!(
+        e.harness
+            .prune_idle_harnesses(Duration::from_secs(3600))
+            .await,
+        0
+    );
+
+    c.close(&sid).await.unwrap();
+    wait_for("a1 idle", || {
+        a1.active_sessions() == 0 && a1.idle_for().is_some()
+    })
+    .await;
+    assert_eq!(
+        e.harness
+            .prune_idle_harnesses(Duration::from_secs(3600))
+            .await,
+        0
+    );
+    assert!(a1.is_alive());
+    assert_eq!(e.harness.prune_idle_harnesses(Duration::ZERO).await, 1);
+    assert!(!a1.is_alive());
+    assert_gone(&worker_pids(&e, "a1")).await;
+    assert!(e.harness.running().await.is_empty());
+}
+
+#[tokio::test]
+async fn harness_is_replaced_after_its_session_cap() {
+    let e = env("strict_priority");
+    e.config
+        .update(|c| {
+            c.acp.max_sessions_per_harness = 2;
+            Ok(())
+        })
+        .unwrap();
+    flag(&e, "a1", "mock-spawn-child");
+    let mut seen: Vec<Arc<pill_router_acp::AcpChild>> = Vec::new();
+    for i in 0..5 {
+        let events = collect(
+            e.router
+                .run_prompt_on_account("a1", MODEL, text(&format!("turn {i}")))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(is_done(&events), "turn {i}: {events:?}");
+        wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
+        if let Some(c) = e.harness.current("a1") {
+            if !seen.iter().any(|s| Arc::ptr_eq(s, &c)) {
+                seen.push(c);
+            }
+        }
+    }
+    // Sessions 1-2, 3-4 and 5 each ran on their own harness.
+    assert_eq!(count(&e, "a1", "initialize"), 3);
+    assert_eq!(lines(&e, "a1", "mock-closed-sessions").len(), 5);
+    assert_gone(&worker_pids(&e, "a1")).await;
+    wait_for("drained harnesses stopped", || {
+        e.harness.draining_count() == 0
+    })
+    .await;
+    let live: Vec<_> = seen.iter().filter(|c| c.is_alive()).collect();
+    assert_eq!(live.len(), 1, "only the newest harness runs");
+    assert_eq!(live[0].sessions_opened(), 1);
+}
