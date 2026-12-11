@@ -31,8 +31,9 @@ use super::{
 };
 use crate::util::{first, num, parse_time};
 
-/// Windows under `seven_day_*` that are not model allowances.
-const NON_SCOPE_SUFFIXES: &[&str] = &["oauth_apps", "overage_included"];
+/// Windows under `seven_day_*` that are not model allowances (`cowork` caps a
+/// product surface, not a model family).
+const NON_SCOPE_SUFFIXES: &[&str] = &["oauth_apps", "overage_included", "cowork"];
 
 fn window(v: &Value, key: BucketKey) -> Option<QuotaBucket> {
     if !v.is_object() {
@@ -219,7 +220,11 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
     }
     if let Some(Value::Array(items)) = v.get("scoped") {
         for it in items {
-            if let Some(scope) = first(it, &["scope", "model", "family"]).and_then(Value::as_str) {
+            if let Some(scope) = first(it, &["scope", "model", "family"])
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let key = BucketKey::scoped(BucketKind::ScopedWeekly, scope);
                 if r.buckets.iter().any(|b| b.key == key) {
                     continue;
@@ -786,5 +791,53 @@ mod tests {
         });
         let r = parse_anthropic_usage("cc", &v);
         assert_eq!(r.buckets.len(), 1);
+    }
+
+    #[test]
+    fn cowork_window_is_not_a_model_lane() {
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "seven_day_cowork": {"utilization": 70},
+            "seven_day_omelette": {"utilization": 20}
+        });
+        let r = parse_anthropic_usage("cc", &v);
+        let keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(keys, vec!["five_hour", "scoped_weekly:omelette"]);
+    }
+
+    #[test]
+    fn scoped_entries_are_trimmed_and_blank_ones_skipped() {
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "scoped": [
+                {"scope": "  fable ", "utilization": 10},
+                {"scope": "   ", "utilization": 20},
+                {"scope": "", "utilization": 30}
+            ]
+        });
+        let r = parse_anthropic_usage("cc", &v);
+        let keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(keys, vec!["five_hour", "scoped_weekly:fable"]);
+    }
+
+    #[test]
+    fn display_name_limit_resolves_for_its_model_only() {
+        use pill_router_core::quota::resolve_buckets;
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "seven_day": {"utilization": 30},
+            "limits": [{"kind": "weekly_scoped", "percent": 40,
+                        "scope": {"model": {"display_name": "Claude Fable 5.2"}}}]
+        });
+        let r = parse_anthropic_usage("cc", &v);
+        let key = BucketKey::scoped(BucketKind::ScopedWeekly, "claude_fable_5.2");
+        assert!(r.buckets.iter().any(|b| b.key == key), "{:?}", r.buckets);
+        let draws = |model: &str| {
+            resolve_buckets(SubscriptionProvider::ClaudeCode, model, &r.buckets).contains(&key)
+        };
+        assert!(draws("claude-fable-5-2"));
+        assert!(draws("claude-fable-5-2-20261201"));
+        assert!(!draws("claude-fable-5-1"));
+        assert!(!draws("claude-opus-5-5"));
     }
 }

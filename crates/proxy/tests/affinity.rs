@@ -252,6 +252,10 @@ fn model_scoped_claims_are_recognized_and_account_wide_ones_are_not() {
         ("7d_fable", Some("fable")),
         ("seven_day_overage_included", None),
         ("seven_day_scoped", None),
+        ("seven_day_cowork", None),
+        ("7d_cowork", None),
+        ("seven_day_omelette", Some("omelette")),
+        ("SEVEN_DAY_OMELETTE", Some("omelette")),
         ("seven_day_mystery", None),
         ("", None),
     ] {
@@ -261,6 +265,16 @@ fn model_scoped_claims_are_recognized_and_account_wide_ones_are_not() {
     assert_eq!(
         model_scoped_claim("seven_day_fable", &["fable".to_string()]).as_deref(),
         Some("fable")
+    );
+    // A known scope keeps the stored bucket's casing.
+    assert_eq!(
+        model_scoped_claim("seven_day_fable", &["Fable".to_string()]).as_deref(),
+        Some("Fable")
+    );
+    // A product-surface cap never counts, even when a bucket was stored for it.
+    assert_eq!(
+        model_scoped_claim("seven_day_cowork", &["cowork".to_string()]),
+        None
     );
 }
 
@@ -1286,4 +1300,141 @@ async fn claude_code_user_id_keeps_affinity_when_account_uuid_appears() {
             .await
             .contains("from b")
     );
+}
+
+/// Seed `a` with `seven_day` at 66% and one scoped weekly bucket named
+/// `scope` at 50%, and `b` nearly out, so new conversations try `a` first.
+fn seed_scope(h: &Harness, scope: &str) {
+    let now = h.router.now();
+    let mut a = claude_quota("a", now, None, 66.0, None);
+    a.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, scope),
+        50.0,
+        Some(now + Duration::days(5)),
+    ));
+    h.router.quotas().upsert(a);
+    h.router
+        .quotas()
+        .upsert(claude_quota("b", now, None, 97.0, None));
+}
+
+/// The scoped weekly buckets of account `id`, as `(scope, used_pct)`.
+fn scoped_buckets(h: &Harness, id: &str) -> Vec<(String, f64)> {
+    h.router
+        .quotas()
+        .get(id)
+        .unwrap()
+        .buckets
+        .iter()
+        .filter(|b| b.key.kind == BucketKind::ScopedWeekly)
+        .map(|b| (b.key.scope.clone().unwrap_or_default(), b.used_pct))
+        .collect()
+}
+
+/// Error kinds recorded against account `a`.
+fn account_a_error_kinds(h: &Harness) -> Vec<String> {
+    h.db.recent_errors(100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.target.as_deref() == Some("acct:a"))
+        .map(|e| e.kind)
+        .collect()
+}
+
+/// Assert account `a` was neither locked nor struck by a scoped rejection.
+fn assert_scoped_pause_only(h: &Harness, what: &str) {
+    let now = h.router.now();
+    assert!(
+        h.router.locks().get("acct:a", now).is_none(),
+        "{what}: the whole account must stay unlocked"
+    );
+    assert_eq!(h.router.locks().transient_streak("acct:a"), 0, "{what}");
+    assert_eq!(
+        account_a_error_kinds(h),
+        vec!["quotaexhausted".to_string()],
+        "{what}: a scoped quota rejection, never a transient pause"
+    );
+}
+
+#[tokio::test]
+async fn mixed_case_stored_scope_rejection_is_not_a_transient_pause() {
+    for claim in ["seven_day_overage_included", "seven_day_fable"] {
+        let up = Upstream::default();
+        let h = harness(&up.spawn().await, None);
+        seed_scope(&h, "Fable");
+        up.push(
+            TOKEN_A,
+            unified_rejection(claim, Utc::now() + Duration::days(3)),
+        );
+        let (st, body) = ask(&h, FABLE, "s-fable").await;
+        assert_eq!(st, 200, "{claim}");
+        assert!(body.contains("from b"), "{claim}: {body}");
+        assert_eq!(up.hits()[0], ("a".to_string(), FABLE.to_string()));
+        assert_scoped_pause_only(&h, claim);
+        assert_eq!(
+            scoped_buckets(&h, "a"),
+            vec![("Fable".to_string(), 100.0)],
+            "{claim}: the stored bucket is updated in place"
+        );
+        let (st, body) = ask(&h, OPUS, "s-opus").await;
+        assert_eq!(st, 200, "{claim}");
+        assert!(body.contains("from a"), "{claim}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn display_name_scope_rejection_pauses_only_its_model() {
+    let rung_1 = unified_rejection("seven_day_overage_included", Utc::now() + Duration::days(3));
+    for (what, reply) in [("rung 1", rung_1), ("rung 2", weekly_limit_429())] {
+        let up = Upstream::default();
+        let h = harness(&up.spawn().await, None);
+        seed_scope(&h, "claude_fable_5.2");
+        up.push(TOKEN_A, reply);
+        let (st, body) = ask(&h, FABLE, "s-fable").await;
+        assert_eq!(st, 200, "{what}");
+        assert!(body.contains("from b"), "{what}: {body}");
+        assert_eq!(up.hits()[0], ("a".to_string(), FABLE.to_string()));
+        assert_scoped_pause_only(&h, what);
+        assert_eq!(
+            scoped_buckets(&h, "a"),
+            vec![("claude_fable_5.2".to_string(), 100.0)],
+            "{what}"
+        );
+        let now = h.router.now();
+        let q = h.router.quotas().get("a").unwrap();
+        assert!(!q.eligibility(FABLE, now).eligible, "{what}");
+        assert!(q.eligibility("claude-fable-5-1", now).eligible, "{what}");
+        assert!(q.eligibility(OPUS, now).eligible, "{what}");
+        let (st, body) = ask(&h, OPUS, "s-opus").await;
+        assert_eq!(st, 200, "{what}");
+        assert!(body.contains("from a"), "{what}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn codenamed_opus_weekly_rejection_pauses_only_opus() {
+    let up = Upstream::default();
+    let h = harness(&up.spawn().await, None);
+    seed_scope(&h, "fable");
+    up.push(
+        TOKEN_A,
+        unified_rejection("seven_day_omelette", Utc::now() + Duration::days(3)),
+    );
+    let (st, body) = ask(&h, OPUS, "s-opus").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from b"), "{body}");
+    assert_eq!(up.hits()[0], ("a".to_string(), OPUS.to_string()));
+    assert_scoped_pause_only(&h, "seven_day_omelette");
+    assert_eq!(
+        scoped_buckets(&h, "a"),
+        vec![("fable".to_string(), 50.0), ("omelette".to_string(), 100.0)]
+    );
+    // Sonnet keeps `a`; a new Opus conversation skips it without calling it.
+    let (st, body) = ask(&h, SONNET, "s-sonnet").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("from a"), "{body}");
+    let before = up.hits().len();
+    let (_, body) = ask(&h, OPUS, "s-opus-2").await;
+    assert!(body.contains("from b"), "{body}");
+    assert_eq!(up.hits()[before..], [("b".to_string(), OPUS.to_string())]);
 }

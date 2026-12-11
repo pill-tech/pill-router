@@ -9,7 +9,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use pill_router_core::config::{ApiProviderConfig, Pricing};
-use pill_router_core::quota::{DISABLED, SCOPED_FALLBACK_GENERAL_FULL_PCT};
+use pill_router_core::quota::{
+    DISABLED, SCOPED_FALLBACK_GENERAL_FULL_PCT, scoped_weekly_matches_model,
+};
 use pill_router_core::routing::{
     AffinityDecision, LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan,
     SessionGuard, SessionKey, account_key, account_model_key, api_key, api_model_key, session_hash,
@@ -1157,9 +1159,14 @@ impl KeyCredit {
 /// without unified rejection headers, or a harness quota error): when `model`
 /// draws on one of the account's scoped weekly buckets and its general
 /// windows are below [`SCOPED_FALLBACK_GENERAL_FULL_PCT`] (and `rl`, when
-/// given, does not name or fill an account-wide window), only that bucket is
+/// given, reports neither general window at 100%), only that bucket is
 /// marked exhausted and its scope returned. The caller then skips the
 /// account-wide lock. `None` leaves the rejection account-wide.
+///
+/// A rejected unified snapshot never reaches this fallback (the request path
+/// only calls it when `rl` is absent or not a rejection; rejected headers
+/// already decided the lock scope), so `rl` only contributes its window
+/// utilizations.
 fn scoped_quota_fallback(
     state: &ProxyState,
     account_id: &str,
@@ -1178,10 +1185,7 @@ fn scoped_quota_fallback(
         rl,
         SCOPED_FALLBACK_GENERAL_FULL_PCT,
     )?;
-    if !model
-        .to_ascii_lowercase()
-        .contains(&scope.to_ascii_lowercase())
-    {
+    if !scoped_weekly_matches_model(&scope, model) {
         return None;
     }
     mark_scoped_weekly_exhausted(&state.router, account_id, provider, &scope, named_reset);
@@ -3059,7 +3063,7 @@ impl<'a> Engine<'a> {
                     if scoped_rejection.is_some() =>
                 {
                     let scope = scoped_rejection.unwrap_or_default();
-                    if self.plan.model.to_ascii_lowercase().contains(&scope) {
+                    if scoped_weekly_matches_model(&scope, &self.plan.model) {
                         // The scoped bucket now keeps this model off the
                         // account; other models on it are unaffected.
                         self.record_rejection(&target, ErrorKind::QuotaExhausted, status, &text);

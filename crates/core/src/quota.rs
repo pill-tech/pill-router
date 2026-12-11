@@ -342,7 +342,6 @@ pub fn resolve_buckets(
     available: &[QuotaBucket],
 ) -> Vec<BucketKey> {
     let has = |k: &BucketKey| available.iter().any(|b| &b.key == k);
-    let model_l = model.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut push = |k: BucketKey| {
         if has(&k) && !out.contains(&k) {
@@ -374,17 +373,104 @@ pub fn resolve_buckets(
             push(BucketKey::new(BucketKind::SpendCap));
         }
     }
-    // Scoped weekly allowances (e.g. a per-model weekly share) match by substring.
+    // Scoped weekly allowances (e.g. a per-model weekly share) match by token.
     for b in available {
         if b.key.kind == BucketKind::ScopedWeekly {
             if let Some(scope) = &b.key.scope {
-                if model_l.contains(&scope.to_ascii_lowercase()) {
+                if scoped_weekly_matches_model(scope, model) {
                     push(b.key.clone());
                 }
             }
         }
     }
     out
+}
+
+/// Codenames some scoped weekly windows go by, with the model family each
+/// one caps (`seven_day_omelette` is the Opus weekly limit).
+const SCOPED_WEEKLY_CODENAMES: &[(&str, &str)] = &[("omelette", "opus")];
+
+/// Vendor words that name no model family on their own.
+const VENDOR_TOKENS: &[&str] = &["claude", "anthropic"];
+
+/// The model family a codenamed scope caps (`omelette` -> `opus`), matched
+/// case-insensitively against each of the scope's tokens.
+pub fn scoped_weekly_codename_family(scope: &str) -> Option<&'static str> {
+    scope_tokens(scope).iter().find_map(|t| codename_family(t))
+}
+
+fn codename_family(token: &str) -> Option<&'static str> {
+    SCOPED_WEEKLY_CODENAMES
+        .iter()
+        .find(|(code, _)| *code == token)
+        .map(|(_, fam)| *fam)
+}
+
+/// Lowercase ASCII alphanumeric tokens of `s`, split on every other character
+/// and on letter/digit boundaries (`claude_fable_5.2` and `claude-fable-5-2`
+/// both give `claude fable 5 2`; `opus4` gives `opus 4`).
+fn scope_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_digit = false;
+    for c in s.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let digit = c.is_ascii_digit();
+        if !cur.is_empty() && digit != cur_digit {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur_digit = digit;
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Whether `t` is an 8-digit `YYYYMMDD` date stamp.
+fn is_date_token(t: &str) -> bool {
+    if t.len() != 8 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let n = |r: std::ops::Range<usize>| t[r].parse::<u32>().unwrap_or(0);
+    (1900..=2999).contains(&n(0..4)) && (1..=12).contains(&n(4..6)) && (1..=31).contains(&n(6..8))
+}
+
+/// Whether a scoped weekly bucket's `scope` covers `model`.
+///
+/// Both are split into lowercase alphanumeric tokens (see `scope_tokens`), a
+/// codename scope token is read as its family (`omelette` -> `opus`), and
+/// date stamps (`YYYYMMDD`) are dropped from the scope. The scope matches
+/// when every one of its tokens appears in the model's tokens at least as
+/// often: `Fable`, `claude_fable_5.2` and `Claude Fable 5.2` all match
+/// `claude-fable-5-2`, while `claude_5.5_opus` does not match
+/// `claude-opus-5-1` and `fable` does not match `unaffable`. An empty scope,
+/// or one naming only a vendor (`claude`), matches no model.
+pub fn scoped_weekly_matches_model(scope: &str, model: &str) -> bool {
+    let mut want: Vec<String> = scope_tokens(scope)
+        .into_iter()
+        .map(|t| codename_family(&t).map_or(t, str::to_string))
+        .collect();
+    if want.iter().any(|t| !is_date_token(t)) {
+        want.retain(|t| !is_date_token(t));
+    }
+    if want.iter().all(|t| VENDOR_TOKENS.contains(&t.as_str())) {
+        return false;
+    }
+    let mut have = scope_tokens(model);
+    want.iter().all(|t| match have.iter().position(|h| h == t) {
+        Some(i) => {
+            have.swap_remove(i);
+            true
+        }
+        None => false,
+    })
 }
 
 /// Thread-safe in-memory view of every account's quota.
@@ -567,7 +653,8 @@ impl QuotaGraph {
 
     /// Mark the `scope` scoped weekly bucket of `account_id` exhausted (the
     /// account is added when the graph does not know it), leaving every other
-    /// bucket alone.
+    /// bucket alone. The scope is matched case-insensitively, so `fable`
+    /// updates an existing `Fable` bucket instead of adding a second one.
     ///
     /// A known future reset is kept unless `named_reset` is later; with
     /// neither, the scope is retried in an hour. Past timestamps are ignored.
@@ -583,14 +670,21 @@ impl QuotaGraph {
         let q = g
             .entry(account_id.to_string())
             .or_insert_with(|| AccountQuota::new(account_id, provider, now));
-        let k = BucketKey::scoped(BucketKind::ScopedWeekly, scope.to_string());
         let named = named_reset.filter(|r| *r > now);
-        if q.bucket(&k).is_none() {
-            q.buckets.push(QuotaBucket::new(k.clone(), 0.0, None));
-        }
-        let Some(b) = q.bucket_mut(&k) else {
-            return;
-        };
+        // An existing bucket for the scope in any casing is updated in place.
+        let existing = q.buckets.iter().position(|b| {
+            b.key.kind == BucketKind::ScopedWeekly
+                && b.key
+                    .scope
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(scope))
+        });
+        let i = existing.unwrap_or_else(|| {
+            let k = BucketKey::scoped(BucketKind::ScopedWeekly, scope.to_string());
+            q.buckets.push(QuotaBucket::new(k, 0.0, None));
+            q.buckets.len() - 1
+        });
+        let b = &mut q.buckets[i];
         b.used_pct = 100.0;
         let known = b.resets_at.filter(|r| *r > now);
         b.resets_at = match (known, named) {
@@ -696,6 +790,132 @@ mod tests {
             .unwrap();
         assert_eq!(opus.used_pct, 100.0);
         assert_eq!(opus.resets_at, Some(t + Duration::hours(1)));
+    }
+
+    #[test]
+    fn scoped_weekly_scope_matching() {
+        let fable = "claude-fable-5-2";
+        let opus = "claude-opus-5-5";
+        for (scope, model, want) in [
+            // Mixed case.
+            ("fable", fable, true),
+            ("Fable", fable, true),
+            ("FABLE", "anthropic/claude-fable-5-2", true),
+            ("fable", "claude-fable-5-2-20261201", true),
+            ("fable", opus, false),
+            ("fable", "unaffable", false),
+            // Display names from `limits[]`.
+            ("claude_fable_5.2", fable, true),
+            ("claude_fable_5.2", "claude-fable-5-2-20261201", true),
+            ("Fable 5.2", fable, true),
+            ("Claude Fable 5.2", fable, true),
+            ("claude_fable_5.2", "claude-fable-5-1", false),
+            ("claude_fable_5.2", "claude-opus-5-2", false),
+            ("claude_5.5_opus", opus, true),
+            ("Claude Opus 5.5", opus, true),
+            ("claude_5.5_opus", "claude-opus-5-1", false),
+            ("claude_opus_5.5", "claude-opus-5-1", false),
+            ("opus4", "claude-opus-4", true),
+            // Dated scopes.
+            ("claude-fable-5-2-20261201", fable, true),
+            ("claude-fable-5-2-20261201", "claude-fable-5-1", false),
+            // Codenames.
+            ("omelette", opus, true),
+            ("Omelette", opus, true),
+            ("omelette", "claude-sonnet-5-5", false),
+            ("omelette", fable, false),
+            ("omelette", "claude-haiku-5-5", false),
+            // Extra scope words and versions must all be present.
+            ("fable_preview", fable, false),
+            ("5.2", "claude-fable-5-20", false),
+            // Degenerate scopes.
+            ("", fable, false),
+            ("   ", fable, false),
+            ("---", fable, false),
+            ("claude", fable, false),
+            ("Anthropic", fable, false),
+            ("claude anthropic", "anthropic/claude-fable-5-2", false),
+            ("fable", "", false),
+            ("fable", "---", false),
+        ] {
+            assert_eq!(
+                scoped_weekly_matches_model(scope, model),
+                want,
+                "{scope:?} vs {model:?}"
+            );
+        }
+        assert_eq!(scoped_weekly_codename_family("Omelette"), Some("opus"));
+        assert_eq!(scoped_weekly_codename_family("fable"), None);
+    }
+
+    #[test]
+    fn resolver_matches_display_name_mixed_case_and_codename_scopes() {
+        let t = now();
+        let g = QuotaGraph::new();
+        let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, t);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            40.0,
+            Some(t + Duration::days(3)),
+        ));
+        for scope in ["claude_fable_5.2", "Sonnet", "omelette"] {
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(BucketKind::ScopedWeekly, scope),
+                10.0,
+                Some(t + Duration::days(5)),
+            ));
+        }
+        let scoped = |model: &str| -> Vec<String> {
+            resolve_buckets(SubscriptionProvider::ClaudeCode, model, &q.buckets)
+                .into_iter()
+                .filter(|k| k.kind == BucketKind::ScopedWeekly)
+                .filter_map(|k| k.scope)
+                .collect()
+        };
+        assert_eq!(scoped("claude-fable-5-2"), vec!["claude_fable_5.2"]);
+        assert!(scoped("claude-fable-5-1").is_empty());
+        assert_eq!(scoped("claude-sonnet-5-5"), vec!["Sonnet"]);
+        assert_eq!(scoped("claude-opus-5-5"), vec!["omelette"]);
+        assert!(scoped("claude-haiku-5-5").is_empty());
+        g.upsert(q);
+        let pct = SCOPED_FALLBACK_GENERAL_FULL_PCT;
+        for (model, scope) in [
+            ("claude-fable-5-2", "claude_fable_5.2"),
+            ("claude-sonnet-5-5", "Sonnet"),
+            ("claude-opus-5-5", "omelette"),
+        ] {
+            assert_eq!(
+                g.scoped_weekly_for_model("a", model, t, pct).as_deref(),
+                Some(scope),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_weekly_exhaustion_updates_any_casing_in_place() {
+        let t = now();
+        let g = QuotaGraph::new();
+        let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, t);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::ScopedWeekly, "Fable"),
+            30.0,
+            Some(t + Duration::days(5)),
+        ));
+        g.upsert(q);
+        g.mark_scoped_weekly_exhausted("a", SubscriptionProvider::ClaudeCode, "fable", t, None);
+        let q = g.get("a").unwrap();
+        let scoped: Vec<&QuotaBucket> = q
+            .buckets
+            .iter()
+            .filter(|b| b.key.kind == BucketKind::ScopedWeekly)
+            .collect();
+        assert_eq!(scoped.len(), 1, "no duplicate bucket: {scoped:?}");
+        assert_eq!(scoped[0].key.scope.as_deref(), Some("Fable"));
+        assert_eq!(scoped[0].used_pct, 100.0);
+        assert_eq!(scoped[0].resets_at, Some(t + Duration::days(5)));
+        assert!(!q.eligibility("claude-fable-5-2", t).eligible);
+        assert!(q.eligibility("claude-opus-5-5", t).eligible);
     }
 
     #[test]

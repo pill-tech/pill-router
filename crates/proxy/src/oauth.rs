@@ -5,7 +5,9 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use http::HeaderMap;
 use parking_lot::Mutex;
 use pill_router_core::config::PollerConfig;
-use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::quota::{
+    AccountQuota, BucketKey, BucketKind, QuotaBucket, scoped_weekly_codename_family,
+};
 use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
 use pill_router_core::{
     AccountConfig, ApiDialect, CoreError, OAuthCredential, SubscriptionProvider,
@@ -333,8 +335,9 @@ pub fn parse_codex_headers(h: &HeaderMap, now: DateTime<Utc>) -> UnifiedRateLimi
 /// Model families a weekly `representative_claim` can be scoped to (the
 /// Claude families of the Anthropic dialect).
 const MODEL_SCOPES: &[&str] = &["opus", "sonnet", "haiku", "fable", "mythos"];
-/// `seven_day_*` suffixes that are not model scopes.
-const NON_MODEL_CLAIM_SUFFIXES: &[&str] = &["oauth_apps", "overage_included", "scoped"];
+/// `seven_day_*` suffixes that are not model scopes (`cowork` caps a product
+/// surface, not a model family).
+const NON_MODEL_CLAIM_SUFFIXES: &[&str] = &["oauth_apps", "overage_included", "scoped", "cowork"];
 /// Claims that name a window shared by every model on the account.
 const ACCOUNT_WIDE_CLAIMS: &[&str] = &[
     "five_hour",
@@ -354,9 +357,12 @@ const SCOPED_MARKER_CLAIMS: &[&str] = &[
 ];
 
 /// The quota scope a rejected `representative_claim` names, when it is
-/// model-scoped (`seven_day_sonnet` -> `sonnet`). `known_scopes` are the
-/// account's existing scoped weekly buckets. Account-wide claims
-/// (`five_hour`, `seven_day`) and unrecognized ones return `None`.
+/// model-scoped (`seven_day_sonnet` -> `sonnet`, codenamed
+/// `seven_day_omelette` -> `omelette`). `known_scopes` are the account's
+/// existing scoped weekly buckets; a claim naming one of them in any casing
+/// returns that bucket's own scope, so the bucket is updated in place.
+/// Account-wide claims (`five_hour`, `seven_day`), product-surface caps
+/// (`seven_day_cowork`) and unrecognized claims return `None`.
 pub fn model_scoped_claim(claim: &str, known_scopes: &[String]) -> Option<String> {
     let c = claim.trim().to_ascii_lowercase();
     let scope = c
@@ -365,8 +371,11 @@ pub fn model_scoped_claim(claim: &str, known_scopes: &[String]) -> Option<String
     if scope.is_empty() || NON_MODEL_CLAIM_SUFFIXES.contains(&scope) {
         return None;
     }
-    let known = known_scopes.iter().any(|k| k.eq_ignore_ascii_case(scope))
-        || MODEL_SCOPES.iter().any(|m| scope.contains(m));
+    if let Some(k) = known_scopes.iter().find(|k| k.eq_ignore_ascii_case(scope)) {
+        return Some(k.clone());
+    }
+    let known = MODEL_SCOPES.iter().any(|m| scope.contains(m))
+        || scoped_weekly_codename_family(scope).is_some();
     known.then(|| scope.to_string())
 }
 
