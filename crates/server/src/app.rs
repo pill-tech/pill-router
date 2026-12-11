@@ -485,6 +485,18 @@ pub async fn serve(
                 acp.prune_idle(Duration::from_secs(
                     config.current().affinity.session_ttl_secs.max(60),
                 ));
+                // Harness processes with no open session past their idle TTL
+                // are stopped (a fresh one starts with the next session).
+                let idle_ttl = config.current().acp.idle_harness_ttl_secs;
+                if idle_ttl > 0 {
+                    let stopped = acp
+                        .harness()
+                        .prune_idle_harnesses(Duration::from_secs(idle_ttl))
+                        .await;
+                    if stopped > 0 {
+                        tracing::info!(stopped, "stopped idle harness processes");
+                    }
+                }
             }
         });
     }

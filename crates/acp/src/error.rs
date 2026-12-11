@@ -33,6 +33,11 @@ pub enum AcpError {
     /// failure, rejected model). Never a reason to lock an account for hours.
     #[error("harness unavailable: {0}")]
     Unavailable(String),
+    /// Every usable account for the model is at its concurrent session limit
+    /// (`acp.max_concurrent_sessions_per_account`). Not the account's fault:
+    /// callers move on without locking it.
+    #[error("every account for `{0}` is at its concurrent session limit")]
+    AtCapacity(String),
     #[error("{0}")]
     Rpc(RpcError),
     #[error("configuration error: {0}")]
@@ -57,7 +62,9 @@ impl AcpError {
             AcpError::Quota {
                 kind, resets_at, ..
             } => quota_rpc(self.to_string(), *kind, *resets_at),
-            AcpError::Unavailable(_) => RpcError::new(codes::NO_CAPACITY, self.to_string()),
+            AcpError::Unavailable(_) | AcpError::AtCapacity(_) => {
+                RpcError::new(codes::NO_CAPACITY, self.to_string())
+            }
             AcpError::Rpc(e) => e.clone(),
             AcpError::NeedsSignin { .. } => RpcError::internal(self.to_string()),
             _ => RpcError::internal(self.to_string()),

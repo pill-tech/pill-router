@@ -113,6 +113,25 @@ pub struct AcpConfig {
     pub scratch_dir: Option<PathBuf>,
     /// Max seconds one headless HTTP `/v1/*` -> ACP prompt may run.
     pub prompt_timeout_secs: u64,
+    /// Max harness sessions open at once on one account (each can hold a
+    /// harness worker process, e.g. one `claude` per Claude Code session).
+    /// A full account is skipped for the next candidate; a session with no
+    /// other candidate waits for a slot (pinned `/v1` requests never wait:
+    /// the proxy moves to its next account). `0` = unlimited.
+    pub max_concurrent_sessions_per_account: usize,
+    /// Stop a harness that has had no open session for this long; the next
+    /// session starts a fresh one. `0` = never.
+    pub idle_harness_ttl_secs: u64,
+    /// Replace a harness after it has served this many sessions (it finishes
+    /// the ones still open first). `0` = never.
+    pub max_sessions_per_harness: u64,
+    /// Replace a harness once this many of its sessions could not be closed
+    /// (a harness without `session/close`, failed closes): it drains and
+    /// stops once unused. Below the cap a harness without `session/close`
+    /// stays warm (the idle TTL still stops it). A harness whose close failed
+    /// or whose `session/new` went unanswered is stopped as soon as it is
+    /// unused, whatever the cap. `0` = no cap.
+    pub max_unclosed_sessions_per_harness: u64,
 }
 
 impl Default for AcpConfig {
@@ -121,6 +140,10 @@ impl Default for AcpConfig {
             allow_client_cwd: false,
             scratch_dir: None,
             prompt_timeout_secs: 600,
+            max_concurrent_sessions_per_account: 16,
+            idle_harness_ttl_secs: 300,
+            max_sessions_per_harness: 64,
+            max_unclosed_sessions_per_harness: 4,
         }
     }
 }

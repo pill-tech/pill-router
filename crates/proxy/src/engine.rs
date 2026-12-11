@@ -3212,6 +3212,8 @@ impl<'a> Engine<'a> {
                 Outcome::Next(e.to_string())
             }
             ExecError::Unsupported(m) => return Err(m.clone()),
+            // Busy, not failing: no lock, no failure count, no retry blip.
+            ExecError::Busy(m) => Outcome::Next(m.clone()),
             ExecError::Client(m) => Outcome::Client(error_response(
                 self.client(),
                 StatusCode::BAD_REQUEST,

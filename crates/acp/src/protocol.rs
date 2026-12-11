@@ -18,6 +18,7 @@ pub mod methods {
     pub const SESSION_NEW: &str = "session/new";
     pub const SESSION_PROMPT: &str = "session/prompt";
     pub const SESSION_CANCEL: &str = "session/cancel";
+    pub const SESSION_CLOSE: &str = "session/close";
     pub const SESSION_SET_MODEL: &str = "session/set_model";
     pub const SESSION_SET_MODE: &str = "session/set_mode";
     pub const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";

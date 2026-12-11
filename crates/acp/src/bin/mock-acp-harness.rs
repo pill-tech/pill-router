@@ -10,7 +10,8 @@
 //! - `quota_after_output`: streams `partial`, then fails with a usage-limit error.
 //! - `slow`: like `ok`, with a delay before each chunk.
 //! - `permission`: asks the client `session/request_permission` and echoes the outcome.
-//! - `hang`: never answers `session/prompt` (timeout tests).
+//! - `hang`: answers `session/prompt` only when the turn is cancelled
+//!   (`session/cancel`), with `stopReason: cancelled` (timeout tests).
 //! - `quota_error_update`: reports a limit as a `sessionUpdate: "error"` frame
 //!   before any output, then ends the turn.
 //! - `antigravity_quota_banner`: reports the limit the way Antigravity's ACP
@@ -57,6 +58,19 @@
 //! result's `configOptions` in place of `mock-config-options`. Every request
 //! method is appended to `mock-methods.log`.
 //!
+//! `initialize` advertises `agentCapabilities.sessionCapabilities.close`
+//! unless `mock-close-unsupported` exists (a harness without it, which also
+//! answers it with `-32601`). `session/close` ends a session: its id is
+//! appended to `mock-closed-sessions` and `{}` returned (an unknown id fails
+//! with `-32002`). `mock-close-method-not-found` makes it fail with `-32601`
+//! although advertised, `mock-close-error` with `-32603`, and
+//! `mock-close-hang` leaves it unanswered; in all of these the session stays
+//! open. `mock-new-hang` leaves `session/new` unanswered (after starting its
+//! worker, see below). With `mock-spawn-child`, every `session/new` starts a
+//! real `sleep 60` worker process (its pid appended to `mock-child-pids`), the
+//! way `claude-agent-acp` starts one `claude` process per session; a
+//! successful `session/close` kills and reaps it.
+//!
 //! Subcommands: `login [args]` (records its arguments in `$HOME/mock-login-args`,
 //! prints a verification URL + user code, writes
 //! `$HOME/.muse/credentials.json`, exits 0), `usage [--json]` (prints usage
@@ -83,6 +97,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
@@ -109,6 +124,34 @@ fn config_options() -> Option<Value> {
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_array)
+}
+
+fn flag_file(name: &str) -> bool {
+    home().join(name).exists()
+}
+
+fn append_line(name: &str, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home().join(name))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// A per-session worker process (see `mock-spawn-child`), in the harness's
+/// own process group so stopping the harness ends it too.
+fn spawn_worker() -> Option<Child> {
+    let child = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    append_line("mock-child-pids", &child.id().to_string());
+    Some(child)
 }
 
 fn send(out: &mut impl Write, v: Value) {
@@ -305,6 +348,9 @@ fn main() {
     let mut next_session = 0u32;
     let mut next_req = 1000i64;
     let mut sessions: HashMap<String, (Option<String>, String)> = HashMap::new();
+    let mut workers: HashMap<String, Child> = HashMap::new();
+    // `hang` mode: the unanswered prompt of each session.
+    let mut hung: HashMap<String, Value> = HashMap::new();
     while let Some(Ok(line)) = lines.next() {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -328,9 +374,14 @@ fn main() {
                     .ok()
                     .and_then(|t| serde_json::from_str(&t).ok())
                     .unwrap_or_else(|| json!([]));
+                let caps = if flag_file("mock-close-unsupported") {
+                    json!({})
+                } else {
+                    json!({"sessionCapabilities": {"close": {}}})
+                };
                 send(
                     &mut out,
-                    json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": auth}}),
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": auth}}),
                 )
             }
             "authenticate" => {
@@ -381,6 +432,14 @@ fn main() {
                     .unwrap_or("")
                     .to_string();
                 sessions.insert(sid.clone(), (model, cwd));
+                if flag_file("mock-spawn-child") {
+                    if let Some(w) = spawn_worker() {
+                        workers.insert(sid.clone(), w);
+                    }
+                }
+                if flag_file("mock-new-hang") {
+                    continue;
+                }
                 let mut result = json!({"sessionId": sid});
                 if let Some(ids) = std::fs::read_to_string(home().join("mock-modes"))
                     .ok()
@@ -422,7 +481,9 @@ fn main() {
                     mode = "permission_marker".into();
                 }
                 match mode.as_str() {
-                    "hang" => {}
+                    "hang" => {
+                        hung.insert(sid.clone(), id.clone());
+                    }
                     "quota_error_update" => {
                         send(
                             &mut out,
@@ -652,7 +713,55 @@ fn main() {
                     json!({"jsonrpc": "2.0", "id": id, "result": {"configOptions": opts}}),
                 );
             }
-            "session/cancel" => {}
+            "session/cancel" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(pid) = hung.remove(sid) {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "cancelled"}}),
+                    );
+                }
+            }
+            "session/close" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if flag_file("mock-close-hang") {
+                    continue;
+                }
+                if flag_file("mock-close-unsupported") || flag_file("mock-close-method-not-found") {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found: session/close"}}),
+                    );
+                    continue;
+                }
+                if flag_file("mock-close-error") {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "close failed"}}),
+                    );
+                    continue;
+                }
+                if sessions.remove(&sid).is_none() {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32002, "message": format!("session not found: {sid}")}}),
+                    );
+                    continue;
+                }
+                if let Some(mut w) = workers.remove(&sid) {
+                    let _ = w.kill();
+                    let _ = w.wait();
+                }
+                append_line("mock-closed-sessions", &sid);
+                send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+            }
             _ if !id.is_null() && msg.get("method").is_some() => send(
                 &mut out,
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found"}}),
