@@ -31,8 +31,8 @@ pub use poll_loop::{
 pub(crate) use poll_loop::{persist_plan_tiers, plan_tier_change, with_current_label};
 pub use redeem::{
     ANTHROPIC_PROFILE_PATH, AnthropicRedeemer, OPENAI_REDEEM_PATH, OpenAiRedeemer,
-    REDEEM_UNAVAILABLE_COOLDOWN, anthropic_redeem_path, map_anthropic_result, map_openai_code,
-    openai_redeem_request_id,
+    REDEEM_UNAVAILABLE_COOLDOWN, anthropic_redeem_path, anthropic_redeem_request_id,
+    map_anthropic_result, map_openai_code, openai_redeem_request_id,
 };
 
 use async_trait::async_trait;

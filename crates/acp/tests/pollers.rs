@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use common::{base_config, env_with, mock_bin, serve};
 use parking_lot::Mutex;
-use pill_router_acp::pollers::OPENAI_REDEEM_PATH;
+use pill_router_acp::pollers::{OPENAI_REDEEM_PATH, anthropic_redeem_request_id};
 use pill_router_acp::{
     AnthropicPoller, AntigravityPoller, MusePoller, OpenAiPoller, OpenAiRedeemer, PollerLoop,
     PostPollHook, QuotaPoller,
@@ -115,6 +115,14 @@ fn record(s: &Seen, h: &HeaderMap, body: &Value) -> String {
         .to_string()
 }
 
+/// Anthropic's `request_id` pattern: non-empty, only `[A-Za-z0-9_-]`.
+fn wire_safe(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 async fn anthropic_redeem(
     State(s): State<Arc<Seen>>,
     axum::extract::Path(org): axum::extract::Path<String>,
@@ -123,6 +131,17 @@ async fn anthropic_redeem(
 ) -> (StatusCode, Json<Value>) {
     assert_eq!(org, "org-uuid-1");
     let id = record(&s, &h, &body);
+    // Anthropic's live validation: `request_id` must match `^[A-Za-z0-9_-]+$`.
+    let request_id = body.get("request_id").and_then(Value::as_str).unwrap_or("");
+    if !wire_safe(request_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error": {"message": "request_id: String should match pattern '^[A-Za-z0-9_-]+$'"}}),
+            ),
+        );
+    }
+    assert_eq!(header(&h, "idempotency-key"), request_id);
     if header(&h, "authorization") == "Bearer stale" {
         return (StatusCode::UNAUTHORIZED, Json(json!({})));
     }
@@ -512,12 +531,15 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
     let a1 = account("a1", SubscriptionProvider::ClaudeCode);
     let g = |raw: &str| grant("a1", raw, SubscriptionProvider::ClaudeCode);
 
+    // Internal ids hold a `:`; the wire id is derived and regex-safe.
+    let wire = anthropic_redeem_request_id("org-uuid-1", "ce_9", "rdm_a1:ce_9_1");
+    assert!(wire_safe(&wire) && !wire.contains(':'), "{wire}");
     let o = ar.redeem(&a1, &g("ce_9"), "rdm_a1:ce_9_1").await;
     assert!(matches!(o, RedeemOutcome::Redeemed { .. }), "{o:?}");
     let body = seen.bodies.lock()[0].clone();
     assert_eq!(
         body,
-        json!({"program": "cedar_ember", "grant_id": "ce_9", "request_id": "rdm_a1:ce_9_1"})
+        json!({"program": "cedar_ember", "grant_id": "ce_9", "request_id": wire})
     );
     // The org uuid is cached after the first profile lookup.
     assert_eq!(
@@ -526,11 +548,24 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
             .as_deref(),
         Some("org-uuid-1")
     );
-    ar.redeem(&a1, &g("ce_9"), "rdm_a1:ce_9_1").await;
+    let o = ar.redeem(&a1, &g("ce_9"), "rdm_a1:ce_9_1").await;
+    assert!(matches!(o, RedeemOutcome::Redeemed { .. }), "{o:?}");
     assert_eq!(seen.profile_gets.load(Ordering::SeqCst), 1);
+    {
+        // Both calls sent the same wire id, in the body and the header.
+        let bodies = seen.bodies.lock();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.iter().all(|b| b["request_id"] == wire.as_str()));
+    }
     {
         let ua = pill_router_acp::pollers::ANTHROPIC_CLI_USER_AGENT;
         let h = seen.headers.lock();
+        let keys: Vec<&String> = h
+            .iter()
+            .filter(|(k, _)| k == "idempotency-key")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(keys, vec![&wire, &wire]);
         assert!(h.iter().any(|(k, v)| k == "profile-user-agent" && v == ua));
         let redeem_uas: Vec<&String> = h
             .iter()
@@ -734,11 +769,14 @@ async fn redeemer_refreshes_once_after_401_and_retries_same_request_id() {
         .redeem(
             &account("a1", SubscriptionProvider::ClaudeCode),
             &grant("a1", "ce_9", SubscriptionProvider::ClaudeCode),
-            "rdm_x",
+            "rdm_a1:ce_9_1",
         )
         .await;
     assert!(matches!(o, RedeemOutcome::Redeemed { .. }), "{o:?}");
     assert_eq!(seen.token_posts.load(Ordering::SeqCst), 1);
+    // Pre- and post-refresh attempts send the same derived wire id.
+    let wire = anthropic_redeem_request_id("org-uuid-1", "ce_9", "rdm_a1:ce_9_1");
+    assert!(wire_safe(&wire), "{wire}");
     let keys: Vec<String> = seen
         .headers
         .lock()
@@ -746,7 +784,14 @@ async fn redeemer_refreshes_once_after_401_and_retries_same_request_id() {
         .filter(|(k, _)| k == "idempotency-key")
         .map(|(_, v)| v.clone())
         .collect();
-    assert_eq!(keys, vec!["rdm_x", "rdm_x"]);
+    assert_eq!(keys, vec![wire.clone(), wire.clone()]);
+    let ids: Vec<Value> = seen
+        .bodies
+        .lock()
+        .iter()
+        .map(|b| b["request_id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!(wire), json!(wire)]);
 }
 
 struct CountHook(AtomicUsize);

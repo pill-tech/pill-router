@@ -1,7 +1,12 @@
 //! Banked-reset grant redeemers.
 //!
 //! **Anthropic (Claude Code).** `POST {base}/api/organizations/{org_uuid}/reset_rate_limits`
-//! with `{"program": "cedar_ember", "grant_id": <raw id>, "request_id": <request id>}`.
+//! with `{"program": "cedar_ember", "grant_id": <raw id>, "request_id": <wire id>}`
+//! and the same wire id as `idempotency-key`. Anthropic only accepts a
+//! `request_id` matching `^[A-Za-z0-9_-]+$`, so the wire id is
+//! `rdm_<uuid v5>`, derived deterministically from (organization, grant,
+//! pill-router request id): internal ids (which hold `:`) never reach the
+//! wire, and a retry with the same request id sends the same wire id.
 //! The organization uuid comes from `GET /api/oauth/profile` and is cached in
 //! account meta. HTTP 200 `result`: `reset` / `already_used` -> redeemed;
 //! `not_limited` / `ineligible` / `cooldown` -> rejected; `unavailable` (or
@@ -84,6 +89,18 @@ pub fn openai_redeem_request_id(workspace: &str, raw_grant: &str, request_id: &s
         &uuid::Uuid::NAMESPACE_URL,
         format!("pill-router:openai-redeem:{workspace}:{raw_grant}:{request_id}").as_bytes(),
     )
+}
+
+/// Anthropic wire `request_id` (also the `idempotency-key`): `rdm_` plus a
+/// UUIDv5 over (organization uuid, provider grant id, pill-router request id),
+/// NUL-separated so no delimiter shift collides. Always 40 ASCII bytes in
+/// `[A-Za-z0-9_-]`, as Anthropic requires, and carries no account id.
+pub fn anthropic_redeem_request_id(org_uuid: &str, raw_grant: &str, request_id: &str) -> String {
+    let id = uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("pill-router:anthropic-redeem:{org_uuid}\0{raw_grant}\0{request_id}").as_bytes(),
+    );
+    format!("rdm_{id}")
 }
 
 #[derive(Default)]
@@ -265,6 +282,7 @@ impl AnthropicRedeemer {
         raw_grant: &str,
         request_id: &str,
     ) -> Reply {
+        let wire_id = anthropic_redeem_request_id(org, raw_grant, request_id);
         let rb = self
             .http
             .post(format!("{}{}", self.base(), anthropic_redeem_path(org)))
@@ -274,11 +292,11 @@ impl AnthropicRedeemer {
                 "user-agent",
                 anthropic_user_agent(&self.config.current().pollers),
             )
-            .header("idempotency-key", request_id)
+            .header("idempotency-key", &wire_id)
             .json(&json!({
                 "program": "cedar_ember",
                 "grant_id": raw_grant,
-                "request_id": request_id,
+                "request_id": &wire_id,
             }));
         post(rb, &self.cooldown).await
     }
@@ -482,5 +500,82 @@ mod tests {
         assert_eq!(a.get_version_num(), 5);
         assert_ne!(a, openai_redeem_request_id("ws2", "rc_1", "rdm_cx:rc_1_1"));
         assert_ne!(a, openai_redeem_request_id("ws", "rc_1", "rdm_cx:rc_1_0"));
+    }
+
+    fn wire_safe(id: &str) -> bool {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    #[test]
+    fn anthropic_request_id_is_wire_safe_and_fixed_length() {
+        let long = "x:y.z@w/ ".repeat(40);
+        assert!(long.len() > 300);
+        let inputs: [(&str, &str, &str); 8] = [
+            ("org-uuid-1", "ce_9", "rdm_a1:ce_9_1"),
+            ("org.1", "ce.9", "rdm_a.b_1"),
+            ("org@x", "g@1", "rdm_a@b_1"),
+            ("org/1", "ce/9", "rdm_a/b_1"),
+            ("org 1", "ce 9", "rdm a b 1"),
+            ("örg-ü", "grant-é", "rdm_日本:語_1"),
+            ("", "", ""),
+            (&long, &long, &long),
+        ];
+        for (org, grant, req) in inputs {
+            let id = anthropic_redeem_request_id(org, grant, req);
+            assert_eq!(id.len(), 40, "{id}");
+            assert!(id.starts_with("rdm_"), "{id}");
+            assert!(wire_safe(&id), "{id}");
+            assert!(!id.contains(':'), "{id}");
+            let uuid = uuid::Uuid::parse_str(&id["rdm_".len()..]).unwrap();
+            assert_eq!(uuid.get_version_num(), 5);
+        }
+    }
+
+    #[test]
+    fn anthropic_request_id_is_deterministic_and_distinct() {
+        let a = anthropic_redeem_request_id("org", "ce_9", "rdm_a1:ce_9_1");
+        assert_eq!(
+            a,
+            anthropic_redeem_request_id("org", "ce_9", "rdm_a1:ce_9_1")
+        );
+        // Any changed component changes the id.
+        assert_ne!(
+            a,
+            anthropic_redeem_request_id("org2", "ce_9", "rdm_a1:ce_9_1")
+        );
+        assert_ne!(
+            a,
+            anthropic_redeem_request_id("org", "ce_8", "rdm_a1:ce_9_1")
+        );
+        assert_ne!(
+            a,
+            anthropic_redeem_request_id("org", "ce_9", "rdm_a1:ce_9_0")
+        );
+        // Retry suffix.
+        assert_ne!(
+            a,
+            anthropic_redeem_request_id("org", "ce_9", "rdm_a1:ce_9_1_r1")
+        );
+        // Colon vs underscore.
+        assert_ne!(
+            anthropic_redeem_request_id("org", "g", "rdm_a:b_1"),
+            anthropic_redeem_request_id("org", "g", "rdm_a_b_1")
+        );
+        // Delimiter shift between components.
+        assert_ne!(
+            anthropic_redeem_request_id("org", "a:b", "c"),
+            anthropic_redeem_request_id("org", "a", "b:c")
+        );
+        assert_ne!(
+            anthropic_redeem_request_id("o:a", "b", "c"),
+            anthropic_redeem_request_id("o", "a:b", "c")
+        );
+        // The internal id (with its account prefix) never reaches the wire.
+        let acct = anthropic_redeem_request_id("org", "ce_9", "rdm_acct-zz:ce_9_1");
+        assert!(!acct.contains("acct-zz"), "{acct}");
+        assert!(!acct.contains("ce_9"), "{acct}");
     }
 }
