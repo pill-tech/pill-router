@@ -796,3 +796,88 @@ async fn a_data_url_with_no_payload_is_refused_before_any_upstream() {
     }
     assert_eq!(rec.count(), 0, "nothing reached the upstream");
 }
+
+/// An API route `canonical-api-secret` (alias `public-api-alias`) on an
+/// Anthropic upstream that names its own model `upstream-model-id`.
+async fn alias_route(reply: Reply) -> Harness {
+    let json_reply = json!({"id": "msg_1", "type": "message", "model": "upstream-model-id",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}});
+    let sse_reply =
+        anthropic_text_sse("ok").replace("\"model\":\"up\"", "\"model\":\"upstream-model-id\"");
+    assert!(sse_reply.contains("upstream-model-id"));
+    let base = spawn(mock(
+        "/v1/messages",
+        Recorder::default(),
+        move || match reply {
+            Reply::Sse => sse(sse_reply.clone()),
+            Reply::Json => json_resp(200, json_reply.clone()),
+        },
+    ))
+    .await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "an"
+        dialect = "anthropic_messages"
+        base_url = "{base}"
+
+        [[models]]
+        model = "canonical-api-secret"
+        aliases = ["public-api-alias"]
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["an"] }}
+        "#
+    );
+    Harness::new(&toml)
+}
+
+fn assert_only_alias(body: &[u8]) {
+    let text = String::from_utf8_lossy(body);
+    for hidden in ["canonical-api-secret", "upstream-model-id"] {
+        assert!(!text.contains(hidden), "leaked `{hidden}`: {text}");
+    }
+}
+
+#[tokio::test]
+async fn translated_reply_names_the_alias_the_client_asked_for() {
+    for reply in [Reply::Json, Reply::Sse] {
+        let h = alias_route(reply).await;
+        let (status, _, out) = h
+            .post(
+                "/v1/chat/completions",
+                json!({"model": "public-api-alias", "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["model"], "public-api-alias", "{v}");
+        assert_eq!(v["choices"][0]["message"]["content"], "ok");
+        assert_only_alias(&out);
+    }
+}
+
+#[tokio::test]
+async fn streamed_translated_reply_names_the_alias_the_client_asked_for() {
+    for reply in [Reply::Sse, Reply::Json] {
+        let h = alias_route(reply).await;
+        let (status, _, out) = h
+            .post(
+                "/v1/chat/completions",
+                json!({"model": "public-api-alias", "stream": true,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+        let chunks: Vec<Value> = frames(&out)
+            .into_iter()
+            .map(|(_, v)| v)
+            .filter(|v| v.is_object())
+            .collect();
+        assert!(!chunks.is_empty(), "{}", String::from_utf8_lossy(&out));
+        for c in &chunks {
+            assert_eq!(c["model"], "public-api-alias", "{c}");
+        }
+        assert_only_alias(&out);
+    }
+}

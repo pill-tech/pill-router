@@ -247,7 +247,10 @@ export function Access() {
   const s = settings.data
   const protectedCount = s ? [s.api !== "none", s.portal !== "none", s.mcp !== "none"].filter(Boolean).length : 0
   const tokenCount = tokens.data?.tokens.length
-  const keysAccepted = !!s?.mcp_accept_api_keys && (keys.data?.keys.length ?? 0) > 0
+  // The router takes only unrestricted, unexpired API keys on MCP.
+  const keysAccepted =
+    !!s?.mcp_accept_api_keys &&
+    (keys.data?.keys.some((k) => k.allowed_models.length === 0 && (!k.expires_at || Date.parse(k.expires_at) > now)) ?? false)
   const mcpTokenNote =
     s?.mcp === "bearer_tokens" && tokenCount !== undefined
       ? tokenCount === 0 && !keysAccepted

@@ -856,10 +856,13 @@ impl AcpRouter {
                     )
                     .await
                     .map_err(|e| e.to_rpc())?;
-                Ok(json!({
-                    "sessionId": session.id,
-                    "_meta": {"pillRouter": {"model": session.requested_model, "accountId": session.account_id()}}
-                }))
+                // A model-restricted key never learns internal account ids.
+                let meta = if ctx.caller.allowed_models.is_empty() {
+                    json!({"model": session.requested_model, "accountId": session.account_id()})
+                } else {
+                    json!({"model": session.requested_model})
+                };
+                Ok(json!({"sessionId": session.id, "_meta": {"pillRouter": meta}}))
             }
             methods::SESSION_PROMPT => {
                 let sid = params
@@ -1062,8 +1065,10 @@ impl AcpRouter {
 
     /// Model for a `session/new` that names none: the first subscription-backed
     /// route `caller` may use, by its canonical name or else by one of its
-    /// aliases. A restricted key that may use none of them is refused without
-    /// naming any route it cannot see.
+    /// aliases. A name that resolves to another route (an alias shadowed by a
+    /// canonical name or an earlier alias) is skipped, as in `/v1/models`. A
+    /// restricted key that may use none of them is refused without naming any
+    /// route it cannot see.
     fn default_model(&self, caller: &CallerIdentity) -> Result<String, RpcError> {
         let cfg = self.config.current();
         let mut routes = cfg
@@ -1082,11 +1087,12 @@ impl AcpRouter {
         }
         routes
             .find_map(|m| {
-                if caller.allows(&m.model) {
-                    Some(m.model.clone())
-                } else {
-                    m.aliases.iter().find(|a| caller.allows(a)).cloned()
-                }
+                std::iter::once(&m.model)
+                    .chain(&m.aliases)
+                    .find(|name| {
+                        caller.allows(name) && cfg.route(name).is_some_and(|r| r.model == m.model)
+                    })
+                    .cloned()
             })
             .ok_or_else(|| {
                 RpcError::new(
@@ -1463,7 +1469,9 @@ impl AcpRouter {
                         ErrorProvenance::Local,
                         &msg,
                     );
-                    *session.last_error.lock() = Some(Failure::Other(msg));
+                    // The client never sees server paths or OS errors.
+                    *session.last_error.lock() =
+                        Some(Failure::Other("harness failed to start".into()));
                     continue;
                 }
             };

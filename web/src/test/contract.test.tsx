@@ -2,7 +2,7 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
-import type { AuthSettings, Redemption, SigninProviders } from "../api/types"
+import type { ApiKeyRecord, AuthSettings, Redemption, SigninProviders } from "../api/types"
 import { Access, mcpState, spentThisMonth, utcMonth } from "../views/Access"
 import { Accounts, PROVIDER_ID, configKey, providerSlug, signinBody } from "../views/Accounts"
 import { Resets, policyScope } from "../views/Resets"
@@ -381,6 +381,53 @@ describe("Access", () => {
     render(<Access />)
     const gate = await screen.findByRole("region", { name: "MCP" })
     expect(await within(gate).findByText("No tokens yet; every agent is refused")).toBeInTheDocument()
+  })
+
+  describe("MCP tokens with API keys accepted", () => {
+    const key = (over: Partial<ApiKeyRecord>): ApiKeyRecord => ({
+      id: "k1",
+      name: "ci",
+      key_hint: "pr_…1234",
+      allowed_models: [],
+      rate_limit_rpm: null,
+      monthly_cap_usd: null,
+      spent_month: "2026-12",
+      spent_usd: 0,
+      expires_at: null,
+      created_at: "2026-12-01T00:00:00Z",
+      ...over,
+    })
+    const mcpGate = async (keys: ApiKeyRecord[]) => {
+      calls = stubFetchWithDemo({
+        "GET /api/auth/settings": { ...settings, portal: "none", mcp: "bearer_tokens", mcp_accept_api_keys: true },
+        "GET /api/auth/mcp-tokens": { tokens: [] },
+        "GET /api/auth/keys": { keys },
+      })
+      render(<Access />)
+      // Keys loaded: the MCP hint below reflects them, not an empty list.
+      const plane = await screen.findByRole("region", { name: "Data plane" })
+      await within(plane).findByText(`${keys.length} key${keys.length === 1 ? "" : "s"}`)
+      return screen.getByRole("region", { name: "MCP" })
+    }
+
+    test("model-restricted keys are not accepted", async () => {
+      const gate = await mcpGate([key({ allowed_models: ["claude-opus-5-5"] })])
+      expect(await within(gate).findByText("No tokens yet; every agent is refused")).toBeInTheDocument()
+    })
+
+    test("an expired key is not accepted", async () => {
+      const gate = await mcpGate([key({ expires_at: "2020-01-01T00:00:00Z" })])
+      expect(await within(gate).findByText("No tokens yet; every agent is refused")).toBeInTheDocument()
+    })
+
+    test("an unrestricted, unexpired key is accepted", async () => {
+      const gate = await mcpGate([
+        key({ id: "k0", allowed_models: ["claude-opus-5-5"] }),
+        key({ expires_at: new Date(Date.now() + 86_400_000).toISOString() }),
+      ])
+      expect(await within(gate).findByText("0 tokens")).toBeInTheDocument()
+      expect(within(gate).queryByText("No tokens yet; every agent is refused")).toBeNull()
+    })
   })
 
   test("a key's spend from last month shows as zero", () => {

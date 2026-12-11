@@ -149,7 +149,7 @@ NetValue(schedule) =
 
 Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-router mcp-stdio --url <router-url>`.
 
-**Auth:** with `auth.mcp = "bearer_tokens"`, callers present an MCP token (scope `read_only` or `admin`). With `auth.mcp_accept_api_keys = true`, an unrestricted data-plane API key (one with no `allowed_models`) is also accepted, with `read_only` scope; a model-restricted key is always refused with `401`, so it cannot read models or routes outside its allowlist through control-plane tools.
+**Auth:** with `auth.mcp = "bearer_tokens"`, callers present an MCP token (scope `read_only` or `admin`). With `auth.mcp_accept_api_keys = true`, an unrestricted, unexpired data-plane API key (one with no `allowed_models`) is also accepted, with `read_only` scope; under `bearer_tokens` a model-restricted (or expired) key is always refused with `401`, so it cannot read models or routes outside its allowlist through control-plane tools. With `auth.mcp = "none"`, no credential is checked on `/mcp`.
 
 ### Tool Catalog (Full Control-Plane Parity)
 - **Accounts & Sign-In:**
@@ -183,7 +183,7 @@ Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-
 Three completely independent auth toggles (each can be `none` or enabled). Opening one gate never widens another: with `portal = password` and `mcp = none`, MCP is read-only unless `mcp_open_admin = true`. All browser-reachable surfaces enforce a `Host` allowlist (loopback, `public_url`, `allowed_hosts`), same-origin `Origin`, and JSON-only (or `X-Pill-Router-CSRF`) state changes. ACP ingress is refused on non-loopback binds while `auth.api = none` unless `server.allow_insecure_remote = true`.
 1. **Data Plane (`auth.api`):** `none` | `api_keys` (multi-key table with optional per-key model allowlist, rate limit, monthly USD cap, and expiry).
 2. **Web Portal (`auth.portal`):** `none` | `password` (Argon2id hash, HTTP-only SameSite=Lax signed session cookie).
-3. **MCP Server (`auth.mcp`):** `none` | `bearer_tokens` (scoped `read_only` or `admin`; can optionally share Data Plane API keys).
+3. **MCP Server (`auth.mcp`):** `none` | `bearer_tokens` (scoped `read_only` or `admin`; can optionally accept *unrestricted* Data Plane API keys, with `read_only` scope).
 
 ### Encrypted Credential Vault
 - Master 256-bit key loaded from: `PILL_ROUTER_MASTER_KEY` env → OS Keychain (`pill-router-master-key`; only `errSecItemNotFound` creates a key, any other keychain failure fails closed) → auto-generated `0600` keyfile at `<data_dir>/private/master.key`.

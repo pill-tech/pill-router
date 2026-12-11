@@ -2118,8 +2118,9 @@ impl<'a> Engine<'a> {
             _admission: admission,
         };
         let client = self.client();
-        // Only a translated reply falls back to this when upstream names no
-        // model: echo what the client asked for (passthrough is verbatim).
+        // A translated reply always names the model the client asked for
+        // (its alias, never the canonical or upstream id), whatever upstream
+        // reports; passthrough streams upstream bytes verbatim.
         let model = self.ctx.model.clone();
         let kind = source.body_kind();
         // A stream must end with a stop or an error event; a whole JSON body

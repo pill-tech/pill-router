@@ -207,9 +207,10 @@ pub struct AuthConfig {
     pub api: ApiAuthMode,
     pub portal: PortalAuthMode,
     pub mcp: McpAuthMode,
-    /// Allow unrestricted data-plane API keys (no `allowed_models`) to
-    /// authenticate MCP with `read_only` scope. Model-restricted keys are
-    /// always refused (401) on `/mcp`.
+    /// With `mcp = bearer_tokens`, also accept unrestricted, unexpired
+    /// data-plane API keys (no `allowed_models`) on `/mcp`, with `read_only`
+    /// scope. Model-restricted keys are always refused there (401). With
+    /// `mcp = none`, `/mcp` checks no credential at all.
     pub mcp_accept_api_keys: bool,
     /// With `portal = password` and `mcp = none`, unauthenticated `/mcp`
     /// callers are `read_only` unless this is explicitly set.

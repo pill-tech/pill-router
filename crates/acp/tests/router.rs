@@ -1243,8 +1243,6 @@ async fn refused_model_config_option_call_retries_with_session_set_model() {
     }
 }
 
-/// Model options the way claude-agent-acp advertises them: short aliases,
-/// not the full model ids it also accepts.
 /// Whether any operator error record names `needle`.
 fn operator_errors_mention(e: &common::Env, needle: &str) -> bool {
     e.db.recent_errors(50)
@@ -1253,6 +1251,8 @@ fn operator_errors_mention(e: &common::Env, needle: &str) -> bool {
         .any(|x| x.message.contains(needle))
 }
 
+/// Model options the way claude-agent-acp advertises them: short aliases,
+/// not the full model ids it also accepts.
 fn alias_model_config_options() -> String {
     serde_json::json!([
         {"id": "model", "name": "Model", "category": "model", "type": "select",
@@ -1452,10 +1452,17 @@ async fn missing_harness_binary_is_not_a_quota_error() {
         .run_prompt("claude-opus-5-5", None, text("hi"))
         .await
         .unwrap_err();
+    let pill_router_acp::AcpError::Unavailable(m) = &err else {
+        panic!("{err:?}");
+    };
+    // The client sees a neutral reason; the operator keeps the full error.
+    assert!(m.contains("harness failed to start"), "{m}");
+    assert!(!m.contains("/nonexistent/harness-binary"), "{m}");
     assert!(
-        matches!(err, pill_router_acp::AcpError::Unavailable(_)),
-        "{err:?}"
+        !err.to_string().contains("/nonexistent/harness-binary"),
+        "{err}"
     );
+    assert!(operator_errors_mention(&e, "/nonexistent/harness-binary"));
     assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
 }
 
@@ -1831,8 +1838,8 @@ async fn alias_only_key_opens_and_prompts_sessions_by_its_alias() {
             .await
             .unwrap_or_else(|err| panic!("{model:?}: {err:?}"));
         assert_eq!(r["_meta"]["pillRouter"]["model"], ALIAS, "{model:?}: {r}");
-        assert_eq!(r["_meta"]["pillRouter"]["accountId"], INTERNAL_IDS[0]);
-        assert!(!r.to_string().contains(CANON_SECRET), "{r}");
+        assert!(r["_meta"]["pillRouter"].get("accountId").is_none(), "{r}");
+        assert_no_internal_names("session/new", &r.to_string());
         let sid = r["sessionId"].as_str().unwrap().to_string();
 
         // The prompt is admitted by the alias the key was given, and the
@@ -1871,6 +1878,145 @@ async fn alias_only_key_opens_and_prompts_sessions_by_its_alias() {
         .await
         .unwrap();
     assert_eq!(r["_meta"]["pillRouter"]["model"], CANON_SECRET);
+    // ...and still sees the account serving it.
+    assert_eq!(r["_meta"]["pillRouter"]["accountId"], INTERNAL_IDS[0]);
+}
+
+/// Names that resolve to another route than the one listing them: the
+/// API-only `api-canon` (alias `api-alias`) comes first, then `shadow-route`,
+/// whose alias `api-canon` is shadowed by that canonical name, then
+/// `canonical-acp-secret`, whose alias `api-alias` is shadowed by the earlier
+/// alias (`public-acp-alias` is not).
+fn shadowed_alias_env() -> common::Env {
+    let e = alias_env();
+    let extra = pill_router_core::RouterConfig::parse(&format!(
+        r#"
+        [[accounts]]
+        id = "{a}"
+        provider = "claude_code"
+
+        [[api_providers]]
+        id = "api-x"
+        dialect = "openai_chat"
+        base_url = "http://127.0.0.1:9/v1"
+
+        [[models]]
+        model = "api-canon"
+        aliases = ["api-alias"]
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["api-x"] }}
+
+        [[models]]
+        model = "shadow-route"
+        aliases = ["api-canon"]
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code", accounts = ["{a}"] }}
+        "#,
+        a = INTERNAL_IDS[0]
+    ))
+    .unwrap();
+    e.config
+        .update(|c| {
+            c.api_providers = extra.api_providers.clone();
+            c.models[0].aliases.insert(0, "api-alias".into());
+            let mut models = extra.models.clone();
+            models.append(&mut c.models);
+            c.models = models;
+            Ok(())
+        })
+        .unwrap();
+    e
+}
+
+#[tokio::test]
+async fn default_model_skips_aliases_shadowed_by_another_route() {
+    let e = shadowed_alias_env();
+    let cfg = e.config.current();
+    for shadowed in ["api-canon", "api-alias"] {
+        assert_eq!(cfg.route(shadowed).unwrap().model, "api-canon");
+    }
+    assert_eq!(cfg.route(ALIAS).unwrap().model, CANON_SECRET);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // The shadowed names lead to the API-only route: skipped, so the
+    // default is the first allowed name that reaches its own route.
+    let narrow = caller("k-alias", &["api-canon", "api-alias", ALIAS]);
+    let r = call_as(&e, &narrow, &tx, "session/new", new_session_params(None))
+        .await
+        .unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(r["_meta"]["pillRouter"]["model"], ALIAS, "{r}");
+    let sessions = e.router.sessions();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].model, CANON_SECRET);
+
+    // Only shadowed names allowed: refused, naming no route.
+    let shadowed = caller("k-shadowed", &["api-canon", "api-alias"]);
+    let err = call_as(&e, &shadowed, &tx, "session/new", new_session_params(None))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::FORBIDDEN, "{err:?}");
+    assert_eq!(
+        err.message,
+        "this API key may not use any available subscription model"
+    );
+    let full = serde_json::to_string(&err).unwrap();
+    assert_no_internal_names("shadowed default", &full);
+    assert!(!full.contains("shadow-route"), "{full}");
+    assert_eq!(e.router.sessions().len(), 1);
+}
+
+/// A session on its only account whose harness died between turns has no
+/// account left to bind: the error names the alias it was opened by.
+#[tokio::test]
+async fn rebind_with_no_account_left_names_the_alias_never_the_canonical_name() {
+    let e = alias_env();
+    let [a, b] = INTERNAL_IDS;
+    e.config
+        .update(|c| {
+            c.accounts.retain(|x| x.id == a);
+            for m in &mut c.models {
+                for t in &mut m.tiers {
+                    if let pill_router_core::routing::TierTarget::SubscriptionPool {
+                        accounts,
+                        ..
+                    } = &mut t.target
+                    {
+                        accounts.retain(|x| x != b);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let narrow = caller("k-alias", &[ALIAS]);
+    let r = call_as(
+        &e,
+        &narrow,
+        &tx,
+        "session/new",
+        new_session_params(Some(ALIAS)),
+    )
+    .await
+    .unwrap();
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    e.harness.stop(a).await;
+    let err = call_as(
+        &e,
+        &narrow,
+        &tx,
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, codes::NO_CAPACITY, "{err:?}");
+    assert_eq!(
+        err.message,
+        format!("no subscription capacity for `{ALIAS}`")
+    );
+    assert_no_internal_names("rebind", &serde_json::to_string(&err).unwrap());
 }
 
 #[tokio::test]
