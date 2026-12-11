@@ -501,9 +501,11 @@ async fn try_provider(
         let resp = match rb.send().await {
             Ok(r) => r,
             Err(e) => {
+                // Never the upstream URL in the ledger (rules §4 redaction).
+                let e = e.without_url().to_string();
                 state.pool.record_failure(p, &upstream_model);
-                upstream_error(state, model, &key, None, &e.to_string());
-                return Attempt::Next(e.to_string(), credit.left_early(state, p, &upstream_model));
+                upstream_error(state, model, &key, None, &e);
+                return Attempt::Next(e, credit.left_early(state, p, &upstream_model));
             }
         };
         let status = resp.status().as_u16();
@@ -511,9 +513,10 @@ async fn try_provider(
         let text = match tokio::time::timeout(timeout, resp.text()).await {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
+                let e = e.without_url().to_string();
                 state.pool.record_failure(p, &upstream_model);
-                upstream_error(state, model, &key, Some(status), &e.to_string());
-                return Attempt::Next(e.to_string(), credit.left_early(state, p, &upstream_model));
+                upstream_error(state, model, &key, Some(status), &e);
+                return Attempt::Next(e, credit.left_early(state, p, &upstream_model));
             }
             Err(_) => {
                 state.pool.record_failure(p, &upstream_model);

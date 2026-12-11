@@ -447,3 +447,51 @@ async fn stalled_error_body_is_bounded_and_fails_over() {
         .expect("the 500 is recorded");
     assert!(e.message.contains("overloaded"), "{}", e.message);
 }
+
+#[tokio::test]
+async fn upstream_network_errors_never_carry_the_upstream_url_into_the_ledger() {
+    // A port with nothing listening: the send fails before any response.
+    let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let rb = Recorder::default();
+    let good = spawn(Router::new().route(
+        "/v1/messages",
+        post({
+            let r = rb.clone();
+            move |h: HeaderMap, b: Bytes| async move {
+                r.record(&h, &b);
+                json_resp(
+                    200,
+                    json!({"id": "m", "type": "message", "role": "assistant",
+                        "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "rescued"}],
+                        "usage": {"input_tokens": 1, "output_tokens": 1}}),
+                )
+            }
+        }),
+    ))
+    .await;
+    // An operator base URL with a key in its query and a private path.
+    let dead = format!("http://127.0.0.1:{dead_port}/private-gw?key=sekrit-query-key");
+    let h = Harness::new(&two_tier(&dead, &good, 5));
+    let (s, _, body) = h.post("/v1/messages", msg(false)).await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(rb.count(), 1);
+    let errs = h.db.recent_errors(10).unwrap();
+    let dead_errs: Vec<_> = errs
+        .iter()
+        .filter(|e| e.target.as_deref() == Some("api:slow"))
+        .collect();
+    assert!(
+        !dead_errs.is_empty(),
+        "the failed send is recorded: {errs:?}"
+    );
+    for e in dead_errs {
+        for leak in ["sekrit", "key=", "?", "private-gw", "127.0.0.1"] {
+            assert!(!e.message.contains(leak), "{leak:?} in {:?}", e.message);
+        }
+    }
+}

@@ -768,3 +768,31 @@ async fn data_urls_with_no_media_type_are_typed_or_refused_before_any_upstream()
     );
     assert_eq!(rec.count(), before, "nothing reached the upstream");
 }
+
+#[tokio::test]
+async fn a_data_url_with_no_payload_is_refused_before_any_upstream() {
+    let rec = Recorder::default();
+    let base = spawn(mock("/v1/messages", rec.clone(), || {
+        sse(anthropic_text_sse("never"))
+    }))
+    .await;
+    let h = Harness::new(&route("an", "anthropic_messages", &base, "claude-opus-5-5"));
+    for url in ["data:image/png;base64", " DATA:image/png;base64 "] {
+        let (status, _, out) = h
+            .post(
+                "/v1/chat/completions",
+                json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "what is this"},
+                    {"type": "image_url", "image_url": {"url": url}}
+                ]}]}),
+            )
+            .await;
+        assert_eq!(status, 400, "{url:?}: {}", String::from_utf8_lossy(&out));
+        assert!(
+            String::from_utf8_lossy(&out).contains("image data URL has no data"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+    assert_eq!(rec.count(), 0, "nothing reached the upstream");
+}

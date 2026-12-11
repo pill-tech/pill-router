@@ -118,7 +118,32 @@ async fn prefetch_refuses_non_images_and_reads_generic_types_from_the_bytes() {
                 b"<!doctype html>".to_vec(),
             ),
         )
-        .route("/json", route(Some("application/json"), png.clone()))
+        .route(
+            "/json",
+            route(Some("application/json"), br#"{"error":"sign in"}"#.to_vec()),
+        )
+        .route("/png-as-text", route(Some("text/plain"), png.clone()))
+        .route("/png-as-json", route(Some("application/json"), png.clone()))
+        .route(
+            "/short-text",
+            route(Some("text/plain"), b"\xff\xd8".to_vec()),
+        )
+        .route(
+            "/big-html",
+            route(Some("text/html"), {
+                let mut page = b"<!doctype html>".to_vec();
+                page.resize(5_000, b' ');
+                page
+            }),
+        )
+        .route(
+            "/big-png-as-text",
+            route(Some("text/plain"), {
+                let mut big = png.clone();
+                big.resize(5_000, 0);
+                big
+            }),
+        )
         .route(
             "/octet",
             route(Some("application/octet-stream"), png.clone()),
@@ -153,6 +178,29 @@ async fn prefetch_refuses_non_images_and_reads_generic_types_from_the_bytes() {
     assert_eq!(
         fetch("/json").await,
         Err(PrefetchError::NotAnImage("application/json".into()))
+    );
+    // Under any other type, image bytes still decide: a real PNG served as
+    // `text/plain` (or mislabelled JSON) gets through as `image/png`.
+    assert_eq!(fetch("/png-as-text").await.unwrap().0, "image/png");
+    assert_eq!(fetch("/png-as-json").await.unwrap().0, "image/png");
+    assert_eq!(
+        fetch("/short-text").await,
+        Err(PrefetchError::NotAnImage("text/plain".into()))
+    );
+    // The first bytes are judged before the size: an HTML page larger than the
+    // cap is still `NotAnImage`, while a PNG over it is `TooLarge`.
+    let small = ImageFetcher {
+        allow_private: true,
+        max_bytes: 1_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        small.fetch_base64(&format!("{base}/big-html")).await,
+        Err(PrefetchError::NotAnImage("text/html".into()))
+    );
+    assert_eq!(
+        small.fetch_base64(&format!("{base}/big-png-as-text")).await,
+        Err(PrefetchError::TooLarge(1_000))
     );
     // A generic or missing type is read from the bytes.
     assert_eq!(fetch("/octet").await.unwrap().0, "image/png");

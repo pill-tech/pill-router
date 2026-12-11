@@ -208,18 +208,30 @@ impl ImageFetcher {
             .map(normalize_media_type)
             .unwrap_or_default();
         // SVG is markup no upstream takes as an image.
-        if content_type == "image/svg+xml"
-            || (!content_type.starts_with("image/") && !is_generic_content_type(&content_type))
-        {
+        if content_type == "image/svg+xml" {
             return Err(PrefetchError::NotAnImage(content_type));
         }
-        if resp.content_length().is_some_and(|l| l > limit as u64) {
+        // Under a specific non-image type (`text/plain`, `text/html`, JSON)
+        // only the first bytes can still make it an image: they are read and
+        // sniffed before the size is checked, and anything else is refused
+        // as soon as they are in.
+        let mut sniff_head =
+            !content_type.starts_with("image/") && !is_generic_content_type(&content_type);
+        if !sniff_head && resp.content_length().is_some_and(|l| l > limit as u64) {
             return Err(PrefetchError::TooLarge(limit));
         }
         let mut body = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(fetch_error)?;
+            if sniff_head && body.len() + chunk.len() >= SNIFF_LEN {
+                let mut head = body.clone();
+                head.extend_from_slice(&chunk[..SNIFF_LEN - body.len()]);
+                if sniff_image_type(&head).is_none() {
+                    return Err(PrefetchError::NotAnImage(content_type));
+                }
+                sniff_head = false;
+            }
             if body.len() + chunk.len() > limit {
                 return Err(PrefetchError::TooLarge(limit));
             }
@@ -277,11 +289,15 @@ impl ImageFetcher {
     }
 }
 
+/// How many leading bytes [`sniff_image_type`] needs to decide.
+const SNIFF_LEN: usize = 12;
+
 /// The media type of fetched image `body` under the response's (normalized)
-/// `content_type`: the type the bytes identify (PNG, JPEG, GIF or WebP) wins;
-/// otherwise an `image/*` header is kept (other formats an upstream may
-/// take), unless the body is markup. A missing or generic header with bytes
-/// of no known type is refused.
+/// `content_type`: the type the bytes identify (PNG, JPEG, GIF, WebP, AVIF or
+/// HEIC/HEIF) wins, under any header; otherwise an `image/*` header is kept
+/// (other formats an upstream may take), unless the body is markup. Any other
+/// header (missing, generic or not an image) with bytes of no known type is
+/// refused.
 fn image_media_type(content_type: String, body: &[u8]) -> Result<String, PrefetchError> {
     if let Some(t) = sniff_image_type(body) {
         return Ok(t.to_string());
@@ -327,6 +343,11 @@ mod tests {
         assert_eq!(t("image/jpeg", png), Ok("image/png".into()));
         assert_eq!(t("", png), Ok("image/png".into()));
         assert_eq!(t("application/octet-stream", png), Ok("image/png".into()));
+        assert_eq!(t("text/plain", png), Ok("image/png".into()));
+        assert_eq!(
+            t("text/plain", b"plain words"),
+            Err(PrefetchError::NotAnImage("text/plain".into()))
+        );
         // Bytes of no known type keep an `image/*` header ...
         assert_eq!(t("image/avif", b"\0\0\0 ftypavif"), Ok("image/avif".into()));
         // ... unless they are markup, under any header.

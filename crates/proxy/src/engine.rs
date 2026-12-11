@@ -773,7 +773,7 @@ async fn send(
     let fut = rb.body(body).send();
     let resp = match tokio::time::timeout_at(deadline, fut).await {
         Err(_) => return Sent::Network("timed out waiting for upstream response headers".into()),
-        Ok(Err(e)) => return Sent::Network(e.to_string()),
+        Ok(Err(e)) => return Sent::Network(e.without_url().to_string()),
         Ok(Ok(r)) => r,
     };
     if resp.status().is_success() {

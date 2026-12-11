@@ -23,7 +23,7 @@ impl ImageSource {
     /// The scheme and `;base64` marker match in any case; the media type keeps
     /// only its `type/subtype`, lowercased (`image/jpg` read as `image/jpeg`),
     /// dropping parameters such as `;name=` or `;charset=`. With no media type,
-    /// the type is read from the bytes (PNG, JPEG, GIF or WebP); bytes that
+    /// the type is read from the bytes (see [`sniff_image_type`]); bytes that
     /// are none of these leave the data URL as a URL, which
     /// [`CanonicalRequest::check_image_urls`] refuses. A data URL that is not
     /// base64 stays a URL too.
@@ -59,13 +59,21 @@ impl ImageSource {
     }
 }
 
+/// Whether `url`, trimmed, has the `data:` scheme (in any case).
+fn is_data_url(url: &str) -> bool {
+    url.trim()
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
 /// `(meta, data)` of a `data:` URL (scheme in any case), split at the first
 /// comma.
 fn split_data_url(url: &str) -> Option<(&str, &str)> {
     let url = url.trim();
-    url.get(..5)
-        .filter(|s| s.eq_ignore_ascii_case("data:"))
-        .and_then(|_| url[5..].split_once(','))
+    if !is_data_url(url) {
+        return None;
+    }
+    url[5..].split_once(',')
 }
 
 /// `type/subtype` of a media type, lowercased, with `image/jpg` (a common
@@ -84,7 +92,9 @@ pub(crate) fn normalize_media_type(media_type: &str) -> String {
     }
 }
 
-/// The image type that `bytes` start with: PNG, JPEG, GIF or WebP.
+/// The image type that `bytes` start with: PNG, JPEG, GIF, WebP, or an
+/// ISO-BMFF image (AVIF, HEIC or HEIF) by its `ftyp` brand. Every type is
+/// decided by the first 12 bytes.
 pub fn sniff_image_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -94,9 +104,39 @@ pub fn sniff_image_type(bytes: &[u8]) -> Option<&'static str> {
         Some("image/gif")
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         Some("image/webp")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        sniff_ftyp(bytes)
     } else {
         None
     }
+}
+
+/// The image type of an ISO-BMFF `ftyp` box: its major brand, or for the
+/// generic HEIF brands (`mif1`, `msf1`) the first image brand among the
+/// compatible ones that `bytes` hold. Video and other brands are not images.
+fn sniff_ftyp(bytes: &[u8]) -> Option<&'static str> {
+    let brand = |b: &[u8]| match b {
+        b"avif" | b"avis" => Some("image/avif"),
+        b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" => Some("image/heic"),
+        _ => None,
+    };
+    let major = &bytes[8..12];
+    if let Some(t) = brand(major) {
+        return Some(t);
+    }
+    if major != b"mif1" && major != b"msf1" {
+        return None;
+    }
+    // Compatible brands follow the major brand and the minor version, up to
+    // the box's end.
+    let size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end = size.min(bytes.len());
+    bytes
+        .get(16..end)
+        .unwrap_or_default()
+        .chunks_exact(4)
+        .find_map(brand)
+        .or(Some("image/heif"))
 }
 
 /// The image type of base64 `data`, read from its first bytes.
@@ -195,10 +235,10 @@ impl CanonicalRequest {
         out
     }
 
-    /// Mutable iterator over every image part.
-    /// Refuse an image `data:` URL the parsers could not inline: one that is
-    /// not base64, or base64 with no media type and bytes of no known image
-    /// type. Sent on, it would reach the upstream with no usable type.
+    /// Refuse any image `data:` URL the parsers could not inline: one with
+    /// no comma (so no payload), one that is not base64, or base64 with no
+    /// media type and bytes of no known image type. Sent on, it would reach
+    /// the upstream with no usable type, or as a "URL" no upstream can fetch.
     pub fn check_image_urls(&self) -> Result<(), String> {
         for m in &self.messages {
             for p in &m.content {
@@ -208,8 +248,11 @@ impl CanonicalRequest {
                 else {
                     continue;
                 };
-                let Some((meta, _)) = split_data_url(url) else {
+                if !is_data_url(url) {
                     continue;
+                }
+                let Some((meta, _)) = split_data_url(url) else {
+                    return Err("image data URL has no data".into());
                 };
                 return Err(
                     if meta
@@ -217,7 +260,8 @@ impl CanonicalRequest {
                         .skip(1)
                         .any(|p| p.trim().eq_ignore_ascii_case("base64"))
                     {
-                        "image data URL has no media type, and its bytes are not PNG, JPEG, GIF or WebP".into()
+                        "image data URL has no media type, and its bytes are of no known image type"
+                            .into()
                     } else {
                         "image data URL is not base64".into()
                     },
@@ -227,6 +271,7 @@ impl CanonicalRequest {
         Ok(())
     }
 
+    /// Mutable iterator over every image part.
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut ImageSource> {
         self.messages.iter_mut().flat_map(|m| {
             m.content.iter_mut().filter_map(|p| match p {
@@ -945,13 +990,68 @@ mod tests {
         assert_eq!(
             req("data:;base64,AAAA").check_image_urls(),
             Err(
-                "image data URL has no media type, and its bytes are not PNG, JPEG, GIF or WebP"
-                    .into()
+                "image data URL has no media type, and its bytes are of no known image type".into()
             )
         );
         assert_eq!(
             req("DATA:image/svg+xml,<svg/>").check_image_urls(),
             Err("image data URL is not base64".into())
+        );
+        // No comma, so no payload: refused in any case, never sent on as a URL.
+        for url in ["data:image/png;base64", " Data:image/png;base64 ", "data:"] {
+            assert_eq!(
+                req(url).check_image_urls(),
+                Err("image data URL has no data".into()),
+                "{url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn iso_bmff_images_are_sniffed_by_their_brand() {
+        let ftyp = |major: &[u8], compatible: &[&[u8]]| {
+            let size = 16 + 4 * compatible.len();
+            let mut b = (size as u32).to_be_bytes().to_vec();
+            b.extend_from_slice(b"ftyp");
+            b.extend_from_slice(major);
+            b.extend_from_slice(&[0, 0, 0, 0]);
+            for c in compatible {
+                b.extend_from_slice(c);
+            }
+            b.extend_from_slice(b"\0\0\0\x08meta");
+            b
+        };
+        assert_eq!(sniff_image_type(&ftyp(b"avif", &[])), Some("image/avif"));
+        assert_eq!(sniff_image_type(&ftyp(b"avis", &[])), Some("image/avif"));
+        assert_eq!(sniff_image_type(&ftyp(b"heic", &[])), Some("image/heic"));
+        assert_eq!(sniff_image_type(&ftyp(b"heix", &[])), Some("image/heic"));
+        // The generic HEIF brand takes the first image brand it is compatible with.
+        assert_eq!(
+            sniff_image_type(&ftyp(b"mif1", &[b"miaf", b"avif"])),
+            Some("image/avif")
+        );
+        assert_eq!(
+            sniff_image_type(&ftyp(b"mif1", &[b"heic", b"mif1"])),
+            Some("image/heic")
+        );
+        assert_eq!(sniff_image_type(&ftyp(b"mif1", &[])), Some("image/heif"));
+        // A brand past the box's end is not read.
+        let mut short = ftyp(b"mif1", &[b"avif"]);
+        short[3] = 16;
+        assert_eq!(sniff_image_type(&short), Some("image/heif"));
+        // Video and other ISO-BMFF files are not images.
+        assert_eq!(sniff_image_type(&ftyp(b"isom", &[b"avif"])), None);
+        assert_eq!(sniff_image_type(&ftyp(b"mp42", &[])), None);
+        assert_eq!(sniff_image_type(b"\0\0\0\x18ftyp"), None);
+        // A data URL with no media type is typed from its first 12 bytes.
+        use base64::Engine;
+        let heic = base64::engine::general_purpose::STANDARD.encode(ftyp(b"heic", &[b"mif1"]));
+        assert_eq!(
+            ImageSource::from_url(&format!("data:;base64,{heic}")),
+            ImageSource::Base64 {
+                media_type: "image/heic".into(),
+                data: heic
+            }
         );
     }
 

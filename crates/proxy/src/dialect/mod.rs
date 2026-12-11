@@ -571,6 +571,61 @@ mod tests {
     }
 
     #[test]
+    fn every_data_url_left_as_a_url_is_refused_even_with_no_comma() {
+        use crate::canonical::{ContentPart, ImageSource};
+        let chat = |url: String| {
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url}}
+            ]}]})
+        };
+        let responses = |url: String| {
+            json!({"model": "m", "input": [{"role": "user", "content": [
+                {"type": "input_image", "image_url": url}
+            ]}]})
+        };
+        let anthropic = |url: String| {
+            json!({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "url", "url": url}}
+            ]}]})
+        };
+        let clients: [(ApiDialect, &dyn Fn(String) -> Value); 3] = [
+            (ApiDialect::OpenaiChat, &chat),
+            (ApiDialect::OpenaiResponses, &responses),
+            (ApiDialect::AnthropicMessages, &anthropic),
+        ];
+        for (client, body) in clients {
+            for url in [
+                "data:image/png;base64",
+                "  DATA:image/png;base64  ",
+                "Data:",
+                "data:image/png,not-base64",
+            ] {
+                let req = parse_request(client, &body(url.into())).unwrap();
+                assert!(
+                    matches!(
+                        req.messages[0].content[0],
+                        ContentPart::Image {
+                            source: ImageSource::Url { .. }
+                        }
+                    ),
+                    "{client:?} {url:?}"
+                );
+                assert!(req.check_image_urls().is_err(), "{client:?} {url:?}");
+            }
+            let req = parse_request(client, &body("data:image/png;base64".into())).unwrap();
+            assert_eq!(
+                req.check_image_urls(),
+                Err("image data URL has no data".into()),
+                "{client:?}"
+            );
+            // A real remote URL is still left to the prefetch.
+            let req =
+                parse_request(client, &body("https://example.com/data:x.png".into())).unwrap();
+            assert_eq!(req.check_image_urls(), Ok(()), "{client:?}");
+        }
+    }
+
+    #[test]
     fn adaptive_thinking_has_a_neutral_default_in_every_dialect() {
         let bare = json!({"adaptive": true});
         assert_eq!(thinking_budget(&bare), Some(6_000));
