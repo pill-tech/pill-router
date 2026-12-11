@@ -20,6 +20,34 @@ permissions:
 # forever, and outside code never runs on Boat. The setup steps are no-ops there.
 # Boat bills per second, so every job has a timeout-minutes.
 jobs:
+  # Every commit above the cutoff in scripts/check-commit-identity.sh must have
+  # the project's noreply address as both author and committer. Pull requests
+  # check their own commits, not GitHub's merge commit; pushes check every
+  # commit above the cutoff, not only the new ones. Needs full history.
+  identity:
+    name: Commit identity
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'boat-small' }}
+    timeout-minutes: 5
+    steps:
+      # Without git, actions/checkout downloads a tarball with no history.
+      - name: Ensure git
+        run: |
+          if ! command -v git >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends git
+          fi
+          git --version
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify commit author and committer emails
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+        run: scripts/check-commit-identity.sh
+
   web:
     name: Web portal typecheck, build, test
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'boat' }}
@@ -94,9 +122,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Ensure shellcheck, ruby, python3, docker compose
+      - name: Ensure shellcheck, ruby, python3, git, docker compose
         run: |
           missing=()
+          command -v git >/dev/null || missing+=(git)
           command -v shellcheck >/dev/null || missing+=(shellcheck)
           command -v ruby >/dev/null || missing+=(ruby)
           command -v python3 >/dev/null || missing+=(python3)
@@ -109,9 +138,12 @@ jobs:
         run: |
           shellcheck --version
           shellcheck -s sh install.sh docker/entrypoint.sh
-          shellcheck scripts/render-homebrew-formula.sh scripts/test-packaging.sh scripts/test-docker.sh
+          shellcheck scripts/render-homebrew-formula.sh scripts/test-packaging.sh scripts/test-docker.sh \
+            scripts/check-commit-identity.sh scripts/test-commit-identity.sh
       - name: Installer and formula tests
         run: REQUIRE_RUBY=1 scripts/test-packaging.sh
+      - name: Commit identity guard tests
+        run: scripts/test-commit-identity.sh
       - name: Compose file
         run: docker compose config -q
 
