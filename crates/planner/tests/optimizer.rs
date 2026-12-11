@@ -992,9 +992,18 @@ fn one_post_restart_sample_is_not_measured_and_augment_never_double_counts() {
     };
     assert_ne!(weekly(&plan(&again)).source, CalibrationSource::Measured);
 
-    // A second, distinct observation later makes the tier measured.
+    // A second, distinct observation later, with the value recorded since
+    // the first, makes the tier measured.
     let mut later = i.clone();
     later.quotas = vec![quota("a", p, (0.0, 3), (60.0, 100))];
+    later.usage.push(UsageRollup {
+        hour: now() - Duration::hours(1),
+        model: "claude-opus-5-5".into(),
+        target: "acct:a".into(),
+        requests: 1,
+        api_equiv_usd: 12.0,
+        ..Default::default()
+    });
     cal.augment(&mut later, now());
     assert_eq!(later.calibration_samples.len(), 1);
     assert_eq!(weekly(&plan(&later)).source, CalibrationSource::Measured);
@@ -1205,6 +1214,7 @@ fn early_small_readings_do_not_let_a_dollar_hide_a_leased_window() {
         spent_usd: 0.40,
         utilization_frac: used,
         observed_at: now() - Duration::hours(40),
+        window_opened: None,
     };
     let history = vec![fam(0.05), fam(0.06)];
     let cal = Calibration::from_samples(&history);
@@ -1250,5 +1260,457 @@ fn early_small_readings_do_not_let_a_dollar_hide_a_leased_window() {
         "{} days: {}",
         rw.days_runway,
         rw.reason
+    );
+}
+
+/// One recorded row of `usd` on `target`, `hours_ago` before `at`.
+fn row_at(at: DateTime<Utc>, hours_ago: i64, target: &str, usd: f64) -> UsageRollup {
+    UsageRollup {
+        hour: at - Duration::hours(hours_ago),
+        model: "claude-opus-5-5".into(),
+        target: target.into(),
+        requests: 1,
+        api_equiv_usd: usd,
+        ..Default::default()
+    }
+}
+
+/// A `claude_gpt` family reading on `ag` (Antigravity pro) in the window that
+/// opened at `opened`.
+fn ag_reading(
+    used: f64,
+    spent: f64,
+    opened: DateTime<Utc>,
+    at: DateTime<Utc>,
+) -> CalibrationSample {
+    CalibrationSample {
+        account_id: "ag".into(),
+        tier_key: "antigravity:pro".into(),
+        kind: WindowKind::SevenDay,
+        scope: Some("claude_gpt".into()),
+        spent_usd: spent,
+        utilization_frac: used,
+        observed_at: at,
+        window_opened: Some(opened),
+    }
+}
+
+fn weekly(plan: &ResetPlan, tier: &str) -> TierCalibration {
+    plan.calibration
+        .iter()
+        .find(|c| c.kind == WindowKind::SevenDay && c.tier_key == tier)
+        .unwrap()
+        .clone()
+}
+
+/// Review 3, Note 1: a prior window measured `antigravity:pro` at $64.17.
+/// This window opened 48h ago; $3.50 was recorded at 5% used, then grant
+/// leases took the family to 50% with nothing more recorded. $3.50 passes
+/// both whole-window checks (10% of 0.5 × $64.17 ≈ $3.21 and 0.5 × $6 floor
+/// = $3.00), but the 45-point rise since the 5% reading has $0 behind it:
+/// the burn stays (about 2 days, not "14+ days") and the capacity stays put.
+#[test]
+fn early_window_spend_cannot_hide_a_later_leased_rise() {
+    let ag = SubscriptionProvider::Antigravity;
+    let measured = 64.17;
+    let opened = now() - Duration::hours(48);
+    let prior = opened - Duration::hours(168);
+    let history = vec![
+        ag_reading(0.30, 0.30 * measured, prior, prior + Duration::hours(60)),
+        ag_reading(0.50, 0.50 * measured, prior, prior + Duration::hours(100)),
+        ag_reading(0.05, 3.50, opened, opened + Duration::hours(1)),
+    ];
+    let cal = Calibration::from_samples(&history);
+    let c = cal.capacity("antigravity:pro", WindowKind::SevenDay);
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!(
+        (c.usd_per_window - measured).abs() < 1e-9,
+        "{}",
+        c.usd_per_window
+    );
+
+    let mut q = AccountQuota::new("ag", ag, now());
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+        50.0,
+        Some(now() + Duration::hours(120)),
+    ));
+    let usage = vec![row_at(now(), 47, "acct:ag", 3.50)];
+    let accounts = vec![account("ag", ag)];
+    let quotas = vec![q];
+    let key = StreamKey {
+        provider: ag,
+        scope: Some("claude_gpt".into()),
+    };
+    // Whole-window checks alone read the lane as metered.
+    assert!(quota_observed_rates(&accounts, &quotas, &usage, &cal, now()).is_empty());
+    let observed =
+        quota_observed_rates_with_history(&accounts, &quotas, &usage, &cal, &history, now());
+    let want = (0.5 * measured - 3.50) / 48.0;
+    assert!(
+        (observed.get(&key).copied().unwrap_or(0.0) - want).abs() < 1e-9,
+        "{observed:?}"
+    );
+
+    let mut i = input(accounts, quotas, vec![], usage);
+    i.calibration_samples = history;
+    let plan = plan(&i);
+    // The current 50% reading has no new value behind it: not calibrated from.
+    let c = weekly(&plan, "antigravity:pro");
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!(
+        (c.usd_per_window - measured).abs() < 1e-9,
+        "{}",
+        c.usd_per_window
+    );
+    let rw = plan.runway.iter().find(|r| r.provider == ag).unwrap();
+    assert!(rw.has_demand, "{}", rw.reason);
+    assert!(rw.runs_dry_at.is_some(), "{}", rw.reason);
+    assert!(
+        rw.days_runway < 2.5,
+        "{} days: {}",
+        rw.days_runway,
+        rw.reason
+    );
+}
+
+/// 32 planner passes over one window rising from 5% to 50% with the same
+/// $3.50 recorded keep one reading: capacity never collapses toward ~$11.
+#[test]
+fn flat_recorded_value_over_32_readings_does_not_shrink_capacity() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let usage = vec![row_at(now(), 47, "acct:a", 3.50)];
+    let used = |i: usize| 5.0 + i as f64 * 45.0 / 31.0;
+    let cal = SharedCalibration::new(32);
+    let mut derived = Vec::new();
+    let mut last = None;
+    for n in 0..32 {
+        let mut i = input(
+            vec![account("a", p)],
+            vec![quota("a", p, (0.0, 3), (used(n), 120))],
+            vec![],
+            usage.clone(),
+        );
+        derived.extend(pill_router_planner::calibration::derive_samples(
+            &i.accounts[0],
+            &i.quotas[0],
+            &i.usage,
+            now(),
+        ));
+        cal.augment(&mut i, now());
+        last = Some(i);
+    }
+    let kept = cal.samples();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!((kept[0].utilization_frac - 0.05).abs() < 1e-9);
+    assert_eq!(kept[0].window_opened, Some(now() - Duration::hours(48)));
+
+    let weekly_of = |samples: &[CalibrationSample]| {
+        Calibration::from_samples(samples).capacity("claude_code:pro", WindowKind::SevenDay)
+    };
+    let c = weekly_of(&kept);
+    assert_eq!(c.source, CalibrationSource::Nominal);
+    assert_eq!(c.usd_per_window, 120.0);
+    let c = weekly(&plan(&last.unwrap()), "claude_code:pro");
+    assert_eq!(c.usd_per_window, 120.0);
+
+    // All 32 readings handed to calibration at once: the same.
+    let weekly_derived: Vec<_> = derived
+        .into_iter()
+        .filter(|s| s.kind == WindowKind::SevenDay)
+        .collect();
+    assert_eq!(weekly_derived.len(), 32);
+    assert_eq!(weekly_of(&weekly_derived).usd_per_window, 120.0);
+
+    // With an earlier window measured at $64.17, that value stands.
+    let prior = now() - Duration::hours(48 + 168);
+    let mut with_prior = weekly_derived.clone();
+    for (u, h) in [(0.30, 60), (0.50, 100)] {
+        with_prior.push(CalibrationSample {
+            spent_usd: u * 64.17,
+            utilization_frac: u,
+            observed_at: prior + Duration::hours(h),
+            window_opened: Some(prior),
+            ..weekly_derived[0].clone()
+        });
+    }
+    let c = weekly_of(&with_prior);
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!(
+        (c.usd_per_window - 64.17).abs() < 1e-9,
+        "{}",
+        c.usd_per_window
+    );
+}
+
+/// A lane the router meters (10% → 30% → 50% → 80% with value recorded in
+/// step, true size $100) calibrates to $100 and adds no quota burn on top of
+/// its recorded demand.
+#[test]
+fn a_metered_lane_calibrates_true_and_is_not_counted_twice() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let rows = [
+        row_at(now(), 47, "acct:a", 10.0),
+        row_at(now(), 30, "acct:a", 20.0),
+        row_at(now(), 10, "acct:a", 20.0),
+        row_at(now(), 1, "acct:a", 30.0),
+    ];
+    let cal = SharedCalibration::new(32);
+    let mut last = None;
+    for (n, used) in [10.0, 30.0, 50.0, 80.0].into_iter().enumerate() {
+        let mut i = input(
+            vec![account("a", p)],
+            vec![quota("a", p, (0.0, 3), (used, 120))],
+            vec![],
+            rows[..=n].to_vec(),
+        );
+        cal.augment(&mut i, now());
+        last = Some(i);
+    }
+    let last = last.unwrap();
+    assert_eq!(cal.samples().len(), 4);
+    assert_eq!(last.calibration_samples.len(), 3);
+    let measured = Calibration::from_samples(&cal.samples());
+    let c = measured.capacity("claude_code:pro", WindowKind::SevenDay);
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!(
+        (c.usd_per_window - 100.0).abs() < 1e-6,
+        "{}",
+        c.usd_per_window
+    );
+    assert!(
+        quota_observed_rates_with_history(
+            &last.accounts,
+            &last.quotas,
+            &last.usage,
+            &measured,
+            &last.calibration_samples,
+            now(),
+        )
+        .is_empty()
+    );
+    let c = weekly(&plan(&last), "claude_code:pro");
+    assert!(
+        (c.usd_per_window - 100.0).abs() < 1e-6,
+        "{}",
+        c.usd_per_window
+    );
+    let (world, _) = build_world(&last);
+    let s = &world.demand.streams[&StreamKey::base(p)];
+    assert_eq!(s.observed_usd_per_hour, 0.0);
+}
+
+/// A provider reading that briefly lags or leads recorded value: the
+/// calibration skips the flat tick and heals on the next one, and the lane
+/// adds nothing while recorded value covers what the window shows.
+#[test]
+fn brief_poll_lag_heals_and_adds_nothing_when_recorded_covers_the_window() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let cal = SharedCalibration::new(32);
+    let step = |used: f64, recorded: f64| {
+        let mut i = input(
+            vec![account("a", p)],
+            vec![quota("a", p, (0.0, 3), (used, 120))],
+            vec![],
+            vec![row_at(now(), 20, "acct:a", recorded)],
+        );
+        cal.augment(&mut i, now());
+    };
+    step(20.0, 24.0);
+    step(22.0, 24.0); // provider ahead of the recorded value for a tick
+    step(25.0, 30.0);
+    let kept: Vec<f64> = cal.samples().iter().map(|s| s.utilization_frac).collect();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!((kept[0] - 0.20).abs() < 1e-9 && (kept[1] - 0.25).abs() < 1e-9);
+
+    // Router recorded $32 while the provider still showed 20%; it now shows
+    // 26% with nothing new recorded. The rise has no value behind it, but
+    // $32 covers 26% of $120, so nothing is added.
+    let opened = now() - Duration::hours(48);
+    let history = vec![CalibrationSample {
+        account_id: "a".into(),
+        tier_key: "claude_code:pro".into(),
+        kind: WindowKind::SevenDay,
+        scope: None,
+        spent_usd: 32.0,
+        utilization_frac: 0.20,
+        observed_at: now() - Duration::hours(2),
+        window_opened: Some(opened),
+    }];
+    let accounts = vec![account("a", p)];
+    let quotas = vec![quota("a", p, (0.0, 3), (26.0, 120))];
+    let usage = vec![row_at(now(), 20, "acct:a", 32.0)];
+    assert!(
+        quota_observed_rates_with_history(
+            &accounts,
+            &quotas,
+            &usage,
+            &Calibration::default(),
+            &history,
+            now(),
+        )
+        .is_empty()
+    );
+}
+
+/// A new window is a fresh start: the same utilization is not a repeat, and
+/// readings from the last window are not judged as the same window's rise.
+#[test]
+fn a_window_reset_starts_fresh_readings_and_checks() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let cal = SharedCalibration::new(32);
+    let at_week = |at: DateTime<Utc>| {
+        let mut q = AccountQuota::new("a", p, at);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            30.0,
+            Some(at + Duration::hours(120)),
+        ));
+        let mut i = input(
+            vec![account("a", p)],
+            vec![q],
+            vec![],
+            vec![row_at(at, 20, "acct:a", 36.0)],
+        );
+        i.now = at;
+        i
+    };
+    let mut first = at_week(now());
+    cal.augment(&mut first, now());
+    let next = now() + Duration::hours(168);
+    let mut second = at_week(next);
+    cal.augment(&mut second, next);
+    let kept = cal.samples();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_ne!(kept[0].window_opened, kept[1].window_opened);
+    // The last window's reading is history, not this snapshot's repeat.
+    assert_eq!(second.calibration_samples.len(), 1);
+    let c = weekly(&plan(&second), "claude_code:pro");
+    assert_eq!(c.source, CalibrationSource::Measured);
+
+    // Last window: 10% with $50 recorded. This window: 50% with $50
+    // recorded, which both whole-window checks call metered.
+    let opened = now() - Duration::hours(48);
+    let reading = |opened: DateTime<Utc>| CalibrationSample {
+        account_id: "a".into(),
+        tier_key: "claude_code:pro".into(),
+        kind: WindowKind::SevenDay,
+        scope: None,
+        spent_usd: 50.0,
+        utilization_frac: 0.10,
+        observed_at: opened + Duration::hours(1),
+        window_opened: Some(opened),
+    };
+    let accounts = vec![account("a", p)];
+    let quotas = vec![quota("a", p, (0.0, 3), (50.0, 120))];
+    let usage = vec![row_at(now(), 20, "acct:a", 50.0)];
+    let cal = Calibration::default();
+    let last_window = vec![reading(opened - Duration::hours(168))];
+    assert!(
+        quota_observed_rates_with_history(&accounts, &quotas, &usage, &cal, &last_window, now())
+            .is_empty()
+    );
+    // The same reading taken in this window: the 40-point rise has no value
+    // behind it, so the unexplained part is added.
+    let this_window = vec![reading(opened)];
+    let observed =
+        quota_observed_rates_with_history(&accounts, &quotas, &usage, &cal, &this_window, now());
+    let want = (0.5 * 120.0 - 50.0) / 48.0;
+    assert!(
+        (observed[&StreamKey::base(p)] - want).abs() < 1e-9,
+        "{observed:?}"
+    );
+}
+
+/// Review 1, P1-1: a redemption that keeps the window's clock drops use
+/// inside one window (80% → 5%) while recorded value keeps counting from the
+/// open. Readings are judged in the order they were taken, so the metered
+/// readings before the drop still count and capacity stays at its true $100
+/// instead of jumping to $600–$1,800.
+#[test]
+fn a_redemption_drop_inside_a_window_keeps_capacity_true() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let opened = now() - Duration::hours(100);
+    let resets = opened + Duration::hours(168);
+    // (hours after open, used %, value recorded in the hour before)
+    let steps = [
+        (10, 10.0, 10.0),
+        (20, 30.0, 20.0),
+        (30, 50.0, 20.0),
+        (40, 80.0, 30.0),
+        (50, 5.0, 5.0),
+        (60, 10.0, 5.0),
+    ];
+    let cal = SharedCalibration::new(32);
+    let mut rows = Vec::new();
+    let mut last = None;
+    for (h, used, usd) in steps {
+        let at = opened + Duration::hours(h);
+        rows.push(row_at(at, 1, "acct:a", usd));
+        let mut q = AccountQuota::new("a", p, at);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            used,
+            Some(resets),
+        ));
+        let mut i = input(vec![account("a", p)], vec![q], vec![], rows.clone());
+        i.now = at;
+        cal.augment(&mut i, at);
+        last = Some(i);
+    }
+    let kept = cal.samples();
+    assert_eq!(kept.len(), 6, "{kept:?}");
+    assert!(kept.iter().all(|s| s.window_opened == Some(opened)));
+    let spent: Vec<f64> = kept.iter().map(|s| s.spent_usd).collect();
+    assert_eq!(spent, vec![10.0, 30.0, 50.0, 80.0, 85.0, 90.0]);
+
+    let c = Calibration::from_samples(&kept).capacity("claude_code:pro", WindowKind::SevenDay);
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!(
+        (c.usd_per_window - 100.0).abs() < 1e-6,
+        "{}",
+        c.usd_per_window
+    );
+    let c = weekly(&plan(&last.unwrap()), "claude_code:pro");
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!(
+        (c.usd_per_window - 100.0).abs() < 1e-6,
+        "{}",
+        c.usd_per_window
+    );
+}
+
+/// Review 1, P2-1: an exact five-point rise (10% → 15%) is checked for the
+/// value recorded since, although `0.15 - 0.10` is just under `0.05`.
+#[test]
+fn an_exact_five_point_rise_is_checked_for_recorded_value() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let opened = now() - Duration::hours(48);
+    let accounts = vec![account("a", p)];
+    let quotas = vec![quota("a", p, (0.0, 3), (15.0, 120))];
+    // $12 recorded passes both whole-window checks at 15% of $120 ...
+    let usage = vec![row_at(now(), 20, "acct:a", 12.0)];
+    let cal = Calibration::default();
+    assert!(quota_observed_rates(&accounts, &quotas, &usage, &cal, now()).is_empty());
+    // ... but all of it was already recorded at 10%: the rise has no value
+    // behind it, so the unexplained part is added.
+    let history = vec![CalibrationSample {
+        account_id: "a".into(),
+        tier_key: "claude_code:pro".into(),
+        kind: WindowKind::SevenDay,
+        scope: None,
+        spent_usd: 12.0,
+        utilization_frac: 0.10,
+        observed_at: now() - Duration::hours(2),
+        window_opened: Some(opened),
+    }];
+    let rise = quotas[0].buckets[1].used_pct / 100.0 - history[0].utilization_frac;
+    assert!(rise < pill_router_planner::demand::MIN_RECENT_METERING_DELTA_UTIL);
+    let observed =
+        quota_observed_rates_with_history(&accounts, &quotas, &usage, &cal, &history, now());
+    let want = (0.15 * 120.0 - 12.0) / 48.0;
+    assert!(
+        (observed[&StreamKey::base(p)] - want).abs() < 1e-9,
+        "{observed:?}"
     );
 }

@@ -17,7 +17,10 @@ pub use calibration::{
     Calibration, CalibrationHistory, CalibrationSample, CalibrationSource, TierCalibration,
     WindowKind,
 };
-pub use demand::{DemandProfile, StreamKey, observed_burn_usd_per_hour, quota_observed_rates};
+pub use demand::{
+    DemandProfile, StreamKey, observed_burn_usd_per_hour, quota_observed_rates,
+    quota_observed_rates_with_history,
+};
 pub use executor::RedemptionExecutor;
 pub use optimizer::{auto_due, build_world, evaluate_schedule, plan, provider_name, runway_parts};
 pub use scheduler::{AutoConsumeScheduler, PlannerInputSource, SchedulerRun, SharedCalibration};

@@ -46,13 +46,6 @@ impl std::fmt::Debug for SharedCalibration {
     }
 }
 
-fn same_observation(a: &CalibrationSample, b: &CalibrationSample) -> bool {
-    a.account_id == b.account_id
-        && a.kind == b.kind
-        && a.scope == b.scope
-        && (a.utilization_frac - b.utilization_frac).abs() < 0.01
-}
-
 impl SharedCalibration {
     pub fn new(per_key_limit: usize) -> Self {
         Self {
@@ -77,11 +70,11 @@ impl SharedCalibration {
             hist.push(s.clone());
         }
         for s in hist.all() {
-            let duplicate = current.iter().any(|c| same_observation(c, &s))
+            let duplicate = current.iter().any(|c| c.same_observation(&s))
                 || input
                     .calibration_samples
                     .iter()
-                    .any(|c| same_observation(c, &s));
+                    .any(|c| c.same_observation(&s));
             if !duplicate {
                 input.calibration_samples.push(s);
             }

@@ -12,6 +12,12 @@
 //! feed the borrowed ratio. A sample that values a full window at a tiny share
 //! of its plan's default size is rejected: a stray recorded prompt on a window
 //! used mostly outside the router must not collapse the tier's capacity.
+//!
+//! Readings from the same window are incremental: once a reading is kept, a
+//! later one at higher utilization counts only if the router recorded enough
+//! new value since then to pass the same floor for the extra share. Use that
+//! the router never sees (direct token leases) raises utilization with no new
+//! recorded value, and must not drag the tier's capacity down.
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -67,6 +73,15 @@ pub const MIN_OBSERVED_ELAPSED_HOURS_5H: f64 = 1.0;
 /// Shortest window age used to read a weekly window's burn rate, so a burst
 /// right after a weekly reset is not projected over the whole week.
 pub const MIN_OBSERVED_ELAPSED_HOURS_7D: f64 = 6.0;
+/// Two readings whose windows opened within this many seconds of each other
+/// read the same window (providers jitter `resets_at` between polls).
+pub const SAME_WINDOW_TOLERANCE_SECS: i64 = 1800;
+
+/// Whether two window open times name the same window
+/// ([`SAME_WINDOW_TOLERANCE_SECS`]).
+pub fn same_window(a: DateTime<Utc>, b: DateTime<Utc>) -> bool {
+    (a - b).num_seconds().abs() <= SAME_WINDOW_TOLERANCE_SECS
+}
 
 /// Default (uncalibrated) USD value of one full window for a tier.
 pub fn nominal_window_usd(tier_key: &str, kind: WindowKind) -> f64 {
@@ -209,6 +224,10 @@ pub struct CalibrationSample {
     pub spent_usd: f64,
     pub utilization_frac: f64,
     pub observed_at: DateTime<Utc>,
+    /// When the window the reading was taken in opened; `None` for readings
+    /// recorded before windows were tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_opened: Option<DateTime<Utc>>,
 }
 
 impl CalibrationSample {
@@ -224,6 +243,57 @@ impl CalibrationSample {
         .filter(|v| {
             *v >= MIN_CALIBRATION_NOMINAL_SHARE * nominal_window_usd(&self.tier_key, self.kind)
         })
+    }
+
+    /// Whether both readings name a known window and it is the same one.
+    pub fn in_same_window(&self, other: &CalibrationSample) -> bool {
+        matches!(
+            (self.window_opened, other.window_opened),
+            (Some(a), Some(b)) if same_window(a, b)
+        )
+    }
+
+    /// Whether `other` repeats this reading: same account, window kind and
+    /// family, utilization within one point, and not from a different window
+    /// (readings without a known window compare on utilization alone).
+    pub fn same_observation(&self, other: &CalibrationSample) -> bool {
+        let different_window = matches!(
+            (self.window_opened, other.window_opened),
+            (Some(a), Some(b)) if !same_window(a, b)
+        );
+        self.account_id == other.account_id
+            && self.kind == other.kind
+            && self.scope == other.scope
+            && (self.utilization_frac - other.utilization_frac).abs() < 0.01
+            && !different_window
+    }
+
+    /// Whether this reading, later in the same window than `prev` (the last
+    /// kept reading) at higher utilization, is explained by value the router
+    /// recorded since `prev`: the new value must pass the calibration floor
+    /// ([`MIN_CALIBRATION_NOMINAL_SHARE`]) for the extra share used.
+    /// Readings at or below `prev`'s utilization are not judged here.
+    pub fn incremental_spend_ok(&self, prev: &CalibrationSample) -> bool {
+        let delta_util = self.utilization_frac - prev.utilization_frac;
+        if delta_util.is_nan() || delta_util <= 0.0 {
+            return true;
+        }
+        let delta_spent = (self.spent_usd - prev.spent_usd).max(0.0);
+        delta_spent > 0.0
+            && delta_spent
+                >= delta_util
+                    * MIN_CALIBRATION_NOMINAL_SHARE
+                    * nominal_window_usd(&self.tier_key, self.kind)
+    }
+
+    /// Whether this reading counts after `prev`, the last kept reading of its
+    /// account, window kind and family: it does not repeat `prev`
+    /// ([`Self::same_observation`]) and, in the same window, any rise is
+    /// explained by value recorded since ([`Self::incremental_spend_ok`]).
+    /// The one rule [`CalibrationHistory::push`] and calibration both use.
+    pub fn counts_after(&self, prev: &CalibrationSample) -> bool {
+        !prev.same_observation(self)
+            && (!prev.in_same_window(self) || self.incremental_spend_ok(prev))
     }
 }
 
@@ -274,7 +344,7 @@ impl Calibration {
         // (tier, kind) -> (account, family) -> estimates
         type Groups = BTreeMap<(String, Option<String>), Vec<f64>>;
         let mut grouped: BTreeMap<(String, WindowKind), Groups> = BTreeMap::new();
-        for s in samples {
+        for s in kept_samples(samples) {
             if let Some(v) = s.full_window_usd() {
                 grouped
                     .entry((s.tier_key.clone(), s.kind))
@@ -366,6 +436,65 @@ impl Calibration {
     }
 }
 
+/// The readings calibration may use. Readings without a known window are all
+/// kept (older behavior). Readings with one are grouped per account, window
+/// kind, family and window, walked in the order they were taken
+/// (`(observed_at, utilization_frac)`), and kept by the rule
+/// [`CalibrationHistory::push`] uses: each must
+/// [`CalibrationSample::counts_after`] the last kept one. A repeat is
+/// dropped, a rise counts only with enough value recorded since, and a drop
+/// (a redemption that keeps the window's clock) is kept without discarding
+/// the readings before it.
+fn kept_samples(samples: &[CalibrationSample]) -> Vec<&CalibrationSample> {
+    type Lane = (String, String, WindowKind, Option<String>);
+    let mut out = Vec::new();
+    let mut lanes: BTreeMap<Lane, Vec<&CalibrationSample>> = BTreeMap::new();
+    for s in samples {
+        if s.window_opened.is_none() {
+            out.push(s);
+        } else if s.full_window_usd().is_some() {
+            lanes
+                .entry((
+                    s.tier_key.clone(),
+                    s.account_id.clone(),
+                    s.kind,
+                    s.scope.clone(),
+                ))
+                .or_default()
+                .push(s);
+        }
+    }
+    for (_, mut lane) in lanes {
+        lane.sort_by_key(|s| s.window_opened);
+        // Split into windows: a reading opens a new window when it is not
+        // within the tolerance of the first reading of the current one.
+        let mut windows: Vec<Vec<&CalibrationSample>> = Vec::new();
+        for s in lane {
+            match windows.last_mut() {
+                Some(w) if w[0].in_same_window(s) => w.push(s),
+                _ => windows.push(vec![s]),
+            }
+        }
+        for mut w in windows {
+            w.sort_by(|a, b| {
+                a.observed_at.cmp(&b.observed_at).then(
+                    a.utilization_frac
+                        .partial_cmp(&b.utilization_frac)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+            });
+            let mut prev: Option<&CalibrationSample> = None;
+            for s in w {
+                if prev.is_none_or(|p| s.counts_after(p)) {
+                    out.push(s);
+                    prev = Some(s);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Derive one sample per window kind from an account's live quota and its
 /// API-equivalent burn since the window opened (`resets_at - window length`),
 /// both as of the quota snapshot ([`active_window`]).
@@ -418,6 +547,7 @@ pub fn derive_samples(
                 spent_usd: w.recorded_usd(account, quota, b, usage),
                 utilization_frac: b.used_pct / 100.0,
                 observed_at: now,
+                window_opened: Some(w.opened),
             });
         }
     }
@@ -439,8 +569,12 @@ impl CalibrationHistory {
         }
     }
 
-    /// Record a sample unless it duplicates the latest one for that
-    /// account/window/family (utilization moved less than one point).
+    /// Record a sample unless it does not count after the latest one for
+    /// that account/window/family ([`CalibrationSample::counts_after`]): it
+    /// repeats it, or rises in the same window without the router recording
+    /// enough new value since.
+    /// A rejected rise leaves the latest sample in place, so a reading that
+    /// briefly ran ahead of recorded value counts once the value catches up.
     pub fn push(&mut self, s: CalibrationSample) {
         if s.full_window_usd().is_none() {
             return;
@@ -449,10 +583,8 @@ impl CalibrationHistory {
             .samples
             .entry((s.account_id.clone(), s.kind, s.scope.clone()))
             .or_default();
-        if let Some(last) = q.back() {
-            if (last.utilization_frac - s.utilization_frac).abs() < 0.01 {
-                return;
-            }
+        if q.back().is_some_and(|last| !s.counts_after(last)) {
+            return;
         }
         q.push_back(s);
         while q.len() > self.per_key_limit {
@@ -486,6 +618,7 @@ mod tests {
             spent_usd: spent,
             utilization_frac: util,
             observed_at: Utc::now(),
+            window_opened: None,
         }
     }
 
@@ -716,5 +849,232 @@ mod tests {
         let mut hist = CalibrationHistory::new(8);
         hist.push(tiny);
         assert!(hist.all().is_empty());
+    }
+
+    fn opened() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-05T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// A pro weekly reading taken in the window that opened at `opened`.
+    fn w(spent: f64, util: f64, opened: DateTime<Utc>) -> CalibrationSample {
+        CalibrationSample {
+            window_opened: Some(opened),
+            observed_at: opened + Duration::minutes((util * 10_000.0) as i64),
+            ..s("a", "claude_code:pro", WindowKind::SevenDay, spent, util)
+        }
+    }
+
+    /// 32 readings from 5% to 50% used with the same $3.50 recorded.
+    fn flat(opened: DateTime<Utc>) -> Vec<CalibrationSample> {
+        (0..32)
+            .map(|i| w(3.50, 0.05 + i as f64 * 0.45 / 31.0, opened))
+            .collect()
+    }
+
+    #[test]
+    fn readings_from_different_windows_are_never_the_same_observation() {
+        let t = opened();
+        assert!(same_window(
+            t,
+            t + Duration::seconds(SAME_WINDOW_TOLERANCE_SECS)
+        ));
+        assert!(!same_window(
+            t,
+            t - Duration::seconds(SAME_WINDOW_TOLERANCE_SECS + 1)
+        ));
+        let a = w(36.0, 0.30, t);
+        // Same utilization, window jittered by ten minutes: a repeat.
+        assert!(a.same_observation(&w(36.0, 0.305, t + Duration::minutes(10))));
+        // Same utilization a week later: a new window, not a repeat.
+        assert!(!a.same_observation(&w(36.0, 0.30, t + Duration::days(7))));
+        // Without a known window, utilization alone decides (older readings).
+        let legacy = s("a", "claude_code:pro", WindowKind::SevenDay, 36.0, 0.30);
+        assert!(a.same_observation(&legacy));
+        assert!(legacy.same_observation(&a));
+    }
+
+    #[test]
+    fn history_keeps_only_rises_the_router_recorded() {
+        let t = opened();
+        // Lease-driven rise from 5% to 50% with nothing more recorded.
+        let mut hist = CalibrationHistory::new(32);
+        for r in flat(t) {
+            hist.push(r);
+        }
+        assert_eq!(hist.all().len(), 1, "{:?}", hist.all());
+        assert_eq!(hist.all()[0].utilization_frac, 0.05);
+        let c = hist
+            .calibration()
+            .capacity("claude_code:pro", WindowKind::SevenDay);
+        assert_eq!(c.source, CalibrationSource::Nominal);
+        assert_eq!(c.usd_per_window, 120.0);
+
+        // A reading briefly ahead of recorded value is skipped, and the next
+        // one is judged against the last kept reading, so it heals.
+        let mut hist = CalibrationHistory::new(32);
+        hist.push(w(24.0, 0.20, t));
+        hist.push(w(24.0, 0.22, t));
+        assert_eq!(hist.all().len(), 1);
+        hist.push(w(30.0, 0.25, t));
+        let kept: Vec<f64> = hist.all().iter().map(|r| r.utilization_frac).collect();
+        assert_eq!(kept, vec![0.20, 0.25]);
+        let c = hist
+            .calibration()
+            .capacity("claude_code:pro", WindowKind::SevenDay);
+        assert_eq!(c.source, CalibrationSource::Measured);
+        assert!(
+            (c.usd_per_window - 120.0).abs() < 1e-9,
+            "{}",
+            c.usd_per_window
+        );
+
+        // The next window starts fresh: the same utilization and value is a
+        // new reading, with no rise to judge against the old window.
+        let next = t + Duration::days(7);
+        hist.push(w(30.0, 0.25, next));
+        assert_eq!(hist.all().len(), 3);
+        assert_eq!(hist.all()[2].window_opened, Some(next));
+    }
+
+    #[test]
+    fn calibration_applies_the_same_window_guard() {
+        let t = opened();
+        // 32 flat readings, in any order: only the first counts.
+        let mut readings = flat(t);
+        readings.reverse();
+        let c =
+            Calibration::from_samples(&readings).capacity("claude_code:pro", WindowKind::SevenDay);
+        assert_eq!(c.source, CalibrationSource::Nominal);
+        assert_eq!(c.usd_per_window, 120.0);
+
+        // The same readings without a known window keep the older behavior,
+        // which is what dragged capacity toward ~$11.
+        let legacy: Vec<_> = readings
+            .iter()
+            .cloned()
+            .map(|r| CalibrationSample {
+                window_opened: None,
+                ..r
+            })
+            .collect();
+        let c =
+            Calibration::from_samples(&legacy).capacity("claude_code:pro", WindowKind::SevenDay);
+        assert_eq!(c.source, CalibrationSource::Measured);
+        assert!(c.usd_per_window < 20.0, "{}", c.usd_per_window);
+
+        // Proportional value (true size $100) is measured as is; a repeat at
+        // the same utilization is dropped without dividing by zero.
+        let metered = vec![
+            w(80.0, 0.80, t),
+            w(50.0, 0.50, t),
+            w(50.0, 0.50, t),
+            w(30.0, 0.30, t),
+            w(10.0, 0.10, t),
+        ];
+        let c =
+            Calibration::from_samples(&metered).capacity("claude_code:pro", WindowKind::SevenDay);
+        assert_eq!(c.source, CalibrationSource::Measured);
+        assert!(
+            (c.usd_per_window - 100.0).abs() < 1e-9,
+            "{}",
+            c.usd_per_window
+        );
+        assert_eq!(kept_samples(&metered).len(), 4);
+
+        // Each window is judged on its own: two windows with one flat
+        // reading each are two readings.
+        let two = vec![w(36.0, 0.30, t), w(36.0, 0.30, t + Duration::days(7))];
+        let c = Calibration::from_samples(&two).capacity("claude_code:pro", WindowKind::SevenDay);
+        assert_eq!(c.source, CalibrationSource::Measured);
+        assert!(
+            (c.usd_per_window - 120.0).abs() < 1e-9,
+            "{}",
+            c.usd_per_window
+        );
+    }
+
+    #[test]
+    fn a_drop_inside_a_window_keeps_the_readings_before_it() {
+        let t = opened();
+        // True size $100, then a redemption that keeps the window's clock:
+        // use falls to 5% while recorded value keeps counting from the open.
+        let at = |spent: f64, util: f64, hours: i64| CalibrationSample {
+            observed_at: t + Duration::hours(hours),
+            ..w(spent, util, t)
+        };
+        let readings = vec![
+            at(10.0, 0.10, 10),
+            at(30.0, 0.30, 20),
+            at(50.0, 0.50, 30),
+            at(80.0, 0.80, 40),
+            at(85.0, 0.05, 50),
+            at(90.0, 0.10, 60),
+        ];
+        let utils = |kept: Vec<&CalibrationSample>| -> Vec<f64> {
+            kept.iter().map(|r| r.utilization_frac).collect()
+        };
+        assert_eq!(
+            utils(kept_samples(&readings)),
+            vec![0.10, 0.30, 0.50, 0.80, 0.05, 0.10]
+        );
+        let measured = |samples: &[CalibrationSample]| {
+            Calibration::from_samples(samples).capacity("claude_code:pro", WindowKind::SevenDay)
+        };
+        let c = measured(&readings);
+        assert_eq!(c.source, CalibrationSource::Measured);
+        assert!(
+            (c.usd_per_window - 100.0).abs() < 1e-9,
+            "{}",
+            c.usd_per_window
+        );
+        // Handed over in any order, the readings are walked as taken.
+        let mut shuffled = readings.clone();
+        shuffled.reverse();
+        shuffled.swap(1, 4);
+        assert!((measured(&shuffled).usd_per_window - 100.0).abs() < 1e-9);
+
+        // History keeps the same readings in arrival order.
+        let mut hist = CalibrationHistory::new(32);
+        for r in readings.iter().cloned() {
+            hist.push(r);
+        }
+        assert_eq!(hist.all(), readings);
+        assert!(
+            (hist
+                .calibration()
+                .capacity("claude_code:pro", WindowKind::SevenDay)
+                .usd_per_window
+                - 100.0)
+                .abs()
+                < 1e-9
+        );
+
+        // 32 flat readings taken at the same instant still keep only one.
+        let same_instant: Vec<_> = flat(t)
+            .into_iter()
+            .rev()
+            .map(|r| CalibrationSample {
+                observed_at: t,
+                ..r
+            })
+            .collect();
+        assert_eq!(kept_samples(&same_instant).len(), 1);
+        let c = measured(&same_instant);
+        assert_eq!(c.source, CalibrationSource::Nominal);
+        assert_eq!(c.usd_per_window, 120.0);
+    }
+
+    #[test]
+    fn older_json_without_a_window_still_parses() {
+        let r = w(36.0, 0.30, opened());
+        let mut v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("window_opened").is_some());
+        v.as_object_mut().unwrap().remove("window_opened");
+        let back: CalibrationSample = serde_json::from_value(v).unwrap();
+        assert_eq!(back.window_opened, None);
+        let legacy = serde_json::to_value(&back).unwrap();
+        assert!(legacy.get("window_opened").is_none());
     }
 }

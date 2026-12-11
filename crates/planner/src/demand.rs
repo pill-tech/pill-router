@@ -12,6 +12,10 @@
 //! the window's used share is worth, or values a full window below the tier's
 //! calibration floor, the unexplained part is added as a steady burn
 //! ([`quota_observed_rates`], [`DemandProfile::add_observed_quota_burn`]).
+//! With earlier readings of the same window, the rise since the latest one at
+//! least [`MIN_RECENT_METERING_DELTA_UTIL`] lower must be explained the same
+//! way ([`quota_observed_rates_with_history`]): value recorded early in a
+//! window cannot hide a later rise the router never saw.
 
 use chrono::{DateTime, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -24,8 +28,8 @@ use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
 use pill_router_core::usage::UsageRollup;
 
 use crate::calibration::{
-    Calibration, MIN_CALIBRATION_NOMINAL_SHARE, WindowKind, active_window, nominal_window_usd,
-    tier_key,
+    Calibration, CalibrationSample, MIN_CALIBRATION_NOMINAL_SHARE, WindowKind, active_window,
+    nominal_window_usd, same_window, tier_key,
 };
 
 pub const WEIGHT_24H: f64 = 0.6;
@@ -38,6 +42,10 @@ pub const MAX_HORIZON_DAYS: u32 = 30;
 /// unexplained part is usage the router never saw (direct token leases, or
 /// only small estimated rows such as interactive prompts).
 pub const MIN_EXPLAINED_SHARE: f64 = 0.10;
+/// Smallest rise in a window's used share, since an earlier reading of the
+/// same window, that is checked for recorded value on its own (smaller rises
+/// are within the providers' whole-percent rounding).
+pub const MIN_RECENT_METERING_DELTA_UTIL: f64 = 0.05;
 
 /// A demand stream: provider plus optional scope (family or scoped allowance).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -237,11 +245,30 @@ pub fn observed_burn_usd_per_hour(
 /// Per-family windows (Antigravity) feed that family's stream; account-wide
 /// windows feed the provider's base stream. The weekly window is preferred;
 /// the 5h window is used only without one.
+///
+/// Same as [`quota_observed_rates_with_history`] without earlier readings.
 pub fn quota_observed_rates(
     accounts: &[AccountConfig],
     quotas: &[AccountQuota],
     usage: &[UsageRollup],
     calibration: &Calibration,
+    now: DateTime<Utc>,
+) -> BTreeMap<StreamKey, f64> {
+    quota_observed_rates_with_history(accounts, quotas, usage, calibration, &[], now)
+}
+
+/// [`quota_observed_rates`], with `history`: earlier readings (not the
+/// current snapshot's). When one of them was taken in the same window at
+/// least [`MIN_RECENT_METERING_DELTA_UTIL`] below the current used share (the
+/// highest such, then the latest), the rise since it must pass the same two
+/// checks on the value recorded since it; otherwise the lane is not metered
+/// and its unexplained part is added as usual.
+pub fn quota_observed_rates_with_history(
+    accounts: &[AccountConfig],
+    quotas: &[AccountQuota],
+    usage: &[UsageRollup],
+    calibration: &Calibration,
+    history: &[CalibrationSample],
     now: DateTime<Utc>,
 ) -> BTreeMap<StreamKey, f64> {
     let mut out: BTreeMap<StreamKey, f64> = BTreeMap::new();
@@ -300,8 +327,38 @@ pub fn quota_observed_rates(
             let recorded = w.recorded_usd(a, q, bucket, usage);
             let nominal_floor = MIN_CALIBRATION_NOMINAL_SHARE
                 * nominal_window_usd(&tier_key(a.provider, &a.plan_tier), w.kind);
-            if recorded >= MIN_EXPLAINED_SHARE * implied && recorded >= w.used_frac * nominal_floor
-            {
+            let explains = |recorded: f64, used: f64, implied: f64| {
+                recorded >= MIN_EXPLAINED_SHARE * implied && recorded >= used * nominal_floor
+            };
+            // Tolerance so an exact five-point rise counts (`0.15 - 0.10` is
+            // `0.04999...` in floating point).
+            let min_rise = MIN_RECENT_METERING_DELTA_UTIL - 1e-9;
+            let prev = history
+                .iter()
+                .filter(|s| {
+                    s.account_id == a.id
+                        && s.kind == w.kind
+                        && s.scope == scope
+                        && s.window_opened.is_some_and(|o| same_window(o, w.opened))
+                        && s.spent_usd.is_finite()
+                        && s.spent_usd >= 0.0
+                        && w.used_frac - s.utilization_frac >= min_rise
+                })
+                .max_by(|x, y| {
+                    x.utilization_frac
+                        .partial_cmp(&y.utilization_frac)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(x.observed_at.cmp(&y.observed_at))
+                });
+            let recent = prev.is_none_or(|p| {
+                let delta_used = w.used_frac - p.utilization_frac;
+                explains(
+                    (recorded - p.spent_usd).max(0.0),
+                    delta_used,
+                    delta_used * cap,
+                )
+            });
+            if explains(recorded, w.used_frac, implied) && recent {
                 continue;
             }
             let rate = (implied - recorded).max(0.0) / w.elapsed_hours();

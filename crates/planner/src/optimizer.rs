@@ -41,7 +41,7 @@ use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::routing::{RoutingHint, RoutingHintKind};
 
 use crate::calibration::{Calibration, WindowKind, derive_samples, tier_key};
-use crate::demand::{DemandProfile, quota_observed_rates};
+use crate::demand::{DemandProfile, quota_observed_rates_with_history};
 use crate::simulator::{
     DRY_FRAC, Schedule, SimResult, WindowSel, World, attach_grants, build_accounts, clear_targets,
     recoverable,
@@ -446,12 +446,7 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         if let Some(q) = input.quotas.iter().find(|q| q.account_id == a.id) {
             for s in derive_samples(a, q, &input.usage, now) {
                 // The same observation passed in as history must not count twice.
-                let dup = samples.iter().any(|x| {
-                    x.account_id == s.account_id
-                        && x.kind == s.kind
-                        && x.scope == s.scope
-                        && (x.utilization_frac - s.utilization_frac).abs() < 0.01
-                });
+                let dup = samples.iter().any(|x| x.same_observation(&s));
                 if !dup {
                     samples.push(s);
                 }
@@ -466,11 +461,14 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         &input.quotas,
         input.config.horizon_days,
     );
-    demand.add_observed_quota_burn(&quota_observed_rates(
+    // Earlier readings (not this snapshot's) tell how much of the window's
+    // recent rise the router recorded.
+    demand.add_observed_quota_burn(&quota_observed_rates_with_history(
         &input.accounts,
         &input.quotas,
         &input.usage,
         &calibration,
+        &input.calibration_samples,
         now,
     ));
     let hours = demand.horizon_hours.max(1) as usize;
