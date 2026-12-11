@@ -25,9 +25,10 @@ pub use antigravity::{
 pub use muse::{MusePoller, parse_muse_usage_json, parse_muse_usage_text};
 pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
 pub use poll_loop::{
-    ANTIGRAVITY_POLL_TIMEOUT, AccountHealth, DEFAULT_POLL_TIMEOUT, POLL_CLEAR_MAX_GENERAL_PCT,
-    PollerLoop, PostPollHook, apply_poll_result, apply_poll_result_at,
-    backfill_plan_tiers_from_vault,
+    ANTIGRAVITY_POLL_TIMEOUT, AccountHealth, DEFAULT_POLL_TIMEOUT, GRANT_QUOTA_SETTLE_SECS,
+    LOCK_REASON_GRANT_QUOTA_EXHAUSTED, POLL_CLEAR_MAX_GENERAL_PCT, PollerLoop, PostPollHook,
+    apply_poll_result, apply_poll_result_at, backfill_plan_tiers_from_vault,
+    is_grant_quota_exhausted_lock,
 };
 pub(crate) use poll_loop::{persist_plan_tiers, plan_tier_change, with_current_label};
 pub use redeem::{

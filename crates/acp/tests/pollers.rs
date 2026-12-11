@@ -1682,35 +1682,374 @@ async fn transient_and_no_project_locks_survive_a_healthy_poll() {
     assert!(lock.reason.starts_with(LOCK_REASON_NO_PROJECT));
 }
 
+/// A clean active Antigravity poll: `family_five_hour` and `family_seven_day`
+/// for the `gemini` and `claude_gpt` families at the given shares used.
+fn antigravity_poll(gemini: f64, claude_gpt: f64) -> pill_router_acp::PollResult {
+    use pill_router_core::quota::{BucketKey, QuotaBucket};
+    let reset = chrono::Utc::now() + chrono::Duration::hours(4);
+    let mut buckets = Vec::new();
+    for (family, pct) in [("gemini", gemini), ("claude_gpt", claude_gpt)] {
+        for kind in [BucketKind::FamilyFiveHour, BucketKind::FamilySevenDay] {
+            buckets.push(QuotaBucket::new(
+                BucketKey::scoped(kind, family),
+                pct,
+                Some(reset),
+            ));
+        }
+    }
+    pill_router_acp::PollResult {
+        buckets,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn grant_quota_exhausted_lock_reasons_match_exactly() {
+    use pill_router_acp::pollers::{
+        LOCK_REASON_GRANT_QUOTA_EXHAUSTED, is_grant_quota_exhausted_lock,
+    };
+    assert_eq!(LOCK_REASON_GRANT_QUOTA_EXHAUSTED, "grant:quota_exhausted");
+    assert!(is_grant_quota_exhausted_lock("grant:quota_exhausted"));
+    assert!(is_grant_quota_exhausted_lock(
+        "grant:quota_exhausted: Usage Limit Reached"
+    ));
+    for other in [
+        "grant:quota_exhausted_soon",
+        "grant:quota_exhaustedx: y",
+        "grant:quota",
+        "grant:rate_limited: quota_exhausted",
+        "grant:needs_signin",
+        "quota_exhausted",
+        "harness quota exhausted",
+        "",
+    ] {
+        assert!(!is_grant_quota_exhausted_lock(other), "{other}");
+    }
+}
+
 #[tokio::test]
 async fn grant_lifecycle_locks_survive_a_healthy_poll() {
-    use pill_router_acp::pollers::apply_poll_result_at;
+    use pill_router_acp::antigravity_project::LOCK_REASON_NO_PROJECT;
+    use pill_router_acp::pollers::{GRANT_QUOTA_SETTLE_SECS, apply_poll_result_at};
     use pill_router_core::routing::LockKind;
+    // Well past the quota settle window: only the reason keeps these locks.
+    let past_settle = chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS * 10);
     for reason in [
         "grant:needs_signin",
+        LOCK_REASON_NO_PROJECT,
         "grant:token_unavailable",
         "grant:unauthorized",
+        "grant:unauthorized: bad token",
+        "grant:rate_limited",
+        "grant:rate_limited: quota_exhausted",
+        "grant:quota_exhausted_soon",
+        "grant:something_new",
+    ] {
+        for (provider, r) in [
+            (
+                SubscriptionProvider::ClaudeCode,
+                claude_poll(Some(10.0), 50.0),
+            ),
+            (
+                SubscriptionProvider::Antigravity,
+                antigravity_poll(10.0, 0.0),
+            ),
+        ] {
+            let (e, _) = setup().await;
+            let a = account("a1", provider);
+            let locked_at = hard_lock(&e, "a1", reason);
+            apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + past_settle)).unwrap();
+            let lock = e
+                .pool
+                .locks()
+                .get("acct:a1", e.pool.now())
+                .unwrap_or_else(|| panic!("{reason} ({provider:?}): the grant lock must stay"));
+            assert_eq!(lock.kind, LockKind::Hard, "{reason}");
+            assert_eq!(lock.reason, reason);
+        }
+    }
+}
+
+#[tokio::test]
+async fn grant_quota_exhausted_lock_waits_out_the_settle_window_then_clears() {
+    use pill_router_acp::pollers::{GRANT_QUOTA_SETTLE_SECS, apply_poll_result_at};
+    let settle = chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS);
+    for reason in [
         "grant:quota_exhausted",
+        "grant:quota_exhausted: Usage Limit Reached. Resets in 51m",
     ] {
         let (e, _) = setup().await;
-        let a = account("a1", SubscriptionProvider::ClaudeCode);
-        let locked_at = hard_lock(&e, "a1", reason);
+        let a = account("ag1", SubscriptionProvider::Antigravity);
+        let locked_at = hard_lock(&e, "ag1", reason);
+        let r = antigravity_poll(20.0, 0.0);
+        for early in [
+            chrono::Duration::seconds(1),
+            chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS - 1),
+            settle - chrono::Duration::milliseconds(1),
+        ] {
+            let status =
+                apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + early)).unwrap();
+            assert_eq!(status, "active");
+            let lock = e
+                .pool
+                .locks()
+                .get("acct:ag1", e.pool.now())
+                .unwrap_or_else(|| panic!("{reason}: kept {early} after the lock"));
+            assert_eq!(lock.reason, reason);
+        }
+        apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + settle)).unwrap();
+        assert!(
+            e.pool.locks().get("acct:ag1", e.pool.now()).is_none(),
+            "{reason}: cleared once settled"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grant_quota_exhausted_lock_stays_while_any_family_window_is_out() {
+    use pill_router_acp::pollers::{GRANT_QUOTA_SETTLE_SECS, apply_poll_result_at};
+    use pill_router_core::quota::{BucketKey, QuotaBucket};
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    let locked_at = hard_lock(&e, "ag1", "grant:quota_exhausted");
+    let after = Some(locked_at + chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS + 1));
+    let one_bucket = |kind: BucketKind, family: &str, pct: f64, eligible: bool| {
+        let mut r = antigravity_poll(10.0, 0.0);
+        let b = r
+            .buckets
+            .iter_mut()
+            .find(|b| b.key == BucketKey::scoped(kind, family))
+            .unwrap();
+        b.used_pct = pct;
+        b.eligible = eligible;
+        r
+    };
+    let mut scoped_only = antigravity_poll(10.0, 0.0);
+    scoped_only.buckets = vec![QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "gemini"),
+        10.0,
+        None,
+    )];
+    for (what, r) in [
+        ("gemini at 100%", antigravity_poll(100.0, 0.0)),
+        ("gemini at 98%", antigravity_poll(98.0, 0.0)),
+        ("claude_gpt at 99%", antigravity_poll(10.0, 99.0)),
+        (
+            "gemini five-hour at 98%",
+            one_bucket(BucketKind::FamilyFiveHour, "gemini", 98.0, true),
+        ),
+        (
+            "claude_gpt seven-day at 100%",
+            one_bucket(BucketKind::FamilySevenDay, "claude_gpt", 100.0, true),
+        ),
+        (
+            "an ineligible gemini five-hour window",
+            one_bucket(BucketKind::FamilyFiveHour, "gemini", 10.0, false),
+        ),
+        (
+            "an ineligible claude_gpt seven-day window",
+            one_bucket(BucketKind::FamilySevenDay, "claude_gpt", 0.0, false),
+        ),
+        (
+            "no buckets",
+            pill_router_acp::PollResult {
+                buckets: Vec::new(),
+                ..Default::default()
+            },
+        ),
+        ("no headroom window", scoped_only),
+        (
+            "a problem",
+            pill_router_acp::PollResult {
+                problem: Some("not healthy".into()),
+                ..antigravity_poll(10.0, 0.0)
+            },
+        ),
+        (
+            "validation required",
+            pill_router_acp::PollResult {
+                validation_required: true,
+                ..antigravity_poll(10.0, 0.0)
+            },
+        ),
+        (
+            "needs sign-in",
+            pill_router_acp::PollResult {
+                needs_signin: true,
+                ..antigravity_poll(10.0, 0.0)
+            },
+        ),
+    ] {
+        apply_poll_result_at(&e.pool, &e.db, &a, &r, after).unwrap();
+        let lock = e
+            .pool
+            .locks()
+            .get("acct:ag1", e.pool.now())
+            .unwrap_or_else(|| panic!("{what}: the lock must stay"));
+        assert_eq!(lock.reason, "grant:quota_exhausted", "{what}");
+    }
+    // Without a known send time, nothing is cleared either.
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &a, &antigravity_poll(10.0, 0.0))
+        .unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_some());
+    // A clean poll with every family window below 98% heals it.
+    apply_poll_result_at(&e.pool, &e.db, &a, &antigravity_poll(97.9, 0.0), after).unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_none());
+}
+
+#[tokio::test]
+async fn antigravity_router_quota_lock_clears_on_family_headroom() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    // A hard quota lock from the ACP router (not the grant broker) needs no
+    // settle window, only a poll sent after it.
+    let locked_at = hard_lock(&e, "ag1", "harness quota exhausted");
+    let before = Some(locked_at - chrono::Duration::seconds(1));
+    apply_poll_result_at(&e.pool, &e.db, &a, &antigravity_poll(10.0, 0.0), before).unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_some());
+    let after = Some(locked_at + chrono::Duration::seconds(1));
+    apply_poll_result_at(&e.pool, &e.db, &a, &antigravity_poll(100.0, 0.0), after).unwrap();
+    assert!(
+        e.pool.locks().get("acct:ag1", e.pool.now()).is_some(),
+        "a full family keeps it"
+    );
+    apply_poll_result_at(&e.pool, &e.db, &a, &antigravity_poll(40.0, 5.0), after).unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_none());
+}
+
+/// A clean active Antigravity poll reporting `family_five_hour` and
+/// `family_seven_day` for exactly the given families at the given shares used.
+fn family_poll(families: &[(&str, f64)]) -> pill_router_acp::PollResult {
+    use pill_router_core::quota::{BucketKey, QuotaBucket};
+    let reset = chrono::Utc::now() + chrono::Duration::hours(4);
+    let mut buckets = Vec::new();
+    for (family, pct) in families {
+        for kind in [BucketKind::FamilyFiveHour, BucketKind::FamilySevenDay] {
+            buckets.push(QuotaBucket::new(
+                BucketKey::scoped(kind, *family),
+                *pct,
+                Some(reset),
+            ));
+        }
+    }
+    pill_router_acp::PollResult {
+        buckets,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn antigravity_heal_needs_a_gemini_family_window() {
+    use pill_router_acp::pollers::{GRANT_QUOTA_SETTLE_SECS, apply_poll_result_at};
+    use pill_router_core::quota::{BucketKey, QuotaBucket};
+    let past_settle = chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS + 1);
+    for reason in [
+        "grant:quota_exhausted",
+        "grant:quota_exhausted: Usage Limit Reached. Resets in 3d",
+        "harness quota exhausted",
+    ] {
+        let (e, _) = setup().await;
+        let a = account("ag1", SubscriptionProvider::Antigravity);
+        let locked_at = hard_lock(&e, "ag1", reason);
+        let after = Some(locked_at + past_settle);
+        // The summary hid Gemini and the probe could not fill it in.
+        let claude_gpt_only = family_poll(&[("claude_gpt", 20.0)]);
+        // A scoped (not family) Gemini bucket is no Gemini headroom window.
+        let mut scoped_gemini = family_poll(&[("claude_gpt", 20.0)]);
+        scoped_gemini.buckets.push(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::ScopedWeekly, "gemini"),
+            10.0,
+            None,
+        ));
+        for (what, r) in [
+            ("claude_gpt only", claude_gpt_only),
+            ("claude_gpt and a scoped gemini bucket", scoped_gemini),
+        ] {
+            let status = apply_poll_result_at(&e.pool, &e.db, &a, &r, after).unwrap();
+            assert_eq!(status, "active", "{reason}: {what}");
+            let lock = e
+                .pool
+                .locks()
+                .get("acct:ag1", e.pool.now())
+                .unwrap_or_else(|| panic!("{reason}: {what} must keep the lock"));
+            assert_eq!(lock.reason, reason, "{what}");
+        }
+        // The probe's flagship family is a Gemini family too.
         apply_poll_result_at(
             &e.pool,
             &e.db,
             &a,
-            &claude_poll(Some(10.0), 50.0),
-            Some(locked_at + chrono::Duration::seconds(1)),
+            &family_poll(&[("gemini_argon", 30.0), ("claude_gpt", 20.0)]),
+            after,
         )
         .unwrap();
-        let lock = e
-            .pool
-            .locks()
-            .get("acct:a1", e.pool.now())
-            .unwrap_or_else(|| panic!("{reason}: the grant lock must stay"));
-        assert_eq!(lock.kind, LockKind::Hard, "{reason}");
-        assert_eq!(lock.reason, reason);
+        assert!(
+            e.pool.locks().get("acct:ag1", e.pool.now()).is_none(),
+            "{reason}: a clean gemini_argon poll heals"
+        );
     }
+    // Other providers need no Gemini window: a Claude account heals on its
+    // general windows alone.
+    let (e, _) = setup().await;
+    let locked_at = hard_lock(&e, "a1", "grant:quota_exhausted");
+    apply_poll_result_at(
+        &e.pool,
+        &e.db,
+        &account("a1", SubscriptionProvider::ClaudeCode),
+        &claude_poll(Some(10.0), 50.0),
+        Some(locked_at + past_settle),
+    )
+    .unwrap();
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+}
+
+#[tokio::test]
+async fn a_second_quota_rejection_restarts_the_settle_window() {
+    use pill_router_acp::pollers::{GRANT_QUOTA_SETTLE_SECS, apply_poll_result_at};
+    use pill_router_core::routing::LockKind;
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    let locked_at = hard_lock(&e, "ag1", "grant:quota_exhausted");
+    let until = e.pool.locks().get("acct:ag1", e.pool.now()).unwrap().until;
+    // A second rejection 50s later merges into the lock and moves its
+    // `rejected_at` forward.
+    let again = locked_at + chrono::Duration::seconds(50);
+    e.pool.locks().observe_rejection(
+        "acct:ag1",
+        LockKind::Hard,
+        again,
+        until,
+        "grant:quota_exhausted",
+    );
+    let lock = e.pool.locks().get("acct:ag1", e.pool.now()).unwrap();
+    assert_eq!(lock.rejected_at, again);
+    let r = antigravity_poll(20.0, 0.0);
+    let settle = chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS);
+    // Settled for the first rejection, not for the second.
+    apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + settle)).unwrap();
+    assert!(
+        e.pool.locks().get("acct:ag1", e.pool.now()).is_some(),
+        "the second rejection restarts the wait"
+    );
+    apply_poll_result_at(
+        &e.pool,
+        &e.db,
+        &a,
+        &r,
+        Some(again + settle - chrono::Duration::milliseconds(1)),
+    )
+    .unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_some());
+    apply_poll_result_at(
+        &e.pool,
+        &e.db,
+        &a,
+        &r,
+        Some(locked_at + chrono::Duration::seconds(110)),
+    )
+    .unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_none());
 }
 
 #[tokio::test]

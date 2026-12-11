@@ -22,7 +22,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::antigravity::ANTIGRAVITY_PROBE_CONCURRENCY;
+use super::antigravity::{ANTIGRAVITY_PROBE_CONCURRENCY, is_gemini_family};
 use super::{
     AnthropicPoller, AntigravityPoller, META_ORG_REF, MusePoller, OpenAiPoller, PollError,
     PollResult, PollerRegistry, QuotaPoller,
@@ -63,17 +63,42 @@ pub struct AccountHealth {
 }
 
 /// A fresh active poll clears a stale account-wide quota lock only while
-/// every general window it reports is below this share used (well clear of
-/// 100%, so the lock cannot flap on an account that is nearly out).
+/// every headroom window it reports (the general windows, plus Antigravity's
+/// per-family windows) is below this share used (well clear of 100%, so the
+/// lock cannot flap on an account that is nearly out).
 ///
 /// Third rung of the threshold ladder; see
 /// [`pill_router_core::quota::SCOPED_FALLBACK_GENERAL_FULL_PCT`].
 pub const POLL_CLEAR_MAX_GENERAL_PCT: f64 = 98.0;
 
-/// Locks whose reason starts with this belong to the grant lifecycle
-/// (sign-in, token, project setup), not to a quota window, so a clean quota
-/// poll never clears them.
+/// Locks whose reason starts with this were installed by the grant broker.
+/// Most belong to the grant lifecycle (sign-in, token, project setup, a
+/// rate limit), not to a quota window, so a clean quota poll never
+/// clears them. The one exception is [`LOCK_REASON_GRANT_QUOTA_EXHAUSTED`].
 const GRANT_LOCK_REASON_PREFIX: &str = "grant:";
+
+/// Lock reason the grant broker installs (as an account-wide hard lock) for
+/// `quota_exhausted` feedback, optionally followed by `": <detail>"`. It is
+/// the only `grant:` lock a clean quota poll may clear: the poll is the
+/// authoritative word on the account's quota, and the feedback may have been
+/// misattributed or outlived an early reset.
+pub const LOCK_REASON_GRANT_QUOTA_EXHAUSTED: &str = "grant:quota_exhausted";
+
+/// How long after a [`LOCK_REASON_GRANT_QUOTA_EXHAUSTED`] lock's latest
+/// rejection (its `rejected_at`: each new rejection merged into the lock
+/// moves it forward and restarts the wait) a poll must have been sent before
+/// it may clear the lock. The quota summary can lag a fresh, genuine
+/// exhaustion by a few seconds; the next regular poll still heals a stale
+/// lock.
+pub const GRANT_QUOTA_SETTLE_SECS: i64 = 60;
+
+/// Whether `reason` is a [`LOCK_REASON_GRANT_QUOTA_EXHAUSTED`] lock reason:
+/// exactly the reason, or the reason followed by `": <detail>"`.
+pub fn is_grant_quota_exhausted_lock(reason: &str) -> bool {
+    reason
+        .strip_prefix(LOCK_REASON_GRANT_QUOTA_EXHAUSTED)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
 
 /// Apply a poll result to the live quota graph and the database. Returns the account status.
 ///
@@ -91,13 +116,23 @@ pub fn apply_poll_result(
 /// [`apply_poll_result`] for a poll sent at `poll_started_at`.
 ///
 /// An active poll that answered cleanly (no sign-in, validation or other
-/// problem) is ground truth about the account's quota: when every general
-/// window it reports (`five_hour`, `seven_day`, `spend_cap`) is eligible and
-/// below [`POLL_CLEAR_MAX_GENERAL_PCT`], an account-wide hard lock installed
-/// at or before `poll_started_at` is cleared. Scoped buckets the poll
-/// reports exhausted keep their models off the account on their own. A lock
-/// installed after the poll was sent, a transient lock (and its streak) and
-/// a missing-project lock are never cleared here.
+/// problem) is ground truth about the account's quota: when it reports at
+/// least one headroom window and every one of them (`five_hour`,
+/// `seven_day`, `spend_cap`, and Antigravity's per-family
+/// `family_five_hour` / `family_seven_day`) is eligible and below
+/// [`POLL_CLEAR_MAX_GENERAL_PCT`], an account-wide hard lock last rejected at
+/// or before `poll_started_at` is cleared. An Antigravity account also needs
+/// at least one Gemini family window (`gemini` or `gemini_argon`) among
+/// them: a poll that left Gemini out (the summary hid it and the probe could
+/// not fill it) says nothing about the family most locks are for. A grant
+/// broker [`LOCK_REASON_GRANT_QUOTA_EXHAUSTED`] lock clears only when its
+/// latest rejection was at least [`GRANT_QUOTA_SETTLE_SECS`] before
+/// `poll_started_at`.
+/// Scoped buckets the poll reports exhausted keep their models off the
+/// account on their own. A lock installed after the poll was sent, a
+/// transient lock (and its streak), a missing-project lock and every other
+/// grant lifecycle lock (`grant:` sign-in, token, unauthorized, rate limit)
+/// are never cleared here.
 pub fn apply_poll_result_at(
     pool: &ModelPoolRouter,
     db: &Database,
@@ -210,8 +245,11 @@ pub fn apply_poll_result_at(
 }
 
 /// Clear `account`'s account-wide hard lock when a poll sent at `started`
-/// (after the lock was installed) reports every general window eligible and
-/// below [`POLL_CLEAR_MAX_GENERAL_PCT`]. See [`apply_poll_result_at`].
+/// (after the lock's latest rejection, and for a grant broker quota lock at
+/// least [`GRANT_QUOTA_SETTLE_SECS`] after) reports at least one headroom
+/// window (for Antigravity, at least one Gemini family window) and every one
+/// eligible and below [`POLL_CLEAR_MAX_GENERAL_PCT`]. See
+/// [`apply_poll_result_at`].
 fn clear_stale_quota_lock(
     pool: &ModelPoolRouter,
     account: &AccountConfig,
@@ -223,40 +261,64 @@ fn clear_stale_quota_lock(
     let Some(lock) = pool.locks().get(&key, now) else {
         return;
     };
-    if lock.kind != LockKind::Hard
-        || lock.rejected_at > started
-        || lock.reason.starts_with(LOCK_REASON_NO_PROJECT)
-        || lock.reason.starts_with(GRANT_LOCK_REASON_PREFIX)
-    {
+    if lock.kind != LockKind::Hard || lock.reason.starts_with(LOCK_REASON_NO_PROJECT) {
         return;
     }
-    let general: Vec<&QuotaBucket> = buckets
+    // Only quota locks heal from a poll; of the grant broker's locks, that is
+    // `quota_exhausted` alone, and only once it has settled.
+    let clear_cutoff = if is_grant_quota_exhausted_lock(&lock.reason) {
+        started - chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS)
+    } else if lock.reason.starts_with(GRANT_LOCK_REASON_PREFIX) {
+        return;
+    } else {
+        started
+    };
+    if lock.rejected_at > clear_cutoff {
+        return;
+    }
+    let windows: Vec<&QuotaBucket> = buckets
         .iter()
         .filter(|b| {
             matches!(
                 b.key.kind,
-                BucketKind::FiveHour | BucketKind::SevenDay | BucketKind::SpendCap
+                BucketKind::FiveHour
+                    | BucketKind::SevenDay
+                    | BucketKind::SpendCap
+                    | BucketKind::FamilyFiveHour
+                    | BucketKind::FamilySevenDay
             )
         })
         .collect();
-    let healthy = !general.is_empty()
-        && general
+    // An Antigravity poll without a Gemini family window cannot vouch for
+    // Gemini, which most of its locks are for.
+    let covers_gemini = account.provider != SubscriptionProvider::Antigravity
+        || windows
+            .iter()
+            .any(|b| is_gemini_family(b.key.scope.as_deref()));
+    let healthy = !windows.is_empty()
+        && covers_gemini
+        && windows
             .iter()
             .all(|b| b.eligible && b.used_pct < POLL_CLEAR_MAX_GENERAL_PCT);
     if !healthy {
         return;
     }
-    if pool.clear_hard_lock(&key, started) {
+    // The cutoff is checked again under the lock table's write lock, so a
+    // lock installed since the read above is never cleared.
+    if pool.clear_hard_lock(&key, clear_cutoff) {
         let pct = |kind: BucketKind| {
-            general
+            windows
                 .iter()
                 .find(|b| b.key.kind == kind && b.key.scope.is_none())
                 .map(|b| b.used_pct)
         };
+        let max_used_pct = windows.iter().map(|b| b.used_pct).fold(0.0_f64, f64::max);
         tracing::info!(
             account = %account.id,
             five_hour_pct = ?pct(BucketKind::FiveHour),
             seven_day_pct = ?pct(BucketKind::SevenDay),
+            max_used_pct,
+            lock_reason = %lock.reason,
             locked_at = %lock.rejected_at,
             locked_until = %lock.until,
             "quota poll shows headroom; cleared the stale account-wide quota lock"

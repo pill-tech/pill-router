@@ -414,7 +414,13 @@ pub fn merge_antigravity_buckets_at(
 fn has_gemini(buckets: &[QuotaBucket]) -> bool {
     buckets
         .iter()
-        .any(|b| matches!(b.key.scope.as_deref(), Some("gemini" | "gemini_argon")))
+        .any(|b| is_gemini_family(b.key.scope.as_deref()))
+}
+
+/// Whether a bucket scope names a Gemini quota family (`gemini`, or the
+/// flagship `gemini_argon`).
+pub(crate) fn is_gemini_family(scope: Option<&str>) -> bool {
+    matches!(scope, Some("gemini" | "gemini_argon"))
 }
 
 /// `buckets` with every `gemini_argon` window counted as `gemini` (the

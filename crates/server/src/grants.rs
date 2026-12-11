@@ -113,8 +113,9 @@ const REASON_TOKEN_UNAVAILABLE: &str = "grant:token_unavailable";
 const REASON_UNAUTHORIZED: &str = "grant:unauthorized";
 /// Lock reason of `rate_limited` feedback.
 const REASON_RATE_LIMITED: &str = "grant:rate_limited";
-/// Lock reason of quota-exhaustion feedback (a rate limit: grants answer 429).
-const REASON_QUOTA_EXHAUSTED: &str = "grant:quota_exhausted";
+// Lock reason of quota-exhaustion feedback (a rate limit: grants answer 429).
+// Shared with the quota poller, which may clear it once a poll shows headroom.
+use pill_router_acp::pollers::LOCK_REASON_GRANT_QUOTA_EXHAUSTED as REASON_QUOTA_EXHAUSTED;
 
 /// Who an access token was leased to.
 #[derive(Debug, Clone, PartialEq)]
