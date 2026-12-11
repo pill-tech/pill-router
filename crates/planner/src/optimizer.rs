@@ -40,7 +40,10 @@ use pill_router_core::grants::{EffectiveConsume, ResetPolicyConfig};
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::routing::{RoutingHint, RoutingHintKind};
 
-use crate::calibration::{Calibration, WindowKind, derive_samples, tier_key};
+use crate::calibration::{
+    Calibration, CalibrationSample, WindowKind, active_segment_readings, derive_samples,
+    repeats_in_active_segment, tier_key,
+};
 use crate::demand::{DemandProfile, quota_observed_rates_with_history};
 use crate::simulator::{
     DRY_FRAC, Schedule, SimResult, WindowSel, World, attach_grants, build_accounts, clear_targets,
@@ -445,8 +448,21 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
     for a in &input.accounts {
         if let Some(q) = input.quotas.iter().find(|q| q.account_id == a.id) {
             for s in derive_samples(a, q, &input.usage, now) {
-                // The same observation passed in as history must not count twice.
-                let dup = samples.iter().any(|x| x.same_observation(&s));
+                // The same observation passed in as history must not count
+                // twice. Only the active segment of its window can repeat
+                // it: a snapshot that drops below the latest reading starts
+                // a new segment, and one after a drop repeats nothing before.
+                let mut pool: Vec<&CalibrationSample> = samples
+                    .iter()
+                    .filter(|x| {
+                        x.account_id == s.account_id && x.kind == s.kind && x.scope == s.scope
+                    })
+                    .collect();
+                pool.push(&s);
+                let active = active_segment_readings(&pool);
+                let dup = samples
+                    .iter()
+                    .any(|x| repeats_in_active_segment(&active, x, &s));
                 if !dup {
                     samples.push(s);
                 }

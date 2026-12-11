@@ -18,6 +18,12 @@
 //! new value since then to pass the same floor for the extra share. Use that
 //! the router never sees (direct token leases) raises utilization with no new
 //! recorded value, and must not drag the tier's capacity down.
+//!
+//! A redemption that keeps the window's clock drops utilization inside one
+//! window while recorded value keeps counting from the open. The drop starts
+//! a new segment ([`CalibrationSample::drops_below`]); readings after it are
+//! valued against it (value and utilization added since), and the drop itself
+//! gives no estimate.
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -76,6 +82,21 @@ pub const MIN_OBSERVED_ELAPSED_HOURS_7D: f64 = 6.0;
 /// Two readings whose windows opened within this many seconds of each other
 /// read the same window (providers jitter `resets_at` between polls).
 pub const SAME_WINDOW_TOLERANCE_SECS: i64 = 1800;
+/// Two readings of one window whose utilization differs by less than this
+/// repeat one observation.
+pub(crate) const SAME_OBSERVATION_TOLERANCE: f64 = 0.01;
+/// A fall in utilization inside one window of at least this much is a
+/// same-window drop (a redemption that keeps the window's clock) and starts a
+/// new segment. Smaller dips are poll jitter (two writers set `used_pct`).
+pub(crate) const MIN_SEGMENT_DROP_UTIL: f64 = MIN_SAMPLE_UTILIZATION;
+
+/// Whether utilization falling from `prev_u` to `cur_u` inside one window is
+/// a same-window drop ([`MIN_SEGMENT_DROP_UTIL`], with slack so an exact
+/// five-point fall counts). The one drop rule calibration, metering and
+/// history dedup share.
+pub(crate) fn is_segment_drop(prev_u: f64, cur_u: f64) -> bool {
+    prev_u.is_finite() && cur_u.is_finite() && prev_u - cur_u >= MIN_SEGMENT_DROP_UTIL - 1e-9
+}
 
 /// Whether two window open times name the same window
 /// ([`SAME_WINDOW_TOLERANCE_SECS`]).
@@ -264,7 +285,7 @@ impl CalibrationSample {
         self.account_id == other.account_id
             && self.kind == other.kind
             && self.scope == other.scope
-            && (self.utilization_frac - other.utilization_frac).abs() < 0.01
+            && (self.utilization_frac - other.utilization_frac).abs() < SAME_OBSERVATION_TOLERANCE
             && !different_window
     }
 
@@ -295,6 +316,125 @@ impl CalibrationSample {
         !prev.same_observation(self)
             && (!prev.in_same_window(self) || self.incremental_spend_ok(prev))
     }
+
+    /// Whether this reading, taken after `prev` in the same window, is a
+    /// same-window drop that starts a new segment: at least
+    /// [`MIN_SEGMENT_DROP_UTIL`] below `prev` ([`is_segment_drop`]). A smaller
+    /// dip stays in its segment.
+    pub fn drops_below(&self, prev: &CalibrationSample) -> bool {
+        is_segment_drop(prev.utilization_frac, self.utilization_frac)
+    }
+
+    /// Whether this reading can anchor a segment: finite and non-negative,
+    /// even below [`MIN_SAMPLE_UTILIZATION`] (a redemption back to 0%).
+    fn can_anchor(&self) -> bool {
+        self.utilization_frac.is_finite()
+            && self.utilization_frac >= 0.0
+            && self.spent_usd.is_finite()
+            && self.spent_usd >= 0.0
+    }
+
+    /// Estimated USD value of a full window from the value and utilization
+    /// added since `anchor`, the drop that opened this reading's segment.
+    /// `None` when the rise is under [`MIN_SAMPLE_UTILIZATION`] or values a
+    /// full window below the calibration floor
+    /// ([`MIN_CALIBRATION_NOMINAL_SHARE`]).
+    fn segment_window_usd(&self, anchor: &CalibrationSample) -> Option<f64> {
+        let eff_u = self.utilization_frac - anchor.utilization_frac;
+        let eff_spent = self.spent_usd - anchor.spent_usd;
+        // Tolerance so an exact five-point rise counts.
+        (eff_u.is_finite()
+            && eff_u >= MIN_SAMPLE_UTILIZATION - 1e-9
+            && eff_spent.is_finite()
+            && eff_spent > 0.0
+            && eff_spent
+                >= eff_u
+                    * MIN_CALIBRATION_NOMINAL_SHARE
+                    * nominal_window_usd(&self.tier_key, self.kind))
+        .then(|| eff_spent / eff_u)
+    }
+}
+
+/// Chronological order of readings: `(observed_at, utilization_frac)`.
+pub(crate) fn observation_order(
+    a: &CalibrationSample,
+    b: &CalibrationSample,
+) -> std::cmp::Ordering {
+    a.observed_at.cmp(&b.observed_at).then(
+        a.utilization_frac
+            .partial_cmp(&b.utilization_frac)
+            .unwrap_or(std::cmp::Ordering::Equal),
+    )
+}
+
+/// Where the active (latest) segment starts in `window`: chronologically
+/// ordered readings of one account, window kind, family and window. A
+/// reading that [`CalibrationSample::drops_below`] the one before it starts
+/// a segment; with no drop the whole window is one segment (`0`).
+pub(crate) fn active_segment_start(window: &[&CalibrationSample]) -> usize {
+    window
+        .windows(2)
+        .rposition(|p| p[1].drops_below(p[0]))
+        .map_or(0, |i| i + 1)
+}
+
+/// Split one lane's readings into windows, each in chronological order: a
+/// reading opens a new window when it is not within the tolerance of the
+/// first reading of the current one.
+fn split_windows(mut lane: Vec<&CalibrationSample>) -> Vec<Vec<&CalibrationSample>> {
+    lane.sort_by_key(|s| s.window_opened);
+    let mut windows: Vec<Vec<&CalibrationSample>> = Vec::new();
+    for s in lane {
+        match windows.last_mut() {
+            Some(w) if w[0].in_same_window(s) => w.push(s),
+            _ => windows.push(vec![s]),
+        }
+    }
+    for w in &mut windows {
+        w.sort_by(|a, b| observation_order(a, b));
+    }
+    windows
+}
+
+/// The readings of `pool` in the active (latest) segment of their account,
+/// window kind, family and window ([`active_segment_start`]). Readings
+/// without a known window are left out.
+pub(crate) fn active_segment_readings<'a>(
+    pool: &[&'a CalibrationSample],
+) -> Vec<&'a CalibrationSample> {
+    type Lane = (String, WindowKind, Option<String>);
+    let mut lanes: BTreeMap<Lane, Vec<&CalibrationSample>> = BTreeMap::new();
+    for s in pool.iter().copied().filter(|s| s.window_opened.is_some()) {
+        lanes
+            .entry((s.account_id.clone(), s.kind, s.scope.clone()))
+            .or_default()
+            .push(s);
+    }
+    let mut out = Vec::new();
+    for lane in lanes.into_values() {
+        for w in split_windows(lane) {
+            let start = active_segment_start(&w);
+            out.extend_from_slice(&w[start..]);
+        }
+    }
+    out
+}
+
+/// Whether `a` and `b` repeat one observation
+/// ([`CalibrationSample::same_observation`]) within the active segment of
+/// their window: both must be in `active` ([`active_segment_readings`]), so
+/// a reading after a same-window drop that revisits a pre-drop utilization
+/// is not a repeat of it. Readings without a known window compare on
+/// utilization alone.
+pub(crate) fn repeats_in_active_segment(
+    active: &[&CalibrationSample],
+    a: &CalibrationSample,
+    b: &CalibrationSample,
+) -> bool {
+    a.same_observation(b)
+        && (a.window_opened.is_none()
+            || b.window_opened.is_none()
+            || (active.contains(&a) && active.contains(&b)))
 }
 
 /// How a tier's capacity was obtained.
@@ -344,8 +484,12 @@ impl Calibration {
         // (tier, kind) -> (account, family) -> estimates
         type Groups = BTreeMap<(String, Option<String>), Vec<f64>>;
         let mut grouped: BTreeMap<(String, WindowKind), Groups> = BTreeMap::new();
-        for s in kept_samples(samples) {
-            if let Some(v) = s.full_window_usd() {
+        for Kept {
+            sample: s,
+            estimate,
+        } in kept_samples(samples)
+        {
+            if let Some(v) = estimate {
                 grouped
                     .entry((s.tier_key.clone(), s.kind))
                     .or_default()
@@ -436,23 +580,39 @@ impl Calibration {
     }
 }
 
+/// A reading calibration keeps, with the full-window value it estimates
+/// (`None` for a same-window drop, which only anchors its segment).
+struct Kept<'a> {
+    sample: &'a CalibrationSample,
+    estimate: Option<f64>,
+}
+
 /// The readings calibration may use. Readings without a known window are all
-/// kept (older behavior). Readings with one are grouped per account, window
-/// kind, family and window, walked in the order they were taken
-/// (`(observed_at, utilization_frac)`), and kept by the rule
+/// kept (older behavior) and estimate [`CalibrationSample::full_window_usd`].
+/// Readings with one are grouped per tier, account, window kind and family
+/// (a plan change starts a new lane on purpose: readings priced at different
+/// tiers never judge each other), split into windows, walked in the order
+/// they were taken (`(observed_at, utilization_frac)`), and kept by the rule
 /// [`CalibrationHistory::push`] uses: each must
 /// [`CalibrationSample::counts_after`] the last kept one. A repeat is
-/// dropped, a rise counts only with enough value recorded since, and a drop
-/// (a redemption that keeps the window's clock) is kept without discarding
-/// the readings before it.
-fn kept_samples(samples: &[CalibrationSample]) -> Vec<&CalibrationSample> {
+/// dropped, and a rise counts only with enough value recorded since.
+///
+/// A drop ([`CalibrationSample::drops_below`] the last kept reading: a
+/// redemption that keeps the window's clock) is kept without discarding the
+/// readings before it, even below [`MIN_SAMPLE_UTILIZATION`], and starts a
+/// segment: it estimates nothing itself (its value mixes both segments), and
+/// later readings estimate from the value and utilization added since it.
+fn kept_samples(samples: &[CalibrationSample]) -> Vec<Kept<'_>> {
     type Lane = (String, String, WindowKind, Option<String>);
     let mut out = Vec::new();
     let mut lanes: BTreeMap<Lane, Vec<&CalibrationSample>> = BTreeMap::new();
     for s in samples {
         if s.window_opened.is_none() {
-            out.push(s);
-        } else if s.full_window_usd().is_some() {
+            out.push(Kept {
+                sample: s,
+                estimate: s.full_window_usd(),
+            });
+        } else if s.full_window_usd().is_some() || s.can_anchor() {
             lanes
                 .entry((
                     s.tier_key.clone(),
@@ -464,31 +624,34 @@ fn kept_samples(samples: &[CalibrationSample]) -> Vec<&CalibrationSample> {
                 .push(s);
         }
     }
-    for (_, mut lane) in lanes {
-        lane.sort_by_key(|s| s.window_opened);
-        // Split into windows: a reading opens a new window when it is not
-        // within the tolerance of the first reading of the current one.
-        let mut windows: Vec<Vec<&CalibrationSample>> = Vec::new();
-        for s in lane {
-            match windows.last_mut() {
-                Some(w) if w[0].in_same_window(s) => w.push(s),
-                _ => windows.push(vec![s]),
-            }
-        }
-        for mut w in windows {
-            w.sort_by(|a, b| {
-                a.observed_at.cmp(&b.observed_at).then(
-                    a.utilization_frac
-                        .partial_cmp(&b.utilization_frac)
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-            });
+    for lane in lanes.into_values() {
+        for w in split_windows(lane) {
             let mut prev: Option<&CalibrationSample> = None;
+            let mut anchor: Option<&CalibrationSample> = None;
             for s in w {
-                if prev.is_none_or(|p| s.counts_after(p)) {
-                    out.push(s);
+                if prev.is_some_and(|p| s.drops_below(p)) {
+                    out.push(Kept {
+                        sample: s,
+                        estimate: None,
+                    });
                     prev = Some(s);
+                    anchor = Some(s);
+                    continue;
                 }
+                let Some(full) = s.full_window_usd() else {
+                    continue;
+                };
+                if prev.is_some_and(|p| !s.counts_after(p)) {
+                    continue;
+                }
+                out.push(Kept {
+                    sample: s,
+                    estimate: match anchor {
+                        None => Some(full),
+                        Some(a) => s.segment_window_usd(a),
+                    },
+                });
+                prev = Some(s);
             }
         }
     }
@@ -554,6 +717,22 @@ pub fn derive_samples(
     out
 }
 
+/// Whether `q[j]` must outlive older readings so a same-window drop stays
+/// recognisable: it is the reading just before a drop still in `q` (a drop
+/// first in its window would read as no drop), or a drop whose window still
+/// has a later reading (or is the latest), which later readings are valued
+/// from.
+fn anchors_segment(q: &VecDeque<CalibrationSample>, j: usize) -> bool {
+    let before_drop =
+        j + 1 < q.len() && q[j].in_same_window(&q[j + 1]) && q[j + 1].drops_below(&q[j]);
+    let live_drop = j >= 1
+        && q[j - 1].in_same_window(&q[j])
+        && q[j].drops_below(&q[j - 1])
+        && (q.back().is_some_and(|b| q[j].in_same_window(b))
+            || (j + 1..q.len()).any(|k| q[j].in_same_window(&q[k])));
+    before_drop || live_drop
+}
+
 /// Bounded in-memory sample history kept across planner runs.
 #[derive(Debug, Clone, Default)]
 pub struct CalibrationHistory {
@@ -575,20 +754,30 @@ impl CalibrationHistory {
     /// enough new value since.
     /// A rejected rise leaves the latest sample in place, so a reading that
     /// briefly ran ahead of recorded value counts once the value catches up.
+    /// A same-window drop ([`CalibrationSample::drops_below`] the latest) is
+    /// recorded even below [`MIN_SAMPLE_UTILIZATION`] (a redemption back to
+    /// 0%), as the anchor later readings of its segment are valued against;
+    /// a low reading that is not such a drop (an idle fresh window) is not.
+    /// Past the per-key limit the oldest reading goes, except a drop still
+    /// in use and the reading just before it ([`anchors_segment`]).
     pub fn push(&mut self, s: CalibrationSample) {
-        if s.full_window_usd().is_none() {
+        let key = (s.account_id.clone(), s.kind, s.scope.clone());
+        let last = self.samples.get(&key).and_then(|q| q.back());
+        let anchors = s.can_anchor()
+            && last.is_some_and(|last| last.in_same_window(&s) && s.drops_below(last));
+        if s.full_window_usd().is_none() && !anchors {
             return;
         }
-        let q = self
-            .samples
-            .entry((s.account_id.clone(), s.kind, s.scope.clone()))
-            .or_default();
-        if q.back().is_some_and(|last| !s.counts_after(last)) {
+        if last.is_some_and(|last| !s.counts_after(last)) {
             return;
         }
+        let q = self.samples.entry(key).or_default();
         q.push_back(s);
         while q.len() > self.per_key_limit {
-            q.pop_front();
+            // Oldest reading that no segment needs; the oldest of all only
+            // when every slot is needed.
+            let i = (0..q.len()).find(|&j| !anchors_segment(q, j)).unwrap_or(0);
+            q.remove(i);
         }
     }
 
@@ -1012,8 +1201,8 @@ mod tests {
             at(85.0, 0.05, 50),
             at(90.0, 0.10, 60),
         ];
-        let utils = |kept: Vec<&CalibrationSample>| -> Vec<f64> {
-            kept.iter().map(|r| r.utilization_frac).collect()
+        let utils = |kept: Vec<Kept>| -> Vec<f64> {
+            kept.iter().map(|k| k.sample.utilization_frac).collect()
         };
         assert_eq!(
             utils(kept_samples(&readings)),
@@ -1064,6 +1253,321 @@ mod tests {
         let c = measured(&same_instant);
         assert_eq!(c.source, CalibrationSource::Nominal);
         assert_eq!(c.usd_per_window, 120.0);
+    }
+
+    /// A pro weekly reading taken `hours` after `opened()`.
+    fn at(spent: f64, util: f64, hours: i64) -> CalibrationSample {
+        CalibrationSample {
+            observed_at: opened() + Duration::hours(hours),
+            ..w(spent, util, opened())
+        }
+    }
+
+    fn weekly_pro(samples: &[CalibrationSample]) -> TierCalibration {
+        Calibration::from_samples(samples).capacity("claude_code:pro", WindowKind::SevenDay)
+    }
+
+    fn assert_measured(samples: &[CalibrationSample], want: f64) {
+        let c = weekly_pro(samples);
+        assert_eq!(c.source, CalibrationSource::Measured, "{samples:?}");
+        assert!(
+            (c.usd_per_window - want).abs() < 1e-6,
+            "{} != {want}",
+            c.usd_per_window
+        );
+    }
+
+    /// Review N1: true size $100, a redemption at 80% drops use to 5% while
+    /// recorded value keeps counting from the open. More readings after the
+    /// drop than before it must not move capacity off $100 (dividing the
+    /// window's whole value by post-drop use read about $463.8).
+    #[test]
+    fn readings_after_a_drop_are_valued_from_the_drop() {
+        let pre = [
+            at(10.0, 0.10, 10),
+            at(30.0, 0.30, 20),
+            at(50.0, 0.50, 30),
+            at(80.0, 0.80, 40),
+        ];
+        let drop = at(85.0, 0.05, 50);
+        let post = [
+            at(95.0, 0.15, 60),
+            at(115.0, 0.35, 70),
+            at(135.0, 0.55, 80),
+            at(155.0, 0.75, 90),
+            at(175.0, 0.95, 100),
+        ];
+        let mut readings: Vec<_> = pre.to_vec();
+        readings.push(drop.clone());
+        readings.extend(post.iter().cloned());
+        assert_measured(&readings, 100.0);
+
+        // Every reading is kept; the drop estimates nothing itself.
+        let kept = kept_samples(&readings);
+        assert_eq!(kept.len(), 10);
+        let estimates: Vec<Option<f64>> = kept.iter().map(|k| k.estimate).collect();
+        assert_eq!(estimates[4], None);
+        assert!(
+            estimates.iter().flatten().all(|v| (v - 100.0).abs() < 1e-6),
+            "{estimates:?}"
+        );
+
+        // Handed over in any order, the same.
+        let mut shuffled = readings.clone();
+        shuffled.reverse();
+        shuffled.swap(0, 7);
+        shuffled.swap(2, 5);
+        assert_measured(&shuffled, 100.0);
+
+        // Recorded one by one, the history keeps them all and agrees.
+        let mut hist = CalibrationHistory::new(32);
+        for r in readings.iter().cloned() {
+            hist.push(r);
+        }
+        assert_eq!(hist.all(), readings);
+        assert_measured(&hist.all(), 100.0);
+
+        // One reading before the drop and four after: still $100.
+        let mut few = vec![pre[3].clone(), drop];
+        few.extend(post[..4].iter().cloned());
+        assert_measured(&few, 100.0);
+    }
+
+    /// $10 used before the redemption and $5 after it are both in the drop
+    /// reading's value: later readings are valued from the drop, exactly.
+    #[test]
+    fn value_recorded_around_the_redemption_stays_with_the_drop() {
+        let readings = vec![
+            at(80.0, 0.80, 40),
+            at(95.0, 0.05, 50),
+            at(115.0, 0.25, 60),
+            at(140.0, 0.50, 70),
+        ];
+        let kept = kept_samples(&readings);
+        let estimates: Vec<Option<f64>> = kept.iter().map(|k| k.estimate).collect();
+        assert_eq!(estimates.len(), 4);
+        assert_eq!(estimates[1], None);
+        for v in [estimates[0], estimates[2], estimates[3]] {
+            assert!((v.unwrap() - 100.0).abs() < 1e-9, "{estimates:?}");
+        }
+        assert_measured(&readings, 100.0);
+    }
+
+    /// A redemption back to 0% is recorded as the drop the next readings are
+    /// valued from; an idle 0% reading on a fresh window is not a drop.
+    #[test]
+    fn a_drop_to_zero_anchors_its_segment_but_an_idle_window_does_not() {
+        let mut hist = CalibrationHistory::new(32);
+        hist.push(at(80.0, 0.80, 40));
+        let zero = at(80.0, 0.0, 50);
+        assert_eq!(zero.full_window_usd(), None);
+        hist.push(zero.clone());
+        assert_eq!(hist.all().len(), 2);
+        // A repeat of the drop is still a repeat.
+        hist.push(at(80.0, 0.005, 51));
+        assert_eq!(hist.all().len(), 2);
+        hist.push(at(105.0, 0.25, 60));
+        assert_eq!(hist.all().len(), 3);
+        assert_measured(&hist.all(), 100.0);
+        assert_measured(
+            &[at(105.0, 0.25, 60), zero.clone(), at(80.0, 0.80, 40)],
+            100.0,
+        );
+
+        // Fresh window, idle at 0% with $2 recorded: never recorded, never
+        // kept, and never the anchor of what follows.
+        let mut fresh = CalibrationHistory::new(32);
+        fresh.push(at(2.0, 0.0, 1));
+        assert!(fresh.all().is_empty());
+        // Nor after a reading from the window before.
+        let mut fresh = CalibrationHistory::new(32);
+        fresh.push(w(80.0, 0.80, opened() - Duration::days(7)));
+        fresh.push(at(2.0, 0.0, 1));
+        assert_eq!(fresh.all().len(), 1);
+        let idle = vec![at(2.0, 0.0, 1), at(12.0, 0.10, 2), at(24.0, 0.20, 3)];
+        let kept: Vec<f64> = kept_samples(&idle)
+            .iter()
+            .map(|k| k.sample.utilization_frac)
+            .collect();
+        assert_eq!(kept, vec![0.10, 0.20]);
+        assert_measured(&idle, 120.0);
+        // A low reading that rises from a lower one is no drop either.
+        let low = vec![at(1.0, 0.01, 1), at(2.0, 0.03, 2)];
+        assert!(kept_samples(&low).is_empty());
+    }
+
+    /// Two redemptions in one window: each drop starts a new segment, and
+    /// readings in each are valued from its own drop.
+    #[test]
+    fn two_drops_in_one_window_start_two_segments() {
+        let readings = vec![
+            at(10.0, 0.10, 10),
+            at(50.0, 0.50, 20),
+            at(55.0, 0.05, 30),
+            at(75.0, 0.25, 40),
+            at(95.0, 0.45, 50),
+            at(100.0, 0.10, 60),
+            at(120.0, 0.30, 70),
+            at(150.0, 0.60, 80),
+        ];
+        assert_measured(&readings, 100.0);
+        let mut shuffled = readings.clone();
+        shuffled.reverse();
+        shuffled.swap(1, 6);
+        assert_measured(&shuffled, 100.0);
+        let sorted: Vec<&CalibrationSample> = readings.iter().collect();
+        assert_eq!(active_segment_start(&sorted), 5);
+        assert_eq!(active_segment_start(&sorted[..5]), 2);
+        assert_eq!(active_segment_start(&sorted[..2]), 0);
+        assert_eq!(active_segment_start(&[]), 0);
+        let estimates: Vec<Option<f64>> =
+            kept_samples(&readings).iter().map(|k| k.estimate).collect();
+        assert_eq!(estimates.iter().filter(|e| e.is_none()).count(), 2);
+
+        // A dip under five points is not a drop; five points is.
+        assert!(!at(50.0, 0.495, 21).drops_below(&readings[1]));
+        assert!(!at(50.0, 0.46, 21).drops_below(&readings[1]));
+        assert!(at(50.0, 0.45, 21).drops_below(&readings[1]));
+        assert!(is_segment_drop(0.15, 0.10));
+        assert!(!is_segment_drop(f64::NAN, 0.0));
+    }
+
+    /// A post-drop reading that revisits a pre-drop utilization repeats
+    /// only readings in the active segment.
+    #[test]
+    fn repeats_count_only_inside_the_active_segment() {
+        let pre = at(30.0, 0.30, 20);
+        let top = at(80.0, 0.80, 40);
+        let drop = at(85.0, 0.05, 50);
+        let post = at(110.0, 0.30, 70);
+        let again = at(110.0, 0.302, 71);
+        let pool = [&pre, &top, &drop, &post, &again];
+        let active = active_segment_readings(&pool);
+        assert_eq!(active, vec![&drop, &post, &again]);
+        assert!(pre.same_observation(&post));
+        assert!(!repeats_in_active_segment(&active, &pre, &post));
+        assert!(repeats_in_active_segment(&active, &post, &again));
+        // Without a known window, utilization alone decides.
+        let legacy = CalibrationSample {
+            window_opened: None,
+            ..pre.clone()
+        };
+        assert!(repeats_in_active_segment(&active, &legacy, &post));
+    }
+
+    /// Review N1: a dip under five points (two writers of `used_pct`) is
+    /// jitter and stays in its segment; five points or more is a drop.
+    #[test]
+    fn a_dip_under_five_points_does_not_start_a_segment() {
+        let estimates = |readings: &[CalibrationSample]| -> Vec<Option<f64>> {
+            kept_samples(readings).iter().map(|k| k.estimate).collect()
+        };
+        // 50% -> 48%: kept, valued from the window open, and 60% after it is
+        // valued from the open too (not from the dip: that would read $83).
+        let dip = vec![
+            at(10.0, 0.10, 1),
+            at(50.0, 0.50, 2),
+            at(50.0, 0.48, 3),
+            at(60.0, 0.60, 4),
+        ];
+        let got = estimates(&dip);
+        assert_eq!(got.len(), 4);
+        assert!(got.iter().all(|e| e.is_some()), "{got:?}");
+        assert!((got[2].unwrap() - 50.0 / 0.48).abs() < 1e-9);
+        assert!((got[3].unwrap() - 100.0).abs() < 1e-9);
+        let sorted: Vec<&CalibrationSample> = dip.iter().collect();
+        assert_eq!(active_segment_start(&sorted), 0);
+        // 50% -> 46% is still a dip.
+        assert!(!at(50.0, 0.46, 3).drops_below(&dip[1]));
+        // 50% -> 45% starts a segment: 60% is valued from it.
+        let drop = vec![
+            at(10.0, 0.10, 1),
+            at(50.0, 0.50, 2),
+            at(50.0, 0.45, 3),
+            at(60.0, 0.60, 4),
+        ];
+        let got = estimates(&drop);
+        assert_eq!(got[2], None);
+        assert!((got[3].unwrap() - 10.0 / 0.15).abs() < 1e-9, "{got:?}");
+        let sorted: Vec<&CalibrationSample> = drop.iter().collect();
+        assert_eq!(active_segment_start(&sorted), 2);
+        // The history records the dip the same way.
+        let mut hist = CalibrationHistory::new(8);
+        for r in dip.iter().cloned() {
+            hist.push(r);
+        }
+        assert_eq!(hist.all(), dip);
+    }
+
+    /// Review P2-1: an older window holding a drop rolls out as a new window
+    /// fills the history. The drop goes before the reading before it, so it
+    /// is never left first in its window (valued from the open at $1,700).
+    #[test]
+    fn eviction_never_leaves_a_drop_first_in_its_window() {
+        let old = opened() - Duration::days(7);
+        let at_old = |spent: f64, util: f64, hours: i64| CalibrationSample {
+            observed_at: old + Duration::hours(hours),
+            ..w(spent, util, old)
+        };
+        let pre_old = at_old(80.0, 0.80, 40);
+        let drop_old = at_old(85.0, 0.05, 50);
+        let post_old = at_old(105.0, 0.25, 60);
+        let mut hist = CalibrationHistory::new(32);
+        for r in [pre_old.clone(), drop_old.clone(), post_old.clone()] {
+            hist.push(r);
+        }
+        for i in 0..32 {
+            let u = 0.05 + 0.02 * i as f64;
+            hist.push(at(100.0 * u, u, 1 + i));
+            let all = hist.all();
+            assert!(all.len() <= 32);
+            // A drop never outlives the reading before it.
+            if all.contains(&drop_old) {
+                assert!(all.contains(&pre_old), "push {i}: {all:?}");
+            }
+            // Nothing is ever valued off $100.
+            let kept = kept_samples(&all);
+            assert!(
+                kept.iter()
+                    .filter_map(|k| k.estimate)
+                    .all(|v| (v - 100.0).abs() < 1e-6),
+                "push {i}: {:?}",
+                kept.iter().map(|k| k.estimate).collect::<Vec<_>>()
+            );
+            let c = weekly_pro(&all);
+            assert!(c.usd_per_window <= 100.0 + 1e-6, "push {i}: {c:?}");
+        }
+        // The old window rolled out in order: post, then drop, then pre.
+        let all = hist.all();
+        assert_eq!(all.len(), 32);
+        assert!(all.iter().all(|r| r.window_opened == Some(opened())));
+        assert_measured(&all, 100.0);
+    }
+
+    /// Every slot protected (a drop after every reading): the history still
+    /// keeps no more than its limit, dropping the oldest.
+    #[test]
+    fn eviction_with_every_slot_protected_keeps_the_limit() {
+        let mut hist = CalibrationHistory::new(5);
+        let mut pushed = Vec::new();
+        for i in 0..6 {
+            let n = (i / 2) as f64;
+            let r = if i % 2 == 0 {
+                at(80.0 + 85.0 * n, 0.80, 10 * i)
+            } else {
+                at(85.0 + 85.0 * n, 0.05, 10 * i)
+            };
+            pushed.push(r.clone());
+            hist.push(r);
+            assert!(hist.all().len() <= 5, "push {i}");
+        }
+        // All six were recorded; the oldest (a reading before a drop) went.
+        assert_eq!(hist.all(), pushed[1..].to_vec());
+        // A rise after the last drop: the old lone drop at the front is no
+        // longer protected and goes first.
+        hist.push(at(85.0 + 85.0 * 2.0 + 75.0, 0.80, 60));
+        assert_eq!(hist.all().len(), 5);
+        assert_eq!(hist.all()[0], pushed[2]);
     }
 
     #[test]

@@ -28,8 +28,9 @@ use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
 use pill_router_core::usage::UsageRollup;
 
 use crate::calibration::{
-    Calibration, CalibrationSample, MIN_CALIBRATION_NOMINAL_SHARE, WindowKind, active_window,
-    nominal_window_usd, same_window, tier_key,
+    Calibration, CalibrationSample, MIN_CALIBRATION_NOMINAL_SHARE, MIN_OBSERVED_ELAPSED_HOURS_5H,
+    MIN_OBSERVED_ELAPSED_HOURS_7D, WindowKind, active_segment_start, active_window,
+    is_segment_drop, nominal_window_usd, observation_order, same_window, tier_key,
 };
 
 pub const WEIGHT_24H: f64 = 0.6;
@@ -263,6 +264,12 @@ pub fn quota_observed_rates(
 /// highest such, then the latest), the rise since it must pass the same two
 /// checks on the value recorded since it; otherwise the lane is not metered
 /// and its unexplained part is added as usual.
+///
+/// After a same-window drop ([`CalibrationSample::drops_below`], a
+/// redemption that keeps the window's clock), only the active segment
+/// counts: used share, recorded value and burn time run from the drop, and
+/// the earlier reading is picked from that segment alone. A snapshot that
+/// itself drops below the latest reading adds nothing.
 pub fn quota_observed_rates_with_history(
     accounts: &[AccountConfig],
     quotas: &[AccountQuota],
@@ -333,7 +340,11 @@ pub fn quota_observed_rates_with_history(
             // Tolerance so an exact five-point rise counts (`0.15 - 0.10` is
             // `0.04999...` in floating point).
             let min_rise = MIN_RECENT_METERING_DELTA_UTIL - 1e-9;
-            let prev = history
+            // This lane's earlier readings of the same window, as taken, cut
+            // to the active segment: a same-window drop (a redemption that
+            // keeps the window's clock) starts a new one, and value recorded
+            // before it explains nothing after it.
+            let mut lane: Vec<&CalibrationSample> = history
                 .iter()
                 .filter(|s| {
                     s.account_id == a.id
@@ -342,8 +353,47 @@ pub fn quota_observed_rates_with_history(
                         && s.window_opened.is_some_and(|o| same_window(o, w.opened))
                         && s.spent_usd.is_finite()
                         && s.spent_usd >= 0.0
-                        && w.used_frac - s.utilization_frac >= min_rise
+                        && s.utilization_frac.is_finite()
+                        && s.utilization_frac >= 0.0
                 })
+                .collect();
+            lane.sort_by(|x, y| observation_order(x, y));
+            let start = active_segment_start(&lane);
+            let segment = &lane[start..];
+            // The snapshot itself drops below the latest reading: a new
+            // segment with nothing used in it yet.
+            if segment
+                .last()
+                .is_some_and(|l| is_segment_drop(l.utilization_frac, w.used_frac))
+            {
+                continue;
+            }
+            let anchor = (start > 0).then(|| lane[start]);
+            // Used share, recorded value and worth within the active segment.
+            let (seg_used, seg_recorded, seg_implied, elapsed) = match anchor {
+                None => (w.used_frac, recorded, implied, w.elapsed_hours()),
+                Some(a) => {
+                    let used = (w.used_frac - a.utilization_frac).max(0.0);
+                    let implied = used * cap;
+                    if !implied.is_finite() || implied <= 0.0 {
+                        continue;
+                    }
+                    let min_elapsed = match w.kind {
+                        WindowKind::FiveHour => MIN_OBSERVED_ELAPSED_HOURS_5H,
+                        WindowKind::SevenDay => MIN_OBSERVED_ELAPSED_HOURS_7D,
+                    };
+                    let since = (w.at - a.observed_at).num_seconds().max(0) as f64 / 3600.0;
+                    (
+                        used,
+                        (recorded - a.spent_usd).max(0.0),
+                        implied,
+                        since.max(min_elapsed).min(w.elapsed_hours()),
+                    )
+                }
+            };
+            let prev = segment
+                .iter()
+                .filter(|s| w.used_frac - s.utilization_frac >= min_rise)
                 .max_by(|x, y| {
                     x.utilization_frac
                         .partial_cmp(&y.utilization_frac)
@@ -358,10 +408,10 @@ pub fn quota_observed_rates_with_history(
                     delta_used * cap,
                 )
             });
-            if explains(recorded, w.used_frac, implied) && recent {
+            if explains(seg_recorded, seg_used, seg_implied) && recent {
                 continue;
             }
-            let rate = (implied - recorded).max(0.0) / w.elapsed_hours();
+            let rate = (seg_implied - seg_recorded).max(0.0) / elapsed;
             if rate > 0.0 {
                 *out.entry(StreamKey {
                     provider: a.provider,

@@ -1714,3 +1714,312 @@ fn an_exact_five_point_rise_is_checked_for_recorded_value() {
         "{observed:?}"
     );
 }
+
+/// A pro weekly reading on `a` in the window that opened at `opened`.
+fn pro_reading(
+    used: f64,
+    spent: f64,
+    opened: DateTime<Utc>,
+    at: DateTime<Utc>,
+) -> CalibrationSample {
+    CalibrationSample {
+        account_id: "a".into(),
+        tier_key: "claude_code:pro".into(),
+        kind: WindowKind::SevenDay,
+        scope: None,
+        spent_usd: spent,
+        utilization_frac: used,
+        observed_at: at,
+        window_opened: Some(opened),
+    }
+}
+
+/// Review N-3(a): the lane was metered at $100 (10% → 80% with value in
+/// step), then a redemption that keeps the window's clock dropped use to 5%.
+/// A leased climb back to 50% with nothing new recorded is judged on the
+/// segment since the drop alone: value recorded before it explains nothing.
+#[test]
+fn a_leased_climb_after_a_same_window_drop_is_not_metered() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let opened = now() - Duration::hours(100);
+    let resets = opened + Duration::hours(168);
+    let pre: Vec<_> = [
+        (0.10, 10.0, 10),
+        (0.30, 30.0, 20),
+        (0.50, 50.0, 30),
+        (0.80, 80.0, 40),
+    ]
+    .into_iter()
+    .map(|(u, usd, h)| pro_reading(u, usd, opened, opened + Duration::hours(h)))
+    .collect();
+    let cal = Calibration::from_samples(&pre);
+    let c = cal.capacity("claude_code:pro", WindowKind::SevenDay);
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!((c.usd_per_window - 100.0).abs() < 1e-9);
+
+    let accounts = vec![account("a", p)];
+    let week = |used: f64| {
+        let mut q = AccountQuota::new("a", p, now());
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            used,
+            Some(resets),
+        ));
+        vec![q]
+    };
+    let usage = |usd: f64| vec![row_at(now(), 50, "acct:a", usd)];
+    let with_drop = |drop_at: DateTime<Utc>| {
+        let mut h = pre.clone();
+        h.push(pro_reading(0.05, 80.0, opened, drop_at));
+        h
+    };
+    let rate = |history: &[CalibrationSample], used: f64, usd: f64| {
+        quota_observed_rates_with_history(&accounts, &week(used), &usage(usd), &cal, history, now())
+            .get(&StreamKey::base(p))
+            .copied()
+            .unwrap_or(0.0)
+    };
+
+    // 5% → 50% over 10h with $0 recorded since the drop: 45 points of a
+    // $100 window over 10h.
+    let history = with_drop(now() - Duration::hours(10));
+    let got = rate(&history, 50.0, 80.0);
+    assert!((got - 4.5).abs() < 1e-9, "{got}");
+    // In any order.
+    let mut shuffled = history.clone();
+    shuffled.reverse();
+    assert!((rate(&shuffled, 50.0, 80.0) - 4.5).abs() < 1e-9);
+    // A climb right after the drop is spread over the 6h weekly floor.
+    let got = rate(&with_drop(now() - Duration::hours(2)), 50.0, 80.0);
+    assert!((got - 45.0 / 6.0).abs() < 1e-9, "{got}");
+    // The same climb with its $45 recorded is metered.
+    assert_eq!(rate(&history, 50.0, 125.0), 0.0);
+    // A snapshot that is itself the drop adds nothing.
+    assert_eq!(rate(&pre, 5.0, 80.0), 0.0);
+    // Without the drop in history, the whole-window checks still apply.
+    assert_eq!(rate(&pre, 85.0, 85.0), 0.0);
+
+    // A redemption back to 0%: a leased climb to 50% is not metered.
+    let mut zero = pre.clone();
+    zero.push(pro_reading(0.0, 80.0, opened, now() - Duration::hours(10)));
+    let got = rate(&zero, 50.0, 80.0);
+    assert!((got - 5.0).abs() < 1e-9, "{got}");
+    assert_eq!(rate(&zero, 50.0, 130.0), 0.0);
+}
+
+/// Review N-3(b): a same-window drop where use after it revisits the exact
+/// pre-drop percentages. `augment` keeps the readings before the drop,
+/// `build_world` keeps the live reading after it, and the plan calibrates
+/// exactly as the recorded history does, at the true $100.
+#[test]
+fn revisiting_pre_drop_utilization_keeps_every_reading() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let opened = now() - Duration::hours(100);
+    let resets = opened + Duration::hours(168);
+    // (hours after open, used %, value recorded in the hour before)
+    let steps = [
+        (10, 10.0, 10.0),
+        (20, 30.0, 20.0),
+        (30, 50.0, 20.0),
+        (40, 80.0, 30.0),
+        (50, 5.0, 5.0),
+        (60, 10.0, 5.0),
+        (70, 30.0, 20.0),
+        (80, 50.0, 20.0),
+        (90, 80.0, 30.0),
+    ];
+    let cal = SharedCalibration::new(32);
+    let mut rows = Vec::new();
+    let mut last = None;
+    for (n, (h, used, usd)) in steps.into_iter().enumerate() {
+        let at = opened + Duration::hours(h);
+        rows.push(row_at(at, 1, "acct:a", usd));
+        let mut q = AccountQuota::new("a", p, at);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            used,
+            Some(resets),
+        ));
+        let mut i = input(vec![account("a", p)], vec![q], vec![], rows.clone());
+        i.now = at;
+        cal.augment(&mut i, at);
+        // Every earlier reading is handed over, the current one is not.
+        assert_eq!(cal.samples().len(), n + 1);
+        assert_eq!(
+            i.calibration_samples.len(),
+            n,
+            "{:?}",
+            i.calibration_samples
+        );
+        // Calling it again changes nothing.
+        let mut again = i.clone();
+        cal.augment(&mut again, at);
+        assert_eq!(again.calibration_samples, i.calibration_samples);
+        // The plan calibrates exactly as the recorded history does.
+        let want = Calibration::from_samples(&cal.samples())
+            .capacity("claude_code:pro", WindowKind::SevenDay);
+        let got = weekly(&plan(&i), "claude_code:pro");
+        assert_eq!(got.source, want.source, "step {n}");
+        assert!(
+            (got.usd_per_window - want.usd_per_window).abs() < 1e-9,
+            "step {n}: {} != {}",
+            got.usd_per_window,
+            want.usd_per_window
+        );
+        last = Some(i);
+    }
+    let kept = cal.samples();
+    let spent: Vec<f64> = kept.iter().map(|s| s.spent_usd).collect();
+    assert_eq!(
+        spent,
+        vec![10.0, 30.0, 50.0, 80.0, 85.0, 90.0, 110.0, 130.0, 160.0]
+    );
+    let last = last.unwrap();
+    // Every pre-drop reading is still handed to the planner.
+    for u in [0.10, 0.30, 0.50, 0.80] {
+        assert!(
+            last.calibration_samples
+                .iter()
+                .any(|s| (s.utilization_frac - u).abs() < 1e-9 && s.spent_usd < 85.0),
+            "{u}: {:?}",
+            last.calibration_samples
+        );
+    }
+    let c = weekly(&plan(&last), "claude_code:pro");
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!(
+        (c.usd_per_window - 100.0).abs() < 1e-6,
+        "{}",
+        c.usd_per_window
+    );
+    let (_, from_world) = build_world(&last);
+    assert!(
+        (from_world
+            .capacity("claude_code:pro", WindowKind::SevenDay)
+            .usd_per_window
+            - 100.0)
+            .abs()
+            < 1e-6
+    );
+    // The climb after the drop was metered: no quota burn on top.
+    let (world, _) = build_world(&last);
+    assert_eq!(
+        world.demand.streams[&StreamKey::base(p)].observed_usd_per_hour,
+        0.0
+    );
+}
+
+/// Review P2-1: a busy window keeps a reading on most planner ticks. Four
+/// readings before a drop to 5%, then 31 metered rises of two points: the
+/// history (32 per lane) evicts readings no segment needs, so the drop and
+/// the reading before it stay, capacity stays $100 and metering still
+/// measures from the drop.
+#[test]
+fn a_busy_window_keeps_its_drop_in_a_full_history() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let opened = now() - Duration::hours(100);
+    let resets = opened + Duration::hours(168);
+    let pre_drop = pro_reading(0.80, 80.0, opened, opened + Duration::hours(4));
+    let drop = pro_reading(0.05, 85.0, opened, opened + Duration::hours(10));
+    let mut hist = CalibrationHistory::new(32);
+    for (n, (u, usd)) in [(0.10, 10.0), (0.30, 30.0), (0.50, 50.0)]
+        .into_iter()
+        .enumerate()
+    {
+        hist.push(pro_reading(
+            u,
+            usd,
+            opened,
+            opened + Duration::hours(1 + n as i64),
+        ));
+    }
+    hist.push(pre_drop.clone());
+    hist.push(drop.clone());
+    for i in 1..=31 {
+        hist.push(pro_reading(
+            0.05 + 0.02 * i as f64,
+            85.0 + 2.0 * i as f64,
+            opened,
+            opened + Duration::hours(10 + i),
+        ));
+    }
+    let history = hist.all();
+    assert_eq!(history.len(), 32);
+    assert_eq!(history[0], pre_drop);
+    assert_eq!(history[1], drop);
+
+    let cal = hist.calibration();
+    let c = cal.capacity("claude_code:pro", WindowKind::SevenDay);
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!(
+        (c.usd_per_window - 100.0).abs() < 1e-6,
+        "{}",
+        c.usd_per_window
+    );
+
+    // Live: 90% with nothing recorded since the last reading (67%, $147).
+    // From the drop, 85 points of $100 have $62 behind them; the whole-window
+    // checks alone would read $147 as covering 90% and add nothing.
+    let mut q = AccountQuota::new("a", p, now());
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        90.0,
+        Some(resets),
+    ));
+    let observed = quota_observed_rates_with_history(
+        &[account("a", p)],
+        &[q],
+        &[row_at(now(), 60, "acct:a", 147.0)],
+        &cal,
+        &history,
+        now(),
+    );
+    let want = (0.85 * 100.0 - 62.0) / 90.0;
+    let got = observed.get(&StreamKey::base(p)).copied().unwrap_or(0.0);
+    assert!((got - want).abs() < 1e-6, "{got} != {want}: {observed:?}");
+}
+
+/// Review P2-2: `build_world` keeps a live reading after a drop that
+/// revisits a pre-drop utilization. History holds 80% ($80) and the drop to
+/// 5% ($85); the live snapshot is 80% again with $160 recorded. Kept, it is
+/// a second estimate ($75 over 75 points) and the tier is measured at $100;
+/// deduped against the pre-drop 80% it would leave one estimate (nominal).
+#[test]
+fn build_world_keeps_a_live_reading_that_revisits_a_pre_drop_value() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let opened = now() - Duration::hours(100);
+    let at = opened + Duration::hours(90);
+    let mut q = AccountQuota::new("a", p, at);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        80.0,
+        Some(opened + Duration::hours(168)),
+    ));
+    let mut i = input(
+        vec![account("a", p)],
+        vec![q],
+        vec![],
+        vec![row_at(at, 1, "acct:a", 160.0)],
+    );
+    i.now = at;
+    i.calibration_samples = vec![
+        pro_reading(0.80, 80.0, opened, opened + Duration::hours(40)),
+        pro_reading(0.05, 85.0, opened, opened + Duration::hours(50)),
+    ];
+    // History alone: one estimate, not measured.
+    let alone = Calibration::from_samples(&i.calibration_samples)
+        .capacity("claude_code:pro", WindowKind::SevenDay);
+    assert_eq!(alone.source, CalibrationSource::Nominal);
+    assert_eq!(alone.usd_per_window, 120.0);
+
+    let (_, cal) = build_world(&i);
+    let c = cal.capacity("claude_code:pro", WindowKind::SevenDay);
+    assert_eq!(c.source, CalibrationSource::Measured);
+    assert!(
+        (c.usd_per_window - 100.0).abs() < 1e-6,
+        "{}",
+        c.usd_per_window
+    );
+    let c = weekly(&plan(&i), "claude_code:pro");
+    assert_eq!(c.source, CalibrationSource::Measured);
+}

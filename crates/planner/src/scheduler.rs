@@ -12,7 +12,10 @@ use pill_router_core::grants::BankedGrant;
 use pill_router_core::routing::HintBoard;
 use pill_router_core::storage::RedemptionRecord;
 
-use crate::calibration::{CalibrationHistory, CalibrationSample, derive_samples};
+use crate::calibration::{
+    CalibrationHistory, CalibrationSample, active_segment_readings, derive_samples,
+    repeats_in_active_segment,
+};
 use crate::executor::RedemptionExecutor;
 use crate::optimizer::plan;
 use crate::types::{PlannerInput, ResetPlan};
@@ -57,7 +60,9 @@ impl SharedCalibration {
     /// ones to `input.calibration_samples`. The planner derives the
     /// current-window samples itself, so they are not added again here: one
     /// observation after a restart must not count twice (and so must not mark
-    /// a tier `Measured` on its own).
+    /// a tier `Measured` on its own). Only readings in the active segment of
+    /// their window can repeat the current ones, so readings before a
+    /// same-window drop stay when use after it revisits their utilization.
     pub fn augment(&self, input: &mut PlannerInput, now: DateTime<Utc>) {
         let mut current = Vec::new();
         for a in &input.accounts {
@@ -69,16 +74,33 @@ impl SharedCalibration {
         for s in &current {
             hist.push(s.clone());
         }
-        for s in hist.all() {
-            let duplicate = current.iter().any(|c| c.same_observation(&s))
+        let recorded = hist.all();
+        drop(hist);
+        // A repeat counts only inside the active segment of its window: after
+        // a same-window drop, a reading that revisits a pre-drop utilization
+        // repeats nothing before the drop.
+        // Equal readings may repeat in the pool: membership is by value, and
+        // equal neighbors are never a drop.
+        let pool: Vec<&CalibrationSample> = recorded
+            .iter()
+            .chain(&current)
+            .chain(&input.calibration_samples)
+            .collect();
+        let active = active_segment_readings(&pool);
+        let mut add = Vec::new();
+        for s in &recorded {
+            let duplicate = current
+                .iter()
+                .any(|c| repeats_in_active_segment(&active, c, s))
                 || input
                     .calibration_samples
                     .iter()
-                    .any(|c| c.same_observation(&s));
+                    .any(|c| c == s || repeats_in_active_segment(&active, c, s));
             if !duplicate {
-                input.calibration_samples.push(s);
+                add.push(s.clone());
             }
         }
+        input.calibration_samples.extend(add);
     }
 
     /// Snapshot of every recorded sample.
