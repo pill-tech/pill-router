@@ -8,7 +8,7 @@ use std::time::Duration;
 use thiserror::Error;
 use url::Url;
 
-use crate::canonical::{CanonicalRequest, ImageSource};
+use crate::canonical::{CanonicalRequest, ImageSource, normalize_media_type, sniff_image_type};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum PrefetchError {
@@ -28,6 +28,22 @@ pub enum PrefetchError {
     TotalTooLarge(usize),
     #[error("fetch failed: {0}")]
     Fetch(String),
+    #[error("response is not an image ({0})")]
+    NotAnImage(String),
+}
+
+/// A fetch error without the URL: a presigned query (`X-Amz-Signature`,
+/// `X-Goog-Signature`) must never reach the error ledger or MCP.
+fn fetch_error(e: reqwest::Error) -> PrefetchError {
+    PrefetchError::Fetch(e.without_url().to_string())
+}
+
+/// Content types that say nothing about the body: the bytes decide.
+fn is_generic_content_type(ct: &str) -> bool {
+    matches!(
+        ct,
+        "" | "application/octet-stream" | "binary/octet-stream" | "application/binary"
+    )
 }
 
 /// Bounded, SSRF-safe fetcher.
@@ -160,6 +176,17 @@ impl ImageFetcher {
 
     /// Fetch an image and return `(media_type, base64)`.
     pub async fn fetch_base64(&self, raw: &str) -> Result<(String, String), PrefetchError> {
+        let (media_type, body) = self.fetch(raw, self.max_bytes).await?;
+        Ok((
+            media_type,
+            base64::engine::general_purpose::STANDARD.encode(body),
+        ))
+    }
+
+    /// Fetch at most `limit` bytes of an image: `(media_type, bytes)`. See
+    /// [`image_media_type`] for how the type is decided; anything that is not
+    /// an image (an HTML login page, JSON, SVG) is refused.
+    async fn fetch(&self, raw: &str, limit: usize) -> Result<(String, Vec<u8>), PrefetchError> {
         let (url, addr) = self.vet(raw).await?;
         let host = url.host_str().unwrap_or_default().to_string();
         // Pin the connection to the vetted address so DNS cannot be rebound in between.
@@ -169,44 +196,42 @@ impl ImageFetcher {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(self.timeout)
             .build()
-            .map_err(|e| PrefetchError::Fetch(e.to_string()))?;
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| PrefetchError::Fetch(e.to_string()))?;
+            .map_err(fetch_error)?;
+        let resp = client.get(url).send().await.map_err(fetch_error)?;
         if !resp.status().is_success() {
             return Err(PrefetchError::Fetch(format!("status {}", resp.status())));
         }
-        if resp
-            .content_length()
-            .is_some_and(|l| l as usize > self.max_bytes)
-        {
-            return Err(PrefetchError::TooLarge(self.max_bytes));
-        }
-        let media_type = resp
+        let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
-            .filter(|s| s.starts_with("image/"))
-            .unwrap_or_else(|| "image/png".to_string());
+            .map(normalize_media_type)
+            .unwrap_or_default();
+        // SVG is markup no upstream takes as an image.
+        if content_type == "image/svg+xml"
+            || (!content_type.starts_with("image/") && !is_generic_content_type(&content_type))
+        {
+            return Err(PrefetchError::NotAnImage(content_type));
+        }
+        if resp.content_length().is_some_and(|l| l > limit as u64) {
+            return Err(PrefetchError::TooLarge(limit));
+        }
         let mut body = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| PrefetchError::Fetch(e.to_string()))?;
-            if body.len() + chunk.len() > self.max_bytes {
-                return Err(PrefetchError::TooLarge(self.max_bytes));
+            let chunk = chunk.map_err(fetch_error)?;
+            if body.len() + chunk.len() > limit {
+                return Err(PrefetchError::TooLarge(limit));
             }
             body.extend_from_slice(&chunk);
         }
-        Ok((
-            media_type,
-            base64::engine::general_purpose::STANDARD.encode(body),
-        ))
+        Ok((image_media_type(content_type, &body)?, body))
     }
 
-    /// Inline every remote image URL in the request. `data:` URLs are decoded in place.
+    /// Inline every remote image URL in the request. Base64 `data:` URLs are
+    /// decoded in place (see [`ImageSource::from_url`]); any other `data:`
+    /// URL, an empty URL or a relative one is refused. Each fetch reads no more than what is left of
+    /// `max_total_bytes`.
     pub async fn inline_images(&self, req: &mut CanonicalRequest) -> Result<usize, PrefetchError> {
         let mut n = 0;
         let mut total = 0usize;
@@ -217,21 +242,62 @@ impl ImageFetcher {
                     *src = parsed;
                     continue;
                 }
+                let u = url.trim();
+                if u.is_empty() {
+                    return Err(PrefetchError::InvalidUrl("empty image url".into()));
+                }
+                if u.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+                    return Err(PrefetchError::InvalidUrl(
+                        "data URL is not base64 or not an image".into(),
+                    ));
+                }
                 if n >= self.max_images {
                     return Err(PrefetchError::TooManyImages(self.max_images));
                 }
-                let (media_type, data) = self.fetch_base64(url).await?;
-                // base64 is 4/3 of the raw size.
-                total += data.len() / 4 * 3;
-                if total > self.max_total_bytes {
+                let left = self.max_total_bytes.saturating_sub(total);
+                if left == 0 {
                     return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
                 }
-                *src = ImageSource::Base64 { media_type, data };
+                let limit = self.max_bytes.min(left);
+                let (media_type, body) = match self.fetch(u, limit).await {
+                    Err(PrefetchError::TooLarge(_)) if limit < self.max_bytes => {
+                        return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
+                    }
+                    r => r?,
+                };
+                total += body.len();
+                *src = ImageSource::Base64 {
+                    media_type,
+                    data: base64::engine::general_purpose::STANDARD.encode(body),
+                };
                 n += 1;
             }
         }
         Ok(n)
     }
+}
+
+/// The media type of fetched image `body` under the response's (normalized)
+/// `content_type`: the type the bytes identify (PNG, JPEG, GIF or WebP) wins;
+/// otherwise an `image/*` header is kept (other formats an upstream may
+/// take), unless the body is markup. A missing or generic header with bytes
+/// of no known type is refused.
+fn image_media_type(content_type: String, body: &[u8]) -> Result<String, PrefetchError> {
+    if let Some(t) = sniff_image_type(body) {
+        return Ok(t.to_string());
+    }
+    let markup = body
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| *b == b'<');
+    if content_type.starts_with("image/") && !markup {
+        return Ok(content_type);
+    }
+    Err(PrefetchError::NotAnImage(if content_type.is_empty() {
+        "no content type".into()
+    } else {
+        content_type
+    }))
 }
 
 #[cfg(test)]
@@ -251,6 +317,67 @@ mod tests {
         assert!(!p("::ffff:10.0.0.1"));
         assert!(!p("::10.0.0.1"));
         assert!(p("2606:4700::1111"));
+    }
+
+    #[test]
+    fn known_image_bytes_decide_the_type_and_markup_is_never_an_image() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0".as_slice();
+        let t = |ct: &str, body: &[u8]| image_media_type(ct.to_string(), body);
+        // The bytes win over the header, generic or wrong.
+        assert_eq!(t("image/jpeg", png), Ok("image/png".into()));
+        assert_eq!(t("", png), Ok("image/png".into()));
+        assert_eq!(t("application/octet-stream", png), Ok("image/png".into()));
+        // Bytes of no known type keep an `image/*` header ...
+        assert_eq!(t("image/avif", b"\0\0\0 ftypavif"), Ok("image/avif".into()));
+        // ... unless they are markup, under any header.
+        for body in [b"<!doctype html>".as_slice(), b"  \n<svg/>", b"<?xml?>"] {
+            assert_eq!(
+                t("image/png", body),
+                Err(PrefetchError::NotAnImage("image/png".into()))
+            );
+        }
+        assert_eq!(
+            t("", b"plain words"),
+            Err(PrefetchError::NotAnImage("no content type".into()))
+        );
+    }
+
+    fn one_image(url: &str) -> CanonicalRequest {
+        CanonicalRequest {
+            messages: vec![CanonMessage {
+                role: Role::User,
+                content: vec![ContentPart::Image {
+                    source: ImageSource::Url { url: url.into() },
+                }],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn unfetchable_urls_get_a_clear_error_before_any_network_access() {
+        let f = ImageFetcher::default();
+        for (url, want) in [
+            ("", PrefetchError::InvalidUrl("empty image url".into())),
+            ("   ", PrefetchError::InvalidUrl("empty image url".into())),
+            (
+                "data:image/svg+xml,<svg/>",
+                PrefetchError::InvalidUrl("data URL is not base64 or not an image".into()),
+            ),
+        ] {
+            assert_eq!(
+                f.inline_images(&mut one_image(url)).await,
+                Err(want),
+                "{url:?}"
+            );
+        }
+        for url in ["/img/cat.png", "cat.png", "//example.com/cat.png"] {
+            let r = f.inline_images(&mut one_image(url)).await;
+            assert!(
+                matches!(r, Err(PrefetchError::InvalidUrl(_))),
+                "{url}: {r:?}"
+            );
+        }
     }
 
     #[tokio::test]

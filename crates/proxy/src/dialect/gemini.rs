@@ -3,12 +3,22 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-use super::{Decoder, norm_stop, thinking_budget};
+use super::{Decoder, effort_is_none, norm_stop, thinking_budget};
 use crate::canonical::{
     CanonicalRequest, ContentPart, ImageSource, Role, StreamEvent, Usage, classify_error_text,
 };
 use crate::sse::SseFrame;
 use crate::thinking::GEMINI_SKIP_SIGNATURE;
+
+/// Whether `upstream_model` takes `thinkingBudget: 0` as "do not think":
+/// Gemini 2.5 Flash, which thinks unless told not to, and 2.5 Flash-Lite,
+/// which does not think by default but may be configured to (the explicit 0
+/// keeps it off either way). 2.5 Pro cannot turn thinking off at all.
+fn thinking_off_needs_zero_budget(upstream_model: &str) -> bool {
+    let lower = upstream_model.trim().to_ascii_lowercase();
+    let id = lower.rsplit('/').next().unwrap_or_default();
+    id.starts_with("gemini-2.5-flash") && !id.starts_with("gemini-2.5-flash-image")
+}
 
 /// Request path relative to the provider base URL.
 pub fn path(upstream_model: &str, stream: bool) -> String {
@@ -19,7 +29,7 @@ pub fn path(upstream_model: &str, stream: bool) -> String {
     }
 }
 
-pub fn build_request(req: &CanonicalRequest) -> Value {
+pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
     // functionResponse needs the function name: recover it from earlier tool calls.
     let mut names: HashMap<&str, &str> = HashMap::new();
     for m in &req.messages {
@@ -92,6 +102,17 @@ pub fn build_request(req: &CanonicalRequest) -> Value {
             "thinkingConfig".into(),
             json!({"thinkingBudget": b, "includeThoughts": true}),
         );
+    } else if req
+        .thinking
+        .as_ref()
+        .and_then(|t| t.get("effort"))
+        .and_then(Value::as_str)
+        .is_some_and(effort_is_none)
+        && thinking_off_needs_zero_budget(upstream_model)
+    {
+        // 2.5 Flash thinks by default, so leaving the config out would not
+        // turn thinking off; the explicit 0 is valid on Flash-Lite too.
+        gen_cfg.insert("thinkingConfig".into(), json!({"thinkingBudget": 0}));
     }
     let mut out = json!({"contents": contents});
     if let Some(s) = &req.system {
@@ -292,6 +313,46 @@ mod tests {
     use crate::canonical::CanonMessage;
 
     #[test]
+    fn effort_none_sends_a_zero_budget_only_to_gemini_2_5_flash_and_flash_lite() {
+        let req = |t: Value| CanonicalRequest {
+            thinking: Some(t),
+            ..Default::default()
+        };
+        let cfg = |r: &CanonicalRequest, m: &str| {
+            build_request(r, m)
+                .pointer("/generationConfig/thinkingConfig")
+                .cloned()
+        };
+        let none = req(json!({"effort": "none"}));
+        for m in [
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash-preview-09-2025",
+            "models/gemini-2.5-flash-lite",
+            "google/Gemini-2.5-Flash",
+        ] {
+            assert_eq!(cfg(&none, m), Some(json!({"thinkingBudget": 0})), "{m}");
+        }
+        // 2.5 Pro cannot turn thinking off; others are left to their default.
+        for m in [
+            "gemini-2.5-pro",
+            "gemini-2.5-flash-image",
+            "gemini-3-flash",
+            "glm-5",
+        ] {
+            assert_eq!(cfg(&none, m), None, "{m}");
+        }
+        // Any other effort keeps its budget, with thoughts included.
+        assert_eq!(
+            cfg(&req(json!({"effort": "low"})), "gemini-2.5-flash"),
+            Some(json!({"thinkingBudget": 2_048, "includeThoughts": true}))
+        );
+        // No thinking asked for: no config at all.
+        let plain = CanonicalRequest::default();
+        assert_eq!(cfg(&plain, "gemini-2.5-flash"), None);
+    }
+
+    #[test]
     fn thought_images_are_skipped_and_answer_images_kept_in_order() {
         let v = json!({"candidates": [{"content": {"parts": [
             {"text": "planning layers", "thought": true},
@@ -351,7 +412,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let body = build_request(&req);
+        let body = build_request(&req, "gemini-2.5-pro");
         assert_eq!(
             body["contents"][0]["parts"][0]["thoughtSignature"],
             "sig-part"

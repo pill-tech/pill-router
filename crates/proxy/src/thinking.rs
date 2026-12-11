@@ -755,7 +755,12 @@ mod tests {
         let body =
             crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5");
         assert!(body.get("thinking").is_none(), "{body}");
-        assert!(body.get("output_config").is_none(), "{body}");
+        // Claude 5.5 thinks anyway: only the effort (4,096 → `low`) is kept.
+        assert_eq!(body["output_config"], json!({"effort": "low"}), "{body}");
+        let budget =
+            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-sonnet-4-5");
+        assert!(budget.get("thinking").is_none(), "{budget}");
+        assert!(budget.get("output_config").is_none(), "{budget}");
         let turn = &body["messages"][1]["content"];
         assert_eq!(turn[0]["type"], "tool_use");
         assert!(!body.to_string().contains("g-sig"));

@@ -1261,7 +1261,8 @@ const DEFAULT_402_RETRY_MAX_TOKENS: u64 = 8_192;
 const MIN_402_RETRY_MAX_TOKENS: u64 = 256;
 
 /// Below this retry cap, an `xhigh` / `max` effort could spend all of it on
-/// thinking and leave no answer, so the retry asks for `medium`.
+/// thinking and leave no answer, so the retry asks for less (see
+/// [`credit_retry_body`]).
 const RETRY_HIGH_EFFORT_MIN_TOKENS: u64 = 16_384;
 
 /// The body to resend once after a credit-reservation error on a body whose
@@ -1271,11 +1272,14 @@ const RETRY_HIGH_EFFORT_MIN_TOKENS: u64 = 16_384;
 /// The new cap is the affordable token count the error names when it is
 /// below the current cap, else [`DEFAULT_402_RETRY_MAX_TOKENS`] when that is
 /// below it. A named count under [`MIN_402_RETRY_MAX_TOKENS`] is not retried.
-/// Under [`RETRY_HIGH_EFFORT_MIN_TOKENS`], an `xhigh` / `max` effort steps
-/// down to `medium`. A thinking budget that no longer fits is halved to the
-/// new cap (at least Anthropic's 1,024), or thinking dropped when even that
-/// does not fit. `body` is left as is, so the next key still gets the full
-/// default.
+/// The effort steps down so that a higher effort never retries below a lower
+/// one: under [`RETRY_HIGH_EFFORT_MIN_TOKENS`], `xhigh` / `max` become `high`;
+/// at or under [`DEFAULT_402_RETRY_MAX_TOKENS`], `xhigh` / `max` / `high`
+/// become `medium`. A thinking budget over half the new cap is
+/// clamped to half of it (at least Anthropic's 1,024), so a defaulted
+/// `medium` budget never leaves less answer room than a halved `high` one;
+/// thinking is dropped when even that does not fit. `body` is left as is, so
+/// the next key still gets the full default.
 fn credit_retry_body(body: &Value, error_text: &str) -> Option<Value> {
     let current = body.get("max_tokens")?.as_u64()?;
     let cap = match credit_affordable_tokens(error_text) {
@@ -1286,18 +1290,21 @@ fn credit_retry_body(body: &Value, error_text: &str) -> Option<Value> {
     };
     let mut retry = body.clone();
     retry["max_tokens"] = json!(cap);
-    if cap < RETRY_HIGH_EFFORT_MIN_TOKENS {
-        if let Some(effort) = retry.pointer_mut("/output_config/effort") {
-            if matches!(effort.as_str(), Some("xhigh" | "max")) {
-                *effort = json!("medium");
-            }
+    if let Some(effort) = retry.pointer_mut("/output_config/effort") {
+        let lower = match effort.as_str() {
+            Some("xhigh" | "max" | "high") if cap <= DEFAULT_402_RETRY_MAX_TOKENS => Some("medium"),
+            Some("xhigh" | "max") if cap < RETRY_HIGH_EFFORT_MIN_TOKENS => Some("high"),
+            _ => None,
+        };
+        if let Some(e) = lower {
+            *effort = json!(e);
         }
     }
     if let Some(b) = retry
         .pointer("/thinking/budget_tokens")
         .and_then(Value::as_u64)
     {
-        if b >= cap {
+        if b > cap / 2 {
             if cap >= 2_048 {
                 retry["thinking"]["budget_tokens"] = json!((cap / 2).max(1_024));
             } else if let Some(o) = retry.as_object_mut() {
@@ -1866,6 +1873,7 @@ impl<'a> Engine<'a> {
             return Ok((b, false));
         }
         let mut c = self.canonical()?;
+        c.check_image_urls()?;
         c.stream = self.ctx.client_stream || dialect == ApiDialect::AnthropicMessages;
         sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures);
         if inline_images || dialect == ApiDialect::GeminiNative {
@@ -3062,7 +3070,10 @@ impl<'a> Engine<'a> {
                 "compaction is not supported through the harness backend".into(),
             ));
         }
-        let mut req = match self.canonical() {
+        let mut req = match self
+            .canonical()
+            .and_then(|c| c.check_image_urls().map(|()| c))
+        {
             Ok(c) => c,
             Err(e) => {
                 return Ok(Outcome::Client(error_response(
@@ -3720,11 +3731,11 @@ mod tests {
         let retry = credit_retry_body(&adaptive, OPENROUTER).unwrap();
         assert_eq!(retry["max_tokens"], 12_000);
         assert_eq!(retry["thinking"], adaptive["thinking"]);
-        // A small cap would all go on `xhigh` thinking: the retry asks for
-        // `medium`, keeping the client's other `output_config` keys.
+        // A smaller cap would mostly go on `xhigh` thinking: the retry asks
+        // for `high`, keeping the client's other `output_config` keys.
         assert_eq!(
             retry["output_config"],
-            json!({"effort": "medium", "format": {"type": "json_schema"}})
+            json!({"effort": "high", "format": {"type": "json_schema"}})
         );
         assert_eq!(adaptive["max_tokens"], 40_192, "the original is untouched");
         assert_eq!(adaptive["output_config"]["effort"], "xhigh");
@@ -3741,8 +3752,11 @@ mod tests {
             (&retry["max_tokens"], &retry["output_config"]["effort"]),
             (&json!(16_384), &json!("xhigh"))
         );
+        let medium = json!({"max_tokens": 32_000, "output_config": {"effort": "medium"}});
+        let retry = credit_retry_body(&medium, USDC).unwrap();
+        assert_eq!(retry["output_config"]["effort"], "medium");
         let high = json!({"max_tokens": 32_000, "output_config": {"effort": "high"}});
-        let retry = credit_retry_body(&high, USDC).unwrap();
+        let retry = credit_retry_body(&high, &afford(12_000)).unwrap();
         assert_eq!(retry["output_config"]["effort"], "high");
 
         // A budget that no longer fits is halved to the new cap.
@@ -3766,11 +3780,15 @@ mod tests {
         let retry = credit_retry_body(&budget, &afford(1_500)).unwrap();
         assert_eq!(retry["max_tokens"], 1_500);
         assert!(retry.get("thinking").is_none(), "no valid budget fits");
-        // A budget that still fits is kept.
+        // A budget within half the new cap is kept.
         let low = json!({"max_tokens": 32_000,
                          "thinking": {"type": "enabled", "budget_tokens": 2_048}});
         let retry = credit_retry_body(&low, USDC).unwrap();
         assert_eq!(retry["thinking"]["budget_tokens"], 2_048);
+        let half = json!({"max_tokens": 32_000,
+                          "thinking": {"type": "enabled", "budget_tokens": 4_096}});
+        let retry = credit_retry_body(&half, USDC).unwrap();
+        assert_eq!(retry["thinking"]["budget_tokens"], 4_096);
 
         // A named count too small to answer in: no retry at all.
         for n in [1, 100, 255] {
@@ -3794,6 +3812,117 @@ mod tests {
             credit_retry_body(&json!({"max_tokens": 8_193}), USDC).unwrap()["max_tokens"],
             8_192
         );
+    }
+
+    #[test]
+    fn a_defaulted_medium_budget_keeps_as_much_answer_room_as_a_halved_high_one() {
+        const USDC: &str = "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 1151431";
+        let budget = |b: u64| {
+            json!({"max_tokens": 32_000,
+                   "thinking": {"type": "enabled", "budget_tokens": b}})
+        };
+        // The router's defaults: medium 6,000 and high 16,000.
+        let medium = credit_retry_body(&budget(6_000), USDC).unwrap();
+        let high = credit_retry_body(&budget(16_000), USDC).unwrap();
+        for r in [&medium, &high] {
+            assert_eq!(r["max_tokens"], 8_192);
+            assert_eq!(r["thinking"]["budget_tokens"], 4_096);
+        }
+        // Just over half is clamped; at half it stays.
+        let r = credit_retry_body(&budget(4_097), USDC).unwrap();
+        assert_eq!(r["thinking"]["budget_tokens"], 4_096);
+        // Under 2,048 nothing valid fits: thinking goes.
+        const OPENROUTER: &str = r#"{"error":{"code":402,"message":"This request requires more credits, or fewer max_tokens. You requested up to 40192 tokens, but can only afford 1800."}}"#;
+        let r = credit_retry_body(&budget(1_024), OPENROUTER).unwrap();
+        assert_eq!(r["max_tokens"], 1_800);
+        assert!(r.get("thinking").is_none(), "{r}");
+    }
+
+    #[test]
+    fn retry_efforts_step_down_monotonically() {
+        let afford = |n: u64| {
+            format!(
+                r#"{{"error":{{"code":402,"message":"You requested up to 64000 tokens, but can only afford {n}."}}}}"#
+            )
+        };
+        let effort_at = |e: &str, cap: u64| {
+            let b = json!({"max_tokens": 64_000, "output_config": {"effort": e}});
+            credit_retry_body(&b, &afford(cap)).unwrap()["output_config"]["effort"].clone()
+        };
+        let rank = |e: &Value| {
+            ["low", "medium", "high", "xhigh", "max"]
+                .iter()
+                .position(|x| e == x)
+                .unwrap()
+        };
+        // The 8,193 to 16,383 band: `xhigh` / `max` step to `high`, never
+        // below a `high` client.
+        for cap in [8_193, 12_000, 16_383] {
+            for e in ["xhigh", "max"] {
+                assert_eq!(effort_at(e, cap), "high", "{e} at {cap}");
+            }
+            assert_eq!(effort_at("high", cap), "high", "{cap}");
+            assert_eq!(effort_at("medium", cap), "medium", "{cap}");
+        }
+        // At or under 8,192 all three meet at `medium`.
+        for cap in [256, 4_000, 8_192] {
+            for e in ["xhigh", "max", "high"] {
+                assert_eq!(effort_at(e, cap), "medium", "{e} at {cap}");
+            }
+            assert_eq!(effort_at("low", cap), "low", "{cap}");
+        }
+        // From 16,384 up nothing changes.
+        for e in ["xhigh", "max", "high"] {
+            assert_eq!(effort_at(e, 16_384), e);
+        }
+        // For every cap, a higher client effort never retries lower.
+        let order = ["low", "medium", "high", "xhigh", "max"];
+        for cap in [256, 8_192, 8_193, 16_383, 16_384, 40_000] {
+            for w in order.windows(2) {
+                assert!(
+                    rank(&effort_at(w[0], cap)) <= rank(&effort_at(w[1], cap)),
+                    "{} vs {} at {cap}",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_high_steps_down_one_level_at_the_safe_retry_cap() {
+        const USDC: &str = "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 1151431";
+        let afford = |n: u64| {
+            format!(
+                r#"{{"error":{{"code":402,"message":"You requested up to 40192 tokens, but can only afford {n}."}}}}"#
+            )
+        };
+        let high = json!({"max_tokens": 32_000, "thinking": {"type": "adaptive"},
+                          "output_config": {"effort": "high", "format": {"type": "json_schema"}}});
+        let retry = credit_retry_body(&high, USDC).unwrap();
+        assert_eq!(retry["max_tokens"], 8_192);
+        assert_eq!(retry["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(
+            retry["output_config"],
+            json!({"effort": "medium", "format": {"type": "json_schema"}})
+        );
+        // A smaller affordable count steps down too; a larger one does not.
+        assert_eq!(
+            credit_retry_body(&high, &afford(4_000)).unwrap()["output_config"]["effort"],
+            "medium"
+        );
+        assert_eq!(
+            credit_retry_body(&high, &afford(8_193)).unwrap()["output_config"]["effort"],
+            "high"
+        );
+        // Lower efforts are left alone.
+        for e in ["low", "medium"] {
+            let b = json!({"max_tokens": 32_000, "output_config": {"effort": e}});
+            assert_eq!(
+                credit_retry_body(&b, USDC).unwrap()["output_config"]["effort"],
+                e
+            );
+        }
     }
 
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {

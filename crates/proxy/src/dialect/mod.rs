@@ -102,7 +102,7 @@ pub fn build_request(upstream: ApiDialect, req: &CanonicalRequest, upstream_mode
         ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model),
         ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model),
         ApiDialect::OpenaiResponses => openai_responses::build_request(req, upstream_model),
-        ApiDialect::GeminiNative => gemini::build_request(req),
+        ApiDialect::GeminiNative => gemini::build_request(req, upstream_model),
     };
     // Unknown fields only travel back to the dialect they came from.
     if req.origin == Some(upstream) {
@@ -504,7 +504,7 @@ mod tests {
             thinking: Some(json!({"effort": "none"})),
             ..Default::default()
         };
-        let body = gemini::build_request(&req);
+        let body = gemini::build_request(&req, "gemini-2.5-pro");
         assert!(
             body.pointer("/generationConfig/thinkingConfig").is_none(),
             "{body}"
@@ -513,6 +513,61 @@ mod tests {
         assert_eq!(thinking_budget(&json!({"effort": "minimal"})), Some(512));
         assert_eq!(thinking_budget(&json!({})), None);
         assert_eq!(thinking_effort(&json!({})), None);
+    }
+
+    #[test]
+    fn a_data_url_without_a_media_type_reaches_every_upstream_typed() {
+        use base64::Engine;
+        let png =
+            base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+        let chat = |url: String| {
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this"},
+                {"type": "image_url", "image_url": {"url": url}}
+            ]}]})
+        };
+        let responses = |url: String| {
+            json!({"model": "m", "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "what is this"},
+                {"type": "input_image", "image_url": url}
+            ]}]})
+        };
+        let anthropic = |url: String| {
+            json!({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this"},
+                {"type": "image", "source": {"type": "url", "url": url}}
+            ]}]})
+        };
+        let clients: [(ApiDialect, &dyn Fn(String) -> Value); 3] = [
+            (ApiDialect::OpenaiChat, &chat),
+            (ApiDialect::OpenaiResponses, &responses),
+            (ApiDialect::AnthropicMessages, &anthropic),
+        ];
+        for (client, body) in clients {
+            let req = parse_request(client, &body(format!("data:;base64,{png}"))).unwrap();
+            assert_eq!(req.check_image_urls(), Ok(()), "{client:?}");
+
+            let a = build_request(ApiDialect::AnthropicMessages, &req, "claude-opus-5-5");
+            let img = &a["messages"][0]["content"][1];
+            assert_eq!(img["type"], "image", "{client:?}: {a}");
+            assert_eq!(img["source"]["media_type"], "image/png", "{client:?}: {a}");
+            assert_eq!(img["source"]["data"], png.as_str(), "{client:?}");
+
+            let g = build_request(ApiDialect::GeminiNative, &req, "gemini-2.5-pro");
+            let part = &g["contents"][0]["parts"][1]["inlineData"];
+            assert_eq!(part["mimeType"], "image/png", "{client:?}: {g}");
+
+            let o = build_request(ApiDialect::OpenaiChat, &req, "gpt-5");
+            let url = o["messages"][0]["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(url.starts_with("data:image/png;base64,"), "{client:?}: {o}");
+
+            // Bytes of no known image type are a clear client error, never an
+            // empty type upstream.
+            let req = parse_request(client, &body("data:;base64,AAAA".into())).unwrap();
+            assert!(req.check_image_urls().is_err(), "{client:?}");
+        }
     }
 
     #[test]

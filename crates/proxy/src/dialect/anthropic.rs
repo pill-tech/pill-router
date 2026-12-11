@@ -190,7 +190,10 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
 
 /// Neutral thinking config of an Anthropic request: `disabled` is off;
 /// `adaptive` (or an `output_config.effort` alone) becomes `{adaptive, effort?,
-/// display?}`; `enabled` (or a bare `budget_tokens`) becomes `{budget_tokens}`.
+/// display?}`; `enabled` (or a bare `budget_tokens`) becomes `{budget_tokens,
+/// effort?}`, keeping an `output_config.effort` sent beside it. Without a
+/// `budget_tokens` of its own, `enabled` takes its budget from that effort,
+/// else 4,096.
 fn parse_thinking(thinking: Option<&Value>, effort: Option<&str>) -> Option<Value> {
     let Some(t) = thinking else {
         return effort.map(|e| json!({"adaptive": true, "effort": e}));
@@ -207,9 +210,22 @@ fn parse_thinking(thinking: Option<&Value>, effort: Option<&str>) -> Option<Valu
             }
             Some(a)
         }
-        _ => Some(json!({
-            "budget_tokens": t.get("budget_tokens").and_then(Value::as_u64).unwrap_or(4096)
-        })),
+        _ => {
+            let mut b = Map::new();
+            match t.get("budget_tokens").and_then(Value::as_u64) {
+                Some(n) => {
+                    b.insert("budget_tokens".into(), json!(n));
+                }
+                None if effort.is_none() => {
+                    b.insert("budget_tokens".into(), json!(4096));
+                }
+                None => {}
+            }
+            if let Some(e) = effort {
+                b.insert("effort".into(), json!(e));
+            }
+            Some(Value::Object(b))
+        }
     }
 }
 
@@ -258,12 +274,30 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
         messages.push(json!({"role": role, "content": blocks}));
     }
     // A final tool-calling turn whose leading thinking was stripped (foreign or
-    // unsigned) or never existed would be rejected with thinking on.
-    let thinking = req
-        .thinking
-        .as_ref()
-        .filter(|_| !anthropic_tool_turn_lacks_thinking(&messages));
-    let thinking = resolve_thinking(thinking, thinking_mode(upstream_model));
+    // unsigned) or never existed would be rejected with thinking on. An
+    // effort-only request sends no `thinking`, so it keeps its effort.
+    let mode = thinking_mode(upstream_model);
+    let thinks_by_default = matches!(
+        mode,
+        ThinkingMode::Adaptive {
+            thinks_by_default: true,
+            ..
+        }
+    );
+    let thinking = match resolve_thinking(req.thinking.as_ref(), mode) {
+        t @ (Thinking::Adaptive { .. } | Thinking::Budget(_))
+            if anthropic_tool_turn_lacks_thinking(&messages) =>
+        {
+            match t {
+                // A model that thinks anyway still takes the effort alone.
+                Thinking::Adaptive {
+                    effort: Some(e), ..
+                } if thinks_by_default => Thinking::EffortOnly(e),
+                _ => Thinking::Off,
+            }
+        }
+        t => t,
+    };
     let (max_tokens, thinking, effort) = match thinking {
         Thinking::Off => (
             output_limits(req.max_tokens, None, upstream_model).0,
@@ -271,7 +305,8 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
             None,
         ),
         Thinking::EffortOnly(e) => (
-            output_limits(req.max_tokens, None, upstream_model).0,
+            req.max_tokens
+                .unwrap_or_else(|| adaptive_default_max_tokens(Some(e), upstream_model)),
             None,
             Some(e),
         ),
@@ -1646,7 +1681,7 @@ mod max_tokens_tests {
     }
 
     #[test]
-    fn a_stripped_tool_turn_sends_neither_thinking_nor_effort() {
+    fn a_stripped_tool_turn_keeps_only_an_effort_where_the_model_thinks_anyway() {
         let mut r = req(None, effort("xhigh"));
         r.messages.push(CanonMessage {
             role: Role::Assistant,
@@ -1665,17 +1700,96 @@ mod max_tokens_tests {
                 is_error: false,
             }],
         });
-        for model in ["claude-opus-5-5", "claude-sonnet-4-5"] {
+        // Claude 5.x thinks anyway: no `thinking`, but `xhigh` stays, with
+        // the room an `xhigh` default gets.
+        let v = build_request(&r, "claude-opus-5-5");
+        assert!(v.get("thinking").is_none(), "{v}");
+        assert_eq!(v["output_config"], json!({"effort": "xhigh"}), "{v}");
+        assert_eq!(v["max_tokens"], 40_192);
+        // Budget and 4.6/4.7 adaptive models send neither.
+        for model in ["claude-sonnet-4-5", "claude-opus-4-7", "claude-opus-4-6"] {
             let v = build_request(&r, model);
             assert!(v.get("thinking").is_none(), "{model}: {v}");
             assert!(v.get("output_config").is_none(), "{model}: {v}");
             assert_eq!(v["max_tokens"], 32_000, "{model}");
         }
-        // `none` adds no effort either.
-        r.thinking = effort("none");
+        // Adaptive with no effort of its own drops to off on 5.x too.
+        r.thinking = Some(json!({"adaptive": true}));
         let v = build_request(&r, "claude-opus-5-5");
         assert!(v.get("thinking").is_none(), "{v}");
         assert!(v.get("output_config").is_none(), "{v}");
+        // A client cap is kept.
+        let mut capped = r.clone();
+        capped.thinking = effort("max");
+        capped.max_tokens = Some(5_000);
+        let v = build_request(&capped, "claude-opus-5-5");
+        assert_eq!(
+            (&v["max_tokens"], &v["output_config"]),
+            (&json!(5_000), &json!({"effort": "max"}))
+        );
+        // `none` sends no `thinking`, so on a model that thinks by default its
+        // effort-only `low` survives the stripped turn.
+        r.thinking = effort("none");
+        let v = build_request(&r, "claude-opus-5-5");
+        assert!(v.get("thinking").is_none(), "{v}");
+        assert_eq!(v["output_config"], json!({"effort": "low"}), "{v}");
+        assert_eq!(v["max_tokens"], 32_000);
+        // A model that does not think by default still sends nothing.
+        let v = build_request(&r, "claude-opus-4-7");
+        assert!(v.get("thinking").is_none(), "{v}");
+        assert!(v.get("output_config").is_none(), "{v}");
+    }
+
+    #[test]
+    fn claude_5_keeps_low_effort_across_a_stripped_tool_turn() {
+        // An unsigned (foreign) thinking block is stripped, leaving a tool
+        // turn with no leading thinking.
+        let mut r = req(None, effort("none"));
+        r.messages.push(CanonMessage {
+            role: Role::Assistant,
+            content: vec![
+                ContentPart::Thinking {
+                    text: "hm".into(),
+                    signature: None,
+                },
+                ContentPart::ToolUse {
+                    id: "t1".into(),
+                    name: "f".into(),
+                    input: json!({}),
+                    signature: None,
+                },
+            ],
+        });
+        r.messages.push(CanonMessage {
+            role: Role::User,
+            content: vec![ContentPart::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "ok".into(),
+                is_error: false,
+            }],
+        });
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-fable",
+            "claude-mythos",
+        ] {
+            let v = build_request(&r, model);
+            assert_eq!(
+                v["messages"][1]["content"][0]["type"], "tool_use",
+                "{model}"
+            );
+            assert!(v.get("thinking").is_none(), "{model}: {v}");
+            assert_eq!(v["output_config"]["effort"], "low", "{model}: {v}");
+            assert_eq!(v["max_tokens"], 32_000, "{model}");
+        }
+        // An explicit effort on the same turn is kept the same way.
+        for e in ["low", "medium", "high"] {
+            r.thinking = effort(e);
+            let v = build_request(&r, "claude-opus-5-5");
+            assert!(v.get("thinking").is_none(), "{e}: {v}");
+            assert_eq!(v["output_config"], json!({"effort": e}), "{v}");
+        }
     }
 
     #[test]
@@ -1720,6 +1834,37 @@ mod max_tokens_tests {
             json!({"thinking": {"type": "enabled", "budget_tokens": 9000}}),
         ));
         assert_eq!(r.thinking, Some(json!({"budget_tokens": 9000})));
+
+        // An effort beside `enabled` is kept, not dropped.
+        let r = parse(base(
+            json!({"thinking": {"type": "enabled", "budget_tokens": 9000},
+                                  "output_config": {"effort": "high"}}),
+        ));
+        assert_eq!(
+            r.thinking,
+            Some(json!({"budget_tokens": 9000, "effort": "high"}))
+        );
+        assert!(r.extra.get("output_config").is_none(), "{:?}", r.extra);
+        // The effort wins on an adaptive model; a budget model keeps the budget.
+        let v = build_request(&r, "claude-opus-5-5");
+        assert_eq!(v["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(v["output_config"], json!({"effort": "high"}));
+        let v = build_request(&r, "claude-sonnet-4-5");
+        assert_eq!(
+            v["thinking"],
+            json!({"type": "enabled", "budget_tokens": 9000})
+        );
+        // Without a budget of its own, `enabled` follows the effort.
+        let r = parse(base(json!({"thinking": {"type": "enabled"},
+                                  "output_config": {"effort": "low"}})));
+        assert_eq!(r.thinking, Some(json!({"effort": "low"})));
+        let v = build_request(&r, "claude-sonnet-4-5");
+        assert_eq!(
+            v["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2_048})
+        );
+        let v = build_request(&r, "claude-opus-5-5");
+        assert_eq!(v["output_config"], json!({"effort": "low"}));
 
         // Back to Anthropic: the effort joins the client's other keys.
         let mut r = parse(base(json!({

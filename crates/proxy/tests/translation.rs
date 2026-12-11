@@ -659,6 +659,7 @@ async fn responses_client_max_output_tokens_is_kept_verbatim() {
 async fn cross_family_tool_loop_survives_thinking_signature_stripping() {
     // Claude target: the replayed tool-calling turn came from another family,
     // so its thinking is stripped and extended thinking must be turned off.
+    // Claude 5.5 thinks anyway, so the client's effort still travels alone.
     let rec = Recorder::default();
     let reply = json!({"id": "msg_1", "type": "message", "content": [
         {"type": "text", "text": "done"}
@@ -683,7 +684,7 @@ async fn cross_family_tool_loop_survives_thinking_signature_stripping() {
     assert_eq!(status, 200);
     let upb = rec.last_body();
     assert!(upb.get("thinking").is_none(), "{upb}");
-    assert!(upb.get("output_config").is_none(), "{upb}");
+    assert_eq!(upb["output_config"], json!({"effort": "high"}), "{upb}");
     assert_eq!(upb["messages"][1]["content"][0]["type"], "tool_use");
 
     // Gemini target: a Claude-produced tool call has no Gemini signature, so
@@ -727,4 +728,43 @@ async fn cross_family_tool_loop_survives_thinking_signature_stripping() {
         .unwrap();
     assert_eq!(call["functionCall"]["name"], "run");
     assert_eq!(call["thoughtSignature"], "skip_thought_signature_validator");
+}
+
+#[tokio::test]
+async fn data_urls_with_no_media_type_are_typed_or_refused_before_any_upstream() {
+    use base64::Engine;
+    let rec = Recorder::default();
+    let base = spawn(mock("/v1/messages", rec.clone(), || {
+        sse(anthropic_text_sse("a png"))
+    }))
+    .await;
+    let h = Harness::new(&route("an", "anthropic_messages", &base, "claude-opus-5-5"));
+    let ask = |url: String| {
+        json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": url}}
+        ]}]})
+    };
+
+    // PNG bytes with no media type: the upstream gets `image/png`.
+    let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+    let (status, _, out) = h
+        .post("/v1/chat/completions", ask(format!("data:;base64,{png}")))
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    let img = &rec.last_body()["messages"][0]["content"][1];
+    assert_eq!(img["source"]["media_type"], "image/png", "{img}");
+
+    // Bytes of no known type: a clear 400 from the router, and no upstream call.
+    let before = rec.count();
+    let (status, _, out) = h
+        .post("/v1/chat/completions", ask("data:;base64,AAAA".into()))
+        .await;
+    assert_eq!(status, 400);
+    assert!(
+        String::from_utf8_lossy(&out).contains("image data URL has no media type"),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    assert_eq!(rec.count(), before, "nothing reached the upstream");
 }

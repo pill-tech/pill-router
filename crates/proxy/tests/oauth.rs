@@ -332,6 +332,119 @@ async fn claude_oauth_executor_end_to_end() {
     );
 }
 
+/// A strict Claude Code `/v1/messages` mock: a body that does not stream gets
+/// a 400, a streamed one the SSE reply.
+async fn claude_oauth_stream_only_mock() -> (String, Recorder) {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null);
+                    if v["stream"] != json!(true) {
+                        return json_resp(
+                            400,
+                            json!({"type": "error", "error": {"type": "invalid_request_error",
+                                   "message": "this test upstream only streams"}}),
+                        );
+                    }
+                    let mut r: Response = sse(anthropic_text_sse("assembled from sse"));
+                    r.headers_mut().insert(
+                        "anthropic-ratelimit-unified-status",
+                        "allowed".parse().unwrap(),
+                    );
+                    r
+                }
+            }
+        }),
+    );
+    (spawn(app).await, rec)
+}
+
+#[tokio::test]
+async fn claude_oauth_streams_upstream_and_assembles_json_for_non_streaming_clients() {
+    let (base, rec) = claude_oauth_stream_only_mock().await;
+    let toml = format!(
+        r#"
+        [pollers]
+        anthropic_base_url = "{base}"
+        [[accounts]]
+        id = "cc"
+        provider = "claude_code"
+        http_oauth_enabled = true
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.db.upsert_account("cc", SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    h.db.set_account_credential(&h.vault, "cc", &cred().to_secret(), None)
+        .unwrap();
+
+    let user = json!([{"role": "user", "content": "x"}]);
+    for (path, req) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": "claude-opus-5-5", "stream": false, "messages": user}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": "claude-opus-5-5", "messages": user}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "claude-opus-5-5", "stream": false, "input": "x"}),
+        ),
+    ] {
+        let before = rec.count();
+        let (status, hd, body) = h.post(path, req.clone()).await;
+        assert_eq!(
+            status,
+            200,
+            "{path} {req}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        // One upstream call, and it streamed.
+        assert_eq!(rec.count(), before + 1, "{path}");
+        let up = rec.last_body();
+        assert_eq!(up["stream"], true, "{path}: {up}");
+        // The model default, with no non-streaming ceiling.
+        assert_eq!(up["max_tokens"], 32_000, "{path}: {up}");
+        assert_eq!(
+            rec.last_headers()["authorization"],
+            "Bearer at-oauth-test-0001"
+        );
+        // The client gets one JSON body, not SSE.
+        assert!(
+            hd["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json"),
+            "{path}: {hd:?}"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        let text = if path == "/v1/responses" {
+            assert_eq!(v["object"], "response", "{v}");
+            assert_eq!(v["status"], "completed", "{v}");
+            v["output"][0]["content"][0]["text"].clone()
+        } else {
+            assert_eq!(v["object"], "chat.completion", "{v}");
+            assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+            v["choices"][0]["message"]["content"].clone()
+        };
+        assert_eq!(text, "assembled from sse", "{path}: {v}");
+        assert_eq!(v["model"], "claude-opus-5-5", "{path}: {v}");
+    }
+}
+
 // ------------------------------------------------------------ Codex /responses
 
 /// Codex SSE for a text reply. Like the real backend, `response.completed`

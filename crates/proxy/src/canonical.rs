@@ -19,13 +19,28 @@ pub enum ImageSource {
 }
 
 impl ImageSource {
-    /// `data:` URLs decode into an inline source without any fetch.
+    /// Base64 `data:` URLs decode into an inline source without any fetch.
+    /// The scheme and `;base64` marker match in any case; the media type keeps
+    /// only its `type/subtype`, lowercased (`image/jpg` read as `image/jpeg`),
+    /// dropping parameters such as `;name=` or `;charset=`. With no media type,
+    /// the type is read from the bytes (PNG, JPEG, GIF or WebP); bytes that
+    /// are none of these leave the data URL as a URL, which
+    /// [`CanonicalRequest::check_image_urls`] refuses. A data URL that is not
+    /// base64 stays a URL too.
     pub fn from_url(url: &str) -> ImageSource {
-        if let Some(rest) = url.strip_prefix("data:") {
-            if let Some((meta, data)) = rest.split_once(',') {
-                if let Some(media_type) = meta.strip_suffix(";base64") {
+        if let Some((meta, data)) = split_data_url(url) {
+            let mut params = meta.split(';');
+            let media_type = params.next().unwrap_or_default();
+            if params.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+                let data = data.trim();
+                let media_type = if media_type.trim().is_empty() {
+                    sniff_base64(data).map(str::to_string)
+                } else {
+                    Some(normalize_media_type(media_type))
+                };
+                if let Some(media_type) = media_type {
                     return ImageSource::Base64 {
-                        media_type: media_type.to_string(),
+                        media_type,
                         data: data.to_string(),
                     };
                 }
@@ -42,6 +57,61 @@ impl ImageSource {
             ImageSource::Base64 { media_type, data } => format!("data:{media_type};base64,{data}"),
         }
     }
+}
+
+/// `(meta, data)` of a `data:` URL (scheme in any case), split at the first
+/// comma.
+fn split_data_url(url: &str) -> Option<(&str, &str)> {
+    let url = url.trim();
+    url.get(..5)
+        .filter(|s| s.eq_ignore_ascii_case("data:"))
+        .and_then(|_| url[5..].split_once(','))
+}
+
+/// `type/subtype` of a media type, lowercased, with `image/jpg` (a common
+/// misspelling no upstream accepts) read as `image/jpeg`.
+pub(crate) fn normalize_media_type(media_type: &str) -> String {
+    let m = media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if m == "image/jpg" {
+        "image/jpeg".into()
+    } else {
+        m
+    }
+}
+
+/// The image type that `bytes` start with: PNG, JPEG, GIF or WebP.
+pub fn sniff_image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// The image type of base64 `data`, read from its first bytes.
+pub(crate) fn sniff_base64(data: &str) -> Option<&'static str> {
+    use base64::Engine;
+    // 16 base64 characters decode to the 12 bytes the sniffer needs.
+    let head: String = data
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(16)
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(head.trim_end_matches('='))
+        .ok()?;
+    sniff_image_type(&bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,6 +196,37 @@ impl CanonicalRequest {
     }
 
     /// Mutable iterator over every image part.
+    /// Refuse an image `data:` URL the parsers could not inline: one that is
+    /// not base64, or base64 with no media type and bytes of no known image
+    /// type. Sent on, it would reach the upstream with no usable type.
+    pub fn check_image_urls(&self) -> Result<(), String> {
+        for m in &self.messages {
+            for p in &m.content {
+                let ContentPart::Image {
+                    source: ImageSource::Url { url },
+                } = p
+                else {
+                    continue;
+                };
+                let Some((meta, _)) = split_data_url(url) else {
+                    continue;
+                };
+                return Err(
+                    if meta
+                        .split(';')
+                        .skip(1)
+                        .any(|p| p.trim().eq_ignore_ascii_case("base64"))
+                    {
+                        "image data URL has no media type, and its bytes are not PNG, JPEG, GIF or WebP".into()
+                    } else {
+                        "image data URL is not base64".into()
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut ImageSource> {
         self.messages.iter_mut().flat_map(|m| {
             m.content.iter_mut().filter_map(|p| match p {
@@ -762,6 +863,97 @@ pub fn classify_error_text(kind_hint: &str, message: &str) -> ErrorKind {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sniffs_the_four_upstream_image_types() {
+        assert_eq!(
+            sniff_image_type(b"\x89PNG\r\n\x1a\n\0\0"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_type(&[0xff, 0xd8, 0xff, 0xe0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_image_type(b"GIF89a.."), Some("image/gif"));
+        assert_eq!(
+            sniff_image_type(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(sniff_image_type(b"RIFF\0\0\0\0WAVE"), None);
+        assert_eq!(sniff_image_type(b"<!doctype html>"), None);
+        assert_eq!(sniff_image_type(b""), None);
+    }
+
+    #[test]
+    fn data_urls_parse_in_any_case_and_get_a_usable_media_type() {
+        use base64::Engine;
+        let b64 = |u: &str| match ImageSource::from_url(u) {
+            ImageSource::Base64 { media_type, data } => Some((media_type, data)),
+            ImageSource::Url { .. } => None,
+        };
+        let png = Some(("image/png".to_string(), "AAAA".to_string()));
+        assert_eq!(b64("data:image/png;base64,AAAA"), png);
+        assert_eq!(b64("DATA:Image/PNG;BASE64,AAAA"), png);
+        assert_eq!(b64(" data:image/png;name=a.png;base64,AAAA "), png);
+        assert_eq!(b64("data:image/png;charset=utf-8;base64,AAAA"), png);
+        assert_eq!(
+            b64("data:image/jpg;base64,AAAA"),
+            Some(("image/jpeg".into(), "AAAA".into()))
+        );
+        // No media type: the bytes name it, padded or not.
+        let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let full = enc(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+        assert_eq!(
+            b64(&format!("data:;base64,{full}")),
+            Some(("image/png".into(), full))
+        );
+        let short = enc(b"\x89PNG\r\n\x1a\n\0\0");
+        assert!(short.ends_with("=="), "{short}");
+        assert_eq!(
+            b64(&format!("data:;base64,{short}")).unwrap().0,
+            "image/png"
+        );
+        let gif = enc(b"GIF89a\x01\0\x01\0");
+        assert_eq!(b64(&format!("data: ;base64,{gif}")).unwrap().0, "image/gif");
+        // No media type and no known bytes, not base64, or not a data URL:
+        // stays a URL.
+        let text = enc(b"hello world, not an image");
+        assert_eq!(b64(&format!("data:;base64,{text}")), None);
+        assert_eq!(b64("data:;base64,AAAA"), None);
+        assert_eq!(b64("data:image/svg+xml,<svg/>"), None);
+        assert_eq!(b64("data:image/png;base64"), None);
+        assert_eq!(b64("https://example.com/a.png"), None);
+        assert_eq!(b64(""), None);
+    }
+
+    #[test]
+    fn data_urls_the_parsers_could_not_inline_are_refused() {
+        let req = |url: &str| CanonicalRequest {
+            messages: vec![CanonMessage {
+                role: Role::User,
+                content: vec![
+                    ContentPart::Text { text: "q".into() },
+                    ContentPart::Image {
+                        source: ImageSource::from_url(url),
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        assert!(req("https://example.com/a.png").check_image_urls().is_ok());
+        assert!(req("data:image/png;base64,AAAA").check_image_urls().is_ok());
+        assert_eq!(
+            req("data:;base64,AAAA").check_image_urls(),
+            Err(
+                "image data URL has no media type, and its bytes are not PNG, JPEG, GIF or WebP"
+                    .into()
+            )
+        );
+        assert_eq!(
+            req("DATA:image/svg+xml,<svg/>").check_image_urls(),
+            Err("image data URL is not base64".into())
+        );
+    }
 
     #[test]
     fn data_url_parses() {

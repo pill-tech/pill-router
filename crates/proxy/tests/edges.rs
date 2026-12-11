@@ -96,6 +96,198 @@ async fn prefetch_inlines_with_size_limit_when_allowed() {
 }
 
 #[tokio::test]
+async fn prefetch_refuses_non_images_and_reads_generic_types_from_the_bytes() {
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    let route = |ct: Option<&'static str>, body: Vec<u8>| {
+        get(move || {
+            let body = body.clone();
+            async move {
+                let mut r = axum::response::Response::new(Body::from(body));
+                if let Some(ct) = ct {
+                    r.headers_mut().insert("content-type", ct.parse().unwrap());
+                }
+                r
+            }
+        })
+    };
+    let app = Router::new()
+        .route(
+            "/login",
+            route(
+                Some("text/html; charset=utf-8"),
+                b"<!doctype html>".to_vec(),
+            ),
+        )
+        .route("/json", route(Some("application/json"), png.clone()))
+        .route(
+            "/octet",
+            route(Some("application/octet-stream"), png.clone()),
+        )
+        .route("/none", route(None, png.clone()))
+        .route("/none-text", route(None, b"plain words".to_vec()))
+        .route(
+            "/upper",
+            route(Some("Image/WEBP"), b"RIFF\0\0\0\0WEBP".to_vec()),
+        )
+        .route("/svg", route(Some("image/svg+xml"), b"<svg/>".to_vec()))
+        .route("/jpg", route(Some("image/jpg"), vec![1u8, 2, 3]))
+        .route("/mislabelled", route(Some("image/jpeg"), png.clone()))
+        .route(
+            "/html-as-png",
+            route(Some("image/png"), b"<!doctype html>".to_vec()),
+        );
+    let base = spawn(app).await;
+    let f = ImageFetcher {
+        allow_private: true,
+        ..Default::default()
+    };
+    let fetch = |p: &str| {
+        let (f, u) = (&f, format!("{base}{p}"));
+        async move { f.fetch_base64(&u).await }
+    };
+    // An HTML login page or JSON is never sent upstream as an image.
+    assert_eq!(
+        fetch("/login").await,
+        Err(PrefetchError::NotAnImage("text/html".into()))
+    );
+    assert_eq!(
+        fetch("/json").await,
+        Err(PrefetchError::NotAnImage("application/json".into()))
+    );
+    // A generic or missing type is read from the bytes.
+    assert_eq!(fetch("/octet").await.unwrap().0, "image/png");
+    assert_eq!(fetch("/none").await.unwrap().0, "image/png");
+    assert_eq!(
+        fetch("/none-text").await,
+        Err(PrefetchError::NotAnImage("no content type".into()))
+    );
+    assert_eq!(fetch("/upper").await.unwrap().0, "image/webp");
+    // SVG and markup under an image type are refused; the bytes beat a wrong
+    // label; `image/jpg` is read as `image/jpeg`.
+    assert_eq!(
+        fetch("/svg").await,
+        Err(PrefetchError::NotAnImage("image/svg+xml".into()))
+    );
+    assert_eq!(
+        fetch("/html-as-png").await,
+        Err(PrefetchError::NotAnImage("image/png".into()))
+    );
+    assert_eq!(fetch("/mislabelled").await.unwrap().0, "image/png");
+    assert_eq!(fetch("/jpg").await.unwrap().0, "image/jpeg");
+}
+
+#[tokio::test]
+async fn prefetch_stops_reading_at_the_total_budget() {
+    use pill_router_proxy::canonical::{
+        CanonMessage, CanonicalRequest, ContentPart, ImageSource, Role,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // `/big` streams 3,000 bytes in paced 100-byte chunks with no
+    // Content-Length, counting what it has produced.
+    let sent = Arc::new(AtomicUsize::new(0));
+    let big = {
+        let sent = sent.clone();
+        get(move || {
+            let sent = sent.clone();
+            async move {
+                let chunks = futures::stream::unfold(0usize, move |i| {
+                    let sent = sent.clone();
+                    async move {
+                        if i == 30 {
+                            return None;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        sent.fetch_add(100, Ordering::SeqCst);
+                        Some((Ok::<_, std::io::Error>(Bytes::from(vec![7u8; 100])), i + 1))
+                    }
+                });
+                let mut r = axum::response::Response::new(Body::from_stream(chunks));
+                r.headers_mut()
+                    .insert("content-type", "image/png".parse().unwrap());
+                r
+            }
+        })
+    };
+    let app = Router::new()
+        .route(
+            "/small",
+            get(|| async { ([("content-type", "image/png")], vec![7u8; 600]) }),
+        )
+        .route("/big", big);
+    let base = spawn(app).await;
+    let req = |paths: &[&str]| CanonicalRequest {
+        messages: vec![CanonMessage {
+            role: Role::User,
+            content: paths
+                .iter()
+                .map(|p| ContentPart::Image {
+                    source: ImageSource::Url {
+                        url: format!("{base}{p}"),
+                    },
+                })
+                .collect(),
+        }],
+        ..Default::default()
+    };
+    let f = ImageFetcher {
+        allow_private: true,
+        max_bytes: 1_000,
+        max_total_bytes: 1_000,
+        ..Default::default()
+    };
+    // One 600-byte image fits.
+    assert_eq!(f.inline_images(&mut req(&["/small"])).await, Ok(1));
+    // After it, only 400 bytes are left: the stream is cut there, at the
+    // total, not after the 1,000-byte per-image cap (`TooLarge`).
+    assert_eq!(
+        f.inline_images(&mut req(&["/small", "/big"])).await,
+        Err(PrefetchError::TotalTooLarge(1_000))
+    );
+    // Give a server that kept going time to show it.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let produced = sent.load(Ordering::SeqCst);
+    assert!(
+        produced < 1_000,
+        "{produced} bytes produced: reading went on past the 400 left"
+    );
+
+    // A single image over the per-image cap is still that error.
+    let small = ImageFetcher {
+        max_bytes: 500,
+        max_total_bytes: 10_000,
+        ..f
+    };
+    assert_eq!(
+        small.inline_images(&mut req(&["/big"])).await,
+        Err(PrefetchError::TooLarge(500))
+    );
+}
+
+#[tokio::test]
+async fn prefetch_errors_never_carry_the_image_url() {
+    // A port nothing listens on: the connection is refused.
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let f = ImageFetcher {
+        allow_private: true,
+        ..Default::default()
+    };
+    let url = format!(
+        "http://127.0.0.1:{port}/cat.png?X-Amz-Signature=sekrit-sig-0001&X-Goog-Signature=sekrit-sig-0002"
+    );
+    let err = f.fetch_base64(&url).await.unwrap_err();
+    assert!(matches!(err, PrefetchError::Fetch(_)), "{err:?}");
+    let text = err.to_string();
+    for leak in ["sekrit", "Signature", "cat.png"] {
+        assert!(!text.contains(leak), "{leak} in {text:?}");
+    }
+}
+
+#[tokio::test]
 async fn inline_remote_images_transform_sends_base64_upstream() {
     let img_app = Router::new().route(
         "/cat.jpg",

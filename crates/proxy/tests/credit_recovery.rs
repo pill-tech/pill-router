@@ -845,7 +845,8 @@ async fn a_router_chosen_cap_retries_once_at_the_tokens_credit_affords() {
         "{tried:?}"
     );
 
-    // At `xhigh`, a small retry cap would go on thinking: it asks for `medium`.
+    // At `xhigh`, a smaller retry cap would mostly go on thinking: it asks
+    // for `high`.
     let mut req = chat_no_cap("claude-opus-5-5");
     req["reasoning_effort"] = json!("xhigh");
     let (st, _, body) = h.post("/v1/chat/completions", req).await;
@@ -864,7 +865,7 @@ async fn a_router_chosen_cap_retries_once_at_the_tokens_credit_affords() {
         efforts,
         vec![
             (json!(40_192), json!("xhigh")),
-            (json!(12_000), json!("medium"))
+            (json!(12_000), json!("high"))
         ]
     );
     // A warning only: no breaker, no lock.
