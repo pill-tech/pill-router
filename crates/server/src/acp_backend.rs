@@ -324,6 +324,9 @@ impl AcpBackend {
                 AcpError::Quota {
                     kind, resets_at, ..
                 } => limit_error(kind, resets_at),
+                // The account is at its concurrent session limit: the proxy
+                // moves to the next account without locking this one.
+                e @ AcpError::AtCapacity(_) => ExecError::Busy(e.to_string()),
                 other => ExecError::Transient(other.to_string()),
             })?;
         let model = ctx.requested_model.clone();

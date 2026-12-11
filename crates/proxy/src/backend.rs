@@ -37,6 +37,11 @@ pub enum ExecError {
     Unsupported(String),
     #[error("transient upstream failure: {0}")]
     Transient(String),
+    /// The target is healthy but has no free slot right now (e.g. a harness
+    /// account at its concurrent session limit): move on to the next target
+    /// at once, without locking or penalising this one.
+    #[error("target busy: {0}")]
+    Busy(String),
     #[error("fatal backend failure: {0}")]
     Fatal(String),
     #[error("request rejected: {0}")]
@@ -47,7 +52,9 @@ impl ExecError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             ExecError::QuotaExhausted { .. } => ErrorKind::QuotaExhausted,
-            ExecError::Transient(_) | ExecError::RateLimited { .. } => ErrorKind::Transient,
+            ExecError::Transient(_) | ExecError::RateLimited { .. } | ExecError::Busy(_) => {
+                ErrorKind::Transient
+            }
             ExecError::Fatal(_) | ExecError::Unsupported(_) => ErrorKind::Other,
             ExecError::Client(_) => ErrorKind::Invalid,
         }

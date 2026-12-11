@@ -248,6 +248,90 @@ async fn missing_harness_binary_does_not_hard_lock_the_account() {
 }
 
 #[tokio::test]
+async fn full_harness_account_is_skipped_at_once_without_a_lock() {
+    let h = acp_harness().await;
+    // Two Claude Code accounts in priority order; one session slot each.
+    let extra = pill_router_core::RouterConfig::parse(
+        r#"
+        [[accounts]]
+        id = "cc-1"
+        provider = "claude_code"
+        [[accounts]]
+        id = "cc-2"
+        provider = "claude_code"
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc-1", "cc-2"] }
+        "#,
+    )
+    .unwrap();
+    h.services
+        .config
+        .update(|c| {
+            c.acp.max_concurrent_sessions_per_account = 1;
+            c.accounts.push(
+                extra
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == "cc-2")
+                    .unwrap()
+                    .clone(),
+            );
+            let m = c
+                .models
+                .iter_mut()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap();
+            m.tiers = extra.models[0].tiers.clone();
+            Ok(())
+        })
+        .unwrap();
+    // cc-1's only slot is held by a turn that does not end.
+    let dir = home(&h, "cc-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mock-mode"), "hang").unwrap();
+    let _busy = h
+        .services
+        .acp
+        .run_prompt_on_account(
+            "cc-1",
+            "claude-opus-5-5",
+            vec![json!({"type": "text", "text": "busy"})],
+        )
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        send(
+            &h.app,
+            json_req(
+                "POST",
+                "/v1/chat/completions",
+                json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "hello spill"}]}),
+                &[],
+            ),
+        ),
+    )
+    .await
+    .expect("bridge request must not hang");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let text = content(&r);
+    assert!(text.contains("hello spill"), "{text}");
+    // Served by cc-2 right away; cc-1 was skipped, not locked.
+    assert!(
+        text.contains(&home(&h, "cc-2").display().to_string()),
+        "{text}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let now = h.services.pool.now();
+    assert!(h.services.pool.locks().get("acct:cc-1", now).is_none());
+}
+
+#[tokio::test]
 async fn harness_quota_reset_time_reaches_the_account_lock() {
     let h = acp_harness().await;
     let dir = home(&h, "cc-1");

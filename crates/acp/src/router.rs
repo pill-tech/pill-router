@@ -60,6 +60,12 @@ const PERMIT_WAIT: Duration = Duration::from_secs(60);
 /// Longest a queued session sleeps before re-reading the concurrency limit
 /// (so a raised limit applies without waiting for a release).
 const PERMIT_RECHECK: Duration = Duration::from_secs(1);
+/// While waiting on several full accounts, how long one wait on the
+/// preferred account lasts before the others are tried again.
+const FULL_POLL: Duration = Duration::from_millis(250);
+/// After a one-shot prompt ends, how long its remaining events may take to
+/// reach a caller that stopped reading.
+const TAIL_SEND_GRACE: Duration = Duration::from_secs(5);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// ACP session modes preferred for headless (HTTP bridge) sessions, in order:
 /// the read-only planning mode where advertised, else a read-only mode
@@ -360,7 +366,18 @@ enum Failure {
         kind: LockKind,
         resets_at: Option<DateTime<Utc>>,
     },
+    /// The account is at its concurrent session limit (not its fault).
+    AtCapacity,
     Other(String),
+}
+
+/// Remember that a candidate was at its concurrent session limit, unless
+/// a real limit was already seen (that one is reported).
+fn note_at_capacity(session: &RoutedSession) {
+    let mut last = session.last_error.lock();
+    if !matches!(*last, Some(Failure::Quota { .. })) {
+        *last = Some(Failure::AtCapacity);
+    }
 }
 
 #[derive(Default)]
@@ -1265,70 +1282,148 @@ impl AcpRouter {
         *session.last_error.lock() = Some(failure);
     }
 
+    /// The error for a session whose candidates are all used up.
+    fn bind_error(session: &RoutedSession) -> AcpError {
+        let last = session.last_error.lock().clone();
+        // Only a real limit is reported as a quota error: a missing
+        // binary or a crash must not lock accounts for hours.
+        match last {
+            Some(Failure::Quota {
+                message,
+                kind,
+                resets_at,
+            }) => AcpError::Quota {
+                message: format!(
+                    "every account for `{}` is exhausted ({message})",
+                    session.requested_model
+                ),
+                kind,
+                resets_at,
+            },
+            Some(Failure::AtCapacity) => AcpError::AtCapacity(session.requested_model.clone()),
+            Some(Failure::Other(e)) => AcpError::Unavailable(format!(
+                "no harness could serve `{}` ({e})",
+                session.requested_model
+            )),
+            None => AcpError::NoCapacity(session.requested_model.clone()),
+        }
+    }
+
+    /// Wait (at most [`PERMIT_WAIT`]) for a slot on one of the candidates
+    /// that were full, once no other candidate is left. Candidates that
+    /// became disabled or locked meanwhile are dropped. `None` (with a
+    /// `session_limit` record) when no slot freed up in time.
+    async fn wait_for_full(
+        &self,
+        session: &RoutedSession,
+        deferred: &mut Vec<Candidate>,
+    ) -> Option<(Candidate, AccountConfig, SessionPermit)> {
+        let first_key = account_key(&deferred.first()?.account_id);
+        let deadline = tokio::time::Instant::now() + PERMIT_WAIT;
+        loop {
+            let cfg = self.config.current();
+            let now = self.pool.now();
+            deferred.retain(|c| {
+                cfg.account(&c.account_id).is_some_and(|a| a.enabled)
+                    && self
+                        .pool
+                        .locks()
+                        .get(&account_key(&c.account_id), now)
+                        .is_none()
+            });
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if deferred.is_empty() || left.is_zero() {
+                break;
+            }
+            // One candidate: wait for it. Several: try each, then wait
+            // briefly on the preferred one before trying them all again.
+            let mut found = None;
+            for (i, c) in deferred.iter().enumerate() {
+                if let Some(p) = self.acquire_permit(&c.account_id, Duration::ZERO).await {
+                    found = Some((i, p));
+                    break;
+                }
+            }
+            if found.is_none() {
+                let wait = if deferred.len() == 1 {
+                    left
+                } else {
+                    left.min(FULL_POLL)
+                };
+                if let Some(p) = self.acquire_permit(&deferred[0].account_id, wait).await {
+                    found = Some((0, p));
+                }
+            }
+            if let Some((i, permit)) = found {
+                let cand = deferred.remove(i);
+                if let Some(account) = cfg.account(&cand.account_id).cloned() {
+                    return Some((cand, account, permit));
+                }
+            }
+        }
+        deferred.clear();
+        let msg = "account is at its concurrent session limit";
+        self.record_error(
+            &session.model,
+            &first_key,
+            "session_limit",
+            ErrorProvenance::Local,
+            msg,
+        );
+        note_at_capacity(session);
+        None
+    }
+
     /// Bind the session to the next usable candidate account.
     async fn bind_next(self: &Arc<Self>, session: &Arc<RoutedSession>) -> AcpResult<Binding> {
+        // Candidates that were at their concurrent session limit: skipped
+        // for the others, and waited on only once those are used up.
+        let mut deferred_full: Vec<Candidate> = Vec::new();
         loop {
-            let Some(cand) = session.candidates.lock().pop_front() else {
-                let last = session.last_error.lock().clone();
-                // Only a real limit is reported as a quota error: a missing
-                // binary or a crash must not lock accounts for hours.
-                return Err(match last {
-                    Some(Failure::Quota {
-                        message,
-                        kind,
-                        resets_at,
-                    }) => AcpError::Quota {
-                        message: format!(
-                            "every account for `{}` is exhausted ({message})",
-                            session.requested_model
-                        ),
-                        kind,
-                        resets_at,
-                    },
-                    Some(Failure::Other(e)) => AcpError::Unavailable(format!(
-                        "no harness could serve `{}` ({e})",
-                        session.requested_model
-                    )),
-                    None => AcpError::NoCapacity(session.requested_model.clone()),
-                });
+            let popped = session.candidates.lock().pop_front();
+            let (cand, account, permit) = match popped {
+                Some(cand) => {
+                    let key = account_key(&cand.account_id);
+                    let now = self.pool.now();
+                    if !session.pinned
+                        && cand.wait_ms.is_none()
+                        && self.pool.locks().get(&key, now).is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(ms) = cand.wait_ms {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    let cfg = self.config.current();
+                    let Some(account) = cfg.account(&cand.account_id).cloned() else {
+                        continue;
+                    };
+                    if !account.enabled {
+                        continue;
+                    }
+                    match self.acquire_permit(&account.id, Duration::ZERO).await {
+                        Some(permit) => (cand, account, permit),
+                        // Pinned (the proxy's `/v1` path): never wait, the
+                        // proxy moves to its next account at once.
+                        None if session.pinned => {
+                            tracing::debug!(account = %account.id, "account at its concurrent session limit");
+                            note_at_capacity(session);
+                            continue;
+                        }
+                        None => {
+                            deferred_full.push(cand);
+                            continue;
+                        }
+                    }
+                }
+                None => match self.wait_for_full(session, &mut deferred_full).await {
+                    Some(found) => found,
+                    None => return Err(Self::bind_error(session)),
+                },
             };
             let key = account_key(&cand.account_id);
             let now = self.pool.now();
-            if !session.pinned
-                && cand.wait_ms.is_none()
-                && self.pool.locks().get(&key, now).is_some()
-            {
-                continue;
-            }
-            if let Some(ms) = cand.wait_ms {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-            }
             let cfg = self.config.current();
-            let Some(account) = cfg.account(&cand.account_id).cloned() else {
-                continue;
-            };
-            if !account.enabled {
-                continue;
-            }
-            // Full accounts are skipped while other candidates remain; the
-            // last one waits for a slot.
-            let wait = if session.candidates.lock().is_empty() {
-                PERMIT_WAIT
-            } else {
-                Duration::ZERO
-            };
-            let Some(permit) = self.acquire_permit(&account.id, wait).await else {
-                let msg = "account is at its concurrent session limit".to_string();
-                self.record_error(
-                    &session.model,
-                    &key,
-                    "session_limit",
-                    ErrorProvenance::Local,
-                    &msg,
-                );
-                *session.last_error.lock() = Some(Failure::Other(msg));
-                continue;
-            };
             let guard = match self.harness.acquire_session_child(&account).await {
                 Ok(g) => g,
                 Err(AcpError::NeedsSignin { account_id, reason }) => {
@@ -1577,6 +1672,10 @@ impl AcpRouter {
         session.touch();
         let user_text = crate::protocol::content_text(&prompt);
         let mut slot = session.binding.lock().await;
+        // Closed while this turn waited for the binding: never start it.
+        if !self.has_session(&session.id) {
+            return Err(AcpError::SessionNotFound(session.id.clone()).to_rpc());
+        }
         // A harness that died between turns is replaced (with history replay).
         if slot.as_ref().is_some_and(|b| !b.child.is_alive()) {
             *slot = None;
@@ -1929,18 +2028,18 @@ impl AcpRouter {
         let limit = Duration::from_secs(self.config.current().acp.prompt_timeout_secs.max(1));
         tokio::spawn(async move {
             let mut fut = Box::pin(router.prompt_session(&session, prompt));
-            let deadline = tokio::time::sleep(limit);
+            let deadline_at = tokio::time::Instant::now() + limit;
+            let deadline = tokio::time::sleep_until(deadline_at);
             tokio::pin!(deadline);
+            let timed_out =
+                || RpcError::internal(format!("prompt timed out after {}s", limit.as_secs()));
             let mut caller_gone = false;
             let result = loop {
                 tokio::select! {
                     r = &mut fut => break r,
                     _ = &mut deadline => {
                         router.cancel(&session.id);
-                        break Err(RpcError::internal(format!(
-                            "prompt timed out after {}s",
-                            limit.as_secs()
-                        )));
+                        break Err(timed_out());
                     }
                     _ = tx.closed() => {
                         caller_gone = true;
@@ -1949,10 +2048,19 @@ impl AcpRouter {
                     }
                     Some(v) = sink_rx.recv() => {
                         if let Some(u) = update_of(&v) {
-                            if tx.send(PromptEvent::Update(u)).await.is_err() {
-                                caller_gone = true;
-                                router.cancel(&session.id);
-                                break Err(RpcError::internal("the caller went away"));
+                            // A caller that stops reading cannot hold the
+                            // session past the prompt's deadline.
+                            match tokio::time::timeout_at(deadline_at, tx.send(PromptEvent::Update(u))).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    caller_gone = true;
+                                    router.cancel(&session.id);
+                                    break Err(RpcError::internal("the caller went away"));
+                                }
+                                Err(_) => {
+                                    router.cancel(&session.id);
+                                    break Err(timed_out());
+                                }
                             }
                         }
                     }
@@ -1965,9 +2073,17 @@ impl AcpRouter {
                 router.close_session(&session.id);
                 return;
             }
+            // The rest goes out within a short grace, so a caller that
+            // stopped reading cannot hold the session either.
+            let tail = tokio::time::Instant::now() + TAIL_SEND_GRACE;
+            let mut deliver = true;
             while let Ok(v) = sink_rx.try_recv() {
                 if let Some(u) = update_of(&v) {
-                    let _ = tx.send(PromptEvent::Update(u)).await;
+                    let sent = tokio::time::timeout_at(tail, tx.send(PromptEvent::Update(u))).await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        deliver = false;
+                        break;
+                    }
                 }
             }
             let ev = match result {
@@ -1986,7 +2102,9 @@ impl AcpRouter {
                     message: e.message,
                 },
             };
-            let _ = tx.send(ev).await;
+            if deliver {
+                let _ = tokio::time::timeout_at(tail, tx.send(ev)).await;
+            }
             router.close_session(&session.id);
         });
         rx

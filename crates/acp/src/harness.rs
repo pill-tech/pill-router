@@ -82,8 +82,9 @@ pub const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 /// Per-session buffer of harness events awaiting the router's forwarder.
 const SUBSCRIBER_CAPACITY: usize = 4096;
 
-/// How long a harness may take to answer `session/close`.
-pub const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a harness may take to answer `session/close` (it may first wait
+/// for a cancelled turn to end).
+pub const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often [`HarnessManager::acquire_session_child`] retries when the
 /// cached harness was retired or started draining under it.
@@ -910,6 +911,10 @@ pub struct AcpChild {
     /// Sessions the harness may still hold although their client is gone
     /// (no `session/close`, a failed close, an unanswered `session/new`).
     unclosed_sessions: AtomicU64,
+    /// The part of `unclosed_sessions` left by something going wrong (a
+    /// failed or unanswered close, an unanswered `session/new`), as opposed
+    /// to a harness that simply has no `session/close`.
+    abnormal_unclosed_sessions: AtomicU64,
     // Dropping the child kills its whole process group (see [`OwnedChild`]).
     process: tokio::sync::Mutex<OwnedChild>,
 }
@@ -1026,6 +1031,7 @@ impl AcpChild {
             }),
             close_unsupported: AtomicBool::new(false),
             unclosed_sessions: AtomicU64::new(0),
+            abnormal_unclosed_sessions: AtomicU64::new(0),
             process: tokio::sync::Mutex::new(child),
         })
     }
@@ -1133,14 +1139,30 @@ impl AcpChild {
         self.unclosed_sessions.load(Ordering::SeqCst)
     }
 
-    /// Whether the harness answered `session/close` with "method not found".
+    /// Sessions left unclosed because something went wrong (see
+    /// [`AcpChild::note_unclosed_session`]).
+    pub fn abnormal_unclosed_sessions(&self) -> u64 {
+        self.abnormal_unclosed_sessions.load(Ordering::SeqCst)
+    }
+
+    /// Whether the harness has no `session/close`: it did not advertise
+    /// `sessionCapabilities.close`, or answered it with "method not found".
     pub fn close_unsupported(&self) -> bool {
         self.close_unsupported.load(Ordering::SeqCst)
     }
 
-    /// Record a session the harness may hold without the router knowing its
-    /// id (e.g. a `session/new` that was never answered).
+    /// Record a session the harness may still hold because something went
+    /// wrong (a failed close, a `session/new` that was never answered).
     pub fn note_unclosed_session(&self) {
+        if self.is_alive() {
+            self.unclosed_sessions.fetch_add(1, Ordering::SeqCst);
+            self.abnormal_unclosed_sessions
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Record a session a harness without `session/close` keeps.
+    fn note_unsupported_close(&self) {
         if self.is_alive() {
             self.unclosed_sessions.fetch_add(1, Ordering::SeqCst);
         }
@@ -1157,18 +1179,28 @@ impl AcpChild {
     /// asked only once; sessions it cannot close are counted (see
     /// [`AcpChild::unclosed_sessions`]) so the manager can recycle it.
     pub async fn close_session(&self, child_sid: &str) -> CloseOutcome {
+        self.close_session_with_timeout(child_sid, SESSION_CLOSE_TIMEOUT)
+            .await
+    }
+
+    /// [`AcpChild::close_session`] waiting at most `timeout` for the answer.
+    pub async fn close_session_with_timeout(
+        &self,
+        child_sid: &str,
+        timeout: Duration,
+    ) -> CloseOutcome {
         if !self.is_alive() {
             return CloseOutcome::ChildDead;
         }
         if self.close_unsupported() {
-            self.note_unclosed_session();
+            self.note_unsupported_close();
             return CloseOutcome::Unsupported;
         }
         let r = self
             .request(
                 methods::SESSION_CLOSE,
                 json!({"sessionId": child_sid}),
-                Some(SESSION_CLOSE_TIMEOUT),
+                Some(timeout),
             )
             .await;
         match r {
@@ -1177,9 +1209,10 @@ impl AcpChild {
                 CloseOutcome::Closed
             }
             Err(_) if !self.is_alive() => CloseOutcome::ChildDead,
+            // Advertised but missing: treated like a harness without it.
             Err(e) if e.code == codes::METHOD_NOT_FOUND => {
                 self.close_unsupported.store(true, Ordering::SeqCst);
-                self.note_unclosed_session();
+                self.note_unsupported_close();
                 CloseOutcome::Unsupported
             }
             Err(e) => {
@@ -1381,9 +1414,20 @@ impl AcpChild {
             .await
             .map_err(|e| AcpError::Harness(format!("authenticate failed: {e}")))?;
         }
+        // ACP: `session/close` may only be sent to agents that advertise it.
+        if !supports_session_close(&result) {
+            self.close_unsupported.store(true, Ordering::SeqCst);
+        }
         *self.agent_info.lock() = result;
         Ok(())
     }
+}
+
+/// Whether an `initialize` result advertises `session/close`
+/// (`agentCapabilities.sessionCapabilities.close`).
+pub fn supports_session_close(init: &Value) -> bool {
+    init.pointer("/agentCapabilities/sessionCapabilities/close")
+        .is_some_and(|v| !v.is_null())
 }
 
 /// Whether `initialize` advertised the Antigravity personal OAuth method.
@@ -1975,10 +2019,12 @@ impl HarnessManager {
     /// Recycle policy, run after one client session on `child` ended (its
     /// `session/close` sent and its [`ChildSessionGuard`] dropped):
     ///
-    /// - a harness holding sessions it could not close (no `session/close`,
-    ///   failed closes, unanswered `session/new`) is stopped as soon as it is
-    ///   unused, and drains once `acp.max_unclosed_sessions_per_harness` is
-    ///   reached while it still serves others;
+    /// - a harness left with a session after something went wrong (a failed
+    ///   or unanswered close, an unanswered `session/new`) is stopped as soon
+    ///   as it is unused;
+    /// - a harness that reached `acp.max_unclosed_sessions_per_harness`
+    ///   unclosed sessions (including those of a harness without
+    ///   `session/close`, which otherwise stays warm) drains;
     /// - a harness past `acp.max_sessions_per_harness` drains;
     /// - a draining harness is stopped once unused.
     pub async fn after_session_end(&self, account_id: &str, child: &Arc<AcpChild>) {
@@ -1988,6 +2034,7 @@ impl HarnessManager {
         }
         let acp = self.config.current().acp.clone();
         let unclosed = child.unclosed_sessions();
+        let abnormal = child.abnormal_unclosed_sessions();
         let generational = acp.max_sessions_per_harness > 0
             && child.sessions_opened() >= acp.max_sessions_per_harness;
         let dirty_cap = unclosed > 0
@@ -1997,7 +2044,7 @@ impl HarnessManager {
             self.drain(account_id, child);
             tracing::info!(account = %account_id, unclosed, "harness draining");
         }
-        if unclosed > 0 {
+        if abnormal > 0 {
             self.retire_unused(account_id, child, "unclosed sessions")
                 .await;
         } else if child.is_draining() {
@@ -2064,12 +2111,24 @@ impl HarnessManager {
         true
     }
 
-    /// Whether a harness process is live for `account_id` (non-blocking).
+    /// Whether a harness process is live for `account_id` (non-blocking),
+    /// including one that is draining: it still uses the account's
+    /// credential, so the credential must not be rotated under it.
     pub fn is_live(&self, account_id: &str) -> bool {
-        self.live(account_id).is_some()
+        let cached = self
+            .children
+            .lock()
+            .get(account_id)
+            .is_some_and(|c| c.is_alive());
+        cached
+            || self
+                .draining
+                .lock()
+                .iter()
+                .any(|(id, c)| id == account_id && c.is_alive())
     }
 
-    /// Account ids with a live harness process.
+    /// Account ids with a live harness process (cached or draining).
     pub async fn running(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .children
@@ -2078,7 +2137,15 @@ impl HarnessManager {
             .filter(|(_, c)| c.is_alive())
             .map(|(k, _)| k.clone())
             .collect();
+        ids.extend(
+            self.draining
+                .lock()
+                .iter()
+                .filter(|(_, c)| c.is_alive())
+                .map(|(k, _)| k.clone()),
+        );
         ids.sort();
+        ids.dedup();
         ids
     }
 
