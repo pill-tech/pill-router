@@ -341,6 +341,8 @@ pub fn build_router(s: &Services) -> Router {
         harness: s.harness.clone(),
         auth: s.auth.clone(),
         leases: crate::grants::LeaseLedger::shared(),
+        http: reqwest::Client::new(),
+        project_retry: crate::grants::ProjectRetry::shared(),
     });
     let data_plane = pill_router_proxy::router(s.proxy.clone())
         .merge(http_router(s.acp.clone()))

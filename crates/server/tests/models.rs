@@ -12,6 +12,7 @@ use common::{Resp, get, json_req, send};
 use serde_json::{Value, json};
 
 use pill_router::app::{Services, bootstrap, build_router};
+use pill_router_acp::antigravity_project::META_PROJECT_ID;
 use pill_router_acp::store_vault_credential;
 use pill_router_core::config::ApiAuthMode;
 use pill_router_core::routing::{LockKind, PlannedTierKind, RoutingStrategy, account_key, api_key};
@@ -189,6 +190,12 @@ target = {{ kind = "subscription_pool", provider = "antigravity" }}
             ..Default::default()
         };
         store_vault_credential(&s.db, &s.vault, id, &cred).unwrap();
+    }
+    // As a sign-in leaves them: each Antigravity account's Cloud Code project
+    // is known (grants never go out without one).
+    for id in [AG1, AG2] {
+        s.db.set_account_meta(id, META_PROJECT_ID, "proj-test")
+            .unwrap();
     }
     let app = build_router(&s);
     H { s, app, _dir: dir }

@@ -108,6 +108,10 @@ pub(crate) fn write_home(
     oauth: Option<&SigninEndpoints>,
 ) -> CoreResult<()> {
     let path = materialize_credential_with(provider, home, cred, oauth)?;
+    if provider == SubscriptionProvider::Antigravity {
+        // A new grant starts the token file over: keep its Cloud Code project.
+        crate::antigravity_project::restore_into_token_file(db, account_id, home)?;
+    }
     let mtime: DateTime<Utc> = std::fs::metadata(&path)?.modified()?.into();
     db.set_account_meta(account_id, META_HOME_WRITTEN, &mtime.to_rfc3339())?;
     Ok(())

@@ -438,13 +438,18 @@ pub struct PollerConfig {
     /// read-only Cloud Code quota summary, then from an ACP probe.
     pub antigravity_status_command: Option<HarnessBinary>,
     /// Read Antigravity quota from Google's read-only Cloud Code quota summary
-    /// (`retrieveUserQuotaSummary` / `loadCodeAssist`) before the ACP probe.
-    /// `false` skips the summary and always uses the ACP probe (which never
-    /// sees the weekly windows).
+    /// (`retrieveUserQuotaSummary` / `loadCodeAssist`) before the ACP probe,
+    /// and set up an account's Cloud Code project when it has none
+    /// (`loadCodeAssist`, then `onboardUser` for an account on a managed tier;
+    /// `onboardUser` enrols the Google account in that tier). Never used for
+    /// completions. `false` makes no Cloud Code call at all: the ACP probe
+    /// (which never sees the weekly windows) is the only quota source, and an
+    /// account without a stored project shows an error and gets no grants.
     #[serde(default = "default_true")]
     pub antigravity_quota_summary: bool,
-    /// Base URL of the Cloud Code endpoint Antigravity quota is read from
-    /// (`/v1internal:retrieveUserQuotaSummary`, `/v1internal:loadCodeAssist`).
+    /// Base URL of the Cloud Code endpoint Antigravity quota and projects are
+    /// read from (`/v1internal:retrieveUserQuotaSummary`,
+    /// `/v1internal:loadCodeAssist`, `/v1internal:onboardUser`).
     /// Unset queries both of Google's endpoints and merges their answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_quota_base_url: Option<String>,

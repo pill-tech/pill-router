@@ -17,6 +17,13 @@
 //! feedback naming a leased token can only come from the caller it was leased
 //! to.
 //!
+//! Every grant carries the account's Cloud Code `project_id`, which callers
+//! need to run Antigravity: the stored one (account home token file, else
+//! the account meta), else one discovered with the account's own token
+//! (`loadCodeAssist`, then `onboardUser`) and persisted. An account without
+//! one is never handed out: it is skipped (and locked for a sign-in when
+//! Cloud Code has no project for it), and the next account is tried.
+//!
 //! Both routes sit behind the data-plane gate (`api_gate`, which also
 //! enforces each API key's expiry, monthly cap and per-minute rate limit) and
 //! the subscription refusal ([`crate::guard::subscription_refusal`]). A
@@ -38,8 +45,12 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
+use pill_router_acp::antigravity_project::sync_stored_project;
 use pill_router_acp::credentials::load_vault_credential;
 use pill_router_acp::harness::ANTIGRAVITY_TOKEN_FILE;
+use pill_router_acp::pollers::{
+    GRANT_PROJECT_DEADLINE, ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
+};
 use pill_router_acp::{AcpError, AcpResult, HarnessManager, account_home};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::quota::{AccountQuota, Eligibility};
@@ -92,6 +103,12 @@ const DEFAULT_AFFINITY_MODEL: &str = "antigravity";
 /// Lock reasons installed by the grant broker that do not mean the account is
 /// rate limited (they surface as 503, not 429).
 const REASON_NEEDS_SIGNIN: &str = "grant:needs_signin";
+// Lock reason of an account Cloud Code has no project for (a sign-in lock).
+use pill_router_acp::antigravity_project::LOCK_REASON_NO_PROJECT as REASON_NO_PROJECT;
+/// How long grants skip an account whose project could not be resolved for
+/// now (grant-local: the account's harness routing is not affected). A
+/// stored project or a new credential (a sign-in) ends it early.
+pub const PROJECT_RETRY_SECS: i64 = 90;
 const REASON_TOKEN_UNAVAILABLE: &str = "grant:token_unavailable";
 const REASON_UNAUTHORIZED: &str = "grant:unauthorized";
 /// Lock reason of `rate_limited` feedback.
@@ -181,6 +198,59 @@ pub struct GrantState {
     pub harness: Arc<HarnessManager>,
     pub auth: AuthState,
     pub leases: Arc<Mutex<LeaseLedger>>,
+    /// Cloud Code project discovery (`loadCodeAssist` / `onboardUser`).
+    pub http: reqwest::Client,
+    /// Accounts whose project could not be resolved for now (see
+    /// [`PROJECT_RETRY_SECS`]).
+    pub project_retry: Arc<Mutex<ProjectRetry>>,
+}
+
+/// Per account: until when grants skip project discovery, and a fingerprint
+/// of the credential it failed with (a new sign-in ends the wait).
+#[derive(Debug, Default)]
+pub struct ProjectRetry {
+    until: HashMap<String, (DateTime<Utc>, u64)>,
+}
+
+impl ProjectRetry {
+    pub fn shared() -> Arc<Mutex<ProjectRetry>> {
+        Arc::new(Mutex::new(Self::default()))
+    }
+
+    fn waiting(&mut self, account_id: &str, fingerprint: u64, now: DateTime<Utc>) -> bool {
+        match self.until.get(account_id) {
+            Some((t, fp)) if *t > now && *fp == fingerprint => true,
+            Some(_) => {
+                self.until.remove(account_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn start(&mut self, account_id: &str, fingerprint: u64, now: DateTime<Utc>) {
+        self.until.retain(|_, (t, _)| *t > now);
+        self.until.insert(
+            account_id.to_string(),
+            (now + Duration::seconds(PROJECT_RETRY_SECS), fingerprint),
+        );
+    }
+
+    fn clear(&mut self, account_id: &str) {
+        self.until.remove(account_id);
+    }
+}
+
+/// A non-reversible fingerprint of the credential's grant (its refresh
+/// token, else its access token): changes with a new sign-in.
+fn grant_fingerprint(cred: &OAuthCredential) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cred.refresh_token
+        .as_ref()
+        .map_or(cred.access_token.expose(), |r| r.expose())
+        .hash(&mut h);
+    h.finish()
 }
 
 /// The two grant routes (mounted on the data plane, behind `api_gate`).
@@ -823,7 +893,6 @@ async fn token_rejected(
 struct TokenFileMeta {
     token_uri: Option<String>,
     scopes: Option<Vec<String>>,
-    project_id: Option<String>,
 }
 
 fn token_file_meta(s: &GrantState, account_id: &str) -> TokenFileMeta {
@@ -853,7 +922,75 @@ fn token_file_meta(s: &GrantState, account_id: &str) -> TokenFileMeta {
     TokenFileMeta {
         token_uri: str_field("token_uri"),
         scopes,
-        project_id: str_field("project_id"),
+    }
+}
+
+/// Why an account's Cloud Code project could not be resolved for a grant.
+/// Each carries the plain-English reason the account shows.
+enum ProjectRefusal {
+    /// Google has no project for the account.
+    NeedsSignin(String),
+    /// Google wants the account verified first.
+    ValidationRequired(String),
+    /// Unknown for now (network, server, onboarding still running, Cloud Code
+    /// calls turned off, or a recent failure being waited out).
+    Unresolved(String),
+}
+
+/// The account's Cloud Code project: the stored one (token file, else the
+/// account meta, copied into the token file), else, while Cloud Code calls
+/// are allowed and no recent failure is being waited out, one discovered
+/// with the account's fresh token (single-flight per account, on its own
+/// task so a disconnect never loses it, persisted in both places), waited
+/// on for at most [`GRANT_PROJECT_DEADLINE`].
+async fn grant_project(
+    s: &GrantState,
+    account_id: &str,
+    cred: &OAuthCredential,
+) -> Result<String, ProjectRefusal> {
+    let home = account_home(s.harness.data_dir(), AG, account_id);
+    if let Some(p) = sync_stored_project(&s.db, &home, account_id).await {
+        s.project_retry.lock().clear(account_id);
+        return Ok(p);
+    }
+    let unresolved =
+        |l: &ProjectLookup| ProjectRefusal::Unresolved(l.problem().unwrap_or_default());
+    if !antigravity_cloud_code_enabled(&s.config) {
+        return Err(unresolved(&ProjectLookup::Disabled));
+    }
+    let fingerprint = grant_fingerprint(cred);
+    if s.project_retry
+        .lock()
+        .waiting(account_id, fingerprint, s.pool.now())
+    {
+        return Err(unresolved(&ProjectLookup::Failed(
+            "a recent attempt failed".into(),
+        )));
+    }
+    let lookup = ProjectDiscovery::new(
+        s.http.clone(),
+        s.config.clone(),
+        Some(s.db.clone()),
+        s.harness.data_dir(),
+        GRANT_PROJECT_DEADLINE,
+    )
+    .ensure(account_id, cred.access_token.expose())
+    .await;
+    if !matches!(lookup, ProjectLookup::Found(_)) {
+        tracing::warn!(account = %account_id, detail = %lookup.detail(), "Antigravity grant: no Cloud Code project");
+    }
+    let problem = lookup.problem().unwrap_or_default();
+    match lookup {
+        ProjectLookup::Found(p) => Ok(p),
+        ProjectLookup::Missing(_) => Err(ProjectRefusal::NeedsSignin(problem)),
+        ProjectLookup::ValidationRequired => Err(ProjectRefusal::ValidationRequired(problem)),
+        ProjectLookup::Disabled => Err(ProjectRefusal::Unresolved(problem)),
+        ProjectLookup::Unauthorized | ProjectLookup::Pending(_) | ProjectLookup::Failed(_) => {
+            s.project_retry
+                .lock()
+                .start(account_id, fingerprint, s.pool.now());
+            Err(ProjectRefusal::Unresolved(problem))
+        }
     }
 }
 
@@ -921,6 +1058,8 @@ async fn grant(
     let skew = GRANT_REFRESH_SKEW_SECS.max(min_validity + RENEW_HEADROOM_SECS);
 
     let tried = candidates(&s, &cfg, model.as_deref(), session.as_deref(), &excluded);
+    // Some account was skipped only because its Cloud Code project is unknown.
+    let mut no_project = false;
     for acct in &tried {
         let key = account_key(&acct.id);
         let cred = match token_with_skew(&s.harness, &acct.id, skew).await {
@@ -977,6 +1116,40 @@ async fn grant(
                 continue;
             }
         };
+        // Callers cannot run Antigravity without the account's Cloud Code
+        // project: a grant never goes out without one.
+        let project_id = match grant_project(&s, &acct.id, &cred).await {
+            Ok(p) => p,
+            Err(ProjectRefusal::NeedsSignin(why)) => {
+                // Lifted by a poll that finds the project, or a sign-in.
+                lock_needs_signin(&s, &key, REASON_NO_PROJECT);
+                let _ =
+                    s.db.set_account_status(&acct.id, "needs_signin", Some(&why));
+                no_project = true;
+                continue;
+            }
+            Err(ProjectRefusal::ValidationRequired(why)) => {
+                // As a poll flags it: the account is out until it is verified.
+                let now = s.pool.now();
+                let mut q = s
+                    .pool
+                    .quotas()
+                    .get(&acct.id)
+                    .unwrap_or_else(|| AccountQuota::new(&acct.id, AG, now));
+                q.validation_required = true;
+                q.updated_at = now;
+                s.pool.quotas().upsert(q);
+                let _ =
+                    s.db.set_account_status(&acct.id, "validation_required", Some(&why));
+                no_project = true;
+                continue;
+            }
+            Err(ProjectRefusal::Unresolved(why)) => {
+                tracing::warn!(account = %acct.id, %why, "Antigravity grant: Cloud Code project unknown; trying the next account");
+                no_project = true;
+                continue;
+            }
+        };
 
         if let Some(sess) = session.as_deref() {
             let aff = affinity_model(&cfg, model.as_deref());
@@ -1025,9 +1198,7 @@ async fn grant(
         {
             out.insert("scopes".into(), json!(scopes));
         }
-        if let Some(p) = meta.project_id {
-            out.insert("project_id".into(), json!(p));
-        }
+        out.insert("project_id".into(), json!(project_id));
         tracing::info!(account = %acct.id, "granted an Antigravity access token");
         return no_store((StatusCode::OK, axum::Json(Value::Object(out))).into_response());
     }
@@ -1080,6 +1251,8 @@ async fn grant(
     }
     let msg = if scope.is_empty() {
         "no enabled Antigravity account is configured for this request"
+    } else if no_project {
+        "no Antigravity account could provide a fresh access token with a known project"
     } else {
         "no Antigravity account could provide a fresh access token"
     };

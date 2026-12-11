@@ -8,6 +8,7 @@
 //! - [`signin::SigninManager`] runs PKCE and device sign-in for headless servers.
 //! - [`pollers`] keeps quota buckets and banked grants fresh and redeems grants.
 
+pub mod antigravity_project;
 pub mod credentials;
 pub mod error;
 pub mod harness;

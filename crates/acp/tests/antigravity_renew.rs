@@ -9,6 +9,7 @@ use axum::http::{StatusCode, Uri};
 use axum::routing::post;
 use common::{Client, Env, chunk_texts, env_with, mock_bin, serve};
 use parking_lot::Mutex;
+use pill_router_acp::antigravity_project::META_PROJECT_ID;
 use pill_router_acp::credentials::load_vault_credential;
 use pill_router_acp::harness::{ANTIGRAVITY_TOKEN_FILE, account_home};
 use pill_router_acp::{AntigravityPoller, QuotaPoller, store_vault_credential};
@@ -140,6 +141,23 @@ fn write_token_file(
         "expiry": expires_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
     });
     std::fs::write(path, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
+}
+
+/// Record `project` as ag1's Cloud Code project (as a sign-in would).
+fn seed_project(e: &Env, project: &str) {
+    e.db.set_account_meta("ag1", META_PROJECT_ID, project)
+        .unwrap();
+}
+
+fn meta_project(e: &Env, id: &str) -> Option<String> {
+    e.db.account_meta(id, META_PROJECT_ID).unwrap()
+}
+
+fn token_file_of(e: &Env, id: &str) -> Value {
+    serde_json::from_slice(
+        &std::fs::read(account_home(&e.data_dir(), AG, id).join(ANTIGRAVITY_TOKEN_FILE)).unwrap(),
+    )
+    .unwrap()
 }
 
 fn token_file(e: &Env) -> Value {
@@ -523,6 +541,9 @@ fn ag_pool_env(base: &str, ids: &[&str]) -> Env {
     let e = env_with(cfg);
     for id in ids {
         e.db.upsert_account(id, AG, id, "active").unwrap();
+        // Accounts as a sign-in leaves them: their Cloud Code project known.
+        e.db.set_account_meta(id, META_PROJECT_ID, &format!("p-{id}"))
+            .unwrap();
         let h = account_home(&e.data_dir(), AG, id);
         std::fs::create_dir_all(&h).unwrap();
         std::fs::write(
@@ -1147,6 +1168,7 @@ async fn dropping_a_probe_kills_its_server() {
 async fn refresh_error_with_a_fresh_token_does_not_stick() {
     let (base, mock) = token_mock().await;
     let e = ag_env(&base);
+    seed_project(&e, "p-1");
     store(&e, "valid-at", "rt-1", expiring_in(3600));
     use_probe_log(
         &e,
@@ -1186,6 +1208,7 @@ async fn resignin_clears_a_rejected_renewal_and_resumes_probing() {
     let exp = expiring_in(-600);
     store(&e, "expired-at", "rt-1", exp);
     write_token_file(&e, &base, "expired-at", "rt-1", exp);
+    seed_project(&e, "p-1");
     use_probe_log(&e, QUOTA_LOG, &[]);
 
     let mut settings = SigninSettings::default();
@@ -1232,6 +1255,10 @@ async fn resignin_clears_a_rejected_renewal_and_resumes_probing() {
     assert_eq!(r.status, "active", "{r:?}");
     assert_eq!(r.plan_tier.as_deref(), Some("free-tier"));
     assert!(rejected_marker(&e, "ag1").is_none());
+    // The new grant (rt-2) rewrote the token file and kept its project.
+    let file = token_file(&e);
+    assert_eq!(file["refresh_token"], "rt-2");
+    assert_eq!(file["project_id"], "p-1");
 
     let h = lp.check_account(&account(&e)).await;
     assert_eq!(h.status, "active", "{h:?}");
@@ -1249,13 +1276,19 @@ struct CcCall {
     path: String,
     headers: HashMap<String, String>,
     body: Value,
+    at: std::time::Instant,
 }
+
+/// One-off Cloud Code replies per path, in order.
+type QueuedReplies = HashMap<String, std::collections::VecDeque<(u16, Value)>>;
 
 #[derive(Clone, Default)]
 struct CloudCode {
     calls: Arc<Mutex<Vec<CcCall>>>,
     /// Reply per path (default: 404).
     replies: Arc<Mutex<HashMap<String, (u16, Value)>>>,
+    /// One-off replies per path, used up in order before `replies`.
+    queued: Arc<Mutex<QueuedReplies>>,
     /// Access tokens answered with 401.
     rejected: Arc<Mutex<Vec<String>>>,
     /// How long every answer waits (a slow endpoint).
@@ -1265,6 +1298,13 @@ struct CloudCode {
 impl CloudCode {
     fn reply(&self, path: &str, status: u16, body: Value) {
         self.replies.lock().insert(path.into(), (status, body));
+    }
+    fn queue(&self, path: &str, status: u16, body: Value) {
+        self.queued
+            .lock()
+            .entry(path.into())
+            .or_default()
+            .push_back((status, body));
     }
     fn calls_to(&self, path: &str) -> Vec<CcCall> {
         self.calls
@@ -1300,6 +1340,7 @@ async fn cloud_code_mock() -> (String, CloudCode) {
                         path: uri.path().to_string(),
                         headers,
                         body: serde_json::from_str(&body).unwrap_or(Value::Null),
+                        at: std::time::Instant::now(),
                     });
                     let delay = *cc.delay.lock();
                     if !delay.is_zero() {
@@ -1311,11 +1352,13 @@ async fn cloud_code_mock() -> (String, CloudCode) {
                             Json(json!({"error": {"code": 401, "status": "UNAUTHENTICATED"}})),
                         );
                     }
-                    let (status, v) = cc
-                        .replies
+                    let queued = cc
+                        .queued
                         .lock()
-                        .get(uri.path())
-                        .cloned()
+                        .get_mut(uri.path())
+                        .and_then(|q| q.pop_front());
+                    let (status, v) = queued
+                        .or_else(|| cc.replies.lock().get(uri.path()).cloned())
                         .unwrap_or((404, json!({"error": {"message": "not found"}})));
                     (StatusCode::from_u16(status).unwrap(), Json(v))
                 },
@@ -1816,6 +1859,22 @@ async fn quota_summary_switch_off_goes_straight_to_the_probe() {
     let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
     assert_eq!(bucket_keys(&r), vec!["family_five_hour:gemini"], "{r:?}");
     assert!(cc.calls.lock().is_empty(), "no Cloud Code call");
+    // No project is stored, and none may be looked up: never `active`.
+    let why = r.problem.as_deref().expect("a problem");
+    assert!(why.contains("lookups with Google are turned off"), "{why}");
+    assert!(!r.needs_signin, "{r:?}");
+    let status =
+        pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    assert_eq!(status, "error");
+
+    // With a stored project the account is healthy, still with no call.
+    seed_project(&e, "p-1");
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.problem, None, "{r:?}");
+    assert_eq!(r.project_id.as_deref(), Some("p-1"));
+    assert!(cc.calls.lock().is_empty(), "no Cloud Code call");
+    // The stored project reached the token file without asking anyone.
+    assert_eq!(token_file(&e)["project_id"], "p-1");
 
     // Back on: the summary is read again.
     e.config
@@ -1826,4 +1885,676 @@ async fn quota_summary_switch_off_goes_straight_to_the_probe() {
         .unwrap();
     let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
     assert_eq!(r.buckets.len(), 4, "{r:?}");
+}
+
+// ---- Cloud Code project (`project_id`) discovery and persistence ----
+
+const ONBOARD_PATH: &str = "/v1internal:onboardUser";
+
+/// Point every Antigravity Cloud Code call at `cc_base`.
+fn use_cloud_code(e: &Env, cc_base: &str) {
+    let cc_base = cc_base.to_string();
+    e.config
+        .update(move |c| {
+            c.pollers.antigravity_quota_base_url = Some(cc_base);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A sign-in manager with the production pollers, signing in through the
+/// configured client at `<base>/cfg/token`.
+fn signin_manager(e: &Env, base: &str) -> pill_router_acp::SigninManager {
+    use pill_router_acp::signin::{SigninSettings, TokenFormat};
+    let mut settings = SigninSettings::default();
+    settings.antigravity.token_url = format!("{base}/cfg/token");
+    settings.antigravity.client_id = Some("cfg-id".into());
+    settings.antigravity.client_secret = Some("cfg-secret".into());
+    settings.antigravity.token_format = TokenFormat::Form;
+    let http = reqwest::Client::new();
+    let pollers = pill_router_acp::PollerLoop::default_pollers(
+        &e.config,
+        &e.data_dir(),
+        http.clone(),
+        &e.db,
+        &e.vault,
+    );
+    pill_router_acp::SigninManager::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        e.pool.clone(),
+        e.data_dir(),
+        http,
+        settings,
+        pollers,
+    )
+}
+
+fn sign_in_reply(mock: &Mock, access: &str, refresh: &str) {
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": access, "refresh_token": refresh, "expires_in": 3599}),
+    );
+}
+
+#[tokio::test]
+async fn signin_persists_the_cloud_code_project_of_a_new_account() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-new", "currentTier": {"id": "free-tier"}}),
+    );
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    sign_in_reply(&mock, "new-at", "rt-new");
+
+    let m = signin_manager(&e, &base);
+    let s = m.start_signin(AG, "Fresh").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.account_id, "ag-fresh");
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(r.probe_error, None);
+    // Both the account meta and the (new) account home's token file.
+    assert_eq!(meta_project(&e, "ag-fresh").as_deref(), Some("p-new"));
+    let file = token_file_of(&e, "ag-fresh");
+    assert_eq!(file["project_id"], "p-new");
+    assert_eq!(file["token"], "new-at");
+    assert_eq!(file["refresh_token"], "rt-new");
+    // Discovery used the new account's own token.
+    let load = cc.calls_to(LOAD_PATH);
+    assert_eq!(load.len(), 1, "{load:?}");
+    assert_eq!(load[0].headers["authorization"], "Bearer new-at");
+    assert!(cc.calls_to(ONBOARD_PATH).is_empty());
+    assert_eq!(
+        cc.calls_to(SUMMARY_PATH)[0].body,
+        json!({"project": "p-new"})
+    );
+}
+
+#[tokio::test]
+async fn signin_onboards_an_account_without_a_project() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"allowedTiers": [{"id": "standard-tier"}, {"id": "free-tier", "isDefault": true}]}),
+    );
+    cc.reply(
+        ONBOARD_PATH,
+        200,
+        json!({"name": "operations/1", "done": true,
+               "response": {"cloudaicompanionProject": {"id": "p-onboarded", "name": "p"}}}),
+    );
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    sign_in_reply(&mock, "new-at", "rt-new");
+
+    let m = signin_manager(&e, &base);
+    let s = m.start_signin(AG, "Fresh").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(r.probe_error, None);
+    let onboard = cc.calls_to(ONBOARD_PATH);
+    assert_eq!(onboard.len(), 1);
+    assert_eq!(
+        onboard[0].body,
+        json!({"tierId": "free-tier", "metadata": {"ideType": "ANTIGRAVITY"}})
+    );
+    assert_eq!(onboard[0].headers["authorization"], "Bearer new-at");
+    assert_eq!(meta_project(&e, "ag-fresh").as_deref(), Some("p-onboarded"));
+    assert_eq!(token_file_of(&e, "ag-fresh")["project_id"], "p-onboarded");
+
+    // Known from now on: later polls ask for the summary with it and never
+    // onboard again.
+    let lp = poll_loop(&e);
+    let h = lp.account_health_check("ag-fresh").await.unwrap();
+    assert_eq!(h.status, "active", "{h:?}");
+    assert_eq!(cc.calls_to(ONBOARD_PATH).len(), 1);
+    assert_eq!(
+        cc.calls_to(SUMMARY_PATH).pop().unwrap().body,
+        json!({"project": "p-onboarded"})
+    );
+}
+
+#[tokio::test]
+async fn resignin_with_a_new_grant_keeps_then_refreshes_the_project() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    store(&e, "old-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "old-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-old");
+    seed_project(&e, "p-old");
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    // Cloud Code cannot say which project the account has right now.
+    cc.reply(LOAD_PATH, 500, json!({"error": {"message": "backend"}}));
+    let m = signin_manager(&e, &base);
+
+    // A new refresh token: the token file starts over, the project stays.
+    sign_in_reply(&mock, "second-at", "rt-2");
+    let s = m.start(AG, "", Some("ag1")).await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(r.probe_error, None);
+    let file = token_file(&e);
+    assert_eq!(file["refresh_token"], "rt-2");
+    assert_eq!(file["token"], "second-at");
+    assert_eq!(file["project_id"], "p-old");
+    assert_eq!(meta_project(&e, "ag1").as_deref(), Some("p-old"));
+
+    // Cloud Code names the project again (here a new one): both copies follow.
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-new", "currentTier": {"id": "free-tier"}}),
+    );
+    sign_in_reply(&mock, "third-at", "rt-3");
+    let s = m.start(AG, "", Some("ag1")).await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    let file = token_file(&e);
+    assert_eq!(file["refresh_token"], "rt-3");
+    assert_eq!(file["project_id"], "p-new");
+    assert_eq!(meta_project(&e, "ag1").as_deref(), Some("p-new"));
+}
+
+#[tokio::test]
+async fn an_account_without_a_project_is_never_reported_healthy() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    // Cloud Code has no project for the account, which is already on a plan.
+    cc.reply(LOAD_PATH, 200, json!({"currentTier": {"id": "free-tier"}}));
+    sign_in_reply(&mock, "new-at", "rt-new");
+
+    let m = signin_manager(&e, &base);
+    let s = m.start_signin(AG, "Fresh").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.status, "needs_signin", "{r:?}");
+    let why = r.probe_error.as_deref().expect("a probe error");
+    assert!(why.contains("Google has not set up a project"), "{why}");
+    assert!(!why.contains("new-at") && !why.contains("rt-new"), "{why}");
+    let row = e.db.get_account("ag-fresh").unwrap().unwrap();
+    assert_eq!(row.status, "needs_signin");
+    assert!(
+        row.last_error
+            .unwrap()
+            .contains("Google has not set up a project")
+    );
+    assert!(meta_project(&e, "ag-fresh").is_none());
+    assert!(token_file_of(&e, "ag-fresh").get("project_id").is_none());
+    // Already on a plan: Cloud Code's contract never onboards it again, and
+    // the poll's own `loadCodeAssist` answer was reused (one call).
+    assert!(cc.calls_to(ONBOARD_PATH).is_empty());
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 1);
+
+    // The health check says the same.
+    let lp = poll_loop(&e);
+    let h = lp.account_health_check("ag-fresh").await.unwrap();
+    assert_eq!(h.status, "needs_signin", "{h:?}");
+    assert!(h.needs_signin);
+    assert!(
+        h.error
+            .as_deref()
+            .unwrap()
+            .contains("Google has not set up a project")
+    );
+
+    // Cloud Code unreachable: the project is unknown for now, an error (not
+    // a sign-in), still never `active` without one.
+    cc.reply(LOAD_PATH, 503, json!({"error": {"message": "backend"}}));
+    let h = lp.account_health_check("ag-fresh").await.unwrap();
+    assert_eq!(h.status, "error", "{h:?}");
+    assert!(!h.needs_signin);
+    assert!(
+        h.error
+            .as_deref()
+            .unwrap()
+            .contains("Couldn't check this account's project"),
+        "{h:?}"
+    );
+    let why = h.error.as_deref().unwrap();
+    assert!(
+        !why.contains("http") && !why.contains("loadCodeAssist"),
+        "{why}"
+    );
+    assert_eq!(
+        e.db.get_account("ag-fresh").unwrap().unwrap().status,
+        "error"
+    );
+
+    // Once Cloud Code names one, the account is healthy and the project kept.
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-late", "currentTier": {"id": "free-tier"}}),
+    );
+    let h = lp.account_health_check("ag-fresh").await.unwrap();
+    assert_eq!(h.status, "active", "{h:?}");
+    assert_eq!(h.error, None);
+    assert_eq!(meta_project(&e, "ag-fresh").as_deref(), Some("p-late"));
+    assert_eq!(token_file_of(&e, "ag-fresh")["project_id"], "p-late");
+}
+
+// ---- Discovery control flow, single flight, deadlines (no real sleeps) ----
+
+use pill_router_acp::pollers::{
+    OnboardPacing, ProjectDiscovery, ProjectLookup, discover_antigravity_project,
+};
+
+/// Five calls per onboarding, no pause between them.
+const NO_WAIT: OnboardPacing = OnboardPacing {
+    attempts: 5,
+    interval: std::time::Duration::ZERO,
+};
+
+/// `loadCodeAssist` for an account never onboarded, offered `free-tier`.
+fn not_onboarded() -> Value {
+    json!({"allowedTiers": [{"id": "free-tier", "isDefault": true}]})
+}
+
+async fn discover(e: &Env, endpoints: &[&str]) -> ProjectLookup {
+    let endpoints: Vec<String> = endpoints.iter().map(|s| s.to_string()).collect();
+    discover_antigravity_project(
+        &reqwest::Client::new(),
+        &e.config,
+        &endpoints,
+        "tok",
+        NO_WAIT,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn onboarding_is_asked_again_until_it_is_done() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    cc.reply(LOAD_PATH, 200, not_onboarded());
+    cc.queue(
+        ONBOARD_PATH,
+        200,
+        json!({"name": "operations/1", "done": false}),
+    );
+    cc.queue(
+        ONBOARD_PATH,
+        200,
+        json!({"name": "operations/1", "done": false}),
+    );
+    cc.queue(
+        ONBOARD_PATH,
+        200,
+        json!({"done": true, "response": {"cloudaicompanionProject": {"id": "p-lro"}}}),
+    );
+    assert_eq!(
+        discover(&e, &[&cc_base]).await,
+        ProjectLookup::Found("p-lro".into())
+    );
+    assert_eq!(cc.calls_to(ONBOARD_PATH).len(), 3);
+}
+
+#[tokio::test]
+async fn a_running_onboarding_is_capped_and_never_restarted_elsewhere() {
+    let (base, _token) = token_mock().await;
+    let (a_base, a) = cloud_code_mock().await;
+    let (b_base, b) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    for cc in [&a, &b] {
+        cc.reply(LOAD_PATH, 200, not_onboarded());
+    }
+    a.reply(
+        ONBOARD_PATH,
+        200,
+        json!({"name": "operations/1", "done": false}),
+    );
+    b.reply(
+        ONBOARD_PATH,
+        200,
+        json!({"done": true, "response": {"cloudaicompanionProject": "p-b"}}),
+    );
+    let l = discover(&e, &[&a_base, &b_base]).await;
+    assert!(matches!(l, ProjectLookup::Pending(_)), "{l:?}");
+    assert_eq!(a.calls_to(ONBOARD_PATH).len(), 5);
+    assert!(b.calls_to(ONBOARD_PATH).is_empty());
+
+    // Failing after it was accepted: no second onboarding elsewhere either.
+    a.queued.lock().clear();
+    a.queue(
+        ONBOARD_PATH,
+        200,
+        json!({"name": "operations/2", "done": false}),
+    );
+    a.reply(ONBOARD_PATH, 503, json!({"error": {"message": "backend"}}));
+    let l = discover(&e, &[&a_base, &b_base]).await;
+    assert!(matches!(l, ProjectLookup::Failed(_)), "{l:?}");
+    assert!(b.calls_to(ONBOARD_PATH).is_empty());
+}
+
+#[tokio::test]
+async fn onboarding_fails_over_one_endpoint_at_a_time() {
+    let (base, _token) = token_mock().await;
+    let (a_base, a) = cloud_code_mock().await;
+    let (b_base, b) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    for cc in [&a, &b] {
+        cc.reply(LOAD_PATH, 200, not_onboarded());
+    }
+    a.reply(ONBOARD_PATH, 503, json!({"error": {"message": "backend"}}));
+    b.reply(
+        ONBOARD_PATH,
+        200,
+        json!({"done": true, "response": {"cloudaicompanionProject": "p-b"}}),
+    );
+    assert_eq!(
+        discover(&e, &[&a_base, &b_base]).await,
+        ProjectLookup::Found("p-b".into())
+    );
+    let (first, second) = (a.calls_to(ONBOARD_PATH), b.calls_to(ONBOARD_PATH));
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert!(first[0].at < second[0].at, "asked one after the other");
+    assert_eq!(second[0].body["tierId"], "free-tier");
+
+    // An unreachable first endpoint fails over the same way.
+    assert_eq!(
+        discover(&e, &[common::CLOSED_PORT_URL, &b_base]).await,
+        ProjectLookup::Found("p-b".into())
+    );
+}
+
+#[tokio::test]
+async fn definitive_refusals_are_final_and_operation_errors_transient() {
+    let (base, _token) = token_mock().await;
+    let (a_base, a) = cloud_code_mock().await;
+    let (b_base, b) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    for cc in [&a, &b] {
+        cc.reply(LOAD_PATH, 200, not_onboarded());
+        cc.reply(
+            ONBOARD_PATH,
+            200,
+            json!({"done": true, "response": {"cloudaicompanionProject": "p-b"}}),
+        );
+    }
+    // A 400 (e.g. a tier that wants the user's own project): final.
+    a.reply(
+        ONBOARD_PATH,
+        400,
+        json!({"error": {"message": "precondition failed"}}),
+    );
+    let l = discover(&e, &[&a_base, &b_base]).await;
+    assert!(matches!(l, ProjectLookup::Missing(_)), "{l:?}");
+    assert!(b.calls_to(ONBOARD_PATH).is_empty());
+    // A 429 is not final: the next endpoint is asked.
+    a.reply(
+        ONBOARD_PATH,
+        429,
+        json!({"error": {"message": "slow down"}}),
+    );
+    assert_eq!(
+        discover(&e, &[&a_base, &b_base]).await,
+        ProjectLookup::Found("p-b".into())
+    );
+    // An operation that ended in an error is transient, never "missing".
+    a.reply(
+        ONBOARD_PATH,
+        200,
+        json!({"done": true, "error": {"code": 13, "message": "internal"}}),
+    );
+    let before = b.calls_to(ONBOARD_PATH).len();
+    let l = discover(&e, &[&a_base, &b_base]).await;
+    assert!(
+        matches!(l, ProjectLookup::Failed(ref d) if d.contains("internal")),
+        "{l:?}"
+    );
+    assert_eq!(b.calls_to(ONBOARD_PATH).len(), before);
+}
+
+#[tokio::test]
+async fn accounts_onboarding_cannot_help_are_never_onboarded() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    cc.reply(
+        ONBOARD_PATH,
+        200,
+        json!({"done": true, "response": {"cloudaicompanionProject": "p-x"}}),
+    );
+    for load in [
+        // Already on a plan without a project.
+        json!({"currentTier": {"id": "standard-tier"},
+               "allowedTiers": [{"id": "free-tier", "isDefault": true}]}),
+        // Only a tier that wants the user's own Google Cloud project.
+        json!({"allowedTiers": [{"id": "standard-tier", "isDefault": true,
+                                 "userDefinedCloudaicompanionProject": true}],
+               "ineligibleTiers": [{"reasonMessage": "free tier unavailable"}]}),
+    ] {
+        cc.reply(LOAD_PATH, 200, load.clone());
+        let l = discover(&e, &[&cc_base]).await;
+        assert!(matches!(l, ProjectLookup::Missing(_)), "{load}: {l:?}");
+    }
+    assert!(cc.calls_to(ONBOARD_PATH).is_empty());
+}
+
+fn discovery(e: &Env, cc_base: &str, deadline_ms: u64) -> ProjectDiscovery {
+    ProjectDiscovery::new(
+        reqwest::Client::new(),
+        e.config.clone(),
+        Some(e.db.clone()),
+        e.data_dir(),
+        std::time::Duration::from_millis(deadline_ms),
+    )
+    .with_endpoints(vec![cc_base.to_string()])
+    .with_pacing(NO_WAIT)
+}
+
+#[tokio::test]
+async fn concurrent_discoveries_coalesce_into_one_lookup() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    cc.reply(LOAD_PATH, 200, not_onboarded());
+    cc.reply(
+        ONBOARD_PATH,
+        200,
+        json!({"done": true, "response": {"cloudaicompanionProject": "p-once"}}),
+    );
+    *cc.delay.lock() = std::time::Duration::from_millis(300);
+    let d = discovery(&e, &cc_base, 10_000);
+    let (x, y, z) = tokio::join!(
+        d.ensure("ag1", "tok"),
+        d.ensure("ag1", "tok"),
+        d.ensure("ag1", "tok")
+    );
+    for l in [x, y, z] {
+        assert_eq!(l, ProjectLookup::Found("p-once".into()));
+    }
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 1, "one lookup");
+    assert_eq!(cc.calls_to(ONBOARD_PATH).len(), 1, "one onboarding");
+    assert_eq!(meta_project(&e, "ag1").as_deref(), Some("p-once"));
+}
+
+#[tokio::test]
+async fn a_caller_that_stops_waiting_never_loses_the_project() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-late", "currentTier": {"id": "free-tier"}}),
+    );
+    *cc.delay.lock() = std::time::Duration::from_millis(400);
+    let l = discovery(&e, &cc_base, 50).ensure("ag1", "tok").await;
+    assert!(matches!(l, ProjectLookup::Pending(_)), "{l:?}");
+    // Discovery carries on by itself and records the project.
+    let mut found = None;
+    for _ in 0..100 {
+        found = meta_project(&e, "ag1");
+        if found.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(found.as_deref(), Some("p-late"));
+}
+
+#[tokio::test]
+async fn switched_off_discovery_never_calls_cloud_code() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_quota_summary = false;
+            Ok(())
+        })
+        .unwrap();
+    let d = discovery(&e, &cc_base, 10_000);
+    assert_eq!(d.ensure("ag1", "tok").await, ProjectLookup::Disabled);
+    seed_project(&e, "p-1");
+    assert_eq!(
+        d.ensure("ag1", "tok").await,
+        ProjectLookup::Found("p-1".into())
+    );
+    assert!(cc.calls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_meta_project_is_merged_into_an_existing_token_file() {
+    let (base, _token) = token_mock().await;
+    let e = ag_env(&base);
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    let path = home(&e).join(ANTIGRAVITY_TOKEN_FILE);
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let before = token_file(&e);
+    seed_project(&e, "p-meta");
+    let p =
+        pill_router_acp::antigravity_project::sync_stored_project(&e.db, &home(&e), "ag1").await;
+    assert_eq!(p.as_deref(), Some("p-meta"));
+    let mut after = token_file(&e);
+    assert_eq!(after["project_id"], "p-meta");
+    after.as_object_mut().unwrap().remove("project_id");
+    assert_eq!(after, before, "every other field kept");
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+}
+
+#[tokio::test]
+async fn status_command_mode_never_reports_a_projectless_account_active() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_status_command = Some(HarnessBinary {
+                path: mock_bin(),
+                args: vec!["ag-status".into()],
+            });
+            Ok(())
+        })
+        .unwrap();
+    let p = summary_poller(&e, &[&cc_base]);
+    // Cloud Code unreachable: the quota is read, but the account is an error.
+    cc.reply(LOAD_PATH, 503, json!({"error": {"message": "backend"}}));
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(!r.buckets.is_empty(), "{r:?}");
+    assert!(r.problem.is_some(), "{r:?}");
+    let status =
+        pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    assert_eq!(status, "error");
+    // Cloud Code names it: healthy, and recorded.
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-status", "currentTier": {"id": "free-tier"}}),
+    );
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.problem, None, "{r:?}");
+    assert_eq!(meta_project(&e, "ag1").as_deref(), Some("p-status"));
+    let status =
+        pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    assert_eq!(status, "active");
+}
+
+#[tokio::test]
+async fn a_poll_that_finds_the_project_lifts_the_grant_lock() {
+    use pill_router_core::routing::{LockKind, account_key};
+    let (base, _token) = token_mock().await;
+    let e = ag_env(&base);
+    let key = account_key("ag1");
+    e.pool.observe_rejection(
+        &key,
+        LockKind::Hard,
+        None,
+        None,
+        pill_router_acp::antigravity_project::LOCK_REASON_NO_PROJECT,
+    );
+    let r = pill_router_acp::PollResult {
+        passive: true,
+        ..Default::default()
+    };
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    assert!(
+        e.pool.locks().get(&key, e.pool.now()).is_some(),
+        "no project yet"
+    );
+    let r = pill_router_acp::PollResult {
+        passive: true,
+        project_id: Some("p-1".into()),
+        ..Default::default()
+    };
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    assert!(e.pool.locks().get(&key, e.pool.now()).is_none());
+    // Other locks are not touched.
+    e.pool
+        .observe_rejection(&key, LockKind::Hard, None, None, "grant:quota_exhausted");
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    assert!(e.pool.locks().get(&key, e.pool.now()).is_some());
+}
+
+#[tokio::test]
+async fn resignin_as_another_google_identity_drops_the_old_project() {
+    use base64::Engine;
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    // Signed in as `user-ref` (see `store`) with its project.
+    store(&e, "old-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "old-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-old");
+    seed_project(&e, "p-old");
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    cc.reply(LOAD_PATH, 500, json!({"error": {"message": "backend"}}));
+    // The new grant belongs to another Google identity.
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(json!({"email": "someone-else@example.invalid"}).to_string());
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": "other-at", "refresh_token": "rt-other",
+               "id_token": format!("e30.{claims}.sig"), "expires_in": 3599}),
+    );
+    let m = signin_manager(&e, &base);
+    let s = m.start(AG, "", Some("ag1")).await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    // The old identity's project is gone; the new one's is unknown for now.
+    assert_eq!(meta_project(&e, "ag1"), None);
+    assert!(token_file(&e).get("project_id").is_none());
+    assert_eq!(r.status, "error", "{r:?}");
+    assert!(r.probe_error.is_some());
 }

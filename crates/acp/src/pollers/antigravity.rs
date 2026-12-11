@@ -29,8 +29,8 @@
 //! 2. unless `pollers.antigravity_quota_summary = false`, the read-only Cloud
 //!    Code quota summary (`POST /v1internal:retrieveUserQuotaSummary`, plus
 //!    `/v1internal:loadCodeAssist` on every poll for the plan, validation state
-//!    and, when `acp_token.json` names none, the project), queried with the
-//!    account's own token on both of Google's endpoints (or only
+//!    and the project), queried with the account's own token on both of
+//!    Google's endpoints (or only
 //!    `pollers.antigravity_quota_base_url`) and merged. This is the only source
 //!    of the weekly windows. When it omits the Gemini buckets (Google hides
 //!    them from older hub versions) the missing families come from an ACP
@@ -49,6 +49,15 @@
 //!    is folded into `gemini`, so a summary outage neither drops a weekly lock
 //!    nor moves Gemini between families;
 //! 4. otherwise passive harness-observed state.
+//!
+//! Every poll but a status-command one also makes sure the account has a
+//! Cloud Code project (`cloudaicompanionProject`): the one `loadCodeAssist`
+//! names, else the stored one, else one discovered with `loadCodeAssist` and,
+//! for an account never onboarded, `/v1internal:onboardUser` (see
+//! [`discover_antigravity_project`]). It is persisted in the account meta and
+//! `acp_token.json` ([`crate::antigravity_project`]); an account without one
+//! is reported `needs_signin` (Cloud Code has none for it) or `error`
+//! (unknown for now), never healthy.
 
 use async_trait::async_trait;
 use pill_router_core::config::{AccountConfig, find_on_path};
@@ -616,6 +625,13 @@ pub const ANTIGRAVITY_QUOTA_ENDPOINTS: &[&str] = &[
 ];
 const QUOTA_SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
 const LOAD_CODE_ASSIST_PATH: &str = "/v1internal:loadCodeAssist";
+/// Sets up the project of an account on a managed tier: changes the Google
+/// account (see [`onboard_user`]).
+const ONBOARD_USER_PATH: &str = "/v1internal:onboardUser";
+/// Most `onboardUser` calls while its operation is still running.
+const ONBOARD_ATTEMPTS: usize = 5;
+/// Pause between `onboardUser` calls while its operation is still running.
+const ONBOARD_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Per-request budget of a Cloud Code quota call (the ACP probe fallback
 /// must still fit in the poll loop's Antigravity budget).
 const QUOTA_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -689,6 +705,9 @@ pub struct AntigravityPoller {
     /// Per account: until when the quota summary is skipped, and a
     /// fingerprint of the refused token (see [`SUMMARY_REJECTED_COOLDOWN`]).
     summary_cooldown: parking_lot::Mutex<HashMap<String, (Instant, u64)>>,
+    /// Onboarding pace and how long a poll waits for project discovery.
+    onboard_pacing: OnboardPacing,
+    project_deadline: Duration,
 }
 
 /// An unpack-directory slot, returned to the pool on drop.
@@ -721,7 +740,21 @@ impl AntigravityPoller {
                 (0..ANTIGRAVITY_PROBE_CONCURRENCY).rev().collect(),
             )),
             summary_cooldown: parking_lot::Mutex::new(HashMap::new()),
+            onboard_pacing: OnboardPacing::default(),
+            project_deadline: POLL_PROJECT_DEADLINE,
         }
+    }
+
+    /// Override the onboarding pace (tests).
+    pub fn with_onboard_pacing(mut self, pacing: OnboardPacing) -> Self {
+        self.onboard_pacing = pacing;
+        self
+    }
+
+    /// Override how long a poll waits for project discovery (tests).
+    pub fn with_project_deadline(mut self, deadline: Duration) -> Self {
+        self.project_deadline = deadline;
+        self
     }
 
     /// The parent of this poller's probe homes.
@@ -786,25 +819,10 @@ impl AntigravityPoller {
 
     /// The Cloud Code base URLs to query, without trailing slashes.
     fn quota_endpoints(&self) -> Vec<String> {
-        let configured = self
-            .config
-            .current()
-            .pollers
-            .antigravity_quota_base_url
-            .clone();
-        let list: Vec<String> = match (&self.quota_endpoints, configured.as_deref().map(str::trim))
-        {
-            (Some(e), _) => e.clone(),
-            (None, Some(u)) if !u.is_empty() => vec![u.to_string()],
-            (None, _) => ANTIGRAVITY_QUOTA_ENDPOINTS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        };
-        list.into_iter()
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| !u.is_empty())
-            .collect()
+        match &self.quota_endpoints {
+            Some(e) => normalized_endpoints(e.clone()),
+            None => antigravity_cloud_code_endpoints(&self.config),
+        }
     }
 
     /// Override the ACP probe timeout (tests).
@@ -922,27 +940,26 @@ impl AntigravityPoller {
     /// Quota from the Cloud Code quota summary. `Err` (logged by the caller)
     /// means no usable answer: the ACP probe runs instead. A token renewed
     /// here (after a 401) replaces `credential`, so the fallback uses it.
+    ///
+    /// `stored` is the account's stored Cloud Code project; `seen` gets the
+    /// last `loadCodeAssist` answer (reused to resolve the project).
     async fn quota_summary(
         &self,
         account: &AccountConfig,
         credential: &mut OAuthCredential,
+        stored: Option<&str>,
+        seen: &mut Option<CodeAssist>,
     ) -> Result<PollResult, String> {
         let endpoints = self.quota_endpoints();
         if endpoints.is_empty() {
             return Err("no quota endpoint configured".into());
         }
-        let home = account_home(
-            &self.data_dir,
-            SubscriptionProvider::Antigravity,
-            &account.id,
-        );
-        let file_project = token_file_project(&home);
         let mut renewed = false;
         loop {
             let token = credential.access_token.expose().to_string();
             // `loadCodeAssist` runs on every poll (plan changes, validation).
             // With the project already known both calls go out at once.
-            let (assist, summary) = match file_project.as_deref() {
+            let (assist, summary) = match stored {
                 Some(p) => {
                     tokio::join!(
                         self.load_code_assist(&endpoints, &token),
@@ -965,6 +982,7 @@ impl AntigravityPoller {
             let mut validation = false;
             let mut unauthorized = false;
             let mut plan_tier = None;
+            *seen = Some(assist.clone());
             match assist {
                 CodeAssist::Loaded { tier, .. } => plan_tier = tier,
                 CodeAssist::ValidationRequired => validation = true,
@@ -980,7 +998,9 @@ impl AntigravityPoller {
                     CloudCodeAnswer::Ok(v) => answers.push(v),
                     CloudCodeAnswer::ValidationRequired => validation = true,
                     CloudCodeAnswer::Unauthorized => unauthorized = true,
-                    CloudCodeAnswer::Failed(why) => failures.push(format!("{endpoint}: {why}")),
+                    CloudCodeAnswer::Rejected(why) | CloudCodeAnswer::Failed(why) => {
+                        failures.push(format!("{endpoint}: {why}"))
+                    }
                 }
             }
             if answers.is_empty() && !validation && unauthorized {
@@ -1081,37 +1101,10 @@ impl AntigravityPoller {
         .await
     }
 
-    /// The project and plan from `loadCodeAssist`, asked of every endpoint at
-    /// once: the first endpoint (in order) that answers or flags validation
-    /// wins; otherwise a 401 anywhere means the token was refused.
     async fn load_code_assist(&self, endpoints: &[String], token: &str) -> CodeAssist {
-        let body = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
-        let answers = futures::future::join_all(
-            endpoints
-                .iter()
-                .map(|e| self.cloud_code_post(e, LOAD_CODE_ASSIST_PATH, token, &body)),
-        )
-        .await;
-        let mut unauthorized = false;
-        let mut failures = Vec::new();
-        for (endpoint, answer) in endpoints.iter().zip(answers) {
-            match answer {
-                CloudCodeAnswer::Ok(v) => return code_assist_of(&v),
-                CloudCodeAnswer::ValidationRequired => return CodeAssist::ValidationRequired,
-                CloudCodeAnswer::Unauthorized => unauthorized = true,
-                CloudCodeAnswer::Failed(why) => failures.push(format!("{endpoint}: {why}")),
-            }
-        }
-        if unauthorized {
-            CodeAssist::Unauthorized
-        } else if failures.is_empty() {
-            CodeAssist::Failed("no endpoint answered".into())
-        } else {
-            CodeAssist::Failed(failures.join("; "))
-        }
+        load_code_assist(&self.http, &self.config, endpoints, token).await
     }
 
-    /// One read-only Cloud Code call with the Antigravity hub headers.
     async fn cloud_code_post(
         &self,
         base: &str,
@@ -1119,37 +1112,7 @@ impl AntigravityPoller {
         token: &str,
         body: &Value,
     ) -> CloudCodeAnswer {
-        let ua = antigravity_user_agent(&self.config.current().pollers);
-        let version = antigravity_client_version(&ua);
-        let resp = match self
-            .http
-            .post(format!("{base}{path}"))
-            .timeout(QUOTA_HTTP_TIMEOUT)
-            .bearer_auth(token)
-            .header(reqwest::header::USER_AGENT, ua)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header("x-client-name", "antigravity")
-            .header("x-client-version", version)
-            .json(body)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return CloudCodeAnswer::Failed(format!("transport: {}", e.without_url())),
-        };
-        let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        match status {
-            200..=299 => match serde_json::from_str::<Value>(&text) {
-                Ok(v) => CloudCodeAnswer::Ok(v),
-                Err(e) => CloudCodeAnswer::Failed(format!("invalid JSON: {e}")),
-            },
-            401 => CloudCodeAnswer::Unauthorized,
-            403 if text.to_ascii_uppercase().contains(VALIDATION_REQUIRED) => {
-                CloudCodeAnswer::ValidationRequired
-            }
-            _ => CloudCodeAnswer::Failed(format!("HTTP {status}: {}", error_summary(&text))),
-        }
+        cloud_code_post(&self.http, &self.config, base, path, token, body).await
     }
 
     /// Quota from an ACP probe of the configured Antigravity server, run
@@ -1224,35 +1187,134 @@ impl AntigravityPoller {
 }
 
 /// One Cloud Code call's outcome.
+#[derive(Debug)]
 enum CloudCodeAnswer {
     Ok(Value),
     /// HTTP 403 naming `VALIDATION_REQUIRED`.
     ValidationRequired,
     /// HTTP 401: the access token was refused.
     Unauthorized,
+    /// A definitive client error (a 4xx other than 401, 408, 429 or a
+    /// validation 403): asking again, or another endpoint, answers the same.
+    Rejected(String),
     /// Transport error or any other status (logged, never fatal).
     Failed(String),
 }
 
 /// What `loadCodeAssist` said.
+#[derive(Debug, Clone)]
 enum CodeAssist {
     Loaded {
         project: Option<String>,
         tier: Option<String>,
+        /// What onboarding can do for an account without a project.
+        onboard: OnboardPlan,
     },
     ValidationRequired,
     Unauthorized,
     Failed(String),
 }
 
-/// A `loadCodeAssist` answer: plan (`paidTier` before `currentTier`) and project.
+/// Whether an account without a project may be onboarded, and into which
+/// tier.
+#[derive(Debug, Clone, PartialEq)]
+enum OnboardPlan {
+    /// A managed tier: Google creates the project itself.
+    Managed(String),
+    /// Onboarding cannot give this account a project (why, for the logs).
+    Ineligible(String),
+}
+
+/// The tier Google sets the project up for itself.
+const FREE_TIER: &str = "free-tier";
+
+/// A project named as a string or as `{"id": ...}`.
+fn project_of(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::String(p)) => Some(p.clone()),
+        Some(o) => o.get("id").and_then(Value::as_str).map(str::to_string),
+        None => None,
+    }
+    .map(|p| p.trim().to_string())
+    .filter(|p| !p.is_empty())
+}
+
+/// The non-blank `id` of a tier object.
+fn tier_id_of(t: Option<&Value>) -> Option<String> {
+    t.and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// Cloud Code's onboarding contract for an account `loadCodeAssist` names no
+/// project for. An account that already has a plan (`currentTier`) is never
+/// onboarded again: its plan needs a Google Cloud project of its own. Only a
+/// managed tier is set up: the default allowed tier, else `free-tier`, and
+/// only when it does not ask for a user-supplied project
+/// (`userDefinedCloudaicompanionProject`). `ineligibleTiers` reasons are kept
+/// for the logs.
+fn onboard_plan(v: &Value) -> OnboardPlan {
+    let reasons: Vec<String> = v
+        .get("ineligibleTiers")
+        .and_then(Value::as_array)
+        .map(|ts| {
+            ts.iter()
+                .filter_map(|t| t.get("reasonMessage").and_then(Value::as_str))
+                .map(|r| r.chars().take(200).collect())
+                .collect()
+        })
+        .unwrap_or_default();
+    let with_reasons = |why: String| {
+        OnboardPlan::Ineligible(if reasons.is_empty() {
+            why
+        } else {
+            format!("{why} ({})", reasons.join("; "))
+        })
+    };
+    if let Some(t) = tier_id_of(v.get("currentTier")) {
+        return with_reasons(format!(
+            "the account is already on tier `{t}` without a project (it needs its own Google Cloud project)"
+        ));
+    }
+    let allowed = v
+        .get("allowedTiers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let user_project = |t: &Value| {
+        t.get("userDefinedCloudaicompanionProject")
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    let default = allowed
+        .iter()
+        .find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true));
+    let free = allowed
+        .iter()
+        .find(|&t| tier_id_of(Some(t)).as_deref() == Some(FREE_TIER));
+    let managed = [default, free]
+        .into_iter()
+        .flatten()
+        .find(|&t| !user_project(t))
+        .and_then(|t| tier_id_of(Some(t)));
+    match (managed, default) {
+        (Some(t), _) => OnboardPlan::Managed(t),
+        (None, Some(d)) => with_reasons(format!(
+            "the default tier `{}` needs a Google Cloud project of the user's own",
+            tier_id_of(Some(d)).unwrap_or_default()
+        )),
+        (None, None) => with_reasons("Cloud Code offers no tier it sets up itself".into()),
+    }
+}
+
+/// A `loadCodeAssist` answer: plan (`paidTier` before `currentTier`),
+/// project and what onboarding could do without one.
 fn code_assist_of(v: &Value) -> CodeAssist {
     let tier = ["paidTier", "currentTier"]
         .iter()
-        .find_map(|k| v.pointer(&format!("/{k}/id")).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
+        .find_map(|k| tier_id_of(v.get(*k)));
     if tier.is_none()
         && v.to_string()
             .to_ascii_uppercase()
@@ -1260,13 +1322,496 @@ fn code_assist_of(v: &Value) -> CodeAssist {
     {
         return CodeAssist::ValidationRequired;
     }
-    let project = match v.get("cloudaicompanionProject") {
-        Some(Value::String(p)) => Some(p.clone()),
-        Some(o) => o.get("id").and_then(Value::as_str).map(str::to_string),
-        None => None,
+    CodeAssist::Loaded {
+        project: project_of(v.get("cloudaicompanionProject")),
+        tier,
+        onboard: onboard_plan(v),
     }
-    .filter(|p| !p.trim().is_empty());
-    CodeAssist::Loaded { project, tier }
+}
+
+/// What one `onboardUser` answer (a long-running operation) says.
+#[derive(Debug, PartialEq)]
+enum Onboarding {
+    Project(String),
+    /// Finished without naming a project.
+    Done,
+    /// Finished with an error (message for the logs).
+    Error(String),
+    /// Still running: ask again.
+    Pending,
+}
+
+fn onboarding_of(v: &Value) -> Onboarding {
+    let response = v.get("response").unwrap_or(v);
+    if let Some(p) = project_of(response.get("cloudaicompanionProject")) {
+        return Onboarding::Project(p);
+    }
+    if v.get("done").and_then(Value::as_bool) != Some(true) {
+        return Onboarding::Pending;
+    }
+    match v.get("error").filter(|e| !e.is_null()) {
+        Some(e) => Onboarding::Error(
+            e.get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| e.to_string())
+                .chars()
+                .take(200)
+                .collect(),
+        ),
+        None => Onboarding::Done,
+    }
+}
+
+/// How the Cloud Code project of an Antigravity account was resolved. The
+/// strings are details for the logs; [`ProjectLookup::problem`] is what the
+/// account shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectLookup {
+    Found(String),
+    /// Google has no project for the account and onboarding cannot make one
+    /// (or it finished without one, or refused outright).
+    Missing(String),
+    /// Google wants the account verified first.
+    ValidationRequired,
+    /// The access token was refused.
+    Unauthorized,
+    /// Onboarding is still running (or outlasted the caller's wait; it
+    /// carries on and records the project when it ends).
+    Pending(String),
+    /// No usable answer (network, server error, an onboarding error).
+    Failed(String),
+    /// `pollers.antigravity_quota_summary = false`: Cloud Code is never
+    /// called, so a project that is not stored stays unknown.
+    Disabled,
+}
+
+impl ProjectLookup {
+    /// The plain-English problem an account without a project shows
+    /// (`None` once found).
+    pub fn problem(&self) -> Option<String> {
+        let s = match self {
+            ProjectLookup::Found(_) => return None,
+            ProjectLookup::Missing(_) => {
+                "Google has not set up a project for this account, so it can't be used yet"
+            }
+            ProjectLookup::ValidationRequired => {
+                "Google asks to verify this account before it can be used"
+            }
+            ProjectLookup::Unauthorized => {
+                "Google refused this account's access while checking its project; will retry"
+            }
+            ProjectLookup::Pending(_) => {
+                "Google is still setting up this account's project; will retry"
+            }
+            ProjectLookup::Failed(_) => {
+                "Couldn't check this account's project with Google; will retry"
+            }
+            ProjectLookup::Disabled => {
+                "This account's project isn't known, and lookups with Google are turned off"
+            }
+        };
+        Some(s.to_string())
+    }
+
+    /// The detail behind it, for the logs.
+    pub fn detail(&self) -> &str {
+        match self {
+            ProjectLookup::Found(p) => p,
+            ProjectLookup::Missing(d) | ProjectLookup::Pending(d) | ProjectLookup::Failed(d) => d,
+            ProjectLookup::ValidationRequired => "loadCodeAssist asks for validation",
+            ProjectLookup::Unauthorized => "Cloud Code refused the access token",
+            ProjectLookup::Disabled => "pollers.antigravity_quota_summary = false",
+        }
+    }
+}
+
+/// How often `onboardUser` is asked about a running onboarding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OnboardPacing {
+    /// Most calls per onboarding (at least 1).
+    pub attempts: usize,
+    /// Pause between calls while it is still running.
+    pub interval: Duration,
+}
+
+impl Default for OnboardPacing {
+    fn default() -> Self {
+        Self {
+            attempts: ONBOARD_ATTEMPTS,
+            interval: ONBOARD_POLL_INTERVAL,
+        }
+    }
+}
+
+/// Cloud Code base URLs, trimmed, without trailing slashes or blanks.
+fn normalized_endpoints(list: Vec<String>) -> Vec<String> {
+    list.into_iter()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .collect()
+}
+
+/// The Cloud Code base URLs Antigravity accounts are asked: the configured
+/// `pollers.antigravity_quota_base_url`, else [`ANTIGRAVITY_QUOTA_ENDPOINTS`].
+pub fn antigravity_cloud_code_endpoints(config: &ConfigStore) -> Vec<String> {
+    let configured = config.current().pollers.antigravity_quota_base_url.clone();
+    let list = match configured.as_deref().map(str::trim) {
+        Some(u) if !u.is_empty() => vec![u.to_string()],
+        _ => ANTIGRAVITY_QUOTA_ENDPOINTS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    };
+    normalized_endpoints(list)
+}
+
+/// Whether pill-router may call Cloud Code at all
+/// (`pollers.antigravity_quota_summary`).
+pub fn antigravity_cloud_code_enabled(config: &ConfigStore) -> bool {
+    config.current().pollers.antigravity_quota_summary
+}
+
+/// One Cloud Code call with the Antigravity hub headers.
+async fn cloud_code_post(
+    http: &reqwest::Client,
+    config: &ConfigStore,
+    base: &str,
+    path: &str,
+    token: &str,
+    body: &Value,
+) -> CloudCodeAnswer {
+    let ua = antigravity_user_agent(&config.current().pollers);
+    let version = antigravity_client_version(&ua);
+    let resp = match http
+        .post(format!("{base}{path}"))
+        .timeout(QUOTA_HTTP_TIMEOUT)
+        .bearer_auth(token)
+        .header(reqwest::header::USER_AGENT, ua)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header("x-client-name", "antigravity")
+        .header("x-client-version", version)
+        .json(body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return CloudCodeAnswer::Failed(format!("transport: {}", e.without_url())),
+    };
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    match status {
+        200..=299 => match serde_json::from_str::<Value>(&text) {
+            Ok(v) => CloudCodeAnswer::Ok(v),
+            Err(e) => CloudCodeAnswer::Failed(format!("invalid JSON: {e}")),
+        },
+        401 => CloudCodeAnswer::Unauthorized,
+        403 if text.to_ascii_uppercase().contains(VALIDATION_REQUIRED) => {
+            CloudCodeAnswer::ValidationRequired
+        }
+        408 | 429 => CloudCodeAnswer::Failed(format!("HTTP {status}: {}", error_summary(&text))),
+        400..=499 => CloudCodeAnswer::Rejected(format!("HTTP {status}: {}", error_summary(&text))),
+        _ => CloudCodeAnswer::Failed(format!("HTTP {status}: {}", error_summary(&text))),
+    }
+}
+
+/// The project and plan from `loadCodeAssist`, asked of every endpoint at
+/// once: the first endpoint (in order) that answers or flags validation
+/// wins; otherwise a 401 anywhere means the token was refused.
+async fn load_code_assist(
+    http: &reqwest::Client,
+    config: &ConfigStore,
+    endpoints: &[String],
+    token: &str,
+) -> CodeAssist {
+    let body = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
+    let answers = futures::future::join_all(
+        endpoints
+            .iter()
+            .map(|e| cloud_code_post(http, config, e, LOAD_CODE_ASSIST_PATH, token, &body)),
+    )
+    .await;
+    let mut unauthorized = false;
+    let mut failures = Vec::new();
+    for (endpoint, answer) in endpoints.iter().zip(answers) {
+        match answer {
+            CloudCodeAnswer::Ok(v) => return code_assist_of(&v),
+            CloudCodeAnswer::ValidationRequired => return CodeAssist::ValidationRequired,
+            CloudCodeAnswer::Unauthorized => unauthorized = true,
+            CloudCodeAnswer::Rejected(why) | CloudCodeAnswer::Failed(why) => {
+                failures.push(format!("{endpoint}: {why}"))
+            }
+        }
+    }
+    if unauthorized {
+        CodeAssist::Unauthorized
+    } else if failures.is_empty() {
+        CodeAssist::Failed("no endpoint answered".into())
+    } else {
+        CodeAssist::Failed(failures.join("; "))
+    }
+}
+
+/// Onboard an account without a project into the managed `tier` (Cloud
+/// Code's `onboardUser` contract: a long-running operation asked again until
+/// it is `done`). **This changes the Google account**: it enrols it in the
+/// tier and Google creates its project. Endpoints are tried one at a time,
+/// never at once; the next one only after the previous failed outright
+/// before accepting the request. A definitive refusal (a 4xx) is final.
+async fn onboard_user(
+    http: &reqwest::Client,
+    config: &ConfigStore,
+    endpoints: &[String],
+    token: &str,
+    tier: &str,
+    pacing: OnboardPacing,
+) -> ProjectLookup {
+    let body = json!({"tierId": tier, "metadata": {"ideType": "ANTIGRAVITY"}});
+    let attempts = pacing.attempts.max(1);
+    let mut failures = Vec::new();
+    for endpoint in endpoints {
+        let mut accepted = false;
+        for attempt in 1..=attempts {
+            match cloud_code_post(http, config, endpoint, ONBOARD_USER_PATH, token, &body).await {
+                CloudCodeAnswer::Ok(v) => {
+                    accepted = true;
+                    match onboarding_of(&v) {
+                        Onboarding::Project(p) => return ProjectLookup::Found(p),
+                        Onboarding::Done => {
+                            return ProjectLookup::Missing(format!(
+                                "{endpoint}: onboardUser into `{tier}` finished without a project"
+                            ));
+                        }
+                        Onboarding::Error(e) => {
+                            return ProjectLookup::Failed(format!(
+                                "{endpoint}: onboardUser into `{tier}` failed: {e}"
+                            ));
+                        }
+                        Onboarding::Pending if attempt < attempts => {
+                            tokio::time::sleep(pacing.interval).await;
+                        }
+                        Onboarding::Pending => {
+                            return ProjectLookup::Pending(format!(
+                                "{endpoint}: onboardUser into `{tier}` still running after {attempts} calls"
+                            ));
+                        }
+                    }
+                }
+                CloudCodeAnswer::ValidationRequired => return ProjectLookup::ValidationRequired,
+                CloudCodeAnswer::Unauthorized => return ProjectLookup::Unauthorized,
+                CloudCodeAnswer::Rejected(why) => {
+                    return ProjectLookup::Missing(format!(
+                        "{endpoint}: onboardUser into `{tier}` refused: {why}"
+                    ));
+                }
+                CloudCodeAnswer::Failed(why) => {
+                    failures.push(format!("{endpoint}: {why}"));
+                    if accepted {
+                        // Running there: never start a second one elsewhere.
+                        return ProjectLookup::Failed(format!(
+                            "onboardUser failed: {}",
+                            failures.join("; ")
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    ProjectLookup::Failed(format!("onboardUser failed: {}", failures.join("; ")))
+}
+
+/// The project a `loadCodeAssist` answer leads to: the one it names, else
+/// one onboarding sets up for a managed tier.
+async fn project_from_assist(
+    http: &reqwest::Client,
+    config: &ConfigStore,
+    endpoints: &[String],
+    token: &str,
+    pacing: OnboardPacing,
+    assist: CodeAssist,
+) -> ProjectLookup {
+    match assist {
+        CodeAssist::Loaded {
+            project: Some(p), ..
+        } => ProjectLookup::Found(p),
+        CodeAssist::Loaded {
+            onboard: OnboardPlan::Managed(tier),
+            ..
+        } => onboard_user(http, config, endpoints, token, &tier, pacing).await,
+        CodeAssist::Loaded {
+            onboard: OnboardPlan::Ineligible(why),
+            ..
+        } => ProjectLookup::Missing(why),
+        CodeAssist::ValidationRequired => ProjectLookup::ValidationRequired,
+        CodeAssist::Unauthorized => ProjectLookup::Unauthorized,
+        CodeAssist::Failed(why) => ProjectLookup::Failed(format!("loadCodeAssist failed: {why}")),
+    }
+}
+
+/// The Cloud Code project of the account holding `token`: the one
+/// `loadCodeAssist` names, else, for an account on a managed tier, the one
+/// `onboardUser` sets up (which changes the Google account; see
+/// [`onboard_user`]). Never used for completions. Callers gate it on
+/// [`antigravity_cloud_code_enabled`]; [`ProjectDiscovery`] does.
+pub async fn discover_antigravity_project(
+    http: &reqwest::Client,
+    config: &ConfigStore,
+    endpoints: &[String],
+    token: &str,
+    pacing: OnboardPacing,
+) -> ProjectLookup {
+    if endpoints.is_empty() {
+        return ProjectLookup::Failed("no Cloud Code endpoint configured".into());
+    }
+    let assist = load_code_assist(http, config, endpoints, token).await;
+    project_from_assist(http, config, endpoints, token, pacing, assist).await
+}
+
+/// How long a grant waits for project discovery.
+pub const GRANT_PROJECT_DEADLINE: Duration = Duration::from_secs(20);
+/// How long a poll waits for project discovery (well inside
+/// [`super::ANTIGRAVITY_POLL_TIMEOUT`], so a slow onboarding never costs a
+/// poll its quota buckets).
+pub const POLL_PROJECT_DEADLINE: Duration = Duration::from_secs(25);
+
+/// Resolves and persists an Antigravity account's Cloud Code project:
+/// single-flight per account, honouring `pollers.antigravity_quota_summary`,
+/// on its own task (a caller that stops waiting, or disconnects, never loses
+/// a finished onboarding: the task persists it), with a bounded wait.
+#[derive(Clone)]
+pub struct ProjectDiscovery {
+    http: reqwest::Client,
+    config: ConfigStore,
+    db: Option<Database>,
+    data_dir: PathBuf,
+    endpoints: Option<Vec<String>>,
+    pacing: OnboardPacing,
+    deadline: Duration,
+}
+
+impl ProjectDiscovery {
+    /// `db` keeps the project in the account meta (and reads it back).
+    pub fn new(
+        http: reqwest::Client,
+        config: ConfigStore,
+        db: Option<Database>,
+        data_dir: impl Into<PathBuf>,
+        deadline: Duration,
+    ) -> Self {
+        Self {
+            http,
+            config,
+            db,
+            data_dir: data_dir.into(),
+            endpoints: None,
+            pacing: OnboardPacing::default(),
+            deadline,
+        }
+    }
+
+    /// Ask only these Cloud Code base URLs (tests).
+    pub fn with_endpoints(mut self, endpoints: Vec<String>) -> Self {
+        self.endpoints = Some(endpoints);
+        self
+    }
+
+    pub fn with_pacing(mut self, pacing: OnboardPacing) -> Self {
+        self.pacing = pacing;
+        self
+    }
+
+    fn endpoints(&self) -> Vec<String> {
+        match &self.endpoints {
+            Some(e) => normalized_endpoints(e.clone()),
+            None => antigravity_cloud_code_endpoints(&self.config),
+        }
+    }
+
+    /// The account's project with `token`: the stored one, else one
+    /// discovered (and persisted).
+    pub async fn ensure(&self, account_id: &str, token: &str) -> ProjectLookup {
+        self.ensure_with(account_id, token, None).await
+    }
+
+    /// [`Self::ensure`] reusing a `loadCodeAssist` answer the caller already
+    /// has (no second call).
+    async fn ensure_with(
+        &self,
+        account_id: &str,
+        token: &str,
+        known: Option<CodeAssist>,
+    ) -> ProjectLookup {
+        let home = account_home(
+            &self.data_dir,
+            SubscriptionProvider::Antigravity,
+            account_id,
+        );
+        if let Some(p) =
+            crate::antigravity_project::stored_project(self.db.as_ref(), &home, account_id)
+        {
+            return ProjectLookup::Found(p);
+        }
+        if !antigravity_cloud_code_enabled(&self.config) {
+            return ProjectLookup::Disabled;
+        }
+        let endpoints = self.endpoints();
+        if endpoints.is_empty() {
+            return ProjectLookup::Failed("no Cloud Code endpoint configured".into());
+        }
+        let this = self.clone();
+        let (id, token) = (account_id.to_string(), token.to_string());
+        let task = tokio::spawn(async move {
+            let lock = crate::antigravity_project::discovery_lock(&home);
+            let _one_at_a_time = lock.lock().await;
+            // Another grant or poll may have found it meanwhile.
+            if let Some(p) =
+                crate::antigravity_project::stored_project(this.db.as_ref(), &home, &id)
+            {
+                return ProjectLookup::Found(p);
+            }
+            let lookup = match known {
+                Some(a) => {
+                    project_from_assist(
+                        &this.http,
+                        &this.config,
+                        &endpoints,
+                        &token,
+                        this.pacing,
+                        a,
+                    )
+                    .await
+                }
+                None => {
+                    discover_antigravity_project(
+                        &this.http,
+                        &this.config,
+                        &endpoints,
+                        &token,
+                        this.pacing,
+                    )
+                    .await
+                }
+            };
+            if let ProjectLookup::Found(p) = &lookup {
+                if let Err(e) =
+                    crate::antigravity_project::persist_project(this.db.as_ref(), &home, &id, p)
+                        .await
+                {
+                    tracing::warn!(account = %id, error = %e, "cannot persist the Antigravity Cloud Code project");
+                }
+            }
+            lookup
+        });
+        match tokio::time::timeout(self.deadline, task).await {
+            Ok(Ok(lookup)) => lookup,
+            Ok(Err(e)) => ProjectLookup::Failed(format!("project discovery task failed: {e}")),
+            Err(_) => ProjectLookup::Pending(format!(
+                "project discovery still running after {}s; it carries on in the background",
+                self.deadline.as_secs()
+            )),
+        }
+    }
 }
 
 /// A non-reversible in-memory fingerprint of an access token (the cooldown
@@ -1276,17 +1821,6 @@ fn token_fingerprint(token: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     token.hash(&mut h);
     h.finish()
-}
-
-/// The Cloud Code project recorded in the account's `acp_token.json`.
-fn token_file_project(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join(ANTIGRAVITY_TOKEN_FILE)).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    first(&v, &["project_id", "project", "quota_project_id"])
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
 }
 
 /// Create `dir` and every missing directory between `base` (left as is) and
@@ -1765,27 +2299,150 @@ impl QuotaPoller for AntigravityPoller {
             .antigravity_status_command
             .clone();
         if let Some(probe) = status {
-            return self.status_command(account, &probe).await;
+            // The status command is the only quota source, but the account
+            // still needs a project to be healthy.
+            let r = self.status_command(account, &probe).await?;
+            let stored = self.stored_project(account);
+            return Ok(self
+                .resolve_project(account, credential, stored, None, r)
+                .await);
         }
         let mut effective = match self.effective_credential(account, credential).await? {
             Ok(c) => c,
             Err(done) => return Ok(done),
         };
-        if !self.config.current().pollers.antigravity_quota_summary {
-            return self.acp_probe(account, &effective).await;
-        }
-        if self.summary_cooling_down(&account.id, effective.access_token.expose()) {
-            tracing::debug!(account = %account.id, "antigravity quota summary paused after it refused a renewed token; using the ACP probe");
+        let stored = self.stored_project(account);
+        let mut seen = None;
+        let r = if !antigravity_cloud_code_enabled(&self.config) {
+            self.acp_probe(account, &effective).await?
         } else {
-            match self.quota_summary(account, &mut effective).await {
-                Ok(r) => return Ok(self.fill_missing_gemini(account, &effective, r).await),
-                Err(why) => {
-                    tracing::warn!(account = %account.id, %why, "antigravity quota summary unavailable; falling back to the ACP probe");
+            let mut summary = None;
+            if self.summary_cooling_down(&account.id, effective.access_token.expose()) {
+                tracing::debug!(account = %account.id, "antigravity quota summary paused after it refused a renewed token; using the ACP probe");
+            } else {
+                match self
+                    .quota_summary(account, &mut effective, stored.as_deref(), &mut seen)
+                    .await
+                {
+                    Ok(r) => summary = Some(self.fill_missing_gemini(account, &effective, r).await),
+                    Err(why) => {
+                        tracing::warn!(account = %account.id, %why, "antigravity quota summary unavailable; falling back to the ACP probe");
+                    }
                 }
             }
+            match summary {
+                Some(r) => r,
+                None => {
+                    let r = self.acp_probe(account, &effective).await?;
+                    self.keep_summary_layout(account, r)
+                }
+            }
+        };
+        Ok(self
+            .resolve_project(account, &effective, stored, seen, r)
+            .await)
+    }
+}
+
+impl AntigravityPoller {
+    /// The account's stored Cloud Code project (token file, else account meta).
+    fn stored_project(&self, account: &AccountConfig) -> Option<String> {
+        let home = account_home(
+            &self.data_dir,
+            SubscriptionProvider::Antigravity,
+            &account.id,
+        );
+        crate::antigravity_project::stored_project(
+            self.renewal.as_ref().map(|r| &r.db),
+            &home,
+            &account.id,
+        )
+    }
+
+    /// Make sure the account has a Cloud Code project and record it on `r`.
+    /// The project the poll's `loadCodeAssist` named (`seen`) wins over the
+    /// stored one and is persisted when it differs. Without either, and only
+    /// while Cloud Code calls are allowed, it is discovered with the poll's
+    /// token through [`ProjectDiscovery`] (single-flight, persisted, waited
+    /// on for at most the poll's project deadline), reusing `seen` instead of
+    /// asking `loadCodeAssist` again. An account still without one is never
+    /// reported healthy: `needs_signin` when Google has none for it, else
+    /// `error` with a plain reason until a later poll resolves it. Accounts
+    /// already flagged (sign-in, validation) and pollers without Cloud Code
+    /// endpoints (tests) are left as they are.
+    async fn resolve_project(
+        &self,
+        account: &AccountConfig,
+        credential: &OAuthCredential,
+        stored: Option<String>,
+        seen: Option<CodeAssist>,
+        mut r: PollResult,
+    ) -> PollResult {
+        let named = match &seen {
+            Some(CodeAssist::Loaded {
+                project: Some(p), ..
+            }) => Some(p.clone()),
+            _ => None,
+        };
+        if r.needs_signin || r.validation_required {
+            r.project_id = named.or(stored);
+            return r;
         }
-        let r = self.acp_probe(account, &effective).await?;
-        Ok(self.keep_summary_layout(account, r))
+        let lookup = match (named, stored) {
+            (Some(p), _) | (None, Some(p)) => ProjectLookup::Found(p),
+            (None, None) if !antigravity_cloud_code_enabled(&self.config) => {
+                ProjectLookup::Disabled
+            }
+            (None, None) => {
+                if self.quota_endpoints().is_empty() {
+                    return r;
+                }
+                self.project_discovery()
+                    .ensure_with(&account.id, credential.access_token.expose(), seen)
+                    .await
+            }
+        };
+        match &lookup {
+            ProjectLookup::Found(p) => {
+                // Idempotent: writes only what differs (a project known only
+                // to the account meta reaches the token file here too).
+                let home = account_home(
+                    &self.data_dir,
+                    SubscriptionProvider::Antigravity,
+                    &account.id,
+                );
+                let db = self.renewal.as_ref().map(|r| &r.db);
+                if let Err(e) =
+                    crate::antigravity_project::persist_project(db, &home, &account.id, p).await
+                {
+                    tracing::warn!(account = %account.id, error = %e, "cannot persist the Antigravity Cloud Code project");
+                }
+                r.project_id = Some(p.clone());
+                return r;
+            }
+            ProjectLookup::Missing(_) => r.needs_signin = true,
+            ProjectLookup::ValidationRequired => r.validation_required = true,
+            _ => {}
+        }
+        tracing::warn!(account = %account.id, detail = %lookup.detail(), "antigravity account has no Cloud Code project");
+        r.problem = lookup.problem();
+        r
+    }
+
+    /// Project discovery with this poller's client, endpoints and pace.
+    fn project_discovery(&self) -> ProjectDiscovery {
+        let d = ProjectDiscovery::new(
+            self.http.clone(),
+            self.config.clone(),
+            self.renewal.as_ref().map(|r| r.db.clone()),
+            self.data_dir.clone(),
+            self.project_deadline,
+        )
+        .with_pacing(self.onboard_pacing);
+        match &self.quota_endpoints {
+            Some(e) => d.with_endpoints(e.clone()),
+            None => d,
+        }
     }
 }
 
@@ -2762,5 +3419,121 @@ mod tests {
         let parsed = chrono::DateTime::parse_from_rfc3339(expiry).unwrap();
         assert!((parsed.timestamp() - expires.timestamp()).abs() <= 1);
         assert!(!probe.path().join("conversations").exists());
+    }
+
+    fn loaded(v: Value) -> (Option<String>, Option<String>, OnboardPlan) {
+        match code_assist_of(&v) {
+            CodeAssist::Loaded {
+                project,
+                tier,
+                onboard,
+            } => (project, tier, onboard),
+            other => panic!("not loaded: {other:?}"),
+        }
+    }
+
+    fn managed(t: &str) -> OnboardPlan {
+        OnboardPlan::Managed(t.into())
+    }
+
+    fn ineligible(p: &OnboardPlan) -> bool {
+        matches!(p, OnboardPlan::Ineligible(_))
+    }
+
+    #[test]
+    fn code_assist_names_the_project_and_the_onboarding_plan() {
+        let (p, t, _) = loaded(json!({"cloudaicompanionProject": "p-1",
+            "currentTier": {"id": "free-tier"}}));
+        assert_eq!(p.as_deref(), Some("p-1"));
+        assert_eq!(t.as_deref(), Some("free-tier"));
+        let (p, _, _) = loaded(
+            json!({"cloudaicompanionProject": {"id": " p-2 ", "name": "x"},
+            "currentTier": {"id": "free-tier"}}),
+        );
+        assert_eq!(p.as_deref(), Some("p-2"));
+        // Never onboarded: the default allowed tier when Google manages it.
+        let (p, t, o) = loaded(json!({"allowedTiers": [
+            {"id": "standard-tier", "userDefinedCloudaicompanionProject": true},
+            {"id": "free-tier", "isDefault": true}]}));
+        assert_eq!((p, t), (None, None));
+        assert_eq!(o, managed("free-tier"));
+        // A default tier that wants the user's own project: free-tier instead.
+        let (_, _, o) = loaded(json!({"allowedTiers": [
+            {"id": "standard-tier", "isDefault": true, "userDefinedCloudaicompanionProject": true},
+            {"id": "free-tier"}]}));
+        assert_eq!(o, managed("free-tier"));
+    }
+
+    #[test]
+    fn accounts_onboarding_cannot_help_are_ineligible() {
+        // Already on a plan without a project: needs its own Cloud project.
+        let (p, _, o) = loaded(json!({"currentTier": {"id": "standard-tier"},
+            "allowedTiers": [{"id": "free-tier", "isDefault": true}]}));
+        assert_eq!(p, None);
+        assert!(ineligible(&o), "{o:?}");
+        // Only tiers that need a user-supplied project.
+        let (_, _, o) = loaded(json!({"allowedTiers": [
+            {"id": "standard-tier", "isDefault": true, "userDefinedCloudaicompanionProject": true},
+            {"id": "free-tier", "userDefinedCloudaicompanionProject": true}]}));
+        assert!(ineligible(&o), "{o:?}");
+        // Nothing offered (no "first allowed tier" guess), with Google's reason.
+        let (_, _, o) = loaded(json!({"allowedTiers": [{"id": "standard-tier"}],
+            "ineligibleTiers": [{"reasonMessage": "not available in your region"}]}));
+        match o {
+            OnboardPlan::Ineligible(why) => assert!(why.contains("not available in your region")),
+            other => panic!("{other:?}"),
+        }
+        let (_, _, o) = loaded(json!({"cloudaicompanionProject": ""}));
+        assert!(ineligible(&o), "{o:?}");
+    }
+
+    #[test]
+    fn onboarding_operations_are_read_until_done() {
+        assert_eq!(
+            onboarding_of(&json!({"done": true, "response": {
+                "cloudaicompanionProject": {"id": "p-9", "name": "p-9"}}})),
+            Onboarding::Project("p-9".into())
+        );
+        assert_eq!(
+            onboarding_of(&json!({"cloudaicompanionProject": "p-8"})),
+            Onboarding::Project("p-8".into())
+        );
+        assert_eq!(
+            onboarding_of(&json!({"done": true, "response": {}})),
+            Onboarding::Done
+        );
+        assert_eq!(
+            onboarding_of(&json!({"done": true, "error": {"code": 13, "message": "backend"}})),
+            Onboarding::Error("backend".into())
+        );
+        assert_eq!(
+            onboarding_of(&json!({"name": "operations/1", "done": false})),
+            Onboarding::Pending
+        );
+        assert_eq!(onboarding_of(&json!({})), Onboarding::Pending);
+    }
+
+    #[test]
+    fn project_problems_are_plain_english() {
+        for l in [
+            ProjectLookup::Missing("https://x: onboardUser refused: HTTP 400".into()),
+            ProjectLookup::ValidationRequired,
+            ProjectLookup::Unauthorized,
+            ProjectLookup::Pending("onboardUser still running".into()),
+            ProjectLookup::Failed("loadCodeAssist failed: https://x: HTTP 503".into()),
+            ProjectLookup::Disabled,
+        ] {
+            let p = l.problem().unwrap();
+            for jargon in [
+                "http",
+                "loadCodeAssist",
+                "onboardUser",
+                "Cloud Code",
+                "sign in",
+            ] {
+                assert!(!p.contains(jargon), "{p}");
+            }
+        }
+        assert_eq!(ProjectLookup::Found("p".into()).problem(), None);
     }
 }

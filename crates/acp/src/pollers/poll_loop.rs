@@ -27,6 +27,7 @@ use super::{
     AnthropicPoller, AntigravityPoller, META_ORG_REF, MusePoller, OpenAiPoller, PollError,
     PollResult, PollerRegistry, QuotaPoller,
 };
+use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID};
 
 /// Default per-account poll budget: one slow upstream cannot stall a pass.
 pub const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(25);
@@ -72,10 +73,34 @@ pub fn apply_poll_result(
     if let Some(org) = &r.org_ref {
         db.set_account_meta(&account.id, META_ORG_REF, org)?;
     }
+    if let Some(p) = r
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        if db.account_meta(&account.id, META_PROJECT_ID)?.as_deref() != Some(p) {
+            db.set_account_meta(&account.id, META_PROJECT_ID, p)?;
+        }
+        // The project is known now: a grant lock for its absence is over.
+        if !r.needs_signin {
+            let key = account_key(&account.id);
+            if pool
+                .locks()
+                .get(&key, now)
+                .is_some_and(|l| l.reason.starts_with(LOCK_REASON_NO_PROJECT))
+            {
+                pool.locks().clear(&key);
+            }
+        }
+    }
     let status = if r.needs_signin {
         "needs_signin"
     } else if r.validation_required {
         "validation_required"
+    } else if r.problem.is_some() {
+        // The poll answered, but something keeps the account from working.
+        "error"
     } else {
         "active"
     };
@@ -129,8 +154,9 @@ pub fn apply_poll_result(
     // A sign-in block caused by a rejected token renewal keeps saying why.
     let why = if r.needs_signin {
         db.account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)?
+            .or_else(|| r.problem.clone())
     } else {
-        None
+        r.problem.clone()
     };
     db.set_account_status(&account.id, status, why.as_deref())?;
     Ok(status.to_string())
@@ -475,6 +501,7 @@ impl PollerLoop {
                     health.buckets = r.buckets;
                     health.grants = r.grants.len();
                     health.plan_tier = r.plan_tier;
+                    health.error = r.problem;
                 }
                 Err(e) => {
                     health.status = "error".into();

@@ -17,8 +17,10 @@ pub use anthropic::{
 };
 pub use antigravity::{
     ANTIGRAVITY_PROBE_CONCURRENCY, ANTIGRAVITY_PROBE_TIMEOUT, ANTIGRAVITY_QUOTA_ENDPOINTS,
-    AntigravityPoller, merge_antigravity_buckets, merge_antigravity_buckets_at,
-    parse_antigravity_quota,
+    AntigravityPoller, GRANT_PROJECT_DEADLINE, OnboardPacing, POLL_PROJECT_DEADLINE,
+    ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
+    antigravity_cloud_code_endpoints, discover_antigravity_project, merge_antigravity_buckets,
+    merge_antigravity_buckets_at, parse_antigravity_quota,
 };
 pub use muse::{MusePoller, parse_muse_usage_json, parse_muse_usage_text};
 pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
@@ -113,6 +115,16 @@ pub struct PollResult {
     /// Non-secret provider organization / workspace id (cached in account meta).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_ref: Option<String>,
+    /// Antigravity: the account's Cloud Code project (non-secret, cached in
+    /// account meta as [`crate::antigravity_project::META_PROJECT_ID`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// A non-secret problem that keeps the account from being healthy even
+    /// though the poll answered (e.g. no Cloud Code project): the account's
+    /// status becomes `error` with this reason, or it is the reason given for
+    /// `needs_signin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// Account meta key holding the provider organization / workspace id.

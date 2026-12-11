@@ -1492,7 +1492,7 @@ fn antigravity_issuing_client(
 
 /// Per-account-home lock serializing Antigravity token renewals across the
 /// harness manager and the quota poller.
-fn antigravity_renew_lock(home: &Path) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn antigravity_renew_lock(home: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
         std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     LOCKS.lock().entry(home.to_path_buf()).or_default().clone()

@@ -8,7 +8,10 @@
 //!    code, or `code#state`; validates `state`; exchanges the code; seals the
 //!    resulting credential in the vault; adds the account to the live config
 //!    (with `http_oauth_enabled = false`, so the compliance invariant holds);
-//!    runs a first quota probe; and marks the account active.
+//!    runs a first quota probe; and marks the account active. For Antigravity
+//!    that probe also discovers and persists the account's Cloud Code project;
+//!    an account left without one is reported `needs_signin` or `error` with a
+//!    `probe_error`, never as healthy.
 //!
 //! [`SigninManager::start`] with an `account_id` re-signs an existing account:
 //! the new credential replaces that account's vault entry in place and its
@@ -35,9 +38,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use crate::credentials::META_HOME_WRITTEN;
 use crate::error::{AcpError, AcpResult};
-use crate::harness::{MUSE_CREDENTIAL_FILE, account_home, materialize_credential_with};
+use crate::harness::{MUSE_CREDENTIAL_FILE, account_home};
 use crate::pollers::{
     PollerRegistry, apply_poll_result, persist_plan_tiers, plan_tier_change, with_current_label,
 };
@@ -854,6 +856,7 @@ impl SigninManager {
                 match &flow.target_account_id {
                     Some(id) => {
                         let target = self.existing_account(flow.provider, id)?;
+                        self.forget_project_of_another_identity(&target, &cred)?;
                         self.write_home_credential(&target, &cred)?;
                         self.record_account(
                             flow.provider,
@@ -1018,6 +1021,38 @@ impl SigninManager {
         })
     }
 
+    /// A re-sign-in of an Antigravity account as a *different* Google identity
+    /// (its `account_ref` changed): the stored Cloud Code project belongs to
+    /// the old identity, so it is dropped before the new credential is
+    /// written (which would restore it) and the first probe finds the new
+    /// identity's own.
+    fn forget_project_of_another_identity(
+        &self,
+        account: &AccountConfig,
+        cred: &OAuthCredential,
+    ) -> AcpResult<()> {
+        if account.provider != SubscriptionProvider::Antigravity {
+            return Ok(());
+        }
+        let old = crate::credentials::load_vault_credential(
+            &self.db,
+            &self.vault,
+            account.provider,
+            &account.id,
+        )?
+        .and_then(|c| c.account_ref);
+        let changed = match (old.as_deref(), cred.account_ref.as_deref()) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        };
+        if changed {
+            tracing::info!(account = %account.id, "re-signed in as another Google identity; its Cloud Code project is looked up again");
+            self.db
+                .delete_account_meta(&account.id, crate::antigravity_project::META_PROJECT_ID)?;
+        }
+        Ok(())
+    }
+
     /// A re-signed account's harness home may hold the old credential; replace it
     /// so home/vault reconciliation can never resurrect the stale copy.
     fn write_home_credential(
@@ -1030,15 +1065,16 @@ impl SigninManager {
             return Ok(());
         }
         let settings = self.settings();
-        let path = materialize_credential_with(
+        // Also keeps an Antigravity account's stored Cloud Code project in
+        // the rewritten token file (a new grant starts the file over).
+        crate::credentials::write_home(
+            &self.db,
             account.provider,
+            &account.id,
             &home,
             cred,
             settings.endpoints(account.provider),
         )?;
-        let mtime: DateTime<Utc> = std::fs::metadata(&path)?.modified()?.into();
-        self.db
-            .set_account_meta(&account.id, META_HOME_WRITTEN, &mtime.to_rfc3339())?;
         Ok(())
     }
 
@@ -1121,6 +1157,8 @@ impl SigninManager {
                     // during the probe wins over the snapshot).
                     let live = with_current_label(&self.config, &account);
                     status = apply_poll_result(&self.pool, &self.db, &live, &r)?;
+                    // E.g. an Antigravity account without a Cloud Code project.
+                    probe_error = r.problem.clone();
                 }
                 Err(e) => {
                     status = "error".to_string();
