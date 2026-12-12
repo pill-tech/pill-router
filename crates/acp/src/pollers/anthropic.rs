@@ -35,6 +35,25 @@ use crate::util::{first, num, parse_time};
 /// product surface, not a model family).
 const NON_SCOPE_SUFFIXES: &[&str] = &["oauth_apps", "overage_included", "cowork"];
 
+/// Whether `scope` names a window that is not a model allowance, in any casing.
+fn is_non_scope(scope: &str) -> bool {
+    NON_SCOPE_SUFFIXES
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(scope))
+}
+
+/// Whether `r` already reports a scoped weekly bucket for `scope`, in any
+/// casing.
+fn has_scoped(r: &PollResult, scope: &str) -> bool {
+    r.buckets.iter().any(|b| {
+        b.key.kind == BucketKind::ScopedWeekly
+            && b.key
+                .scope
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(scope))
+    })
+}
+
 fn window(v: &Value, key: BucketKey) -> Option<QuotaBucket> {
     if !v.is_object() {
         return None;
@@ -210,7 +229,7 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
             let Some(scope) = k.strip_prefix("seven_day_") else {
                 continue;
             };
-            if NON_SCOPE_SUFFIXES.contains(&scope) {
+            if is_non_scope(scope) {
                 continue;
             }
             if let Some(b) = window(w, BucketKey::scoped(BucketKind::ScopedWeekly, scope)) {
@@ -223,12 +242,12 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
             if let Some(scope) = first(it, &["scope", "model", "family"])
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !is_non_scope(s))
             {
-                let key = BucketKey::scoped(BucketKind::ScopedWeekly, scope);
-                if r.buckets.iter().any(|b| b.key == key) {
+                if has_scoped(&r, scope) {
                     continue;
                 }
+                let key = BucketKey::scoped(BucketKind::ScopedWeekly, scope);
                 if let Some(b) = window(it, key) {
                     r.buckets.push(b);
                 }
@@ -316,10 +335,10 @@ fn add_scoped_limits(r: &mut PollResult, v: &Value) {
         let Some(scope) = l.get("scope").and_then(limit_scope) else {
             continue;
         };
-        let key = BucketKey::scoped(BucketKind::ScopedWeekly, scope);
-        if r.buckets.iter().any(|b| b.key == key) {
+        if is_non_scope(&scope) || has_scoped(r, &scope) {
             continue;
         }
+        let key = BucketKey::scoped(BucketKind::ScopedWeekly, scope);
         let Some(used) = num(first(l, &["percent", "utilization", "used_percent"])) else {
             continue;
         };
@@ -803,6 +822,28 @@ mod tests {
         let r = parse_anthropic_usage("cc", &v);
         let keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
         assert_eq!(keys, vec!["five_hour", "scoped_weekly:omelette"]);
+    }
+
+    #[test]
+    fn scoped_entries_dedupe_and_skip_non_scopes_in_any_casing() {
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "seven_day_fable": {"utilization": 25},
+            "scoped": [
+                {"scope": "Fable", "utilization": 90},
+                {"scope": "cowork", "utilization": 70},
+                {"scope": "Cowork", "utilization": 70}
+            ],
+            "limits": [
+                {"kind": "weekly_scoped", "percent": 80,
+                 "scope": {"model": {"display_name": "FABLE"}}},
+                {"kind": "weekly_scoped", "percent": 60, "scope": "Cowork"}
+            ]
+        });
+        let r = parse_anthropic_usage("cc", &v);
+        let keys: Vec<String> = r.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(keys, vec!["five_hour", "scoped_weekly:fable"]);
+        assert_eq!(r.buckets[1].used_pct, 25.0, "the first report is kept");
     }
 
     #[test]

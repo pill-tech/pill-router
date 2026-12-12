@@ -1438,3 +1438,33 @@ async fn codenamed_opus_weekly_rejection_pauses_only_opus() {
     assert!(body.contains("from b"), "{body}");
     assert_eq!(up.hits()[before..], [("b".to_string(), OPUS.to_string())]);
 }
+
+#[tokio::test]
+async fn cowork_rejection_locks_the_account_and_spares_scoped_buckets() {
+    for claim in ["seven_day_cowork", "7d_cowork"] {
+        let up = Upstream::default();
+        let h = harness(&up.spawn().await, None);
+        seed_scope(&h, "fable");
+        up.push(
+            TOKEN_A,
+            unified_rejection(claim, Utc::now() + Duration::days(3)),
+        );
+        let (st, body) = ask(&h, FABLE, "s-fable").await;
+        assert_eq!(st, 200, "{claim}");
+        assert!(body.contains("from b"), "{claim}: {body}");
+        assert_eq!(up.hits()[0], ("a".to_string(), FABLE.to_string()));
+        assert_eq!(
+            h.router
+                .locks()
+                .get("acct:a", h.router.now())
+                .map(|l| l.kind),
+            Some(LockKind::Hard),
+            "{claim}: a product-surface cap is account-wide"
+        );
+        assert_eq!(
+            scoped_buckets(&h, "a"),
+            vec![("fable".to_string(), 50.0)],
+            "{claim}: no model's scoped bucket is exhausted"
+        );
+    }
+}

@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::pricing::rollup_value_usd;
 use pill_router_core::provider::{ModelFamily, SubscriptionProvider, antigravity_family};
-use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
+use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket, scoped_weekly_matches_model};
 use pill_router_core::usage::UsageRollup;
 
 use crate::calibration::{
@@ -199,10 +199,12 @@ impl<'a> StreamClassifier<'a> {
         if provider == SubscriptionProvider::Antigravity {
             return Some(antigravity_family(model));
         }
-        let m = model.to_ascii_lowercase();
-        self.scoped
-            .get(&provider)
-            .and_then(|scopes| scopes.iter().find(|s| m.contains(s.as_str())).cloned())
+        self.scoped.get(&provider).and_then(|scopes| {
+            scopes
+                .iter()
+                .find(|s| scoped_weekly_matches_model(s, model))
+                .cloned()
+        })
     }
 }
 
@@ -666,6 +668,41 @@ mod tests {
             c.classify("gpt-6", "api:x").unwrap().provider == SubscriptionProvider::Antigravity
         );
     }
+    #[test]
+    fn scope_for_matches_codename_display_name_and_whole_tokens() {
+        use pill_router_core::quota::{BucketKey, QuotaBucket};
+        let cc = SubscriptionProvider::ClaudeCode;
+        let accounts = vec![acct("cc", cc)];
+        let accounts = accounts.as_slice();
+        let classifier = move |scope: &str| {
+            let mut q = AccountQuota::new("cc", cc, now());
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(BucketKind::ScopedWeekly, scope),
+                0.0,
+                None,
+            ));
+            StreamClassifier::new(accounts, &[q])
+        };
+        let c = classifier("omelette");
+        assert_eq!(
+            c.scope_for(cc, "claude-opus-5-5").as_deref(),
+            Some("omelette")
+        );
+        assert_eq!(c.scope_for(cc, "claude-sonnet-5-5"), None);
+        let c = classifier("claude_fable_5.2");
+        assert_eq!(
+            c.scope_for(cc, "claude-fable-5-2").as_deref(),
+            Some("claude_fable_5.2")
+        );
+        assert_eq!(c.scope_for(cc, "claude-fable-5-1"), None);
+        let c = classifier("fable");
+        assert_eq!(c.scope_for(cc, "unaffable"), None);
+        assert_eq!(
+            c.scope_for(cc, "claude-fable-5-2").as_deref(),
+            Some("fable")
+        );
+    }
+
     #[test]
     fn unvalued_token_rows_count_as_demand() {
         let accounts = vec![acct("a", SubscriptionProvider::ClaudeCode)];

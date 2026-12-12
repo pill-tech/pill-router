@@ -433,6 +433,15 @@ fn scope_tokens(s: &str) -> Vec<String> {
     out
 }
 
+/// `model` without the trailing `[...]`, `@...` or `:...` modifier of its last
+/// `/`-delimited segment.
+fn model_base(model: &str) -> &str {
+    let tail_start = model.rfind('/').map_or(0, |i| i + 1);
+    let tail = &model[tail_start..];
+    let cut = tail.find(['[', '@', ':']).unwrap_or(tail.len());
+    &model[..tail_start + cut]
+}
+
 /// Whether `t` is an 8-digit `YYYYMMDD` date stamp.
 fn is_date_token(t: &str) -> bool {
     if t.len() != 8 || !t.bytes().all(|b| b.is_ascii_digit()) {
@@ -452,6 +461,12 @@ fn is_date_token(t: &str) -> bool {
 /// `claude-fable-5-2`, while `claude_5.5_opus` does not match
 /// `claude-opus-5-1` and `fable` does not match `unaffable`. An empty scope,
 /// or one naming only a vendor (`claude`), matches no model.
+///
+/// Trailing modifiers on the model's last `/` segment (`[1m]`, `@20261201`,
+/// `:thinking`) are dropped first, so their digits never stand in for a
+/// version the model does not have (`claude_opus_5.1` does not match
+/// `claude-opus-5-5[1m]`). Earlier segments, such as a provider prefix or an
+/// ARN, are kept whole.
 pub fn scoped_weekly_matches_model(scope: &str, model: &str) -> bool {
     let mut want: Vec<String> = scope_tokens(scope)
         .into_iter()
@@ -463,7 +478,7 @@ pub fn scoped_weekly_matches_model(scope: &str, model: &str) -> bool {
     if want.iter().all(|t| VENDOR_TOKENS.contains(&t.as_str())) {
         return false;
     }
-    let mut have = scope_tokens(model);
+    let mut have = scope_tokens(model_base(model));
     want.iter().all(|t| match have.iter().position(|h| h == t) {
         Some(i) => {
             have.swap_remove(i);
@@ -816,6 +831,13 @@ mod tests {
             ("claude_5.5_opus", "claude-opus-5-1", false),
             ("claude_opus_5.5", "claude-opus-5-1", false),
             ("opus4", "claude-opus-4", true),
+            // Model modifiers on the last segment never count.
+            ("claude_opus_5.1", "claude-opus-5-5[1m]", false),
+            ("claude_opus_5.5", "claude-opus-5-5[1m]", true),
+            ("claude_opus_5.5", "anthropic/claude-opus-5-5[1m]", true),
+            ("claude_opus_5.5", "claude-opus-5-5:thinking", true),
+            ("claude_opus_5.5", "claude-opus-5-5@20261201", true),
+            ("claude_opus_5.1", "claude-opus-5-5:v1", false),
             // Dated scopes.
             ("claude-fable-5-2-20261201", fable, true),
             ("claude-fable-5-2-20261201", "claude-fable-5-1", false),

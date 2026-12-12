@@ -346,6 +346,8 @@ const ACCOUNT_WIDE_CLAIMS: &[&str] = &[
     "7d",
     "seven_day_oauth_apps",
     "7d_oauth_apps",
+    "seven_day_cowork",
+    "7d_cowork",
 ];
 /// Claims that name a scoped weekly allowance without naming its model.
 const SCOPED_MARKER_CLAIMS: &[&str] = &[
@@ -397,9 +399,9 @@ fn claim_is_scoped_marker(claim: &str) -> bool {
 /// headers, or a harness quota error). Returns the scope only when:
 ///
 /// - `rl` (when given) is not a rejection naming an account-wide window
-///   (`five_hour`, `seven_day`, `oauth_apps`) and reports neither window at
-///   100% (an allowed snapshot's claim only names the binding window, so it
-///   is ignored);
+///   (`five_hour`, `seven_day`, `oauth_apps`, `cowork`) and reports neither
+///   window at 100% (an allowed snapshot's claim only names the binding
+///   window, so it is ignored);
 /// - the account's general buckets (`five_hour`, `seven_day`) are each below
 ///   `general_full_pct` as of now;
 /// - `model` draws on one of the account's scoped weekly buckets, or no
