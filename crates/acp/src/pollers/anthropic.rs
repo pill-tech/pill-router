@@ -21,7 +21,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{BankedGrant, GrantClears, GrantScope};
-use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::quota::{
+    BucketKey, BucketKind, QuotaBucket, is_non_model_scope_suffix, scoped_weekly_matches_text,
+};
 use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
 
@@ -30,17 +32,6 @@ use super::{
     read_json, scoped_grant_id,
 };
 use crate::util::{first, num, parse_time};
-
-/// Windows under `seven_day_*` that are not model allowances (`cowork` caps a
-/// product surface, not a model family).
-const NON_SCOPE_SUFFIXES: &[&str] = &["oauth_apps", "overage_included", "cowork"];
-
-/// Whether `scope` names a window that is not a model allowance, in any casing.
-fn is_non_scope(scope: &str) -> bool {
-    NON_SCOPE_SUFFIXES
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(scope))
-}
 
 /// Whether `r` already reports a scoped weekly bucket for `scope`, in any
 /// casing.
@@ -229,7 +220,7 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
             let Some(scope) = k.strip_prefix("seven_day_") else {
                 continue;
             };
-            if is_non_scope(scope) {
+            if is_non_model_scope_suffix(scope) {
                 continue;
             }
             if let Some(b) = window(w, BucketKey::scoped(BucketKind::ScopedWeekly, scope)) {
@@ -242,7 +233,7 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
             if let Some(scope) = first(it, &["scope", "model", "family"])
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && !is_non_scope(s))
+                .filter(|s| !s.is_empty() && !is_non_model_scope_suffix(s))
             {
                 if has_scoped(&r, scope) {
                     continue;
@@ -335,7 +326,7 @@ fn add_scoped_limits(r: &mut PollResult, v: &Value) {
         let Some(scope) = l.get("scope").and_then(limit_scope) else {
             continue;
         };
-        if is_non_scope(&scope) || has_scoped(r, &scope) {
+        if is_non_model_scope_suffix(&scope) || has_scoped(r, &scope) {
             continue;
         }
         let key = BucketKey::scoped(BucketKind::ScopedWeekly, scope);
@@ -357,7 +348,10 @@ fn add_scoped_limits(r: &mut PollResult, v: &Value) {
 /// not the base weekly one (e.g. a model-launch reset clearing `five_hour` and
 /// `seven_day_overage_included`) belongs to one model: the scoped weekly
 /// bucket its id or label names, else the only scoped weekly bucket reported.
-/// Left as all-models when that is ambiguous. Only the provider's own grant
+/// Left as all-models when that is ambiguous. Names match by whole token, in
+/// any casing, with codenames read as their family (see
+/// `scoped_weekly_matches_text`): `An Opus reset` names `omelette`, and
+/// `Fable 5.2 reset` names `claude_fable_5.2`. Only the provider's own grant
 /// id and the label are matched: the `<account_id>:` prefix of `grant.id`
 /// must never pick a scope (an account named `fable-max` is not a hint).
 fn infer_grant_scope(account_id: &str, grant: &mut BankedGrant, scopes: &[String]) {
@@ -368,10 +362,10 @@ fn infer_grant_scope(account_id: &str, grant: &mut BankedGrant, scopes: &[String
         return;
     }
     let raw = raw_grant_id(account_id, &grant.id);
-    let hay = format!("{raw} {}", grant.label).to_ascii_lowercase();
+    let hay = format!("{raw} {}", grant.label);
     let named: Vec<&String> = scopes
         .iter()
-        .filter(|s| hay.contains(&s.replace('_', " ")) || hay.contains(s.as_str()))
+        .filter(|s| scoped_weekly_matches_text(s, &hay))
         .collect();
     let pick = match (named.as_slice(), scopes) {
         ([one], _) => Some(*one),
@@ -800,6 +794,110 @@ mod tests {
         named["cedar_ember"]["grants"][0]["id"] = json!("launch-2610-fable");
         let r = parse_anthropic_usage("opus-team", &named);
         assert_eq!(r.grants[0].scope, GrantScope::Scoped("fable".into()));
+    }
+
+    /// A usage payload with an Opus lane under its codename and a second
+    /// scoped lane (`second`), plus one scope-less grant clearing a scoped
+    /// weekly window.
+    fn two_lane_grant(second: Value, id: &str, label: &str) -> Value {
+        let mut v = json!({
+            "five_hour": {"utilization": 1},
+            "seven_day_omelette": {"utilization": 20},
+            "cedar_ember": {"grants": [{
+                "id": id,
+                "label": label,
+                "clears": ["five_hour", "seven_day_overage_included"]
+            }]}
+        });
+        let obj = v.as_object_mut().unwrap();
+        for (k, w) in second.as_object().unwrap() {
+            obj.insert(k.clone(), w.clone());
+        }
+        v
+    }
+
+    fn inferred_scope(account: &str, v: &Value) -> GrantScope {
+        let r = parse_anthropic_usage(account, v);
+        assert_eq!(r.grants.len(), 1);
+        r.grants[0].scope.clone()
+    }
+
+    #[test]
+    fn grant_scope_reads_codenames_case_and_display_names() {
+        let fable = json!({"scoped": [{"scope": "Fable", "utilization": 10}]});
+        let fable_5_2 = json!({"limits": [{"kind": "weekly_scoped", "percent": 3,
+            "scope": {"model": {"display_name": "Claude Fable 5.2"}}}]});
+        let omelette = GrantScope::Scoped("omelette".into());
+        for (second, id, label, want) in [
+            (&fable, "r-1", "An Opus reset", omelette.clone()),
+            (&fable, "r-1", "Reset: Opus weekly", omelette.clone()),
+            (
+                &fable,
+                "omelette-launch",
+                "One limit reset",
+                omelette.clone(),
+            ),
+            (&fable_5_2, "r-1", "An Opus reset", omelette.clone()),
+            (
+                &fable_5_2,
+                "r-1",
+                "Fable 5.2 reset",
+                GrantScope::Scoped("claude_fable_5.2".into()),
+            ),
+            (
+                &fable_5_2,
+                "launch-fable-5-2",
+                "One limit reset",
+                GrantScope::Scoped("claude_fable_5.2".into()),
+            ),
+            (&fable_5_2, "r-1", "Fable 5.1 reset", GrantScope::AllModels),
+            (
+                &fable,
+                "r-1",
+                "a fable reset",
+                GrantScope::Scoped("Fable".into()),
+            ),
+            // Substrings are not names.
+            (&fable, "r-1", "An octopus reset", GrantScope::AllModels),
+            (
+                &fable,
+                "unaffable",
+                "One limit reset",
+                GrantScope::AllModels,
+            ),
+            // Naming both lanes is ambiguous.
+            (&fable, "r-1", "Opus and Fable reset", GrantScope::AllModels),
+        ] {
+            let v = two_lane_grant(second.clone(), id, label);
+            assert_eq!(inferred_scope("cc", &v), want, "{id:?} / {label:?}");
+        }
+    }
+
+    #[test]
+    fn model_named_account_never_picks_a_codename_scope() {
+        let fable = json!({"scoped": [{"scope": "Fable", "utilization": 10}]});
+        for account in ["opus-max", "omelette-max", "fable-max"] {
+            let v = two_lane_grant(fable.clone(), "full-reset-2611", "One limit reset");
+            assert_eq!(
+                inferred_scope(account, &v),
+                GrantScope::AllModels,
+                "{account}"
+            );
+        }
+        // With one scoped lane, an unnamed grant still falls to it.
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "seven_day_omelette": {"utilization": 20},
+            "cedar_ember": {"grants": [{
+                "id": "full-reset-2611",
+                "label": "One limit reset",
+                "clears": ["five_hour", "seven_day_overage_included"]
+            }]}
+        });
+        assert_eq!(
+            inferred_scope("fable-max", &v),
+            GrantScope::Scoped("omelette".into())
+        );
     }
 
     #[test]

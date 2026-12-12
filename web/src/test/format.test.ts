@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest"
-import { bucketLabel, compareBuckets, httpOauthAllowed, skipReason, until, usd } from "../lib/format"
+import { bucketLabel, compareBuckets, httpOauthAllowed, scopeName, skipReason, until, usd } from "../lib/format"
 
 describe("format", () => {
   test("bucket labels read in plain words", () => {
@@ -12,6 +12,20 @@ describe("format", () => {
     expect(bucketLabel("family_seven_day:claude_gpt")).toBe("Claude + GPT weekly")
     expect(bucketLabel("family_five_hour:claude_gpt")).toBe("Claude + GPT 5h")
     expect(bucketLabel("family_seven_day:imagen_pro")).toBe("Imagen pro weekly")
+    expect(bucketLabel("scoped_weekly:omelette")).toBe("Opus weekly")
+    expect(bucketLabel("scoped_weekly:Omelette")).toBe("Opus weekly")
+    expect(bucketLabel("scoped_weekly:Fable")).toBe("Fable weekly")
+  })
+
+  test("scope names read as model families, in any casing", () => {
+    expect(scopeName("omelette")).toBe("Opus")
+    expect(scopeName("Omelette")).toBe("Opus")
+    expect(scopeName("Fable")).toBe("Fable")
+    expect(scopeName("fable")).toBe("Fable")
+    expect(scopeName("Claude_GPT")).toBe("Claude + GPT")
+    expect(scopeName("omelette_4.6")).toBe("Opus 4.6")
+    expect(scopeName("imagen_pro")).toBe("Imagen pro")
+    expect(scopeName("constructor")).toBe("Constructor")
   })
 
   test("bucket order keeps each family's 5h and weekly windows together", () => {
@@ -87,6 +101,7 @@ describe("format", () => {
     expect(skipReason("EXHAUSTED")).toBe("Out of quota")
     expect(skipReason("EXHAUSTED:five_hour")).toBe("Out of quota (5 hour)")
     expect(skipReason("EXHAUSTED:scoped_weekly:fable")).toBe("Out of quota (Fable weekly)")
+    expect(skipReason("EXHAUSTED:scoped_weekly:omelette")).toBe("Out of quota (Opus weekly)")
     expect(skipReason("INELIGIBLE")).toBe("Not eligible")
     expect(skipReason("INELIGIBLE:seven_day")).toBe("Not eligible (Weekly)")
     expect(skipReason("UNKNOWN")).toBe("Not configured")

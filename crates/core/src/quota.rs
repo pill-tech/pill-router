@@ -393,6 +393,18 @@ const SCOPED_WEEKLY_CODENAMES: &[(&str, &str)] = &[("omelette", "opus")];
 /// Vendor words that name no model family on their own.
 const VENDOR_TOKENS: &[&str] = &["claude", "anthropic"];
 
+/// `seven_day_*` suffixes that name a window other than a model allowance
+/// (`cowork` caps a product surface, not a model family). Shared by the
+/// Anthropic usage poller and the proxy's rejection-claim parser.
+pub const NON_MODEL_SCOPE_SUFFIXES: &[&str] = &["oauth_apps", "overage_included", "cowork"];
+
+/// Whether `scope` is one of [`NON_MODEL_SCOPE_SUFFIXES`], in any casing.
+pub fn is_non_model_scope_suffix(scope: &str) -> bool {
+    NON_MODEL_SCOPE_SUFFIXES
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(scope))
+}
+
 /// The model family a codenamed scope caps (`omelette` -> `opus`), matched
 /// case-insensitively against each of the scope's tokens.
 pub fn scoped_weekly_codename_family(scope: &str) -> Option<&'static str> {
@@ -433,13 +445,40 @@ fn scope_tokens(s: &str) -> Vec<String> {
     out
 }
 
-/// `model` without the trailing `[...]`, `@...` or `:...` modifier of its last
-/// `/`-delimited segment.
+/// The model id inside `model`: its last non-empty `/`-delimited segment
+/// (dropping provider prefixes, ARNs and Vertex AI paths with their region
+/// and account digits), cut at the first `[`, `@` or `:` modifier (`[1m]`,
+/// `@20261201`, `:thinking`, `:0`), without a trailing Bedrock/Vertex
+/// revision (`-v1`, `_v2`) when a model name precedes it. A revision right
+/// after a vendor word is the model's own version and is kept
+/// (`anthropic.claude-v2:1` gives `anthropic.claude-v2`).
 fn model_base(model: &str) -> &str {
-    let tail_start = model.rfind('/').map_or(0, |i| i + 1);
-    let tail = &model[tail_start..];
-    let cut = tail.find(['[', '@', ':']).unwrap_or(tail.len());
-    &model[..tail_start + cut]
+    let seg = model.split('/').rev().find(|s| !s.is_empty()).unwrap_or("");
+    let seg = &seg[..seg.find(['[', '@', ':']).unwrap_or(seg.len())];
+    strip_revision(seg)
+}
+
+/// `seg` without a trailing `-v<N>` / `_v<N>` revision, unless only vendor
+/// words come before it.
+fn strip_revision(seg: &str) -> &str {
+    let b = seg.as_bytes();
+    let digits_start = b
+        .iter()
+        .rposition(|c| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    if digits_start == b.len() || digits_start < 2 {
+        return seg;
+    }
+    let (sep, v) = (b[digits_start - 2], b[digits_start - 1]);
+    if !matches!(sep, b'-' | b'_') || !matches!(v, b'v' | b'V') {
+        return seg;
+    }
+    // Both bytes are ASCII, so this is a char boundary.
+    let prefix = &seg[..digits_start - 2];
+    let named = scope_tokens(prefix)
+        .iter()
+        .any(|t| !VENDOR_TOKENS.contains(&t.as_str()));
+    if named { prefix } else { seg }
 }
 
 /// Whether `t` is an 8-digit `YYYYMMDD` date stamp.
@@ -449,6 +488,40 @@ fn is_date_token(t: &str) -> bool {
     }
     let n = |r: std::ops::Range<usize>| t[r].parse::<u32>().unwrap_or(0);
     (1900..=2999).contains(&n(0..4)) && (1..=12).contains(&n(4..6)) && (1..=31).contains(&n(6..8))
+}
+
+/// Tokens of `s` (see `scope_tokens`) with each codename read as its family
+/// (`omelette` -> `opus`).
+fn family_tokens(s: &str) -> Vec<String> {
+    scope_tokens(s)
+        .into_iter()
+        .map(|t| codename_family(&t).map_or(t, str::to_string))
+        .collect()
+}
+
+/// The tokens a scope needs to find (see `family_tokens`), without its date
+/// stamps (`YYYYMMDD`) unless it is only a date. `None` for an empty scope or
+/// one naming only a vendor (`claude`), which match nothing.
+fn wanted_tokens(scope: &str) -> Option<Vec<String>> {
+    let mut want = family_tokens(scope);
+    if want.iter().any(|t| !is_date_token(t)) {
+        want.retain(|t| !is_date_token(t));
+    }
+    if want.iter().all(|t| VENDOR_TOKENS.contains(&t.as_str())) {
+        return None;
+    }
+    Some(want)
+}
+
+/// Whether every token of `want` appears in `have` at least as often.
+fn contains_all(mut have: Vec<String>, want: &[String]) -> bool {
+    want.iter().all(|t| match have.iter().position(|h| h == t) {
+        Some(i) => {
+            have.swap_remove(i);
+            true
+        }
+        None => false,
+    })
 }
 
 /// Whether a scoped weekly bucket's `scope` covers `model`.
@@ -462,30 +535,39 @@ fn is_date_token(t: &str) -> bool {
 /// `claude-opus-5-1` and `fable` does not match `unaffable`. An empty scope,
 /// or one naming only a vendor (`claude`), matches no model.
 ///
-/// Trailing modifiers on the model's last `/` segment (`[1m]`, `@20261201`,
-/// `:thinking`) are dropped first, so their digits never stand in for a
-/// version the model does not have (`claude_opus_5.1` does not match
-/// `claude-opus-5-5[1m]`). Earlier segments, such as a provider prefix or an
-/// ARN, are kept whole.
+/// Both sides are first reduced to their model id (see `model_base`): only
+/// the last `/` segment counts, without its `[1m]`, `@20261201`, `:thinking`
+/// or `:0` modifier and without a Bedrock/Vertex `-v1` revision, so region,
+/// account, modifier and revision digits never stand in for a version the
+/// model does not have (`claude_opus_5.1` does not match
+/// `claude-opus-5-5[1m]`, `claude_opus_4.1` does not match
+/// `anthropic.claude-opus-4-20250514-v1:0`). A scope written as a model id
+/// (`claude-opus-4-6[1m]`) matches that model, and a modifier-only scope
+/// (`[1m]`) matches nothing.
 pub fn scoped_weekly_matches_model(scope: &str, model: &str) -> bool {
-    let mut want: Vec<String> = scope_tokens(scope)
-        .into_iter()
-        .map(|t| codename_family(&t).map_or(t, str::to_string))
-        .collect();
-    if want.iter().any(|t| !is_date_token(t)) {
-        want.retain(|t| !is_date_token(t));
-    }
-    if want.iter().all(|t| VENDOR_TOKENS.contains(&t.as_str())) {
+    let Some(want) = wanted_tokens(model_base(scope)) else {
         return false;
-    }
-    let mut have = scope_tokens(model_base(model));
-    want.iter().all(|t| match have.iter().position(|h| h == t) {
-        Some(i) => {
-            have.swap_remove(i);
-            true
-        }
-        None => false,
-    })
+    };
+    contains_all(scope_tokens(model_base(model)), &want)
+}
+
+/// Whether free text (a banked grant's id or label) names the scoped weekly
+/// bucket `scope`.
+///
+/// Tokens are compared as in [`scoped_weekly_matches_model`], with three
+/// differences: codenames are read as their family on both sides (scope
+/// `omelette` matches `An Opus reset`, and scope `opus` matches
+/// `omelette-reset`), vendor words are not required (`claude_fable_5.2`
+/// matches `Fable 5.2 reset`), and the text is tokenized whole, since `:`,
+/// `@`, `[` and `/` there are punctuation, not model modifiers
+/// (`Reset: Opus weekly`). Whole tokens only: `fable` does not match
+/// `unaffable`, nor `omelette` match `An octopus reset`.
+pub fn scoped_weekly_matches_text(scope: &str, text: &str) -> bool {
+    let Some(mut want) = wanted_tokens(scope) else {
+        return false;
+    };
+    want.retain(|t| !VENDOR_TOKENS.contains(&t.as_str()));
+    contains_all(family_tokens(text), &want)
 }
 
 /// Thread-safe in-memory view of every account's quota.
@@ -859,6 +941,52 @@ mod tests {
             ("claude anthropic", "anthropic/claude-fable-5-2", false),
             ("fable", "", false),
             ("fable", "---", false),
+            // Bedrock/Vertex revisions, ARNs and paths add no version digits.
+            (
+                "claude_opus_4.1",
+                "anthropic.claude-opus-4-20250514-v1:0",
+                false,
+            ),
+            (
+                "claude_opus_4",
+                "anthropic.claude-opus-4-20250514-v1:0",
+                true,
+            ),
+            ("omelette", "anthropic.claude-opus-4-20250514-v1:0", true),
+            ("claude_opus_4.1", BEDROCK_OPUS_4, false),
+            ("claude_opus_4", BEDROCK_OPUS_4, true),
+            ("claude_opus_4.5", BEDROCK_OPUS_4_5, true),
+            ("claude_opus_4.1", BEDROCK_OPUS_4_5, false),
+            ("claude_opus_4.1", VERTEX_OPUS_4, false),
+            ("claude_opus_4.5", VERTEX_OPUS_4, false),
+            ("claude_opus_4", VERTEX_OPUS_4, true),
+            ("claude_sonnet_3.2", "claude-3-5-sonnet-v2@20241022", false),
+            ("claude_sonnet_3.5", "claude-3-5-sonnet-v2@20241022", true),
+            ("claude_opus_4.1", "claude-opus-4-6-v1", false),
+            ("claude_opus_4.6", "claude-opus-4-6-v1", true),
+            ("claude_opus_4.6", "claude-opus-4-6_V1", true),
+            // A version right after the vendor word is the model's own.
+            ("claude_2", "anthropic.claude-v2:1", true),
+            ("claude_2", "claude-v2", true),
+            // Scopes written as model ids match like the model.
+            ("claude-opus-4-6[1m]", "claude-opus-4-6[1m]", true),
+            ("claude-opus-4-6[1m]", "claude-opus-4-6", true),
+            (
+                "anthropic/claude-opus-4-6:thinking",
+                "claude-opus-4-6",
+                true,
+            ),
+            (
+                "anthropic.claude-opus-4-20250514-v1:0",
+                "anthropic.claude-opus-4-20250514-v1:0",
+                true,
+            ),
+            ("claude-opus-4-6[1m]", "claude-opus-4-5", false),
+            ("[1m]", "claude-opus-5-1", false),
+            ("claude_opus_5.5", "anthropic/claude-opus-5-5/", true),
+            ("claude_opus_5.5", "//", false),
+            ("claude_opus_5.5", "claude-opus-5-5-v", true),
+            ("opus", "claude-ópus-5-v1", false),
         ] {
             assert_eq!(
                 scoped_weekly_matches_model(scope, model),
@@ -868,6 +996,102 @@ mod tests {
         }
         assert_eq!(scoped_weekly_codename_family("Omelette"), Some("opus"));
         assert_eq!(scoped_weekly_codename_family("fable"), None);
+    }
+
+    const BEDROCK_OPUS_4: &str = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-4-20250514-v1:0";
+    const BEDROCK_OPUS_4_5: &str = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-4-5-20251101-v1:0";
+    const VERTEX_OPUS_4: &str =
+        "projects/proj-1/locations/us-east5/publishers/anthropic/models/claude-opus-4@20250514";
+
+    #[test]
+    fn model_base_keeps_only_the_model_id() {
+        for (model, want) in [
+            ("claude-opus-5-5", "claude-opus-5-5"),
+            ("anthropic/claude-opus-5-5[1m]", "claude-opus-5-5"),
+            ("anthropic/claude-opus-5-5/", "claude-opus-5-5"),
+            (
+                "anthropic.claude-opus-4-20250514-v1:0",
+                "anthropic.claude-opus-4-20250514",
+            ),
+            (BEDROCK_OPUS_4, "us.anthropic.claude-opus-4-20250514"),
+            (VERTEX_OPUS_4, "claude-opus-4"),
+            ("claude-3-5-sonnet-v2@20241022", "claude-3-5-sonnet"),
+            ("anthropic.claude-v2:1", "anthropic.claude-v2"),
+            ("claude_v2", "claude_v2"),
+            ("v2", "v2"),
+            ("-v2", "-v2"),
+            ("claude-opus-v", "claude-opus-v"),
+            ("[1m]", ""),
+            ("", ""),
+            ("/", ""),
+            ("ópus-v1", "ópus"),
+            ("ánthropic.claude-v1", "ánthropic.claude"),
+            ("anthropic.claude-v1", "anthropic.claude-v1"),
+            ("ópus-4-v1", "ópus-4"),
+        ] {
+            assert_eq!(model_base(model), want, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn scoped_weekly_text_matching() {
+        for (scope, text, want) in [
+            // Codenames, read as their family on both sides.
+            ("omelette", "An Opus reset", true),
+            ("omelette", "omelette-reset", true),
+            ("opus", "omelette-reset", true),
+            ("Omelette", "OPUS weekly reset", true),
+            ("omelette", "An octopus reset", false),
+            ("omelette", "A Fable reset", false),
+            // Mixed case.
+            ("Fable", "a fable reset", true),
+            ("fable", "A FABLE reset", true),
+            // Display names, with or without the vendor word.
+            ("claude_fable_5.2", "Fable 5.2 reset", true),
+            ("claude_fable_5.2", "launch-fable-5-2", true),
+            ("claude_fable_5.2", "Claude Fable 5.2 reset", true),
+            ("claude_fable_5.2", "Fable 5.1 reset", false),
+            ("claude_fable_5.2", "Fable reset", false),
+            ("claude-fable-5-2-20261201", "Fable 5.2 reset", true),
+            // Punctuation in free text is not a model modifier.
+            ("omelette", "Reset: Opus weekly", true),
+            ("opus", "launch:opus", true),
+            ("fable", "[Fable] reset", true),
+            ("fable", "reset@fable", true),
+            ("fable", "promo/fable", true),
+            // Whole tokens only.
+            ("fable", "unaffable", false),
+            ("fable", "fables reset", false),
+            // Degenerate scopes.
+            ("", "Fable reset", false),
+            ("   ", "Fable reset", false),
+            ("claude", "Claude reset", false),
+            ("claude anthropic", "Claude anthropic reset", false),
+            ("fable", "", false),
+        ] {
+            assert_eq!(
+                scoped_weekly_matches_text(scope, text),
+                want,
+                "{scope:?} vs {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_model_scope_suffixes() {
+        for s in [
+            "oauth_apps",
+            "overage_included",
+            "cowork",
+            "OAuth_Apps",
+            "Overage_Included",
+            "CoWork",
+        ] {
+            assert!(is_non_model_scope_suffix(s), "{s:?}");
+        }
+        for s in ["scoped", "opus", "omelette", "fable", "", "cowork_extra"] {
+            assert!(!is_non_model_scope_suffix(s), "{s:?}");
+        }
     }
 
     #[test]

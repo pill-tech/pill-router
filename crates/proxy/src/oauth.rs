@@ -6,7 +6,8 @@ use http::HeaderMap;
 use parking_lot::Mutex;
 use pill_router_core::config::PollerConfig;
 use pill_router_core::quota::{
-    AccountQuota, BucketKey, BucketKind, QuotaBucket, scoped_weekly_codename_family,
+    AccountQuota, BucketKey, BucketKind, QuotaBucket, is_non_model_scope_suffix,
+    scoped_weekly_codename_family,
 };
 use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
 use pill_router_core::{
@@ -335,9 +336,13 @@ pub fn parse_codex_headers(h: &HeaderMap, now: DateTime<Utc>) -> UnifiedRateLimi
 /// Model families a weekly `representative_claim` can be scoped to (the
 /// Claude families of the Anthropic dialect).
 const MODEL_SCOPES: &[&str] = &["opus", "sonnet", "haiku", "fable", "mythos"];
-/// `seven_day_*` suffixes that are not model scopes (`cowork` caps a product
-/// surface, not a model family).
-const NON_MODEL_CLAIM_SUFFIXES: &[&str] = &["oauth_apps", "overage_included", "scoped", "cowork"];
+/// `seven_day_*` claim suffixes that are not model scopes on top of the ones
+/// shared with the usage poller (`oauth_apps`, `overage_included` and
+/// `cowork`, see `pill_router_core::quota::NON_MODEL_SCOPE_SUFFIXES`).
+/// `scoped` is a generic marker only a `representative_claim` uses
+/// (`seven_day_scoped`): it says a scoped weekly allowance was hit without
+/// naming the model.
+const CLAIM_ONLY_NON_MODEL_SUFFIXES: &[&str] = &["scoped"];
 /// Claims that name a window shared by every model on the account.
 const ACCOUNT_WIDE_CLAIMS: &[&str] = &[
     "five_hour",
@@ -370,7 +375,10 @@ pub fn model_scoped_claim(claim: &str, known_scopes: &[String]) -> Option<String
     let scope = c
         .strip_prefix("seven_day_")
         .or_else(|| c.strip_prefix("7d_"))?;
-    if scope.is_empty() || NON_MODEL_CLAIM_SUFFIXES.contains(&scope) {
+    if scope.is_empty()
+        || is_non_model_scope_suffix(scope)
+        || CLAIM_ONLY_NON_MODEL_SUFFIXES.contains(&scope)
+    {
         return None;
     }
     if let Some(k) = known_scopes.iter().find(|k| k.eq_ignore_ascii_case(scope)) {
@@ -655,6 +663,38 @@ mod tests {
     fn terse_body(message: &str) -> String {
         json!({"type": "error", "error": {"type": "rate_limit_error", "message": message}})
             .to_string()
+    }
+
+    #[test]
+    fn non_model_claims_name_no_scope_in_any_casing() {
+        for claim in [
+            "seven_day_scoped",
+            "7d_scoped",
+            "Seven_Day_Scoped",
+            "seven_day_cowork",
+            "7d_CoWork",
+            "seven_day_oauth_apps",
+            "Seven_Day_OAuth_Apps",
+            "seven_day_overage_included",
+            "7D_OVERAGE_INCLUDED",
+            "seven_day_",
+            "seven_day",
+            "five_hour",
+        ] {
+            assert_eq!(model_scoped_claim(claim, &[]), None, "{claim:?}");
+        }
+        assert_eq!(
+            model_scoped_claim("seven_day_omelette", &[]).as_deref(),
+            Some("omelette")
+        );
+        assert_eq!(
+            model_scoped_claim("Seven_Day_Omelette", &["Omelette".into()]).as_deref(),
+            Some("Omelette")
+        );
+        assert_eq!(
+            model_scoped_claim("7d_sonnet", &[]).as_deref(),
+            Some("sonnet")
+        );
     }
 
     #[test]

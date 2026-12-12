@@ -40,15 +40,24 @@ export const strategyName: Record<Strategy, string> = {
 
 export const STRATEGIES = Object.keys(strategyName) as Strategy[]
 
-const SCOPE_NAMES: Record<string, string> = {
-  fable: "Fable",
-  claude_gpt: "Claude + GPT",
-  gemini_argon: "Gemini Argon",
-  gemini: "Gemini",
-}
+const SCOPE_NAMES = new Map<string, string>([
+  ["fable", "Fable"],
+  ["omelette", "Opus"],
+  ["claude_gpt", "Claude + GPT"],
+  ["gemini_argon", "Gemini Argon"],
+  ["gemini", "Gemini"],
+])
+
+/** Codenames some scoped weekly windows go by, as the model family each caps. */
+const SCOPE_CODENAMES: [RegExp, string][] = [[/\bomelette\b/gi, "opus"]]
 
 export function scopeName(s: string): string {
-  return SCOPE_NAMES[s] ?? s.replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase())
+  const trimmed = s.trim()
+  const known = SCOPE_NAMES.get(trimmed.toLowerCase())
+  if (known) return known
+  let out = trimmed.replace(/[_-]+/g, " ")
+  for (const [codename, family] of SCOPE_CODENAMES) out = out.replace(codename, family)
+  return out.replace(/^\w/, (c) => c.toUpperCase())
 }
 
 export function bucketLabel(key: string, provider?: Provider): string {
