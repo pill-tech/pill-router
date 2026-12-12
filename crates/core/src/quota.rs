@@ -425,25 +425,62 @@ fn codename_family(token: &str) -> Option<&'static str> {
 /// both give `claude fable 5 2`; `opus4` gives `opus 4`).
 fn scope_tokens(s: &str) -> Vec<String> {
     let mut out = Vec::new();
+    for_each_scope_token(s, |token, _, _| out.push(token));
+    out
+}
+
+/// Calls `f(token, start, end)` for each token of `s` (see `scope_tokens`),
+/// in order, with the `start..end` byte range it was read from.
+fn for_each_scope_token(s: &str, mut f: impl FnMut(String, usize, usize)) {
     let mut cur = String::new();
+    let mut start = 0;
     let mut cur_digit = false;
-    for c in s.chars() {
+    for (i, c) in s.char_indices() {
         if !c.is_ascii_alphanumeric() {
             if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+                f(std::mem::take(&mut cur), start, i);
             }
             continue;
         }
         let digit = c.is_ascii_digit();
         if !cur.is_empty() && digit != cur_digit {
-            out.push(std::mem::take(&mut cur));
+            f(std::mem::take(&mut cur), start, i);
+        }
+        if cur.is_empty() {
+            start = i;
         }
         cur_digit = digit;
         cur.push(c.to_ascii_lowercase());
     }
     if !cur.is_empty() {
-        out.push(cur);
+        f(cur, start, s.len());
     }
+}
+
+/// One token of `scope_tokens`, with the byte range it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpannedToken {
+    token: String,
+    start: usize,
+    end: usize,
+}
+
+impl SpannedToken {
+    /// Tokens are all letters or all digits (see `scope_tokens`).
+    fn is_digits(&self) -> bool {
+        self.token
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+    }
+}
+
+/// `scope_tokens` of `s`, each with its `start..end` byte range in `s`.
+fn scope_tokens_with_spans(s: &str) -> Vec<SpannedToken> {
+    let mut out = Vec::new();
+    for_each_scope_token(s, |token, start, end| {
+        out.push(SpannedToken { token, start, end })
+    });
     out
 }
 
@@ -501,6 +538,101 @@ fn family_tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// `family_tokens` of `s`, each with its byte range in `s`.
+fn family_tokens_with_spans(s: &str) -> Vec<SpannedToken> {
+    scope_tokens_with_spans(s)
+        .into_iter()
+        .map(|mut t| {
+            if let Some(fam) = codename_family(&t.token) {
+                t.token = fam.to_string();
+            }
+            t
+        })
+        .collect()
+}
+
+/// Whether tokens `a` and `b` of `src` are joined by exactly one version
+/// delimiter (`.`, `-` or `_`), as `5` and `2` are in `5.2`.
+fn joined(src: &str, a: &SpannedToken, b: &SpannedToken) -> bool {
+    matches!(src.get(a.end..b.start), Some("." | "-" | "_"))
+}
+
+/// Whether `have[k]` and `have[k + 1]` are joined by exactly one version
+/// delimiter in `src` (see `joined`).
+fn version_joined(src: &str, have: &[SpannedToken], k: usize) -> bool {
+    joined(src, &have[k], &have[k + 1])
+}
+
+/// Whether every version in `want` (the tokens of `want_src`) is written as
+/// a version in `have` (the tokens of `src`), not pieced together from stray
+/// digits.
+///
+/// A version in `want` is a run of its digit tokens joined by single
+/// `.`/`-`/`_` delimiters in `want_src` (`5 2` in `fable_5.2`), so separate
+/// numbers stay separate versions (`4.6` and `1` in `opus_4.6_(1m)`), as do
+/// digits a dropped token stood between. Each must appear in `have` in
+/// order, its digits joined by single `.`/`-`/`_` delimiters (`5.2`, `5-2`),
+/// not continuing an earlier version (`1.5.2` is not `5.2`), and, when
+/// `want` has words, right after one of them (`Fable 5.2`, `Fable v5.2`,
+/// `Opus4.6`) or right before one, past any patch digits (`3.5 Sonnet`,
+/// `3.5.1 Sonnet`, `1M`). A `want` with no digits always passes:
+/// `contains_all` alone decides it.
+fn version_runs_match(
+    want: &[SpannedToken],
+    want_src: &str,
+    have: &[SpannedToken],
+    src: &str,
+) -> bool {
+    let words: Vec<&str> = want
+        .iter()
+        .filter(|t| !t.is_digits())
+        .map(|t| t.token.as_str())
+        .collect();
+    let is_word = |k: usize| words.contains(&have[k].token.as_str());
+    let mut runs: Vec<&[SpannedToken]> = Vec::new();
+    let mut i = 0;
+    while i < want.len() {
+        if !want[i].is_digits() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < want.len() && want[i].is_digits() && joined(want_src, &want[i - 1], &want[i]) {
+            i += 1;
+        }
+        runs.push(&want[start..i]);
+    }
+    runs.iter().all(|run| {
+        (0..have.len().saturating_sub(run.len() - 1)).any(|i| {
+            let end = i + run.len();
+            let in_order = have[i..end]
+                .iter()
+                .zip(run.iter())
+                .all(|(h, w)| h.token == w.token);
+            if !in_order || !(i..end - 1).all(|k| version_joined(src, have, k)) {
+                return false;
+            }
+            if i > 0 && have[i - 1].is_digits() && version_joined(src, have, i - 1) {
+                return false;
+            }
+            if words.is_empty() {
+                return true;
+            }
+            let after_word =
+                (i > 0 && is_word(i - 1)) || (i > 1 && have[i - 1].token == "v" && is_word(i - 2));
+            let mut after = end;
+            while after < have.len()
+                && have[after].is_digits()
+                && version_joined(src, have, after - 1)
+            {
+                after += 1;
+            }
+            after_word || (after < have.len() && is_word(after))
+        })
+    })
+}
+
 /// The tokens a scope needs to find (see `family_tokens`), without its date
 /// stamps (`YYYYMMDD`) unless it is only a date. `None` for an empty scope or
 /// one naming only a vendor (`claude`), which match nothing.
@@ -524,6 +656,34 @@ fn contains_all(mut have: Vec<String>, want: &[String]) -> bool {
         }
         None => false,
     })
+}
+
+/// `wanted_tokens` of `scope`, each with its byte range in `scope`, without
+/// vendor words (`claude`). `None` as for `wanted_tokens`.
+fn wanted_tokens_with_spans(scope: &str) -> Option<Vec<SpannedToken>> {
+    let is_vendor = |t: &SpannedToken| VENDOR_TOKENS.contains(&t.token.as_str());
+    let mut want = family_tokens_with_spans(scope);
+    if want.iter().any(|t| !is_date_token(&t.token)) {
+        want.retain(|t| !is_date_token(&t.token));
+    }
+    if want.iter().all(is_vendor) {
+        return None;
+    }
+    want.retain(|t| !is_vendor(t));
+    Some(want)
+}
+
+/// `contains_all` over spanned tokens.
+fn contains_all_spanned(have: &[SpannedToken], want: &[SpannedToken]) -> bool {
+    let mut have: Vec<&str> = have.iter().map(|t| t.token.as_str()).collect();
+    want.iter()
+        .all(|w| match have.iter().position(|h| *h == w.token) {
+            Some(i) => {
+                have.swap_remove(i);
+                true
+            }
+            None => false,
+        })
 }
 
 /// Whether a scoped weekly bucket's `scope` covers `model`.
@@ -567,12 +727,46 @@ pub fn scoped_weekly_matches_model(scope: &str, model: &str) -> bool {
 /// punctuation, not model modifiers (`Reset: Opus weekly`). Whole tokens
 /// only: `fable` does not match `unaffable`, nor `omelette` match
 /// `An octopus reset`.
+///
+/// A scope's version digits must also appear in the text as a version: in
+/// order, joined by single `.`/`-`/`_` delimiters and next to one of the
+/// scope's words (`Fable 5.2`, `Fable v5.2`, `3.5 Sonnet`), so stray digits
+/// elsewhere in the text never complete it (`claude_fable_5.2` does not
+/// match `Fable 5.1 reset (2 left)`, `Fable 2.5 reset` or `Fable 1.5.2
+/// reset`, nor `claude_opus_4.6` match `Opus 4 (6 left)`).
 pub fn scoped_weekly_matches_text(scope: &str, text: &str) -> bool {
-    let Some(mut want) = wanted_tokens(model_base(scope)) else {
+    let scope = model_base(scope);
+    let Some(want) = wanted_tokens_with_spans(scope) else {
         return false;
     };
-    want.retain(|t| !VENDOR_TOKENS.contains(&t.as_str()));
-    contains_all(family_tokens(text), &want)
+    let have = family_tokens_with_spans(text);
+    contains_all_spanned(&have, &want) && version_runs_match(&want, scope, &have, text)
+}
+
+/// Whether a scoped weekly lane named `lane_scope` covers a grant (or
+/// demand) scoped to `target_scope`.
+///
+/// Both are reduced to their model id (see `model_base`), codenames are read
+/// as their family on both sides and vendor words are not required, so a
+/// broad lane covers any scope naming its family (`omelette` covers `opus`,
+/// `claude_opus_4.6` and `anthropic/claude-opus-4-6[1m]`; `opus` covers
+/// `omelette`). A versioned lane needs the same version, or a minor/patch of
+/// it, written as a version (see `scoped_weekly_matches_text`):
+/// `claude_fable_5.2` covers `claude-fable-5-2`, `Fable 5.2` and
+/// `claude_fable_5.2.1`, but not `fable`, `claude_fable_5.1` or
+/// `claude_fable_2.5`, and `claude_fable_5` covers `claude_fable_5.2`. An empty, modifier-only (`[1m]`) or vendor-only
+/// (`claude`) scope on either side matches nothing.
+pub fn scoped_weekly_matches_scope(lane_scope: &str, target_scope: &str) -> bool {
+    let target = model_base(target_scope);
+    if wanted_tokens(target).is_none() {
+        return false;
+    }
+    let lane = model_base(lane_scope);
+    let Some(want) = wanted_tokens_with_spans(lane) else {
+        return false;
+    };
+    let have = family_tokens_with_spans(target);
+    contains_all_spanned(&have, &want) && version_runs_match(&want, lane, &have, target)
 }
 
 /// Thread-safe in-memory view of every account's quota.
@@ -1078,12 +1272,136 @@ mod tests {
             ("anthropic/claude-opus-4-6:thinking", "Opus 4.6 reset", true),
             ("claude-opus-4-6[1m]", "Opus 4.5 reset", false),
             ("[1m]", "Opus 1m reset", false),
+            // Version digits must be written as a version next to the
+            // scope's words: stray digits never complete one.
+            ("claude_fable_5.2", "Fable 5.1 reset (2 left)", false),
+            ("claude_fable_5.2", "Fable 2.5 reset", false),
+            ("claude_fable_5.2", "Fable 5.1.2 reset", false),
+            ("claude_fable_5.2", "Fable 1.5.2 reset", false),
+            ("claude_fable_5.2", "2 Fable 5.1 resets", false),
+            ("claude_fable_5.2", "Fable 5.2 reset (1 left)", true),
+            ("claude_fable_5.2", "Fable v5.2 reset", true),
+            ("claude_fable_5.2", "2 5.2 Fable resets", true),
+            ("claude_sonnet_3.5", "Claude 3.5 Sonnet reset", true),
+            ("claude_sonnet_3.5", "Claude 3.5.1 Sonnet reset", true),
+            ("claude_sonnet_3.5", "Claude 1.3.5 Sonnet reset", false),
+            ("claude_opus_4", "Opus reset (4 left)", false),
+            ("claude_opus_4.6", "Opus 4 (6 left)", false),
+            ("claude_opus_4.6", "Fable 4.6 and Opus 4.5 reset", false),
+            ("claude_opus_4.6", "Omelette 4.6 reset", true),
+            ("claude_5.5_opus", "Opus 5 reset (5 left)", false),
+            ("claude_5.5_opus", "Opus 5.5 reset", true),
+            // Separate numbers in a scope are separate versions.
+            ("claude_opus_4.6_(1m)", "Claude Opus 4.6 (1M) reset", true),
+            ("claude_opus_4.6_(1m)", "Claude Opus 4.5 (1M) reset", false),
+            // Documented tradeoff: a one-digit version right after its word.
+            ("claude_opus_4", "Opus (4 left)", true),
+            ("claude_opus_4.6", "Opus4.6 reset", true),
+            ("claude_opus_4.6", "Opus (4.6) reset", true),
         ] {
             assert_eq!(
                 scoped_weekly_matches_text(scope, text),
                 want,
                 "{scope:?} vs {text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn spanned_tokens_match_plain_tokens() {
+        for s in [
+            "claude_fable_5.2",
+            "Claude Fable v5.2 reset (1 left)",
+            "opus4",
+            "ópus-4-v1",
+            "",
+            "  --  ",
+            "Omelette 4.6",
+        ] {
+            let spanned = scope_tokens_with_spans(s);
+            let plain: Vec<String> = spanned.iter().map(|t| t.token.clone()).collect();
+            assert_eq!(plain, scope_tokens(s), "{s:?}");
+            for t in &spanned {
+                assert_eq!(s[t.start..t.end].to_ascii_lowercase(), t.token, "{s:?}");
+            }
+            let fam: Vec<String> = family_tokens_with_spans(s)
+                .into_iter()
+                .map(|t| t.token)
+                .collect();
+            assert_eq!(fam, family_tokens(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn scoped_weekly_scope_to_scope_matching() {
+        for (lane, target, want) in [
+            // Codenames, read as their family on both sides, in any case.
+            ("omelette", "opus", true),
+            ("opus", "omelette", true),
+            ("Omelette", "OPUS", true),
+            ("OPUS", "Omelette", true),
+            // A broad lane covers versioned and qualified scopes of its family.
+            ("omelette", "claude_opus_4.6", true),
+            ("omelette", "anthropic/claude-opus-4-6[1m]", true),
+            ("omelette", "claude-opus-4-6-20260501", true),
+            ("opus", "claude_opus_4.6", true),
+            // A versioned lane matches the same version however it is written.
+            ("claude_fable_5.2", "claude-fable-5-2", true),
+            ("claude_fable_5.2", "Fable 5.2", true),
+            ("claude_fable_5.2", "fable_5.2", true),
+            ("claude_opus_4.6", "claude_omelette_4.6", true),
+            ("claude_sonnet_3.5", "claude-3-5-sonnet-v2@20241022", true),
+            ("claude_5.5_opus", "claude-opus-5-5", true),
+            // It never over-matches an unversioned or other-version scope.
+            ("claude_opus_4.6", "opus", false),
+            ("claude_opus_4.6", "omelette", false),
+            ("claude_fable_5.2", "fable", false),
+            ("claude_fable_5.2", "claude_fable_5.1", false),
+            ("claude_fable_5.2", "claude_fable_2.5", false),
+            ("claude_opus_4.5", "claude_opus_5.4", false),
+            ("claude_opus_4.1", "claude-opus-4-6[1m]", false),
+            (
+                "claude_opus_4.1",
+                "anthropic.claude-opus-4-20250514-v1:0",
+                false,
+            ),
+            // Whole tokens only.
+            ("fable", "unaffable", false),
+            ("omelette", "octopus", false),
+            ("opus", "fable", false),
+            // Separate numbers in a scope stay separate versions, so a scope
+            // with a context size still matches itself.
+            ("claude_opus_4.6_(1m)", "claude_opus_4.6_(1m)", true),
+            ("claude_opus_4.6_(1m)", "Claude Opus 4.6 (1M)", true),
+            ("claude_opus_4.6_(1m)", "claude_opus_4.5_(1m)", false),
+            ("Opus 4.6 1M", "Opus 4.6 1M", true),
+            (
+                "Claude Opus 4.6 (1M context)",
+                "Claude Opus 4.6 (1M context)",
+                true,
+            ),
+            // A minor or patch of the lane's version.
+            ("claude_fable_5", "claude_fable_5.2", true),
+            ("claude_fable_5.2", "claude_fable_5.2.1", true),
+        ] {
+            assert_eq!(
+                scoped_weekly_matches_scope(lane, target),
+                want,
+                "{lane:?} vs {target:?}"
+            );
+        }
+        // Degenerate scopes match nothing, on either side.
+        for bad in ["", "   ", "[1m]", "claude", "anthropic"] {
+            for good in ["omelette", "opus", "claude_fable_5.2", "fable"] {
+                assert!(
+                    !scoped_weekly_matches_scope(bad, good),
+                    "{bad:?} vs {good:?}"
+                );
+                assert!(
+                    !scoped_weekly_matches_scope(good, bad),
+                    "{good:?} vs {bad:?}"
+                );
+            }
         }
     }
 

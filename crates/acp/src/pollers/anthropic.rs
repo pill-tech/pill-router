@@ -889,6 +889,20 @@ mod tests {
             ),
             // Naming both lanes is ambiguous.
             (&fable, "r-1", "Opus and Fable reset", GrantScope::AllModels),
+            // Stray digits in one label never complete a version.
+            (
+                &fable_5_2,
+                "r-1",
+                "Fable 5.1 reset (2 left)",
+                GrantScope::AllModels,
+            ),
+            (&fable_5_2, "r-1", "Fable 2.5 reset", GrantScope::AllModels),
+            (
+                &fable_5_2,
+                "r-1",
+                "Fable v5.2 reset",
+                GrantScope::Scoped("claude_fable_5.2".into()),
+            ),
         ] {
             let v = two_lane_grant(second.clone(), id, label);
             assert_eq!(inferred_scope("cc", &v), want, "{id:?} / {label:?}");

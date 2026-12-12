@@ -47,7 +47,7 @@ use crate::calibration::{
 use crate::demand::{DemandProfile, quota_observed_rates_with_history};
 use crate::simulator::{
     DRY_FRAC, Schedule, SimResult, WindowSel, World, attach_grants, build_accounts, clear_targets,
-    recoverable,
+    recoverable, recoverable_for_targets,
 };
 use crate::types::*;
 
@@ -102,6 +102,9 @@ pub struct Objective<'a> {
     pub expiring: Vec<bool>,
     pub best_recoverable: Vec<f64>,
     pub grant_value: Vec<f64>,
+    /// `clear_targets` of each grant slot on its account. Lane names and
+    /// shapes never change during a simulation, so they hold at every hour.
+    pub grant_targets: Vec<Vec<(usize, WindowSel)>>,
 }
 
 impl<'a> Objective<'a> {
@@ -111,11 +114,13 @@ impl<'a> Objective<'a> {
         let mut expiring = Vec::new();
         let mut best_recoverable = Vec::new();
         let mut grant_value = Vec::new();
+        let mut grant_targets = Vec::new();
         for g in &world.grants {
             expiring.push(g.grant.expires_at.is_some_and(|e| e <= end));
             let acct = &world.accounts[g.account_index];
+            let targets = clear_targets(acct, &g.grant);
             grant_value.push(
-                clear_targets(acct, &g.grant)
+                targets
                     .iter()
                     .filter_map(|(l, sel)| match sel {
                         WindowSel::Five => acct.lanes[*l].five.as_ref(),
@@ -128,12 +133,14 @@ impl<'a> Objective<'a> {
             if let Some(tr) = trace {
                 let series = baseline.providers.get(&acct.provider);
                 for (h, state) in tr.iter().enumerate() {
-                    if let Some(rec) = usable_recoverable(world, g, &state[g.account_index], h) {
+                    let state = &state[g.account_index];
+                    if let Some(rec) = usable_recoverable(world, g, state, h, &targets) {
                         best = best.max(harvestable(rec, series, h));
                     }
                 }
             }
             best_recoverable.push(best);
+            grant_targets.push(targets);
         }
         Self {
             world,
@@ -142,6 +149,7 @@ impl<'a> Objective<'a> {
             expiring,
             best_recoverable,
             grant_value,
+            grant_targets,
         }
     }
 
@@ -216,18 +224,20 @@ fn harvestable(rec: f64, series: Option<&crate::simulator::ProviderSeries>, h: u
     rec.min(demand)
 }
 
-/// Recoverable USD if grant `g` could be redeemed at hour `h` in `state`.
+/// Recoverable USD if grant `g` could be redeemed at hour `h` in `state`,
+/// given its `clear_targets` on that account.
 fn usable_recoverable(
     world: &World,
     g: &crate::simulator::SimGrant,
     state: &crate::simulator::SimAccount,
     h: usize,
+    targets: &[(usize, WindowSel)],
 ) -> Option<f64> {
     let t = world.t(h);
     if !state.active || !g.grant.redeemable_at(t) || (h == 0 && !g.grant.usable_now) {
         return None;
     }
-    let (rec, at_limit) = recoverable(state, &g.grant);
+    let (rec, at_limit) = recoverable_for_targets(state, &g.grant, targets);
     if g.grant.requires_limit && !at_limit {
         return None;
     }
@@ -252,10 +262,11 @@ pub fn candidate_hours(
     let min_harvest = MIN_GAIN_USD.max(0.02 * obj.grant_value[gi]);
     let mut rescue = Vec::new();
     let mut harvest: Vec<(usize, f64)> = Vec::new();
+    let targets = &obj.grant_targets[gi];
     let mut prev = false;
     for (h, state) in trace.iter().enumerate() {
         let acct = &state[g.account_index];
-        let Some(rec) = usable_recoverable(world, g, acct, h) else {
+        let Some(rec) = usable_recoverable(world, g, acct, h, targets) else {
             prev = false;
             continue;
         };
@@ -263,7 +274,6 @@ pub fn candidate_hours(
             prev = false;
             continue;
         }
-        let targets = clear_targets(acct, &g.grant);
         let frac = |sel: WindowSel| {
             targets
                 .iter()
