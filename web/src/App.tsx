@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Toast, ToastClose, ToastDescription, ToastRegion, ToastTitle } from "@ui-sdk/react/toast"
 import { get, onUnauthorized } from "./api/client"
 import type { AuthStatus } from "./api/types"
@@ -14,21 +14,35 @@ export function App() {
   const [authError, setAuthError] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
 
+  // The status check in flight, if any: a retry or unmount cancels it so its reply never lands late.
+  const pending = useRef<AbortController | null>(null)
   const check = useCallback(() => {
+    pending.current?.abort()
+    const ctrl = new AbortController()
+    pending.current = ctrl
     setAuthError(false)
-    get<AuthStatus>("/api/auth/status").then(
-      (s) => setAuth(s),
-      () => setAuthError(true)
+    get<AuthStatus>("/api/auth/status", { signal: ctrl.signal }).then(
+      (s) => {
+        if (!ctrl.signal.aborted) setAuth(s)
+      },
+      () => {
+        if (!ctrl.signal.aborted) setAuthError(true)
+      }
     )
   }, [])
 
   useEffect(() => {
     check()
-    return onUnauthorized((why) => {
+    const off = onUnauthorized((why) => {
       // A bare 401 from a request still in flight must not wipe the reason already shown.
       if (why !== undefined) setNotice(why)
       setAuth((a) => ({ portal_auth: a?.portal_auth ?? "password", authenticated: false }))
     })
+    return () => {
+      off()
+      pending.current?.abort()
+      pending.current = null
+    }
   }, [check])
 
   useEffect(() => connectWebMcp(portalAgent()), [])

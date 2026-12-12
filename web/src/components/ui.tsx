@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -318,6 +318,16 @@ export function Confirm({
 
 export function CopyButton({ text, label = "Copy", what }: { text: string; label?: string; what?: string }) {
   const [done, setDone] = useState(false)
+  const reset = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const live = useRef(true)
+  useEffect(() => {
+    live.current = true
+    return () => {
+      live.current = false
+      clearTimeout(reset.current)
+      reset.current = undefined
+    }
+  }, [])
   return (
     <Button
       className="btn btn-sm"
@@ -325,8 +335,14 @@ export function CopyButton({ text, label = "Copy", what }: { text: string; label
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(text)
+          // The clipboard write can settle after the button is gone.
+          if (!live.current) return
           setDone(true)
-          setTimeout(() => setDone(false), 1600)
+          clearTimeout(reset.current)
+          reset.current = setTimeout(() => {
+            reset.current = undefined
+            setDone(false)
+          }, 1600)
         } catch {
           notifyError(new Error("Clipboard is blocked here; select the text and copy it"), "Couldn't copy")
         }

@@ -30,17 +30,31 @@ export function useResource<T>(path: string | null): Resource<T> {
   const [tick, setTick] = useState(0)
   const seq = useRef(0)
   useEffect(() => {
-    if (path === null) return
+    if (path === null) {
+      // Nothing to load: settle a load the previous path left pending (its reply is dropped).
+      setState((s) => (s.loading ? { ...s, loading: false } : s))
+      return
+    }
     const id = ++seq.current
+    let live = true
+    const ctrl = new AbortController()
+    // Only the latest load of a still-mounted hook may write state: a reply that lands after
+    // unmount, a path change or a refresh is dropped.
+    const current = () => live && id === seq.current
     setState((s) => ({ ...s, loading: true }))
-    get<T>(path).then(
+    get<T>(path, { signal: ctrl.signal }).then(
       (data) => {
-        if (id === seq.current) setState({ data, error: undefined, loading: false, updatedAt: new Date() })
+        if (current()) setState({ data, error: undefined, loading: false, updatedAt: new Date() })
       },
       (error) => {
-        if (id === seq.current) setState((s) => ({ ...s, error, loading: false }))
+        if (current()) setState((s) => ({ ...s, error, loading: false }))
       }
     )
+    return () => {
+      live = false
+      if (id === seq.current) seq.current++
+      ctrl.abort()
+    }
   }, [path, v, tick])
   const reload = useCallback(() => setTick((t) => t + 1), [])
   return { data: state.data, error: state.error, loading: state.loading, updatedAt: state.updatedAt, reload }

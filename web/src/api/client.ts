@@ -21,10 +21,21 @@ export function requireSignIn(notice?: string) {
   listeners.forEach((fn) => fn(notice))
 }
 
-export async function api<T>(method: Method, path: string, body?: unknown): Promise<T> {
+export interface RequestOptions {
+  /** Cancels the request. An aborted request rejects with an `aborted` ApiError and never signals sign-in. */
+  signal?: AbortSignal
+}
+
+const aborted = () => new ApiError(0, "aborted", "Request cancelled")
+
+export async function api<T>(method: Method, path: string, body?: unknown, opts: RequestOptions = {}): Promise<T> {
+  const { signal } = opts
+  if (signal?.aborted) throw aborted()
   if (isDemo) {
     const { demoFetch } = await import("./demo")
-    return demoFetch<T>(method, path, body)
+    const data = await demoFetch<T>(method, path, body)
+    if (signal?.aborted) throw aborted()
+    return data
   }
   const headers: Record<string, string> = { Accept: "application/json" }
   if (method !== "GET") {
@@ -38,11 +49,20 @@ export async function api<T>(method: Method, path: string, body?: unknown): Prom
       headers,
       credentials: "same-origin",
       body: method === "GET" ? undefined : JSON.stringify(body ?? {}),
+      ...(signal ? { signal } : {}),
     })
   } catch {
+    if (signal?.aborted) throw aborted()
     throw new ApiError(0, "network", "Can't reach the router")
   }
-  const text = await res.text()
+  let text: string
+  try {
+    text = await res.text()
+  } catch (e) {
+    if (signal?.aborted) throw aborted()
+    throw e
+  }
+  if (signal?.aborted) throw aborted()
   let data: unknown = null
   if (text) {
     try {
@@ -60,7 +80,7 @@ export async function api<T>(method: Method, path: string, body?: unknown): Prom
   return data as T
 }
 
-export const get = <T,>(path: string) => api<T>("GET", path)
+export const get = <T,>(path: string, opts?: RequestOptions) => api<T>("GET", path, undefined, opts)
 export const post = <T,>(path: string, body?: unknown) => api<T>("POST", path, body)
 export const put = <T,>(path: string, body?: unknown) => api<T>("PUT", path, body)
 export const patch = <T,>(path: string, body?: unknown) => api<T>("PATCH", path, body)

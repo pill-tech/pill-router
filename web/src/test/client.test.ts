@@ -41,4 +41,48 @@ describe("client", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 405 })))
     await expect(post("/api/models/x")).rejects.toThrow("doesn't support that yet")
   })
+
+  test("a signal reaches fetch; without one the request is unchanged", async () => {
+    const inits: RequestInit[] = []
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_u: string, init: RequestInit) => {
+        inits.push(init)
+        return new Response("{}", { status: 200 })
+      })
+    )
+    const ctrl = new AbortController()
+    await get("/api/overview", { signal: ctrl.signal })
+    await get("/api/overview")
+    expect(inits[0]!.signal).toBe(ctrl.signal)
+    expect("signal" in inits[1]!).toBe(false)
+  })
+
+  test("an aborted request rejects as cancelled and never signals sign-in", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: { type: "authentication_error", message: "sign in required" } }), { status: 401 }))
+    )
+    const hit = vi.fn()
+    const off = onUnauthorized(hit)
+    const ctrl = new AbortController()
+    const pending = get("/api/overview", { signal: ctrl.signal })
+    ctrl.abort()
+    await expect(pending).rejects.toMatchObject({ kind: "aborted" })
+    await expect(get("/api/overview", { signal: ctrl.signal })).rejects.toMatchObject({ kind: "aborted" })
+    expect(hit).not.toHaveBeenCalled()
+    off()
+  })
+
+  test("a fetch that throws because it was aborted reads as cancelled, not unreachable", async () => {
+    const ctrl = new AbortController()
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        ctrl.abort()
+        throw new DOMException("The operation was aborted.", "AbortError")
+      })
+    )
+    await expect(get("/api/overview", { signal: ctrl.signal })).rejects.toMatchObject({ kind: "aborted" })
+  })
 })
