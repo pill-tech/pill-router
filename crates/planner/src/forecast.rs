@@ -594,20 +594,29 @@ pub fn build_detailed_forecast(
         let unused_pct = 100.0 - used_pct;
         let at = world.t(r.hour);
         let weekly = r.sel == WindowSel::Week;
-        let after = best_trace.get(r.hour).map(|h| &h[r.account]);
+        let Some(post) = best_trace.get(r.hour).map(|h| &h[r.account]) else {
+            continue;
+        };
         // An account the router skips (needs sign-in) gains nothing.
-        if after.is_some_and(|a| !a.active) {
+        if !post.active {
             continue;
         }
-        // What the refill makes usable: bounded by the lane's other window
-        // (and the general lane it draws on) right after the roll, so a
-        // 5h refill on a spent week adds nothing.
-        let other = after.map_or(100.0, |a| {
-            let (_, short, week) = lane_read(a, r.lane);
-            let bound = if weekly { short } else { week };
-            bound.unwrap_or(100.0)
-        });
-        let adds_pct = used_pct.min(other) / n;
+        // What the refill makes usable: the lane's usable share right after
+        // the roll minus the same lane with the refilled window put back as
+        // it was. This honors the other window, eligibility and the general
+        // lane a scoped allowance draws on, so a refill that frees nothing
+        // (a week-bound 5h, a flagged family, a spent general week) adds 0.
+        let usable = |a: &SimAccount| {
+            let (_, s, w) = lane_read(a, r.lane);
+            s.unwrap_or(100.0).min(w.unwrap_or(100.0))
+        };
+        let mut pre = post.clone();
+        let l = &mut pre.lanes[r.lane];
+        let refilled = if weekly { &mut l.week } else { &mut l.five };
+        if let Some(w) = refilled {
+            w.used_usd = r.used_usd;
+        }
+        let adds_pct = (usable(post) - usable(&pre)).max(0.0) / n;
         let m = &meta[r.account];
         if weekly && unused_pct / n > WASTE_RISK_PCT {
             waste_risks.push(WasteRisk {

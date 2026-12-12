@@ -400,32 +400,43 @@ fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) 
             left.unwrap_or(100.0)
         }
     };
+    // Every spent window must refill before the router takes the account
+    // again: it unlocks at the latest of their resets (unknown when any of
+    // them has none), with what every window holds at that moment.
+    let windows = [
+        (short_left, short_resets),
+        (week_left, week_resets),
+        (spend_left, spend_resets),
+    ];
+    let unlock = |e: &mut Evaluated| {
+        let at = windows
+            .iter()
+            .filter(|(l, _)| l.is_some_and(|l| l <= 0.0))
+            .map(|(_, r)| *r)
+            .collect::<Option<Vec<_>>>()
+            .and_then(|r| r.into_iter().max());
+        e.unlock_at = at;
+        e.unlock_adds = at.map_or(0.0, |t| {
+            windows
+                .iter()
+                .map(|(l, r)| left_at(*l, *r, t))
+                .fold(100.0, f64::min)
+        });
+    };
     if week_left.is_some_and(|w| w <= 0.0) {
         e.state = AccountState::WeekSpent;
         e.usable = 0.0;
         e.trapped = 0.0;
         if spend_spent {
-            // Both must refill: the later known reset unlocks the account.
             e.binding = Some(BucketKind::SevenDay.as_str().to_string());
-            e.unlock_at = match (week_resets, spend_resets) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            e.unlock_adds = 100.0;
-        } else {
-            e.unlock_at = week_resets;
-            e.unlock_adds = week_resets.map_or(100.0, |t| left_at(spend_left, spend_resets, t));
         }
+        unlock(&mut e);
     } else if spend_spent {
         e.state = AccountState::GroupSpent;
         e.usable = 0.0;
         e.trapped = week_left.unwrap_or(0.0);
         e.binding = Some(BucketKind::SpendCap.as_str().to_string());
-        e.unlock_at = spend_resets;
-        e.unlock_adds = match spend_resets {
-            Some(t) => left_at(short_left, short_resets, t).min(left_at(week_left, week_resets, t)),
-            None => s.min(w),
-        };
+        unlock(&mut e);
     } else if general_blocked {
         e.state = AccountState::GroupSpent;
         e.usable = 0.0;
@@ -434,10 +445,7 @@ fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) 
         e.state = AccountState::Waiting5h;
         e.usable = 0.0;
         e.trapped = week_left.unwrap_or(0.0);
-        e.unlock_at = short_resets;
-        e.unlock_adds = short_resets.map_or(w.min(sp), |t| {
-            left_at(week_left, week_resets, t).min(left_at(spend_left, spend_resets, t))
-        });
+        unlock(&mut e);
     }
     e
 }
@@ -1263,6 +1271,65 @@ mod tests {
         assert_eq!(p.days_runway, Some(2.5));
         assert!(p.has_demand);
         assert_eq!(p.dry_at, Some(t0() + Duration::hours(60)));
+    }
+
+    #[test]
+    fn several_spent_windows_unlock_at_the_latest_reset() {
+        let cx = SubscriptionProvider::Codex;
+        let codex = |buckets: Vec<QuotaBucket>| quota("cx", cx, buckets);
+        let snap = |buckets: Vec<QuotaBucket>| {
+            run(&input(vec![acct("cx", cx, "plus")], vec![codex(buckets)]))
+        };
+
+        // A spent cap resetting before a full 5h window: the account comes
+        // back at the 5h reset, bounded by the week, not at the cap's.
+        let s = snap(vec![
+            bucket(BucketKind::FiveHour, None, 100.0, Some(5)),
+            bucket(BucketKind::SevenDay, None, 40.0, Some(100)),
+            bucket(BucketKind::SpendCap, None, 100.0, Some(2)),
+        ]);
+        let a = s.accounts[0].clone();
+        assert_eq!(a.state, AccountState::GroupSpent);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(5)));
+        assert_eq!(a.unlock_adds_pct, 60.0);
+        let next = s.provider(cx).unwrap().next_unlock.clone().unwrap();
+        assert_eq!(next.at, t0() + Duration::hours(5));
+        assert_eq!(next.adds_account_pct, 60.0);
+
+        // Week and cap spent, the cap with no known reset: no unlock time.
+        let s = snap(vec![
+            bucket(BucketKind::FiveHour, None, 20.0, Some(2)),
+            bucket(BucketKind::SevenDay, None, 100.0, Some(30)),
+            bucket(BucketKind::SpendCap, None, 100.0, None),
+        ]);
+        let a = s.accounts[0].clone();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.unlock_at, None);
+        assert_eq!(a.unlock_adds_pct, 0.0);
+        assert!(s.provider(cx).unwrap().next_unlock.is_none());
+
+        // Week and cap spent, the cap resetting later: its reset unlocks,
+        // with whatever the 5h window holds by then.
+        let s = snap(vec![
+            bucket(BucketKind::FiveHour, None, 20.0, None),
+            bucket(BucketKind::SevenDay, None, 100.0, Some(30)),
+            bucket(BucketKind::SpendCap, None, 100.0, Some(50)),
+        ]);
+        let a = s.accounts[0].clone();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(50)));
+        assert_eq!(a.unlock_adds_pct, 80.0);
+
+        // 5h and week both spent, the 5h resetting after the week.
+        let cc = SubscriptionProvider::ClaudeCode;
+        let i = input(
+            vec![acct("a", cc, "pro")],
+            vec![std_quota("a", 100.0, Some(4), 100.0, Some(2))],
+        );
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(4)));
+        assert_eq!(a.unlock_adds_pct, 100.0);
     }
 
     #[test]
