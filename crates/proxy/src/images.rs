@@ -5,7 +5,8 @@ use axum::response::Response;
 use futures::StreamExt;
 use pill_router_core::config::ApiProviderConfig;
 use pill_router_core::routing::{
-    LockKind, PlannedTierKind, RouteError, account_key, api_key, api_model_key,
+    HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, PlannedTierKind, RouteError,
+    account_key, account_model_key, api_key, api_model_key,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{ApiDialect, CallerIdentity, RouterConfig};
@@ -449,6 +450,15 @@ enum Attempt {
     Next(String, crate::engine::CreditFailure),
 }
 
+/// The Gemini native image URL, with the model id percent-encoded as one
+/// path segment.
+fn gemini_image_url(base: &str, upstream_model: &str) -> String {
+    format!(
+        "{base}/v1beta/models/{}:generateContent",
+        crate::dialect::gemini::encode_model_segment(upstream_model)
+    )
+}
+
 /// One provider: rotate keys on 401/403, fail over on 429/5xx/network/empty.
 async fn try_provider(
     state: &ProxyState,
@@ -463,7 +473,7 @@ async fn try_provider(
     let base = p.base_url.trim_end_matches('/');
     let (url, req_body) = match p.dialect {
         ApiDialect::GeminiNative => (
-            format!("{base}/v1beta/models/{upstream_model}:generateContent"),
+            gemini_image_url(base, &upstream_model),
             gemini_request(body, prompt, gemini_parts, &upstream_model),
         ),
         _ => {
@@ -628,6 +638,9 @@ enum HarnessFailure {
     Failed(String),
     /// The account had no free session slot: not a failure of the account.
     Busy(String),
+    /// The harness rejected the model itself (client-safe message): only the
+    /// (account, model) pair was locked.
+    ModelUnsupported(String),
 }
 
 /// A harness failure: lock the account only for quota and rate limits (as
@@ -637,12 +650,27 @@ enum HarnessFailure {
 fn harness_error(
     state: &ProxyState,
     model: &str,
-    key: &str,
+    account_id: &str,
     e: &ExecError,
     sent_at: chrono::DateTime<chrono::Utc>,
 ) -> HarnessFailure {
-    if let ExecError::Busy(m) = e {
-        return HarnessFailure::Busy(m.clone());
+    let key = &account_key(account_id);
+    match e {
+        ExecError::Busy(m) => return HarnessFailure::Busy(m.clone()),
+        // The harness rejected the model: lock only the (account, model)
+        // pair, as the chat engine does, never the account.
+        ExecError::ModelUnsupported(m) => {
+            state.router.observe_rejection(
+                &account_model_key(account_id, model),
+                LockKind::Hard,
+                Some(chrono::Duration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)),
+                None,
+                HARNESS_MODEL_REJECTED,
+            );
+            record_upstream(state, model, key, None, "model_unsupported", m);
+            return HarnessFailure::ModelUnsupported(m.clone());
+        }
+        _ => {}
     }
     let msg = e.to_string();
     let kind = match e {
@@ -684,6 +712,10 @@ fn harness_error(
 struct LastError {
     msg: String,
     upstream: bool,
+    /// The last harness model rejection, kept while every target so far
+    /// rejected the model (and nothing else failed or was skipped).
+    model_unsupported: Option<String>,
+    other: bool,
 }
 
 impl LastError {
@@ -691,11 +723,14 @@ impl LastError {
         Self {
             msg: "no eligible target".into(),
             upstream: false,
+            model_unsupported: None,
+            other: false,
         }
     }
 
     /// A target was skipped; never hides an upstream failure.
     fn skip(&mut self, msg: String) {
+        self.other = true;
         if !self.upstream {
             self.msg = msg;
         }
@@ -703,16 +738,28 @@ impl LastError {
 
     /// An upstream (or harness) attempt failed.
     fn failed(&mut self, msg: String) {
+        self.other = true;
         self.msg = msg;
         self.upstream = true;
     }
 
-    /// A harness attempt failed, or found its account busy (a skip).
+    /// A harness attempt failed, found its account busy (a skip), or
+    /// rejected the model.
     fn harness(&mut self, f: HarnessFailure) {
         match f {
             HarnessFailure::Failed(msg) => self.failed(msg),
             HarnessFailure::Busy(msg) => self.skip(msg),
+            HarnessFailure::ModelUnsupported(msg) => {
+                self.msg.clone_from(&msg);
+                self.upstream = true;
+                self.model_unsupported = Some(msg);
+            }
         }
+    }
+
+    /// The client message when every target rejected the model itself.
+    fn model_unsupported_everywhere(&self) -> Option<&str> {
+        self.model_unsupported.as_deref().filter(|_| !self.other)
     }
 }
 
@@ -933,7 +980,13 @@ pub async fn handle_images(
                     let mut stream = match backend.execute_images(acct, &req, &ctx).await {
                         Ok(s) => s,
                         Err(e) => {
-                            last.harness(harness_error(state, &plan.model, &key, &e, ctx.sent_at));
+                            last.harness(harness_error(
+                                state,
+                                &plan.model,
+                                &acct.id,
+                                &e,
+                                ctx.sent_at,
+                            ));
                             continue;
                         }
                     };
@@ -957,8 +1010,13 @@ pub async fn handle_images(
                                 break;
                             }
                             Err(e) => {
-                                stream_err =
-                                    Some(harness_error(state, &plan.model, &key, &e, ctx.sent_at));
+                                stream_err = Some(harness_error(
+                                    state,
+                                    &plan.model,
+                                    &acct.id,
+                                    &e,
+                                    ctx.sent_at,
+                                ));
                                 break;
                             }
                             Ok(_) => {}
@@ -986,6 +1044,19 @@ pub async fn handle_images(
             }
         }
     }
+    // Every harness rejected the model itself: a client error, never a
+    // retryable 503. A wildcard name nobody serves is negative-cached.
+    if let Some(msg) = last.model_unsupported_everywhere() {
+        if plan.source.is_wildcard() {
+            state.router.catalog().record_negative(
+                &plan.model,
+                state.router.now(),
+                cfg.catalog.negative_cache_ttl_secs,
+            );
+            return err(StatusCode::NOT_FOUND, &format!("unknown model `{model}`"));
+        }
+        return err(StatusCode::BAD_REQUEST, msg);
+    }
     // Providers skipped by an out-of-credit breaker count too.
     credit.absorb_pool(state, &cfg, &plan);
     if credit.any() {
@@ -1006,6 +1077,18 @@ mod tests {
 
     fn nb3_config(body: &Value) -> Option<Value> {
         gemini_image_config(body, NB3)
+    }
+
+    #[test]
+    fn gemini_image_url_percent_encodes_the_model() {
+        assert_eq!(
+            gemini_image_url("https://g.example.invalid", "gemini-3-pro-image"),
+            "https://g.example.invalid/v1beta/models/gemini-3-pro-image:generateContent"
+        );
+        assert_eq!(
+            gemini_image_url("https://g.example.invalid", "x/../files?#"),
+            "https://g.example.invalid/v1beta/models/x%2F..%2Ffiles%3F%23:generateContent"
+        );
     }
 
     #[test]

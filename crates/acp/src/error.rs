@@ -33,6 +33,11 @@ pub enum AcpError {
     /// failure, rejected model). Never a reason to lock an account for hours.
     #[error("harness unavailable: {0}")]
     Unavailable(String),
+    /// Every candidate harness rejected the model itself (`session/set_model`
+    /// or its model option refused it). Scoped to the model: no account is
+    /// locked as a whole, and callers answer a client error, not a retry.
+    #[error("model unsupported: {0}")]
+    ModelUnsupported(String),
     /// Every usable account for the model is at its concurrent session limit
     /// (`acp.max_concurrent_sessions_per_account`). Not the account's fault:
     /// callers move on without locking it.
@@ -62,6 +67,7 @@ impl AcpError {
             AcpError::Quota {
                 kind, resets_at, ..
             } => quota_rpc(self.to_string(), *kind, *resets_at),
+            AcpError::ModelUnsupported(_) => RpcError::new(codes::INVALID_PARAMS, self.to_string()),
             AcpError::Unavailable(_) | AcpError::AtCapacity(_) => {
                 RpcError::new(codes::NO_CAPACITY, self.to_string())
             }

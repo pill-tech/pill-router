@@ -373,6 +373,28 @@ fn admit_caller(
     caller: &CallerIdentity,
     model: Option<&str>,
 ) -> Result<(), Response> {
+    admit_allowlist(caller, model)?;
+    let Some(m) = model.filter(|_| !caller.allowed_models.is_empty()) else {
+        return Ok(());
+    };
+    if antigravity_route(cfg, Some(m)).is_none() {
+        if cfg.route(m).is_some_and(|r| r.image_generation) {
+            return Err(model_not_allowed(&format!(
+                "model `{m}` is an image model; Antigravity grants are for chat models"
+            )));
+        }
+        return Err(model_not_allowed(&format!(
+            "model `{m}` is not served by Antigravity accounts"
+        )));
+    }
+    Ok(())
+}
+
+/// The allowlist half of [`admit_caller`], on the requested name alone and
+/// before any route resolution: a model-restricted key must name a model it
+/// allows. Runs first on both routes, so a refused key never resolves a
+/// route or copies the config.
+fn admit_allowlist(caller: &CallerIdentity, model: Option<&str>) -> Result<(), Response> {
     if caller.allowed_models.is_empty() {
         return Ok(());
     }
@@ -384,16 +406,6 @@ fn admit_caller(
     if !caller.allows(m) {
         return Err(model_not_allowed(&format!(
             "model `{m}` is not allowed for this API key"
-        )));
-    }
-    if antigravity_route(cfg, Some(m)).is_none() {
-        if cfg.route(m).is_some_and(|r| r.image_generation) {
-            return Err(model_not_allowed(&format!(
-                "model `{m}` is an image model; Antigravity grants are for chat models"
-            )));
-        }
-        return Err(model_not_allowed(&format!(
-            "model `{m}` is not served by Antigravity accounts"
         )));
     }
     Ok(())
@@ -1084,6 +1096,9 @@ async fn grant(
             Err(r) => return r,
         }
     }
+    if let Err(r) = admit_allowlist(&caller, model.as_deref()) {
+        return r;
+    }
     let cfg = catalog_view(&s.pool, s.config.current(), model.as_deref());
     if let Err(r) = admit_caller(&cfg, &caller, model.as_deref()) {
         return r;
@@ -1418,6 +1433,9 @@ async fn feedback(
             "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `ok`",
         );
     }
+    if let Err(r) = admit_allowlist(&caller, model.as_deref()) {
+        return r;
+    }
     let cfg = catalog_view(&s.pool, s.config.current(), model.as_deref());
     if let Err(r) = admit_caller(&cfg, &caller, model.as_deref()) {
         return r;
@@ -1602,6 +1620,23 @@ mod tests {
         let mut q = AccountQuota::new("ag", AG, Utc::now());
         q.buckets = buckets;
         q
+    }
+
+    #[test]
+    fn allowlist_admission_needs_no_route() {
+        let open = CallerIdentity::default();
+        let narrow = CallerIdentity {
+            api_key_id: Some("k".into()),
+            allowed_models: vec!["gemini-allowed".into()],
+            private: false,
+        };
+        assert!(admit_allowlist(&open, None).is_ok());
+        assert!(admit_allowlist(&open, Some("gemini-anything")).is_ok());
+        assert!(admit_allowlist(&narrow, Some("gemini-allowed")).is_ok());
+        for refused in [None, Some("gemini-other"), Some("Gemini-Allowed")] {
+            let r = admit_allowlist(&narrow, refused).unwrap_err();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{refused:?}");
+        }
     }
 
     #[test]

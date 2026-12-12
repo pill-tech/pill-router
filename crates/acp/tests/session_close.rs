@@ -319,7 +319,7 @@ async fn abandoned_sessions_after_a_refused_model_or_failover_are_closed() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, pill_router_acp::AcpError::Unavailable(_)),
+        matches!(err, pill_router_acp::AcpError::ModelUnsupported(_)),
         "{err:?}"
     );
     wait_for("refused session closed", || {

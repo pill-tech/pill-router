@@ -859,17 +859,22 @@ pub fn account_model_unsupported(body: &str, model: &str) -> Option<&'static str
     None
 }
 
-/// Whether an upstream answer says, definitively, that `model` does not
-/// exist (so a wildcard route may cache the miss and fail repeats fast).
+/// Whether an upstream answer says, definitively, that the requested model
+/// (`requested`, sent upstream as `upstream`) does not exist, so a wildcard
+/// route may cache the miss and fail repeats fast.
 ///
 /// Strict on purpose: only a 400 or 404 whose JSON body carries a
 /// structured not-found marker counts:
 ///
 /// - OpenAI / Codex: `error.code` or `detail.code` is `model_not_found`;
-/// - Anthropic: `error.type` is `not_found_error` and the message mentions
-///   a model;
-/// - Gemini: `error.status` is `NOT_FOUND` (or `error.code` is `404`) and
-///   the message mentions a model.
+/// - Anthropic: `error.type` is `not_found_error`;
+/// - Gemini: `error.status` is `NOT_FOUND` (or `error.code` is `404`).
+///
+/// The miss must also be about *this* model, not another one the request
+/// referenced (a tool's model, a fallback list, cached content): an
+/// `error.param` other than `model` never counts, and a message, when the
+/// error carries one, must name `requested` or `upstream` as a whole id
+/// unless `param` is `model`. Anthropic and Gemini errors need that message.
 ///
 /// Never a plan refusal ([`account_model_unsupported`]: the model exists,
 /// this account may not use it), and never a 401 / 403 / 429 / 5xx, an
@@ -877,7 +882,8 @@ pub fn account_model_unsupported(body: &str, model: &str) -> Option<&'static str
 pub fn is_definitive_model_not_found(
     status: Option<http::StatusCode>,
     body: &str,
-    model: &str,
+    requested: &str,
+    upstream: &str,
 ) -> bool {
     if !matches!(
         status,
@@ -885,26 +891,92 @@ pub fn is_definitive_model_not_found(
     ) {
         return false;
     }
-    if account_model_unsupported(body, model).is_some() {
+    if account_model_unsupported(body, requested).is_some()
+        || account_model_unsupported(body, upstream).is_some()
+    {
         return false;
     }
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return false;
     };
     let str_at = |p: &str| v.pointer(p).and_then(Value::as_str);
+    let param = str_at("/error/param").or_else(|| str_at("/detail/param"));
+    if param.is_some_and(|p| p != "model") {
+        return false;
+    }
+    let param_is_model = param == Some("model");
+    let message = str_at("/error/message").or_else(|| str_at("/detail/message"));
+    let names_model = || {
+        param_is_model
+            || message
+                .is_some_and(|m| mentions_model_id(m, requested) || mentions_model_id(m, upstream))
+    };
     if str_at("/error/code") == Some("model_not_found")
         || str_at("/detail/code") == Some("model_not_found")
     {
-        return true;
+        // A bare code with no message is about the request's own model.
+        return message.is_none() || names_model();
     }
-    let mentions_model =
-        || str_at("/error/message").is_some_and(|m| m.to_ascii_lowercase().contains("model"));
-    if str_at("/error/type") == Some("not_found_error") && mentions_model() {
-        return true;
+    if str_at("/error/type") == Some("not_found_error") {
+        return message.is_some() && names_model();
     }
     let gemini_not_found = str_at("/error/status") == Some("NOT_FOUND")
         || v.pointer("/error/code").and_then(Value::as_u64) == Some(404);
-    gemini_not_found && mentions_model()
+    gemini_not_found && message.is_some() && names_model()
+}
+
+/// Whether `message` names `id` as a whole model id (ASCII
+/// case-insensitive): the bytes around it are not letters, digits, `-` or
+/// `_`, so `gpt-9` is not found inside `gpt-9-mini` and `o1` not inside
+/// `o1-pro`.
+pub fn mentions_model_id(message: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let hay = message.to_ascii_lowercase();
+    let needle = id.to_ascii_lowercase();
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let bytes = hay.as_bytes();
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(&needle) {
+        let start = from + i;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !part(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !part(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+        while !hay.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
+}
+
+/// Whether a harness's free-form turn error says the model itself is
+/// unknown or unavailable: it names one of `ids` as a whole id (see
+/// [`mentions_model_id`]) next to an unknown-model phrase. A Codex plan
+/// refusal ("not supported when using Codex with a ChatGPT account": the
+/// model exists, this account may not use it) never counts, nor does any
+/// limit or overload message.
+pub fn harness_model_unknown(message: &str, ids: &[&str]) -> bool {
+    const PHRASES: [&str; 9] = [
+        "not found",
+        "not_found",
+        "unknown model",
+        "does not exist",
+        "invalid model",
+        "unsupported model",
+        "model not supported",
+        "no such model",
+        "not a valid model",
+    ];
+    let m = message.to_ascii_lowercase();
+    if m.contains("when using codex") || m.contains("rate limit") || m.contains("usage limit") {
+        return false;
+    }
+    PHRASES.iter().any(|p| m.contains(p)) && ids.iter().any(|id| mentions_model_id(message, id))
 }
 
 /// Classify a free-form upstream error into an [`ErrorKind`].
@@ -1511,31 +1583,34 @@ mod tests {
     fn definitive_model_not_found_is_strict() {
         use http::StatusCode as S;
         let m = "gpt-9";
+        let nf = |status: S, body: &str| is_definitive_model_not_found(Some(status), body, m, m);
         for (status, body) in [
             (
                 S::NOT_FOUND,
                 r#"{"error":{"code":"model_not_found","message":"The model `gpt-9` does not exist"}}"#,
             ),
             (S::BAD_REQUEST, r#"{"detail":{"code":"model_not_found"}}"#),
+            (S::NOT_FOUND, r#"{"error":{"code":"model_not_found"}}"#),
             (
                 S::NOT_FOUND,
-                r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}"#,
+                r#"{"error":{"code":"model_not_found","param":"model","message":"no such model"}}"#,
             ),
             (
                 S::NOT_FOUND,
-                r#"{"error":{"code":404,"status":"NOT_FOUND","message":"models/gemini-x is not found"}}"#,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: GPT-9"}}"#,
+            ),
+            (
+                S::NOT_FOUND,
+                r#"{"error":{"code":404,"status":"NOT_FOUND","message":"models/gpt-9 is not found for API version v1beta"}}"#,
             ),
             (
                 S::BAD_REQUEST,
-                r#"{"error":{"status":"NOT_FOUND","message":"Requested Model not found"}}"#,
+                r#"{"error":{"status":"NOT_FOUND","message":"Requested model gpt-9."}}"#,
             ),
         ] {
-            assert!(
-                is_definitive_model_not_found(Some(status), body, m),
-                "{body}"
-            );
+            assert!(nf(status, body), "{body}");
         }
-        let nf = r#"{"error":{"code":"model_not_found"}}"#;
+        let code_only = r#"{"error":{"code":"model_not_found"}}"#;
         // Wrong status classes never count, nor does an in-stream error.
         for status in [
             S::UNAUTHORIZED,
@@ -1546,12 +1621,9 @@ mod tests {
             S::SERVICE_UNAVAILABLE,
             S::OK,
         ] {
-            assert!(
-                !is_definitive_model_not_found(Some(status), nf, m),
-                "{status}"
-            );
+            assert!(!nf(status, code_only), "{status}");
         }
-        assert!(!is_definitive_model_not_found(None, nf, m));
+        assert!(!is_definitive_model_not_found(None, code_only, m, m));
         for body in [
             // Plan refusals: the model exists, this account may not use it.
             r#"{"error":{"code":"model_not_found","subreason":"model_not_in_accessible_catalog"}}"#,
@@ -1560,17 +1632,77 @@ mod tests {
             // Other not-found errors and other invalid requests.
             r#"{"error":{"type":"not_found_error","message":"file not found"}}"#,
             r#"{"error":{"status":"NOT_FOUND","message":"project not found"}}"#,
+            r#"{"error":{"type":"not_found_error","message":"model not found"}}"#,
+            r#"{"error":{"status":"NOT_FOUND","message":"Requested Model not found"}}"#,
             r#"{"error":{"type":"invalid_request_error","message":"model is required"}}"#,
             r#"{"error":{"code":"context_length_exceeded"}}"#,
             "model_not_found",
             "",
         ] {
             assert!(
-                !is_definitive_model_not_found(Some(S::BAD_REQUEST), body, m)
-                    && !is_definitive_model_not_found(Some(S::NOT_FOUND), body, m),
+                !nf(S::BAD_REQUEST, body) && !nf(S::NOT_FOUND, body),
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn harness_model_unknown_needs_the_model_and_a_phrase() {
+        let ids = ["gpt-wild-1", "gpt-wild-1"];
+        for yes in [
+            "model `gpt-wild-1` not found",
+            "Unknown model: gpt-wild-1",
+            "The model gpt-wild-1 does not exist or you do not have access to it.",
+            "invalid model: GPT-WILD-1",
+        ] {
+            assert!(harness_model_unknown(yes, &ids), "{yes}");
+        }
+        for no in [
+            "internal failure",
+            "model `gpt-other` not found",
+            "model `gpt-wild-1-mini` not found",
+            "file not found",
+            "The 'gpt-wild-1' model is not supported when using Codex with a ChatGPT account.",
+            "rate limit reached for gpt-wild-1, model not found in cache",
+            "gpt-wild-1 is overloaded",
+        ] {
+            assert!(!harness_model_unknown(no, &ids), "{no}");
+        }
+    }
+
+    #[test]
+    fn model_not_found_for_another_model_never_counts() {
+        use http::StatusCode as S;
+        let (requested, upstream) = ("gpt-9", "gpt-9-2026-12-01");
+        for body in [
+            // A tool's or fallback's model, named in the message.
+            r#"{"error":{"code":"model_not_found","message":"The model `gpt-4-tool` does not exist"}}"#,
+            r#"{"error":{"code":"model_not_found","message":"The model `gpt-9-mini` does not exist"}}"#,
+            r#"{"detail":{"code":"model_not_found","message":"unknown model o1-x"}}"#,
+            // A parameter other than `model`.
+            r#"{"error":{"code":"model_not_found","param":"tools[0].model","message":"The model `gpt-9` does not exist"}}"#,
+            r#"{"error":{"code":"model_not_found","param":"models"}}"#,
+            r#"{"error":{"type":"not_found_error","message":"model: claude-other"}}"#,
+            r#"{"error":{"code":404,"status":"NOT_FOUND","message":"cachedContents/abc for model gemini-x is not found"}}"#,
+        ] {
+            for status in [S::BAD_REQUEST, S::NOT_FOUND] {
+                assert!(
+                    !is_definitive_model_not_found(Some(status), body, requested, upstream),
+                    "{body}"
+                );
+            }
+        }
+        // The upstream id counts as well as the requested one.
+        assert!(is_definitive_model_not_found(
+            Some(S::NOT_FOUND),
+            r#"{"error":{"code":"model_not_found","message":"The model `gpt-9-2026-12-01` does not exist"}}"#,
+            requested,
+            upstream,
+        ));
+        assert!(mentions_model_id("models/o1 not found", "o1"));
+        assert!(!mentions_model_id("models/o1-pro not found", "o1"));
+        assert!(!mentions_model_id("foo1 not found", "o1"));
+        assert!(mentions_model_id("unknown model 'GPT-9'.", "gpt-9"));
     }
 
     #[test]

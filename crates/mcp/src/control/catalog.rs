@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use pill_router_core::catalog::RouteSource;
+use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
 use pill_router_core::config::{
     AccountConfig, ApiProviderConfig, ApiProviderDiscoveryConfig, BreakerConfig, ParamTransforms,
     Pricing, validate_resource_id,
@@ -254,20 +254,30 @@ impl ControlPlane {
             let before = c.accounts.len();
             c.accounts.retain(|a| a.id != id);
             existed = c.accounts.len() != before;
-            for m in &mut c.models {
-                for t in &mut m.tiers {
-                    if let pill_router_core::routing::TierTarget::SubscriptionPool {
-                        accounts,
-                        ..
-                    } = &mut t.target
-                    {
-                        accounts.retain(|a| a != &id);
-                    }
+            let wildcard_tiers = c.catalog.wildcards.iter_mut().flat_map(|w| &mut w.tiers);
+            for t in c
+                .models
+                .iter_mut()
+                .flat_map(|m| &mut m.tiers)
+                .chain(wildcard_tiers)
+            {
+                if let pill_router_core::routing::TierTarget::SubscriptionPool {
+                    accounts, ..
+                } = &mut t.target
+                {
+                    accounts.retain(|a| a != &id);
                 }
             }
             Ok(())
         })?;
         let wiped = self.db.delete_account(&id)?;
+        // What it discovered goes too: an account re-added under this id
+        // must not inherit discoveries it never made.
+        self.db
+            .delete_discovered_source(DiscoveredSourceKind::Subscription, &id)?;
+        self.router
+            .catalog()
+            .remove_source(DiscoveredSourceKind::Subscription, &id);
         self.router.quotas().remove(&id);
         self.router.locks().clear(&account_key(&id));
         // Its per-model locks too, so a later account with this id starts clean.
@@ -572,9 +582,27 @@ impl ControlPlane {
                 });
             }
             c.models.retain(|m| !m.tiers.is_empty());
+            for w in &mut c.catalog.wildcards {
+                for t in &mut w.tiers {
+                    if let pill_router_core::routing::TierTarget::ApiProviderPool { providers } = &mut t.target {
+                        providers.retain(|p| p != &id);
+                    }
+                }
+                w.tiers.retain(|t| {
+                    !matches!(&t.target, pill_router_core::routing::TierTarget::ApiProviderPool { providers } if providers.is_empty())
+                });
+            }
+            c.catalog.wildcards.retain(|w| !w.tiers.is_empty());
             Ok(())
         })?;
         self.db.delete_api_provider(&id)?;
+        // Its discoveries go too: a provider re-created under this id must
+        // not inherit models it never listed.
+        self.db
+            .delete_discovered_source(DiscoveredSourceKind::ApiProvider, &id)?;
+        self.router
+            .catalog()
+            .remove_source(DiscoveredSourceKind::ApiProvider, &id);
         // A provider re-created under this id starts without old verdicts.
         self.proxy.pool.clear_credit_state(&id);
         Ok(json!({"deleted": id, "routes_updated": referenced}))

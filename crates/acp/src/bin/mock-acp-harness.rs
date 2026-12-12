@@ -41,6 +41,9 @@
 //!
 //! `session/set_model` switches the session's model (echoed by `__echo_model__`);
 //! a `modelId` starting with `bad-` is rejected with an invalid-params error.
+//! A turn on a session whose model starts with `ghost-` fails before any
+//! output with an error naming that model as not found; one starting with
+//! `flaky-` fails with `internal failure` (naming no model).
 //! `mock-set-model-error` makes it fail instead: a JSON-RPC error code, or
 //! `quota` for a usage-limit error.
 //!
@@ -478,6 +481,19 @@ fn main() {
                     .unwrap_or_default();
                 let home_s = home().display().to_string();
                 let (model, cwd) = sessions.get(&sid).cloned().unwrap_or((None, String::new()));
+                let session_model = model.as_deref().unwrap_or_default();
+                if session_model.starts_with("ghost-") || session_model.starts_with("flaky-") {
+                    let message = if session_model.starts_with("ghost-") {
+                        format!("model `{session_model}` not found")
+                    } else {
+                        "internal failure".to_string()
+                    };
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": message}}),
+                    );
+                    continue;
+                }
                 let mut mode = mode();
                 if text.contains("__permission__") && !mode.starts_with("quota") {
                     mode = "permission_marker".into();

@@ -61,6 +61,8 @@ Users can register any number of custom API providers and keys:
 
 Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, `gemini-4-neon`). Each canonical model owns an ordered list of **Tiers**, where each tier is either a **Subscription Pool** (e.g., 5 Claude Code accounts, or 2 Antigravity accounts drawing from `claude_gpt`) or a **Custom API Provider Pool**.
 
+**Resolution order:** explicit `[[models]]` (name, then alias) > **discovered** models (stored in SQLite, never in the config file; a model a subscription account discovered routes to subscription tiers only; otherwise opt-in API providers with `discovery.enabled`, filtered live by `include`/`exclude`) > **wildcards** at request time only (custom `[[catalog.wildcards]]` in order, then case-sensitive built-in prefixes `gpt-`/`o1`/`o3`/`o4`/`codex-` → Codex, `claude-` → Claude Code, `gemini-` → Antigravity (image models excluded), `muse-` → Muse, each only with an enabled account). Wildcard names are limited to `[A-Za-z0-9._:@+-]` with no `..`. Wildcards are never listed by `/v1/models` or `/v1/capabilities`. A definitive upstream `model_not_found` for the requested model, or a harness rejecting the name on every account, puts a wildcard model in a bounded negative cache (`catalog.negative_cache_ttl_secs`): repeats answer `404` without reaching an upstream. A harness rejecting a model locks only that `(account, model)` pair, never the whole account; plan refusals, `429`, `5xx`, `401` and `403` never feed the negative cache.
+
 ### Internal Quota Bucket Graph
 - Each account owns 1..N live **Quota Buckets**:
   - `five_hour` (rolling 5h session window)

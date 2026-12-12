@@ -325,6 +325,32 @@ async fn refusals_and_other_failures_never_poison_the_negative_cache() {
 }
 
 #[tokio::test]
+async fn model_not_found_about_another_model_never_poisons_the_cache() {
+    for body in [
+        // A tool's model, flagged by `param`.
+        json!({"error": {"code": "model_not_found", "param": "tools[0].model",
+                         "message": "The model `gpt-wild` does not exist"}}),
+        // Another model, named in the message.
+        json!({"error": {"code": "model_not_found", "message": "The model `gpt-fallback-x` does not exist"}}),
+        json!({"error": {"type": "not_found_error", "message": "model: gpt-wild-mini"}}),
+    ] {
+        let up = Codex::default();
+        let (api, _) = api_mock().await;
+        let h = harness(&up.spawn().await, &api);
+        up.fail("gpt-wild", 404, body.clone());
+        let (st, text) = ask(&h, "gpt-wild").await;
+        assert_ne!(st, 200, "{body}: {text}");
+        assert!(
+            !h.router.catalog().is_negative("gpt-wild", h.router.now()),
+            "{body} poisoned the negative cache"
+        );
+        // The repeat still reaches the upstream.
+        let _ = ask(&h, "gpt-wild").await;
+        assert_eq!(up.hits_for("gpt-wild"), 2, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn explicit_routes_never_touch_the_negative_cache() {
     let up = Codex::default();
     let (api, _) = api_mock().await;

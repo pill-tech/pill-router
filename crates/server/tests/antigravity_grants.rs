@@ -2504,3 +2504,87 @@ async fn operator_catalog_views_name_sources_and_wildcards() {
             .unwrap();
     assert_eq!(r["source"]["kind"], "explicit");
 }
+
+#[tokio::test]
+async fn removing_a_source_forgets_its_discoveries() {
+    use pill_router_core::catalog::DiscoveredSourceKind as Kind;
+    let h = harness(&["ag-a", "ag-b"]).await;
+    let cat = h.s.pool.catalog().clone();
+    let now = h.s.pool.now();
+    h.s.control
+        .api_provider_upsert(json!({
+            "id": "disc-p",
+            "dialect": "openai_chat",
+            "base_url": "https://example.invalid/v1",
+            "discovery": {"enabled": true}
+        }))
+        .await
+        .unwrap();
+    let one = |id: &str| vec![(id.to_string(), None, false)];
+    cat.record_discovery(&h.s.db, Kind::Subscription, "ag-a", &one("gemini-9-a"), now)
+        .unwrap();
+    cat.record_discovery(&h.s.db, Kind::Subscription, "ag-b", &one("gemini-9-b"), now)
+        .unwrap();
+    cat.record_discovery(&h.s.db, Kind::ApiProvider, "disc-p", &one("llama-9-p"), now)
+        .unwrap();
+    let held = |kind: Kind, id: &str| {
+        let in_db =
+            h.s.db
+                .list_discovered_models()
+                .unwrap()
+                .iter()
+                .any(|m| m.source_kind == kind && m.source_id == id);
+        let in_memory = cat
+            .discovered()
+            .iter()
+            .any(|m| m.source_kind == kind && m.source_id == id);
+        (in_db, in_memory)
+    };
+    assert_eq!(held(Kind::ApiProvider, "disc-p"), (true, true));
+
+    h.s.control
+        .api_provider_delete(json!({"id": "disc-p"}))
+        .await
+        .unwrap();
+    assert_eq!(held(Kind::ApiProvider, "disc-p"), (false, false));
+
+    h.s.control
+        .account_remove(json!({"account_id": "ag-a"}))
+        .await
+        .unwrap();
+    assert_eq!(held(Kind::Subscription, "ag-a"), (false, false));
+    // Other sources are untouched.
+    assert_eq!(held(Kind::Subscription, "ag-b"), (true, true));
+}
+
+#[tokio::test]
+async fn discovery_models_path_must_stay_on_the_provider_host() {
+    let h = harness(&["ag-a"]).await;
+    for bad in [
+        "https://evil.invalid/models",
+        "//evil.invalid/models",
+        "/v1/../models",
+        "/models?key=x",
+    ] {
+        let err =
+            h.s.control
+                .api_provider_upsert(json!({
+                    "id": "disc-p",
+                    "dialect": "openai_chat",
+                    "base_url": "https://example.invalid/v1",
+                    "discovery": {"enabled": true, "models_path": bad}
+                }))
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("models_path"), "{bad}: {err}");
+    }
+    h.s.control
+        .api_provider_upsert(json!({
+            "id": "disc-p",
+            "dialect": "openai_chat",
+            "base_url": "https://example.invalid/v1",
+            "discovery": {"enabled": true, "models_path": "/models"}
+        }))
+        .await
+        .unwrap();
+}

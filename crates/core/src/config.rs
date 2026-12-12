@@ -917,6 +917,14 @@ impl RouterConfig {
                     }
                 }
             }
+            if let Some(path) = &p.discovery.models_path {
+                validate_models_path(path).map_err(|why| {
+                    CoreError::Config(format!(
+                        "api provider `{}` discovery.models_path {why}",
+                        p.id
+                    ))
+                })?;
+            }
         }
         Ok(())
     }
@@ -1154,6 +1162,38 @@ fn strip_nulls(v: &mut serde_json::Value) {
         serde_json::Value::Array(a) => a.iter_mut().for_each(strip_nulls),
         _ => {}
     }
+}
+
+/// `discovery.models_path` is joined onto the provider's `base_url`, and the
+/// provider's key goes with the request, so it must stay a plain relative
+/// path on that host: no scheme, no `//` authority, no `..`, no query or
+/// fragment, no whitespace or control bytes. One leading `/` is allowed.
+fn validate_models_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("must not be empty");
+    }
+    if path.trim() != path {
+        return Err("must have no leading or trailing whitespace");
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("must not contain whitespace or control characters");
+    }
+    if path.contains("://") || path.starts_with("//") {
+        return Err("must be a path on the provider's host, not a URL");
+    }
+    if path.contains('\\') {
+        return Err("must not contain `\\`");
+    }
+    if path.contains("..") {
+        return Err("must not contain `..`");
+    }
+    if path.contains('?') || path.contains('#') {
+        return Err("must not contain `?` or `#`");
+    }
+    if path.len() > 256 {
+        return Err("is longer than 256 bytes");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1714,6 +1754,55 @@ mod tests {
             ))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn discovery_models_path_must_stay_on_the_provider_host() {
+        let with_path = |path: &str| {
+            format!(
+                r#"
+                [[api_providers]]
+                id = "paid"
+                dialect = "openai_chat"
+                base_url = "https://example.invalid/v1"
+                [api_providers.discovery]
+                enabled = true
+                models_path = {path:?}
+                "#
+            )
+        };
+        for ok in [
+            "models",
+            "/models",
+            "/v1/models",
+            "v1beta/models",
+            "api/v2/models.json",
+        ] {
+            assert!(
+                RouterConfig::parse(&with_path(ok)).is_ok(),
+                "rejected {ok:?}"
+            );
+        }
+        for bad in [
+            "",
+            " /models",
+            "/models ",
+            "/mod els",
+            "/models\t",
+            "https://evil.invalid/models",
+            "//evil.invalid/models",
+            "/../models",
+            "/v1/../../models",
+            "..",
+            "/models?key=x",
+            "/models#x",
+            "\\\\evil\\models",
+        ] {
+            let err = RouterConfig::parse(&with_path(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("discovery.models_path"), "{bad:?}: {err}");
+        }
     }
 
     #[cfg(unix)]

@@ -125,6 +125,15 @@ const LOCKED_TRANSIENT: &str = "LOCKED:Transient";
 /// serve the model at all" (a 400) from "out of capacity for now" (a 503).
 pub const MODEL_UNSUPPORTED: &str = "MODEL_UNSUPPORTED";
 
+/// Lock reason for an account whose harness rejected the model it was asked
+/// to select (`session/set_model` or the model option). Locked on
+/// [`account_model_key`] only, for [`HARNESS_MODEL_REJECT_LOCK_SECS`]: a
+/// client-chosen model name can never take a whole account out of service.
+pub const HARNESS_MODEL_REJECTED: &str = "harness rejected this model";
+
+/// How long a harness model rejection keeps the (account, model) pair off.
+pub const HARNESS_MODEL_REJECT_LOCK_SECS: i64 = 300;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutePlan {
     pub model: String,

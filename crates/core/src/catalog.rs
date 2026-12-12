@@ -35,15 +35,31 @@ pub const NEGATIVE_CACHE_CAPACITY: usize = 2048;
 pub const MAX_PATTERN_LEN: usize = 128;
 
 /// Longest model name a wildcard route accepts. Longer names (and names
-/// with whitespace or control characters) never match a wildcard.
+/// outside [`wildcard_model_name_ok`]'s charset) never match a wildcard.
 pub const MAX_WILDCARD_MODEL_LEN: usize = 128;
 
 /// `*`-only glob match, ASCII case-insensitive. Iterative with a single
 /// backtrack point, so it runs in `O(pattern * text)` at worst and can never
 /// blow up on hostile input (no regex, no recursion).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    glob_match_with(pattern, text, false)
+}
+
+/// [`glob_match`], but bytes must match exactly (ASCII case-sensitive).
+pub fn glob_match_case_sensitive(pattern: &str, text: &str) -> bool {
+    glob_match_with(pattern, text, true)
+}
+
+fn glob_match_with(pattern: &str, text: &str, case_sensitive: bool) -> bool {
     let p = pattern.as_bytes();
     let t = text.as_bytes();
+    let eq = |a: u8, b: u8| {
+        if case_sensitive {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(&b)
+        }
+    };
     let (mut pi, mut ti) = (0usize, 0usize);
     // Position after the last `*` seen, and where in `t` it started matching.
     let mut star: Option<(usize, usize)> = None;
@@ -51,7 +67,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
         if pi < p.len() && p[pi] == b'*' {
             pi += 1;
             star = Some((pi, ti));
-        } else if pi < p.len() && p[pi].eq_ignore_ascii_case(&t[ti]) {
+        } else if pi < p.len() && eq(p[pi], t[ti]) {
             pi += 1;
             ti += 1;
         } else if let Some((sp, st)) = star {
@@ -191,8 +207,12 @@ pub const BUILTIN_WILDCARDS: &[BuiltinWildcard] = &[
 impl BuiltinWildcard {
     /// Whether this rule routes `model` (pattern match minus exclusions:
     /// Gemini image models never go to Antigravity chat accounts).
+    ///
+    /// The prefix match is case-sensitive: `Claude-Opus-5-5` must not slip
+    /// past an explicit `claude-opus-5-5` route onto a wildcard. The image
+    /// exclusions stay case-insensitive.
     pub fn matches(&self, model: &str) -> bool {
-        if !glob_match(self.pattern, model) {
+        if !glob_match_case_sensitive(self.pattern, model) {
             return false;
         }
         if self.provider == SubscriptionProvider::Antigravity {
@@ -611,11 +631,17 @@ pub fn stale_cutoff(cfg: &RouterConfig, now: DateTime<Utc>) -> DateTime<Utc> {
     now - Duration::seconds(secs)
 }
 
-/// A name a wildcard may route: short, printable ASCII, no whitespace.
-fn wildcard_model_name_ok(model: &str) -> bool {
+/// A name a wildcard may route: 1-128 bytes of `[A-Za-z0-9._:@+-]` and no
+/// `..`. The name is client-chosen and reaches upstream URL paths and
+/// harness commands, so nothing that could alter a path, query or fragment
+/// (`/ ? # % \`, whitespace, control bytes) is allowed.
+pub fn wildcard_model_name_ok(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= MAX_WILDCARD_MODEL_LEN
-        && model.bytes().all(|b| b.is_ascii_graphic())
+        && !model.contains("..")
+        && model.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'+' | b'-')
+        })
 }
 
 fn has_enabled_account(cfg: &RouterConfig, provider: SubscriptionProvider) -> bool {
@@ -1056,6 +1082,78 @@ mod tests {
                 .all(|r| !r.source.is_wildcard())
         );
         assert!(cat.resolve_listed(&c, "gpt-7", t0()).is_none());
+    }
+
+    #[test]
+    fn wildcard_names_are_restricted_to_a_safe_charset() {
+        let mut c = cfg();
+        c.catalog.wildcards = vec![WildcardRoute {
+            pattern: "x-*".into(),
+            image_generation: false,
+            tiers: vec![RouteTier {
+                name: None,
+                strategy: RoutingStrategy::OptimalDefault,
+                target: TierTarget::ApiProviderPool {
+                    providers: vec!["paid-a".into()],
+                },
+            }],
+        }];
+        c.validate().unwrap();
+        let cat = ModelCatalog::new();
+        for ok in [
+            "gemini-5-pro",
+            "gpt-7.1",
+            "claude-opus-5@20261201",
+            "gpt-7:ft+org_1",
+            "x-a.b_c:d@e+f-g",
+        ] {
+            assert!(wildcard_model_name_ok(ok), "{ok}");
+            assert!(cat.resolve(&c, ok, t0()).is_some(), "{ok}");
+        }
+        for bad in [
+            "gemini-x/../../v1beta/cachedContents?",
+            "gemini-x/y",
+            "gemini-x?alt=sse",
+            "gemini-x#frag",
+            "gemini-x%2F..",
+            "gemini-x\\y",
+            "gemini-x..y",
+            "x-..",
+            "x-a/b",
+            "x-a?b",
+            "x-a#b",
+            "x-a%41",
+            "x-a b",
+            "x-a\u{7f}",
+            "x-\u{e9}",
+        ] {
+            assert!(!wildcard_model_name_ok(bad), "{bad:?}");
+            assert!(cat.resolve(&c, bad, t0()).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn builtin_wildcard_prefixes_are_case_sensitive() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        for odd in [
+            "Claude-Opus-5-5",
+            "CLAUDE-x",
+            "GPT-7",
+            "Gpt-7",
+            "O3-pro",
+            "Gemini-5-pro",
+            "Codex-max",
+        ] {
+            assert!(cat.resolve(&c, odd, t0()).is_none(), "{odd}");
+        }
+        // Image exclusions stay case-insensitive.
+        assert!(cat.resolve(&c, "gemini-IMAGEN-4", t0()).is_none());
+        assert!(cat.resolve(&c, "gemini-4-flash-Image", t0()).is_none());
+        // Custom wildcards and discovery globs keep matching case-insensitively.
+        assert!(glob_match("GPT-*", "gpt-7"));
+        assert!(!glob_match_case_sensitive("GPT-*", "gpt-7"));
+        assert!(glob_match_case_sensitive("gpt-*", "gpt-7"));
     }
 
     #[test]

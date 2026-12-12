@@ -23,12 +23,14 @@
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
+use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
 use pill_router_core::quota::{AccountQuota, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
-    Candidate, LockKind, ModelPoolRouter, PlannedTierKind, RouteError, SessionGuard, SessionKey,
-    SessionKeySource, account_key,
+    Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, ModelPoolRouter,
+    PlannedTierKind, RouteError, SessionGuard, SessionKey, SessionKeySource, account_key,
+    account_model_key,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
@@ -372,7 +374,34 @@ enum Failure {
     },
     /// The account is at its concurrent session limit (not its fault).
     AtCapacity,
+    /// The harness rejected the model itself (client-safe message). Kept
+    /// only while every failure so far was one: see [`note_model_rejected`].
+    ModelUnsupported(String),
     Other(String),
+}
+
+/// Remember that a candidate's harness rejected the model. Any other
+/// failure already seen wins (the model may still be servable once that
+/// clears), so the session reports `ModelUnsupported` only when every
+/// candidate that failed rejected the model.
+fn note_model_rejected(session: &RoutedSession, client_message: String) {
+    let mut last = session.last_error.lock();
+    if matches!(*last, None | Some(Failure::ModelUnsupported(_))) {
+        *last = Some(Failure::ModelUnsupported(client_message));
+    }
+}
+
+/// Whether a failed model selection is the harness's own answer, as opposed
+/// to a local transport failure (timeout, dead or closed harness) that says
+/// nothing about the model.
+fn is_harness_answer(e: &RpcError) -> bool {
+    const LOCAL: [&str; 4] = [
+        "harness did not answer",
+        "harness is not running",
+        "harness stdin closed",
+        "harness dropped the request",
+    ];
+    !LOCAL.iter().any(|p| e.message.starts_with(p))
 }
 
 /// Remember that a candidate was at its concurrent session limit, unless
@@ -568,6 +597,11 @@ struct RoutedSession {
     /// Pinned to one account by the HTTP bridge: no failover, no locks, no pool bookkeeping
     /// (the proxy's own failover loop owns those decisions).
     pinned: bool,
+    /// The model's route was discovered or matched a wildcard when the
+    /// session opened. Such a route can stop resolving (negative cache,
+    /// aged-out discovery, catalog switched off): a later bind then fails
+    /// instead of running the harness's default model under this name.
+    dynamic_route: bool,
     candidates: Mutex<VecDeque<Candidate>>,
     binding: tokio::sync::Mutex<Option<Binding>>,
     /// `(harness, harness session id)` of the current binding, for cancellation.
@@ -1212,8 +1246,19 @@ impl AcpRouter {
         if candidates.is_empty() {
             return Err(AcpError::NoCapacity(model));
         }
-        self.open_session(plan.model.clone(), model, opts, candidates, false)
-            .await
+        let opened = self
+            .open_session(plan.model.clone(), model, opts, candidates, false)
+            .await;
+        // Every harness of a wildcard route rejected the name: it is not a
+        // model anyone here serves, so repeats fail fast without a harness.
+        if matches!(opened, Err(AcpError::ModelUnsupported(_))) && plan.source.is_wildcard() {
+            self.pool.catalog().record_negative(
+                &plan.model,
+                self.pool.now(),
+                cfg.catalog.negative_cache_ttl_secs,
+            );
+        }
+        opened
     }
 
     /// `model` is the canonical route name; `requested_model` is what the
@@ -1226,6 +1271,12 @@ impl AcpRouter {
         candidates: VecDeque<Candidate>,
         pinned: bool,
     ) -> AcpResult<Arc<RoutedSession>> {
+        let dynamic_route = {
+            let cfg = self.config.current();
+            self.pool
+                .resolve_route(&cfg, &model)
+                .is_some_and(|r| r.source != RouteSource::Explicit)
+        };
         let session = Arc::new(RoutedSession {
             id: format!("pr-{}", uuid::Uuid::new_v4().simple()),
             model,
@@ -1234,6 +1285,7 @@ impl AcpRouter {
             mcp_servers: opts.mcp_servers,
             session_key: opts.session_key,
             pinned,
+            dynamic_route,
             candidates: Mutex::new(candidates),
             binding: tokio::sync::Mutex::new(None),
             current: Mutex::new(None),
@@ -1439,6 +1491,10 @@ impl AcpRouter {
                 resets_at,
             },
             Some(Failure::AtCapacity) => AcpError::AtCapacity(session.requested_model.clone()),
+            Some(Failure::ModelUnsupported(e)) => AcpError::ModelUnsupported(format!(
+                "no harness could serve `{}` ({e})",
+                session.requested_model
+            )),
             Some(Failure::Other(e)) => AcpError::Unavailable(format!(
                 "no harness could serve `{}` ({e})",
                 session.requested_model
@@ -1551,6 +1607,15 @@ impl AcpRouter {
         session: &Arc<RoutedSession>,
         mut reused: Option<(String, SessionPermit)>,
     ) -> AcpResult<Binding> {
+        // A discovered or wildcard route that no longer resolves: never
+        // bind (and so never run the harness's default model) under its name.
+        if session.dynamic_route {
+            let cfg = self.config.current();
+            if self.pool.resolve_route(&cfg, &session.model).is_none() {
+                drop(reused);
+                return Err(AcpError::UnknownModel(session.requested_model.clone()));
+            }
+        }
         // Candidates that were at their concurrent session limit: skipped
         // for the others, and waited on only once those are used up.
         let mut deferred_full: Vec<Candidate> = Vec::new();
@@ -1568,6 +1633,23 @@ impl AcpRouter {
                         && cand.wait_ms.is_none()
                         && self.pool.locks().get(&key, now).is_some()
                     {
+                        continue;
+                    }
+                    // This account's harness (or plan) refused the model
+                    // since the session was planned: skip it for this model.
+                    let pair_lock = if session.pinned {
+                        None
+                    } else {
+                        let pair = account_model_key(&cand.account_id, &session.model);
+                        self.pool.locks().get(&pair, now)
+                    };
+                    if let Some(l) = pair_lock.filter(|l| l.kind == LockKind::Hard) {
+                        if l.reason == HARNESS_MODEL_REJECTED {
+                            note_model_rejected(
+                                session,
+                                format!("harness rejected model `{}`", session.requested_model),
+                            );
+                        }
                         continue;
                     }
                     if let Some(ms) = cand.wait_ms {
@@ -1796,6 +1878,7 @@ impl AcpRouter {
                     // The operator record names the harness model; the client
                     // only ever sees the model it asked for.
                     let mut client = None;
+                    let rejected = !e.is_quota() && is_harness_answer(&e);
                     if !e.is_quota() {
                         let asked = &session.requested_model;
                         if e.code == codes::METHOD_NOT_FOUND {
@@ -1808,7 +1891,35 @@ impl AcpRouter {
                             client = Some(format!("harness rejected model `{asked}`"));
                         }
                     }
-                    self.note_failure(session, &account.id, "set_model", &e, client);
+                    if rejected {
+                        // The harness answered: this account cannot run this
+                        // model. Only the (account, model) pair is affected;
+                        // the account keeps serving every other model.
+                        self.record_error(
+                            &session.model,
+                            &key,
+                            "set_model",
+                            ErrorProvenance::Upstream,
+                            &e.message,
+                        );
+                        if !session.pinned {
+                            self.pool.observe_rejection(
+                                &account_model_key(&account.id, &session.model),
+                                LockKind::Hard,
+                                Some(chrono::Duration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)),
+                                None,
+                                HARNESS_MODEL_REJECTED,
+                            );
+                        }
+                        note_model_rejected(
+                            session,
+                            client.unwrap_or_else(|| {
+                                format!("harness rejected model `{}`", session.requested_model)
+                            }),
+                        );
+                    } else {
+                        self.note_failure(session, &account.id, "set_model", &e, client);
+                    }
                     continue;
                 }
             }

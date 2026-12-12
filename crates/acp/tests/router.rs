@@ -1255,7 +1255,7 @@ async fn rejected_config_option_model_fails_over_with_a_clear_error() {
     // The client sees the model it asked for; the operator record keeps the
     // harness model.
     assert!(
-        matches!(&err, pill_router_acp::AcpError::Unavailable(m)
+        matches!(&err, pill_router_acp::AcpError::ModelUnsupported(m)
             if m.contains("claude-opus-5-5") && !m.contains("bad-model")),
         "{err:?}"
     );
@@ -1392,7 +1392,7 @@ async fn failed_model_option_retry_names_set_config_option_and_fails_over() {
             .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
             .await
             .unwrap_err();
-        let pill_router_acp::AcpError::Unavailable(msg) = &err else {
+        let pill_router_acp::AcpError::ModelUnsupported(msg) = &err else {
             panic!("{code}: {err:?}");
         };
         assert!(msg.contains("claude-opus-5-5"), "{code}: {msg}");
@@ -1472,33 +1472,70 @@ async fn headless_mode_reads_config_options_returned_by_model_selection() {
 }
 
 #[tokio::test]
-async fn rejected_harness_model_fails_over_without_locking() {
+async fn rejected_harness_model_locks_only_the_model_pair() {
     let e = env("strict_priority");
     set_harness_model(&e, Some("bad-model"));
-    // Pinned (proxy) path: a non-quota error the proxy fails over on.
+    // Pinned (proxy) path: a typed model rejection the proxy fails over on;
+    // the proxy owns the locks, so none is taken here.
     let err = e
         .router
         .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, pill_router_acp::AcpError::Unavailable(m)
+        matches!(&err, pill_router_acp::AcpError::ModelUnsupported(m)
             if m.contains("claude-opus-5-5") && !m.contains("bad-model")),
         "{err:?}"
     );
+    assert_eq!(err.to_rpc().code, codes::INVALID_PARAMS);
     assert!(operator_errors_mention(&e, "bad-model"));
-    // Pooled path: every account rejects the model; nobody is locked.
+    let now = e.pool.now();
+    assert!(e.pool.locks().get("acct:a1:claude-opus-5-5", now).is_none());
+    // Pooled path: every account rejects the model. Only the (account,
+    // model) pairs are locked; no account is locked as a whole.
     let err = e
         .router
         .run_prompt("claude-opus-5-5", None, text("hi"))
         .await
         .unwrap_err();
     assert!(
-        matches!(err, pill_router_acp::AcpError::Unavailable(_)),
+        matches!(err, pill_router_acp::AcpError::ModelUnsupported(_)),
         "{err:?}"
     );
-    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
-    assert!(e.pool.locks().get("acct:a2", e.pool.now()).is_none());
+    let now = e.pool.now();
+    for a in ["a1", "a2"] {
+        assert!(
+            e.pool.locks().get(&format!("acct:{a}"), now).is_none(),
+            "{a}"
+        );
+        let pair = e
+            .pool
+            .locks()
+            .get(&format!("acct:{a}:claude-opus-5-5"), now)
+            .unwrap_or_else(|| panic!("{a}: no pair lock"));
+        assert_eq!(pair.kind, LockKind::Hard, "{a}");
+        assert_eq!(
+            pair.reason,
+            pill_router_core::routing::HARNESS_MODEL_REJECTED
+        );
+    }
+    // A repeat is refused without opening a harness session.
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    let before = std::fs::read_to_string(home.join("mock-methods.log"))
+        .unwrap_or_default()
+        .matches("session/new")
+        .count();
+    assert!(
+        e.router
+            .run_prompt("claude-opus-5-5", None, text("hi"))
+            .await
+            .is_err()
+    );
+    let after = std::fs::read_to_string(home.join("mock-methods.log"))
+        .unwrap_or_default()
+        .matches("session/new")
+        .count();
+    assert_eq!(before, after);
 }
 
 #[tokio::test]
@@ -2190,7 +2227,7 @@ async fn alias_session_rejected_harness_model_never_names_the_harness_model() {
         )
         .await
         .unwrap_err();
-        assert_eq!(err.code, codes::NO_CAPACITY, "{harness_model}: {err:?}");
+        assert_eq!(err.code, codes::INVALID_PARAMS, "{harness_model}: {err:?}");
         let full = serde_json::to_string(&err).unwrap();
         assert!(
             err.message
@@ -2212,7 +2249,7 @@ async fn alias_session_rejected_harness_model_never_names_the_harness_model() {
             .unwrap_err();
         let pmsg = perr.to_string();
         assert!(
-            matches!(perr, pill_router_acp::AcpError::Unavailable(_)),
+            matches!(perr, pill_router_acp::AcpError::ModelUnsupported(_)),
             "{pmsg}"
         );
         assert!(pmsg.contains(ALIAS), "{pmsg}");
@@ -2317,6 +2354,102 @@ async fn wildcard_model_selects_itself_in_the_harness() {
     .await;
     let all = format!("{events:?}");
     assert!(all.contains("model=claude-fable-9"), "{all}");
+}
+
+#[tokio::test]
+async fn rebind_of_a_wildcard_session_fails_once_its_route_stops_resolving() {
+    for stop in ["negative", "wildcards_off", "catalog_off"] {
+        let e = env("strict_priority");
+        let mut c = Client::new(e.router.clone());
+        let r = c
+            .call(
+                "session/new",
+                json!({"cwd": "/tmp", "mcpServers": [], "model": "claude-wild-7"}),
+            )
+            .await
+            .unwrap();
+        let sid = r["sessionId"].as_str().unwrap().to_string();
+        c.prompt(&sid, "hi __echo_model__").await.unwrap();
+        let first = chunk_texts(&c.drain()).join(" ");
+        assert!(first.contains("model=claude-wild-7"), "{stop}: {first}");
+
+        if stop == "negative" {
+            e.pool
+                .catalog()
+                .record_negative("claude-wild-7", e.pool.now(), 300);
+        } else {
+            e.config
+                .update(|c| {
+                    if stop == "wildcards_off" {
+                        c.catalog.wildcard_enabled = false;
+                    } else {
+                        c.catalog.enabled = false;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        // The harness dies between turns: the next turn must rebind.
+        let account = e.router.sessions()[0].account_id.clone().unwrap();
+        e.harness.stop(&account).await;
+        let err = c.prompt(&sid, "again __echo_model__").await.unwrap_err();
+        assert_eq!(err.code, codes::NO_CAPACITY, "{stop}: {err:?}");
+        assert!(
+            err.message.contains("unknown model `claude-wild-7`"),
+            "{stop}: {}",
+            err.message
+        );
+        // Nothing ran on the harness's default model under this name.
+        let texts = chunk_texts(&c.drain()).join(" ");
+        assert!(!texts.contains("model="), "{stop}: {texts}");
+    }
+}
+
+#[tokio::test]
+async fn wildcard_name_every_harness_rejects_is_negative_cached_without_account_locks() {
+    let mut cfg = common::base_config("strict_priority");
+    cfg.catalog.wildcards = vec![pill_router_core::config::WildcardRoute {
+        pattern: "bad-*".into(),
+        image_generation: false,
+        tiers: vec![pill_router_core::routing::RouteTier {
+            name: None,
+            strategy: pill_router_core::routing::RoutingStrategy::OptimalDefault,
+            target: pill_router_core::routing::TierTarget::SubscriptionPool {
+                provider: SubscriptionProvider::ClaudeCode,
+                accounts: Vec::new(),
+                harness_model: None,
+            },
+        }],
+    }];
+    let e = common::env_with(cfg);
+    let mut c = Client::new(e.router.clone());
+    let new = |m: &str| json!({"cwd": "/tmp", "mcpServers": [], "model": m});
+    let err = c.call("session/new", new("bad-wild-1")).await.unwrap_err();
+    assert_eq!(err.code, codes::INVALID_PARAMS, "{err:?}");
+    assert!(err.message.contains("bad-wild-1"), "{}", err.message);
+    let now = e.pool.now();
+    assert!(e.pool.catalog().is_negative("bad-wild-1", now));
+    for a in ["a1", "a2"] {
+        assert!(
+            e.pool.locks().get(&format!("acct:{a}"), now).is_none(),
+            "{a}"
+        );
+    }
+    // Every other model keeps flowing on the same accounts.
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "still here").await.unwrap();
+    // The repeat answers at once, without opening a harness session.
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    let opened = || {
+        std::fs::read_to_string(home.join("mock-methods.log"))
+            .unwrap_or_default()
+            .matches("session/new")
+            .count()
+    };
+    let before = opened();
+    let err = c.call("session/new", new("bad-wild-1")).await.unwrap_err();
+    assert!(err.message.contains("unknown model"), "{}", err.message);
+    assert_eq!(opened(), before);
 }
 
 #[tokio::test]

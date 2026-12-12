@@ -13,8 +13,9 @@ use pill_router_core::quota::{
     DISABLED, SCOPED_FALLBACK_GENERAL_FULL_PCT, scoped_weekly_matches_model,
 };
 use pill_router_core::routing::{
-    AffinityDecision, LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan,
-    SessionGuard, SessionKey, account_key, account_model_key, api_key, api_model_key, session_hash,
+    AffinityDecision, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind,
+    MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey,
+    account_key, account_model_key, api_key, api_model_key, session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -188,23 +189,65 @@ fn model_unsupported_everywhere(
     remaining: &[String],
     unsupported: &HashMap<String, String>,
 ) -> Option<String> {
-    let mut reason = None;
+    refusal_reasons(skipped, remaining, unsupported)?
+        .into_iter()
+        .next()
+}
+
+/// Every refusal reason behind [`model_unsupported_everywhere`], in order
+/// (`None` under the same conditions, or when nothing refused).
+fn refusal_reasons(
+    skipped: &[(String, String)],
+    remaining: &[String],
+    unsupported: &HashMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut reasons = Vec::new();
     for (key, why) in skipped {
         if remaining.contains(key) {
             continue;
         }
         match why.strip_prefix(MODEL_UNSUPPORTED) {
-            Some(r) => {
-                reason.get_or_insert_with(|| r.trim_start_matches(':').to_string());
-            }
+            Some(r) => reasons.push(r.trim_start_matches(':').to_string()),
             None if why == DISABLED => {}
             None => return None,
         }
     }
     for key in remaining {
-        reason.get_or_insert(unsupported.get(key)?.clone());
+        reasons.push(unsupported.get(key)?.clone());
     }
-    reason
+    (!reasons.is_empty()).then_some(reasons)
+}
+
+/// Whether every target of a wildcard route refused the model because its
+/// harness rejected the name itself (not a plan refusal: that model exists).
+/// Then nobody here serves it, and the miss may be negative-cached.
+fn harness_rejected_everywhere(
+    skipped: &[(String, String)],
+    remaining: &[String],
+    unsupported: &HashMap<String, String>,
+) -> bool {
+    refusal_reasons(skipped, remaining, unsupported)
+        .is_some_and(|r| r.iter().all(|x| x == HARNESS_MODEL_REJECTED))
+}
+
+/// The client 404 for a model nothing routes (or a wildcard model every
+/// harness rejected).
+fn unknown_model_response(state: &ProxyState, client: ApiDialect, model: &str) -> Response {
+    record_error(
+        state,
+        ErrorProvenance::Local,
+        model,
+        None,
+        Some(404),
+        "unknown_model",
+        "model has no route",
+    );
+    error_response(
+        client,
+        StatusCode::NOT_FOUND,
+        "not_found_error",
+        &format!("unknown model `{model}`"),
+    )
 }
 
 /// The client 400 for a model no account's plan in the route includes.
@@ -744,6 +787,7 @@ enum Mode {
     Translate,
 }
 
+#[derive(Clone)]
 struct Target<'a> {
     key: String,
     upstream_dialect: Option<ApiDialect>,
@@ -2588,7 +2632,12 @@ impl<'a> Engine<'a> {
     /// refusals and every other failure never touch the cache.
     fn note_model_not_found(&self, status: Option<StatusCode>, text: &str, upstream_model: &str) {
         if !self.plan.source.is_wildcard()
-            || !crate::canonical::is_definitive_model_not_found(status, text, upstream_model)
+            || !crate::canonical::is_definitive_model_not_found(
+                status,
+                text,
+                &self.plan.model,
+                upstream_model,
+            )
         {
             return;
         }
@@ -3279,7 +3328,8 @@ impl<'a> Engine<'a> {
                 Ok(Err(e)) => return self.backend_error(&target, sent_at, e),
                 Err(_) => {
                     let msg = "timed out starting the harness session";
-                    self.reject(&target, sent_at, ErrorKind::Transient, None, None, msg);
+                    let t = self.harness_failure_target(&target);
+                    self.reject(&t, sent_at, ErrorKind::Transient, None, None, msg);
                     return Ok(Outcome::Next(msg.into()));
                 }
             };
@@ -3311,7 +3361,12 @@ impl<'a> Engine<'a> {
                 if let Some(e) = typed {
                     return self.backend_error(&target, sent_at, e);
                 }
-                self.reject(&target, sent_at, kind, None, None, &message);
+                let t = if kind == ErrorKind::Transient {
+                    self.harness_failure_target(&target)
+                } else {
+                    target.clone()
+                };
+                self.reject(&t, sent_at, kind, None, None, &message);
                 Outcome::Next(message)
             }
             Peek::Empty(info) => {
@@ -3379,6 +3434,44 @@ impl<'a> Engine<'a> {
                 Outcome::Next(e.to_string())
             }
             ExecError::Unsupported(m) => return Err(m.clone()),
+            // The harness rejected the model: lock only the (account, model)
+            // pair, like a plan refusal, and move on. The client gets a 400
+            // (a 404 for a wildcard every harness rejected) only when no
+            // target of the route can serve the model.
+            ExecError::ModelUnsupported(m) => {
+                record_error(
+                    self.state,
+                    ErrorProvenance::Upstream,
+                    &self.plan.model,
+                    Some(&target.key),
+                    None,
+                    "model_unsupported",
+                    m,
+                );
+                if let Some(acct) = target.account {
+                    tracing::warn!(
+                        account = %acct.id,
+                        model = %self.plan.model,
+                        "harness rejected model; locking (account, model) and failing over"
+                    );
+                    self.state.router.observe_rejection(
+                        &account_model_key(&acct.id, &self.plan.model),
+                        LockKind::Hard,
+                        Some(ChronoDuration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)),
+                        None,
+                        HARNESS_MODEL_REJECTED,
+                    );
+                }
+                Outcome::ModelUnsupported {
+                    response: error_response(
+                        self.client(),
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        m,
+                    ),
+                    reason: HARNESS_MODEL_REJECTED.to_string(),
+                }
+            }
             // Busy, not failing: no lock, no failure count, no retry blip.
             ExecError::Busy(m) => Outcome::Next(m.clone()),
             ExecError::Client(m) => Outcome::Client(error_response(
@@ -3388,10 +3481,30 @@ impl<'a> Engine<'a> {
                 m,
             )),
             _ => {
-                self.reject(target, sent_at, e.kind(), None, None, &e.to_string());
+                let t = if e.kind() == ErrorKind::Transient {
+                    self.harness_failure_target(target)
+                } else {
+                    target.clone()
+                };
+                self.reject(&t, sent_at, e.kind(), None, None, &e.to_string());
                 Outcome::Next(e.to_string())
             }
         })
+    }
+
+    /// The target a transient harness failure locks. On a wildcard route the
+    /// model name is client-chosen, so the failure may be about that name
+    /// alone: only the (account, model) pair is locked, never the account,
+    /// and no client string can take an account out of service for every
+    /// other model. Other routes lock the account as before.
+    fn harness_failure_target<'t>(&self, t: &Target<'t>) -> Target<'t> {
+        let mut out = t.clone();
+        if self.plan.source.is_wildcard() {
+            if let Some(a) = t.account {
+                out.key = account_model_key(&a.id, &self.plan.model);
+            }
+        }
+        out
     }
 }
 
@@ -3534,21 +3647,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let plan = match state.router.plan(&cfg, &ctx.model, ctx.session.as_ref()) {
         Ok(p) => p,
         Err(RouteError::UnknownModel(m)) => {
-            record_error(
-                state,
-                ErrorProvenance::Local,
-                &m,
-                None,
-                Some(404),
-                "unknown_model",
-                "model has no route",
-            );
-            return error_response(
-                client,
-                StatusCode::NOT_FOUND,
-                "not_found_error",
-                &format!("unknown model `{m}`"),
-            );
+            return unknown_model_response(state, client, &m);
         }
         Err(ref e @ RouteError::NoCapacity { ref skipped, .. }) => {
             if let Some(reason) = model_unsupported_everywhere(skipped, &[], &HashMap::new()) {
@@ -3756,6 +3855,22 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         .flat_map(|t| t.skipped.iter().cloned())
         .collect();
     if let Some(reason) = model_unsupported_everywhere(&skipped, &plan.chain(), &unsupported) {
+        // A wildcard name every harness rejected: no model anyone here
+        // serves. Cache the miss so repeats answer 404 without a harness.
+        if plan.source.is_wildcard()
+            && harness_rejected_everywhere(&skipped, &plan.chain(), &unsupported)
+        {
+            state.router.catalog().record_negative(
+                &plan.model,
+                state.router.now(),
+                cfg.catalog.negative_cache_ttl_secs,
+            );
+            tracing::info!(
+                model = %plan.model,
+                "every harness rejected this wildcard-routed model; refusing it for a while"
+            );
+            return unknown_model_response(state, client, &ctx.model);
+        }
         return match last_unsupported {
             Some(r) => r,
             None => model_unsupported_response(state, client, &ctx.model, &reason),

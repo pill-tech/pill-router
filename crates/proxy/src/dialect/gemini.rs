@@ -20,12 +20,33 @@ fn thinking_off_needs_zero_budget(upstream_model: &str) -> bool {
     id.starts_with("gemini-2.5-flash") && !id.starts_with("gemini-2.5-flash-image")
 }
 
+/// `upstream_model` as one URL path segment: RFC 3986 unreserved bytes and
+/// `:@+` pass through, everything else (`/ ? # % \`, whitespace, non-ASCII)
+/// is percent-encoded, so a model id can never change the path, add a query
+/// or drop the `:generateContent` verb.
+pub fn encode_model_segment(upstream_model: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(upstream_model.len());
+    for b in upstream_model.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'@' | b'+')
+        {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+    }
+    out
+}
+
 /// Request path relative to the provider base URL.
 pub fn path(upstream_model: &str, stream: bool) -> String {
+    let model = encode_model_segment(upstream_model);
     if stream {
-        format!("/v1beta/models/{upstream_model}:streamGenerateContent?alt=sse")
+        format!("/v1beta/models/{model}:streamGenerateContent?alt=sse")
     } else {
-        format!("/v1beta/models/{upstream_model}:generateContent")
+        format!("/v1beta/models/{model}:generateContent")
     }
 }
 
@@ -311,6 +332,25 @@ pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
 mod tests {
     use super::*;
     use crate::canonical::CanonMessage;
+
+    #[test]
+    fn path_percent_encodes_the_model_segment() {
+        assert_eq!(
+            path("gemini-2.5-pro", false),
+            "/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+        assert_eq!(
+            path("gemini-x/../../v1beta/cachedContents?", false),
+            "/v1beta/models/gemini-x%2F..%2F..%2Fv1beta%2FcachedContents%3F:generateContent"
+        );
+        assert_eq!(
+            path("m?alt=json#f", true),
+            "/v1beta/models/m%3Falt%3Djson%23f:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(encode_model_segment("a%2Fb\\c d"), "a%252Fb%5Cc%20d");
+        assert_eq!(encode_model_segment("m:v@1+x~y_z"), "m:v@1+x~y_z");
+        assert_eq!(encode_model_segment("caf\u{e9}"), "caf%C3%A9");
+    }
 
     #[test]
     fn effort_none_sends_a_zero_budget_only_to_gemini_2_5_flash_and_flash_lite() {

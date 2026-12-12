@@ -37,6 +37,14 @@ pub enum ExecError {
     Unsupported(String),
     #[error("transient upstream failure: {0}")]
     Transient(String),
+    /// The target's harness rejected the requested model (its model
+    /// selection refused it, or the turn failed naming the model as
+    /// unknown). Scoped to the (account, model) pair: the proxy locks only
+    /// that pair, fails over, and answers a client error when every target
+    /// refused. The message is client-safe (it names only the model the
+    /// client asked for).
+    #[error("model unsupported on this target: {0}")]
+    ModelUnsupported(String),
     /// The target is healthy but has no free slot right now (e.g. a harness
     /// account at its concurrent session limit): move on to the next target
     /// at once, without locking or penalising this one.
@@ -56,7 +64,7 @@ impl ExecError {
                 ErrorKind::Transient
             }
             ExecError::Fatal(_) | ExecError::Unsupported(_) => ErrorKind::Other,
-            ExecError::Client(_) => ErrorKind::Invalid,
+            ExecError::Client(_) | ExecError::ModelUnsupported(_) => ErrorKind::Invalid,
         }
     }
 }
