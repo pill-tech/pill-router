@@ -48,7 +48,11 @@ const SCOPE_NAMES = new Map<string, string>([
   ["gemini", "Gemini"],
 ])
 
-/** Codenames some scoped weekly windows go by, as the model family each caps. */
+/**
+ * Codenames some scoped weekly windows go by, as the model family each caps.
+ * Mirrors `SCOPED_WEEKLY_CODENAMES` in `crates/core/src/quota.rs` (with the
+ * `omelette` entry in `SCOPE_NAMES`): change both together.
+ */
 const SCOPE_CODENAMES: [RegExp, string][] = [[/\bomelette\b/gi, "opus"]]
 
 export function scopeName(s: string): string {

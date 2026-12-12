@@ -351,7 +351,10 @@ fn add_scoped_limits(r: &mut PollResult, v: &Value) {
 /// Left as all-models when that is ambiguous. Names match by whole token, in
 /// any casing, with codenames read as their family (see
 /// `scoped_weekly_matches_text`): `An Opus reset` names `omelette`, and
-/// `Fable 5.2 reset` names `claude_fable_5.2`. Only the provider's own grant
+/// `Fable 5.2 reset` names `claude_fable_5.2`. The id and the label must each
+/// name the scope on their own, so a stray digit in one never completes a
+/// version the other leaves out (id `ce_2` with `Fable 5.1 reset` does not
+/// name `claude_fable_5.2`). Only the provider's own grant
 /// id and the label are matched: the `<account_id>:` prefix of `grant.id`
 /// must never pick a scope (an account named `fable-max` is not a hint).
 fn infer_grant_scope(account_id: &str, grant: &mut BankedGrant, scopes: &[String]) {
@@ -362,10 +365,11 @@ fn infer_grant_scope(account_id: &str, grant: &mut BankedGrant, scopes: &[String
         return;
     }
     let raw = raw_grant_id(account_id, &grant.id);
-    let hay = format!("{raw} {}", grant.label);
     let named: Vec<&String> = scopes
         .iter()
-        .filter(|s| scoped_weekly_matches_text(s, &hay))
+        .filter(|s| {
+            scoped_weekly_matches_text(s, raw) || scoped_weekly_matches_text(s, &grant.label)
+        })
         .collect();
     let pick = match (named.as_slice(), scopes) {
         ([one], _) => Some(*one),
@@ -827,6 +831,9 @@ mod tests {
         let fable = json!({"scoped": [{"scope": "Fable", "utilization": 10}]});
         let fable_5_2 = json!({"limits": [{"kind": "weekly_scoped", "percent": 3,
             "scope": {"model": {"display_name": "Claude Fable 5.2"}}}]});
+        // Lowercase lanes the old substring match would have picked.
+        let fable_lower = json!({"seven_day_fable": {"utilization": 10}});
+        let opus_lower = json!({"seven_day_opus": {"utilization": 10}});
         let omelette = GrantScope::Scoped("omelette".into());
         for (second, id, label, want) in [
             (&fable, "r-1", "An Opus reset", omelette.clone()),
@@ -851,6 +858,15 @@ mod tests {
                 GrantScope::Scoped("claude_fable_5.2".into()),
             ),
             (&fable_5_2, "r-1", "Fable 5.1 reset", GrantScope::AllModels),
+            // Id digits never complete a version the label leaves out.
+            (&fable_5_2, "ce_2", "Fable 5.1 reset", GrantScope::AllModels),
+            (&fable_5_2, "r-2", "Fable 5.1 reset", GrantScope::AllModels),
+            (
+                &fable_5_2,
+                "3f2a9c1e-5b7d-4e8a-9123-abcdef012345",
+                "Fable launch reset",
+                GrantScope::AllModels,
+            ),
             (
                 &fable,
                 "r-1",
@@ -860,7 +876,13 @@ mod tests {
             // Substrings are not names.
             (&fable, "r-1", "An octopus reset", GrantScope::AllModels),
             (
-                &fable,
+                &opus_lower,
+                "r-1",
+                "An octopus reset",
+                GrantScope::AllModels,
+            ),
+            (
+                &fable_lower,
                 "unaffable",
                 "One limit reset",
                 GrantScope::AllModels,

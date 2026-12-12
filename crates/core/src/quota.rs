@@ -387,7 +387,9 @@ pub fn resolve_buckets(
 }
 
 /// Codenames some scoped weekly windows go by, with the model family each
-/// one caps (`seven_day_omelette` is the Opus weekly limit).
+/// one caps (`seven_day_omelette` is the Opus weekly limit). The portal keeps
+/// its own copy for display names (`SCOPE_NAMES` and `SCOPE_CODENAMES` in
+/// `web/src/lib/format.ts`): change both together.
 const SCOPED_WEEKLY_CODENAMES: &[(&str, &str)] = &[("omelette", "opus")];
 
 /// Vendor words that name no model family on their own.
@@ -554,16 +556,19 @@ pub fn scoped_weekly_matches_model(scope: &str, model: &str) -> bool {
 /// Whether free text (a banked grant's id or label) names the scoped weekly
 /// bucket `scope`.
 ///
-/// Tokens are compared as in [`scoped_weekly_matches_model`], with three
-/// differences: codenames are read as their family on both sides (scope
-/// `omelette` matches `An Opus reset`, and scope `opus` matches
-/// `omelette-reset`), vendor words are not required (`claude_fable_5.2`
-/// matches `Fable 5.2 reset`), and the text is tokenized whole, since `:`,
-/// `@`, `[` and `/` there are punctuation, not model modifiers
-/// (`Reset: Opus weekly`). Whole tokens only: `fable` does not match
-/// `unaffable`, nor `omelette` match `An octopus reset`.
+/// Tokens are compared as in [`scoped_weekly_matches_model`], and the scope
+/// is reduced to its model id the same way (see `model_base`), so
+/// `claude-opus-4-6[1m]` matches `Opus 4.6 reset` and a modifier-only scope
+/// (`[1m]`) matches nothing. The differences: codenames are read as their
+/// family on both sides (scope `omelette` matches `An Opus reset`, and scope
+/// `opus` matches `omelette-reset`), vendor words are not required
+/// (`claude_fable_5.2` matches `Fable 5.2 reset`), and the text is tokenized
+/// whole, without `model_base`, since `:`, `@`, `[` and `/` there are
+/// punctuation, not model modifiers (`Reset: Opus weekly`). Whole tokens
+/// only: `fable` does not match `unaffable`, nor `omelette` match
+/// `An octopus reset`.
 pub fn scoped_weekly_matches_text(scope: &str, text: &str) -> bool {
-    let Some(mut want) = wanted_tokens(scope) else {
+    let Some(mut want) = wanted_tokens(model_base(scope)) else {
         return false;
     };
     want.retain(|t| !VENDOR_TOKENS.contains(&t.as_str()));
@@ -1068,6 +1073,11 @@ mod tests {
             ("claude", "Claude reset", false),
             ("claude anthropic", "Claude anthropic reset", false),
             ("fable", "", false),
+            // Scopes are reduced to their model id, as for models.
+            ("claude-opus-4-6[1m]", "Opus 4.6 reset", true),
+            ("anthropic/claude-opus-4-6:thinking", "Opus 4.6 reset", true),
+            ("claude-opus-4-6[1m]", "Opus 4.5 reset", false),
+            ("[1m]", "Opus 1m reset", false),
         ] {
             assert_eq!(
                 scoped_weekly_matches_text(scope, text),
