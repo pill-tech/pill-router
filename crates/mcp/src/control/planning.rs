@@ -2,13 +2,12 @@
 
 use chrono::Duration;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::sync::Weak;
 
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::routing::{PlannedTierKind, account_key};
 use pill_router_core::usage::UsageTotals;
-use pill_router_planner::{PlannerInput, ResetPlan, plan, runway_parts};
+use pill_router_planner::{PlannerInput, ResetPlan, plan, plan_run, runway_parts};
 use pill_router_proxy::pool::CreditWarningKind;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
@@ -58,7 +57,12 @@ impl ControlPlane {
     pub async fn quotas_summary(&self) -> Result<Value, ControlError> {
         let cfg = self.config.current();
         let now = self.clock.now();
-        let p = self.build_plan(None)?;
+        let input = self.calibrated_input(None)?;
+        let run = plan_run(&input);
+        let p = &run.plan;
+        let usage_24h = self.db.usage_since(now - Duration::hours(24))?;
+        let lead = self.lead_models(&usage_24h);
+        let capacity = self.capacity_snapshot(&input, &run.calibration, &p.runway, &lead);
 
         // Pooled remaining capacity per canonical model across its subscription candidates.
         let mut models = Vec::new();
@@ -75,25 +79,28 @@ impl ControlPlane {
                     }
                 }
             }
-            let pooled = if remaining.is_empty() {
-                0.0
-            } else {
-                remaining.iter().sum::<f64>() / remaining.len() as f64
-            };
+            // Tier-weighted share the model can draw now (each account
+            // bounded by its tightest window; skipped accounts count as 0).
+            let truthful = self.model_capacity(&cfg, &m.model, &capacity);
             models.push(json!({
                 "model": m.model,
                 "subscription_accounts_available": remaining.len(),
-                "pooled_remaining_pct": (pooled * 10.0).round() / 10.0,
+                "pooled_remaining_pct": truthful["pooled_remaining_pct"],
                 "api_fallback_providers": api_tiers,
+                "ready_accounts": truthful["ready_accounts"],
+                "waiting_accounts": truthful["waiting_accounts"],
+                "next_account_id": truthful["next_account_id"],
+                "next_account_label": truthful["next_account_label"],
             }));
         }
 
         // 24h cache hit rate.
         let mut totals = UsageTotals::default();
-        for r in self.db.usage_since(now - Duration::hours(24))? {
-            totals.add_rollup(&r);
+        for r in &usage_24h {
+            totals.add_rollup(r);
         }
         let cache = totals.cache_hit_rate();
+        let next_up = self.next_up(&lead, &capacity, &usage_24h);
 
         // Attention flags.
         let mut attention = Vec::new();
@@ -190,29 +197,28 @@ impl ControlPlane {
             "attention": attention,
             "auto_consume_enabled": cfg.reset_policy.auto_consume_enabled,
             "planner_summary": p.summary,
+            "capacity": capacity,
+            "next_up": next_up,
+            "usage_24h": {
+                "requests": totals.requests,
+                "api_equiv_usd": (totals.api_equiv_usd * 100.0).round() / 100.0,
+                "actual_api_usd": (totals.actual_api_usd * 100.0).round() / 100.0,
+                "saved_vs_api_usd": ((totals.api_equiv_usd - totals.actual_api_usd).max(0.0) * 100.0).round() / 100.0,
+                "cache_hit_rate": cache,
+            },
         }))
     }
 
+    /// Hourly projection with and without smart resets. `horizon_hours`
+    /// (`1..=720`) wins over the legacy `days` (`1..=30`, default 7);
+    /// `provider` and `group` narrow the result. The legacy per-point fields
+    /// (`t`, `without_resets`, `with_resets`, `api_spill_usd_*`) are kept.
     pub async fn quotas_forecast(&self, args: Value) -> Result<Value, ControlError> {
         let days: Option<u32> = opt_arg(&args, "days")?;
-        let p = self.build_plan(Some(days.unwrap_or(7)))?;
-        // Group points per provider for chart consumers.
-        let mut series: BTreeMap<SubscriptionProvider, Vec<Value>> = BTreeMap::new();
-        for pt in &p.forecast.points {
-            series.entry(pt.provider).or_default().push(json!({
-                "t": pt.t,
-                "without_resets": pt.remaining_pct_without,
-                "with_resets": pt.remaining_pct_with,
-                "api_spill_usd_without": pt.api_spill_usd_without,
-                "api_spill_usd_with": pt.api_spill_usd_with,
-            }));
-        }
-        Ok(json!({
-            "horizon_hours": p.horizon_hours,
-            "runway": p.runway,
-            "series": series,
-            "value": p.value,
-        }))
+        let horizon_hours: Option<usize> = opt_arg(&args, "horizon_hours")?;
+        let provider: Option<SubscriptionProvider> = opt_arg(&args, "provider")?;
+        let group: Option<String> = opt_arg(&args, "group")?;
+        self.detailed_forecast(horizon_hours, Some(days.unwrap_or(7)), provider, group)
     }
 
     pub async fn resets_plan(&self) -> Result<Value, ControlError> {

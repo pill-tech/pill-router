@@ -1,0 +1,416 @@
+//! Dashboard backend: truthful capacity in the overview, route preview,
+//! detailed forecast and usage series over the Admin API and MCP.
+
+mod common;
+
+use axum::http::StatusCode;
+use chrono::{Duration, Utc};
+use serde_json::{Value, json};
+
+use common::*;
+use pill_router_core::SubscriptionProvider;
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::usage::UsageRecord;
+
+fn set_cc_quota(h: &Harness, used5: f64, used7: f64) {
+    let now = Utc::now();
+    let mut q = AccountQuota::new("cc-1", SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        used5,
+        Some(now + Duration::hours(2)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        used7,
+        Some(now + Duration::hours(100)),
+    ));
+    h.services.pool.quotas().upsert(q);
+}
+
+async fn tool(h: &Harness, name: &str, args: Value) -> (bool, Value, String) {
+    let r = mcp(
+        &h.app,
+        "tools/call",
+        json!({"name": name, "arguments": args}),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{name}: {}", r.text);
+    let result = &r.body["result"];
+    (
+        result["isError"].as_bool().unwrap_or(false),
+        result["structuredContent"].clone(),
+        r.text.clone(),
+    )
+}
+
+fn find<'a>(arr: &'a Value, field: &str, want: &str) -> &'a Value {
+    arr.as_array()
+        .unwrap_or_else(|| panic!("not an array: {arr}"))
+        .iter()
+        .find(|x| x[field] == want)
+        .unwrap_or_else(|| panic!("no {field}={want} in {arr}"))
+}
+
+#[tokio::test]
+async fn overview_reports_truthful_capacity_and_next_up() {
+    let h = harness().await;
+    // 5h window full, half the week left: nothing usable now.
+    set_cc_quota(&h, 100.0, 50.0);
+    let r = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_no_secrets(&r.text);
+    let cap = &r.body["capacity"];
+    let cc = find(&cap["providers"], "provider", "claude_code");
+    assert_eq!(cc["usable_now_pct"], 0.0);
+    assert_eq!(cc["week_left_pct"], 50.0);
+    assert_eq!(cc["trapped_week_pct"], 50.0);
+    assert_eq!(cc["counts"]["waiting_5h"], 1);
+    assert_eq!(cc["counts"]["ready"], 0);
+    assert_eq!(cc["next_unlock"]["account_id"], "cc-1");
+    assert_eq!(cc["next_unlock"]["account_label"], "primary");
+    assert_eq!(cc["next_unlock"]["kind"], "waiting_5h");
+    assert_eq!(cc["next_unlock"]["adds_pool_pct"], 50.0);
+    let acct = find(&cap["accounts"], "account_id", "cc-1");
+    assert_eq!(acct["state"], "waiting_5h");
+    assert_eq!(acct["tier_weight"], 20.0);
+    assert_eq!(acct["quota_known"], true);
+    assert_eq!(acct["calibrated"], false);
+    // No credential stored for the Antigravity account.
+    let ag = find(&cap["accounts"], "account_id", "ag-1");
+    assert_eq!(ag["state"], "needs_signin");
+    assert_eq!(ag["usable_now_pct"], 0.0);
+
+    // Promoted, not duplicated.
+    let summary = &r.body["summary"];
+    assert!(summary.get("capacity").is_none());
+    assert!(summary.get("next_up").is_none());
+    assert!(summary["headline"].is_string());
+    assert!(summary["usage_24h"]["cache_hit_rate"].is_number());
+    let opus = find(&summary["models"], "model", "claude-opus-5-5");
+    assert_eq!(opus["pooled_remaining_pct"], 0.0);
+    assert_eq!(opus["ready_accounts"], 0);
+    assert_eq!(opus["waiting_accounts"], 1);
+    assert!(opus["next_account_id"].is_null());
+    assert_eq!(opus["api_fallback_providers"], 1);
+
+    let next_up = r.body["next_up"].as_array().unwrap();
+    assert_eq!(next_up.len(), 2);
+    // No traffic yet: config order.
+    assert_eq!(next_up[0]["model"], "gpt-test");
+    assert_eq!(next_up[0]["next"]["target"], "api:mock");
+    let n = &next_up[1];
+    assert_eq!(n["model"], "claude-opus-5-5");
+    assert_eq!(n["next"]["target"], "api:mock");
+    assert_eq!(n["next"]["label"], "Mock");
+    let skip = find(&n["skipped"], "target", "acct:cc-1");
+    assert_eq!(skip["plain_reason"], "5h window full");
+    assert_eq!(skip["label"], "primary");
+    assert!(skip["resets_at"].is_string(), "{skip}");
+
+    // Busiest model first once there is traffic.
+    h.services
+        .control
+        .ledger
+        .record(&UsageRecord {
+            ts: Utc::now(),
+            model: "claude-opus-5-5".into(),
+            target: "api:mock".into(),
+            requests: 3,
+            ..Default::default()
+        })
+        .unwrap();
+    let r = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(r.body["next_up"][0]["model"], "claude-opus-5-5");
+    assert_eq!(r.body["next_up"][0]["requests_24h"], 3);
+
+    // A fresh account is ready, next and counted in the pooled share.
+    set_cc_quota(&h, 10.0, 30.0);
+    let (err, v, t) = tool(&h, "quotas_summary", json!({})).await;
+    assert!(!err, "{t}");
+    let opus = find(&v["models"], "model", "claude-opus-5-5");
+    assert_eq!(opus["pooled_remaining_pct"], 70.0);
+    assert_eq!(opus["ready_accounts"], 1);
+    assert_eq!(opus["next_account_id"], "cc-1");
+    assert_eq!(opus["next_account_label"], "primary");
+    let cc = find(&v["capacity"]["providers"], "provider", "claude_code");
+    assert_eq!(cc["usable_now_pct"], 70.0);
+    assert_eq!(cc["counts"]["ready"], 1);
+    assert_eq!(
+        find(&v["capacity"]["accounts"], "account_id", "cc-1")["route_rank"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn route_preview_over_admin_api_and_mcp() {
+    let h = harness().await;
+    let r = send(
+        &h.app,
+        get("/api/route/preview?model=claude-opus-5-5&session=s-1", &[]),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_no_secrets(&r.text);
+    assert_eq!(r.body["resolved"], "claude-opus-5-5");
+    assert_eq!(r.body["session"], "s-1");
+    assert_eq!(r.body["next"]["target"], "acct:cc-1");
+    assert_eq!(r.body["next"]["kind"], "subscription");
+    assert_eq!(r.body["next"]["label"], "primary");
+    assert_eq!(r.body["next"]["provider"], "claude_code");
+    assert_eq!(r.body["next"]["state"], "ready");
+    assert_eq!(r.body["alternates"][0]["target"], "api:mock");
+    assert_eq!(r.body["alternates"][0]["label"], "Mock");
+    assert!(r.body["alternates"].as_array().unwrap().len() <= 3);
+
+    // Weekly cap spent: plain-English skip with its reset time.
+    set_cc_quota(&h, 0.0, 100.0);
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    assert_eq!(r.body["next"]["target"], "api:mock");
+    let skip = find(&r.body["skipped"], "target", "acct:cc-1");
+    assert_eq!(skip["plain_reason"], "Weekly cap spent");
+    assert_eq!(skip["reason"], "EXHAUSTED:seven_day");
+    assert!(skip["resets_at"].is_string());
+
+    // Disabled API provider: skipped as disabled, nothing next.
+    h.services
+        .config
+        .update(|c| {
+            c.api_providers[0].enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    assert!(!err, "{t}");
+    assert!(v["next"].is_null(), "{v}");
+    assert_eq!(v["ok"], false);
+    assert_eq!(
+        find(&v["skipped"], "target", "api:mock")["plain_reason"],
+        "Disabled"
+    );
+
+    let missing = send(&h.app, get("/api/route/preview", &[])).await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    let unknown = send(&h.app, get("/api/route/preview?model=nope", &[])).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn forecast_horizons_filters_and_legacy_shape() {
+    let h = harness().await;
+    set_cc_quota(&h, 20.0, 40.0);
+    for (q, want) in [
+        ("", 168),
+        ("?days=2", 48),
+        ("?horizon_hours=24", 24),
+        ("?horizon_hours=48&days=7", 48),
+        ("?horizon_hours=336", 336),
+    ] {
+        let r = send(&h.app, get(&format!("/api/forecast{q}"), &[])).await;
+        assert_eq!(r.status, 200, "{q}: {}", r.text);
+        assert_eq!(r.body["horizon_hours"], want, "{q}");
+        let pts = r.body["series"]["claude_code"].as_array().unwrap();
+        assert_eq!(pts.len(), want, "{q}");
+        assert_no_secrets(&r.text);
+    }
+    let r = send(&h.app, get("/api/forecast?horizon_hours=48", &[])).await;
+    let pt = &r.body["series"]["claude_code"][0];
+    for k in [
+        "t",
+        "without_resets",
+        "with_resets",
+        "api_spill_usd_without",
+        "api_spill_usd_with",
+        "usable_pct_without",
+        "usable_pct_with",
+        "outcome_without",
+        "outcome_with",
+        "ready_count_with",
+    ] {
+        assert!(pt.get(k).is_some(), "missing {k}: {pt}");
+    }
+    assert_eq!(pt["usable_pct_without"], 60.0);
+    // The used share with no recorded traffic is forecast as unmetered
+    // demand, served from the one ready account.
+    assert_eq!(pt["outcome_without"], "covered");
+    assert_eq!(pt["ready_count_without"], 1);
+    assert!(r.body["runway"].is_array());
+    assert!(r.body["value"].is_object());
+    assert!(r.body["unlocks"].is_array());
+    assert!(r.body["waste_risks"].is_array());
+    let lanes = r.body["swimlanes"].as_array().unwrap();
+    assert!(lanes.iter().any(|l| l["account_id"] == "cc-1"));
+    assert_eq!(r.body["paid_api"]["api_fallback_available"], true);
+    let mock = find(&r.body["paid_api"]["providers"], "id", "mock");
+    assert_eq!(mock["name"], "Mock");
+
+    let only = send(
+        &h.app,
+        get("/api/forecast?horizon_hours=24&provider=antigravity", &[]),
+    )
+    .await;
+    assert_eq!(only.status, 200, "{}", only.text);
+    let keys: Vec<&String> = only.body["series"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, vec!["antigravity"]);
+    assert_eq!(only.body["provider"], "antigravity");
+
+    let bad = send(&h.app, get("/api/forecast?provider=bogus", &[])).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
+    let (err, v, t) = tool(
+        &h,
+        "quotas_forecast",
+        json!({"horizon_hours": 24, "group": "gemini"}),
+    )
+    .await;
+    assert!(!err, "{t}");
+    assert_eq!(v["horizon_hours"], 24);
+    assert_eq!(v["group"], "gemini");
+}
+
+#[tokio::test]
+async fn usage_series_buckets_groups_and_errors() {
+    let h = harness().await;
+    let now = Utc::now();
+    for k in 0..10u64 {
+        h.services
+            .control
+            .ledger
+            .record(&UsageRecord {
+                ts: now,
+                model: format!("model-{k}"),
+                target: "acct:cc-1".into(),
+                requests: 1 + k,
+                input_tokens: 100,
+                cache_read_tokens: 300,
+                api_equiv_usd: 1.0 + k as f64,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    h.services
+        .control
+        .ledger
+        .record(&UsageRecord {
+            ts: now,
+            model: "gpt-test".into(),
+            target: "api:mock".into(),
+            requests: 2,
+            api_equiv_usd: 4.0,
+            actual_api_usd: 3.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let r = send(&h.app, get("/api/usage/series", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_no_secrets(&r.text);
+    assert_eq!(r.body["hours"], 168);
+    assert_eq!(r.body["bucket_kind"], "hour");
+    assert_eq!(r.body["group"], "target");
+    let pts = r.body["points"].as_array().unwrap();
+    assert_eq!(pts.len(), 168);
+    let total: u64 = pts.iter().map(|p| p["requests"].as_u64().unwrap()).sum();
+    assert_eq!(total, 57);
+    assert_eq!(r.body["totals"]["requests"], 57);
+    assert_eq!(r.body["totals"]["api_equiv_usd"], 59.0);
+    assert_eq!(r.body["totals"]["actual_api_usd"], 3.0);
+    assert_eq!(r.body["totals"]["saved_vs_api_usd"], 56.0);
+    assert_eq!(r.body["totals"]["cache_hit_rate"], 0.75);
+    // Zero-filled: every hour is present, almost all empty.
+    assert!(pts.iter().filter(|p| p["requests"] == 0).count() >= 166);
+    let keys = r.body["series_keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0]["key"], "acct:cc-1");
+    assert_eq!(keys[0]["label"], "primary");
+    assert_eq!(keys[1]["key"], "api:mock");
+    assert_eq!(keys[1]["label"], "Mock");
+    let busy = pts.iter().find(|p| p["requests"] != 0).unwrap();
+    assert_eq!(busy["values"]["api:mock"]["actual_api_usd"], 3.0);
+    assert_eq!(pts[0]["values"]["acct:cc-1"]["requests"], 0);
+
+    let r = send(&h.app, get("/api/usage/series?group=model&hours=24", &[])).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body["points"].as_array().unwrap().len(), 24);
+    let keys = r.body["series_keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 9);
+    assert_eq!(keys[0]["key"], "model-9");
+    assert_eq!(keys[8]["key"], "other");
+    assert_eq!(keys[8]["label"], "Other");
+    // The 8 most valuable keys stay on their own; model-2, model-1 and
+    // model-0 (3 + 2 + 1 requests) fold into `other`.
+    assert_eq!(keys[8]["requests"], 6);
+    assert_eq!(keys[8]["api_equiv_usd"], 6.0);
+
+    let r = send(&h.app, get("/api/usage/series?group=provider", &[])).await;
+    let keys = r.body["series_keys"].as_array().unwrap();
+    assert_eq!(
+        find(&r.body["series_keys"], "key", "claude_code")["label"],
+        "Claude Code"
+    );
+    assert_eq!(
+        find(&r.body["series_keys"], "key", "api:mock")["label"],
+        "Mock"
+    );
+    assert_eq!(keys.len(), 2);
+
+    let r = send(&h.app, get("/api/usage/series?hours=720", &[])).await;
+    assert_eq!(r.body["bucket_kind"], "day");
+    assert_eq!(r.body["points"].as_array().unwrap().len(), 30);
+    assert_eq!(r.body["totals"]["requests"], 57);
+
+    let r = send(&h.app, get("/api/usage/series?hours=9999", &[])).await;
+    assert_eq!(r.body["hours"], 720);
+
+    let bad = send(&h.app, get("/api/usage/series?group=bogus", &[])).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad.body["error"]["type"], "invalid_request");
+
+    let (err, v, t) = tool(&h, "usage_series", json!({"hours": 48, "group": "model"})).await;
+    assert!(!err, "{t}");
+    assert_eq!(v["points"].as_array().unwrap().len(), 48);
+    let (err, _, _) = tool(&h, "usage_series", json!({"group": "bogus"})).await;
+    assert!(err);
+}
+
+#[tokio::test]
+async fn new_tools_are_read_only_and_routes_protected() {
+    let h = harness().await;
+    let list = mcp(&h.app, "tools/list", json!({}), None).await;
+    for name in [
+        "route_preview",
+        "usage_series",
+        "quotas_forecast",
+        "quotas_summary",
+    ] {
+        let t = find(&list.body["result"]["tools"], "name", name);
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{name}");
+        assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");
+    }
+    let schema = &find(&list.body["result"]["tools"], "name", "quotas_forecast")["inputSchema"];
+    assert_eq!(schema["properties"]["horizon_hours"]["maximum"], 720);
+
+    h.services
+        .db
+        .set_portal_password_hash(Some(
+            &pill_router::auth::hash_password("portal-pass-123").unwrap(),
+        ))
+        .unwrap();
+    h.services
+        .config
+        .update(|c| {
+            c.auth.portal = pill_router_core::config::PortalAuthMode::Password;
+            Ok(())
+        })
+        .unwrap();
+    for path in [
+        "/api/route/preview?model=claude-opus-5-5",
+        "/api/usage/series",
+        "/api/forecast?horizon_hours=24",
+        "/api/overview",
+    ] {
+        let r = send(&h.app, get(path, &[])).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+}

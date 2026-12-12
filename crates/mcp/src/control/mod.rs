@@ -2,6 +2,7 @@
 //! Admin REST API, so the two surfaces are always in parity.
 
 mod catalog;
+mod dashboard;
 mod error;
 mod planning;
 
@@ -114,6 +115,8 @@ impl ControlPlane {
             "api_provider_upsert" => self.api_provider_upsert(args).await,
             "api_provider_delete" => self.api_provider_delete(args).await,
             "route_test" => self.route_test(args).await,
+            "route_preview" => self.route_preview(args).await,
+            "usage_series" => self.usage_series(args).await,
             "usage_stats" => self.usage_stats(args).await,
             "errors_recent" => self.errors_recent(args).await,
             other => Err(ControlError::NotFound(format!("tool `{other}`"))),

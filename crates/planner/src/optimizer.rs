@@ -497,7 +497,8 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         &input.calibration_samples,
         now,
     ));
-    let hours = demand.horizon_hours.max(1) as usize;
+    let hours = input.effective_horizon_hours();
+    demand.horizon_hours = hours as i64;
     let accounts = build_accounts(&input.accounts, &input.quotas, &calibration, now);
     let grants = attach_grants(&accounts, &input.grants);
     let world = World {
@@ -528,6 +529,23 @@ pub fn evaluate_schedule(input: &PlannerInput, redemptions: &[(&str, usize)]) ->
 
 /// Run the full planner.
 pub fn plan(input: &PlannerInput) -> ResetPlan {
+    plan_run(input).plan
+}
+
+/// A planner run with the simulations behind it, for callers that trace the
+/// chosen schedule (the detailed forecast).
+pub struct PlanRun {
+    pub plan: ResetPlan,
+    pub world: World,
+    pub calibration: Calibration,
+    /// Do-nothing simulation (traced).
+    pub baseline: SimResult,
+    /// The chosen redemption schedule (`world.grants` order).
+    pub schedule: Schedule,
+}
+
+/// [`plan`], keeping the world, baseline and chosen schedule.
+pub fn plan_run(input: &PlannerInput) -> PlanRun {
     let now = input.now;
     let (world, calibration) = build_world(input);
     let hours = world.hours;
@@ -598,7 +616,7 @@ pub fn plan(input: &PlannerInput) -> ResetPlan {
         &value,
         input.api_fallback_available,
     );
-    ResetPlan {
+    let plan = ResetPlan {
         generated_at: now,
         horizon_hours: hours as i64,
         recommendations,
@@ -608,6 +626,13 @@ pub fn plan(input: &PlannerInput) -> ResetPlan {
         value,
         calibration: calibration_out,
         summary,
+    };
+    PlanRun {
+        plan,
+        world,
+        calibration,
+        baseline,
+        schedule: best,
     }
 }
 

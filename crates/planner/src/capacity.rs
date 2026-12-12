@@ -1,0 +1,1215 @@
+//! Truthful effective capacity: what every account can serve *now*, what is
+//! trapped behind a full window, and when the next capacity unlocks.
+//!
+//! An account's usable share is bounded by its own tightest window (a full
+//! 5h window blocks it whatever its weekly window holds), and pool shares
+//! weight each account by its plan tier, so a 5h-full account with weekly
+//! room and a weekly-spent account with a fresh 5h window add up to zero
+//! usable capacity, never to an average of two half-full windows.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+use pill_router_core::config::AccountConfig;
+use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
+
+use crate::calibration::{
+    Calibration, CalibrationSource, WindowKind, nominal_tier_weight, tier_key,
+};
+use crate::types::{PlannerInput, RunwaySummary};
+
+/// An account counts as low when it is ready with at most this much usable.
+pub const LOW_USABLE_PCT: f64 = 5.0;
+
+/// Canonical account state, in precedence order (the first that holds wins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    Disabled,
+    NeedsSignin,
+    Locked,
+    WeekSpent,
+    GroupSpent,
+    #[serde(rename = "waiting_5h")]
+    Waiting5h,
+    Ready,
+}
+
+impl AccountState {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            AccountState::Disabled => "disabled",
+            AccountState::NeedsSignin => "needs_signin",
+            AccountState::Locked => "locked",
+            AccountState::WeekSpent => "week_spent",
+            AccountState::GroupSpent => "group_spent",
+            AccountState::Waiting5h => "waiting_5h",
+            AccountState::Ready => "ready",
+        }
+    }
+
+    /// Plain-English reason an account in this state is not serving.
+    pub const fn plain_reason(&self) -> &'static str {
+        match self {
+            AccountState::Disabled => "Disabled",
+            AccountState::NeedsSignin => "Needs sign-in",
+            AccountState::Locked => "Temporarily locked",
+            AccountState::WeekSpent => "Weekly cap spent",
+            AccountState::GroupSpent => "Model group spent",
+            AccountState::Waiting5h => "5h window full",
+            AccountState::Ready => "Ready",
+        }
+    }
+}
+
+/// A scoped weekly allowance (one model family's share of the week).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScopedCapCapacity {
+    pub scope: String,
+    pub left_pct: f64,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub independent: bool,
+    pub eligible: bool,
+    pub ineligible_reason: Option<String>,
+}
+
+/// One Antigravity quota family.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FamilyCapacity {
+    pub family: String,
+    pub short_left_pct: Option<f64>,
+    pub short_resets_at: Option<DateTime<Utc>>,
+    pub week_left_pct: Option<f64>,
+    pub week_resets_at: Option<DateTime<Utc>>,
+    pub usable_now_pct: f64,
+    pub trapped_week_pct: f64,
+    pub eligible: bool,
+    pub ineligible_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountCapacity {
+    pub account_id: String,
+    pub label: String,
+    pub provider: SubscriptionProvider,
+    pub plan_tier: String,
+    pub enabled: bool,
+    pub tier_weight: f64,
+    /// The tier's weekly capacity was measured on real traffic.
+    pub calibrated: bool,
+    pub calibration_source: CalibrationSource,
+    /// Any live quota window is known for this account.
+    pub quota_known: bool,
+    pub state: AccountState,
+    pub low: bool,
+    /// The window bounding `usable_now_pct` (`five_hour`, `seven_day`,
+    /// `family_five_hour:gemini`, `lock`, ...).
+    pub binding: Option<String>,
+    pub short_left_pct: Option<f64>,
+    pub short_resets_at: Option<DateTime<Utc>>,
+    pub week_left_pct: Option<f64>,
+    pub week_resets_at: Option<DateTime<Utc>>,
+    pub usable_now_pct: f64,
+    pub trapped_week_pct: f64,
+    pub unlock_at: Option<DateTime<Utc>>,
+    pub unlock_adds_pct: f64,
+    /// Position in the router's current order (0 = next to serve).
+    pub route_rank: Option<usize>,
+    pub scoped_caps: Vec<ScopedCapCapacity>,
+    pub families: Vec<FamilyCapacity>,
+    pub exhausted_scopes: Vec<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StateCounts {
+    pub total: usize,
+    pub enabled: usize,
+    pub ready: usize,
+    pub low: usize,
+    pub waiting_5h: usize,
+    pub week_spent: usize,
+    pub group_spent: usize,
+    pub locked: usize,
+    pub needs_signin: usize,
+    pub disabled: usize,
+}
+
+impl StateCounts {
+    fn add(&mut self, a: &AccountCapacity) {
+        self.total += 1;
+        if a.enabled {
+            self.enabled += 1;
+        }
+        if a.low {
+            self.low += 1;
+        }
+        match a.state {
+            AccountState::Disabled => self.disabled += 1,
+            AccountState::NeedsSignin => self.needs_signin += 1,
+            AccountState::Locked => self.locked += 1,
+            AccountState::WeekSpent => self.week_spent += 1,
+            AccountState::GroupSpent => self.group_spent += 1,
+            AccountState::Waiting5h => self.waiting_5h += 1,
+            AccountState::Ready => self.ready += 1,
+        }
+    }
+}
+
+/// The soonest moment a provider pool gains usable capacity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NextUnlock {
+    pub at: DateTime<Utc>,
+    pub account_id: String,
+    pub account_label: String,
+    /// The state the account leaves (`waiting_5h`, `week_spent`, `locked`).
+    pub kind: AccountState,
+    pub adds_account_pct: f64,
+    pub adds_pool_pct: f64,
+}
+
+/// A model group: one scoped weekly allowance or one Antigravity family.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelGroupCapacity {
+    pub provider: SubscriptionProvider,
+    pub group: String,
+    /// Enabled accounts reporting this group.
+    pub accounts: usize,
+    pub ready_accounts: usize,
+    pub exhausted_accounts: usize,
+    /// Tier-weighted share usable now across the accounts reporting it.
+    pub usable_now_pct: f64,
+    pub week_left_pct: f64,
+    pub next_reset_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderCapacity {
+    pub provider: SubscriptionProvider,
+    pub total_weight: f64,
+    pub usable_now_pct: f64,
+    pub week_left_pct: f64,
+    pub trapped_week_pct: f64,
+    pub counts: StateCounts,
+    pub next_unlock: Option<NextUnlock>,
+    pub calibrated: bool,
+    pub calibration_source: CalibrationSource,
+    pub dry_at: Option<DateTime<Utc>>,
+    pub dry_at_with_resets: Option<DateTime<Utc>>,
+    pub days_runway: Option<f64>,
+    pub days_runway_with_resets: Option<f64>,
+    pub has_demand: bool,
+    pub model_groups: Vec<ModelGroupCapacity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolCapacitySnapshot {
+    pub generated_at: DateTime<Utc>,
+    pub providers: Vec<ProviderCapacity>,
+    pub accounts: Vec<AccountCapacity>,
+}
+
+impl PoolCapacitySnapshot {
+    pub fn provider(&self, p: SubscriptionProvider) -> Option<&ProviderCapacity> {
+        self.providers.iter().find(|x| x.provider == p)
+    }
+
+    pub fn account(&self, id: &str) -> Option<&AccountCapacity> {
+        self.accounts.iter().find(|a| a.account_id == id)
+    }
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn future(t: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    t.filter(|t| *t > now)
+}
+
+fn source_rank(s: CalibrationSource) -> u8 {
+    match s {
+        CalibrationSource::Measured => 2,
+        CalibrationSource::Borrowed => 1,
+        CalibrationSource::Nominal => 0,
+    }
+}
+
+/// `(left_pct, resets_at)` of a bucket at `now`; an expired reset counts as a
+/// fresh window (100% left, no pending reset).
+fn read_bucket(b: &QuotaBucket, now: DateTime<Utc>) -> (f64, Option<DateTime<Utc>>) {
+    (b.remaining_at(now), future(b.resets_at, now))
+}
+
+/// Status flags that keep an account from serving, before quota is read.
+struct Gate {
+    enabled: bool,
+    needs_signin: bool,
+    lock_until: Option<DateTime<Utc>>,
+}
+
+struct Evaluated {
+    state: AccountState,
+    binding: Option<String>,
+    short_left: Option<f64>,
+    short_resets: Option<DateTime<Utc>>,
+    week_left: Option<f64>,
+    week_resets: Option<DateTime<Utc>>,
+    usable: f64,
+    trapped: f64,
+    unlock_at: Option<DateTime<Utc>>,
+    unlock_adds: f64,
+    scoped_caps: Vec<ScopedCapCapacity>,
+    families: Vec<FamilyCapacity>,
+    exhausted_scopes: Vec<String>,
+}
+
+fn gate_state(gate: &Gate) -> Option<AccountState> {
+    if !gate.enabled {
+        Some(AccountState::Disabled)
+    } else if gate.needs_signin {
+        Some(AccountState::NeedsSignin)
+    } else if gate.lock_until.is_some() {
+        Some(AccountState::Locked)
+    } else {
+        None
+    }
+}
+
+fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) -> Evaluated {
+    let find = |kind: BucketKind| {
+        q.and_then(|q| {
+            q.buckets
+                .iter()
+                .find(|b| b.key.kind == kind && b.key.scope.is_none())
+        })
+    };
+    let five = find(BucketKind::FiveHour);
+    let week = find(BucketKind::SevenDay);
+    let (short_left, short_resets) = match five.map(|b| read_bucket(b, now)) {
+        Some((l, r)) => (Some(l), r),
+        None => (None, None),
+    };
+    let (week_left, week_resets) = match week.map(|b| read_bucket(b, now)) {
+        Some((l, r)) => (Some(l), r),
+        None => (None, None),
+    };
+    let mut scoped_caps = Vec::new();
+    let mut exhausted_scopes = Vec::new();
+    if let Some(q) = q {
+        for b in q
+            .buckets
+            .iter()
+            .filter(|b| b.key.kind == BucketKind::ScopedWeekly)
+        {
+            let scope = b.key.scope.clone().unwrap_or_default();
+            let (left, resets) = read_bucket(b, now);
+            let exhausted = b.exhausted_at(now);
+            let eligible = b.eligible && !exhausted;
+            let ineligible_reason = if !b.eligible {
+                Some(
+                    b.ineligible_reason
+                        .clone()
+                        .unwrap_or_else(|| "INELIGIBLE".into()),
+                )
+            } else if exhausted {
+                Some("EXHAUSTED".into())
+            } else {
+                None
+            };
+            if !eligible {
+                exhausted_scopes.push(scope.clone());
+            }
+            scoped_caps.push(ScopedCapCapacity {
+                scope,
+                left_pct: left,
+                resets_at: resets,
+                independent: b.independent,
+                eligible,
+                ineligible_reason,
+            });
+        }
+    }
+    let s = short_left.unwrap_or(100.0);
+    let w = week_left.unwrap_or(100.0);
+    let open = s.min(w).clamp(0.0, 100.0);
+    // A general window the provider marked ineligible blocks every model
+    // while weekly room remains.
+    let general_blocked = [five, week].into_iter().flatten().any(|b| !b.eligible);
+    let binding = match (short_left, week_left) {
+        (None, None) => None,
+        (Some(_), None) => Some(BucketKind::FiveHour.as_str().to_string()),
+        (None, Some(_)) => Some(BucketKind::SevenDay.as_str().to_string()),
+        (Some(s), Some(w)) if s < w => Some(BucketKind::FiveHour.as_str().to_string()),
+        _ => Some(BucketKind::SevenDay.as_str().to_string()),
+    };
+    let mut e = Evaluated {
+        state: AccountState::Ready,
+        binding,
+        short_left,
+        short_resets,
+        week_left,
+        week_resets,
+        usable: open,
+        trapped: week_left.map(|w| (w - open).max(0.0)).unwrap_or(0.0),
+        unlock_at: None,
+        unlock_adds: 0.0,
+        scoped_caps,
+        families: Vec::new(),
+        exhausted_scopes,
+    };
+    if let Some(state) = gate_state(gate) {
+        e.state = state;
+        e.usable = 0.0;
+        e.trapped = if gate.enabled {
+            week_left.unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        if state == AccountState::Locked {
+            e.binding = Some("lock".into());
+            e.unlock_at = gate.lock_until;
+            e.unlock_adds = open;
+        } else {
+            e.binding = None;
+        }
+        return e;
+    }
+    if week_left.is_some_and(|w| w <= 0.0) {
+        e.state = AccountState::WeekSpent;
+        e.usable = 0.0;
+        e.trapped = 0.0;
+        e.unlock_at = week_resets;
+        e.unlock_adds = 100.0;
+    } else if general_blocked {
+        e.state = AccountState::GroupSpent;
+        e.usable = 0.0;
+        e.trapped = w;
+    } else if short_left.is_some_and(|s| s <= 0.0) {
+        e.state = AccountState::Waiting5h;
+        e.usable = 0.0;
+        e.trapped = w;
+        e.unlock_at = short_resets;
+        e.unlock_adds = week_left.unwrap_or(100.0);
+    }
+    e
+}
+
+fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) -> Evaluated {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    if let Some(q) = q {
+        for b in &q.buckets {
+            if matches!(
+                b.key.kind,
+                BucketKind::FamilyFiveHour | BucketKind::FamilySevenDay
+            ) {
+                if let Some(s) = &b.key.scope {
+                    names.insert(s.clone());
+                }
+            }
+        }
+    }
+    let mut families = Vec::new();
+    let mut exhausted_scopes = Vec::new();
+    // (family usable, bucket key bounding it)
+    let mut tightest: Option<(f64, String)> = None;
+    for name in &names {
+        let find = |kind: BucketKind| {
+            q.and_then(|q| {
+                q.buckets
+                    .iter()
+                    .find(|b| b.key.kind == kind && b.key.scope.as_deref() == Some(name.as_str()))
+            })
+        };
+        let five = find(BucketKind::FamilyFiveHour);
+        let week = find(BucketKind::FamilySevenDay);
+        let (short_left, short_resets) = match five.map(|b| read_bucket(b, now)) {
+            Some((l, r)) => (Some(l), r),
+            None => (None, None),
+        };
+        let (week_left, week_resets) = match week.map(|b| read_bucket(b, now)) {
+            Some((l, r)) => (Some(l), r),
+            None => (None, None),
+        };
+        let flagged = [five, week].into_iter().flatten().find(|b| !b.eligible);
+        let open = short_left
+            .unwrap_or(100.0)
+            .min(week_left.unwrap_or(100.0))
+            .clamp(0.0, 100.0);
+        let eligible = flagged.is_none() && open > 0.0;
+        let ineligible_reason = match flagged {
+            Some(b) => Some(
+                b.ineligible_reason
+                    .clone()
+                    .unwrap_or_else(|| "INELIGIBLE".into()),
+            ),
+            None if week_left.is_some_and(|w| w <= 0.0) => Some("EXHAUSTED:week".into()),
+            None if open <= 0.0 => Some("EXHAUSTED:5h".into()),
+            None => None,
+        };
+        let usable = if flagged.is_some() { 0.0 } else { open };
+        if !eligible {
+            exhausted_scopes.push(name.clone());
+        }
+        let bound = if short_left.unwrap_or(100.0) < week_left.unwrap_or(100.0) {
+            BucketKind::FamilyFiveHour
+        } else {
+            BucketKind::FamilySevenDay
+        };
+        if tightest.as_ref().is_none_or(|(u, _)| usable < *u) {
+            tightest = Some((usable, format!("{}:{name}", bound.as_str())));
+        }
+        families.push(FamilyCapacity {
+            family: name.clone(),
+            short_left_pct: short_left,
+            short_resets_at: short_resets,
+            week_left_pct: week_left,
+            week_resets_at: week_resets,
+            usable_now_pct: usable,
+            trapped_week_pct: week_left.map(|w| (w - usable).max(0.0)).unwrap_or(0.0),
+            eligible,
+            ineligible_reason,
+        });
+    }
+    let n = families.len() as f64;
+    let mean = |f: &dyn Fn(&FamilyCapacity) -> Option<f64>| -> Option<f64> {
+        let v: Vec<f64> = families.iter().filter_map(f).collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+    };
+    let short_left = mean(&|f| f.short_left_pct);
+    let week_left = mean(&|f| f.week_left_pct);
+    let (usable, trapped) = if families.is_empty() {
+        // Nothing polled yet: routable, like `AccountQuota::eligibility`.
+        (100.0, 0.0)
+    } else {
+        (
+            families.iter().map(|f| f.usable_now_pct).sum::<f64>() / n,
+            families.iter().map(|f| f.trapped_week_pct).sum::<f64>() / n,
+        )
+    };
+    let short_resets = families.iter().filter_map(|f| f.short_resets_at).min();
+    let week_resets = families.iter().filter_map(|f| f.week_resets_at).min();
+    let mut e = Evaluated {
+        state: AccountState::Ready,
+        binding: tightest.map(|(_, k)| k),
+        short_left,
+        short_resets,
+        week_left,
+        week_resets,
+        usable,
+        trapped,
+        unlock_at: None,
+        unlock_adds: 0.0,
+        scoped_caps: Vec::new(),
+        families,
+        exhausted_scopes,
+    };
+    let fams = &e.families;
+    if let Some(state) = gate_state(gate) {
+        let open = e.usable;
+        e.state = state;
+        e.usable = 0.0;
+        e.trapped = if gate.enabled {
+            week_left.unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        if state == AccountState::Locked {
+            e.binding = Some("lock".into());
+            e.unlock_at = gate.lock_until;
+            e.unlock_adds = open;
+        } else {
+            e.binding = None;
+        }
+        return e;
+    }
+    if fams.is_empty() {
+        return e;
+    }
+    let week_room = |f: &FamilyCapacity| f.week_left_pct.is_none_or(|w| w > 0.0);
+    // Blocked by the provider (not merely out of quota).
+    let flagged = |f: &FamilyCapacity| {
+        f.ineligible_reason
+            .as_deref()
+            .is_some_and(|r| !r.starts_with("EXHAUSTED"))
+    };
+    if fams.iter().all(|f| !week_room(f)) {
+        e.state = AccountState::WeekSpent;
+        e.unlock_at = e.week_resets;
+        e.unlock_adds = 100.0;
+    } else if fams.iter().all(|f| flagged(f) || !week_room(f))
+        && fams.iter().any(|f| flagged(f) && week_room(f))
+    {
+        e.state = AccountState::GroupSpent;
+    } else if fams.iter().all(|f| f.usable_now_pct <= 0.0) {
+        e.state = AccountState::Waiting5h;
+        // The family whose 5h window refills first, with weekly room left.
+        if let Some(f) = fams
+            .iter()
+            .filter(|f| week_room(f) && f.short_resets_at.is_some())
+            .min_by_key(|f| f.short_resets_at)
+        {
+            e.unlock_at = f.short_resets_at;
+            e.unlock_adds = f.week_left_pct.unwrap_or(100.0) / n;
+        }
+    }
+    e
+}
+
+/// Truthful per-account and per-provider capacity at `input.now`.
+///
+/// `active_locks` maps account ids to the end of an account-wide lock (only
+/// locks still active at `now` count); `route_ranks` maps account ids to
+/// their position in the router's current order.
+pub fn compute_capacity(
+    input: &PlannerInput,
+    calibration: &Calibration,
+    runway: &[RunwaySummary],
+    active_locks: &BTreeMap<String, DateTime<Utc>>,
+    route_ranks: &BTreeMap<String, usize>,
+) -> PoolCapacitySnapshot {
+    let now = input.now;
+    let accounts: Vec<AccountCapacity> = input
+        .accounts
+        .iter()
+        .map(|a| account_capacity(a, input, calibration, active_locks, route_ranks))
+        .collect();
+    let mut providers_seen: Vec<SubscriptionProvider> = Vec::new();
+    for p in SubscriptionProvider::ALL {
+        if accounts.iter().any(|a| a.provider == p) || runway.iter().any(|r| r.provider == p) {
+            providers_seen.push(p);
+        }
+    }
+    let providers = providers_seen
+        .into_iter()
+        .map(|p| provider_capacity(p, &accounts, runway, now))
+        .collect();
+    PoolCapacitySnapshot {
+        generated_at: now,
+        providers,
+        accounts,
+    }
+}
+
+fn account_capacity(
+    a: &AccountConfig,
+    input: &PlannerInput,
+    calibration: &Calibration,
+    active_locks: &BTreeMap<String, DateTime<Utc>>,
+    route_ranks: &BTreeMap<String, usize>,
+) -> AccountCapacity {
+    let now = input.now;
+    let q = input.quotas.iter().find(|q| q.account_id == a.id);
+    let gate = Gate {
+        enabled: a.enabled,
+        needs_signin: q.is_some_and(|q| q.needs_signin || q.validation_required),
+        lock_until: active_locks.get(&a.id).copied().filter(|u| *u > now),
+    };
+    let e = if a.provider == SubscriptionProvider::Antigravity {
+        evaluate_antigravity(q, &gate, now)
+    } else {
+        evaluate_standard(q, &gate, now)
+    };
+    let source = calibration
+        .capacity(&tier_key(a.provider, &a.plan_tier), WindowKind::SevenDay)
+        .source;
+    let quota_known = q.is_some_and(|q| !q.buckets.is_empty());
+    let usable = e.usable.clamp(0.0, 100.0);
+    let low =
+        e.state == AccountState::Ready && quota_known && usable > 0.0 && usable <= LOW_USABLE_PCT;
+    AccountCapacity {
+        account_id: a.id.clone(),
+        label: if a.label.trim().is_empty() {
+            a.id.clone()
+        } else {
+            a.label.clone()
+        },
+        provider: a.provider,
+        plan_tier: a.plan_tier.trim().to_string(),
+        enabled: a.enabled,
+        tier_weight: nominal_tier_weight(&a.plan_tier),
+        calibrated: source == CalibrationSource::Measured,
+        calibration_source: source,
+        quota_known,
+        state: e.state,
+        low,
+        binding: e.binding,
+        short_left_pct: e.short_left.map(round1),
+        short_resets_at: e.short_resets,
+        week_left_pct: e.week_left.map(round1),
+        week_resets_at: e.week_resets,
+        usable_now_pct: round1(usable),
+        trapped_week_pct: round1(e.trapped.clamp(0.0, 100.0)),
+        unlock_at: future(e.unlock_at, now),
+        unlock_adds_pct: if future(e.unlock_at, now).is_some() {
+            round1(e.unlock_adds.clamp(0.0, 100.0))
+        } else {
+            0.0
+        },
+        route_rank: route_ranks.get(&a.id).copied(),
+        scoped_caps: e.scoped_caps,
+        families: e.families,
+        exhausted_scopes: e.exhausted_scopes,
+        updated_at: q.map(|q| q.updated_at),
+    }
+}
+
+fn provider_capacity(
+    p: SubscriptionProvider,
+    accounts: &[AccountCapacity],
+    runway: &[RunwaySummary],
+    now: DateTime<Utc>,
+) -> ProviderCapacity {
+    let mine: Vec<&AccountCapacity> = accounts.iter().filter(|a| a.provider == p).collect();
+    let enabled: Vec<&AccountCapacity> = mine.iter().copied().filter(|a| a.enabled).collect();
+    let mut counts = StateCounts::default();
+    for a in &mine {
+        counts.add(a);
+    }
+    let total_weight: f64 = enabled.iter().map(|a| a.tier_weight).sum();
+    let (usable, week) = if total_weight > 0.0 {
+        (
+            enabled
+                .iter()
+                .map(|a| a.tier_weight * a.usable_now_pct)
+                .sum::<f64>()
+                / total_weight,
+            enabled
+                .iter()
+                .map(|a| a.tier_weight * a.week_left_pct.unwrap_or(a.usable_now_pct))
+                .sum::<f64>()
+                / total_weight,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let next_unlock = enabled
+        .iter()
+        .filter(|a| a.unlock_adds_pct > 0.0)
+        .filter_map(|a| a.unlock_at.filter(|t| *t > now).map(|t| (t, *a)))
+        .min_by(|(ta, a), (tb, b)| ta.cmp(tb).then(a.account_id.cmp(&b.account_id)))
+        .map(|(at, a)| NextUnlock {
+            at,
+            account_id: a.account_id.clone(),
+            account_label: a.label.clone(),
+            kind: a.state,
+            adds_account_pct: a.unlock_adds_pct,
+            adds_pool_pct: if total_weight > 0.0 {
+                round1(a.unlock_adds_pct * a.tier_weight / total_weight)
+            } else {
+                0.0
+            },
+        });
+    let calibration_source = enabled
+        .iter()
+        .map(|a| a.calibration_source)
+        .max_by_key(|s| source_rank(*s))
+        .unwrap_or(CalibrationSource::Nominal);
+    let r = runway.iter().find(|r| r.provider == p);
+    ProviderCapacity {
+        provider: p,
+        total_weight,
+        usable_now_pct: round1(usable),
+        week_left_pct: round1(week),
+        trapped_week_pct: round1((week - usable).max(0.0)),
+        counts,
+        next_unlock,
+        calibrated: calibration_source == CalibrationSource::Measured,
+        calibration_source,
+        dry_at: r.and_then(|r| r.runs_dry_at),
+        dry_at_with_resets: r.and_then(|r| r.runs_dry_at_with_resets),
+        days_runway: r.map(|r| r.days_runway),
+        days_runway_with_resets: r.map(|r| r.days_runway_with_resets),
+        has_demand: r.is_some_and(|r| r.has_demand),
+        model_groups: model_groups(p, &enabled),
+    }
+}
+
+fn model_groups(p: SubscriptionProvider, enabled: &[&AccountCapacity]) -> Vec<ModelGroupCapacity> {
+    // group -> [(weight, usable, week_left, ready, exhausted, resets)]
+    type Row = (f64, f64, f64, bool, bool, Option<DateTime<Utc>>);
+    let mut groups: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    for a in enabled {
+        let serving = matches!(a.state, AccountState::Ready);
+        for c in &a.scoped_caps {
+            let usable = if serving && c.eligible {
+                a.usable_now_pct.min(c.left_pct)
+            } else {
+                0.0
+            };
+            groups
+                .entry(c.scope.to_ascii_lowercase())
+                .or_default()
+                .push((
+                    a.tier_weight,
+                    usable,
+                    c.left_pct,
+                    usable > 0.0,
+                    !c.eligible,
+                    c.resets_at,
+                ));
+        }
+        for f in &a.families {
+            let usable = if serving { f.usable_now_pct } else { 0.0 };
+            groups
+                .entry(f.family.to_ascii_lowercase())
+                .or_default()
+                .push((
+                    a.tier_weight,
+                    usable,
+                    f.week_left_pct.unwrap_or(usable),
+                    usable > 0.0,
+                    !f.eligible,
+                    f.short_resets_at.into_iter().chain(f.week_resets_at).min(),
+                ));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(group, rows)| {
+            let w: f64 = rows.iter().map(|r| r.0).sum();
+            let avg = |f: fn(&Row) -> f64| {
+                if w > 0.0 {
+                    round1(rows.iter().map(|r| r.0 * f(r)).sum::<f64>() / w)
+                } else {
+                    0.0
+                }
+            };
+            ModelGroupCapacity {
+                provider: p,
+                accounts: rows.len(),
+                ready_accounts: rows.iter().filter(|r| r.3).count(),
+                exhausted_accounts: rows.iter().filter(|r| r.4).count(),
+                usable_now_pct: avg(|r| r.1),
+                week_left_pct: avg(|r| r.2),
+                next_reset_at: rows.iter().filter_map(|r| r.5).min(),
+                group,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+    use pill_router_core::quota::BucketKey;
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 3, 2, 12, 0, 0).unwrap()
+    }
+
+    fn acct(id: &str, provider: SubscriptionProvider, tier: &str) -> AccountConfig {
+        AccountConfig {
+            id: id.into(),
+            provider,
+            label: format!("{id} label"),
+            enabled: true,
+            http_oauth_enabled: false,
+            plan_tier: tier.into(),
+            priority: 0,
+            weight: 1,
+        }
+    }
+
+    fn bucket(
+        kind: BucketKind,
+        scope: Option<&str>,
+        used: f64,
+        reset_in_h: Option<i64>,
+    ) -> QuotaBucket {
+        let key = match scope {
+            Some(s) => BucketKey::scoped(kind, s),
+            None => BucketKey::new(kind),
+        };
+        QuotaBucket::new(key, used, reset_in_h.map(|h| t0() + Duration::hours(h)))
+    }
+
+    fn quota(id: &str, provider: SubscriptionProvider, buckets: Vec<QuotaBucket>) -> AccountQuota {
+        let mut q = AccountQuota::new(id, provider, t0());
+        q.buckets = buckets;
+        q
+    }
+
+    fn std_quota(
+        id: &str,
+        used5: f64,
+        r5: Option<i64>,
+        used7: f64,
+        r7: Option<i64>,
+    ) -> AccountQuota {
+        quota(
+            id,
+            SubscriptionProvider::ClaudeCode,
+            vec![
+                bucket(BucketKind::FiveHour, None, used5, r5),
+                bucket(BucketKind::SevenDay, None, used7, r7),
+            ],
+        )
+    }
+
+    fn run(input: &PlannerInput) -> PoolCapacitySnapshot {
+        compute_capacity(
+            input,
+            &Calibration::default(),
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+    }
+
+    fn input(accounts: Vec<AccountConfig>, quotas: Vec<AccountQuota>) -> PlannerInput {
+        let mut i = PlannerInput::new(t0());
+        i.accounts = accounts;
+        i.quotas = quotas;
+        i
+    }
+
+    #[test]
+    fn bug_case_tightest_window_and_trapped_week() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let i = input(
+            vec![acct("a", cc, "pro"), acct("b", cc, "pro")],
+            vec![
+                // 5h fresh, week spent (resets in 3 days).
+                std_quota("a", 0.0, Some(4), 100.0, Some(72)),
+                // 5h full (resets in 2h), half the week left.
+                std_quota("b", 100.0, Some(2), 50.0, Some(100)),
+            ],
+        );
+        let snap = run(&i);
+        let p = snap.provider(cc).unwrap();
+        assert_eq!(p.usable_now_pct, 0.0);
+        assert_eq!(p.week_left_pct, 25.0);
+        assert_eq!(p.trapped_week_pct, 25.0);
+        assert_eq!(p.counts.ready, 0);
+        assert_eq!(p.counts.waiting_5h, 1);
+        assert_eq!(p.counts.week_spent, 1);
+        let next = p.next_unlock.as_ref().unwrap();
+        assert_eq!(next.account_id, "b");
+        assert_eq!(next.kind, AccountState::Waiting5h);
+        assert_eq!(next.at, t0() + Duration::hours(2));
+        assert_eq!(next.adds_account_pct, 50.0);
+        assert_eq!(next.adds_pool_pct, 25.0);
+        let a = snap.account("a").unwrap();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(72)));
+        assert_eq!(a.unlock_adds_pct, 100.0);
+        let b = snap.account("b").unwrap();
+        assert_eq!(b.usable_now_pct, 0.0);
+        assert_eq!(b.trapped_week_pct, 50.0);
+        assert_eq!(b.binding.as_deref(), Some("five_hour"));
+    }
+
+    #[test]
+    fn tier_weighting_max_20x_vs_pro() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let i = input(
+            vec![acct("big", cc, "max_20x"), acct("small", cc, "pro")],
+            vec![
+                std_quota("big", 0.0, Some(3), 0.0, Some(100)),
+                std_quota("small", 100.0, Some(3), 0.0, Some(100)),
+            ],
+        );
+        let p = run(&i).providers[0].clone();
+        assert_eq!(p.total_weight, 21.0);
+        // 20 * 100 / 21
+        assert_eq!(p.usable_now_pct, round1(2000.0 / 21.0));
+        assert_eq!(p.week_left_pct, 100.0);
+        let next = p.next_unlock.unwrap();
+        assert_eq!(next.account_id, "small");
+        assert_eq!(next.adds_pool_pct, round1(100.0 / 21.0));
+    }
+
+    #[test]
+    fn expired_reset_counts_as_fresh() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let i = input(
+            vec![acct("a", cc, "pro")],
+            vec![std_quota("a", 100.0, Some(-1), 80.0, Some(0))],
+        );
+        let snap = run(&i);
+        let a = snap.account("a").unwrap();
+        assert_eq!(a.state, AccountState::Ready);
+        assert_eq!(a.short_left_pct, Some(100.0));
+        assert_eq!(a.week_left_pct, Some(100.0));
+        assert_eq!(a.short_resets_at, None);
+        assert_eq!(a.week_resets_at, None);
+        assert_eq!(a.usable_now_pct, 100.0);
+    }
+
+    #[test]
+    fn states_follow_precedence_order() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let mut disabled = acct("disabled", cc, "pro");
+        disabled.enabled = false;
+        let mut signin_q = std_quota("signin", 0.0, Some(3), 0.0, Some(10));
+        signin_q.needs_signin = true;
+        let mut valid_q = std_quota("validation", 0.0, Some(3), 0.0, Some(10));
+        valid_q.validation_required = true;
+        // Locked and also week spent: the lock wins.
+        let locked_q = std_quota("locked", 100.0, Some(3), 100.0, Some(10));
+        let mut group_q = std_quota("group", 0.0, Some(3), 40.0, Some(10));
+        group_q.buckets[1].eligible = false;
+        group_q.buckets[1].ineligible_reason = Some("PLAN_BLOCKED".into());
+        let i = input(
+            vec![
+                disabled,
+                acct("signin", cc, "pro"),
+                acct("validation", cc, "pro"),
+                acct("locked", cc, "pro"),
+                acct("spent", cc, "pro"),
+                acct("group", cc, "pro"),
+                acct("waiting", cc, "pro"),
+                acct("ready", cc, "pro"),
+            ],
+            vec![
+                // Disabled beats a needs-sign-in flag.
+                {
+                    let mut q = std_quota("disabled", 0.0, None, 0.0, None);
+                    q.needs_signin = true;
+                    q
+                },
+                signin_q,
+                valid_q,
+                locked_q,
+                // Week spent beats a full 5h window.
+                std_quota("spent", 100.0, Some(1), 100.0, Some(10)),
+                group_q,
+                std_quota("waiting", 100.0, Some(1), 30.0, Some(10)),
+                std_quota("ready", 20.0, Some(1), 30.0, Some(10)),
+            ],
+        );
+        let mut locks = BTreeMap::new();
+        locks.insert("locked".to_string(), t0() + Duration::minutes(30));
+        // An expired lock is ignored.
+        locks.insert("ready".to_string(), t0() - Duration::minutes(1));
+        let snap = compute_capacity(&i, &Calibration::default(), &[], &locks, &BTreeMap::new());
+        let state = |id: &str| snap.account(id).unwrap().state;
+        assert_eq!(state("disabled"), AccountState::Disabled);
+        assert_eq!(state("signin"), AccountState::NeedsSignin);
+        assert_eq!(state("validation"), AccountState::NeedsSignin);
+        assert_eq!(state("locked"), AccountState::Locked);
+        assert_eq!(state("spent"), AccountState::WeekSpent);
+        assert_eq!(state("group"), AccountState::GroupSpent);
+        assert_eq!(state("waiting"), AccountState::Waiting5h);
+        assert_eq!(state("ready"), AccountState::Ready);
+        let locked = snap.account("locked").unwrap();
+        assert_eq!(locked.unlock_at, Some(t0() + Duration::minutes(30)));
+        assert_eq!(locked.usable_now_pct, 0.0);
+        assert_eq!(locked.binding.as_deref(), Some("lock"));
+        let d = snap.account("disabled").unwrap();
+        assert_eq!(d.trapped_week_pct, 0.0);
+        let s = snap.account("signin").unwrap();
+        assert_eq!(s.usable_now_pct, 0.0);
+        assert_eq!(s.trapped_week_pct, 100.0);
+        let c = snap.providers[0].counts;
+        assert_eq!(c.total, 8);
+        assert_eq!(c.enabled, 7);
+        assert_eq!(
+            (
+                c.disabled,
+                c.needs_signin,
+                c.locked,
+                c.week_spent,
+                c.group_spent,
+                c.waiting_5h,
+                c.ready
+            ),
+            (1, 2, 1, 1, 1, 1, 1)
+        );
+        // Ordering of the enum is the precedence order.
+        let mut all = [
+            AccountState::Ready,
+            AccountState::Waiting5h,
+            AccountState::GroupSpent,
+            AccountState::WeekSpent,
+            AccountState::Locked,
+            AccountState::NeedsSignin,
+            AccountState::Disabled,
+        ];
+        all.sort();
+        assert_eq!(all[0], AccountState::Disabled);
+        assert_eq!(all[6], AccountState::Ready);
+        assert_eq!(
+            serde_json::to_value(AccountState::Waiting5h).unwrap(),
+            "waiting_5h"
+        );
+    }
+
+    #[test]
+    fn low_is_one_to_five_percent_usable() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let cases = [(99.0, true), (95.0, true), (94.9, false), (100.0, false)];
+        for (used5, low) in cases {
+            let i = input(
+                vec![acct("a", cc, "pro")],
+                vec![std_quota("a", used5, Some(2), 10.0, Some(50))],
+            );
+            let a = run(&i).accounts[0].clone();
+            assert_eq!(a.low, low, "used5={used5}");
+        }
+        // Unpolled accounts are routable but never flagged low.
+        let i = input(vec![acct("a", cc, "pro")], vec![]);
+        let a = run(&i).accounts[0].clone();
+        assert!(!a.quota_known);
+        assert_eq!(a.state, AccountState::Ready);
+        assert_eq!(a.usable_now_pct, 100.0);
+        assert!(!a.low);
+    }
+
+    #[test]
+    fn antigravity_families_average_and_wait() {
+        let ag = SubscriptionProvider::Antigravity;
+        let fam = |f: &str, u5: f64, r5: i64, u7: f64| {
+            vec![
+                bucket(BucketKind::FamilyFiveHour, Some(f), u5, Some(r5)),
+                bucket(BucketKind::FamilySevenDay, Some(f), u7, Some(120)),
+            ]
+        };
+        let mut b = fam("claude_gpt", 100.0, 3, 60.0);
+        b.extend(fam("gemini", 100.0, 1, 20.0));
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        let snap = run(&i);
+        let a = snap.account("ag").unwrap();
+        assert_eq!(a.state, AccountState::Waiting5h);
+        assert_eq!(a.families.len(), 2);
+        assert_eq!(a.usable_now_pct, 0.0);
+        assert_eq!(a.week_left_pct, Some(60.0));
+        assert_eq!(a.trapped_week_pct, 60.0);
+        // gemini refills first and adds its 80% weekly room over two families.
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(1)));
+        assert_eq!(a.unlock_adds_pct, 40.0);
+        assert_eq!(a.exhausted_scopes.len(), 2);
+        let p = snap.provider(ag).unwrap();
+        assert_eq!(p.model_groups.len(), 2);
+
+        // One spent family keeps the account ready.
+        let mut b = fam("claude_gpt", 0.0, 3, 100.0);
+        b.extend(fam("gemini", 10.0, 1, 50.0));
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::Ready);
+        assert_eq!(a.exhausted_scopes, vec!["claude_gpt".to_string()]);
+        assert_eq!(a.usable_now_pct, 25.0);
+        assert_eq!(a.binding.as_deref(), Some("family_seven_day:claude_gpt"));
+
+        // Every family's week spent.
+        let mut b = fam("claude_gpt", 0.0, 3, 100.0);
+        b.extend(fam("gemini", 0.0, 1, 100.0));
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        assert_eq!(run(&i).accounts[0].state, AccountState::WeekSpent);
+
+        // Every family flagged ineligible with weekly room: group spent.
+        let mut b = fam("claude_gpt", 0.0, 3, 10.0);
+        b.extend(fam("gemini", 0.0, 1, 10.0));
+        for x in &mut b {
+            x.eligible = false;
+        }
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        assert_eq!(run(&i).accounts[0].state, AccountState::GroupSpent);
+    }
+
+    #[test]
+    fn claude_scoped_weekly_caps() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let mut q = std_quota("a", 10.0, Some(2), 30.0, Some(90));
+        let mut opus = bucket(BucketKind::ScopedWeekly, Some("opus"), 100.0, Some(40));
+        opus.allowance_of_weekly = Some(0.5);
+        q.buckets.push(opus);
+        q.buckets.push(bucket(
+            BucketKind::ScopedWeekly,
+            Some("fable"),
+            25.0,
+            Some(40),
+        ));
+        let i = input(vec![acct("a", cc, "max_5x")], vec![q]);
+        let snap = run(&i);
+        let a = snap.account("a").unwrap();
+        assert_eq!(a.state, AccountState::Ready);
+        assert_eq!(a.scoped_caps.len(), 2);
+        assert_eq!(a.exhausted_scopes, vec!["opus".to_string()]);
+        let opus = a.scoped_caps.iter().find(|c| c.scope == "opus").unwrap();
+        assert!(!opus.eligible);
+        assert_eq!(opus.ineligible_reason.as_deref(), Some("EXHAUSTED"));
+        let fable = a.scoped_caps.iter().find(|c| c.scope == "fable").unwrap();
+        assert_eq!(fable.left_pct, 75.0);
+        assert!(fable.eligible);
+        let groups = &snap.providers[0].model_groups;
+        let g = groups.iter().find(|g| g.group == "opus").unwrap();
+        assert_eq!(g.exhausted_accounts, 1);
+        assert_eq!(g.usable_now_pct, 0.0);
+        let g = groups.iter().find(|g| g.group == "fable").unwrap();
+        assert_eq!(g.usable_now_pct, 70.0);
+    }
+
+    #[test]
+    fn calibrated_only_when_measured() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let i = input(vec![acct("a", cc, "pro")], vec![]);
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.calibration_source, CalibrationSource::Nominal);
+        assert!(!a.calibrated);
+        // Measured samples for the tier make it calibrated.
+        let samples: Vec<crate::calibration::CalibrationSample> = (0..6)
+            .map(|k| crate::calibration::CalibrationSample {
+                account_id: "a".into(),
+                tier_key: tier_key(cc, "pro"),
+                kind: WindowKind::SevenDay,
+                scope: None,
+                spent_usd: 50.0 + k as f64 * 10.0,
+                utilization_frac: 0.25 + k as f64 * 0.05,
+                observed_at: t0() - Duration::hours(10 - k),
+                window_opened: None,
+            })
+            .collect();
+        let cal = Calibration::from_samples(&samples);
+        let snap = compute_capacity(&i, &cal, &[], &BTreeMap::new(), &BTreeMap::new());
+        let a = &snap.accounts[0];
+        assert_eq!(a.calibration_source, CalibrationSource::Measured);
+        assert!(a.calibrated);
+        assert!(snap.providers[0].calibrated);
+        // Another tier borrows the measured ratio: never reported as calibrated.
+        let other = input(vec![acct("b", cc, "max_5x")], vec![]);
+        let snap = compute_capacity(&other, &cal, &[], &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(
+            snap.accounts[0].calibration_source,
+            CalibrationSource::Borrowed
+        );
+        assert!(!snap.accounts[0].calibrated);
+    }
+
+    #[test]
+    fn route_ranks_and_runway_carry_through() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let i = input(vec![acct("a", cc, "pro")], vec![]);
+        let mut ranks = BTreeMap::new();
+        ranks.insert("a".to_string(), 0usize);
+        let runway = vec![RunwaySummary {
+            provider: cc,
+            days_runway: 2.5,
+            runs_dry_at: Some(t0() + Duration::hours(60)),
+            days_runway_with_resets: 4.0,
+            runs_dry_at_with_resets: None,
+            hours_gained: 0.0,
+            api_usd_saved: 0.0,
+            reason: String::new(),
+            has_demand: true,
+            horizon_days: 14.0,
+        }];
+        let snap = compute_capacity(
+            &i,
+            &Calibration::default(),
+            &runway,
+            &BTreeMap::new(),
+            &ranks,
+        );
+        assert_eq!(snap.accounts[0].route_rank, Some(0));
+        let p = &snap.providers[0];
+        assert_eq!(p.days_runway, Some(2.5));
+        assert!(p.has_demand);
+        assert_eq!(p.dry_at, Some(t0() + Duration::hours(60)));
+    }
+}

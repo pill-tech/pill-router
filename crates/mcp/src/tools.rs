@@ -131,9 +131,16 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "quotas_forecast",
-        description: "Hourly projection with and without smart resets.",
+        description: "Hourly projection with and without smart resets: usable capacity, hourly outcome (covered, tight, paid_api, outage, idle), per-account swimlanes, upcoming unlocks, weekly quota at risk of expiring unused and paid-API spill.",
         admin: false,
-        schema: || json!({"type": "object", "properties": {"days": {"type": "integer", "minimum": 1, "maximum": 30}}}),
+        schema: || {
+            json!({"type": "object", "properties": {
+                "horizon_hours": {"type": "integer", "minimum": 1, "maximum": 720, "description": "Exact horizon in hours (e.g. 24, 48, 168, 336); wins over days."},
+                "days": {"type": "integer", "minimum": 1, "maximum": 30},
+                "provider": provider_enum(),
+                "group": {"type": "string", "description": "Model group: a scoped weekly allowance (e.g. opus) or an Antigravity family (e.g. gemini)."}
+            }})
+        },
     },
     ToolDef {
         name: "resets_plan",
@@ -234,6 +241,28 @@ pub const TOOLS: &[ToolDef] = &[
             json!({"type": "object", "required": ["model"], "properties": {
                 "model": {"type": "string"},
                 "session": {"type": "string"}
+            }})
+        },
+    },
+    ToolDef {
+        name: "route_preview",
+        description: "Which account or API provider serves a model next, up to 3 alternates behind it, and why every other target is skipped, in plain English with reset times. Read-only.",
+        admin: false,
+        schema: || {
+            json!({"type": "object", "required": ["model"], "properties": {
+                "model": {"type": "string"},
+                "session": {"type": "string"}
+            }})
+        },
+    },
+    ToolDef {
+        name: "usage_series",
+        description: "Zero-filled usage time series (hourly up to 168 hours, daily beyond) grouped by target, model or provider: top 8 plus other, with totals, cache hit rate and savings against paid API prices.",
+        admin: false,
+        schema: || {
+            json!({"type": "object", "properties": {
+                "hours": {"type": "integer", "minimum": 1, "maximum": 720},
+                "group": {"type": "string", "enum": ["target", "model", "provider"]}
             }})
         },
     },

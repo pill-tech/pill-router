@@ -90,7 +90,9 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
             axum::routing::put(provider_put).delete(provider_delete),
         )
         .route("/api/route/test", post(route_test))
+        .route("/api/route/preview", get(route_preview))
         .route("/api/usage", get(usage))
+        .route("/api/usage/series", get(usage_series))
         .route("/api/errors", get(errors))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/logout-all", post(logout_all))
@@ -114,7 +116,7 @@ pub fn open_routes(state: AdminState) -> axum::Router {
 }
 
 async fn overview(State(s): State<AdminState>) -> Response {
-    let summary = match s.control.quotas_summary().await {
+    let mut summary = match s.control.quotas_summary().await {
         Ok(v) => v,
         Err(e) => return err(e),
     };
@@ -122,7 +124,20 @@ async fn overview(State(s): State<AdminState>) -> Response {
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    ok(json!({"summary": summary, "accounts": accounts["accounts"]}))
+    // Promoted to the top level; sent once.
+    let (capacity, next_up) = match summary.as_object_mut() {
+        Some(m) => (
+            m.remove("capacity").unwrap_or(Value::Null),
+            m.remove("next_up").unwrap_or(Value::Null),
+        ),
+        None => (Value::Null, Value::Null),
+    };
+    ok(json!({
+        "capacity": capacity,
+        "next_up": next_up,
+        "summary": summary,
+        "accounts": accounts["accounts"],
+    }))
 }
 
 async fn quotas(State(s): State<AdminState>) -> Response {
@@ -142,12 +157,24 @@ async fn quotas(State(s): State<AdminState>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct DaysQ {
+struct ForecastQ {
     days: Option<u32>,
+    horizon_hours: Option<usize>,
+    provider: Option<String>,
+    group: Option<String>,
 }
 
-async fn forecast(State(s): State<AdminState>, Query(q): Query<DaysQ>) -> Response {
-    respond(s.control.quotas_forecast(json!({"days": q.days})).await)
+async fn forecast(State(s): State<AdminState>, Query(q): Query<ForecastQ>) -> Response {
+    respond(
+        s.control
+            .quotas_forecast(json!({
+                "days": q.days,
+                "horizon_hours": q.horizon_hours,
+                "provider": q.provider,
+                "group": q.group,
+            }))
+            .await,
+    )
 }
 
 async fn resets(State(s): State<AdminState>) -> Response {
@@ -292,12 +319,41 @@ async fn route_test(State(s): State<AdminState>, Json(body): Json<Value>) -> Res
 }
 
 #[derive(Deserialize)]
+struct PreviewQ {
+    model: Option<String>,
+    session: Option<String>,
+}
+
+/// Read-only route preview (`?model=&session=`).
+async fn route_preview(State(s): State<AdminState>, Query(q): Query<PreviewQ>) -> Response {
+    respond(
+        s.control
+            .route_preview(json!({"model": q.model, "session": q.session}))
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
 struct HoursQ {
     hours: Option<i64>,
 }
 
 async fn usage(State(s): State<AdminState>, Query(q): Query<HoursQ>) -> Response {
     respond(s.control.usage_stats(json!({"hours": q.hours})).await)
+}
+
+#[derive(Deserialize)]
+struct SeriesQ {
+    hours: Option<i64>,
+    group: Option<String>,
+}
+
+async fn usage_series(State(s): State<AdminState>, Query(q): Query<SeriesQ>) -> Response {
+    respond(
+        s.control
+            .usage_series(json!({"hours": q.hours, "group": q.group}))
+            .await,
+    )
 }
 
 #[derive(Deserialize)]

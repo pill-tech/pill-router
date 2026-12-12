@@ -6,8 +6,10 @@
 //! and auto-consume together on an interval.
 
 pub mod calibration;
+pub mod capacity;
 pub mod demand;
 pub mod executor;
+pub mod forecast;
 pub mod optimizer;
 pub mod scheduler;
 pub mod simulator;
@@ -17,11 +19,22 @@ pub use calibration::{
     Calibration, CalibrationHistory, CalibrationSample, CalibrationSource, TierCalibration,
     WindowKind,
 };
+pub use capacity::{
+    AccountCapacity, AccountState, FamilyCapacity, ModelGroupCapacity, NextUnlock,
+    PoolCapacitySnapshot, ProviderCapacity, ScopedCapCapacity, StateCounts, compute_capacity,
+};
 pub use demand::{
     DemandProfile, StreamKey, observed_burn_usd_per_hour, quota_observed_rates,
     quota_observed_rates_with_history,
 };
 pub use executor::RedemptionExecutor;
-pub use optimizer::{auto_due, build_world, evaluate_schedule, plan, provider_name, runway_parts};
+pub use forecast::{
+    AccountSwimlane, ApiProviderSpend, DetailedForecast, ForecastEventKind, ForecastOptions,
+    ForecastUnlock, HourOutcome, HourPoint, LaneState, PaidApiForecast, SwimlaneEvent,
+    SwimlaneSegment, WasteRisk, build_detailed_forecast, hour_outcome,
+};
+pub use optimizer::{
+    PlanRun, auto_due, build_world, evaluate_schedule, plan, plan_run, provider_name, runway_parts,
+};
 pub use scheduler::{AutoConsumeScheduler, PlannerInputSource, SchedulerRun, SharedCalibration};
 pub use types::*;

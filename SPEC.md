@@ -164,8 +164,8 @@ Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-
   - `account_toggle` — rename an account (`label`: trimmed, 1-128 characters, no control characters, unique per provider ignoring case, else `conflict`; the id, credential, grants and routing pools are untouched), enable/disable it, or toggle opt-in `http_oauth_enabled` (rejected for Antigravity/Muse)
   - `account_remove` — remove account and wipe vault entry
 - **Quotas & Banked Resets:**
-  - `quotas_summary` — human-readable runway, pooled capacity across all models/providers, cache hit rate, attention flags
-  - `quotas_forecast` — hourly 7d/14d projection with and without resets
+  - `quotas_summary` — human-readable runway, pooled capacity across all models/providers, cache hit rate, attention flags, plus truthful `capacity` (each account bounded by its tightest window, pools weighted by plan tier, trapped weekly share, next unlock), `next_up` per lead model and `usage_24h`
+  - `quotas_forecast` — hourly projection with and without resets over `horizon_hours` (`1..=720`, wins over legacy `days`), optionally narrowed by `provider` / `group`: usable share and outcome per hour, per-account swimlanes, unlocks, waste risks and paid-API spill
   - `resets_plan` — full optimizer output: actionable recommendations, plain-English explanations, expiry harvest alerts, routing hints
   - `reset_spend` — redeem a specific grant now (idempotent `request_id`)
   - `reset_policy_set` — toggle global auto-consume or set per-provider / per-grant override (`auto | suggest_only | hold`)
@@ -174,8 +174,10 @@ Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-
   - `model_route_get` / `model_route_set` — inspect or configure ordered tiers & strategy per model
   - `api_provider_list` / `api_provider_upsert` / `api_provider_delete` — manage custom API providers, keys, aliases, caps, LB policies
   - `route_test` — dry-run (or live probe) showing exact tier/account selected, affinity match, and fallback chain
+  - `route_preview` — read-only: the target that serves a model next, up to 3 alternates, and a plain-English reason (with reset time) for every skipped target
 - **Observability:**
   - `usage_stats` — per-model internal burn, cache-hit rates, subscription API-equivalent value vs. paid API spend
+  - `usage_series` — zero-filled hourly (up to 168h) or daily usage series grouped by `target`, `model` or `provider` (top 8 plus `other`)
   - `errors_recent` — recent failures separated into `upstream` vs. `local` provenance
 
 **Secret redaction invariant:** No MCP tool or Admin API endpoint ever returns plaintext tokens, cookies, or API keys.

@@ -1,0 +1,827 @@
+//! Detailed multi-horizon forecast: the planner's do-nothing and smart-reset
+//! simulations traced hour by hour into usable capacity, per-hour outcomes,
+//! run-length-encoded account swimlanes, upcoming unlocks, weekly capacity
+//! at risk of expiring unused, and paid-API spill.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use pill_router_core::grants::GrantClears;
+use pill_router_core::provider::SubscriptionProvider;
+
+use crate::calibration::{
+    CalibrationSource, TierCalibration, WindowKind, nominal_tier_weight, tier_key,
+};
+use crate::capacity::{ModelGroupCapacity, compute_capacity};
+use crate::optimizer::plan_run;
+use crate::simulator::{SimAccount, SimResult, Window, WindowSel, World, recoverable};
+use crate::types::{PlannerInput, RunwaySummary, ValueBreakdown};
+
+/// Demand at or below this (USD per hour) counts as idle.
+const EPS_USD: f64 = 1e-6;
+/// Pool usable share at or below this reads as tight.
+pub const TIGHT_USABLE_PCT: f64 = 15.0;
+/// A weekly reset with more than this share unused is a waste risk.
+pub const WASTE_RISK_PCT: f64 = 5.0;
+/// Resets that restore less than this share are not listed as unlocks.
+pub const MIN_UNLOCK_PCT: f64 = 1.0;
+
+fn r1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// A configured paid API provider with its caps and recent spend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ApiProviderSpend {
+    pub id: String,
+    pub name: String,
+    pub daily_cap_usd: Option<f64>,
+    pub monthly_cap_usd: Option<f64>,
+    pub spent_24h_usd: f64,
+    pub spent_30d_usd: f64,
+}
+
+/// Narrows a detailed forecast.
+#[derive(Debug, Clone, Default)]
+pub struct ForecastOptions {
+    pub provider: Option<SubscriptionProvider>,
+    /// A model group (scoped weekly allowance or Antigravity family): usable
+    /// shares, counts and swimlanes read only that group's windows. Demand
+    /// and spill stay provider-wide (the simulator routes per provider).
+    pub group: Option<String>,
+    /// Account-wide locks active now (account id -> end), for model groups.
+    pub active_locks: BTreeMap<String, DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HourOutcome {
+    Covered,
+    Tight,
+    PaidApi,
+    Outage,
+    Idle,
+}
+
+/// The outcome rule shared by both scenarios.
+pub fn hour_outcome(
+    demand_usd: f64,
+    unmet_usd: f64,
+    spill_usd: f64,
+    usable_pct: f64,
+    active: usize,
+    ready: usize,
+) -> HourOutcome {
+    if demand_usd <= EPS_USD {
+        HourOutcome::Idle
+    } else if unmet_usd > EPS_USD {
+        HourOutcome::Outage
+    } else if spill_usd > EPS_USD {
+        HourOutcome::PaidApi
+    } else if usable_pct <= TIGHT_USABLE_PCT || (active > 1 && ready <= 1) {
+        HourOutcome::Tight
+    } else {
+        HourOutcome::Covered
+    }
+}
+
+/// One hour of one provider. The first five fields are the legacy shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HourPoint {
+    pub t: DateTime<Utc>,
+    pub without_resets: f64,
+    pub with_resets: f64,
+    pub api_spill_usd_without: f64,
+    pub api_spill_usd_with: f64,
+    pub usable_pct_without: f64,
+    pub usable_pct_with: f64,
+    pub demand_usd: f64,
+    pub served_usd_without: f64,
+    pub served_usd_with: f64,
+    pub unmet_usd_without: f64,
+    pub unmet_usd_with: f64,
+    pub outcome_without: HourOutcome,
+    pub outcome_with: HourOutcome,
+    pub ready_count_without: usize,
+    pub ready_count_with: usize,
+    pub waiting_5h_count_without: usize,
+    pub waiting_5h_count_with: usize,
+    pub spent_count_without: usize,
+    pub spent_count_with: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneState {
+    Ready,
+    #[serde(rename = "waiting_5h")]
+    Waiting5h,
+    WeekSpent,
+    /// Needs sign-in (the simulator never routes to it).
+    Inactive,
+}
+
+/// A run of hours in one state; `end_t` is exclusive.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwimlaneSegment {
+    pub start_t: DateTime<Utc>,
+    pub end_t: DateTime<Utc>,
+    pub state: LaneState,
+    pub start_usable_pct: f64,
+    pub end_usable_pct: f64,
+    /// Weekly share left at the start of the segment's last hour.
+    pub week_left_pct: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForecastEventKind {
+    #[serde(rename = "reset_5h")]
+    Reset5h,
+    #[serde(rename = "reset_7d")]
+    Reset7d,
+    GrantRedeem,
+    GrantExpire,
+    #[serde(rename = "exhaust_5h")]
+    Exhaust5h,
+    #[serde(rename = "exhaust_7d")]
+    Exhaust7d,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwimlaneEvent {
+    pub at: DateTime<Utc>,
+    pub kind: ForecastEventKind,
+    /// The Antigravity family or scoped allowance, when not the account's
+    /// general window.
+    pub group: Option<String>,
+    /// Account-level share the event makes usable again.
+    pub adds_pct: f64,
+    /// Account-level share that expires unused (weekly resets, unused grant
+    /// capacity) or a redemption clears without demand using it.
+    pub wasted_pct: f64,
+    pub wasted_usd: f64,
+    pub calibrated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountSwimlane {
+    pub account_id: String,
+    pub account_label: String,
+    pub provider: SubscriptionProvider,
+    pub tier_weight: f64,
+    pub calibrated: bool,
+    pub segments: Vec<SwimlaneSegment>,
+    pub events: Vec<SwimlaneEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForecastUnlock {
+    pub at: DateTime<Utc>,
+    pub provider: SubscriptionProvider,
+    pub account_id: String,
+    pub account_label: String,
+    pub kind: ForecastEventKind,
+    pub group: Option<String>,
+    pub adds_account_pct: f64,
+    pub adds_pool_pct: f64,
+    pub wasted_pct: f64,
+    pub wasted_usd: f64,
+    pub calibrated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WasteRisk {
+    pub account_id: String,
+    pub account_label: String,
+    pub provider: SubscriptionProvider,
+    pub group: Option<String>,
+    pub resets_at: DateTime<Utc>,
+    pub predicted_unused_pct: f64,
+    pub predicted_unused_usd: f64,
+    pub calibrated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PaidApiForecast {
+    pub api_fallback_available: bool,
+    pub first_spill_at_without: Option<DateTime<Utc>>,
+    pub first_spill_at_with: Option<DateTime<Utc>>,
+    pub total_spill_usd_without: f64,
+    pub total_spill_usd_with: f64,
+    pub saved_usd: f64,
+    pub providers: Vec<ApiProviderSpend>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetailedForecast {
+    pub generated_at: DateTime<Utc>,
+    pub horizon_hours: usize,
+    pub provider: Option<SubscriptionProvider>,
+    pub group: Option<String>,
+    pub runway: Vec<RunwaySummary>,
+    pub value: ValueBreakdown,
+    pub series: BTreeMap<SubscriptionProvider, Vec<HourPoint>>,
+    pub swimlanes: Vec<AccountSwimlane>,
+    pub unlocks: Vec<ForecastUnlock>,
+    pub waste_risks: Vec<WasteRisk>,
+    pub paid_api: PaidApiForecast,
+    pub model_groups: Vec<ModelGroupCapacity>,
+    pub calibration: Vec<TierCalibration>,
+}
+
+/// Per-account facts the trace reader needs.
+struct AcctMeta {
+    label: String,
+    enabled: bool,
+    weight: f64,
+    calibrated: bool,
+}
+
+/// Share left (0..=100) of a window, honoring ineligibility.
+fn left(w: &Window) -> f64 {
+    if w.cap_usd <= 0.0 {
+        0.0
+    } else {
+        (100.0 * w.avail() / w.cap_usd).clamp(0.0, 100.0)
+    }
+}
+
+/// One lane's `(lane index, short left, week left)`.
+type LaneRead = (usize, Option<f64>, Option<f64>);
+
+/// Lanes of `a` read for `group`: the general lane (every family on
+/// Antigravity) without a group, else the lane naming it. `None` when the
+/// account has no such lane.
+fn lane_reads(a: &SimAccount, group: Option<&str>) -> Option<Vec<LaneRead>> {
+    let ag = a.provider == SubscriptionProvider::Antigravity;
+    let base = a.base_lane();
+    let read = |i: usize| -> LaneRead {
+        let l = &a.lanes[i];
+        let mut short = l.five.as_ref().map(left);
+        let mut week = l.week.as_ref().map(left);
+        // A scoped allowance drawing on the general lane is bounded by it.
+        if l.draws_base {
+            if let Some(b) = base.filter(|b| *b != i).map(|b| &a.lanes[b]) {
+                if let Some(bf) = b.five.as_ref() {
+                    short = Some(short.map_or(left(bf), |s| s.min(left(bf))));
+                }
+                if let Some(bw) = b.week.as_ref() {
+                    week = Some(week.map_or(left(bw), |w| w.min(left(bw))));
+                }
+            }
+        }
+        (i, short, week)
+    };
+    let picked: Vec<usize> = match group {
+        None if ag => (0..a.lanes.len()).collect(),
+        None => base.into_iter().collect(),
+        Some(g) => a
+            .lanes
+            .iter()
+            .position(|l| {
+                l.scope
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(g))
+            })
+            .into_iter()
+            .collect(),
+    };
+    (!picked.is_empty()).then(|| picked.into_iter().map(read).collect())
+}
+
+/// `(state, usable_pct, week_left_pct)` of an account at one traced hour.
+fn account_read(a: &SimAccount, group: Option<&str>) -> Option<(LaneState, f64, f64)> {
+    let reads = lane_reads(a, group)?;
+    let n = reads.len() as f64;
+    let usable_of = |r: &LaneRead| r.1.unwrap_or(100.0).min(r.2.unwrap_or(100.0));
+    let usable = reads.iter().map(usable_of).sum::<f64>() / n;
+    let week = reads.iter().map(|r| r.2.unwrap_or(100.0)).sum::<f64>() / n;
+    if !a.active {
+        return Some((LaneState::Inactive, 0.0, week));
+    }
+    let state = if reads.iter().all(|r| r.2.is_some_and(|w| w <= 0.0)) {
+        LaneState::WeekSpent
+    } else if reads.iter().any(|r| usable_of(r) > 0.0) {
+        LaneState::Ready
+    } else {
+        LaneState::Waiting5h
+    };
+    let usable = if state == LaneState::Ready {
+        usable
+    } else {
+        0.0
+    };
+    Some((state, usable, week))
+}
+
+/// Per-hour tallies for one provider in one scenario.
+#[derive(Default, Clone, Copy)]
+struct HourTally {
+    weight: f64,
+    usable_w: f64,
+    active: usize,
+    ready: usize,
+    waiting: usize,
+    spent: usize,
+}
+
+fn tally(
+    trace: &[SimAccount],
+    meta: &[AcctMeta],
+    p: SubscriptionProvider,
+    group: Option<&str>,
+) -> HourTally {
+    let mut t = HourTally::default();
+    for (a, m) in trace.iter().zip(meta) {
+        if a.provider != p || !m.enabled {
+            continue;
+        }
+        let Some((state, usable, _)) = account_read(a, group) else {
+            continue;
+        };
+        t.weight += m.weight;
+        t.usable_w += m.weight * usable;
+        match state {
+            LaneState::Inactive => {}
+            LaneState::Ready => {
+                t.active += 1;
+                t.ready += 1;
+            }
+            LaneState::Waiting5h => {
+                t.active += 1;
+                t.waiting += 1;
+            }
+            LaneState::WeekSpent => {
+                t.active += 1;
+                t.spent += 1;
+            }
+        }
+    }
+    t
+}
+
+impl HourTally {
+    fn usable_pct(&self) -> f64 {
+        if self.weight > 0.0 {
+            self.usable_w / self.weight
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Build the detailed forecast for `input` (its `horizon_hours` decides the
+/// horizon), with `api_providers` echoed into the paid-API summary.
+pub fn build_detailed_forecast(
+    input: &PlannerInput,
+    api_providers: &[ApiProviderSpend],
+    opts: &ForecastOptions,
+) -> DetailedForecast {
+    let run = plan_run(input);
+    let world: &World = &run.world;
+    let best: SimResult = world.simulate(&run.schedule, true);
+    let baseline = &run.baseline;
+    let group = opts.group.as_deref().map(str::to_ascii_lowercase);
+    let group = group.as_deref();
+    let keep = |p: SubscriptionProvider| opts.provider.is_none_or(|x| x == p);
+
+    let meta: Vec<AcctMeta> = world
+        .accounts
+        .iter()
+        .map(|sa| {
+            let cfg = input.accounts.iter().find(|a| a.id == sa.id);
+            let (label, enabled, tier, provider) = match cfg {
+                Some(a) => (
+                    if a.label.trim().is_empty() {
+                        a.id.clone()
+                    } else {
+                        a.label.clone()
+                    },
+                    a.enabled,
+                    a.plan_tier.as_str(),
+                    a.provider,
+                ),
+                None => (sa.id.clone(), false, "", sa.provider),
+            };
+            AcctMeta {
+                label,
+                enabled,
+                weight: nominal_tier_weight(tier),
+                calibrated: run
+                    .calibration
+                    .capacity(&tier_key(provider, tier), WindowKind::SevenDay)
+                    .source
+                    == CalibrationSource::Measured,
+            }
+        })
+        .collect();
+    let empty: Vec<Vec<SimAccount>> = Vec::new();
+    let base_trace = baseline.trace.as_ref().unwrap_or(&empty);
+    let best_trace = best.trace.as_ref().unwrap_or(&empty);
+
+    // Hourly series per provider.
+    let mut series: BTreeMap<SubscriptionProvider, Vec<HourPoint>> = BTreeMap::new();
+    let mut first_spill: [Option<usize>; 2] = [None, None];
+    let mut spill_total = [0.0f64; 2];
+    for (p, base) in &baseline.providers {
+        if !keep(*p) {
+            continue;
+        }
+        let with = best.providers.get(p).cloned().unwrap_or_default();
+        let mut pts = Vec::with_capacity(world.hours);
+        for h in 0..world.hours {
+            let demand = base.demand_usd.get(h).copied().unwrap_or(0.0);
+            let spill_wo = base.spill_usd.get(h).copied().unwrap_or(0.0);
+            let spill_w = with.spill_usd.get(h).copied().unwrap_or(0.0);
+            let (unmet_wo, unmet_w) = if world.api_fallback_available {
+                (0.0, 0.0)
+            } else {
+                (spill_wo, spill_w)
+            };
+            if world.api_fallback_available {
+                for (k, s) in [spill_wo, spill_w].into_iter().enumerate() {
+                    spill_total[k] += s;
+                    if s > EPS_USD {
+                        first_spill[k] = Some(first_spill[k].map_or(h, |f| f.min(h)));
+                    }
+                }
+            }
+            let tw = base_trace
+                .get(h)
+                .map(|t| tally(t, &meta, *p, group))
+                .unwrap_or_default();
+            let tb = best_trace
+                .get(h)
+                .map(|t| tally(t, &meta, *p, group))
+                .unwrap_or_default();
+            pts.push(HourPoint {
+                t: world.t(h),
+                without_resets: base.remaining_pct.get(h).copied().unwrap_or(0.0),
+                with_resets: with.remaining_pct.get(h).copied().unwrap_or(0.0),
+                api_spill_usd_without: spill_wo,
+                api_spill_usd_with: spill_w,
+                usable_pct_without: r1(tw.usable_pct()),
+                usable_pct_with: r1(tb.usable_pct()),
+                demand_usd: r2(demand),
+                served_usd_without: r2((demand - spill_wo).max(0.0)),
+                served_usd_with: r2((demand - spill_w).max(0.0)),
+                unmet_usd_without: r2(unmet_wo),
+                unmet_usd_with: r2(unmet_w),
+                outcome_without: hour_outcome(
+                    demand,
+                    unmet_wo,
+                    spill_wo,
+                    tw.usable_pct(),
+                    tw.active,
+                    tw.ready,
+                ),
+                outcome_with: hour_outcome(
+                    demand,
+                    unmet_w,
+                    spill_w,
+                    tb.usable_pct(),
+                    tb.active,
+                    tb.ready,
+                ),
+                ready_count_without: tw.ready,
+                ready_count_with: tb.ready,
+                waiting_5h_count_without: tw.waiting,
+                waiting_5h_count_with: tb.waiting,
+                spent_count_without: tw.spent,
+                spent_count_with: tb.spent,
+            });
+        }
+        series.insert(*p, pts);
+    }
+
+    // Swimlanes (smart-reset scenario).
+    let mut swimlanes = Vec::new();
+    let mut lane_index: BTreeMap<usize, usize> = BTreeMap::new();
+    for (ai, sa) in world.accounts.iter().enumerate() {
+        let m = &meta[ai];
+        if !keep(sa.provider) || !m.enabled || lane_reads(sa, group).is_none() {
+            continue;
+        }
+        let mut segments: Vec<SwimlaneSegment> = Vec::new();
+        for (h, hour) in best_trace.iter().enumerate() {
+            let Some((state, usable, week)) = account_read(&hour[ai], group) else {
+                continue;
+            };
+            let (t, end) = (world.t(h), world.t(h + 1));
+            match segments.last_mut() {
+                Some(s) if s.state == state => {
+                    s.end_t = end;
+                    s.end_usable_pct = r1(usable);
+                    s.week_left_pct = r1(week);
+                }
+                _ => segments.push(SwimlaneSegment {
+                    start_t: t,
+                    end_t: end,
+                    state,
+                    start_usable_pct: r1(usable),
+                    end_usable_pct: r1(usable),
+                    week_left_pct: r1(week),
+                }),
+            }
+        }
+        lane_index.insert(ai, swimlanes.len());
+        swimlanes.push(AccountSwimlane {
+            account_id: sa.id.clone(),
+            account_label: m.label.clone(),
+            provider: sa.provider,
+            tier_weight: m.weight,
+            calibrated: m.calibrated,
+            segments,
+            events: Vec::new(),
+        });
+    }
+
+    // Lanes each swimlane follows (for events), and how many it averages.
+    let followed = |ai: usize| -> Vec<usize> {
+        lane_reads(&world.accounts[ai], group)
+            .map(|r| r.into_iter().map(|x| x.0).collect())
+            .unwrap_or_default()
+    };
+    let lane_group =
+        |ai: usize, li: usize| -> Option<String> { world.accounts[ai].lanes[li].scope.clone() };
+
+    // Natural resets.
+    let mut waste_risks = Vec::new();
+    for r in &best.natural_resets {
+        let Some(&si) = lane_index.get(&r.account) else {
+            continue;
+        };
+        let lanes = followed(r.account);
+        if !lanes.contains(&r.lane) || r.cap_usd <= 0.0 {
+            continue;
+        }
+        let n = lanes.len() as f64;
+        let used_pct = 100.0 * r.used_usd / r.cap_usd;
+        let unused_usd = (r.cap_usd - r.used_usd).max(0.0);
+        let unused_pct = 100.0 - used_pct;
+        let at = world.t(r.hour);
+        let weekly = r.sel == WindowSel::Week;
+        let active = best_trace.get(r.hour).is_none_or(|h| h[r.account].active);
+        let m = &meta[r.account];
+        if weekly && active && unused_pct > WASTE_RISK_PCT {
+            waste_risks.push(WasteRisk {
+                account_id: world.accounts[r.account].id.clone(),
+                account_label: m.label.clone(),
+                provider: world.accounts[r.account].provider,
+                group: lane_group(r.account, r.lane),
+                resets_at: at,
+                predicted_unused_pct: r1(unused_pct / n),
+                predicted_unused_usd: r2(unused_usd),
+                calibrated: m.calibrated,
+            });
+        }
+        if used_pct / n < MIN_UNLOCK_PCT && !weekly {
+            continue;
+        }
+        swimlanes[si].events.push(SwimlaneEvent {
+            at,
+            kind: if weekly {
+                ForecastEventKind::Reset7d
+            } else {
+                ForecastEventKind::Reset5h
+            },
+            group: lane_group(r.account, r.lane),
+            adds_pct: r1(used_pct / n),
+            wasted_pct: if weekly { r1(unused_pct / n) } else { 0.0 },
+            wasted_usd: if weekly { r2(unused_usd) } else { 0.0 },
+            calibrated: m.calibrated,
+        });
+    }
+
+    // Planned redemptions.
+    let mut applied_uses: BTreeMap<String, u32> = BTreeMap::new();
+    for e in best.events.iter().filter(|e| e.applied) {
+        let g = &world.grants[e.grant_index];
+        *applied_uses.entry(g.grant.id.clone()).or_default() += 1;
+        let ai = g.account_index;
+        let Some(&si) = lane_index.get(&ai) else {
+            continue;
+        };
+        let sa = &world.accounts[ai];
+        let cap = if g
+            .grant
+            .clears
+            .iter()
+            .any(|c| matches!(c, GrantClears::SevenDay | GrantClears::ScopedWeekly))
+        {
+            sa.cap_7d_usd
+        } else {
+            sa.cap_5h_usd
+        };
+        let pct = |usd: f64| {
+            if cap > 0.0 {
+                r1(100.0 * usd / cap)
+            } else {
+                0.0
+            }
+        };
+        let wasted = (e.recovered_usd - e.usable_usd).max(0.0);
+        swimlanes[si].events.push(SwimlaneEvent {
+            at: e.at,
+            kind: ForecastEventKind::GrantRedeem,
+            group: None,
+            adds_pct: pct(e.recovered_usd).min(100.0),
+            wasted_pct: pct(wasted).min(100.0),
+            wasted_usd: r2(wasted),
+            calibrated: meta[ai].calibrated,
+        });
+    }
+    // Grants lapsing inside the horizon with uses left.
+    let end = world.t(world.hours);
+    let mut seen = std::collections::BTreeSet::new();
+    for g in &world.grants {
+        if !seen.insert(g.grant.id.clone()) {
+            continue;
+        }
+        let Some(exp) = g.grant.expires_at.filter(|e| *e > world.start && *e <= end) else {
+            continue;
+        };
+        let used = applied_uses.get(&g.grant.id).copied().unwrap_or(0);
+        if used >= g.grant.resets_left.max(1) {
+            continue;
+        }
+        let ai = g.account_index;
+        let Some(&si) = lane_index.get(&ai) else {
+            continue;
+        };
+        let h =
+            ((exp - world.start).num_hours().max(0) as usize).min(world.hours.saturating_sub(1));
+        let at_exp = best_trace
+            .get(h)
+            .map(|t| &t[ai])
+            .unwrap_or(&world.accounts[ai]);
+        let (wasted, _) = recoverable(at_exp, &g.grant);
+        let cap = world.accounts[ai].cap_7d_usd;
+        swimlanes[si].events.push(SwimlaneEvent {
+            at: exp,
+            kind: ForecastEventKind::GrantExpire,
+            group: None,
+            adds_pct: 0.0,
+            wasted_pct: if cap > 0.0 {
+                r1((100.0 * wasted / cap).min(100.0))
+            } else {
+                0.0
+            },
+            wasted_usd: r2(wasted),
+            calibrated: meta[ai].calibrated,
+        });
+    }
+    // Windows running out.
+    for (&ai, &si) in &lane_index {
+        let lanes = followed(ai);
+        for (h0, pair) in best_trace.windows(2).enumerate() {
+            let h = h0 + 1;
+            let (prev, cur) = (&pair[0][ai], &pair[1][ai]);
+            if !cur.active {
+                continue;
+            }
+            for &li in &lanes {
+                for sel in [WindowSel::Five, WindowSel::Week] {
+                    let get = |a: &SimAccount| match sel {
+                        WindowSel::Five => a.lanes[li].five.as_ref().map(left),
+                        WindowSel::Week => a.lanes[li].week.as_ref().map(left),
+                    };
+                    if let (Some(p), Some(c)) = (get(prev), get(cur)) {
+                        if p > 0.0 && c <= 0.0 {
+                            swimlanes[si].events.push(SwimlaneEvent {
+                                at: world.t(h),
+                                kind: match sel {
+                                    WindowSel::Five => ForecastEventKind::Exhaust5h,
+                                    WindowSel::Week => ForecastEventKind::Exhaust7d,
+                                },
+                                group: lane_group(ai, li),
+                                adds_pct: 0.0,
+                                wasted_pct: 0.0,
+                                wasted_usd: 0.0,
+                                calibrated: meta[ai].calibrated,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for s in &mut swimlanes {
+        s.events
+            .sort_by(|a, b| a.at.cmp(&b.at).then(a.kind.cmp(&b.kind)));
+    }
+
+    // Unlocks across the pool.
+    let mut pool_weight: BTreeMap<SubscriptionProvider, f64> = BTreeMap::new();
+    for s in &swimlanes {
+        *pool_weight.entry(s.provider).or_default() += s.tier_weight;
+    }
+    let mut unlocks: Vec<ForecastUnlock> = swimlanes
+        .iter()
+        .flat_map(|s| {
+            let total = pool_weight.get(&s.provider).copied().unwrap_or(0.0);
+            s.events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.kind,
+                        ForecastEventKind::Reset5h
+                            | ForecastEventKind::Reset7d
+                            | ForecastEventKind::GrantRedeem
+                    ) && e.adds_pct >= MIN_UNLOCK_PCT
+                })
+                .map(move |e| ForecastUnlock {
+                    at: e.at,
+                    provider: s.provider,
+                    account_id: s.account_id.clone(),
+                    account_label: s.account_label.clone(),
+                    kind: e.kind,
+                    group: e.group.clone(),
+                    adds_account_pct: e.adds_pct,
+                    adds_pool_pct: if total > 0.0 {
+                        r1(e.adds_pct * s.tier_weight / total)
+                    } else {
+                        0.0
+                    },
+                    wasted_pct: e.wasted_pct,
+                    wasted_usd: e.wasted_usd,
+                    calibrated: e.calibrated,
+                })
+        })
+        .collect();
+    unlocks.sort_by(|a, b| {
+        a.at.cmp(&b.at)
+            .then(a.provider.cmp(&b.provider))
+            .then(a.account_id.cmp(&b.account_id))
+    });
+    waste_risks.sort_by(|a, b| {
+        a.resets_at
+            .cmp(&b.resets_at)
+            .then(a.account_id.cmp(&b.account_id))
+    });
+
+    let at_hour = |h: Option<usize>| h.map(|h| world.t(h));
+    let paid_api = PaidApiForecast {
+        api_fallback_available: world.api_fallback_available,
+        first_spill_at_without: at_hour(first_spill[0]),
+        first_spill_at_with: at_hour(first_spill[1]),
+        total_spill_usd_without: r2(spill_total[0]),
+        total_spill_usd_with: r2(spill_total[1]),
+        saved_usd: r2((spill_total[0] - spill_total[1]).max(0.0)),
+        providers: api_providers.to_vec(),
+    };
+
+    let capacity = compute_capacity(
+        input,
+        &run.calibration,
+        &run.plan.runway,
+        &opts.active_locks,
+        &BTreeMap::new(),
+    );
+    let model_groups = capacity
+        .providers
+        .into_iter()
+        .filter(|p| keep(p.provider))
+        .flat_map(|p| p.model_groups)
+        .filter(|g| group.is_none_or(|x| g.group == x))
+        .collect();
+    let calibration = run
+        .plan
+        .calibration
+        .iter()
+        .filter(|c| {
+            opts.provider
+                .is_none_or(|p| c.tier_key.starts_with(&format!("{}:", p.as_str())))
+        })
+        .cloned()
+        .collect();
+    let runway = run
+        .plan
+        .runway
+        .iter()
+        .filter(|r| keep(r.provider))
+        .cloned()
+        .collect();
+
+    DetailedForecast {
+        generated_at: input.now,
+        horizon_hours: world.hours,
+        provider: opts.provider,
+        group: group.map(str::to_string),
+        runway,
+        value: run.plan.value,
+        series,
+        swimlanes,
+        unlocks,
+        waste_risks,
+        paid_api,
+        model_groups,
+        calibration,
+    }
+}

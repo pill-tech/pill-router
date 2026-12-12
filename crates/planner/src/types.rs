@@ -27,6 +27,22 @@ pub struct PlannerInput {
     pub calibration_samples: Vec<CalibrationSample>,
     /// Whether demand subscriptions cannot serve spills onto a paid API tier.
     pub api_fallback_available: bool,
+    /// Exact simulated horizon in hours (clamped to `1..=720`). `None` uses
+    /// `config.horizon_days * 24`.
+    pub horizon_hours: Option<usize>,
+}
+
+/// Longest simulated horizon, in hours (30 days).
+pub const MAX_HORIZON_HOURS: usize = 720;
+
+impl PlannerInput {
+    /// The horizon this input simulates, in hours.
+    pub fn effective_horizon_hours(&self) -> usize {
+        match self.horizon_hours {
+            Some(h) => h.clamp(1, MAX_HORIZON_HOURS),
+            None => crate::demand::clamp_horizon_days(self.config.horizon_days) as usize * 24,
+        }
+    }
 }
 
 impl PlannerInput {
@@ -41,6 +57,7 @@ impl PlannerInput {
             config: PlannerConfig::default(),
             calibration_samples: Vec::new(),
             api_fallback_available: true,
+            horizon_hours: None,
         }
     }
 }

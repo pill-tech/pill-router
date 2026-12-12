@@ -1,0 +1,463 @@
+//! Detailed forecast: horizons, legacy series shape, outcomes, swimlanes,
+//! unlocks, waste risks, paid-API spill and filters.
+
+use chrono::{DateTime, Duration, Utc};
+
+use pill_router_core::config::AccountConfig;
+use pill_router_core::grants::{BankedGrant, ConsumeMode, GrantClears, GrantScope};
+use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::usage::UsageRollup;
+use pill_router_planner::*;
+
+const CC: SubscriptionProvider = SubscriptionProvider::ClaudeCode;
+
+fn now() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-12-07T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn account(id: &str, provider: SubscriptionProvider, tier: &str) -> AccountConfig {
+    AccountConfig {
+        id: id.into(),
+        provider,
+        label: format!("{id}-label"),
+        enabled: true,
+        http_oauth_enabled: false,
+        plan_tier: tier.into(),
+        priority: 0,
+        weight: 1,
+    }
+}
+
+fn quota(
+    id: &str,
+    provider: SubscriptionProvider,
+    five: (f64, i64),
+    week: (f64, i64),
+) -> AccountQuota {
+    let mut q = AccountQuota::new(id, provider, now());
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        five.0,
+        Some(now() + Duration::hours(five.1)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        week.0,
+        Some(now() + Duration::hours(week.1)),
+    ));
+    q
+}
+
+fn flat_usage(target: &str, model: &str, usd_per_hour: f64) -> Vec<UsageRollup> {
+    (1..=168)
+        .map(|h| UsageRollup {
+            hour: now() - Duration::hours(h),
+            model: model.into(),
+            target: target.into(),
+            requests: 1,
+            api_equiv_usd: usd_per_hour,
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn grant(id: &str, acct: &str) -> BankedGrant {
+    BankedGrant {
+        id: id.into(),
+        account_id: acct.into(),
+        provider: CC,
+        label: "reset".into(),
+        scope: GrantScope::AllModels,
+        clears: vec![GrantClears::FiveHour, GrantClears::SevenDay],
+        gives_back_weekly: false,
+        restarts_week: false,
+        requires_limit: false,
+        starts_at: None,
+        expires_at: None,
+        cooldown_until: None,
+        usable_now: true,
+        paused: false,
+        unavailable_reason: None,
+        resets_left: 1,
+    }
+}
+
+fn input(
+    accounts: Vec<AccountConfig>,
+    quotas: Vec<AccountQuota>,
+    grants: Vec<BankedGrant>,
+    usage: Vec<UsageRollup>,
+) -> PlannerInput {
+    let mut i = PlannerInput::new(now());
+    i.accounts = accounts;
+    i.quotas = quotas;
+    i.grants = grants;
+    i.usage = usage;
+    i
+}
+
+fn detailed(i: &PlannerInput) -> DetailedForecast {
+    build_detailed_forecast(i, &[], &ForecastOptions::default())
+}
+
+#[test]
+fn exact_hour_horizons_and_clamping() {
+    let base = input(
+        vec![account("a", CC, "pro")],
+        vec![quota("a", CC, (10.0, 3), (20.0, 100))],
+        vec![],
+        flat_usage("acct:a", "claude-sonnet-4-5", 0.5),
+    );
+    for (want, got) in [
+        (Some(24), 24),
+        (Some(48), 48),
+        (Some(168), 168),
+        (Some(336), 336),
+        (Some(5000), 720),
+        (Some(0), 1),
+        (None, 14 * 24),
+    ] {
+        let mut i = base.clone();
+        i.horizon_hours = want;
+        let f = detailed(&i);
+        assert_eq!(f.horizon_hours, got, "{want:?}");
+        assert_eq!(f.series[&CC].len(), got);
+        // The legacy planner sees the same horizon.
+        assert_eq!(plan(&i).horizon_hours, got as i64);
+    }
+}
+
+#[test]
+fn legacy_series_fields_match_the_plain_plan() {
+    let mut i = input(
+        vec![account("a", CC, "pro")],
+        vec![quota("a", CC, (0.0, 3), (100.0, 96))],
+        vec![grant("g", "a")],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    i.horizon_hours = Some(168);
+    let f = detailed(&i);
+    let p = plan(&i);
+    let legacy: Vec<&ForecastPoint> = p
+        .forecast
+        .points
+        .iter()
+        .filter(|x| x.provider == CC)
+        .collect();
+    let pts = &f.series[&CC];
+    assert_eq!(legacy.len(), pts.len());
+    for (l, n) in legacy.iter().zip(pts) {
+        assert_eq!(l.t, n.t);
+        assert_eq!(l.remaining_pct_without, n.without_resets);
+        assert_eq!(l.remaining_pct_with, n.with_resets);
+        assert_eq!(l.api_spill_usd_without, n.api_spill_usd_without);
+        assert_eq!(l.api_spill_usd_with, n.api_spill_usd_with);
+    }
+    let v = serde_json::to_value(&pts[0]).unwrap();
+    for k in [
+        "t",
+        "without_resets",
+        "with_resets",
+        "api_spill_usd_without",
+        "api_spill_usd_with",
+        "usable_pct_without",
+        "usable_pct_with",
+        "demand_usd",
+        "served_usd_without",
+        "served_usd_with",
+        "unmet_usd_without",
+        "unmet_usd_with",
+        "outcome_without",
+        "outcome_with",
+        "ready_count_without",
+        "ready_count_with",
+        "waiting_5h_count_without",
+        "waiting_5h_count_with",
+        "spent_count_without",
+        "spent_count_with",
+    ] {
+        assert!(v.get(k).is_some(), "missing {k}");
+    }
+    assert_eq!(f.runway, p.runway);
+    assert_eq!(f.value, p.value);
+
+    // The week is spent without resets; the grant redeems now with resets.
+    assert_eq!(pts[0].outcome_without, HourOutcome::PaidApi);
+    assert_eq!(pts[0].spent_count_without, 1);
+    assert!(pts[1].usable_pct_with > 0.0, "{:?}", pts[1]);
+    let lane = &f.swimlanes[0];
+    let redeem = lane
+        .events
+        .iter()
+        .find(|e| e.kind == ForecastEventKind::GrantRedeem)
+        .expect("grant redemption event");
+    assert_eq!(redeem.at, now());
+    assert!(redeem.adds_pct > 90.0, "{redeem:?}");
+    assert!(
+        f.unlocks
+            .iter()
+            .any(|u| u.kind == ForecastEventKind::GrantRedeem)
+    );
+    assert!(f.paid_api.api_fallback_available);
+    assert!(f.paid_api.total_spill_usd_without > f.paid_api.total_spill_usd_with);
+    assert!(f.paid_api.saved_usd > 0.0);
+    assert_eq!(f.paid_api.first_spill_at_without, Some(now()));
+}
+
+#[test]
+fn outcome_rule() {
+    assert_eq!(hour_outcome(0.0, 0.0, 0.0, 0.0, 0, 0), HourOutcome::Idle);
+    assert_eq!(hour_outcome(1.0, 0.5, 0.5, 50.0, 3, 3), HourOutcome::Outage);
+    assert_eq!(
+        hour_outcome(1.0, 0.0, 0.5, 50.0, 3, 3),
+        HourOutcome::PaidApi
+    );
+    assert_eq!(hour_outcome(1.0, 0.0, 0.0, 15.0, 3, 3), HourOutcome::Tight);
+    assert_eq!(hour_outcome(1.0, 0.0, 0.0, 80.0, 3, 1), HourOutcome::Tight);
+    assert_eq!(
+        hour_outcome(1.0, 0.0, 0.0, 80.0, 1, 1),
+        HourOutcome::Covered
+    );
+    assert_eq!(
+        hour_outcome(1.0, 0.0, 0.0, 80.0, 3, 2),
+        HourOutcome::Covered
+    );
+}
+
+#[test]
+fn no_paid_fallback_reads_as_outage() {
+    let mut i = input(
+        vec![account("a", CC, "pro")],
+        vec![quota("a", CC, (0.0, 3), (100.0, 96))],
+        vec![],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    i.api_fallback_available = false;
+    i.horizon_hours = Some(24);
+    let f = detailed(&i);
+    let pts = &f.series[&CC];
+    assert_eq!(pts[0].outcome_without, HourOutcome::Outage);
+    assert!(pts[0].unmet_usd_without > 0.0);
+    assert!(!f.paid_api.api_fallback_available);
+    assert_eq!(f.paid_api.total_spill_usd_without, 0.0);
+    assert_eq!(f.paid_api.first_spill_at_without, None);
+}
+
+#[test]
+fn weekly_reset_with_unused_quota_is_a_waste_risk() {
+    // A fresh week reading with no traffic: no demand at all, and the whole
+    // weekly window expires unused at its reset.
+    let mut i = input(
+        vec![account("a", CC, "pro")],
+        vec![quota("a", CC, (0.0, 3), (0.0, 24))],
+        vec![],
+        vec![],
+    );
+    i.horizon_hours = Some(48);
+    let f = detailed(&i);
+    let w = f.waste_risks.first().expect("waste risk");
+    assert_eq!(w.account_id, "a");
+    assert_eq!(w.resets_at, now() + Duration::hours(24));
+    assert_eq!(w.predicted_unused_pct, 100.0);
+    assert!((w.predicted_unused_usd - 120.0).abs() < 0.01, "{w:?}");
+    assert!(!w.calibrated);
+    let ev = f.swimlanes[0]
+        .events
+        .iter()
+        .find(|e| e.kind == ForecastEventKind::Reset7d)
+        .expect("weekly reset event");
+    assert_eq!(ev.wasted_pct, 100.0);
+    // Nothing was used, so the reset unlocks nothing.
+    assert!(f.unlocks.is_empty(), "{:?}", f.unlocks);
+    assert!(
+        f.series[&CC]
+            .iter()
+            .all(|p| p.outcome_without == HourOutcome::Idle)
+    );
+    assert_eq!(f.swimlanes[0].segments.len(), 1);
+    assert_eq!(f.swimlanes[0].segments[0].state, LaneState::Ready);
+
+    // A used week reading with no recorded traffic is inferred as unmetered
+    // demand: the reset restores what was used and the rest is at risk.
+    let mut i = input(
+        vec![account("a", CC, "pro")],
+        vec![quota("a", CC, (0.0, 3), (10.0, 24))],
+        vec![],
+        vec![],
+    );
+    i.horizon_hours = Some(48);
+    let f = detailed(&i);
+    let w = f.waste_risks.first().expect("waste risk");
+    assert!(
+        w.predicted_unused_pct > 50.0 && w.predicted_unused_pct < 90.0,
+        "{w:?}"
+    );
+    let reset = f
+        .unlocks
+        .iter()
+        .find(|u| u.kind == ForecastEventKind::Reset7d)
+        .expect("weekly reset unlock");
+    assert!(reset.adds_account_pct > 10.0, "{reset:?}");
+    assert_eq!(reset.adds_pool_pct, reset.adds_account_pct);
+    assert!((reset.adds_account_pct + reset.wasted_pct - 100.0).abs() <= 0.11);
+    assert_eq!(reset.wasted_pct, w.predicted_unused_pct);
+    let v = serde_json::to_value(reset).unwrap();
+    assert_eq!(v["kind"], "reset_7d");
+}
+
+#[test]
+fn held_grant_lapsing_in_horizon_is_reported() {
+    let mut g = grant("g", "a");
+    g.expires_at = Some(now() + Duration::hours(30));
+    let mut i = input(
+        vec![account("a", CC, "pro")],
+        vec![quota("a", CC, (50.0, 3), (60.0, 120))],
+        vec![g],
+        vec![],
+    );
+    i.policy.per_grant.insert("g".into(), ConsumeMode::Hold);
+    i.horizon_hours = Some(48);
+    let f = detailed(&i);
+    let e = f.swimlanes[0]
+        .events
+        .iter()
+        .find(|e| e.kind == ForecastEventKind::GrantExpire)
+        .expect("expiry event");
+    assert_eq!(e.at, now() + Duration::hours(30));
+    assert!(e.wasted_usd > 0.0, "{e:?}");
+}
+
+#[test]
+fn forty_accounts_two_weeks_stay_compact() {
+    let accounts: Vec<AccountConfig> = (0..40)
+        .map(|k| {
+            account(
+                &format!("a{k:02}"),
+                CC,
+                if k % 5 == 0 { "max_5x" } else { "pro" },
+            )
+        })
+        .collect();
+    let quotas: Vec<AccountQuota> = (0..40)
+        .map(|k| {
+            quota(
+                &format!("a{k:02}"),
+                CC,
+                ((k * 7 % 100) as f64, 1 + k as i64 % 5),
+                ((k * 13 % 90) as f64, 6 + 4 * k as i64),
+            )
+        })
+        .collect();
+    let mut i = input(
+        accounts,
+        quotas,
+        vec![],
+        flat_usage("acct:a00", "claude-sonnet-4-5", 40.0),
+    );
+    i.horizon_hours = Some(336);
+    let f = detailed(&i);
+    assert_eq!(f.swimlanes.len(), 40);
+    let start = now();
+    let end = now() + Duration::hours(336);
+    let mut total = 0;
+    let mut changed = false;
+    for s in &f.swimlanes {
+        assert!(!s.segments.is_empty());
+        assert_eq!(s.segments[0].start_t, start, "{}", s.account_id);
+        assert_eq!(s.segments.last().unwrap().end_t, end);
+        for w in s.segments.windows(2) {
+            assert_eq!(w[0].end_t, w[1].start_t);
+            assert_ne!(w[0].state, w[1].state);
+        }
+        changed |= s.segments.len() > 1;
+        total += s.segments.len();
+    }
+    assert!(changed, "demand never moved any account out of ready");
+    // Run-length encoding: far fewer segments than account-hours.
+    assert!(total * 4 < 40 * 336, "{total} segments");
+    let bytes = serde_json::to_vec(&f.swimlanes).unwrap().len();
+    assert!(bytes < 1_500_000, "{bytes} bytes");
+    let pts = &f.series[&CC];
+    assert_eq!(pts.len(), 336);
+    assert!(pts.iter().any(|p| p.ready_count_without < 40));
+    // Unlocks are chronological.
+    assert!(f.unlocks.windows(2).all(|w| w[0].at <= w[1].at));
+}
+
+#[test]
+fn provider_and_group_filters() {
+    let ag = SubscriptionProvider::Antigravity;
+    let mut agq = AccountQuota::new("g1", ag, now());
+    for (fam, used) in [("claude_gpt", 90.0), ("gemini", 10.0)] {
+        agq.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, fam),
+            used,
+            Some(now() + Duration::hours(2)),
+        ));
+        agq.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, fam),
+            used,
+            Some(now() + Duration::hours(100)),
+        ));
+    }
+    let mut i = input(
+        vec![account("a", CC, "pro"), account("g1", ag, "")],
+        vec![quota("a", CC, (10.0, 3), (20.0, 100)), agq],
+        vec![],
+        flat_usage("acct:a", "claude-sonnet-4-5", 0.5),
+    );
+    i.horizon_hours = Some(24);
+    let all = detailed(&i);
+    assert!(all.series.contains_key(&CC));
+    assert!(all.series.contains_key(&ag));
+    assert_eq!(all.swimlanes.len(), 2);
+
+    let only_ag = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            provider: Some(ag),
+            ..Default::default()
+        },
+    );
+    assert_eq!(only_ag.series.keys().collect::<Vec<_>>(), vec![&ag]);
+    assert!(only_ag.swimlanes.iter().all(|s| s.provider == ag));
+    assert!(only_ag.runway.iter().all(|r| r.provider == ag));
+    assert!(only_ag.model_groups.iter().all(|g| g.provider == ag));
+    // Both families averaged: (10 + 90) / 2 usable.
+    assert_eq!(only_ag.series[&ag][0].usable_pct_without, 50.0);
+
+    let gemini = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            provider: Some(ag),
+            group: Some("Gemini".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(gemini.group.as_deref(), Some("gemini"));
+    assert_eq!(gemini.series[&ag][0].usable_pct_without, 90.0);
+    assert_eq!(gemini.model_groups.len(), 1);
+    assert_eq!(gemini.model_groups[0].group, "gemini");
+    // The Claude account has no `gemini` lane: no swimlane, no usable share.
+    let both = build_detailed_forecast(
+        &i,
+        &[ApiProviderSpend {
+            id: "x".into(),
+            name: "X".into(),
+            daily_cap_usd: Some(5.0),
+            ..Default::default()
+        }],
+        &ForecastOptions {
+            group: Some("gemini".into()),
+            ..Default::default()
+        },
+    );
+    assert!(both.swimlanes.iter().all(|s| s.provider == ag));
+    assert_eq!(both.series[&CC][0].usable_pct_without, 0.0);
+    assert_eq!(both.paid_api.providers.len(), 1);
+}

@@ -496,6 +496,23 @@ pub struct SimResult {
     /// Account state at the start of every hour (after natural resets), when traced.
     #[serde(skip)]
     pub trace: Option<Vec<Vec<SimAccount>>>,
+    /// Natural window refills seen during the run, when traced, with how much
+    /// of each window was used right before it refilled.
+    #[serde(skip)]
+    pub natural_resets: Vec<NaturalReset>,
+}
+
+/// One natural window refill inside a traced simulation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NaturalReset {
+    /// Hour offset at whose start the window refilled.
+    pub hour: usize,
+    pub account: usize,
+    pub lane: usize,
+    pub sel: WindowSel,
+    /// `used_usd` (capped at `cap_usd`) just before the refill.
+    pub used_usd: f64,
+    pub cap_usd: f64,
 }
 
 impl SimResult {
@@ -597,6 +614,7 @@ impl World {
             providers: BTreeMap::new(),
             events: Vec::new(),
             trace: trace.then(Vec::new),
+            natural_resets: Vec::new(),
         };
         let mut cleared: Vec<ClearedWindow> = Vec::new();
         // Lane names never change during a simulation (redemptions, use and
@@ -628,6 +646,27 @@ impl World {
                 }
                 _ => true,
             });
+            if trace {
+                for (ai, a) in accounts.iter().enumerate() {
+                    for (li, l) in a.lanes.iter().enumerate() {
+                        for (sel, w) in [(WindowSel::Five, &l.five), (WindowSel::Week, &l.week)] {
+                            if let Some(w) = w
+                                .as_ref()
+                                .filter(|w| w.period_hours > 0 && t >= w.resets_at)
+                            {
+                                res.natural_resets.push(NaturalReset {
+                                    hour: h,
+                                    account: ai,
+                                    lane: li,
+                                    sel,
+                                    used_usd: w.used_usd.min(w.cap_usd).max(0.0),
+                                    cap_usd: w.cap_usd,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             for a in &mut accounts {
                 for l in &mut a.lanes {
                     l.roll(t);

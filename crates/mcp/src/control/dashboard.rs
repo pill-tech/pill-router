@@ -1,0 +1,747 @@
+//! Dashboard reads: truthful pool capacity, route preview, "next up" per
+//! model, usage time series and the detailed multi-horizon forecast.
+//!
+//! Everything here is read-only: route previews use read-only planning
+//! (`route_test`), and nothing binds sessions, reserves breaker probes or
+//! spends grants.
+
+use chrono::{DateTime, Duration, DurationRound, Utc};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
+
+use pill_router_core::SubscriptionProvider;
+use pill_router_core::config::RouterConfig;
+use pill_router_core::quota::{AccountQuota, BucketKey};
+use pill_router_core::routing::{PlannedTierKind, TierTarget, account_key};
+use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
+use pill_router_planner::{
+    AccountCapacity, AccountState, ApiProviderSpend, Calibration, ForecastOptions, PlannerInput,
+    PoolCapacitySnapshot, RunwaySummary, build_detailed_forecast, compute_capacity, provider_name,
+};
+
+use super::{ControlError, ControlPlane, arg, opt_arg};
+
+/// Lead models listed in `next_up`.
+pub const NEXT_UP_MODELS: usize = 6;
+/// Alternates listed by a route preview after the next target.
+pub const PREVIEW_ALTERNATES: usize = 3;
+/// Series keys charted on their own; the rest fold into `other`.
+pub const SERIES_TOP_KEYS: usize = 8;
+/// Usage windows up to this many hours use hourly buckets, longer ones daily.
+pub const HOURLY_SERIES_MAX_HOURS: i64 = 168;
+
+/// Plain-English reason for a router or API-pool skip code.
+pub fn plain_skip_reason(code: &str) -> &'static str {
+    let upper = code.to_ascii_uppercase();
+    let rest = upper.split_once(':').map(|(_, r)| r).unwrap_or("");
+    match upper.split(':').next().unwrap_or("") {
+        "DISABLED" => "Disabled",
+        "NEEDS_SIGNIN" | "VALIDATION_REQUIRED" => "Needs sign-in",
+        "LOCKED" => "Temporarily locked",
+        "BREAKER_OPEN" => "Circuit open",
+        "DAILY_SPEND_CAP" | "MONTHLY_SPEND_CAP" => "Spend cap reached",
+        "NO_KEYS" => "No API key",
+        "MODEL_UNSUPPORTED" => "Model not on this plan",
+        "UNKNOWN" => "Not configured",
+        "EXHAUSTED" => {
+            if rest.starts_with("FIVE_HOUR") || rest.starts_with("FAMILY_FIVE_HOUR") {
+                "5h window full"
+            } else if rest.starts_with("SEVEN_DAY") || rest.starts_with("FAMILY_SEVEN_DAY") {
+                "Weekly cap spent"
+            } else if rest.starts_with("SCOPED_WEEKLY") {
+                "Model weekly cap spent"
+            } else if rest.starts_with("SPEND_CAP") {
+                "Spend cap reached"
+            } else {
+                "Out of quota"
+            }
+        }
+        _ if upper.starts_with("INELIGIBLE") => "Not available right now",
+        _ => "Unavailable",
+    }
+}
+
+/// `(kind, id)` of a target key (`acct:<id>` or `api:<id>`).
+fn split_target(key: &str) -> (&'static str, &str) {
+    if let Some(id) = key.strip_prefix("acct:") {
+        ("subscription", id)
+    } else if let Some(id) = key.strip_prefix("api:") {
+        ("api", id)
+    } else {
+        ("other", key)
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn floor_day(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.duration_trunc(Duration::days(1)).unwrap_or(t)
+}
+
+fn api_name(cfg: &RouterConfig, id: &str) -> String {
+    cfg.api_providers
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| {
+            if p.name.trim().is_empty() {
+                p.id.clone()
+            } else {
+                p.name.clone()
+            }
+        })
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn account_label(cfg: &RouterConfig, id: &str) -> String {
+    cfg.account(id)
+        .map(|a| {
+            if a.label.trim().is_empty() {
+                a.id.clone()
+            } else {
+                a.label.clone()
+            }
+        })
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn totals_json(t: &UsageTotals) -> Value {
+    json!({
+        "requests": t.requests,
+        "input_tokens": t.input_tokens,
+        "output_tokens": t.output_tokens,
+        "reasoning_tokens": t.reasoning_tokens,
+        "cache_read_tokens": t.cache_read_tokens,
+        "cache_write_tokens": t.cache_write_tokens,
+        "api_equiv_usd": round2(t.api_equiv_usd),
+        "actual_api_usd": round2(t.actual_api_usd),
+        "saved_vs_api_usd": round2((t.api_equiv_usd - t.actual_api_usd).max(0.0)),
+        "cache_hit_rate": t.cache_hit_rate(),
+    })
+}
+
+impl ControlPlane {
+    /// Account-wide locks active now (account id -> end).
+    pub(crate) fn active_account_locks(&self) -> BTreeMap<String, DateTime<Utc>> {
+        let cfg = self.config.current();
+        let now = self.clock.now();
+        cfg.accounts
+            .iter()
+            .filter_map(|a| {
+                self.router
+                    .locks()
+                    .get(&account_key(&a.id), now)
+                    .filter(|l| l.until > now)
+                    .map(|l| (a.id.clone(), l.until))
+            })
+            .collect()
+    }
+
+    /// The input with the vault's sign-in state folded into the quota flags,
+    /// so an account without a credential reads as needing sign-in.
+    fn capacity_input(&self, input: &PlannerInput) -> PlannerInput {
+        let mut input = input.clone();
+        for a in &input.accounts {
+            let rec = self.db.get_account(&a.id).ok().flatten();
+            let needs_signin = rec
+                .as_ref()
+                .is_none_or(|r| !r.has_credential || r.status == "needs_signin");
+            let validation = rec
+                .as_ref()
+                .is_some_and(|r| r.status == "validation_required");
+            if !needs_signin && !validation {
+                continue;
+            }
+            match input.quotas.iter_mut().find(|q| q.account_id == a.id) {
+                Some(q) => {
+                    q.needs_signin |= needs_signin;
+                    q.validation_required |= validation;
+                }
+                None => {
+                    let mut q = AccountQuota::new(&a.id, a.provider, input.now);
+                    q.needs_signin = needs_signin;
+                    q.validation_required = validation;
+                    input.quotas.push(q);
+                }
+            }
+        }
+        input
+    }
+
+    /// Each account's position in the router's current order for the first
+    /// lead model whose route has a subscription tier for its provider.
+    fn route_ranks(&self, cfg: &RouterConfig, lead: &[String]) -> BTreeMap<String, usize> {
+        let mut ranks = BTreeMap::new();
+        let mut done: Vec<SubscriptionProvider> = Vec::new();
+        let models = lead
+            .iter()
+            .cloned()
+            .chain(cfg.models.iter().map(|m| m.model.clone()));
+        for model in models {
+            let Ok(plan) = self.router.plan_readonly(cfg, &model, None) else {
+                continue;
+            };
+            for t in &plan.tiers {
+                if let PlannedTierKind::Subscription {
+                    provider,
+                    candidates,
+                } = &t.kind
+                {
+                    if done.contains(provider) {
+                        continue;
+                    }
+                    done.push(*provider);
+                    for (i, c) in candidates.iter().enumerate() {
+                        ranks.entry(c.account_id.clone()).or_insert(i);
+                    }
+                }
+            }
+        }
+        ranks
+    }
+
+    /// Truthful capacity snapshot for `input` (as planned: `calibration` and
+    /// `runway` come from the same planner run).
+    pub(crate) fn capacity_snapshot(
+        &self,
+        input: &PlannerInput,
+        calibration: &Calibration,
+        runway: &[RunwaySummary],
+        lead: &[String],
+    ) -> PoolCapacitySnapshot {
+        let cfg = self.config.current();
+        compute_capacity(
+            &self.capacity_input(input),
+            calibration,
+            runway,
+            &self.active_account_locks(),
+            &self.route_ranks(&cfg, lead),
+        )
+    }
+
+    /// Canonical models in dashboard order: most requested in the last 24h,
+    /// then config order.
+    pub(crate) fn lead_models(&self, usage_24h: &[UsageRollup]) -> Vec<String> {
+        let cfg = self.config.current();
+        let mut requests: HashMap<String, u64> = HashMap::new();
+        for r in usage_24h {
+            let canonical = cfg
+                .route(&r.model)
+                .map(|m| m.model.clone())
+                .unwrap_or_else(|| r.model.clone());
+            *requests.entry(canonical).or_default() += r.requests;
+        }
+        let mut models: Vec<(usize, &str, u64)> = cfg
+            .models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    i,
+                    m.model.as_str(),
+                    requests.get(&m.model).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        models.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        models.into_iter().map(|(_, m, _)| m.to_string()).collect()
+    }
+
+    /// One target of a route preview.
+    fn target_view(&self, cfg: &RouterConfig, key: &str, capacity: &PoolCapacitySnapshot) -> Value {
+        let (kind, id) = split_target(key);
+        match kind {
+            "subscription" => {
+                let a = capacity.account(id);
+                json!({
+                    "target": key,
+                    "kind": kind,
+                    "account_id": id,
+                    "label": account_label(cfg, id),
+                    "provider": cfg.account(id).map(|a| a.provider),
+                    "state": a.map(|a| a.state),
+                    "usable_now_pct": a.map(|a| a.usable_now_pct),
+                    "week_left_pct": a.and_then(|a| a.week_left_pct),
+                    "low": a.is_some_and(|a| a.low),
+                })
+            }
+            _ => json!({
+                "target": key,
+                "kind": kind,
+                "provider_id": id,
+                "label": api_name(cfg, id),
+            }),
+        }
+    }
+
+    /// When a skipped target's blocking window or lock ends, if known.
+    fn skip_resets_at(&self, key: &str, code: &str) -> Option<DateTime<Utc>> {
+        let now = self.clock.now();
+        let (kind, id) = split_target(key);
+        if code.starts_with("LOCKED") {
+            return self.router.locks().get(key, now).map(|l| l.until);
+        }
+        if kind != "subscription" {
+            return None;
+        }
+        let bucket: BucketKey = code.strip_prefix("EXHAUSTED:")?.parse().ok()?;
+        self.router
+            .quotas()
+            .get(id)?
+            .bucket(&bucket)?
+            .resets_at
+            .filter(|r| *r > now)
+    }
+
+    /// Route preview built from a read-only route test plus live capacity.
+    fn preview_value(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        session: Option<&str>,
+        capacity: &PoolCapacitySnapshot,
+        report: pill_router_proxy::RouteTestReport,
+    ) -> Value {
+        let mut skipped: Vec<Value> = Vec::new();
+        let mut push_skip = |key: String, code: &str| {
+            let (kind, id) = split_target(&key);
+            let label = if kind == "subscription" {
+                account_label(cfg, id)
+            } else {
+                api_name(cfg, id)
+            };
+            skipped.push(json!({
+                "target": key,
+                "kind": kind,
+                "id": id,
+                "label": label,
+                "reason": code,
+                "plain_reason": plain_skip_reason(code),
+                "resets_at": self.skip_resets_at(&key, code),
+            }));
+        };
+        for (key, code) in &report.skipped {
+            push_skip(key.clone(), code);
+        }
+        for tier in &report.api_tiers {
+            for (id, code) in &tier.pool_skipped {
+                push_skip(pill_router_core::routing::api_key(id), code);
+            }
+        }
+        let next = report
+            .chain
+            .first()
+            .map(|k| self.target_view(cfg, k, capacity));
+        let alternates: Vec<Value> = report
+            .chain
+            .iter()
+            .skip(1)
+            .take(PREVIEW_ALTERNATES)
+            .map(|k| self.target_view(cfg, k, capacity))
+            .collect();
+        json!({
+            "model": model,
+            "resolved": report.model,
+            "session": session,
+            "ok": report.ok,
+            "error": report.error,
+            "next": next,
+            "alternates": alternates,
+            "fallback_count": report.chain.len().saturating_sub(1),
+            "skipped": skipped,
+        })
+    }
+
+    /// `route_preview`: which target serves `model` next, the alternates
+    /// behind it, and why every other target is skipped, in plain English.
+    pub async fn route_preview(&self, args: Value) -> Result<Value, ControlError> {
+        let model: String = arg(&args, "model")?;
+        let session: Option<String> = opt_arg(&args, "session")?;
+        let cfg = self.config.current();
+        if cfg.route(&model).is_none() {
+            return Err(ControlError::NotFound(format!("model `{model}`")));
+        }
+        // Calibration only: the preview needs no runway, so no beam search.
+        let input = self.calibrated_input(None)?;
+        let (_, calibration) = pill_router_planner::build_world(&input);
+        let usage = self
+            .db
+            .usage_since(self.clock.now() - Duration::hours(24))?;
+        let lead = self.lead_models(&usage);
+        let capacity = self.capacity_snapshot(&input, &calibration, &[], &lead);
+        let report = pill_router_proxy::route_test(&self.proxy, &model, session.as_deref()).await;
+        Ok(self.preview_value(&cfg, &model, session.as_deref(), &capacity, report))
+    }
+
+    /// `next_up`: for up to [`NEXT_UP_MODELS`] lead models, the target that
+    /// serves next and how many stand behind it.
+    pub(crate) fn next_up(
+        &self,
+        lead: &[String],
+        capacity: &PoolCapacitySnapshot,
+        usage_24h: &[UsageRollup],
+    ) -> Vec<Value> {
+        let cfg = self.config.current();
+        let mut requests: HashMap<&str, u64> = HashMap::new();
+        for r in usage_24h {
+            if let Some(m) = cfg.route(&r.model) {
+                *requests.entry(m.model.as_str()).or_default() += r.requests;
+            }
+        }
+        lead.iter()
+            .take(NEXT_UP_MODELS)
+            .map(|model| {
+                let report = pill_router_proxy::route_test_summary(&self.proxy, &cfg, model);
+                let mut v = self.preview_value(&cfg, model, None, capacity, report);
+                v["requests_24h"] = json!(requests.get(model.as_str()).copied().unwrap_or(0));
+                v
+            })
+            .collect()
+    }
+
+    /// Truthful per-model pooled capacity: members of the model's
+    /// subscription tiers weighted by plan tier, each counting the share the
+    /// model can draw now (0 when skipped).
+    pub(crate) fn model_capacity(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        capacity: &PoolCapacitySnapshot,
+    ) -> Value {
+        let route = cfg.route(model);
+        let mut members: Vec<&AccountCapacity> = Vec::new();
+        if let Some(r) = route {
+            for t in &r.tiers {
+                if let TierTarget::SubscriptionPool {
+                    provider, accounts, ..
+                } = &t.target
+                {
+                    for a in capacity.accounts.iter().filter(|a| {
+                        a.provider == *provider
+                            && a.enabled
+                            && (accounts.is_empty() || accounts.contains(&a.account_id))
+                    }) {
+                        if !members.iter().any(|m| m.account_id == a.account_id) {
+                            members.push(a);
+                        }
+                    }
+                }
+            }
+        }
+        let mut remaining: HashMap<String, f64> = HashMap::new();
+        let mut next: Option<String> = None;
+        if let Ok(plan) = self.router.plan_readonly(cfg, model, None) {
+            for t in &plan.tiers {
+                if let PlannedTierKind::Subscription { candidates, .. } = &t.kind {
+                    for c in candidates {
+                        if next.is_none() {
+                            next = Some(c.account_id.clone());
+                        }
+                        remaining
+                            .entry(c.account_id.clone())
+                            .or_insert(c.remaining_pct);
+                    }
+                }
+            }
+        }
+        let weight: f64 = members.iter().map(|a| a.tier_weight).sum();
+        let pooled = if weight > 0.0 {
+            members
+                .iter()
+                .map(|a| {
+                    // Only a ready account the router would pick counts.
+                    let usable = match remaining.get(&a.account_id) {
+                        Some(r) if a.state == AccountState::Ready => *r,
+                        _ => 0.0,
+                    };
+                    a.tier_weight * usable.clamp(0.0, 100.0)
+                })
+                .sum::<f64>()
+                / weight
+        } else {
+            0.0
+        };
+        let ready = members
+            .iter()
+            .filter(|a| remaining.contains_key(&a.account_id) && a.state == AccountState::Ready)
+            .count();
+        let waiting = members
+            .iter()
+            .filter(|a| a.state == AccountState::Waiting5h)
+            .count();
+        json!({
+            "pooled_remaining_pct": (pooled * 10.0).round() / 10.0,
+            "ready_accounts": ready,
+            "waiting_accounts": waiting,
+            "next_account_id": next,
+            "next_account_label": next.as_deref().map(|id| account_label(cfg, id)),
+        })
+    }
+
+    /// `usage_series`: zero-filled hourly (up to 7 days) or daily buckets,
+    /// grouped by target, model or provider (top 8 plus `other`).
+    pub async fn usage_series(&self, args: Value) -> Result<Value, ControlError> {
+        let hours: i64 = opt_arg::<i64>(&args, "hours")?.unwrap_or(168).clamp(1, 720);
+        let group: String = opt_arg(&args, "group")?.unwrap_or_else(|| "target".into());
+        if !matches!(group.as_str(), "target" | "model" | "provider") {
+            return Err(ControlError::Invalid(format!(
+                "argument `group`: expected `target`, `model` or `provider`, got `{group}`"
+            )));
+        }
+        let cfg = self.config.current();
+        let now = self.clock.now();
+        let hourly = hours <= HOURLY_SERIES_MAX_HOURS;
+        let (start, step, count) = if hourly {
+            (
+                floor_hour(now) - Duration::hours(hours - 1),
+                Duration::hours(1),
+                hours as usize,
+            )
+        } else {
+            let days = (hours + 23) / 24;
+            (
+                floor_day(now) - Duration::days(days - 1),
+                Duration::days(1),
+                days as usize,
+            )
+        };
+        let rows: Vec<UsageRollup> = self
+            .db
+            .usage_since(start)?
+            .into_iter()
+            .filter(|r| r.hour >= start && r.hour <= now)
+            .collect();
+        let key_of = |r: &UsageRollup| -> String {
+            match group.as_str() {
+                "model" => r.model.clone(),
+                "provider" => match split_target(&r.target) {
+                    ("subscription", id) => cfg
+                        .account(id)
+                        .map(|a| a.provider.as_str().to_string())
+                        .unwrap_or_else(|| "unknown".into()),
+                    ("api", _) => r.target.clone(),
+                    _ => "unknown".into(),
+                },
+                _ => r.target.clone(),
+            }
+        };
+        let label_of = |key: &str| -> String {
+            if key == "other" {
+                return "Other".into();
+            }
+            match group.as_str() {
+                "model" => key.to_string(),
+                "provider" if !key.starts_with("api:") => {
+                    match serde_json::from_value::<SubscriptionProvider>(json!(key)) {
+                        Ok(p) => provider_name(p).to_string(),
+                        Err(_) => key.to_string(),
+                    }
+                }
+                _ => match split_target(key) {
+                    ("subscription", id) => account_label(&cfg, id),
+                    ("api", id) => api_name(&cfg, id),
+                    _ => key.to_string(),
+                },
+            }
+        };
+        // Rank keys over the whole window.
+        let mut by_key: BTreeMap<String, UsageTotals> = BTreeMap::new();
+        let mut overall = UsageTotals::default();
+        for r in &rows {
+            by_key.entry(key_of(r)).or_default().add_rollup(r);
+            overall.add_rollup(r);
+        }
+        let mut ranked: Vec<(&String, &UsageTotals)> = by_key.iter().collect();
+        ranked.sort_by(|a, b| {
+            b.1.api_equiv_usd
+                .partial_cmp(&a.1.api_equiv_usd)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.1.requests.cmp(&a.1.requests))
+                .then(a.0.cmp(b.0))
+        });
+        let top: Vec<String> = ranked
+            .iter()
+            .take(SERIES_TOP_KEYS)
+            .map(|(k, _)| (*k).clone())
+            .collect();
+        let has_other = ranked.len() > SERIES_TOP_KEYS;
+        let mut keys = top.clone();
+        if has_other {
+            keys.push("other".into());
+        }
+        let bucket_of = |key: String| {
+            if top.contains(&key) {
+                key
+            } else {
+                "other".into()
+            }
+        };
+        // Zero-filled buckets.
+        let mut buckets: Vec<(UsageTotals, BTreeMap<String, UsageTotals>)> =
+            vec![(UsageTotals::default(), BTreeMap::new()); count];
+        for r in &rows {
+            let idx = if hourly {
+                (floor_hour(r.hour) - start).num_hours()
+            } else {
+                (floor_day(r.hour) - start).num_days()
+            };
+            let Some(b) = usize::try_from(idx).ok().and_then(|i| buckets.get_mut(i)) else {
+                continue;
+            };
+            b.0.add_rollup(r);
+            b.1.entry(bucket_of(key_of(r))).or_default().add_rollup(r);
+        }
+        let points: Vec<Value> = buckets
+            .iter()
+            .enumerate()
+            .map(|(i, (t, per))| {
+                let mut values = Map::new();
+                for k in &keys {
+                    let v = per.get(k).cloned().unwrap_or_default();
+                    values.insert(
+                        k.clone(),
+                        json!({
+                            "requests": v.requests,
+                            "api_equiv_usd": round2(v.api_equiv_usd),
+                            "actual_api_usd": round2(v.actual_api_usd),
+                        }),
+                    );
+                }
+                json!({
+                    "t": start + step * i as i32,
+                    "requests": t.requests,
+                    "api_equiv_usd": round2(t.api_equiv_usd),
+                    "actual_api_usd": round2(t.actual_api_usd),
+                    "cache_hit_rate": t.cache_hit_rate(),
+                    "values": values,
+                })
+            })
+            .collect();
+        let series_keys: Vec<Value> = keys
+            .iter()
+            .map(|k| {
+                let t = if k == "other" {
+                    let mut o = UsageTotals::default();
+                    for (key, v) in &by_key {
+                        if !top.contains(key) {
+                            o.requests += v.requests;
+                            o.api_equiv_usd += v.api_equiv_usd;
+                            o.actual_api_usd += v.actual_api_usd;
+                        }
+                    }
+                    o
+                } else {
+                    by_key.get(k).cloned().unwrap_or_default()
+                };
+                json!({
+                    "key": k,
+                    "label": label_of(k),
+                    "requests": t.requests,
+                    "api_equiv_usd": round2(t.api_equiv_usd),
+                    "actual_api_usd": round2(t.actual_api_usd),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "hours": hours,
+            "bucket_kind": if hourly { "hour" } else { "day" },
+            "group": group,
+            "start_at": start,
+            "end_at": start + step * count as i32,
+            "totals": totals_json(&overall),
+            "series_keys": series_keys,
+            "points": points,
+        }))
+    }
+
+    /// Paid API providers with caps and recent spend, for the forecast.
+    pub(crate) fn api_provider_spend(&self) -> Result<Vec<ApiProviderSpend>, ControlError> {
+        let cfg = self.config.current();
+        let now = self.clock.now();
+        let rows = self.db.usage_since(now - Duration::days(30))?;
+        let day_ago = now - Duration::hours(24);
+        Ok(cfg
+            .api_providers
+            .iter()
+            .map(|p| {
+                let key = pill_router_core::routing::api_key(&p.id);
+                let (mut d, mut m) = (0.0, 0.0);
+                for r in rows.iter().filter(|r| r.target == key) {
+                    m += r.actual_api_usd;
+                    if r.hour >= floor_hour(day_ago) {
+                        d += r.actual_api_usd;
+                    }
+                }
+                ApiProviderSpend {
+                    id: p.id.clone(),
+                    name: api_name(&cfg, &p.id),
+                    daily_cap_usd: p.daily_cap_usd,
+                    monthly_cap_usd: p.monthly_cap_usd,
+                    spent_24h_usd: round2(d),
+                    spent_30d_usd: round2(m),
+                }
+            })
+            .collect())
+    }
+
+    /// Detailed forecast for `quotas_forecast`.
+    pub(crate) fn detailed_forecast(
+        &self,
+        horizon_hours: Option<usize>,
+        days: Option<u32>,
+        provider: Option<SubscriptionProvider>,
+        group: Option<String>,
+    ) -> Result<Value, ControlError> {
+        let mut input = self.calibrated_input(days)?;
+        input.horizon_hours = Some(match horizon_hours {
+            Some(h) => h.clamp(1, pill_router_planner::MAX_HORIZON_HOURS),
+            None => input.config.horizon_days as usize * 24,
+        });
+        let opts = ForecastOptions {
+            provider,
+            group: group.filter(|g| !g.trim().is_empty()),
+            active_locks: self.active_account_locks(),
+        };
+        let f = build_detailed_forecast(&input, &self.api_provider_spend()?, &opts);
+        Ok(serde_json::to_value(f)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_reasons_cover_router_and_pool_codes() {
+        for (code, want) in [
+            ("EXHAUSTED:five_hour", "5h window full"),
+            ("EXHAUSTED:family_five_hour:gemini", "5h window full"),
+            ("EXHAUSTED:seven_day", "Weekly cap spent"),
+            ("EXHAUSTED:family_seven_day:claude_gpt", "Weekly cap spent"),
+            ("EXHAUSTED:scoped_weekly:opus", "Model weekly cap spent"),
+            ("EXHAUSTED:spend_cap", "Spend cap reached"),
+            ("NEEDS_SIGNIN", "Needs sign-in"),
+            ("VALIDATION_REQUIRED", "Needs sign-in"),
+            ("LOCKED:Hard:usage limit", "Temporarily locked"),
+            ("LOCKED:Transient:overloaded", "Temporarily locked"),
+            ("DISABLED", "Disabled"),
+            ("BREAKER_OPEN", "Circuit open"),
+            ("DAILY_SPEND_CAP", "Spend cap reached"),
+            ("MONTHLY_SPEND_CAP", "Spend cap reached"),
+            ("NO_KEYS", "No API key"),
+            ("MODEL_UNSUPPORTED:not on plan", "Model not on this plan"),
+            ("INELIGIBLE:five_hour", "Not available right now"),
+            ("PLAN_BLOCKED", "Unavailable"),
+        ] {
+            assert_eq!(plain_skip_reason(code), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn target_keys_split() {
+        assert_eq!(split_target("acct:cc-1"), ("subscription", "cc-1"));
+        assert_eq!(split_target("api:mock"), ("api", "mock"));
+        assert_eq!(split_target("x"), ("other", "x"));
+    }
+}
