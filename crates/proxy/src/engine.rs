@@ -3005,9 +3005,11 @@ impl<'a> Engine<'a> {
             {
                 Ok(o) => {
                     // HTTP OAuth works again for this model: drop any bypass.
-                    if acct.provider == SubscriptionProvider::ClaudeCode
-                        && matches!(o, Outcome::Done(_))
-                    {
+                    // Only a request the memo governs may clear it: Anthropic
+                    // can keep serving tool-bearing requests over HTTP OAuth
+                    // while still refusing tool-less ones, so a client-tools
+                    // (or compact) success says nothing about the bypass.
+                    if harness_ok && matches!(o, Outcome::Done(_)) {
                         self.state
                             .terse_oauth_memo
                             .evict(&acct.id, &self.plan.model);

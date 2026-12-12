@@ -74,7 +74,9 @@ pub const TERSE_OAUTH_MEMO_MAX: usize = 1024;
 /// live, tool-less requests for that pair go straight to the harness instead
 /// of repeating the refused HTTP call. Entries expire after
 /// [`TERSE_OAUTH_MEMO_TTL_SECS`] and are never refreshed by a bypass, so HTTP
-/// OAuth is probed again at least that often.
+/// OAuth is probed again at least that often. An entry is cleared early only
+/// by a tool-less request: the harness declining it, or HTTP OAuth serving
+/// it. Requests with client tools never consult, record or clear an entry.
 #[derive(Default)]
 pub struct TerseOAuthMemo {
     entries: parking_lot::Mutex<HashMap<(String, String), DateTime<Utc>>>,

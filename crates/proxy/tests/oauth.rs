@@ -28,6 +28,7 @@ use pill_router_proxy::{
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::{Semaphore, mpsc};
 
 fn account(provider: SubscriptionProvider, enabled: bool) -> AccountConfig {
     AccountConfig {
@@ -1441,8 +1442,23 @@ async fn harness_client_error_on_fallback_keeps_failover_going() {
 
 // ------------------------------------- terse 429 fallback polish (N2, N3, N4)
 
-/// A mock Anthropic `/v1/messages` for HTTP OAuth: a terse 429 while the
-/// returned flag is false, a normal JSON reply once it is set.
+/// A normal Anthropic JSON reply from HTTP OAuth.
+fn oauth_ok_body() -> serde_json::Value {
+    json!({
+        "id": "msg_oauth",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "via oauth"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 2}
+    })
+}
+
+/// A mock Anthropic `/v1/messages` for HTTP OAuth: a terse 429 for tool-less
+/// requests while the returned flag is false, a normal JSON reply once it is
+/// set. Requests with client tools are always served, as Anthropic does while
+/// it refuses tool-less ones.
 async fn anthropic_oauth_switch_mock() -> (String, Recorder, Arc<AtomicBool>) {
     let rec = Recorder::default();
     let ok = Arc::new(AtomicBool::new(false));
@@ -1456,26 +1472,41 @@ async fn anthropic_oauth_switch_mock() -> (String, Recorder, Arc<AtomicBool>) {
                 let ok = ok.load(Ordering::SeqCst);
                 async move {
                     rec.record(&h, &b);
-                    if !ok {
+                    let tools = serde_json::from_slice::<serde_json::Value>(&b)
+                        .is_ok_and(|v| v.get("tools").is_some());
+                    if !ok && !tools {
                         return json_resp(429, terse_429_body());
                     }
-                    json_resp(
-                        200,
-                        json!({
-                            "id": "msg_oauth",
-                            "type": "message",
-                            "role": "assistant",
-                            "model": "claude-haiku-5-5",
-                            "content": [{"type": "text", "text": "via oauth"}],
-                            "stop_reason": "end_turn",
-                            "usage": {"input_tokens": 3, "output_tokens": 2}
-                        }),
-                    )
+                    json_resp(200, oauth_ok_body())
                 }
             }
         }),
     );
     (spawn(app).await, rec, ok)
+}
+
+/// A mock Anthropic `/v1/messages` for HTTP OAuth that serves every request,
+/// each only once the test adds a permit to the returned gate. It sends on
+/// the returned channel as each request arrives.
+async fn anthropic_oauth_gated_mock() -> (String, Arc<Semaphore>, mpsc::UnboundedReceiver<()>) {
+    let gate = Arc::new(Semaphore::new(0));
+    let (arrived_tx, arrived_rx) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let gate = gate.clone();
+            move |_: Bytes| {
+                let gate = gate.clone();
+                let arrived = arrived_tx.clone();
+                async move {
+                    let _ = arrived.send(());
+                    gate.acquire().await.unwrap().forget();
+                    json_resp(200, oauth_ok_body())
+                }
+            }
+        }),
+    );
+    (spawn(app).await, gate, arrived_rx)
 }
 
 fn errors(h: &Harness) -> Vec<ErrorEvent> {
@@ -1621,24 +1652,79 @@ async fn terse_429_memo_sends_tool_less_requests_to_the_harness_until_it_expires
 }
 
 #[tokio::test]
-async fn tool_requests_skip_the_memo_and_an_http_oauth_success_clears_it() {
+async fn tool_request_http_oauth_success_keeps_the_terse_429_memo() {
+    let t0 = Utc::now();
+    let clock = ManualClock::new(t0);
     let (anthropic, oauth_rec, ok) = anthropic_oauth_switch_mock().await;
     let backend = AcpBackend::new(AcpReply::Text);
-    let h = claude_oauth_harness(&anthropic, false, None, Some(backend.clone()));
+    let h = claude_oauth_harness_at(
+        &anthropic,
+        false,
+        None,
+        Some(backend.clone()),
+        Some(Arc::new(clock.clone())),
+    );
     assert_eq!(reply_text(&h, haiku_request(false)).await, "via acp cc");
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (1, 1));
     assert!(memo_active(&h));
 
-    // A request with client tools always uses HTTP OAuth, memo or not.
+    // Anthropic still refuses tool-less HTTP OAuth but serves requests with
+    // client tools there: they use HTTP OAuth, memo or not, and leave the
+    // memory alone, so the next tool-less request still skips the refused
+    // HTTP round trip.
+    for _ in 0..2 {
+        assert_eq!(
+            reply_text(&h, with_tools(haiku_request(false))).await,
+            "via oauth"
+        );
+        assert!(memo_active(&h));
+        assert_eq!(reply_text(&h, haiku_request(false)).await, "via acp cc");
+    }
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (3, 3));
+    // No further refusal was paid for or recorded, and nothing was locked.
+    let errs = errors(&h);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].kind, "oauth_terse_429_fallback");
+    assert_eq!(lock_kind(&h, "acct:cc"), None);
+
+    // Once the memory lapses and HTTP OAuth serves tool-less requests again,
+    // they stay there.
     ok.store(true, Ordering::SeqCst);
-    assert_eq!(
-        reply_text(&h, with_tools(haiku_request(false))).await,
-        "via oauth"
-    );
-    assert_eq!((oauth_rec.count(), backend.calls().len()), (2, 1));
-    // Its success clears the memory: tool-less requests use HTTP OAuth again.
-    assert!(!memo_active(&h));
+    clock.set(t0 + Duration::seconds(901));
     assert_eq!(reply_text(&h, haiku_request(false)).await, "via oauth");
-    assert_eq!((oauth_rec.count(), backend.calls().len()), (3, 1));
+    assert!(h.state.terse_oauth_memo.is_empty());
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via oauth");
+    assert_eq!((oauth_rec.count(), backend.calls().len()), (5, 3));
+    assert_eq!(errors_of_kind(&h, "oauth_terse_429_fallback"), 1);
+}
+
+#[tokio::test]
+async fn http_oauth_success_clears_the_memo_only_for_tool_less_requests() {
+    for tools in [false, true] {
+        let (anthropic, gate, mut arrived) = anthropic_oauth_gated_mock().await;
+        let backend = AcpBackend::new(AcpReply::Text);
+        let h = claude_oauth_harness(&anthropic, false, None, Some(backend.clone()));
+        let req = if tools {
+            with_tools(haiku_request(false))
+        } else {
+            haiku_request(false)
+        };
+        // A terse 429 is remembered while this request is on HTTP OAuth, so
+        // only the success itself can clear the memory.
+        let (text, ()) = tokio::join!(reply_text(&h, req), async {
+            arrived.recv().await.unwrap();
+            assert!(!memo_active(&h));
+            h.state
+                .terse_oauth_memo
+                .record("cc", "claude-haiku-5-5", h.router.now());
+            gate.add_permits(1);
+        });
+        assert_eq!(text, "via oauth");
+        // A tool-less success proves HTTP OAuth serves what the memory
+        // bypasses; a client-tools success does not.
+        assert_eq!(memo_active(&h), tools, "tools: {tools}");
+        assert!(backend.calls().is_empty(), "tools: {tools}");
+    }
 }
 
 #[tokio::test]
