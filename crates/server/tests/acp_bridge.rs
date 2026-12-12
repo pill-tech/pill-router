@@ -777,7 +777,15 @@ fn sessions_opened(h: &Harness) -> usize {
 /// harness session, and the account keeps serving its explicit model.
 #[tokio::test]
 async fn wildcard_model_every_harness_rejects_is_a_cached_404_without_account_locks() {
-    for (pattern, model) in [("bad-*", "bad-wild-1"), ("ghost-*", "ghost-wild-1")] {
+    // Names holding a limit phrase (`quota`, `tpm`) are echoed back by the
+    // harness: still a model rejection, never an account limit.
+    for (pattern, model) in [
+        ("bad-*", "bad-wild-1"),
+        ("ghost-*", "ghost-wild-1"),
+        ("bad-*", "bad-quota"),
+        ("ghost-*", "ghost-quota-1"),
+        ("ghost-*", "ghost-tpm-1"),
+    ] {
         let h = acp_harness().await;
         add_harness_wildcard(&h, pattern);
         let pool = &h.services.pool;
@@ -848,4 +856,108 @@ async fn wildcard_turn_failure_never_locks_the_account_or_caches_the_name() {
     assert!(!pool.catalog().is_negative("flaky-wild-1", now));
     let ok = chat(&h, "claude-opus-5-5").await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+}
+
+/// The harness exits, or never answers, while a wildcard name holding a
+/// limit phrase is being selected: no model rejection, no account limit,
+/// no negative-cache entry, and the explicit model is served right after.
+#[tokio::test]
+async fn harness_lost_during_model_selection_is_no_rejection_and_no_limit() {
+    for failure in ["exit", "hang"] {
+        let h = acp_harness().await;
+        add_harness_wildcard(&h, "bad-*");
+        h.services
+            .acp
+            .set_model_select_timeout(Duration::from_millis(300));
+        let dir = home(&h, "cc-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mock-set-model-error"), failure).unwrap();
+        let pool = &h.services.pool;
+
+        let r = chat(&h, "bad-quota").await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{failure}: {}",
+            r.text
+        );
+        assert_no_secrets(&r.text);
+        let now = pool.now();
+        assert!(
+            pool.locks().get("acct:cc-1", now).is_none(),
+            "{failure}: account locked"
+        );
+        let pair = pool.locks().get("acct:cc-1:bad-quota", now);
+        assert!(
+            pair.as_ref()
+                .is_none_or(|l| l.reason != pill_router_core::routing::HARNESS_MODEL_REJECTED),
+            "{failure}: {pair:?}"
+        );
+        assert!(
+            !pool.catalog().is_negative("bad-quota", now),
+            "{failure}: negative-cached"
+        );
+
+        std::fs::remove_file(dir.join("mock-set-model-error")).unwrap();
+        let ok = chat(&h, "claude-opus-5-5").await;
+        assert_eq!(ok.status, StatusCode::OK, "{failure}: {}", ok.text);
+    }
+}
+
+/// An image wildcard name one harness rejects while another account was
+/// skipped for a lock is not negative-cached: that account may serve it.
+#[tokio::test]
+async fn image_wildcard_miss_is_not_cached_while_an_account_was_skipped() {
+    use pill_router_core::config::WildcardRoute;
+    use pill_router_core::routing::{RouteTier, RoutingStrategy, TierTarget};
+    let h = acp_harness().await;
+    h.services
+        .config
+        .update(|c| {
+            let mut second = c.accounts.iter().find(|a| a.id == "cc-1").unwrap().clone();
+            second.id = "cc-2".into();
+            c.accounts.push(second);
+            c.catalog.wildcards.push(WildcardRoute {
+                pattern: "bad-img-*".into(),
+                image_generation: true,
+                tiers: vec![RouteTier {
+                    name: None,
+                    strategy: RoutingStrategy::StrictPriority,
+                    target: TierTarget::SubscriptionPool {
+                        provider: SubscriptionProvider::ClaudeCode,
+                        accounts: Vec::new(),
+                        harness_model: None,
+                    },
+                }],
+            });
+            Ok(())
+        })
+        .unwrap();
+    let pool = &h.services.pool;
+    pool.observe_rejection(
+        "acct:cc-2",
+        pill_router_core::routing::LockKind::Transient,
+        Some(chrono::Duration::seconds(60)),
+        None,
+        "rate limited",
+    );
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        send(
+            &h.app,
+            json_req(
+                "POST",
+                "/v1/images/generations",
+                json!({"model": "bad-img-1", "prompt": "a cat"}),
+                &[],
+            ),
+        ),
+    )
+    .await
+    .expect("images request must not hang");
+    assert_ne!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    assert_ne!(r.status, StatusCode::OK, "{}", r.text);
+    let now = pool.now();
+    assert!(!pool.catalog().is_negative("bad-img-1", now));
+    assert!(pool.locks().get("acct:cc-1", now).is_none());
 }

@@ -928,7 +928,10 @@ pub fn is_definitive_model_not_found(
 /// Whether `message` names `id` as a whole model id (ASCII
 /// case-insensitive): the bytes around it are not letters, digits, `-` or
 /// `_`, so `gpt-9` is not found inside `gpt-9-mini` and `o1` not inside
-/// `o1-pro`.
+/// `o1-pro`. `.`, `:`, `@` and `+` are legal inside ids, so they count as
+/// part of the id when an id byte lies beyond them: `gpt-7` is not found
+/// inside `gpt-7.1-mini` or `gpt-7:beta`, but is in "model gpt-7." or
+/// "gpt-7: not found".
 pub fn mentions_model_id(message: &str, id: &str) -> bool {
     if id.is_empty() {
         return false;
@@ -936,13 +939,19 @@ pub fn mentions_model_id(message: &str, id: &str) -> bool {
     let hay = message.to_ascii_lowercase();
     let needle = id.to_ascii_lowercase();
     let part = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let joiner = |b: u8| matches!(b, b'.' | b':' | b'@' | b'+');
     let bytes = hay.as_bytes();
+    // Whether the id goes on at byte `at`, `next` being the byte past it.
+    let continues = |at: usize, next: Option<usize>| {
+        part(bytes[at]) || (joiner(bytes[at]) && next.is_some_and(|n| part(bytes[n])))
+    };
     let mut from = 0;
     while let Some(i) = hay[from..].find(&needle) {
         let start = from + i;
         let end = start + needle.len();
-        let before_ok = start == 0 || !part(bytes[start - 1]);
-        let after_ok = end == bytes.len() || !part(bytes[end]);
+        let before_ok = start == 0 || !continues(start - 1, (start - 1).checked_sub(1));
+        let after_ok =
+            end == bytes.len() || !continues(end, Some(end + 1).filter(|n| *n < bytes.len()));
         if before_ok && after_ok {
             return true;
         }
@@ -977,6 +986,48 @@ pub fn harness_model_unknown(message: &str, ids: &[&str]) -> bool {
         return false;
     }
     PHRASES.iter().any(|p| m.contains(p)) && ids.iter().any(|id| mentions_model_id(message, id))
+}
+
+/// `text` with every non-empty name in `ids` replaced (ASCII
+/// case-insensitively, longest first) by a neutral marker.
+fn mask_model_ids(text: &str, ids: &[&str]) -> String {
+    let mut ids: Vec<String> = ids
+        .iter()
+        .filter(|i| !i.is_empty())
+        .map(|i| i.to_ascii_lowercase())
+        .collect();
+    ids.sort_by_key(|i| std::cmp::Reverse(i.len()));
+    let mut t = text.to_ascii_lowercase();
+    for id in ids {
+        t = t.replace(&id, "<model>");
+    }
+    t
+}
+
+/// [`classify_error_text`] with the client-controlled model names in `ids`
+/// (requested, canonical, upstream) masked out first: an error that merely
+/// echoes a wildcard-routed name such as `claude-quota` or `gpt-tpm` is not
+/// a limit, so it never locks an account.
+pub fn classify_error_text_masking(kind_hint: &str, message: &str, ids: &[&str]) -> ErrorKind {
+    classify_error_text(
+        &mask_model_ids(kind_hint, ids),
+        &mask_model_ids(message, ids),
+    )
+}
+
+/// Re-read an in-stream error's kind with `ids` masked (see
+/// [`classify_error_text_masking`]). `message` is a decoder's
+/// `"<type>: <message>"`. Left as `kind` when it names none of `ids`.
+pub fn reclassify_stream_error(kind: ErrorKind, message: &str, ids: &[&str]) -> ErrorKind {
+    let lower = message.to_ascii_lowercase();
+    if !ids
+        .iter()
+        .any(|id| !id.is_empty() && lower.contains(&id.to_ascii_lowercase()))
+    {
+        return kind;
+    }
+    let (hint, msg) = message.split_once(": ").unwrap_or(("", message));
+    classify_error_text_masking(hint, msg, ids)
 }
 
 /// Classify a free-form upstream error into an [`ErrorKind`].
@@ -1703,6 +1754,93 @@ mod tests {
         assert!(!mentions_model_id("models/o1-pro not found", "o1"));
         assert!(!mentions_model_id("foo1 not found", "o1"));
         assert!(mentions_model_id("unknown model 'GPT-9'.", "gpt-9"));
+        // `.:@+` are id bytes when the id goes on past them.
+        assert!(!mentions_model_id(
+            "The model `gpt-7.1-mini` does not exist",
+            "gpt-7"
+        ));
+        for sibling in [
+            "gpt-7:beta",
+            "gpt-7@2026",
+            "gpt-7+tools",
+            "v1.gpt-7",
+            "acme:gpt-7",
+        ] {
+            assert!(
+                !mentions_model_id(&format!("model {sibling} not found"), "gpt-7"),
+                "{sibling}"
+            );
+        }
+        assert!(mentions_model_id("model gpt-7.", "gpt-7"));
+        assert!(mentions_model_id("gpt-7: not found", "gpt-7"));
+        assert!(mentions_model_id("model gpt-7. Try another", "gpt-7"));
+        assert!(mentions_model_id(
+            "unknown model gpt-7.1-mini",
+            "gpt-7.1-mini"
+        ));
+        // A miss about the sibling (no `param`) never poisons `gpt-7`.
+        assert!(!is_definitive_model_not_found(
+            Some(S::NOT_FOUND),
+            r#"{"error":{"code":"model_not_found","message":"The model `gpt-7.1-mini` does not exist"}}"#,
+            "gpt-7",
+            "gpt-7",
+        ));
+    }
+
+    #[test]
+    fn echoed_limit_words_in_model_names_are_not_limits() {
+        let ids = ["claude-quota", "gpt-tpm", "gemini-overloaded"];
+        for (hint, msg) in [
+            ("not_found_error", "model: claude-quota"),
+            ("error", "model gpt-tpm: not found"),
+            ("NOT_FOUND", "models/gemini-overloaded is not found"),
+            ("error", "unknown model CLAUDE-QUOTA"),
+        ] {
+            assert_ne!(
+                classify_error_text_masking(hint, msg, &ids),
+                ErrorKind::QuotaExhausted,
+                "{msg}"
+            );
+            assert_ne!(
+                classify_error_text_masking(hint, msg, &ids),
+                ErrorKind::Transient,
+                "{msg}"
+            );
+            let formatted = format!("{hint}: {msg}");
+            let raw = classify_error_text(hint, msg);
+            assert_eq!(
+                reclassify_stream_error(raw, &formatted, &ids),
+                classify_error_text_masking(hint, msg, &ids),
+                "{msg}"
+            );
+        }
+        // Unmasked, the echo alone would have read as a limit.
+        assert_eq!(
+            classify_error_text("error", "model: claude-quota"),
+            ErrorKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_error_text("error", "model gpt-tpm: not found"),
+            ErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_text("NOT_FOUND", "models/gemini-overloaded is not found"),
+            ErrorKind::Transient
+        );
+        // A real limit next to an echoed name still counts.
+        assert_eq!(
+            classify_error_text_masking("rate_limit_error", "tpm exceeded for gpt-tpm", &ids),
+            ErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_text_masking("", "insufficient_quota on claude-quota", &ids),
+            ErrorKind::QuotaExhausted
+        );
+        // An error naming none of the ids keeps its kind.
+        assert_eq!(
+            reclassify_stream_error(ErrorKind::QuotaExhausted, "error: quota", &ids),
+            ErrorKind::QuotaExhausted
+        );
     }
 
     #[test]

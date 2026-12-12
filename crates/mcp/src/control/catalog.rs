@@ -569,6 +569,30 @@ impl ControlPlane {
             })
             .map(|m| m.model.clone())
             .collect();
+        // Wildcard rules drawing on the provider: kept with their other
+        // tiers, or dropped when it was their only one.
+        let uses_provider = |t: &pill_router_core::routing::RouteTier| matches!(&t.target, pill_router_core::routing::TierTarget::ApiProviderPool { providers } if providers.contains(&id));
+        let (wildcards_removed, wildcards_updated): (Vec<_>, Vec<_>) = cfg
+            .catalog
+            .wildcards
+            .iter()
+            .filter(|w| w.tiers.iter().any(uses_provider))
+            .partition(|w| {
+                w.tiers.iter().all(|t| match &t.target {
+                    pill_router_core::routing::TierTarget::ApiProviderPool { providers } => {
+                        providers.iter().all(|p| p == &id)
+                    }
+                    _ => false,
+                })
+            });
+        let wildcards_removed: Vec<String> = wildcards_removed
+            .into_iter()
+            .map(|w| w.pattern.clone())
+            .collect();
+        let wildcards_updated: Vec<String> = wildcards_updated
+            .into_iter()
+            .map(|w| w.pattern.clone())
+            .collect();
         self.config.update(|c| {
             c.api_providers.retain(|p| p.id != id);
             for m in &mut c.models {
@@ -605,7 +629,12 @@ impl ControlPlane {
             .remove_source(DiscoveredSourceKind::ApiProvider, &id);
         // A provider re-created under this id starts without old verdicts.
         self.proxy.pool.clear_credit_state(&id);
-        Ok(json!({"deleted": id, "routes_updated": referenced}))
+        Ok(json!({
+            "deleted": id,
+            "routes_updated": referenced,
+            "wildcards_updated": wildcards_updated,
+            "wildcards_removed": wildcards_removed,
+        }))
     }
 
     pub async fn reset_policy_set(&self, args: Value) -> Result<Value, ControlError> {

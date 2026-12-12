@@ -44,8 +44,9 @@
 //! A turn on a session whose model starts with `ghost-` fails before any
 //! output with an error naming that model as not found; one starting with
 //! `flaky-` fails with `internal failure` (naming no model).
-//! `mock-set-model-error` makes it fail instead: a JSON-RPC error code, or
-//! `quota` for a usage-limit error.
+//! `mock-set-model-error` makes it fail instead: a JSON-RPC error code,
+//! `quota` for a usage-limit error, `exit` to exit the harness process, or
+//! `hang` to never answer.
 //!
 //! Handshake files in `$HOME`: `mock-auth-methods` (JSON array) is returned as
 //! `authMethods` from `initialize`, and `authenticate` records its `methodId`
@@ -656,6 +657,10 @@ fn main() {
                         quota_error(&mut out, &id);
                         continue;
                     }
+                    // The harness dies while the model is being selected.
+                    Some("exit") => std::process::exit(1),
+                    // The harness never answers the selection.
+                    Some("hang") => continue,
                     Some(code) => {
                         if let Ok(code) = code.parse::<i64>() {
                             send(

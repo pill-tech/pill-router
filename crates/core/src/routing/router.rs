@@ -134,6 +134,20 @@ pub const HARNESS_MODEL_REJECTED: &str = "harness rejected this model";
 /// How long a harness model rejection keeps the (account, model) pair off.
 pub const HARNESS_MODEL_REJECT_LOCK_SECS: i64 = 300;
 
+/// Whether a plan skip reason ([`PlannedTier::skipped`]) leaves nothing
+/// that target could serve for this model: the target
+/// is disabled, or its harness already rejected the model
+/// ([`HARNESS_MODEL_REJECTED`]). A plan refusal, a lock or an ineligible
+/// account does not count: the model exists or may be servable later. Only
+/// when every skip is one of these may a wildcard miss be negative-cached.
+pub fn skip_is_harness_rejection(why: &str) -> bool {
+    why == DISABLED
+        || why
+            .strip_prefix(MODEL_UNSUPPORTED)
+            .and_then(|r| r.strip_prefix(':'))
+            == Some(HARNESS_MODEL_REJECTED)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutePlan {
     pub model: String,
@@ -936,6 +950,23 @@ fn cold_rotation_target(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_disabled_or_harness_rejected_skips_allow_a_negative_cache() {
+        assert!(skip_is_harness_rejection(DISABLED));
+        assert!(skip_is_harness_rejection(&format!(
+            "{MODEL_UNSUPPORTED}:{HARNESS_MODEL_REJECTED}"
+        )));
+        for why in [
+            "MODEL_UNSUPPORTED:model not on plan",
+            "LOCKED:Transient",
+            "LOCKED:Hard",
+            "QUOTA_EXHAUSTED",
+            HARNESS_MODEL_REJECTED,
+        ] {
+            assert!(!skip_is_harness_rejection(why), "{why}");
+        }
+    }
+
     use super::*;
     use crate::clock::ManualClock;
     use crate::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};

@@ -1167,7 +1167,8 @@ fn strip_nulls(v: &mut serde_json::Value) {
 /// `discovery.models_path` is joined onto the provider's `base_url`, and the
 /// provider's key goes with the request, so it must stay a plain relative
 /// path on that host: no scheme, no `//` authority, no `..`, no query or
-/// fragment, no whitespace or control bytes. One leading `/` is allowed.
+/// fragment, no `@` or `%`, no whitespace or control bytes. One leading `/`
+/// is allowed.
 fn validate_models_path(path: &str) -> Result<(), &'static str> {
     if path.is_empty() {
         return Err("must not be empty");
@@ -1189,6 +1190,11 @@ fn validate_models_path(path: &str) -> Result<(), &'static str> {
     }
     if path.contains('?') || path.contains('#') {
         return Err("must not contain `?` or `#`");
+    }
+    // `@` can turn the path into userinfo (`@evil.example/models` moves the
+    // host if joined as text) and `%` hides `..` or `/` as escapes.
+    if path.contains('@') || path.contains('%') {
+        return Err("must not contain `@` or `%`");
     }
     if path.len() > 256 {
         return Err("is longer than 256 bytes");
@@ -1797,6 +1803,10 @@ mod tests {
             "/models?key=x",
             "/models#x",
             "\\\\evil\\models",
+            "@evil.example/models",
+            "/v1@evil.example/models",
+            "/%2e%2e/models",
+            "%2F%2Fevil.example/models",
         ] {
             let err = RouterConfig::parse(&with_path(bad))
                 .unwrap_err()

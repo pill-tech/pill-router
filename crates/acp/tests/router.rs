@@ -2513,3 +2513,235 @@ async fn default_model_includes_discovered_routes_and_honours_restricted_keys() 
             .all(|s| s.model == "claude-found-1")
     );
 }
+
+// ------------------------------------------------- client model names in harness errors
+
+/// The base config plus custom wildcard rules sending each of `patterns`
+/// to the Claude Code accounts, the requested name as the harness model.
+fn wildcard_env(patterns: &[&str]) -> common::Env {
+    let mut cfg = common::base_config("strict_priority");
+    cfg.catalog.wildcards = patterns
+        .iter()
+        .map(|p| pill_router_core::config::WildcardRoute {
+            pattern: (*p).into(),
+            image_generation: false,
+            tiers: vec![pill_router_core::routing::RouteTier {
+                name: None,
+                strategy: pill_router_core::routing::RoutingStrategy::OptimalDefault,
+                target: pill_router_core::routing::TierTarget::SubscriptionPool {
+                    provider: SubscriptionProvider::ClaudeCode,
+                    accounts: Vec::new(),
+                    harness_model: None,
+                },
+            }],
+        })
+        .collect();
+    common::env_with(cfg)
+}
+
+/// No account lock of any kind on `a1` or `a2`.
+fn assert_no_account_locks(e: &common::Env, what: &str) {
+    let now = e.pool.now();
+    for a in ["a1", "a2"] {
+        assert!(
+            e.pool.locks().get(&format!("acct:{a}"), now).is_none(),
+            "{what}: acct:{a} locked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn limit_words_in_a_rejected_wildcard_name_never_lock_the_account() {
+    // The harness answers `invalid model: <name>`: the echoed name holds a
+    // quota, per-minute or overload phrase, but it is still only a model
+    // rejection.
+    for model in ["bad-quota", "bad-tpm-1", "bad-overloaded", "bad-rate_limit"] {
+        let e = wildcard_env(&["bad-*"]);
+        let mut c = Client::new(e.router.clone());
+        let new = |m: &str| json!({"cwd": "/tmp", "mcpServers": [], "model": m});
+        let err = c.call("session/new", new(model)).await.unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS, "{model}: {err:?}");
+        assert_no_account_locks(&e, model);
+        let now = e.pool.now();
+        for a in ["a1", "a2"] {
+            let pair = e
+                .pool
+                .locks()
+                .get(&format!("acct:{a}:{model}"), now)
+                .unwrap_or_else(|| panic!("{model}: no pair lock on {a}"));
+            assert_eq!(
+                pair.reason,
+                pill_router_core::routing::HARNESS_MODEL_REJECTED
+            );
+        }
+        assert!(e.pool.catalog().is_negative(model, now), "{model}");
+        // The configured model keeps flowing on the same accounts.
+        let (sid, _) = c.new_session().await;
+        c.prompt(&sid, "still here").await.unwrap();
+        // The repeat is a negative-cache miss.
+        let err = c.call("session/new", new(model)).await.unwrap_err();
+        assert!(
+            err.message.contains("unknown model"),
+            "{model}: {}",
+            err.message
+        );
+    }
+}
+
+#[tokio::test]
+async fn limit_words_in_a_turn_error_naming_the_model_never_lock_the_account() {
+    // The harness accepts the name, then fails the turn with ``model
+    // `<name>` not found``.
+    for model in ["ghost-quota-1", "ghost-tpm-1", "ghost-overloaded-1"] {
+        let e = wildcard_env(&["ghost-*"]);
+        // Pinned (bridge) path: no limit is reported to the proxy.
+        let events = collect(
+            e.router
+                .run_prompt_on_account_for_client("a1", model, model, text("hi"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        match events.last() {
+            Some(PromptEvent::Error {
+                quota,
+                lock_kind,
+                message,
+                ..
+            }) => {
+                assert!(!quota, "{model}: {message}");
+                assert_eq!(*lock_kind, None, "{model}: {message}");
+                assert!(message.contains("not found"), "{model}: {message}");
+            }
+            other => panic!("{model}: {other:?}"),
+        }
+        // Pooled path: the turn fails, but no account is locked.
+        let mut c = Client::new(e.router.clone());
+        let r = c
+            .call(
+                "session/new",
+                json!({"cwd": "/tmp", "mcpServers": [], "model": model}),
+            )
+            .await
+            .unwrap();
+        let sid = r["sessionId"].as_str().unwrap().to_string();
+        let err = c.prompt(&sid, "hi").await.unwrap_err();
+        assert!(err.message.contains("not found"), "{model}: {err:?}");
+        assert_no_account_locks(&e, model);
+        let (sid, _) = c.new_session().await;
+        c.prompt(&sid, "still here").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_failed_model_selection_that_is_no_harness_answer_never_counts_as_a_rejection() {
+    // The harness exits, or never answers, while `bad-quota` is being
+    // selected: nothing was said about the model, and the name (spliced into
+    // the operator message) is no quota either.
+    for failure in ["exit", "hang"] {
+        let e = wildcard_env(&["bad-*"]);
+        e.router
+            .set_model_select_timeout(Duration::from_millis(300));
+        for a in ["a1", "a2"] {
+            let home = e.home(SubscriptionProvider::ClaudeCode, a);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("mock-set-model-error"), failure).unwrap();
+        }
+        let mut c = Client::new(e.router.clone());
+        let err = c
+            .call(
+                "session/new",
+                json!({"cwd": "/tmp", "mcpServers": [], "model": "bad-quota"}),
+            )
+            .await
+            .unwrap_err();
+        assert_ne!(err.code, codes::INVALID_PARAMS, "{failure}: {err:?}");
+        assert_ne!(err.code, codes::QUOTA_EXHAUSTED, "{failure}: {err:?}");
+        assert!(
+            err.message.contains("failed to select model `bad-quota`"),
+            "{failure}: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("rejected"),
+            "{failure}: {}",
+            err.message
+        );
+        assert_no_account_locks(&e, failure);
+        let now = e.pool.now();
+        for a in ["a1", "a2"] {
+            let pair = e.pool.locks().get(&format!("acct:{a}:bad-quota"), now);
+            assert!(
+                pair.as_ref()
+                    .is_none_or(|l| l.reason != pill_router_core::routing::HARNESS_MODEL_REJECTED),
+                "{failure}: {a} pair lock {pair:?}"
+            );
+        }
+        assert!(
+            !e.pool.catalog().is_negative("bad-quota", now),
+            "{failure}: negative-cached"
+        );
+        // Pinned (bridge) path: no typed rejection and no limit either.
+        let err = e
+            .router
+            .run_prompt_on_account_for_client("a1", "bad-quota", "bad-quota", text("hi"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, pill_router_acp::AcpError::Unavailable(_)),
+            "{failure}: {err:?}"
+        );
+        // Once the harness behaves again, the configured model is served.
+        for a in ["a1", "a2"] {
+            let home = e.home(SubscriptionProvider::ClaudeCode, a);
+            std::fs::remove_file(home.join("mock-set-model-error")).unwrap();
+        }
+        let (sid, _) = c.new_session().await;
+        c.prompt(&sid, "still here").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_first_bind_never_runs_the_default_model_for_a_name_that_stopped_resolving() {
+    let e = env("strict_priority");
+    // A concurrent request negative-cached the name before this one bound.
+    e.pool
+        .catalog()
+        .record_negative("claude-wild-7", e.pool.now(), 300);
+    let err = e
+        .router
+        .run_prompt_on_account_for_client("a1", "claude-wild-7", "claude-wild-7", text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, pill_router_acp::AcpError::UnknownModel(m) if m == "claude-wild-7"),
+        "{err:?}"
+    );
+    // No harness session was opened under that name.
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    let log = std::fs::read_to_string(home.join("mock-methods.log")).unwrap_or_default();
+    assert!(!log.contains("session/prompt"), "{log}");
+}
+
+#[tokio::test]
+async fn a_wildcard_miss_is_not_negative_cached_while_another_account_was_skipped() {
+    let e = wildcard_env(&["bad-*"]);
+    // a2 is briefly locked: it never got to answer for the name.
+    e.pool.observe_rejection(
+        "acct:a2",
+        LockKind::Transient,
+        Some(chrono::Duration::seconds(60)),
+        None,
+        "rate limited",
+    );
+    let mut c = Client::new(e.router.clone());
+    let err = c
+        .call(
+            "session/new",
+            json!({"cwd": "/tmp", "mcpServers": [], "model": "bad-wild-2"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::INVALID_PARAMS, "{err:?}");
+    assert!(!e.pool.catalog().is_negative("bad-wild-2", e.pool.now()));
+}

@@ -143,6 +143,22 @@ impl RpcError {
         })
     }
 
+    /// [`RpcError::lock_kind`] with the client-controlled model names in
+    /// `ids` masked out of the free text first (see [`mask_model_ids`]): a
+    /// harness that echoes a client-chosen name such as `claude-quota` never
+    /// turns that name into an account lock. The structured
+    /// `QUOTA_EXHAUSTED` code stays authoritative.
+    pub fn lock_kind_masking(&self, ids: &[&str]) -> Option<LockKind> {
+        if self.code == codes::QUOTA_EXHAUSTED {
+            return self.lock_kind();
+        }
+        classify_limit_text_masking(&self.message, ids).or_else(|| {
+            self.data
+                .as_ref()
+                .and_then(|d| classify_limit_text_masking(&d.to_string(), ids))
+        })
+    }
+
     /// Provider-reported reset time, if the error carries one.
     pub fn resets_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         let d = self.data.as_ref()?;
@@ -211,6 +227,32 @@ pub fn classify_limit_text(text: &str) -> Option<LockKind> {
         .iter()
         .any(|p| t.contains(p))
         .then_some(LockKind::Hard)
+}
+
+/// `text` (ASCII-lowercased) with every non-empty name in `ids` replaced,
+/// case-insensitively, by a neutral marker. Longer names go first, so a
+/// name holding a shorter one is masked whole.
+///
+/// Model names a client picks (a wildcard-routed `claude-quota`, the
+/// harness model derived from it) may contain limit phrases; a harness or
+/// upstream error that merely echoes such a name must not read as a limit.
+pub fn mask_model_ids(text: &str, ids: &[&str]) -> String {
+    let mut t = text.to_ascii_lowercase();
+    let mut ids: Vec<String> = ids
+        .iter()
+        .filter(|i| !i.is_empty())
+        .map(|i| i.to_ascii_lowercase())
+        .collect();
+    ids.sort_by_key(|i| std::cmp::Reverse(i.len()));
+    for id in ids {
+        t = t.replace(&id, "<model>");
+    }
+    t
+}
+
+/// [`classify_limit_text`] after [`mask_model_ids`].
+pub fn classify_limit_text_masking(text: &str, ids: &[&str]) -> Option<LockKind> {
+    classify_limit_text(&mask_model_ids(text, ids))
 }
 
 /// Text that signals quota / usage-limit / rate-limit exhaustion.
@@ -386,6 +428,17 @@ pub fn is_harness_quota_banner(text: &str) -> bool {
 /// answer must never lock an account. Error-frame text is a heuristic, so
 /// callers apply at most a transient lock for it.
 pub fn quota_signal(provider: SubscriptionProvider, update: &Value) -> Option<String> {
+    quota_signal_masking(provider, update, &[])
+}
+
+/// [`quota_signal`] with the client-controlled model names in `ids` masked
+/// out of an error frame's text before it is read as a limit (see
+/// [`mask_model_ids`]).
+pub fn quota_signal_masking(
+    provider: SubscriptionProvider,
+    update: &Value,
+    ids: &[&str],
+) -> Option<String> {
     let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
     if kind == "agent_message_chunk" {
         return harness_quota_banner(provider, update);
@@ -402,7 +455,9 @@ pub fn quota_signal(provider: SubscriptionProvider, update: &Value) -> Option<St
                 .unwrap_or_else(|| m.to_string())
         })
         .unwrap_or_default();
-    is_quota_text(&text).then_some(text)
+    classify_limit_text_masking(&text, ids)
+        .is_some()
+        .then_some(text)
 }
 
 /// The text of `update` when it is an `agent_message_chunk` holding the
@@ -518,6 +573,46 @@ mod tests {
             Message::parse_str("{\"result\":1}").unwrap_err().code,
             codes::INVALID_REQUEST
         );
+    }
+
+    #[test]
+    fn echoed_client_model_names_are_masked_before_limit_matching() {
+        let ids = ["bad-quota", "ghost-tpm-1", "claude-overloaded"];
+        for msg in [
+            "invalid model: bad-quota",
+            "model `ghost-tpm-1` not found",
+            "unknown model CLAUDE-OVERLOADED",
+            "harness rejected model `bad-quota`: harness did not answer",
+        ] {
+            let e = RpcError::new(-32602, msg);
+            assert!(e.is_quota(), "unmasked must still match: {msg}");
+            assert_eq!(e.lock_kind_masking(&ids), None, "{msg}");
+            let data = RpcError::new(-1, "failed").with_data(json!({"detail": msg}));
+            assert_eq!(data.lock_kind_masking(&ids), None, "{msg}");
+        }
+        // A real limit next to an echoed name still counts, and the
+        // structured code is never second-guessed.
+        assert_eq!(
+            RpcError::new(-1, "usage limit reached for bad-quota").lock_kind_masking(&ids),
+            Some(LockKind::Hard)
+        );
+        assert_eq!(
+            RpcError::new(-1, "429 tpm exceeded on ghost-tpm-1").lock_kind_masking(&ids),
+            Some(LockKind::Transient)
+        );
+        assert_eq!(
+            RpcError::new(codes::QUOTA_EXHAUSTED, "bad-quota").lock_kind_masking(&ids),
+            Some(LockKind::Hard)
+        );
+        // Empty ids mask nothing.
+        assert_eq!(
+            classify_limit_text_masking("quota", &[""]),
+            Some(LockKind::Hard)
+        );
+        // Error frames are masked the same way.
+        let frame = json!({"sessionUpdate": "error", "message": "model bad-quota not found"});
+        assert!(quota_signal(SubscriptionProvider::ClaudeCode, &frame).is_some());
+        assert!(quota_signal_masking(SubscriptionProvider::ClaudeCode, &frame, &ids).is_none());
     }
 
     #[test]

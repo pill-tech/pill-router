@@ -235,7 +235,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "api_provider_delete",
-        description: "Delete a custom API provider and its stored keys.",
+        description: "Delete a custom API provider and its stored keys. Reports the model routes (`routes_updated`) and wildcard rules (`wildcards_updated`, `wildcards_removed`) it was taken out of.",
         admin: true,
         schema: || json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}),
     },

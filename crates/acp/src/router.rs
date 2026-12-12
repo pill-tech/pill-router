@@ -30,7 +30,7 @@ use pill_router_core::quota::{AccountQuota, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
     Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, ModelPoolRouter,
     PlannedTierKind, RouteError, SessionGuard, SessionKey, SessionKeySource, account_key,
-    account_model_key,
+    account_model_key, skip_is_harness_rejection,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
@@ -48,7 +48,8 @@ use crate::error::{AcpError, AcpResult, quota_rpc};
 use crate::harness::{AcpChild, ChildEvent, ChildSessionGuard, HarnessManager};
 use crate::protocol::{
     Message, PROTOCOL_VERSION, RequestId, RpcError, codes, harness_quota_banner,
-    is_harness_quota_banner, is_visible_update, methods, parse_harness_quota_reset, quota_signal,
+    is_harness_quota_banner, is_visible_update, methods, parse_harness_quota_reset,
+    quota_signal_masking,
 };
 
 /// Outbound channel to one client connection (stdio, WebSocket, SSE).
@@ -385,6 +386,7 @@ enum Failure {
 /// clears), so the session reports `ModelUnsupported` only when every
 /// candidate that failed rejected the model.
 fn note_model_rejected(session: &RoutedSession, client_message: String) {
+    session.harness_rejections.fetch_add(1, Ordering::SeqCst);
     let mut last = session.last_error.lock();
     if matches!(*last, None | Some(Failure::ModelUnsupported(_))) {
         *last = Some(Failure::ModelUnsupported(client_message));
@@ -392,16 +394,18 @@ fn note_model_rejected(session: &RoutedSession, client_message: String) {
 }
 
 /// Whether a failed model selection is the harness's own answer, as opposed
-/// to a local transport failure (timeout, dead or closed harness) that says
-/// nothing about the model.
-fn is_harness_answer(e: &RpcError) -> bool {
-    const LOCAL: [&str; 4] = [
+/// to a local transport failure (timeout, dead, exited or closed harness)
+/// that says nothing about the model. A harness that is no longer alive
+/// never answered for the model, whatever the error says.
+fn is_harness_answer(e: &RpcError, child: &AcpChild) -> bool {
+    const LOCAL: [&str; 5] = [
         "harness did not answer",
         "harness is not running",
         "harness stdin closed",
         "harness dropped the request",
+        "harness exited",
     ];
-    !LOCAL.iter().any(|p| e.message.starts_with(p))
+    child.is_alive() && !LOCAL.iter().any(|p| e.message.starts_with(p))
 }
 
 /// Remember that a candidate was at its concurrent session limit, unless
@@ -430,6 +434,10 @@ struct GateState {
 struct Gate {
     state: Mutex<GateState>,
     quota: Notify,
+    /// The model selected in the harness for this binding, if any: masked,
+    /// like the session's model names, out of error text before it is read
+    /// as a limit.
+    harness_model: Option<String>,
 }
 
 #[derive(Default)]
@@ -602,6 +610,9 @@ struct RoutedSession {
     /// aged-out discovery, catalog switched off): a later bind then fails
     /// instead of running the harness's default model under this name.
     dynamic_route: bool,
+    /// Candidates whose harness rejected the model (at selection, or held
+    /// off by an earlier rejection's pair lock).
+    harness_rejections: AtomicUsize,
     candidates: Mutex<VecDeque<Candidate>>,
     binding: tokio::sync::Mutex<Option<Binding>>,
     /// `(harness, harness session id)` of the current binding, for cancellation.
@@ -654,6 +665,18 @@ impl RoutedSession {
 
     fn touch(&self) {
         *self.last_used.lock() = Instant::now();
+    }
+
+    /// How to lock an account for harness error `e`, with every model name
+    /// the client controls (requested, canonical and `harness_model`) masked
+    /// out of its free text first: a harness echoing `bad-quota` is not
+    /// reporting a quota.
+    fn limit_kind(&self, e: &RpcError, harness_model: Option<&str>) -> Option<LockKind> {
+        e.lock_kind_masking(&[
+            &self.requested_model,
+            &self.model,
+            harness_model.unwrap_or_default(),
+        ])
     }
 
     fn account_id(&self) -> Option<String> {
@@ -721,6 +744,9 @@ pub struct AcpRouter {
     tail_grace: Mutex<Duration>,
     /// Event buffer of a one-shot prompt ([`STREAM_CAPACITY`]).
     stream_capacity: AtomicUsize,
+    /// How long a harness may take to select a model
+    /// ([`SESSION_NEW_TIMEOUT`]).
+    model_select_timeout: Mutex<Duration>,
 }
 
 impl AcpRouter {
@@ -742,6 +768,7 @@ impl AcpRouter {
             gates: Mutex::new(HashMap::new()),
             tail_grace: Mutex::new(TAIL_SEND_GRACE),
             stream_capacity: AtomicUsize::new(STREAM_CAPACITY),
+            model_select_timeout: Mutex::new(SESSION_NEW_TIMEOUT),
         })
     }
 
@@ -750,6 +777,12 @@ impl AcpRouter {
     #[doc(hidden)]
     pub fn set_tail_send_grace(&self, grace: Duration) {
         *self.tail_grace.lock() = grace;
+    }
+
+    /// Test hook: how long a harness may take to select a model (default 60s).
+    #[doc(hidden)]
+    pub fn set_model_select_timeout(&self, timeout: Duration) {
+        *self.model_select_timeout.lock() = timeout;
     }
 
     /// Test hook: how many events of a one-shot prompt are buffered for a
@@ -1246,19 +1279,30 @@ impl AcpRouter {
         if candidates.is_empty() {
             return Err(AcpError::NoCapacity(model));
         }
-        let opened = self
-            .open_session(plan.model.clone(), model, opts, candidates, false)
-            .await;
-        // Every harness of a wildcard route rejected the name: it is not a
-        // model anyone here serves, so repeats fail fast without a harness.
-        if matches!(opened, Err(AcpError::ModelUnsupported(_))) && plan.source.is_wildcard() {
-            self.pool.catalog().record_negative(
-                &plan.model,
-                self.pool.now(),
-                cfg.catalog.negative_cache_ttl_secs,
-            );
-        }
-        opened
+        // A wildcard name may be negative-cached only when nothing left out
+        // of this session could serve it: no API provider (served over HTTP,
+        // not here), and every target the plan skipped was disabled or had
+        // its harness reject the name already (as the proxy requires).
+        let negative_cache = (plan.source.is_wildcard()
+            && plan.tiers.iter().all(|t| match &t.kind {
+                PlannedTierKind::Subscription { .. } => true,
+                PlannedTierKind::Api { providers } => providers.is_empty(),
+            })
+            && plan
+                .tiers
+                .iter()
+                .flat_map(|t| &t.skipped)
+                .all(|(_, why)| skip_is_harness_rejection(why)))
+        .then_some(cfg.catalog.negative_cache_ttl_secs);
+        self.open_session(
+            plan.model.clone(),
+            model,
+            opts,
+            candidates,
+            false,
+            negative_cache,
+        )
+        .await
     }
 
     /// `model` is the canonical route name; `requested_model` is what the
@@ -1270,13 +1314,14 @@ impl AcpRouter {
         opts: SessionOpts,
         candidates: VecDeque<Candidate>,
         pinned: bool,
+        negative_cache: Option<u64>,
     ) -> AcpResult<Arc<RoutedSession>> {
-        let dynamic_route = {
-            let cfg = self.config.current();
-            self.pool
-                .resolve_route(&cfg, &model)
-                .is_some_and(|r| r.source != RouteSource::Explicit)
-        };
+        // Anything but a `[[models]]` route is dynamic, including a name
+        // whose discovered or wildcard route already stopped resolving (a
+        // concurrent request negative-cached it): such a session never
+        // binds without selecting its model.
+        let dynamic_route = self.config.current().route(&model).is_none();
+        let planned = candidates.len();
         let session = Arc::new(RoutedSession {
             id: format!("pr-{}", uuid::Uuid::new_v4().simple()),
             model,
@@ -1286,6 +1331,7 @@ impl AcpRouter {
             session_key: opts.session_key,
             pinned,
             dynamic_route,
+            harness_rejections: AtomicUsize::new(0),
             candidates: Mutex::new(candidates),
             binding: tokio::sync::Mutex::new(None),
             current: Mutex::new(None),
@@ -1304,7 +1350,27 @@ impl AcpRouter {
         });
         {
             let mut slot = session.binding.lock().await;
-            *slot = Some(self.bind_next(&session).await?);
+            match self.bind_next(&session).await {
+                Ok(b) => *slot = Some(b),
+                Err(e) => {
+                    // Every candidate's harness rejected the name (none was
+                    // skipped or failed otherwise): nobody here serves it,
+                    // so repeats fail fast without a harness.
+                    if let Some(ttl) = negative_cache.filter(|_| {
+                        matches!(e, AcpError::ModelUnsupported(_))
+                            && session.harness_rejections.load(Ordering::SeqCst) >= planned
+                    }) {
+                        self.pool
+                            .catalog()
+                            .record_negative(&session.model, self.pool.now(), ttl);
+                        tracing::info!(
+                            model = %session.model,
+                            "every harness rejected this wildcard-routed model; refusing it for a while"
+                        );
+                    }
+                    return Err(e);
+                }
+            }
         }
         self.sessions
             .lock()
@@ -1437,6 +1503,11 @@ impl AcpRouter {
     /// Record why `account_id` could not open a harness session; a limit
     /// error locks the account (unless the caller pinned it).
     ///
+    /// `kind` is the limit `e` reports, classified by the caller with the
+    /// client's model names masked (see [`RoutedSession::limit_kind`]) and
+    /// before any model name was spliced into `e.message`: it is never read
+    /// again from that text here.
+    ///
     /// `client_message` replaces the harness text in what the client may later
     /// see; the operator record always keeps the full message.
     fn note_failure(
@@ -1445,9 +1516,10 @@ impl AcpRouter {
         account_id: &str,
         what: &str,
         e: &RpcError,
+        kind: Option<LockKind>,
         client_message: Option<String>,
     ) {
-        let failure = match e.lock_kind() {
+        let failure = match kind {
             Some(kind) => {
                 if !session.pinned {
                     self.lock_account(&session.model, account_id, &e.message, e.resets_at(), kind);
@@ -1800,25 +1872,55 @@ impl AcpRouter {
                     }
                 },
                 Err(e) => {
-                    self.note_failure(session, &account.id, "session_new", &e, None);
+                    let kind = session.limit_kind(&e, None);
+                    self.note_failure(session, &account.id, "session_new", &e, kind, None);
                     continue;
                 }
             };
+            // Resolve the route again: it may have stopped resolving (a
+            // concurrent request negative-cached the name) or changed while
+            // this bind waited for a slot or for `session/new`.
+            let harness_model = match self.pool.resolve_route(&cfg, &session.model) {
+                // A dynamic name nobody routes any more: never run the
+                // harness's default model under it.
+                None if session.dynamic_route => {
+                    return Err(AcpError::UnknownModel(session.requested_model.clone()));
+                }
+                None => None,
+                Some(r) => match r.route.harness_model_for(&account) {
+                    // A discovered or wildcard route always names the model
+                    // to select; one that no longer serves this account
+                    // skips it. (An explicit route without `harness_model`
+                    // runs the harness's own choice, as configured.)
+                    None if r.source != RouteSource::Explicit => {
+                        *session.last_error.lock() = Some(Failure::Other(format!(
+                            "model `{}` is no longer routed to this account",
+                            session.requested_model
+                        )));
+                        continue;
+                    }
+                    hm => hm,
+                },
+            };
             // Select the configured harness model; a harness that cannot
             // serve it fails over instead of silently using its default.
-            if let Some(hm) = self.pool.harness_model_for(&cfg, &session.model, &account) {
+            if let Some(hm) = harness_model.clone() {
+                let select_timeout = *self.model_select_timeout.lock();
+                // Limits are read with every client-controlled model name
+                // masked out, before any name is spliced into the message.
+                let limit = |e: &RpcError| session.limit_kind(e, Some(hm.as_str()));
                 let set_model = || {
                     child.request(
                         methods::SESSION_SET_MODEL,
                         json!({"sessionId": child_sid, "modelId": hm}),
-                        Some(SESSION_NEW_TIMEOUT),
+                        Some(select_timeout),
                     )
                 };
                 let set_option = |config_id: &str| {
                     child.request(
                         methods::SESSION_SET_CONFIG_OPTION,
                         json!({"sessionId": child_sid, "configId": config_id, "value": hm}),
-                        Some(SESSION_NEW_TIMEOUT),
+                        Some(select_timeout),
                     )
                 };
                 // Later selections read the options as they stand after the
@@ -1840,7 +1942,7 @@ impl AcpRouter {
                             // The harness refused the option call itself:
                             // try the legacy method once.
                             Err(e)
-                                if !e.is_quota()
+                                if limit(&e).is_none()
                                     && (e.code == codes::INVALID_PARAMS
                                         || e.code == codes::METHOD_NOT_FOUND) =>
                             {
@@ -1856,7 +1958,7 @@ impl AcpRouter {
                         Ok(_) => Ok(()),
                         // No `session/set_model` (e.g. claude-agent-acp): try
                         // the advertised model option once with the same id.
-                        Err(e) if !e.is_quota() && e.code == codes::METHOD_NOT_FOUND => {
+                        Err(e) if limit(&e).is_none() && e.code == codes::METHOD_NOT_FOUND => {
                             match fallback_config_id {
                                 Some(config_id) => match set_option(&config_id).await {
                                     Ok(v) => {
@@ -1875,20 +1977,28 @@ impl AcpRouter {
                     },
                 };
                 if let Err(mut e) = set {
+                    // Classified before `hm` is spliced into the message below.
+                    let kind = limit(&e);
                     // The operator record names the harness model; the client
                     // only ever sees the model it asked for.
                     let mut client = None;
-                    let rejected = !e.is_quota() && is_harness_answer(&e);
-                    if !e.is_quota() {
+                    let rejected = kind.is_none() && is_harness_answer(&e, &child);
+                    if kind.is_none() {
                         let asked = &session.requested_model;
                         if e.code == codes::METHOD_NOT_FOUND {
                             e.message = format!("harness cannot select model `{hm}` (no {method})");
                             client = Some(format!(
                                 "harness cannot select model `{asked}` (no {method})"
                             ));
-                        } else {
+                        } else if rejected {
                             e.message = format!("harness rejected model `{hm}`: {}", e.message);
                             client = Some(format!("harness rejected model `{asked}`"));
+                        } else {
+                            // Timeout or lost harness: nothing was said
+                            // about the model.
+                            e.message =
+                                format!("harness failed to select model `{hm}`: {}", e.message);
+                            client = Some(format!("harness failed to select model `{asked}`"));
                         }
                     }
                     if rejected {
@@ -1918,7 +2028,7 @@ impl AcpRouter {
                             }),
                         );
                     } else {
-                        self.note_failure(session, &account.id, "set_model", &e, client);
+                        self.note_failure(session, &account.id, "set_model", &e, kind, client);
                     }
                     continue;
                 }
@@ -1941,7 +2051,10 @@ impl AcpRouter {
                     .await;
             }
             let rx = child.subscribe(&child_sid);
-            let gate = Arc::new(Gate::default());
+            let gate = Arc::new(Gate {
+                harness_model,
+                ..Gate::default()
+            });
             let forwarder = tokio::spawn(forward_events(
                 Arc::downgrade(self),
                 Arc::downgrade(session),
@@ -2018,6 +2131,7 @@ impl AcpRouter {
                 key,
                 sent_at,
                 retired,
+                harness_model,
             ) = {
                 let b = slot.as_ref().expect("binding present");
                 let mut blocks = prompt.clone();
@@ -2075,6 +2189,7 @@ impl AcpRouter {
                     key,
                     sent_at,
                     b.child.was_retired(),
+                    b.gate.harness_model.clone(),
                 )
             };
 
@@ -2099,9 +2214,9 @@ impl AcpRouter {
                     } else {
                         (m.clone(), None, LockKind::Transient)
                     }),
-                    (None, Some(Err(e))) => {
-                        e.lock_kind().map(|k| (e.message.clone(), e.resets_at(), k))
-                    }
+                    (None, Some(Err(e))) => session
+                        .limit_kind(e, harness_model.as_deref())
+                        .map(|k| (e.message.clone(), e.resets_at(), k)),
                     _ => None,
                 };
                 if let Some((reason, resets_at, kind)) = quota_reason {
@@ -2172,7 +2287,7 @@ impl AcpRouter {
                     Ok(v)
                 }
                 Err(e) => {
-                    if let Some(kind) = e.lock_kind() {
+                    if let Some(kind) = session.limit_kind(&e, harness_model.as_deref()) {
                         // Output was already shown: surface the error, but protect future sessions.
                         self.lock_account(
                             &session.model,
@@ -2332,6 +2447,7 @@ impl AcpRouter {
                 },
                 VecDeque::from([cand]),
                 true,
+                None,
             )
             .await?;
         Ok(self.stream_session(session, sink_rx, prompt))
@@ -2397,7 +2513,16 @@ impl AcpRouter {
             // `sink_rx` (the turn flushed them); a timed-out turn is cancelled
             // before it is closed, and its forwarder stops.
             let account_id = session.account_id().unwrap_or_default();
-            drop(session.binding.lock().await.take());
+            let binding = session.binding.lock().await.take();
+            // An error that merely echoes a client-chosen model name is not
+            // a limit (the bridge would lock the account for it).
+            let lock_kind = result.as_ref().err().and_then(|e| {
+                let hm = binding
+                    .as_ref()
+                    .and_then(|b| b.gate.harness_model.as_deref());
+                session.limit_kind(e, hm)
+            });
+            drop(binding);
             router.close_session(&session.id);
             drop(session);
             if caller_gone {
@@ -2426,8 +2551,8 @@ impl AcpRouter {
                     account_id,
                 },
                 Err(e) => PromptEvent::Error {
-                    quota: e.is_quota(),
-                    lock_kind: e.lock_kind(),
+                    quota: lock_kind.is_some(),
+                    lock_kind,
                     resets_at: e.resets_at(),
                     message: e.message,
                 },
@@ -2540,7 +2665,12 @@ async fn forward_events(
                     }
                     let mut banner_after_commit = false;
                     if st.active && !st.committed {
-                        if let Some(q) = quota_signal(provider, &update) {
+                        let ids = [
+                            sess.requested_model.as_str(),
+                            sess.model.as_str(),
+                            gate.harness_model.as_deref().unwrap_or_default(),
+                        ];
+                        if let Some(q) = quota_signal_masking(provider, &update, &ids) {
                             st.quota_msg = Some(q);
                             drop(st);
                             gate.quota.notify_one();

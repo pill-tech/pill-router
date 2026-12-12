@@ -2558,6 +2558,61 @@ async fn removing_a_source_forgets_its_discoveries() {
 }
 
 #[tokio::test]
+async fn deleting_an_api_provider_reports_the_wildcard_rules_it_left() {
+    use pill_router_core::config::WildcardRoute;
+    use pill_router_core::routing::{RouteTier, RoutingStrategy, TierTarget};
+    let h = harness(&["ag-a"]).await;
+    for id in ["gone-p", "kept-p"] {
+        h.s.control
+            .api_provider_upsert(json!({
+                "id": id,
+                "dialect": "openai_chat",
+                "base_url": "https://example.invalid/v1"
+            }))
+            .await
+            .unwrap();
+    }
+    let api = |providers: &[&str]| RouteTier {
+        name: None,
+        strategy: RoutingStrategy::OptimalDefault,
+        target: TierTarget::ApiProviderPool {
+            providers: providers.iter().map(|p| p.to_string()).collect(),
+        },
+    };
+    let rule = |pattern: &str, tiers: Vec<RouteTier>| WildcardRoute {
+        pattern: pattern.into(),
+        image_generation: false,
+        tiers,
+    };
+    h.s.config
+        .update(|c| {
+            c.catalog.wildcards = vec![
+                rule("only-gone-*", vec![api(&["gone-p"])]),
+                rule("shared-*", vec![api(&["gone-p", "kept-p"])]),
+                rule("other-*", vec![api(&["kept-p"])]),
+            ];
+            Ok(())
+        })
+        .unwrap();
+    let r =
+        h.s.control
+            .api_provider_delete(json!({"id": "gone-p"}))
+            .await
+            .unwrap();
+    assert_eq!(r["wildcards_removed"], json!(["only-gone-*"]), "{r}");
+    assert_eq!(r["wildcards_updated"], json!(["shared-*"]), "{r}");
+    let left: Vec<String> =
+        h.s.config
+            .current()
+            .catalog
+            .wildcards
+            .iter()
+            .map(|w| w.pattern.clone())
+            .collect();
+    assert_eq!(left, ["shared-*", "other-*"]);
+}
+
+#[tokio::test]
 async fn discovery_models_path_must_stay_on_the_provider_host() {
     let h = harness(&["ag-a"]).await;
     for bad in [
@@ -2565,6 +2620,8 @@ async fn discovery_models_path_must_stay_on_the_provider_host() {
         "//evil.invalid/models",
         "/v1/../models",
         "/models?key=x",
+        "@evil.example/models",
+        "/%2e%2e/models",
     ] {
         let err =
             h.s.control

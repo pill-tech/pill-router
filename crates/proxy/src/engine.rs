@@ -307,6 +307,23 @@ pub(crate) struct Chunk {
     events: Vec<StreamEvent>,
 }
 
+/// Re-read the kind of each in-stream error with the client-controlled
+/// model names in `mask` masked out of its text
+/// ([`crate::canonical::reclassify_stream_error`]): a decoder classifies
+/// the raw text, where an echoed `claude-quota` reads as a quota.
+fn remask_errors(mut events: Vec<StreamEvent>, mask: &[String]) -> Vec<StreamEvent> {
+    if mask.is_empty() {
+        return events;
+    }
+    let ids: Vec<&str> = mask.iter().map(String::as_str).collect();
+    for ev in &mut events {
+        if let StreamEvent::Error { kind, message } = ev {
+            *kind = crate::canonical::reclassify_stream_error(*kind, message, &ids);
+        }
+    }
+    events
+}
+
 pub(crate) enum Source {
     Sse {
         body: BoxStream<'static, Result<Bytes, reqwest::Error>>,
@@ -314,11 +331,16 @@ pub(crate) enum Source {
         decoder: Box<dyn Decoder>,
         done: bool,
         idle: std::time::Duration,
+        /// Client-controlled model names masked out of in-stream error
+        /// text before it is read as a limit ([`remask_errors`]).
+        mask: Vec<String>,
     },
     Json {
         body: Option<BoxStream<'static, Result<Bytes, reqwest::Error>>>,
         dialect: ApiDialect,
         idle: std::time::Duration,
+        /// As for [`Source::Sse`].
+        mask: Vec<String>,
     },
     Events(CanonicalStream),
 }
@@ -332,6 +354,7 @@ impl Source {
                 decoder,
                 done,
                 idle,
+                mask,
             } => {
                 if *done {
                     return None;
@@ -356,7 +379,7 @@ impl Source {
                         }
                         Some(Ok(Chunk {
                             raw: Some(bytes),
-                            events,
+                            events: remask_errors(events, mask),
                         }))
                     }
                     Some(Err(e)) => {
@@ -372,7 +395,10 @@ impl Source {
                         if events.is_empty() {
                             None
                         } else {
-                            Some(Ok(Chunk { raw: None, events }))
+                            Some(Ok(Chunk {
+                                raw: None,
+                                events: remask_errors(events, mask),
+                            }))
                         }
                     }
                 }
@@ -381,6 +407,7 @@ impl Source {
                 body,
                 dialect,
                 idle,
+                mask,
             } => {
                 let mut b = body.take()?;
                 let mut buf = Vec::new();
@@ -411,7 +438,7 @@ impl Source {
                 };
                 Some(Ok(Chunk {
                     raw: Some(Bytes::from(buf)),
-                    events: dialect::decode_json(*dialect, &v),
+                    events: remask_errors(dialect::decode_json(*dialect, &v), mask),
                 }))
             }
             Source::Events(s) => match s.next().await? {
@@ -1257,6 +1284,9 @@ fn classify_status(
     headers: &HeaderMap,
     body: &str,
     retry_statuses: &[u16],
+    // Client-controlled model names, masked out of the body before its
+    // text can promote a 429 to a quota.
+    ids: &[&str],
 ) -> ErrorKind {
     let code = status.as_u16();
     if code == 401 || code == 403 {
@@ -1274,7 +1304,7 @@ fn classify_status(
             .get("anthropic-ratelimit-unified-status")
             .and_then(|v| v.to_str().ok())
             == Some("rejected");
-        let text_kind = crate::canonical::classify_error_text("", body);
+        let text_kind = crate::canonical::classify_error_text_masking("", body, ids);
         return if unified_rejected || text_kind == ErrorKind::QuotaExhausted {
             ErrorKind::QuotaExhausted
         } else if matches!(
@@ -2461,6 +2491,7 @@ impl<'a> Engine<'a> {
         dialect: ApiDialect,
         timeouts: Timeouts,
         deadline: tokio::time::Instant,
+        mask: Vec<String>,
     ) -> Result<(Source, BodyKind), String> {
         let stream = resp.bytes_stream().boxed();
         let (kind, body) = match tokio::time::timeout_at(deadline, sniff_body(stream)).await {
@@ -2475,11 +2506,13 @@ impl<'a> Engine<'a> {
                 decoder: dialect::decoder_for(dialect),
                 done: false,
                 idle,
+                mask,
             },
             BodyKind::Json => Source::Json {
                 body: Some(body),
                 dialect,
                 idle,
+                mask,
             },
             BodyKind::Unknown => {
                 // Empty or unrecognized: decode as SSE so an empty body reads as an empty stream.
@@ -2489,6 +2522,7 @@ impl<'a> Engine<'a> {
                     decoder: dialect::decoder_for(dialect),
                     done: false,
                     idle,
+                    mask,
                 }
             }
         };
@@ -2546,13 +2580,24 @@ impl<'a> Engine<'a> {
         match sent {
             Sent::Network(e) => Err((ErrorKind::Transient, None, HeaderMap::new(), e)),
             Sent::Status(status, headers, text) => {
-                let kind = classify_status(status, &headers, &text, retry_statuses);
+                let ids = [
+                    self.ctx.model.as_str(),
+                    self.plan.model.as_str(),
+                    t.upstream_model.as_str(),
+                ];
+                let kind = classify_status(status, &headers, &text, retry_statuses, &ids);
                 Err((kind, Some(status), headers, text))
             }
             Sent::Ok(resp) => {
                 let request_id = upstream_request_id(resp.headers());
+                // Every model name the client controls in this attempt.
+                let mask = vec![
+                    self.ctx.model.clone(),
+                    self.plan.model.clone(),
+                    t.upstream_model.clone(),
+                ];
                 let (mut source, sniffed) = self
-                    .http_source(resp, dialect, timeouts, deadline)
+                    .http_source(resp, dialect, timeouts, deadline, mask)
                     .await
                     .map_err(|e| (ErrorKind::Transient, None, HeaderMap::new(), e))?;
                 let require_progress = self.ctx.endpoint != Endpoint::Compact;
@@ -4301,7 +4346,7 @@ mod tests {
     fn credit_statuses_classify_as_credit_never_invalid() {
         let h = HeaderMap::new();
         let st = |code: u16, body: &str| {
-            classify_status(StatusCode::from_u16(code).unwrap(), &h, body, &[402])
+            classify_status(StatusCode::from_u16(code).unwrap(), &h, body, &[402], &[])
         };
         let usdc_reservation_payload = "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 1151431 (input bound 1048576, output bound 65536 tokens)";
         assert_eq!(
@@ -4373,8 +4418,9 @@ mod tests {
 
     #[test]
     fn a_validation_400_that_echoes_a_client_field_is_never_credit() {
-        let st =
-            |body: &str| classify_status(StatusCode::BAD_REQUEST, &HeaderMap::new(), body, &[]);
+        let st = |body: &str| {
+            classify_status(StatusCode::BAD_REQUEST, &HeaderMap::new(), body, &[], &[])
+        };
         for body in [
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"insufficient_balance: Extra inputs are not permitted"}}"#,
             r#"{"error":{"type":"invalid_request_error","message":"Unrecognized request argument supplied: insufficient_credit"}}"#,
@@ -4637,6 +4683,7 @@ mod tests {
             decoder: dialect::decoder_for(ApiDialect::OpenaiResponses),
             done: false,
             idle: std::time::Duration::from_secs(5),
+            mask: Vec::new(),
         }
     }
 
@@ -4763,6 +4810,7 @@ mod tests {
             body: Some(futures::stream::iter(parts).boxed()),
             dialect: ApiDialect::OpenaiResponses,
             idle: std::time::Duration::from_secs(5),
+            mask: Vec::new(),
         }
     }
 
@@ -4848,6 +4896,7 @@ mod tests {
             decoder: dialect::decoder_for(dialect),
             done: false,
             idle: std::time::Duration::from_secs(5),
+            mask: Vec::new(),
         }
     }
 

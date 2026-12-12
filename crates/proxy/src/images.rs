@@ -5,8 +5,9 @@ use axum::response::Response;
 use futures::StreamExt;
 use pill_router_core::config::ApiProviderConfig;
 use pill_router_core::routing::{
-    HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, PlannedTierKind, RouteError,
-    account_key, account_model_key, api_key, api_model_key,
+    HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, MODEL_UNSUPPORTED,
+    PlannedTierKind, RouteError, account_key, account_model_key, api_key, api_model_key,
+    skip_is_harness_rejection,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{ApiDialect, CallerIdentity, RouterConfig};
@@ -942,10 +943,14 @@ pub async fn handle_images(
             }
             PlannedTierKind::Subscription { candidates, .. } => {
                 let Some(backend) = state.backend.clone() else {
+                    if !candidates.is_empty() {
+                        last.skip("no harness backend".into());
+                    }
                     continue;
                 };
                 for cand in candidates {
                     let Some(acct) = cfg.account(&cand.account_id) else {
+                        last.skip("account is no longer configured".into());
                         continue;
                     };
                     let key = account_key(&acct.id);
@@ -1045,9 +1050,21 @@ pub async fn handle_images(
         }
     }
     // Every harness rejected the model itself: a client error, never a
-    // retryable 503. A wildcard name nobody serves is negative-cached.
-    if let Some(msg) = last.model_unsupported_everywhere() {
-        if plan.source.is_wildcard() {
+    // retryable 503. A wildcard name nobody serves is negative-cached. Like
+    // the proxy, only when every target the plan skipped refused the model
+    // too (or was disabled), and for the cache, only when each refusal was
+    // a harness rejection: an account skipped for a lock or its quota may
+    // still serve the name.
+    let skipped = || plan.tiers.iter().flat_map(|t| &t.skipped);
+    let refused_everywhere = skipped().all(|(_, why)| {
+        why == pill_router_core::quota::DISABLED || why.starts_with(MODEL_UNSUPPORTED)
+    });
+    let harness_rejected_everywhere = skipped().all(|(_, why)| skip_is_harness_rejection(why));
+    if let Some(msg) = last
+        .model_unsupported_everywhere()
+        .filter(|_| refused_everywhere)
+    {
+        if plan.source.is_wildcard() && harness_rejected_everywhere {
             state.router.catalog().record_negative(
                 &plan.model,
                 state.router.now(),

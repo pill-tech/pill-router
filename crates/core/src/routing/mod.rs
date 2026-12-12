@@ -14,6 +14,7 @@ pub use router::{
     AffinityDecision, Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED,
     MODEL_UNSUPPORTED, ModelPoolRouter, PlannedTier, PlannedTierKind, RouteError, RoutePlan,
     SessionGuard, account_key, account_model_key, api_key, api_model_key,
+    skip_is_harness_rejection,
 };
 pub use session::{
     AffinityChange, AffinityTable, BindingInfo, SESSION_BODY_FIELDS, SESSION_HEADERS, SessionKey,
