@@ -551,10 +551,43 @@ fn family_tokens_with_spans(s: &str) -> Vec<SpannedToken> {
         .collect()
 }
 
+/// Whether `tok` of `src` is followed by a context-size unit (`k` or `m`,
+/// any case) that ends its word, as `1` is in `1m`, `200K`, `(1M)` and
+/// `1m_context`, and `5` in `1.5m`. A unit glued to more letters or digits
+/// is a model or variant word, not a size (`4.6mini`, `4.6max`, `1m2`).
+fn ends_context_unit(src: &str, tok: &SpannedToken) -> bool {
+    let rest = src.as_bytes().get(tok.end..).unwrap_or_default();
+    matches!(rest.first(), Some(b'k' | b'K' | b'm' | b'M'))
+        && !rest.get(1).is_some_and(u8::is_ascii_alphanumeric)
+}
+
+/// Whether `tok` of `src` starts a context size: it ends one (see
+/// `ends_context_unit`), or a decimal one (`1.5m`, `2.5M`).
+fn starts_context_size(src: &str, tok: &SpannedToken) -> bool {
+    if ends_context_unit(src, tok) {
+        return true;
+    }
+    let rest = src.as_bytes().get(tok.end..).unwrap_or_default();
+    let Some(frac) = rest.strip_prefix(b".") else {
+        return false;
+    };
+    let n = frac.iter().take_while(|b| b.is_ascii_digit()).count();
+    n > 0
+        && matches!(frac.get(n), Some(b'k' | b'K' | b'm' | b'M'))
+        && !frac.get(n + 1).is_some_and(u8::is_ascii_alphanumeric)
+}
+
 /// Whether tokens `a` and `b` of `src` are joined by exactly one version
-/// delimiter (`.`, `-` or `_`), as `5` and `2` are in `5.2`.
+/// delimiter, as `5` and `2` are in `5.2`, `5-2` and `5_2`. A `-` or `_`
+/// never joins a version to a context size after it (see
+/// `starts_context_size`), so `4.6_1m` and `4-6-1m` are version `4.6` then
+/// size `1m`, not version `4.6.1`; a `.` always joins, keeping `1.5m` whole.
 fn joined(src: &str, a: &SpannedToken, b: &SpannedToken) -> bool {
-    matches!(src.get(a.end..b.start), Some("." | "-" | "_"))
+    match src.get(a.end..b.start) {
+        Some(".") => true,
+        Some("-" | "_") => !starts_context_size(src, b),
+        _ => false,
+    }
 }
 
 /// Whether `have[k]` and `have[k + 1]` are joined by exactly one version
@@ -568,14 +601,18 @@ fn version_joined(src: &str, have: &[SpannedToken], k: usize) -> bool {
 /// digits.
 ///
 /// A version in `want` is a run of its digit tokens joined by single
-/// `.`/`-`/`_` delimiters in `want_src` (`5 2` in `fable_5.2`), so separate
-/// numbers stay separate versions (`4.6` and `1` in `opus_4.6_(1m)`), as do
-/// digits a dropped token stood between. Each must appear in `have` in
+/// `.`/`-`/`_` delimiters in `want_src` (`5 2` in `fable_5.2`, see `joined`),
+/// so separate numbers stay separate versions (`4.6` and `1` in
+/// `opus_4.6_(1m)`), a context size stays apart from the version before it
+/// (`4.6` and `1` in `opus_4.6_1m` and `opus-4-6-1m`), and so do digits a
+/// dropped token stood between. Each must appear in `have` in
 /// order, its digits joined by single `.`/`-`/`_` delimiters (`5.2`, `5-2`),
 /// not continuing an earlier version (`1.5.2` is not `5.2`), and, when
 /// `want` has words, right after one of them (`Fable 5.2`, `Fable v5.2`,
 /// `Opus4.6`) or right before one, past any patch digits (`3.5 Sonnet`,
-/// `3.5.1 Sonnet`, `1M`). A `want` with no digits always passes:
+/// `3.5.1 Sonnet`, `1M`). A context size is an exact quantity, so it never
+/// matches a longer decimal (`1m` is not `1.5M`), while a version still
+/// matches its minors and patches. A `want` with no digits always passes:
 /// `contains_all` alone decides it.
 fn version_runs_match(
     want: &[SpannedToken],
@@ -604,6 +641,7 @@ fn version_runs_match(
         runs.push(&want[start..i]);
     }
     runs.iter().all(|run| {
+        let is_context_run = run.last().is_some_and(|t| ends_context_unit(want_src, t));
         (0..have.len().saturating_sub(run.len() - 1)).any(|i| {
             let end = i + run.len();
             let in_order = have[i..end]
@@ -614,6 +652,13 @@ fn version_runs_match(
                 return false;
             }
             if i > 0 && have[i - 1].is_digits() && version_joined(src, have, i - 1) {
+                return false;
+            }
+            if is_context_run
+                && end < have.len()
+                && have[end].is_digits()
+                && version_joined(src, have, end - 1)
+            {
                 return false;
             }
             if words.is_empty() {
@@ -754,8 +799,12 @@ pub fn scoped_weekly_matches_text(scope: &str, text: &str) -> bool {
 /// it, written as a version (see `scoped_weekly_matches_text`):
 /// `claude_fable_5.2` covers `claude-fable-5-2`, `Fable 5.2` and
 /// `claude_fable_5.2.1`, but not `fable`, `claude_fable_5.1` or
-/// `claude_fable_2.5`, and `claude_fable_5` covers `claude_fable_5.2`. An empty, modifier-only (`[1m]`) or vendor-only
-/// (`claude`) scope on either side matches nothing.
+/// `claude_fable_2.5`, and `claude_fable_5` covers `claude_fable_5.2`. A
+/// context size is kept apart from the version before it and matched
+/// exactly: `claude_opus_4.6_1m` covers `Claude Opus 4.6 1M` and
+/// `claude-opus-4-6-1m`, but not `Claude Opus 4.6 1.5M`, and
+/// `claude_opus_4.6.1` does not cover it. An empty, modifier-only (`[1m]`)
+/// or vendor-only (`claude`) scope on either side matches nothing.
 pub fn scoped_weekly_matches_scope(lane_scope: &str, target_scope: &str) -> bool {
     let target = model_base(target_scope);
     if wanted_tokens(target).is_none() {
@@ -1294,6 +1343,28 @@ mod tests {
             // Separate numbers in a scope are separate versions.
             ("claude_opus_4.6_(1m)", "Claude Opus 4.6 (1M) reset", true),
             ("claude_opus_4.6_(1m)", "Claude Opus 4.5 (1M) reset", false),
+            // A context size after a `_` is a separate, exact number.
+            ("claude_opus_4.6_1m", "Claude Opus 4.6 1M reset", true),
+            ("claude_opus_4.6_1m", "Claude Opus 4.6 (1M) reset", true),
+            (
+                "claude_opus_4.6_1m",
+                "Claude Opus 4.6 (1M context) reset",
+                true,
+            ),
+            (
+                "claude_sonnet_4.5_200k",
+                "Claude Sonnet 4.5 200K reset",
+                true,
+            ),
+            ("claude_opus_4.6_1.5m", "Claude Opus 4.6 1.5M reset", true),
+            (
+                "claude_opus_4.6_1m",
+                "Claude Opus 4.5 1M reset (6 left)",
+                false,
+            ),
+            ("claude_opus_4.6_1m", "Claude Opus 4.6 200K reset", false),
+            ("claude_opus_4.6_1m", "Claude Opus 4.6 1.5M reset", false),
+            ("claude_opus_4.6.1", "Claude Opus 4.6 1M reset", false),
             // Documented tradeoff: a one-digit version right after its word.
             ("claude_opus_4", "Opus (4 left)", true),
             ("claude_opus_4.6", "Opus4.6 reset", true),
@@ -1374,7 +1445,36 @@ mod tests {
             ("claude_opus_4.6_(1m)", "claude_opus_4.6_(1m)", true),
             ("claude_opus_4.6_(1m)", "Claude Opus 4.6 (1M)", true),
             ("claude_opus_4.6_(1m)", "claude_opus_4.5_(1m)", false),
-            ("Opus 4.6 1M", "Opus 4.6 1M", true),
+            // Lane names from `limits[]` display names join words with `_`,
+            // so a context size follows the version with only a `_`; it is
+            // still a separate number, matched exactly.
+            ("claude_opus_4.6_1m", "claude_opus_4.6_1m", true),
+            ("claude_opus_4.6_1m", "Claude Opus 4.6 1M", true),
+            ("claude_opus_4.6_1m", "Claude Opus 4.6 (1M)", true),
+            ("claude_opus_4.6_1m", "claude_opus_4.6_(1m)", true),
+            ("claude_opus_4.6_(1m)", "claude_opus_4.6_1m", true),
+            ("claude_opus_4.6_1m", "claude-opus-4-6-1m", true),
+            ("claude-opus-4-6-1m", "claude_opus_4.6_1m", true),
+            ("claude_opus_4_6_1m", "Claude Opus 4.6 1M", true),
+            ("claude_sonnet_4.5_200k", "Claude Sonnet 4.5 200K", true),
+            ("claude_sonnet_4.5_200k", "claude_sonnet_4.5_(200k)", true),
+            (
+                "claude_opus_4.6_1m_context",
+                "Claude Opus 4.6 (1M context)",
+                true,
+            ),
+            ("claude_opus_4.6_1.5m", "Claude Opus 4.6 1.5M", true),
+            ("claude_opus_4.6", "claude_opus_4.6_1m", true),
+            // A unit glued to a word is not a context size.
+            ("claude_sonnet_3.5", "Claude 3.5Sonnet", true),
+            ("claude_opus_4.6_mini", "claude_opus_4_6mini", true),
+            ("claude_opus_4.6_1m", "claude_opus_4.5_1m", false),
+            ("claude_opus_4.6_1m", "claude_opus_4.6_2m", false),
+            ("claude_opus_4.6_1m", "claude_opus_4.6", false),
+            ("claude_opus_4.6_1m", "Claude Opus 4.6 1.5M", false),
+            ("claude_opus_4.6_(1m)", "Claude Opus 4.6 (1.5M)", false),
+            ("claude_opus_4.6_1.5m", "Claude Opus 4.6 1M", false),
+            ("claude_opus_4.6.1", "claude_opus_4.6_1m", false),
             (
                 "Claude Opus 4.6 (1M context)",
                 "Claude Opus 4.6 (1M context)",

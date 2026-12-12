@@ -831,6 +831,12 @@ mod tests {
         let fable = json!({"scoped": [{"scope": "Fable", "utilization": 10}]});
         let fable_5_2 = json!({"limits": [{"kind": "weekly_scoped", "percent": 3,
             "scope": {"model": {"display_name": "Claude Fable 5.2"}}}]});
+        // Space-separated display names with a context size become
+        // `_`-joined lanes (`claude_opus_4.6_1m`).
+        let opus_1m = json!({"limits": [{"kind": "weekly_scoped", "percent": 3,
+            "scope": {"model": {"display_name": "Claude Opus 4.6 1M"}}}]});
+        let sonnet_200k = json!({"limits": [{"kind": "weekly_scoped", "percent": 3,
+            "scope": {"model": {"display_name": "Claude Sonnet 4.5 200K"}}}]});
         // Lowercase lanes the old substring match would have picked.
         let fable_lower = json!({"seven_day_fable": {"utilization": 10}});
         let opus_lower = json!({"seven_day_opus": {"utilization": 10}});
@@ -903,10 +909,49 @@ mod tests {
                 "Fable v5.2 reset",
                 GrantScope::Scoped("claude_fable_5.2".into()),
             ),
+            // A context-size lane and `omelette` both name an Opus 4.6 1M
+            // reset, so it stays ambiguous; another version names only
+            // `omelette`.
+            (
+                &opus_1m,
+                "r-1",
+                "Claude Opus 4.6 1M reset",
+                GrantScope::AllModels,
+            ),
+            (
+                &opus_1m,
+                "r-1",
+                "Claude Opus 4.5 1M reset",
+                omelette.clone(),
+            ),
+            (
+                &sonnet_200k,
+                "r-1",
+                "Claude Sonnet 4.5 200K reset",
+                GrantScope::Scoped("claude_sonnet_4.5_200k".into()),
+            ),
         ] {
             let v = two_lane_grant(second.clone(), id, label);
             assert_eq!(inferred_scope("cc", &v), want, "{id:?} / {label:?}");
         }
+
+        // Without an Opus codename lane, the context-size lane is the only
+        // one an Opus 4.6 1M reset names.
+        let v = json!({
+            "five_hour": {"utilization": 1},
+            "seven_day_sonnet": {"utilization": 20},
+            "limits": [{"kind": "weekly_scoped", "percent": 3,
+                        "scope": {"model": {"display_name": "Claude Opus 4.6 1M"}}}],
+            "cedar_ember": {"grants": [{
+                "id": "r-1",
+                "label": "Claude Opus 4.6 1M reset",
+                "clears": ["five_hour", "seven_day_overage_included"]
+            }]}
+        });
+        assert_eq!(
+            inferred_scope("cc", &v),
+            GrantScope::Scoped("claude_opus_4.6_1m".into())
+        );
     }
 
     #[test]

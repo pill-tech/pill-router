@@ -235,10 +235,10 @@ pub enum WindowSel {
 ///
 /// A scoped grant clears the lane it names exactly (in any case) and every
 /// lane whose scope covers the grant's (see `scoped_weekly_matches_scope`):
-/// the `omelette` lane for an `opus`,
-/// `claude_opus_4.6` or `anthropic/claude-opus-4-6[1m]` grant, and an `opus`
-/// lane for an `omelette` one, while a versioned lane (`claude_fable_5.2`)
-/// clears only for a grant of that same version, never for a bare `fable`.
+/// the `omelette` lane for an `opus`, `claude_opus_4.6` or
+/// `anthropic/claude-opus-4-6[1m]` grant, and an `opus` lane for an
+/// `omelette` one, while a versioned lane (`claude_fable_5.2`) clears only
+/// for a grant of that same version, never for a bare `fable`.
 /// Antigravity families match by exact scope only, keeping each family's
 /// boundary. Antigravity does not emit banked grants today; if it ever does,
 /// a `gemini_argon` grant needs the same fallback to the `gemini` lane that
@@ -601,12 +601,22 @@ impl World {
         let mut cleared: Vec<ClearedWindow> = Vec::new();
         // Lane names never change during a simulation (redemptions, use and
         // rolls only move window numbers), so each stream's lane on each
-        // account is worked out once, not every hour.
+        // account is worked out once, not every hour, and only on accounts
+        // of the stream's provider: `serve_with_lanes` never reads the rest.
         let lane_table: Vec<Vec<Option<usize>>> = self
             .demand
             .streams
             .keys()
-            .map(|key| accounts.iter().map(|a| a.lane_for(&key.scope)).collect())
+            .map(|key| {
+                accounts
+                    .iter()
+                    .map(|a| {
+                        (a.provider == key.provider)
+                            .then(|| a.lane_for(&key.scope))
+                            .flatten()
+                    })
+                    .collect()
+            })
             .collect();
         for h in 0..self.hours {
             let t = self.t(h);
@@ -723,7 +733,8 @@ fn serve(accounts: &mut [SimAccount], key: &StreamKey, demand: f64) -> f64 {
 }
 
 /// `serve` with `lane_of[i]` = `accounts[i].lane_for(&key.scope)`, worked
-/// out beforehand.
+/// out beforehand. Only entries of accounts on `key`'s provider are read, so
+/// the rest may be `None`.
 fn serve_with_lanes(
     accounts: &mut [SimAccount],
     key: &StreamKey,
@@ -1641,5 +1652,81 @@ pub(crate) mod tests {
         assert_eq!(serve(&mut accounts, &key, 5.0), 0.0);
         assert_eq!(accounts[1].lanes[1].week.as_ref().unwrap().used_usd, 25.0);
         assert_eq!(accounts[1].lanes[0].week.as_ref().unwrap().used_usd, 55.0);
+    }
+
+    #[test]
+    fn context_size_lanes_match_their_own_version_and_size() {
+        // `limits[]` display names become `_`-joined lanes, so the context
+        // size follows the version with only a `_`.
+        let acct = claude_account_with_lanes(&["claude_opus_4.6_1m"]);
+        for s in [
+            "claude_opus_4.6_1m",
+            "Claude Opus 4.6 1M",
+            "claude_opus_4.6_(1m)",
+            "claude-opus-4-6-1m",
+        ] {
+            assert_eq!(acct.lane_for(&Some(s.into())), Some(1), "{s:?}");
+        }
+        for s in [
+            "claude_opus_4.5_1m",
+            "claude_opus_4.6_2m",
+            "claude_opus_4.6.1",
+            "Claude Opus 4.6 1.5M",
+        ] {
+            assert_eq!(acct.lane_for(&Some(s.into())), Some(0), "{s:?}");
+        }
+
+        let p = SubscriptionProvider::ClaudeCode;
+        let clears = vec![GrantClears::FiveHour, GrantClears::ScopedWeekly];
+        for s in ["Claude Opus 4.6 1M", "claude_opus_4.6_(1m)"] {
+            let g = grant_of(p, scoped(s), clears.clone());
+            assert_eq!(
+                clear_targets(&acct, &g),
+                vec![(0, WindowSel::Five), (1, WindowSel::Week)],
+                "{s:?}"
+            );
+        }
+        for s in ["claude_opus_4.5_1m", "claude_opus_4.6_2m"] {
+            let g = grant_of(p, scoped(s), clears.clone());
+            // A Claude Code scoped grant still clears the shared 5h window,
+            // but not a lane of another version or size.
+            assert_eq!(
+                clear_targets(&acct, &g),
+                vec![(0, WindowSel::Five)],
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_provider_simulation_serves_each_stream_from_its_own_provider() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let cx = SubscriptionProvider::Codex;
+        let opus_key = StreamKey {
+            provider: cc,
+            scope: Some("Claude Opus 4.6 1M".into()),
+        };
+        let world = World {
+            start: t0(),
+            hours: 3,
+            accounts: vec![
+                account("x", cx, 100.0, 0.0, 100),
+                claude_account_with_lanes(&["claude_opus_4.6_1m"]),
+            ],
+            grants: vec![],
+            demand: flat_demand(&[(opus_key, 1.0), (StreamKey::base(cx), 2.0)], 3),
+            api_fallback_available: true,
+            dry_spill_threshold_usd: 0.0,
+        };
+        let r = world.simulate(&world.empty_schedule(), true);
+        assert_eq!(r.api_fallback_usd, 0.0);
+        // State at the start of hour 2, after two hours served.
+        let at2 = &r.trace.unwrap()[2];
+        // The Codex account served only Codex demand (2 per hour).
+        assert_eq!(at2[0].lanes[0].week.as_ref().unwrap().used_usd, 4.0);
+        // The Opus 4.6 1M demand drew on its lane (20 used + 2) and the base
+        // week it draws on (50 used + 2).
+        assert_eq!(at2[1].lanes[1].week.as_ref().unwrap().used_usd, 22.0);
+        assert_eq!(at2[1].lanes[0].week.as_ref().unwrap().used_usd, 52.0);
     }
 }
