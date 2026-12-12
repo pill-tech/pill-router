@@ -458,6 +458,143 @@ fn provider_and_group_filters() {
         },
     );
     assert!(both.swimlanes.iter().all(|s| s.provider == ag));
-    assert_eq!(both.series[&CC][0].usable_pct_without, 0.0);
+    // No Claude account reports `gemini`: no bogus 0% Claude series.
+    assert_eq!(both.series.keys().collect::<Vec<_>>(), vec![&ag]);
     assert_eq!(both.paid_api.providers.len(), 1);
+    // Spill stays provider-wide under a group filter.
+    assert_eq!(
+        both.paid_api.total_spill_usd_without,
+        all.paid_api.total_spill_usd_without
+    );
+    // Naming the provider keeps its series even without the group.
+    let named = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            provider: Some(CC),
+            group: Some("gemini".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(named.series[&CC][0].usable_pct_without, 0.0);
+}
+
+fn reset_unlocks(f: &DetailedForecast, id: &str) -> Vec<ForecastUnlock> {
+    f.unlocks
+        .iter()
+        .filter(|u| {
+            u.account_id == id
+                && matches!(
+                    u.kind,
+                    ForecastEventKind::Reset5h | ForecastEventKind::Reset7d
+                )
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn unlock_amounts_match_capacity_on_the_bug_case() {
+    let mut i = input(
+        vec![account("a", CC, "pro"), account("b", CC, "pro")],
+        vec![
+            // 5h fresh, week spent.
+            quota("a", CC, (0.0, 4), (100.0, 72)),
+            // 5h full, half the week left.
+            quota("b", CC, (100.0, 2), (50.0, 100)),
+        ],
+        vec![],
+        vec![],
+    );
+    i.horizon_hours = Some(24);
+    let f = detailed(&i);
+    let cap = compute_capacity(
+        &i,
+        &Calibration::default(),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    );
+    let next = cap.provider(CC).unwrap().next_unlock.clone().unwrap();
+    assert_eq!(next.adds_account_pct, 50.0);
+    assert_eq!(next.adds_pool_pct, 25.0);
+    let u = &f.unlocks[0];
+    assert_eq!(u.account_id, "b");
+    assert_eq!(u.kind, ForecastEventKind::Reset5h);
+    assert_eq!(u.at, next.at);
+    // The 5h refill is bounded by the half week left, not the full window.
+    assert_eq!(u.adds_account_pct, 50.0);
+    assert_eq!(u.adds_pool_pct, next.adds_pool_pct);
+}
+
+#[test]
+fn five_hour_refill_on_a_spent_week_unlocks_nothing() {
+    let mut i = input(
+        vec![account("a", CC, "pro")],
+        vec![quota("a", CC, (30.0, 2), (100.0, 100))],
+        vec![],
+        vec![],
+    );
+    i.horizon_hours = Some(24);
+    let f = detailed(&i);
+    assert!(reset_unlocks(&f, "a").is_empty(), "{:?}", f.unlocks);
+    assert!(
+        f.swimlanes[0]
+            .events
+            .iter()
+            .all(|e| e.kind != ForecastEventKind::Reset5h),
+        "{:?}",
+        f.swimlanes[0].events
+    );
+}
+
+#[test]
+fn inactive_account_emits_no_natural_reset_unlocks() {
+    let mut q = quota("a", CC, (80.0, 2), (40.0, 10));
+    q.needs_signin = true;
+    let mut i = input(vec![account("a", CC, "pro")], vec![q], vec![], vec![]);
+    i.horizon_hours = Some(24);
+    let f = detailed(&i);
+    assert!(reset_unlocks(&f, "a").is_empty(), "{:?}", f.unlocks);
+    let lane = &f.swimlanes[0];
+    assert!(lane.segments.iter().all(|s| s.state == LaneState::Inactive));
+    assert!(
+        lane.events.iter().all(|e| !matches!(
+            e.kind,
+            ForecastEventKind::Reset5h | ForecastEventKind::Reset7d
+        )),
+        "{:?}",
+        lane.events
+    );
+    assert!(f.waste_risks.is_empty(), "{:?}", f.waste_risks);
+}
+
+#[test]
+fn antigravity_waste_risk_reads_the_account_share() {
+    let ag = SubscriptionProvider::Antigravity;
+    let mut q = AccountQuota::new("g1", ag, now());
+    // About 8% of gemini's week expires at its reset: 4% of the account.
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+        92.0,
+        Some(now() + Duration::hours(1)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+        10.0,
+        Some(now() + Duration::hours(100)),
+    ));
+    let mut i = input(vec![account("g1", ag, "")], vec![q], vec![], vec![]);
+    i.horizon_hours = Some(24);
+    let f = detailed(&i);
+    let ev = f.swimlanes[0]
+        .events
+        .iter()
+        .find(|e| e.kind == ForecastEventKind::Reset7d)
+        .expect("gemini weekly reset");
+    assert!(
+        ev.wasted_pct <= pill_router_planner::forecast::WASTE_RISK_PCT,
+        "{ev:?}"
+    );
+    assert!(f.waste_risks.is_empty(), "{:?}", f.waste_risks);
 }

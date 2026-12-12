@@ -42,8 +42,14 @@ pub struct ApiProviderSpend {
     pub name: String,
     pub daily_cap_usd: Option<f64>,
     pub monthly_cap_usd: Option<f64>,
+    /// Rolling last 24 hours.
     pub spent_24h_usd: f64,
+    /// Rolling last 30 days.
     pub spent_30d_usd: f64,
+    /// Since UTC midnight (the window the daily cap is enforced on).
+    pub spent_today_usd: f64,
+    /// Since the 1st of the UTC month (the window the monthly cap is enforced on).
+    pub spent_month_usd: f64,
 }
 
 /// Narrows a detailed forecast.
@@ -255,29 +261,32 @@ fn left(w: &Window) -> f64 {
 /// One lane's `(lane index, short left, week left)`.
 type LaneRead = (usize, Option<f64>, Option<f64>);
 
+/// Lane `i` of `a` as `(i, short left, week left)`; a scoped allowance
+/// drawing on the general lane is bounded by it.
+fn lane_read(a: &SimAccount, i: usize) -> LaneRead {
+    let l = &a.lanes[i];
+    let mut short = l.five.as_ref().map(left);
+    let mut week = l.week.as_ref().map(left);
+    if l.draws_base {
+        if let Some(b) = a.base_lane().filter(|b| *b != i).map(|b| &a.lanes[b]) {
+            if let Some(bf) = b.five.as_ref() {
+                short = Some(short.map_or(left(bf), |s| s.min(left(bf))));
+            }
+            if let Some(bw) = b.week.as_ref() {
+                week = Some(week.map_or(left(bw), |w| w.min(left(bw))));
+            }
+        }
+    }
+    (i, short, week)
+}
+
 /// Lanes of `a` read for `group`: the general lane (every family on
 /// Antigravity) without a group, else the lane naming it. `None` when the
 /// account has no such lane.
 fn lane_reads(a: &SimAccount, group: Option<&str>) -> Option<Vec<LaneRead>> {
     let ag = a.provider == SubscriptionProvider::Antigravity;
     let base = a.base_lane();
-    let read = |i: usize| -> LaneRead {
-        let l = &a.lanes[i];
-        let mut short = l.five.as_ref().map(left);
-        let mut week = l.week.as_ref().map(left);
-        // A scoped allowance drawing on the general lane is bounded by it.
-        if l.draws_base {
-            if let Some(b) = base.filter(|b| *b != i).map(|b| &a.lanes[b]) {
-                if let Some(bf) = b.five.as_ref() {
-                    short = Some(short.map_or(left(bf), |s| s.min(left(bf))));
-                }
-                if let Some(bw) = b.week.as_ref() {
-                    week = Some(week.map_or(left(bw), |w| w.min(left(bw))));
-                }
-            }
-        }
-        (i, short, week)
-    };
+    let read = |i: usize| lane_read(a, i);
     let picked: Vec<usize> = match group {
         None if ag => (0..a.lanes.len()).collect(),
         None => base.into_iter().collect(),
@@ -429,11 +438,37 @@ pub fn build_detailed_forecast(
     let mut series: BTreeMap<SubscriptionProvider, Vec<HourPoint>> = BTreeMap::new();
     let mut first_spill: [Option<usize>; 2] = [None, None];
     let mut spill_total = [0.0f64; 2];
+    // A group asked for without a provider charts only the providers with
+    // an account reporting it (spill still counts provider-wide).
+    let charted = |p: SubscriptionProvider| {
+        group.is_none()
+            || opts.provider.is_some()
+            || world
+                .accounts
+                .iter()
+                .zip(&meta)
+                .any(|(a, m)| a.provider == p && m.enabled && lane_reads(a, group).is_some())
+    };
     for (p, base) in &baseline.providers {
         if !keep(*p) {
             continue;
         }
         let with = best.providers.get(p).cloned().unwrap_or_default();
+        if world.api_fallback_available {
+            for h in 0..world.hours {
+                let spill_wo = base.spill_usd.get(h).copied().unwrap_or(0.0);
+                let spill_w = with.spill_usd.get(h).copied().unwrap_or(0.0);
+                for (k, s) in [spill_wo, spill_w].into_iter().enumerate() {
+                    spill_total[k] += s;
+                    if s > EPS_USD {
+                        first_spill[k] = Some(first_spill[k].map_or(h, |f| f.min(h)));
+                    }
+                }
+            }
+        }
+        if !charted(*p) {
+            continue;
+        }
         let mut pts = Vec::with_capacity(world.hours);
         for h in 0..world.hours {
             let demand = base.demand_usd.get(h).copied().unwrap_or(0.0);
@@ -444,14 +479,6 @@ pub fn build_detailed_forecast(
             } else {
                 (spill_wo, spill_w)
             };
-            if world.api_fallback_available {
-                for (k, s) in [spill_wo, spill_w].into_iter().enumerate() {
-                    spill_total[k] += s;
-                    if s > EPS_USD {
-                        first_spill[k] = Some(first_spill[k].map_or(h, |f| f.min(h)));
-                    }
-                }
-            }
             let tw = base_trace
                 .get(h)
                 .map(|t| tally(t, &meta, *p, group))
@@ -567,9 +594,22 @@ pub fn build_detailed_forecast(
         let unused_pct = 100.0 - used_pct;
         let at = world.t(r.hour);
         let weekly = r.sel == WindowSel::Week;
-        let active = best_trace.get(r.hour).is_none_or(|h| h[r.account].active);
+        let after = best_trace.get(r.hour).map(|h| &h[r.account]);
+        // An account the router skips (needs sign-in) gains nothing.
+        if after.is_some_and(|a| !a.active) {
+            continue;
+        }
+        // What the refill makes usable: bounded by the lane's other window
+        // (and the general lane it draws on) right after the roll, so a
+        // 5h refill on a spent week adds nothing.
+        let other = after.map_or(100.0, |a| {
+            let (_, short, week) = lane_read(a, r.lane);
+            let bound = if weekly { short } else { week };
+            bound.unwrap_or(100.0)
+        });
+        let adds_pct = used_pct.min(other) / n;
         let m = &meta[r.account];
-        if weekly && active && unused_pct > WASTE_RISK_PCT {
+        if weekly && unused_pct / n > WASTE_RISK_PCT {
             waste_risks.push(WasteRisk {
                 account_id: world.accounts[r.account].id.clone(),
                 account_label: m.label.clone(),
@@ -581,7 +621,7 @@ pub fn build_detailed_forecast(
                 calibrated: m.calibrated,
             });
         }
-        if used_pct / n < MIN_UNLOCK_PCT && !weekly {
+        if adds_pct < MIN_UNLOCK_PCT && !weekly {
             continue;
         }
         swimlanes[si].events.push(SwimlaneEvent {
@@ -592,7 +632,7 @@ pub fn build_detailed_forecast(
                 ForecastEventKind::Reset5h
             },
             group: lane_group(r.account, r.lane),
-            adds_pct: r1(used_pct / n),
+            adds_pct: r1(adds_pct),
             wasted_pct: if weekly { r1(unused_pct / n) } else { 0.0 },
             wasted_usd: if weekly { r2(unused_usd) } else { 0.0 },
             calibrated: m.calibrated,

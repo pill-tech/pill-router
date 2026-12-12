@@ -288,11 +288,18 @@ fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) 
     };
     let five = find(BucketKind::FiveHour);
     let week = find(BucketKind::SevenDay);
+    // A workspace spend cap (Codex): the router refuses the account once it
+    // is exhausted, whatever its windows hold.
+    let spend = find(BucketKind::SpendCap);
     let (short_left, short_resets) = match five.map(|b| read_bucket(b, now)) {
         Some((l, r)) => (Some(l), r),
         None => (None, None),
     };
     let (week_left, week_resets) = match week.map(|b| read_bucket(b, now)) {
+        Some((l, r)) => (Some(l), r),
+        None => (None, None),
+    };
+    let (spend_left, spend_resets) = match spend.map(|b| read_bucket(b, now)) {
         Some((l, r)) => (Some(l), r),
         None => (None, None),
     };
@@ -334,17 +341,24 @@ fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) 
     }
     let s = short_left.unwrap_or(100.0);
     let w = week_left.unwrap_or(100.0);
-    let open = s.min(w).clamp(0.0, 100.0);
+    let sp = spend_left.unwrap_or(100.0);
+    let open = s.min(w).min(sp).clamp(0.0, 100.0);
     // A general window the provider marked ineligible blocks every model
     // while weekly room remains.
-    let general_blocked = [five, week].into_iter().flatten().any(|b| !b.eligible);
-    let binding = match (short_left, week_left) {
+    let general_blocked = [five, week, spend]
+        .into_iter()
+        .flatten()
+        .any(|b| !b.eligible);
+    let mut binding = match (short_left, week_left) {
         (None, None) => None,
         (Some(_), None) => Some(BucketKind::FiveHour.as_str().to_string()),
         (None, Some(_)) => Some(BucketKind::SevenDay.as_str().to_string()),
         (Some(s), Some(w)) if s < w => Some(BucketKind::FiveHour.as_str().to_string()),
         _ => Some(BucketKind::SevenDay.as_str().to_string()),
     };
+    if spend_left.is_some_and(|sp| binding.is_none() || sp < s.min(w)) {
+        binding = Some(BucketKind::SpendCap.as_str().to_string());
+    }
     let mut e = Evaluated {
         state: AccountState::Ready,
         binding,
@@ -377,22 +391,53 @@ fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) 
         }
         return e;
     }
+    let spend_spent = spend_left.is_some_and(|sp| sp <= 0.0);
+    // A window's share left at `t`: full again once its reset has passed.
+    let left_at = |left: Option<f64>, resets: Option<DateTime<Utc>>, t: DateTime<Utc>| -> f64 {
+        if resets.is_some_and(|r| r <= t) {
+            100.0
+        } else {
+            left.unwrap_or(100.0)
+        }
+    };
     if week_left.is_some_and(|w| w <= 0.0) {
         e.state = AccountState::WeekSpent;
         e.usable = 0.0;
         e.trapped = 0.0;
-        e.unlock_at = week_resets;
-        e.unlock_adds = 100.0;
+        if spend_spent {
+            // Both must refill: the later known reset unlocks the account.
+            e.binding = Some(BucketKind::SevenDay.as_str().to_string());
+            e.unlock_at = match (week_resets, spend_resets) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            e.unlock_adds = 100.0;
+        } else {
+            e.unlock_at = week_resets;
+            e.unlock_adds = week_resets.map_or(100.0, |t| left_at(spend_left, spend_resets, t));
+        }
+    } else if spend_spent {
+        e.state = AccountState::GroupSpent;
+        e.usable = 0.0;
+        e.trapped = week_left.unwrap_or(0.0);
+        e.binding = Some(BucketKind::SpendCap.as_str().to_string());
+        e.unlock_at = spend_resets;
+        e.unlock_adds = match spend_resets {
+            Some(t) => left_at(short_left, short_resets, t).min(left_at(week_left, week_resets, t)),
+            None => s.min(w),
+        };
     } else if general_blocked {
         e.state = AccountState::GroupSpent;
         e.usable = 0.0;
-        e.trapped = w;
+        e.trapped = week_left.unwrap_or(0.0);
     } else if short_left.is_some_and(|s| s <= 0.0) {
         e.state = AccountState::Waiting5h;
         e.usable = 0.0;
-        e.trapped = w;
+        e.trapped = week_left.unwrap_or(0.0);
         e.unlock_at = short_resets;
-        e.unlock_adds = week_left.unwrap_or(100.0);
+        e.unlock_adds = short_resets.map_or(w.min(sp), |t| {
+            left_at(week_left, week_resets, t).min(left_at(spend_left, spend_resets, t))
+        });
     }
     e
 }
@@ -538,7 +583,14 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
     if fams.iter().all(|f| !week_room(f)) {
         e.state = AccountState::WeekSpent;
         e.unlock_at = e.week_resets;
-        e.unlock_adds = 100.0;
+        // Only the families whose week refills first come back then.
+        if let Some(first) = e.week_resets {
+            let back = fams
+                .iter()
+                .filter(|f| f.week_resets_at == Some(first))
+                .count();
+            e.unlock_adds = 100.0 * back as f64 / n;
+        }
     } else if fams.iter().all(|f| flagged(f) || !week_room(f))
         && fams.iter().any(|f| flagged(f) && week_room(f))
     {
@@ -548,7 +600,7 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
         // The family whose 5h window refills first, with weekly room left.
         if let Some(f) = fams
             .iter()
-            .filter(|f| week_room(f) && f.short_resets_at.is_some())
+            .filter(|f| !flagged(f) && week_room(f) && f.short_resets_at.is_some())
             .min_by_key(|f| f.short_resets_at)
         {
             e.unlock_at = f.short_resets_at;
@@ -616,7 +668,7 @@ fn account_capacity(
         .capacity(&tier_key(a.provider, &a.plan_tier), WindowKind::SevenDay)
         .source;
     let quota_known = q.is_some_and(|q| !q.buckets.is_empty());
-    let usable = e.usable.clamp(0.0, 100.0);
+    let usable = round1(e.usable.clamp(0.0, 100.0));
     let low =
         e.state == AccountState::Ready && quota_known && usable > 0.0 && usable <= LOW_USABLE_PCT;
     AccountCapacity {
@@ -640,7 +692,7 @@ fn account_capacity(
         short_resets_at: e.short_resets,
         week_left_pct: e.week_left.map(round1),
         week_resets_at: e.week_resets,
-        usable_now_pct: round1(usable),
+        usable_now_pct: usable,
         trapped_week_pct: round1(e.trapped.clamp(0.0, 100.0)),
         unlock_at: future(e.unlock_at, now),
         unlock_adds_pct: if future(e.unlock_at, now).is_some() {
@@ -1211,5 +1263,181 @@ mod tests {
         assert_eq!(p.days_runway, Some(2.5));
         assert!(p.has_demand);
         assert_eq!(p.dry_at, Some(t0() + Duration::hours(60)));
+    }
+
+    #[test]
+    fn exhausted_spend_cap_blocks_with_weekly_room() {
+        let cx = SubscriptionProvider::Codex;
+        let spend =
+            |used: f64, reset_h: i64| bucket(BucketKind::SpendCap, None, used, Some(reset_h));
+        let codex = |buckets: Vec<QuotaBucket>| quota("cx", cx, buckets);
+        let five = || bucket(BucketKind::FiveHour, None, 20.0, Some(2));
+        let week = |used: f64| bucket(BucketKind::SevenDay, None, used, Some(100));
+
+        // Spend cap spent, 60% of the week left: nothing usable until the
+        // cap resets, and the week's room is trapped behind it.
+        let i = input(
+            vec![acct("cx", cx, "plus")],
+            vec![codex(vec![five(), week(40.0), spend(100.0, 30)])],
+        );
+        let snap = run(&i);
+        let a = snap.account("cx").unwrap();
+        assert_eq!(a.state, AccountState::GroupSpent);
+        assert_eq!(a.usable_now_pct, 0.0);
+        assert_eq!(a.binding.as_deref(), Some("spend_cap"));
+        assert_eq!(a.week_left_pct, Some(60.0));
+        assert_eq!(a.trapped_week_pct, 60.0);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(30)));
+        // The 5h window refills first, so the week bounds the unlock.
+        assert_eq!(a.unlock_adds_pct, 60.0);
+        let next = snap.provider(cx).unwrap().next_unlock.clone().unwrap();
+        assert_eq!(next.at, t0() + Duration::hours(30));
+        assert_eq!(next.kind, AccountState::GroupSpent);
+        assert_eq!(next.adds_account_pct, 60.0);
+        assert_eq!(next.adds_pool_pct, 60.0);
+
+        // A partly used cap bounds usable when it is the tightest window.
+        let i = input(
+            vec![acct("cx", cx, "plus")],
+            vec![codex(vec![five(), week(40.0), spend(70.0, 30)])],
+        );
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::Ready);
+        assert_eq!(a.usable_now_pct, 30.0);
+        assert_eq!(a.binding.as_deref(), Some("spend_cap"));
+        assert_eq!(a.trapped_week_pct, 30.0);
+
+        // Week and cap both spent: week spent, unlocked by the later reset.
+        let i = input(
+            vec![acct("cx", cx, "plus")],
+            vec![codex(vec![five(), week(100.0), spend(100.0, 30)])],
+        );
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(100)));
+
+        // A cap flagged ineligible without being spent: blocked, no unlock.
+        let mut flagged = spend(10.0, 30);
+        flagged.eligible = false;
+        let i = input(
+            vec![acct("cx", cx, "plus")],
+            vec![codex(vec![five(), week(40.0), flagged])],
+        );
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::GroupSpent);
+        assert_eq!(a.unlock_at, None);
+        assert_eq!(a.trapped_week_pct, 60.0);
+    }
+
+    #[test]
+    fn antigravity_week_spent_unlock_counts_resetting_families() {
+        let ag = SubscriptionProvider::Antigravity;
+        let b = vec![
+            bucket(
+                BucketKind::FamilySevenDay,
+                Some("claude_gpt"),
+                100.0,
+                Some(50),
+            ),
+            bucket(BucketKind::FamilySevenDay, Some("gemini"), 100.0, Some(120)),
+        ];
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(50)));
+        // One family of two comes back at the first weekly reset.
+        assert_eq!(a.unlock_adds_pct, 50.0);
+
+        // Both reset together: the whole account comes back.
+        let b = vec![
+            bucket(
+                BucketKind::FamilySevenDay,
+                Some("claude_gpt"),
+                100.0,
+                Some(50),
+            ),
+            bucket(BucketKind::FamilySevenDay, Some("gemini"), 100.0, Some(50)),
+        ];
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        assert_eq!(run(&i).accounts[0].unlock_adds_pct, 100.0);
+    }
+
+    #[test]
+    fn antigravity_flagged_family_is_never_the_next_unlock() {
+        let ag = SubscriptionProvider::Antigravity;
+        let mut flagged = bucket(
+            BucketKind::FamilyFiveHour,
+            Some("claude_gpt"),
+            100.0,
+            Some(1),
+        );
+        flagged.eligible = false;
+        flagged.ineligible_reason = Some("PLAN_BLOCKED".into());
+        let b = vec![
+            flagged,
+            bucket(
+                BucketKind::FamilySevenDay,
+                Some("claude_gpt"),
+                80.0,
+                Some(120),
+            ),
+            bucket(BucketKind::FamilyFiveHour, Some("gemini"), 100.0, Some(3)),
+            bucket(BucketKind::FamilySevenDay, Some("gemini"), 60.0, Some(120)),
+        ];
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::Waiting5h);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(3)));
+        assert_eq!(a.unlock_adds_pct, 20.0);
+    }
+
+    #[test]
+    fn no_weekly_window_traps_nothing() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let q = quota(
+            "a",
+            cc,
+            vec![bucket(BucketKind::FiveHour, None, 100.0, Some(2))],
+        );
+        let i = input(vec![acct("a", cc, "pro")], vec![q]);
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::Waiting5h);
+        assert_eq!(a.week_left_pct, None);
+        assert_eq!(a.trapped_week_pct, 0.0);
+
+        let mut five = bucket(BucketKind::FiveHour, None, 10.0, Some(2));
+        five.eligible = false;
+        let i = input(vec![acct("a", cc, "pro")], vec![quota("a", cc, vec![five])]);
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::GroupSpent);
+        assert_eq!(a.trapped_week_pct, 0.0);
+    }
+
+    #[test]
+    fn low_never_pairs_with_zero_usable() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let i = input(
+            vec![acct("a", cc, "pro")],
+            vec![std_quota("a", 99.96, Some(2), 10.0, Some(50))],
+        );
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.usable_now_pct, 0.0);
+        assert!(!a.low);
+    }
+
+    #[test]
+    fn non_finite_tier_weights_keep_pool_shares_finite() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let i = input(
+            vec![acct("a", cc, "inf"), acct("b", cc, "nan")],
+            vec![
+                std_quota("a", 10.0, Some(2), 10.0, Some(50)),
+                std_quota("b", 30.0, Some(2), 10.0, Some(50)),
+            ],
+        );
+        let p = run(&i).providers[0].clone();
+        assert_eq!(p.total_weight, 2.0);
+        assert_eq!(p.usable_now_pct, 80.0);
+        assert!(p.week_left_pct.is_finite());
     }
 }

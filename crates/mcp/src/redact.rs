@@ -37,9 +37,11 @@ const SAFE_SUFFIXES: [&str; 16] = [
 ];
 
 /// Exact keys that look sensitive but are not.
-const SAFE_EXACT: [&str; 15] = [
+const SAFE_EXACT: [&str; 16] = [
     // Quota bucket identifier (`five_hour`, `seven_day`, ...).
     "key",
+    // Plan tier identifier (`claude_code:max_20x`).
+    "tier_key",
     "bucket_key",
     "bucket_keys",
     "sig_key",
@@ -236,6 +238,7 @@ mod tests {
             "clientSecretValue": "s",
             "myPassword": "p",
             "bucket_key": "five_hour",
+            "tier_key": "claude_code:max_20x",
             "key_hint": "••••1234",
             "api_key_id": "key_1",
             "keys": [{"id": "key_1", "name": "ci", "key_hint": "••••9999"}],
@@ -249,6 +252,7 @@ mod tests {
         assert_eq!(v["clientSecretValue"], REDACTED);
         assert_eq!(v["myPassword"], REDACTED);
         assert_eq!(v["bucket_key"], "five_hour");
+        assert_eq!(v["tier_key"], "claude_code:max_20x");
         assert_eq!(v["key_hint"], "••••1234");
         assert_eq!(v["api_key_id"], "key_1");
         assert_eq!(v["keys"][0]["name"], "ci");

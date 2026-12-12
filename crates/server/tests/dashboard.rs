@@ -4,7 +4,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
+use chrono::{Datelike, Duration, Utc};
 use serde_json::{Value, json};
 
 use common::*;
@@ -81,6 +81,9 @@ async fn overview_reports_truthful_capacity_and_next_up() {
     let ag = find(&cap["accounts"], "account_id", "ag-1");
     assert_eq!(ag["state"], "needs_signin");
     assert_eq!(ag["usable_now_pct"], 0.0);
+    // Never polled: no made-up poll time.
+    assert!(ag["updated_at"].is_null(), "{ag}");
+    assert!(acct["updated_at"].is_string(), "{acct}");
 
     // Promoted, not duplicated.
     let summary = &r.body["summary"];
@@ -190,6 +193,30 @@ async fn route_preview_over_admin_api_and_mcp() {
         "Disabled"
     );
 
+    // A target skipped in two tiers is listed once.
+    h.services
+        .config
+        .update(|c| {
+            let r = c
+                .models
+                .iter_mut()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap();
+            let api = r.tiers[1].clone();
+            r.tiers.push(api);
+            Ok(())
+        })
+        .unwrap();
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    assert!(!err, "{t}");
+    let listed = v["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["target"] == "api:mock")
+        .count();
+    assert_eq!(listed, 1, "{v}");
+
     let missing = send(&h.app, get("/api/route/preview", &[])).await;
     assert_eq!(missing.status, StatusCode::BAD_REQUEST);
     let unknown = send(&h.app, get("/api/route/preview?model=nope", &[])).await;
@@ -267,6 +294,63 @@ async fn forecast_horizons_filters_and_legacy_shape() {
     assert!(!err, "{t}");
     assert_eq!(v["horizon_hours"], 24);
     assert_eq!(v["group"], "gemini");
+}
+
+#[tokio::test]
+async fn forecast_keeps_tier_keys_and_reports_calendar_api_spend() {
+    let h = harness().await;
+    let now = Utc::now();
+    let midnight = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let first = now
+        .date_naive()
+        .with_day(1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    let spend = |ts, usd: f64| {
+        h.services
+            .control
+            .ledger
+            .record(&UsageRecord {
+                ts,
+                model: "gpt-test".into(),
+                target: "api:mock".into(),
+                requests: 1,
+                actual_api_usd: usd,
+                ..Default::default()
+            })
+            .unwrap();
+    };
+    // Today; the last minute of yesterday (always inside the rolling 24h,
+    // never in today); the last minute of last month (never in this month).
+    spend(now, 1.0);
+    spend(midnight - Duration::minutes(1), 2.0);
+    if first != midnight {
+        spend(first - Duration::minutes(1), 4.0);
+    }
+    let hour = |t: chrono::DateTime<Utc>| pill_router_core::usage::floor_hour(t);
+    let prev_month_in_30d =
+        first != midnight && hour(first - Duration::minutes(1)) >= hour(now - Duration::days(30));
+
+    let r = send(&h.app, get("/api/forecast?horizon_hours=24", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let mock = find(&r.body["paid_api"]["providers"], "id", "mock");
+    assert_eq!(mock["spent_today_usd"], 1.0, "{mock}");
+    assert_eq!(mock["spent_24h_usd"], 3.0, "{mock}");
+    let month = if first == midnight { 1.0 } else { 3.0 };
+    assert_eq!(mock["spent_month_usd"], month, "{mock}");
+    let rolling = 3.0 + if prev_month_in_30d { 4.0 } else { 0.0 };
+    assert_eq!(mock["spent_30d_usd"], rolling, "{mock}");
+
+    // Plan tier identifiers are not secrets.
+    let cal = r.body["calibration"].as_array().unwrap();
+    assert!(!cal.is_empty());
+    assert!(cal.iter().all(|c| c["tier_key"] != "[REDACTED]"), "{cal:?}");
+    find(&r.body["calibration"], "tier_key", "claude_code:max_20x");
+    let (err, v, t) = tool(&h, "quotas_forecast", json!({"horizon_hours": 24})).await;
+    assert!(!err, "{t}");
+    find(&v["calibration"], "tier_key", "claude_code:max_20x");
 }
 
 #[tokio::test]

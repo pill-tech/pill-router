@@ -217,7 +217,8 @@ pub fn nominal_tier_weight(tier: &str) -> f64 {
                 .rsplit('_')
                 .next()
                 .and_then(|n| n.parse::<f64>().ok())
-                .filter(|n| *n > 0.0)
+                // `inf` / `nan` parse as floats but weigh nothing sensible.
+                .filter(|n| n.is_finite() && *n > 0.0)
                 .unwrap_or(1.0)
         }
     }
@@ -873,6 +874,10 @@ mod tests {
         assert_eq!(nominal_tier_weight("Max-5x"), 5.0);
         assert_eq!(nominal_tier_weight("10x"), 10.0);
         assert_eq!(nominal_tier_weight("mystery"), 1.0);
+        // Non-finite numbers never become weights.
+        for t in ["inf", "infinity", "nan", "inf_x", "1e400x"] {
+            assert_eq!(nominal_tier_weight(t), 1.0, "{t}");
+        }
     }
 
     #[test]

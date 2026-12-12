@@ -7,7 +7,7 @@
 
 use chrono::{DateTime, Duration, DurationRound, Utc};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::RouterConfig;
@@ -140,10 +140,10 @@ impl ControlPlane {
 
     /// The input with the vault's sign-in state folded into the quota flags,
     /// so an account without a credential reads as needing sign-in.
-    fn capacity_input(&self, input: &PlannerInput) -> PlannerInput {
+    fn capacity_input(&self, input: &PlannerInput) -> Result<PlannerInput, ControlError> {
         let mut input = input.clone();
         for a in &input.accounts {
-            let rec = self.db.get_account(&a.id).ok().flatten();
+            let rec = self.db.get_account(&a.id)?;
             let needs_signin = rec
                 .as_ref()
                 .is_none_or(|r| !r.has_credential || r.status == "needs_signin");
@@ -166,7 +166,7 @@ impl ControlPlane {
                 }
             }
         }
-        input
+        Ok(input)
     }
 
     /// Each account's position in the router's current order for the first
@@ -174,12 +174,23 @@ impl ControlPlane {
     fn route_ranks(&self, cfg: &RouterConfig, lead: &[String]) -> BTreeMap<String, usize> {
         let mut ranks = BTreeMap::new();
         let mut done: Vec<SubscriptionProvider> = Vec::new();
+        let mut wanted: Vec<SubscriptionProvider> = Vec::new();
+        for a in &cfg.accounts {
+            if !wanted.contains(&a.provider) {
+                wanted.push(a.provider);
+            }
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
         let models = lead
             .iter()
-            .cloned()
-            .chain(cfg.models.iter().map(|m| m.model.clone()));
+            .map(String::as_str)
+            .chain(cfg.models.iter().map(|m| m.model.as_str()))
+            .filter(|m| seen.insert(*m));
         for model in models {
-            let Ok(plan) = self.router.plan_readonly(cfg, &model, None) else {
+            if wanted.iter().all(|p| done.contains(p)) {
+                break;
+            }
+            let Ok(plan) = self.router.plan_readonly(cfg, model, None) else {
                 continue;
             };
             for t in &plan.tiers {
@@ -209,15 +220,22 @@ impl ControlPlane {
         calibration: &Calibration,
         runway: &[RunwaySummary],
         lead: &[String],
-    ) -> PoolCapacitySnapshot {
+    ) -> Result<PoolCapacitySnapshot, ControlError> {
         let cfg = self.config.current();
-        compute_capacity(
-            &self.capacity_input(input),
+        let mut snap = compute_capacity(
+            &self.capacity_input(input)?,
             calibration,
             runway,
             &self.active_account_locks(),
             &self.route_ranks(&cfg, lead),
-        )
+        );
+        // A quota folded in only for its sign-in flags was never polled.
+        for a in &mut snap.accounts {
+            if !input.quotas.iter().any(|q| q.account_id == a.account_id) {
+                a.updated_at = None;
+            }
+        }
+        Ok(snap)
     }
 
     /// Canonical models in dashboard order: most requested in the last 24h,
@@ -304,7 +322,12 @@ impl ControlPlane {
         report: pill_router_proxy::RouteTestReport,
     ) -> Value {
         let mut skipped: Vec<Value> = Vec::new();
+        let mut listed: HashSet<String> = HashSet::new();
         let mut push_skip = |key: String, code: &str| {
+            // A target skipped in more than one tier is listed once.
+            if !listed.insert(key.clone()) {
+                return;
+            }
             let (kind, id) = split_target(&key);
             let label = if kind == "subscription" {
                 account_label(cfg, id)
@@ -369,7 +392,7 @@ impl ControlPlane {
             .db
             .usage_since(self.clock.now() - Duration::hours(24))?;
         let lead = self.lead_models(&usage);
-        let capacity = self.capacity_snapshot(&input, &calibration, &[], &lead);
+        let capacity = self.capacity_snapshot(&input, &calibration, &[], &lead)?;
         let report = pill_router_proxy::route_test(&self.proxy, &model, session.as_deref()).await;
         Ok(self.preview_value(&cfg, &model, session.as_deref(), &capacity, report))
     }
@@ -655,21 +678,28 @@ impl ControlPlane {
         }))
     }
 
-    /// Paid API providers with caps and recent spend, for the forecast.
-    pub(crate) fn api_provider_spend(&self) -> Result<Vec<ApiProviderSpend>, ControlError> {
+    /// Paid API providers with caps and spend, for the forecast: rolling
+    /// 24h / 30d totals from `usage` (the planner input's last 30 days),
+    /// plus the UTC day and month the caps are enforced on.
+    pub(crate) fn api_provider_spend(
+        &self,
+        usage: &[UsageRollup],
+        now: DateTime<Utc>,
+    ) -> Vec<ApiProviderSpend> {
         let cfg = self.config.current();
-        let now = self.clock.now();
-        let rows = self.db.usage_since(now - Duration::days(30))?;
-        let day_ago = now - Duration::hours(24);
-        Ok(cfg
-            .api_providers
+        let day_ago = floor_hour(now - Duration::hours(24));
+        let month_ago = floor_hour(now - Duration::days(30));
+        cfg.api_providers
             .iter()
             .map(|p| {
                 let key = pill_router_core::routing::api_key(&p.id);
                 let (mut d, mut m) = (0.0, 0.0);
-                for r in rows.iter().filter(|r| r.target == key) {
+                for r in usage
+                    .iter()
+                    .filter(|r| r.target == key && r.hour >= month_ago)
+                {
                     m += r.actual_api_usd;
-                    if r.hour >= floor_hour(day_ago) {
+                    if r.hour >= day_ago {
                         d += r.actual_api_usd;
                     }
                 }
@@ -680,9 +710,11 @@ impl ControlPlane {
                     monthly_cap_usd: p.monthly_cap_usd,
                     spent_24h_usd: round2(d),
                     spent_30d_usd: round2(m),
+                    spent_today_usd: round2(self.proxy.pool.spend_today(&p.id)),
+                    spent_month_usd: round2(self.proxy.pool.spend_month(&p.id)),
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// Detailed forecast for `quotas_forecast`.
@@ -703,7 +735,8 @@ impl ControlPlane {
             group: group.filter(|g| !g.trim().is_empty()),
             active_locks: self.active_account_locks(),
         };
-        let f = build_detailed_forecast(&input, &self.api_provider_spend()?, &opts);
+        let spend = self.api_provider_spend(&input.usage, input.now);
+        let f = build_detailed_forecast(&input, &spend, &opts);
         Ok(serde_json::to_value(f)?)
     }
 }
