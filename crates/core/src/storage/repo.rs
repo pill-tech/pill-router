@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::Database;
+use crate::catalog::{DiscoveredModel, DiscoveredSourceKind};
 use crate::error::{CoreError, CoreResult};
 use crate::grants::BankedGrant;
 use crate::provider::SubscriptionProvider;
@@ -1001,6 +1002,103 @@ impl Database {
         })
     }
 
+    // ------------------------------------------------------------ discovered models
+
+    /// Insert or refresh discovered rows in one transaction. An existing row
+    /// keeps its `first_seen_at`; `display_name`, `image_generation` and
+    /// `last_seen_at` take the new values.
+    pub fn upsert_discovered_models(&self, rows: &[DiscoveredModel]) -> CoreResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.tx(|tx| {
+            for m in rows {
+                tx.execute(
+                    "INSERT INTO discovered_models(source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)
+                     ON CONFLICT(source_kind, source_id, model_id) DO UPDATE SET
+                        display_name=excluded.display_name,
+                        image_generation=excluded.image_generation,
+                        last_seen_at=excluded.last_seen_at",
+                    params![
+                        m.source_kind.as_str(),
+                        m.source_id,
+                        m.model_id,
+                        m.display_name,
+                        m.image_generation,
+                        ts_sortable(m.first_seen_at),
+                        ts_sortable(m.last_seen_at),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Every discovered row, by model then source. Rows with an unknown
+    /// source kind or an unreadable timestamp are skipped.
+    pub fn list_discovered_models(&self) -> CoreResult<Vec<DiscoveredModel>> {
+        type Row = (String, String, String, Option<String>, bool, String, String);
+        let rows: Vec<Row> = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at
+                 FROM discovered_models ORDER BY model_id, source_kind, source_id",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?;
+            rows.collect()
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(
+                |(kind, source_id, model_id, display_name, image, first, last)| {
+                    Some(DiscoveredModel {
+                        source_kind: DiscoveredSourceKind::parse(&kind)?,
+                        source_id,
+                        model_id,
+                        display_name,
+                        image_generation: image,
+                        first_seen_at: parse_ts(&first)?,
+                        last_seen_at: parse_ts(&last)?,
+                    })
+                },
+            )
+            .collect())
+    }
+
+    /// Delete rows last seen before `cutoff`. Returns how many.
+    pub fn prune_discovered_models(&self, cutoff: DateTime<Utc>) -> CoreResult<usize> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM discovered_models WHERE last_seen_at < ?1",
+                params![ts_sortable(cutoff)],
+            )
+        })
+    }
+
+    /// Delete everything one source listed. Returns how many rows.
+    pub fn delete_discovered_source(
+        &self,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+    ) -> CoreResult<usize> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM discovered_models WHERE source_kind=?1 AND source_id=?2",
+                params![kind.as_str(), source_id],
+            )
+        })
+    }
+
     // ------------------------------------------------------------ redemptions
 
     /// Find the open (pending/in-flight/ambiguous) redemption for a grant, if any.
@@ -1917,6 +2015,53 @@ mod tests {
         );
         assert!(db.delete_session_affinity("m", "h").unwrap());
         assert!(!db.delete_session_affinity("m", "h").unwrap());
+    }
+
+    #[test]
+    fn discovered_models_upsert_keeps_first_seen_prunes_and_deletes_by_source() {
+        let db = Database::open_in_memory().unwrap();
+        let t0 = Utc::now();
+        let row = |kind, src: &str, model: &str, at| DiscoveredModel {
+            source_kind: kind,
+            source_id: src.into(),
+            model_id: model.into(),
+            display_name: Some(format!("{model} name")),
+            image_generation: false,
+            first_seen_at: at,
+            last_seen_at: at,
+        };
+        use DiscoveredSourceKind::{ApiProvider, Subscription};
+        db.upsert_discovered_models(&[
+            row(ApiProvider, "p1", "m1", t0),
+            row(ApiProvider, "p1", "m2", t0 - chrono::Duration::days(3)),
+            row(Subscription, "acct", "m1", t0),
+        ])
+        .unwrap();
+        let later = t0 + chrono::Duration::hours(1);
+        let mut again = row(ApiProvider, "p1", "m1", later);
+        again.image_generation = true;
+        again.display_name = None;
+        db.upsert_discovered_models(&[again]).unwrap();
+        let rows = db.list_discovered_models().unwrap();
+        assert_eq!(rows.len(), 3);
+        let m1 = rows
+            .iter()
+            .find(|r| r.model_id == "m1" && r.source_kind == ApiProvider)
+            .unwrap();
+        assert_eq!(m1.first_seen_at.timestamp_micros(), t0.timestamp_micros());
+        assert_eq!(m1.last_seen_at.timestamp_micros(), later.timestamp_micros());
+        assert!(m1.image_generation);
+        assert!(m1.display_name.is_none());
+        assert_eq!(
+            db.prune_discovered_models(t0 - chrono::Duration::days(1))
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.delete_discovered_source(ApiProvider, "p1").unwrap(), 1);
+        let rows = db.list_discovered_models().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source_kind, Subscription);
+        db.upsert_discovered_models(&[]).unwrap();
     }
 
     #[test]

@@ -101,6 +101,31 @@ pub struct ModelRoute {
     pub tiers: Vec<RouteTier>,
 }
 
+impl ModelRoute {
+    /// The `harness_model` of the first subscription tier that serves `account`.
+    pub fn harness_model_for(&self, account: &crate::config::AccountConfig) -> Option<String> {
+        self.tiers.iter().find_map(|t| match &t.target {
+            TierTarget::SubscriptionPool {
+                provider,
+                accounts,
+                harness_model,
+            } if *provider == account.provider
+                && (accounts.is_empty() || accounts.iter().any(|a| a == &account.id)) =>
+            {
+                Some(harness_model.clone())
+            }
+            _ => None,
+        })?
+    }
+
+    /// Whether any tier draws from subscription accounts.
+    pub fn has_subscription_tier(&self) -> bool {
+        self.tiers
+            .iter()
+            .any(|t| matches!(t.target, TierTarget::SubscriptionPool { .. }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

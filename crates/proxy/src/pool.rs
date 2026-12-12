@@ -7,8 +7,9 @@
 
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use parking_lot::Mutex;
+use pill_router_core::catalog::glob_match;
 use pill_router_core::config::ApiProviderConfig;
-use pill_router_core::routing::{RoutingStrategy, TierTarget, api_key};
+use pill_router_core::routing::{ModelRoute, RoutingStrategy, TierTarget, api_key};
 use pill_router_core::{Database, RouterConfig, SecretString, SharedClock, Vault};
 use serde::Serialize;
 use std::cmp::Ordering;
@@ -916,12 +917,29 @@ impl ApiProviderPool {
         chosen
     }
 
+    /// Health of every provider, for the config's explicit routes (see
+    /// [`ApiProviderPool::status_with`]).
     pub fn status(&self, cfg: &RouterConfig) -> Vec<ProviderHealth> {
+        self.status_with(cfg, &[])
+    }
+
+    /// Health of every provider. `extra_routes` are routes beyond
+    /// `cfg.models` (the catalog's discovered routes) whose breakers must be
+    /// kept; models matching a configured wildcard pattern that names the
+    /// provider are kept too.
+    pub fn status_with(
+        &self,
+        cfg: &RouterConfig,
+        extra_routes: &[ModelRoute],
+    ) -> Vec<ProviderHealth> {
         let now = self.now();
         cfg.api_providers
             .iter()
             .map(|p| {
-                let routed = routed_models(cfg, p);
+                let routed = routed_models(cfg, extra_routes, p);
+                let wildcards = wildcard_patterns(cfg, p);
+                let routed_or_wild =
+                    |m: &str| routed.contains(m) || wildcards.iter().any(|w| glob_match(w, m));
                 let (model_breakers, ewma, in_flight, credit_warning) = {
                     let mut g = self.rt.lock();
                     match g.get_mut(&p.id) {
@@ -932,11 +950,11 @@ impl ApiProviderPool {
                             // re-pointed) can never close by success: forget
                             // it, unless its probe is still out.
                             rt.breakers
-                                .retain(|m, b| routed.contains(m.as_str()) || b.probe_in_flight);
+                                .retain(|m, b| routed_or_wild(m.as_str()) || b.probe_in_flight);
                             let mut mb: Vec<ModelBreakerHealth> = rt
                                 .breakers
                                 .iter()
-                                .filter(|(m, _)| routed.contains(m.as_str()))
+                                .filter(|(m, _)| routed_or_wild(m.as_str()))
                                 .filter(|(_, b)| b.state != BreakerState::Closed || b.failures > 0)
                                 .map(|(model, b)| live_breaker(model, b, now))
                                 .collect();
@@ -1008,10 +1026,16 @@ fn live_breaker(model: &str, b: &ModelBreaker, now: DateTime<Utc>) -> ModelBreak
     }
 }
 
-/// Upstream models that some route currently sends to provider `p`.
-fn routed_models<'a>(cfg: &'a RouterConfig, p: &'a ApiProviderConfig) -> HashSet<&'a str> {
+/// Upstream models that some route (explicit or in `extra`) currently sends
+/// to provider `p`.
+fn routed_models<'a>(
+    cfg: &'a RouterConfig,
+    extra: &'a [ModelRoute],
+    p: &'a ApiProviderConfig,
+) -> HashSet<&'a str> {
     cfg.models
         .iter()
+        .chain(extra)
         .filter(|m| {
             m.tiers.iter().any(|t| {
                 matches!(&t.target, TierTarget::ApiProviderPool { providers }
@@ -1019,6 +1043,25 @@ fn routed_models<'a>(cfg: &'a RouterConfig, p: &'a ApiProviderConfig) -> HashSet
             })
         })
         .map(|m| p.upstream_model(&m.model))
+        .collect()
+}
+
+/// Configured wildcard patterns with an API tier naming provider `p`: the
+/// models they route are only known at request time.
+fn wildcard_patterns<'a>(cfg: &'a RouterConfig, p: &ApiProviderConfig) -> Vec<&'a str> {
+    if !cfg.catalog.enabled {
+        return Vec::new();
+    }
+    cfg.catalog
+        .wildcards
+        .iter()
+        .filter(|w| {
+            w.tiers.iter().any(|t| {
+                matches!(&t.target, TierTarget::ApiProviderPool { providers }
+                    if providers.contains(&p.id))
+            })
+        })
+        .map(|w| w.pattern.as_str())
         .collect()
 }
 

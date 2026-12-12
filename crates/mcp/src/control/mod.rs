@@ -199,9 +199,15 @@ impl ControlPlane {
 
     pub(crate) fn api_provider_health(&self) -> HashMap<String, Value> {
         let cfg = self.config.current();
+        let routes: Vec<_> = self
+            .router
+            .effective_models(&cfg)
+            .into_iter()
+            .map(|r| r.route)
+            .collect();
         self.proxy
             .pool
-            .status(&cfg)
+            .status_with(&cfg, &routes)
             .into_iter()
             .map(|h| {
                 let id = h.id.clone();

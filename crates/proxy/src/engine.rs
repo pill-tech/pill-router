@@ -2582,6 +2582,29 @@ impl<'a> Engine<'a> {
         error_response(self.client(), status, "invalid_request_error", text)
     }
 
+    /// A wildcard route's upstream said the model definitively does not
+    /// exist: hold it in the negative cache so repeats fail fast (404)
+    /// without reaching the upstream. Explicit and discovered routes, plan
+    /// refusals and every other failure never touch the cache.
+    fn note_model_not_found(&self, status: Option<StatusCode>, text: &str, upstream_model: &str) {
+        if !self.plan.source.is_wildcard()
+            || !crate::canonical::is_definitive_model_not_found(status, text, upstream_model)
+        {
+            return;
+        }
+        let router = &self.state.router;
+        router.catalog().record_negative(
+            &self.plan.model,
+            router.now(),
+            self.cfg.catalog.negative_cache_ttl_secs,
+        );
+        tracing::info!(
+            model = %self.plan.model,
+            status = status.map(|s| s.as_u16()),
+            "upstream does not know this wildcard-routed model; refusing it for a while"
+        );
+    }
+
     /// Client response for an upstream `Invalid` rejection. With an HTTP
     /// status the upstream body is relayed; an in-stream error (no status)
     /// carries only a message, so it becomes a 400 client-dialect error.
@@ -2767,6 +2790,7 @@ impl<'a> Engine<'a> {
                 Err((ErrorKind::Invalid, status, _, text)) => {
                     self.finish_credit(&credit, p, &target.upstream_model, false);
                     self.reject(&target, sent_at, ErrorKind::Invalid, status, None, &text);
+                    self.note_model_not_found(status, &text, &target.upstream_model);
                     return Outcome::Client(self.invalid_request(status, &text, p.dialect));
                 }
                 // A later key failed for another reason: an earlier key's
@@ -3023,6 +3047,7 @@ impl<'a> Engine<'a> {
                         None
                     };
                     let Some(code) = refused else {
+                        self.note_model_not_found(status, &text, &self.plan.model);
                         return Outcome::Client(self.invalid_request(status, &text, ot.dialect));
                     };
                     let reason = model_unsupported_reason(code);

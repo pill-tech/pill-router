@@ -2389,3 +2389,118 @@ async fn grant_validation_is_flagged_like_a_poll() {
             .is_none()
     );
 }
+
+fn discovered_on(account: &str, model: &str) -> pill_router_core::catalog::DiscoveredModel {
+    pill_router_core::catalog::DiscoveredModel {
+        source_kind: pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+        source_id: account.into(),
+        model_id: model.into(),
+        display_name: None,
+        image_generation: false,
+        first_seen_at: Utc::now(),
+        last_seen_at: Utc::now(),
+    }
+}
+
+#[tokio::test]
+async fn catalog_models_get_grants_only_for_keys_that_allow_them() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    h.s.pool
+        .catalog()
+        .upsert_models([discovered_on("ag-a", "gemini-9-found")]);
+    let found = api_key(&h, "found", &["gemini-9-found"], None);
+    let wild = api_key(&h, "wild", &["gemini-9-wild"], None);
+    let image = api_key(&h, "image", &["gemini-9-image"], None);
+
+    // A discovered model and an unconfigured `gemini-*` model (built-in
+    // wildcard) are Antigravity chat models for keys that allow them.
+    for (key, model) in [(&found, "gemini-9-found"), (&wild, "gemini-9-wild")] {
+        let r = post_as(&h, GRANT, json!({"model": model}), key).await;
+        assert_eq!(r.status, StatusCode::OK, "{model}: {}", r.text);
+        assert_eq!(r.body["access_token"], access_of("ag-a"));
+    }
+    // Never a model the key does not name, whatever the catalog serves.
+    for (key, model) in [
+        (&found, "gemini-9-wild"),
+        (&wild, "gemini-9-found"),
+        (&found, MODEL),
+        (&found, "claude-fable-9"),
+    ] {
+        let r = post_as(&h, GRANT, json!({"model": model}), key).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{model}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "model_not_allowed", "{model}");
+        assert!(!r.text.contains("access-ag-a"));
+    }
+    // Image names never match the Antigravity wildcard.
+    let r = post_as(&h, GRANT, json!({"model": "gemini-9-image"}), &image).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert!(!r.text.contains("access-ag-a"));
+    // Discovery never reached the config file.
+    let text = std::fs::read_to_string(h.s.config.path().unwrap()).unwrap();
+    assert!(!text.contains("gemini-9-found"), "{text}");
+}
+
+#[tokio::test]
+async fn operator_catalog_views_name_sources_and_wildcards() {
+    let h = harness(&["ag-a"]).await;
+    h.s.pool
+        .catalog()
+        .upsert_models([discovered_on("ag-a", "gemini-9-found")]);
+    let v = h.s.control.models_list().await.unwrap();
+    let models = v["models"].as_array().unwrap();
+    let by = |name: &str| {
+        models
+            .iter()
+            .find(|m| m["model"] == name)
+            .unwrap_or_else(|| panic!("{name} missing: {v}"))
+            .clone()
+    };
+    assert_eq!(by(MODEL)["source"], "explicit");
+    assert!(by(MODEL).get("discovered_from").is_none());
+    let found = by("gemini-9-found");
+    assert_eq!(found["source"], "discovered");
+    assert_eq!(found["discovered_from"]["kind"], "subscription");
+    assert_eq!(found["discovered_from"]["sources"], json!(["ag-a"]));
+    let patterns: Vec<&str> = v["wildcards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["pattern"].as_str().unwrap())
+        .collect();
+    // Antigravity and Claude Code have accounts; Codex and Muse have none.
+    assert!(patterns.contains(&"gemini-*") && patterns.contains(&"claude-*"));
+    assert!(!patterns.contains(&"gpt-*") && !patterns.contains(&"muse-*"));
+    assert!(models.iter().all(|m| m["source"] != "wildcard"));
+
+    let r =
+        h.s.control
+            .model_route_get(json!({"model": "gemini-9-wild"}))
+            .await
+            .unwrap();
+    assert_eq!(r["source"]["kind"], "wildcard");
+    assert_eq!(r["model"], "gemini-9-wild");
+
+    // An explicit route evicts its names from the negative cache.
+    let cat = h.s.pool.catalog().clone();
+    let now = h.s.pool.now();
+    cat.record_negative("gemini-9-new", now, 300);
+    cat.record_negative("gemini-9-alias", now, 300);
+    h.s.control
+        .model_route_set(json!({
+            "model": "gemini-9-new",
+            "aliases": ["gemini-9-alias"],
+            "tiers": [{"target": {"kind": "subscription_pool", "provider": "antigravity"}}]
+        }))
+        .await
+        .unwrap();
+    assert!(!cat.is_negative("gemini-9-new", now));
+    assert!(!cat.is_negative("gemini-9-alias", now));
+    let r =
+        h.s.control
+            .model_route_get(json!({"model": "gemini-9-alias"}))
+            .await
+            .unwrap();
+    assert_eq!(r["source"]["kind"], "explicit");
+}

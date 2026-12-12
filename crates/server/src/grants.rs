@@ -52,6 +52,7 @@ use pill_router_acp::pollers::{
     GRANT_PROJECT_DEADLINE, ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
 };
 use pill_router_acp::{AcpError, AcpResult, HarnessManager, account_home};
+use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::quota::{AccountQuota, Eligibility};
 use pill_router_core::routing::{
@@ -396,6 +397,42 @@ fn admit_caller(
         )));
     }
     Ok(())
+}
+
+/// `cfg` with the catalog's routes folded into `models`, so grant
+/// admission, account scoping and verdicts see discovered models, and a
+/// wildcard route for `model` when nothing else (its own route or an effort
+/// sibling) serves it on Antigravity. Only for this request: the live config
+/// is never changed. Unchanged (no copy) when the catalog adds nothing.
+fn catalog_view(
+    pool: &ModelPoolRouter,
+    cfg: Arc<RouterConfig>,
+    model: Option<&str>,
+) -> Arc<RouterConfig> {
+    let extra: Vec<pill_router_core::routing::ModelRoute> = pool
+        .effective_models(&cfg)
+        .into_iter()
+        .filter(|r| r.source != RouteSource::Explicit)
+        .map(|r| r.route)
+        .collect();
+    let mut view = if extra.is_empty() {
+        cfg
+    } else {
+        let mut v = (*cfg).clone();
+        v.models.extend(extra);
+        Arc::new(v)
+    };
+    if let Some(m) = model {
+        if antigravity_route(&view, Some(m)).is_none() {
+            if let Some(w) = pool
+                .resolve_route(&view, m)
+                .filter(|r| r.source.is_wildcard())
+            {
+                Arc::make_mut(&mut view).models.push(w.route);
+            }
+        }
+    }
+    view
 }
 
 /// Effort suffixes a client may append to a model name (`<base>-<effort>`).
@@ -1047,7 +1084,7 @@ async fn grant(
             Err(r) => return r,
         }
     }
-    let cfg = s.config.current();
+    let cfg = catalog_view(&s.pool, s.config.current(), model.as_deref());
     if let Err(r) = admit_caller(&cfg, &caller, model.as_deref()) {
         return r;
     }
@@ -1381,7 +1418,7 @@ async fn feedback(
             "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `ok`",
         );
     }
-    let cfg = s.config.current();
+    let cfg = catalog_view(&s.pool, s.config.current(), model.as_deref());
     if let Err(r) = admit_caller(&cfg, &caller, model.as_deref()) {
         return r;
     }

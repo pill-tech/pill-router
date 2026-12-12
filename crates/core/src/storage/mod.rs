@@ -119,7 +119,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
         assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
-        assert!(db.schema_version().unwrap() >= 3);
+        assert!(db.schema_version().unwrap() >= 4);
         let db_path = dir.path().join("private").join(DB_FILE);
         assert_eq!(db.path(), Some(db_path.as_path()));
         #[cfg(unix)]
@@ -152,6 +152,7 @@ mod tests {
             "reset_policies",
             "error_events",
             "session_affinity",
+            "discovered_models",
         ] {
             assert!(tables.iter().any(|x| x == t), "missing table {t}");
         }
@@ -168,6 +169,39 @@ mod tests {
         drop(db);
         let reopened = Database::open(dir.path()).unwrap();
         assert!(reopened.schema_version().unwrap() >= 1);
+    }
+
+    #[test]
+    fn v3_database_migrates_to_v4_keeping_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+            )
+            .unwrap();
+            // Apply v1..v3 by hand, as an older build would have.
+            migrations::migrate_to(&conn, 3).unwrap();
+            conn.execute(
+                "INSERT INTO session_affinity(model, session_hash, target, last_used_at) VALUES ('m','h','acct:a','2026-12-01T00:00:00.000000Z')",
+                [],
+            )
+            .unwrap();
+            let v: i64 = conn
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(v, 3);
+        }
+        let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 4);
+        assert!(db.list_discovered_models().unwrap().is_empty());
+        let kept: i64 = db
+            .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(kept, 1);
     }
 
     #[test]

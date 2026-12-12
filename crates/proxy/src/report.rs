@@ -1,8 +1,9 @@
 //! `GET /v1/models` listing and `route_test` dry-run reports.
 
+use pill_router_core::catalog::RouteSource;
 use pill_router_core::routing::{
-    AffinityDecision, ModelRoute, PlannedTierKind, RoutePlan, RoutingStrategy, SessionKey,
-    SessionKeySource,
+    AffinityDecision, ModelPoolRouter, ModelRoute, PlannedTierKind, RoutePlan, RoutingStrategy,
+    SessionKey, SessionKeySource,
 };
 use pill_router_core::{CallerIdentity, RouterConfig};
 use serde::Serialize;
@@ -28,6 +29,8 @@ pub struct RouteTestReport {
     pub session: Option<String>,
     pub ok: bool,
     pub error: Option<String>,
+    /// Where the route came from (explicit, discovered or wildcard).
+    pub source: Option<RouteSource>,
     pub affinity: Option<AffinityDecision>,
     /// Flattened failover chain (`acct:<id>` / `api:<id>`) after pool ordering.
     pub chain: Vec<String>,
@@ -83,7 +86,13 @@ fn route_test_with_cfg(
         field: "x-session-id".into(),
     });
     let providers = if include_providers {
-        state.pool.status(cfg)
+        let routes: Vec<ModelRoute> = state
+            .router
+            .effective_models(cfg)
+            .into_iter()
+            .map(|r| r.route)
+            .collect();
+        state.pool.status_with(cfg, &routes)
     } else {
         Vec::new()
     };
@@ -93,6 +102,7 @@ fn route_test_with_cfg(
             session: session.map(str::to_string),
             ok: false,
             error: Some(e.to_string()),
+            source: None,
             affinity: None,
             chain: Vec::new(),
             selected: None,
@@ -147,6 +157,7 @@ fn route_test_with_cfg(
                 session: session.map(str::to_string),
                 ok: !chain.is_empty(),
                 error: chain.is_empty().then(|| NO_TARGET_AVAILABLE.to_string()),
+                source: Some(plan.source.clone()),
                 affinity: Some(plan.affinity.clone()),
                 selected: chain.first().cloned(),
                 chain,
@@ -163,10 +174,13 @@ fn route_test_with_cfg(
 /// `None` when it may use none of them. Every returned name passes
 /// `caller.allows` and resolves to `m` (an alias that collides with another
 /// route's name or alias reaches that route instead, so it is left out).
+/// Names are resolved through the catalog's listed routes (explicit, then
+/// discovered), never through a wildcard.
 ///
 /// Shared by `GET /v1/models` and `GET /v1/capabilities`, so both list the
 /// same routes under the same names for every caller.
 pub(crate) fn visible_names(
+    router: &ModelPoolRouter,
     cfg: &RouterConfig,
     m: &ModelRoute,
     caller: Option<&CallerIdentity>,
@@ -174,7 +188,9 @@ pub(crate) fn visible_names(
     let mut names: Vec<String> = Vec::new();
     for name in std::iter::once(&m.model).chain(&m.aliases) {
         if caller.is_none_or(|c| c.allows(name))
-            && cfg.route(name).is_some_and(|r| r.model == m.model)
+            && router
+                .resolve_listed_route(cfg, name)
+                .is_some_and(|r| r.route.model == m.model)
             && !names.contains(name)
         {
             names.push(name.clone());
@@ -219,8 +235,10 @@ pub struct ModelHealth {
 }
 
 /// `GET /v1/models` for `caller` (`None`: the data plane is open and no
-/// identity was attached): the routes it may use, in config order, under the
-/// names it may use, with live health.
+/// identity was attached): the routes it may use (explicit routes in config
+/// order, then discovered models), under the names it may use, with live
+/// health. Wildcard routes are never listed, and nothing says where a
+/// route came from.
 ///
 /// Strictly read-only, like `GET /v1/capabilities`: availability comes from
 /// [`route_test_summary`] and the refusal from
@@ -230,8 +248,9 @@ pub fn models_list(state: &ProxyState, caller: Option<&CallerIdentity>) -> Model
     let cfg = state.config.current();
     let sub_refusal = state.subscription_refusal();
     let mut data = Vec::new();
-    for m in &cfg.models {
-        let Some((id, aliases)) = visible_names(&cfg, m, caller) else {
+    for resolved in state.router.effective_models(&cfg) {
+        let m = &resolved.route;
+        let Some((id, aliases)) = visible_names(&state.router, &cfg, m, caller) else {
             continue;
         };
         let report = route_test_summary(state, &cfg, &m.model);

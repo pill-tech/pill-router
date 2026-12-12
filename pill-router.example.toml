@@ -93,6 +93,21 @@ auto_consume_enabled = true
 # per_provider = { codex = "suggest_only" }
 # per_grant = { "some-grant-id" = "hold" }
 
+# Dynamic model catalog (on by default). Explicit [[models]] always win;
+# models providers list come next (kept in the database, never written to
+# this file); unconfigured gpt-*, o1*/o3*/o4*, codex-*, claude-*, gemini-*
+# and muse-* models then route by name to that provider's enabled accounts.
+# [catalog]
+# enabled = true
+# poll_interval_secs = 900
+# stale_ttl_secs = 86400          # a model not listed again for this long stops routing
+# negative_cache_ttl_secs = 300   # how long an unknown wildcard model fails fast
+# wildcard_enabled = true         # the built-in provider rules
+# [[catalog.wildcards]]           # custom rules, matched before the built-in ones
+# pattern = "gpt-*-mini"
+# [[catalog.wildcards.tiers]]
+# target = { kind = "subscription_pool", provider = "codex" }
+
 [[accounts]]
 id = "claude-main"
 provider = "claude_code"
@@ -111,6 +126,11 @@ dialect = "anthropic_messages"
 base_url = "https://api.anthropic.com"
 # api_keys = ["..."]   # imported into the encrypted vault at startup; never written back
 monthly_cap_usd = 100.0
+# Opt in to routing the models this provider lists (off by default).
+# [api_providers.discovery]
+# enabled = true
+# include = ["claude-*"]
+# exclude = ["*-preview"]
 [api_providers.pricing]
 input_per_mtok = 5.0
 output_per_mtok = 25.0

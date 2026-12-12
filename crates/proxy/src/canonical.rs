@@ -859,6 +859,54 @@ pub fn account_model_unsupported(body: &str, model: &str) -> Option<&'static str
     None
 }
 
+/// Whether an upstream answer says, definitively, that `model` does not
+/// exist (so a wildcard route may cache the miss and fail repeats fast).
+///
+/// Strict on purpose: only a 400 or 404 whose JSON body carries a
+/// structured not-found marker counts:
+///
+/// - OpenAI / Codex: `error.code` or `detail.code` is `model_not_found`;
+/// - Anthropic: `error.type` is `not_found_error` and the message mentions
+///   a model;
+/// - Gemini: `error.status` is `NOT_FOUND` (or `error.code` is `404`) and
+///   the message mentions a model.
+///
+/// Never a plan refusal ([`account_model_unsupported`]: the model exists,
+/// this account may not use it), and never a 401 / 403 / 429 / 5xx, an
+/// in-stream error (no status) or a body that is not JSON.
+pub fn is_definitive_model_not_found(
+    status: Option<http::StatusCode>,
+    body: &str,
+    model: &str,
+) -> bool {
+    if !matches!(
+        status,
+        Some(http::StatusCode::BAD_REQUEST | http::StatusCode::NOT_FOUND)
+    ) {
+        return false;
+    }
+    if account_model_unsupported(body, model).is_some() {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let str_at = |p: &str| v.pointer(p).and_then(Value::as_str);
+    if str_at("/error/code") == Some("model_not_found")
+        || str_at("/detail/code") == Some("model_not_found")
+    {
+        return true;
+    }
+    let mentions_model =
+        || str_at("/error/message").is_some_and(|m| m.to_ascii_lowercase().contains("model"));
+    if str_at("/error/type") == Some("not_found_error") && mentions_model() {
+        return true;
+    }
+    let gemini_not_found = str_at("/error/status") == Some("NOT_FOUND")
+        || v.pointer("/error/code").and_then(Value::as_u64) == Some(404);
+    gemini_not_found && mentions_model()
+}
+
 /// Classify a free-form upstream error into an [`ErrorKind`].
 ///
 /// Per-minute (TPM/RPM) rate limiting is checked *before* the broad
@@ -1457,6 +1505,72 @@ mod tests {
         // Case-insensitive on the model and the sentence.
         let upper = json!({"detail": msg.to_uppercase()}).to_string();
         assert!(account_model_unsupported(&upper, TERRA).is_some());
+    }
+
+    #[test]
+    fn definitive_model_not_found_is_strict() {
+        use http::StatusCode as S;
+        let m = "gpt-9";
+        for (status, body) in [
+            (
+                S::NOT_FOUND,
+                r#"{"error":{"code":"model_not_found","message":"The model `gpt-9` does not exist"}}"#,
+            ),
+            (S::BAD_REQUEST, r#"{"detail":{"code":"model_not_found"}}"#),
+            (
+                S::NOT_FOUND,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}"#,
+            ),
+            (
+                S::NOT_FOUND,
+                r#"{"error":{"code":404,"status":"NOT_FOUND","message":"models/gemini-x is not found"}}"#,
+            ),
+            (
+                S::BAD_REQUEST,
+                r#"{"error":{"status":"NOT_FOUND","message":"Requested Model not found"}}"#,
+            ),
+        ] {
+            assert!(
+                is_definitive_model_not_found(Some(status), body, m),
+                "{body}"
+            );
+        }
+        let nf = r#"{"error":{"code":"model_not_found"}}"#;
+        // Wrong status classes never count, nor does an in-stream error.
+        for status in [
+            S::UNAUTHORIZED,
+            S::FORBIDDEN,
+            S::TOO_MANY_REQUESTS,
+            S::INTERNAL_SERVER_ERROR,
+            S::BAD_GATEWAY,
+            S::SERVICE_UNAVAILABLE,
+            S::OK,
+        ] {
+            assert!(
+                !is_definitive_model_not_found(Some(status), nf, m),
+                "{status}"
+            );
+        }
+        assert!(!is_definitive_model_not_found(None, nf, m));
+        for body in [
+            // Plan refusals: the model exists, this account may not use it.
+            r#"{"error":{"code":"model_not_found","subreason":"model_not_in_accessible_catalog"}}"#,
+            r#"{"detail":"The 'gpt-9' model is not supported when using Codex with a ChatGPT account."}"#,
+            r#"{"error":{"code":"model_not_found","message":"The 'gpt-9' model is not supported when using Codex with a ChatGPT account."}}"#,
+            // Other not-found errors and other invalid requests.
+            r#"{"error":{"type":"not_found_error","message":"file not found"}}"#,
+            r#"{"error":{"status":"NOT_FOUND","message":"project not found"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"model is required"}}"#,
+            r#"{"error":{"code":"context_length_exceeded"}}"#,
+            "model_not_found",
+            "",
+        ] {
+            assert!(
+                !is_definitive_model_not_found(Some(S::BAD_REQUEST), body, m)
+                    && !is_definitive_model_not_found(Some(S::NOT_FOUND), body, m),
+                "{body}"
+            );
+        }
     }
 
     #[test]

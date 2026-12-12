@@ -28,7 +28,7 @@ use pill_router_core::pricing::{reference_pricing, token_cost_usd};
 use pill_router_core::quota::{AccountQuota, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
     Candidate, LockKind, ModelPoolRouter, PlannedTierKind, RouteError, SessionGuard, SessionKey,
-    SessionKeySource, TierTarget, account_key,
+    SessionKeySource, account_key,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
@@ -1140,33 +1140,37 @@ impl AcpRouter {
     }
 
     /// Model for a `session/new` that names none: the first subscription-backed
-    /// route `caller` may use, by its canonical name or else by one of its
-    /// aliases. A name that resolves to another route (an alias shadowed by a
-    /// canonical name or an earlier alias) is skipped, as in `/v1/models`. A
-    /// restricted key that may use none of them is refused without naming any
-    /// route it cannot see.
+    /// route `caller` may use (explicit routes in config order, then
+    /// discovered ones; never a wildcard), by its canonical name or else by
+    /// one of its aliases. A name that resolves to another route (an alias
+    /// shadowed by a canonical name or an earlier alias) is skipped, as in
+    /// `/v1/models`. A restricted key that may use none of them is refused
+    /// without naming any route it cannot see.
     fn default_model(&self, caller: &CallerIdentity) -> Result<String, RpcError> {
         let cfg = self.config.current();
-        let mut routes = cfg
-            .models
-            .iter()
-            .filter(|m| {
-                m.tiers
-                    .iter()
-                    .any(|t| matches!(t.target, TierTarget::SubscriptionPool { .. }))
-            })
-            .peekable();
-        if routes.peek().is_none() {
+        let routes: Vec<_> = self
+            .pool
+            .effective_models(&cfg)
+            .into_iter()
+            .map(|r| r.route)
+            .filter(|m| m.has_subscription_tier())
+            .collect();
+        if routes.is_empty() {
             return Err(
                 AcpError::Config("no model route with a subscription tier".into()).to_rpc(),
             );
         }
         routes
+            .iter()
             .find_map(|m| {
                 std::iter::once(&m.model)
                     .chain(&m.aliases)
                     .find(|name| {
-                        caller.allows(name) && cfg.route(name).is_some_and(|r| r.model == m.model)
+                        caller.allows(name)
+                            && self
+                                .pool
+                                .resolve_listed_route(&cfg, name)
+                                .is_some_and(|r| r.route.model == m.model)
                     })
                     .cloned()
             })
@@ -1720,7 +1724,7 @@ impl AcpRouter {
             };
             // Select the configured harness model; a harness that cannot
             // serve it fails over instead of silently using its default.
-            if let Some(hm) = cfg.harness_model_for(&session.model, &account) {
+            if let Some(hm) = self.pool.harness_model_for(&cfg, &session.model, &account) {
                 let set_model = || {
                     child.request(
                         methods::SESSION_SET_MODEL,

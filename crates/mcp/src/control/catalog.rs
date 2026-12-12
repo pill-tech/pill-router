@@ -6,8 +6,10 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::{
-    AccountConfig, ApiProviderConfig, BreakerConfig, ParamTransforms, Pricing, validate_resource_id,
+    AccountConfig, ApiProviderConfig, ApiProviderDiscoveryConfig, BreakerConfig, ParamTransforms,
+    Pricing, validate_resource_id,
 };
 use pill_router_core::grants::ConsumeMode;
 use pill_router_core::routing::{ModelRoute, RouteTier, account_key};
@@ -278,8 +280,10 @@ impl ControlPlane {
 
     pub async fn models_list(&self) -> Result<Value, ControlError> {
         let cfg = self.config.current();
-        let mut models = Vec::with_capacity(cfg.models.len());
-        for m in &cfg.models {
+        let effective = self.router.effective_models(&cfg);
+        let mut models = Vec::with_capacity(effective.len());
+        for r in &effective {
+            let m = &r.route;
             // Same dry run as `/v1/models` and `route_test`, so per-model
             // breakers and spend caps count here too; the summary skips the
             // per-provider health snapshot this listing never reads.
@@ -289,24 +293,39 @@ impl ControlPlane {
             } else {
                 json!({"available": false, "targets": 0, "reason": report.error})
             };
-            models.push(json!({
+            let mut v = json!({
                 "model": m.model,
                 "aliases": m.aliases,
                 "image_generation": m.image_generation,
                 "tiers": m.tiers.len(),
+                "source": r.source.label(),
                 "health": health,
-            }));
+            });
+            if let RouteSource::Discovered {
+                source_kind,
+                sources,
+            } = &r.source
+            {
+                v["discovered_from"] = json!({"kind": source_kind, "sources": sources});
+            }
+            models.push(v);
         }
-        Ok(json!({ "models": models }))
+        // Wildcards route at request time only; they are listed here for
+        // operators, never on `/v1/models`.
+        let wildcards = self.router.catalog().active_wildcards(&cfg);
+        Ok(json!({ "models": models, "wildcards": wildcards }))
     }
 
     pub async fn model_route_get(&self, args: Value) -> Result<Value, ControlError> {
         let model: String = arg(&args, "model")?;
         let cfg = self.config.current();
-        let route = cfg
-            .route(&model)
+        let resolved = self
+            .router
+            .resolve_route(&cfg, &model)
             .ok_or_else(|| ControlError::NotFound(format!("model `{model}`")))?;
-        Ok(serde_json::to_value(route)?)
+        let mut v = serde_json::to_value(&resolved.route)?;
+        v["source"] = serde_json::to_value(&resolved.source)?;
+        Ok(v)
     }
 
     pub async fn model_route_set(&self, args: Value) -> Result<Value, ControlError> {
@@ -328,6 +347,11 @@ impl ControlPlane {
             }
             Ok(())
         })?;
+        // The names now route explicitly: forget any earlier "no such model".
+        let catalog = self.router.catalog();
+        for name in std::iter::once(&route.model).chain(&route.aliases) {
+            catalog.evict_negative(name);
+        }
         self.db.save_model_route(&route)?;
         Ok(serde_json::to_value(route)?)
     }
@@ -375,6 +399,7 @@ impl ControlPlane {
             "priority": p.priority,
             "pricing": p.pricing,
             "breaker": p.breaker,
+            "discovery": p.discovery,
             "keys": keys.iter().map(|k| json!({"id": k.id, "hint": k.hint})).collect::<Vec<_>>(),
         }))
     }
@@ -426,6 +451,8 @@ impl ControlPlane {
             breaker: Option<BreakerConfig>,
             #[serde(default)]
             enabled: Option<bool>,
+            #[serde(default)]
+            discovery: Option<ApiProviderDiscoveryConfig>,
         }
         let u: Upsert =
             serde_json::from_value(args).map_err(|e| ControlError::Invalid(e.to_string()))?;
@@ -453,6 +480,7 @@ impl ControlPlane {
                     pricing: Pricing::default(),
                     enabled: true,
                     timeout_secs: 600,
+                    discovery: ApiProviderDiscoveryConfig::default(),
                 },
             };
             p.dialect = u.dialect;
@@ -489,6 +517,9 @@ impl ControlPlane {
             }
             if let Some(e) = u.enabled {
                 p.enabled = e;
+            }
+            if let Some(d) = &u.discovery {
+                p.discovery = d.clone();
             }
             match existing {
                 Some(i) => c.api_providers[i] = p,

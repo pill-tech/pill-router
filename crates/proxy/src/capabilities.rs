@@ -282,8 +282,9 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
     let mut models = Vec::new();
     let mut ag_models = Vec::new();
     let mut ag_scoped: BTreeSet<String> = BTreeSet::new();
-    for m in &cfg.models {
-        let Some((id, aliases)) = visible_names(&cfg, m, caller) else {
+    for resolved in state.router.effective_models(&cfg) {
+        let m = &resolved.route;
+        let Some((id, aliases)) = visible_names(&state.router, &cfg, m, caller) else {
             continue;
         };
         let facts = route_facts(&usable, &cfg, m, sub_refused);

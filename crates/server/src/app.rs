@@ -156,6 +156,18 @@ fn restore_affinity(
     pool.affinity().enable_persistence();
 }
 
+/// Load discovered models from storage (pruning stale rows first) so they
+/// route before the first catalog poll. Never written to the config file. A
+/// failure only delays discovered routes until the next poll, so it is
+/// logged, never fatal.
+fn restore_catalog(cfg: &RouterConfig, db: &Database, pool: &ModelPoolRouter, clock: &SharedClock) {
+    match pill_router_core::catalog::restore_catalog(cfg, db, pool.catalog(), clock.now()) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(restored = n, "restored discovered models"),
+        Err(e) => tracing::warn!(error = %e, "could not restore discovered models"),
+    }
+}
+
 /// Write pending sticky session binding changes to storage.
 pub fn flush_affinity(db: &Database, pool: &ModelPoolRouter) {
     if let Err(e) = db.flush_session_affinity(pool.affinity()) {
@@ -192,6 +204,7 @@ pub fn bootstrap(
     let pool = Arc::new(ModelPoolRouter::new(clock.clone()));
     restore_quotas(&cfg, &db, &pool, &clock)?;
     restore_affinity(&cfg, &db, &pool, &clock);
+    restore_catalog(&cfg, &db, &pool, &clock);
     // Accounts the poller never reaches (disabled, needing sign-in, pollers
     // off) still list the plan their stored credential knows.
     let filled = backfill_plan_tiers_from_vault(&config, &db, &vault);

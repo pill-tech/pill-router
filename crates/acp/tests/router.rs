@@ -2290,3 +2290,93 @@ async fn pinned_client_prompt_errors_never_name_the_account_or_canonical_model()
         "{events:?}"
     );
 }
+
+fn discovered_on(account: &str, model: &str) -> pill_router_core::catalog::DiscoveredModel {
+    pill_router_core::catalog::DiscoveredModel {
+        source_kind: pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+        source_id: account.into(),
+        model_id: model.into(),
+        display_name: None,
+        image_generation: false,
+        first_seen_at: chrono::Utc::now(),
+        last_seen_at: chrono::Utc::now(),
+    }
+}
+
+#[tokio::test]
+async fn wildcard_model_selects_itself_in_the_harness() {
+    let e = env("strict_priority");
+    // No route names `claude-fable-9`: the built-in `claude-*` rule serves it
+    // and the harness is told to use exactly that model.
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-fable-9", text("hi __echo_model__"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let all = format!("{events:?}");
+    assert!(all.contains("model=claude-fable-9"), "{all}");
+}
+
+#[tokio::test]
+async fn default_model_includes_discovered_routes_and_honours_restricted_keys() {
+    let mut cfg = common::base_config("strict_priority");
+    cfg.models.clear();
+    let e = common::env_with(cfg);
+    // Nothing explicit and nothing discovered: no default.
+    let mut c = Client::new(e.router.clone());
+    let err = c
+        .call("session/new", json!({"cwd": "/tmp", "mcpServers": []}))
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("subscription tier"), "{}", err.message);
+
+    e.pool
+        .catalog()
+        .upsert_models([discovered_on("a1", "claude-found-1")]);
+    let (_, _) = c.new_session().await;
+    assert_eq!(e.router.sessions()[0].model, "claude-found-1");
+
+    // A restricted key that may not use it is refused without naming it.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let new = json!({"cwd": "/tmp", "mcpServers": []});
+    let err = call_as(
+        &e,
+        &caller("k-other", &["claude-other"]),
+        &tx,
+        "session/new",
+        new.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, codes::FORBIDDEN);
+    assert!(!err.message.contains("claude-found-1"), "{}", err.message);
+    // A key allowed only an unconfigured wildcard model gets no default
+    // either: wildcards are never offered unasked.
+    let err = call_as(
+        &e,
+        &caller("k-wild", &["claude-wild-2"]),
+        &tx,
+        "session/new",
+        new.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, codes::FORBIDDEN);
+    call_as(
+        &e,
+        &caller("k-found", &["claude-found-1"]),
+        &tx,
+        "session/new",
+        new,
+    )
+    .await
+    .unwrap();
+    assert!(
+        e.router
+            .sessions()
+            .iter()
+            .all(|s| s.model == "claude-found-1")
+    );
+}

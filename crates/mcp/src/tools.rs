@@ -169,7 +169,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "models_list",
-        description: "List canonical models and their effective health.",
+        description: "List explicit and discovered models with their source and effective health, plus the wildcard rules in force.",
         admin: false,
         schema: empty,
     },
@@ -223,7 +223,13 @@ pub const TOOLS: &[ToolDef] = &[
                 "weight": {"type": "integer", "minimum": 1},
                 "priority": {"type": "integer"},
                 "pricing": {"type": "object"},
-                "enabled": {"type": "boolean"}
+                "enabled": {"type": "boolean"},
+                "discovery": {"type": "object", "properties": {
+                    "enabled": {"type": "boolean"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "models_path": {"type": ["string", "null"]}
+                }}
             }})
         },
     },

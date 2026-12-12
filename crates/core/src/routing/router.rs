@@ -14,6 +14,7 @@ use super::lock::{
 };
 use super::session::{AffinityTable, SessionKey};
 use super::{RoutingStrategy, TierTarget};
+use crate::catalog::{ModelCatalog, ResolvedRoute, RouteSource};
 use crate::clock::SharedClock;
 use crate::config::{AccountConfig, RouterConfig};
 use crate::provider::SubscriptionProvider;
@@ -132,6 +133,9 @@ pub struct RoutePlan {
     pub tiers: Vec<PlannedTier>,
     /// Stamp to pass back to `observe_success` for the monotonic lock guard.
     pub sent_at: DateTime<Utc>,
+    /// Where the route came from (explicit, discovered or wildcard).
+    #[serde(default)]
+    pub source: RouteSource,
 }
 
 impl RoutePlan {
@@ -209,6 +213,7 @@ pub struct ModelPoolRouter {
     active: Arc<Mutex<HashMap<String, usize>>>,
     latency_ms: Mutex<HashMap<String, f64>>,
     wrr: Mutex<HashMap<(String, usize), HashMap<String, i64>>>,
+    catalog: Arc<ModelCatalog>,
 }
 
 impl ModelPoolRouter {
@@ -222,7 +227,44 @@ impl ModelPoolRouter {
             active: Arc::new(Mutex::new(HashMap::new())),
             latency_ms: Mutex::new(HashMap::new()),
             wrr: Mutex::new(HashMap::new()),
+            catalog: Arc::new(ModelCatalog::new()),
         }
+    }
+
+    /// The dynamic model catalog (discovered models, negative cache).
+    pub fn catalog(&self) -> &Arc<ModelCatalog> {
+        &self.catalog
+    }
+
+    /// Resolve `model` now: explicit route, then discovered, then wildcard
+    /// (see [`crate::catalog`]).
+    pub fn resolve_route(&self, cfg: &RouterConfig, model: &str) -> Option<ResolvedRoute> {
+        self.catalog.resolve(cfg, model, self.clock.now())
+    }
+
+    /// Resolve `model` to an explicit or discovered route only: the routes
+    /// model listings show. Never a wildcard.
+    pub fn resolve_listed_route(&self, cfg: &RouterConfig, model: &str) -> Option<ResolvedRoute> {
+        self.catalog.resolve_listed(cfg, model, self.clock.now())
+    }
+
+    /// Explicit routes (config order), then active discovered routes. Never
+    /// wildcards.
+    pub fn effective_models(&self, cfg: &RouterConfig) -> Vec<ResolvedRoute> {
+        self.catalog.effective_models(cfg, self.clock.now())
+    }
+
+    /// The `harness_model` of the first subscription tier of `model`'s
+    /// resolved route that serves `account`.
+    pub fn harness_model_for(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        account: &AccountConfig,
+    ) -> Option<String> {
+        self.resolve_route(cfg, model)?
+            .route
+            .harness_model_for(account)
     }
 
     pub fn quotas(&self) -> &Arc<QuotaGraph> {
@@ -378,9 +420,10 @@ impl ModelPoolRouter {
         session: Option<&SessionKey>,
         readonly: bool,
     ) -> Result<RoutePlan, RouteError> {
-        let route = cfg
-            .route(model)
+        let ResolvedRoute { route, source } = self
+            .resolve_route(cfg, model)
             .ok_or_else(|| RouteError::UnknownModel(model.to_string()))?;
+        let route = &route;
         let canonical = route.model.clone();
         let now = self.clock.now();
         let mut tiers = Vec::with_capacity(route.tiers.len() + 1);
@@ -592,6 +635,7 @@ impl ModelPoolRouter {
             affinity,
             tiers,
             sent_at: now,
+            source,
         })
     }
 
@@ -1962,5 +2006,58 @@ mod tests {
         assert!(r.observe_success(&key, r.now()));
         let plan = r.plan(&c, "claude-opus-5-5", None).unwrap();
         assert!(plan.chain().contains(&"acct:a".to_string()));
+    }
+
+    #[test]
+    fn plans_carry_their_route_source_through_catalog_precedence() {
+        use crate::catalog::{DiscoveredModel, DiscoveredSourceKind};
+        let (r, _) = router();
+        let c = cfg();
+        let plan = r.plan(&c, "opus", None).unwrap();
+        assert_eq!(plan.source, RouteSource::Explicit);
+
+        // An unconfigured Claude model routes day 0 through the built-in rule.
+        let plan = r.plan_readonly(&c, "claude-fable-9", None).unwrap();
+        assert_eq!(plan.model, "claude-fable-9");
+        assert!(plan.source.is_wildcard());
+        assert_eq!(plan.chain(), vec!["acct:b", "acct:c", "acct:a"]);
+        let acct = c.account("a").unwrap();
+        assert_eq!(
+            r.harness_model_for(&c, "claude-fable-9", acct).as_deref(),
+            Some("claude-fable-9")
+        );
+        assert!(r.harness_model_for(&c, "opus", acct).is_none());
+        // No Codex account: `gpt-*` stays unknown.
+        assert!(matches!(
+            r.plan(&c, "gpt-7", None),
+            Err(RouteError::UnknownModel(_))
+        ));
+
+        // The negative cache fails a wildcard fast.
+        r.catalog().record_negative("claude-fable-9", r.now(), 60);
+        assert!(matches!(
+            r.plan(&c, "claude-fable-9", None),
+            Err(RouteError::UnknownModel(_))
+        ));
+
+        // Discovery evicts it and wins over the wildcard.
+        r.catalog().upsert_models([DiscoveredModel {
+            source_kind: DiscoveredSourceKind::Subscription,
+            source_id: "a".into(),
+            model_id: "claude-fable-9".into(),
+            display_name: None,
+            image_generation: false,
+            first_seen_at: r.now(),
+            last_seen_at: r.now(),
+        }]);
+        let plan = r.plan(&c, "claude-fable-9", None).unwrap();
+        assert!(matches!(plan.source, RouteSource::Discovered { .. }));
+        let names: Vec<_> = r
+            .effective_models(&c)
+            .into_iter()
+            .map(|m| m.route.model)
+            .collect();
+        assert_eq!(names, vec!["claude-opus-5-5", "claude-fable-9"]);
+        assert!(r.resolve_listed_route(&c, "claude-other").is_none());
     }
 }

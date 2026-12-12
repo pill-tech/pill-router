@@ -772,7 +772,9 @@ pub async fn handle_images(
         }
     }
     let cfg: std::sync::Arc<RouterConfig> = state.config.current();
-    match cfg.route(&model) {
+    // Resolved like the chat routes (explicit, discovered, then wildcard),
+    // only after the caller's allowlist has admitted the requested name.
+    match state.router.resolve_route(&cfg, &model).map(|r| r.route) {
         None => return err(StatusCode::NOT_FOUND, &format!("unknown model `{model}`")),
         Some(r) if !r.image_generation => {
             return err(
