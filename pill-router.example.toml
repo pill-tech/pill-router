@@ -93,6 +93,11 @@ auto_consume_enabled = true
 # per_provider = { codex = "suggest_only" }
 # per_grant = { "some-grant-id" = "hold" }
 
+# Quota and model-list pollers. Codex lists only the models a Codex CLI of
+# this version may use: raise it when new Codex models do not show up.
+# [pollers]
+# codex_client_version = "0.176.0"
+
 # Dynamic model catalog (on by default). Explicit [[models]] always win;
 # models providers list come next (kept in the database, never written to
 # this file); unconfigured gpt-*, o1*/o3*/o4*, codex-*, claude-*, gemini-*

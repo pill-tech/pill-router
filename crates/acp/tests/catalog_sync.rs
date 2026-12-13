@@ -61,8 +61,15 @@ async fn subscription_mock(seen: Arc<Seen>) -> String {
                     s.headers
                         .lock()
                         .push(("codex-auth".into(), h(&hm, "authorization")));
+                    let version = q.get("client_version").cloned().unwrap_or_default();
+                    s.headers
+                        .lock()
+                        .push(("codex-client-version".into(), version.clone()));
+                    for k in ["user-agent", "openai-beta", "originator", "accept"] {
+                        s.headers.lock().push((format!("codex-{k}"), h(&hm, k)));
+                    }
                     if h(&hm, "authorization") != format!("Bearer {CODEX_TOKEN}")
-                        || q.get("client_version").map(String::as_str) != Some("0.1.0")
+                        || version.is_empty()
                     {
                         return (StatusCode::UNAUTHORIZED, Json(json!({})));
                     }
@@ -88,6 +95,9 @@ async fn subscription_mock(seen: Arc<Seen>) -> String {
                 s.headers
                     .lock()
                     .push(("anthropic-version".into(), h(&hm, "anthropic-version")));
+                s.headers
+                    .lock()
+                    .push(("claude-accept".into(), h(&hm, "accept")));
                 if h(&hm, "authorization") != format!("Bearer {CLAUDE_TOKEN}") {
                     return (StatusCode::UNAUTHORIZED, Json(json!({})));
                 }
@@ -397,7 +407,19 @@ async fn refresh_lists_every_source_and_never_wipes_on_failure() {
     assert!(headers.contains(&("codex-account".into(), "acct-ref-sentinel".into())));
     assert!(headers.contains(&("anthropic-beta".into(), "oauth-2025-04-20".into())));
     assert!(headers.contains(&("anthropic-version".into(), "2023-06-01".into())));
+    assert!(headers.contains(&("claude-accept".into(), "application/json".into())));
     assert!(headers.contains(&("x-custom".into(), "on".into())));
+    // The Codex list is asked as the current Codex CLI, so it shows every
+    // model that CLI would.
+    for (k, v) in [
+        ("codex-client-version", "0.176.0"),
+        ("codex-user-agent", "codex_cli_rs/0.176.0"),
+        ("codex-openai-beta", "codex-1"),
+        ("codex-originator", "codex_cli_rs"),
+        ("codex-accept", "application/json"),
+    ] {
+        assert!(headers.contains(&(k.into(), v.into())), "{k}: {headers:?}");
+    }
 
     // What routes now.
     let cfg = e.cfg.current();
@@ -435,6 +457,48 @@ async fn refresh_lists_every_source_and_never_wipes_on_failure() {
             .is_none()
     );
     assert_eq!(e.sync.last_refresh_at(), summary.last_refresh_at);
+}
+
+#[tokio::test]
+async fn codex_client_version_override_reaches_the_query_and_user_agent() {
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let e = env(&sub, &api);
+    e.cfg
+        .update(|c| {
+            c.pollers.codex_client_version = Some(" 0.180.1-beta.2 ".into());
+            Ok(())
+        })
+        .unwrap();
+    // A version that is not query- and header-safe never reaches the config.
+    assert!(
+        e.cfg
+            .update(|c| {
+                c.pollers.codex_client_version = Some("1&x=y".into());
+                Ok(())
+            })
+            .is_err()
+    );
+    let codex = RefreshScope {
+        source_kind: Some(Kind::Subscription),
+        source_id: Some("cx-1".into()),
+    };
+    e.sync.refresh(&codex).await.unwrap();
+    let headers = seen.headers.lock().clone();
+    for (k, v) in [
+        ("codex-client-version", "0.180.1-beta.2"),
+        ("codex-user-agent", "codex_cli_rs/0.180.1-beta.2"),
+        ("codex-account", "acct-ref-sentinel"),
+    ] {
+        assert!(headers.contains(&(k.into(), v.into())), "{k}: {headers:?}");
+    }
+    assert!(
+        !headers
+            .iter()
+            .any(|(k, v)| k == "codex-client-version" && v == "0.176.0"),
+        "{headers:?}"
+    );
 }
 
 #[tokio::test]

@@ -5,8 +5,10 @@
 //! [`SYNC_CONCURRENCY`] at a time:
 //!
 //! - **Codex** accounts: `GET {pollers.openai_base_url}/backend-api/codex/models`
-//!   with the account's OAuth token (efforts from `supported_reasoning_levels`
-//!   and `default_reasoning_level`; entries with `visibility: "hide"` skipped).
+//!   with the account's OAuth token, asked as the Codex CLI of
+//!   [`codex_client_version`] (the list hides models newer than the client;
+//!   efforts from `supported_reasoning_levels` and `default_reasoning_level`;
+//!   entries with `visibility: "hide"` skipped).
 //! - **Claude Code** accounts: `GET {pollers.anthropic_base_url}/v1/models`
 //!   with the account's OAuth token.
 //! - **API providers** with `discovery.enabled = true` only: the provider's
@@ -40,7 +42,7 @@ use pill_router_core::catalog::{
     DiscoveredEntry, DiscoveredSourceKind, normalize_effort_pair, stale_cutoff,
 };
 use pill_router_core::config::{
-    ANTHROPIC_API_VERSION, AccountConfig, ApiProviderConfig, api_auth_headers,
+    ANTHROPIC_API_VERSION, AccountConfig, ApiProviderConfig, PollerConfig, api_auth_headers,
 };
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{
@@ -63,8 +65,9 @@ pub const SYNC_CONCURRENCY: usize = 4;
 pub const SYNC_SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Largest model-list body read.
 pub const MAX_LIST_BODY_BYTES: usize = 8 * 1024 * 1024;
-/// `client_version` sent to the Codex model list.
-pub const CODEX_CLIENT_VERSION: &str = "0.1.0";
+/// Codex CLI version reported to the Codex model list by default. The list
+/// only returns models whose minimum client version is at most this one.
+pub const CODEX_CLIENT_VERSION: &str = "0.176.0";
 /// Least wait between background passes, whatever the config says.
 pub const MIN_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Connect timeout of the discovery client.
@@ -410,15 +413,16 @@ impl CatalogSync {
         let rb = match a.provider {
             SubscriptionProvider::Codex => {
                 let base = cfg.pollers.openai_base_url.trim_end_matches('/');
+                let version = codex_client_version(&cfg.pollers);
                 let mut rb = self
                     .http
                     .get(format!("{base}/backend-api/codex/models"))
-                    .query(&[("client_version", CODEX_CLIENT_VERSION)])
+                    .query(&[("client_version", version.as_str())])
                     .bearer_auth(cred.access_token.expose())
-                    .header(
-                        "user-agent",
-                        concat!("pill-router/", env!("CARGO_PKG_VERSION")),
-                    );
+                    .header("user-agent", format!("codex_cli_rs/{version}"))
+                    .header("openai-beta", "codex-1")
+                    .header("originator", "codex_cli_rs")
+                    .header("accept", "application/json");
                 if let Some(acct) = &cred.account_ref {
                     rb = rb.header("chatgpt-account-id", acct);
                 }
@@ -433,6 +437,7 @@ impl CatalogSync {
                     .header("anthropic-version", ANTHROPIC_API_VERSION)
                     .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
                     .header("user-agent", anthropic_user_agent(&cfg.pollers))
+                    .header("accept", "application/json")
             }
             // ACP-only: never sent anywhere over HTTP.
             SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
@@ -545,6 +550,19 @@ async fn send_json(rb: reqwest::RequestBuilder) -> Result<Value, FetchError> {
 
 /// A transport failure in words, without the URL (which is configured and
 /// may be private) or anything else from the request.
+/// The Codex CLI version reported to the Codex model list:
+/// `pollers.codex_client_version` (trimmed) when set and not blank, else
+/// [`CODEX_CLIENT_VERSION`]. The config validates it as query- and
+/// header-safe.
+pub fn codex_client_version(cfg: &PollerConfig) -> String {
+    cfg.codex_client_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(CODEX_CLIENT_VERSION)
+        .to_string()
+}
+
 fn transport_message(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "request timed out".into()
@@ -891,6 +909,17 @@ mod tests {
                 .unwrap_or_default()
         );
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn codex_client_version_defaults_and_overrides() {
+        let mut cfg = PollerConfig::default();
+        assert_eq!(CODEX_CLIENT_VERSION, "0.176.0");
+        assert_eq!(codex_client_version(&cfg), CODEX_CLIENT_VERSION);
+        cfg.codex_client_version = Some("  ".into());
+        assert_eq!(codex_client_version(&cfg), CODEX_CLIENT_VERSION);
+        cfg.codex_client_version = Some(" 0.180.0 ".into());
+        assert_eq!(codex_client_version(&cfg), "0.180.0");
     }
 
     #[test]

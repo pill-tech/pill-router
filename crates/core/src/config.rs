@@ -468,7 +468,17 @@ pub struct PollerConfig {
     /// version (the usage endpoint then answers `ineligible_reason: "surface"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_user_agent: Option<String>,
+    /// Codex CLI version reported to the Codex model list (the
+    /// `client_version` query and the `codex_cli_rs/<version>` user agent).
+    /// The list hides models whose minimum client version is newer, so raise
+    /// it when new Codex models do not appear. Unset or blank uses the
+    /// built-in version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_client_version: Option<String>,
 }
+
+/// Longest `pollers.codex_client_version` accepted.
+pub const MAX_CODEX_CLIENT_VERSION_LEN: usize = 64;
 
 impl Default for PollerConfig {
     fn default() -> Self {
@@ -480,6 +490,7 @@ impl Default for PollerConfig {
             antigravity_status_command: None,
             antigravity_quota_summary: true,
             anthropic_user_agent: None,
+            codex_client_version: None,
             antigravity_quota_base_url: None,
             antigravity_user_agent: None,
         }
@@ -1036,6 +1047,24 @@ impl RouterConfig {
                 )));
             }
         }
+        // Sent in a query string and a header: a short version made only of
+        // characters that need no escaping in either.
+        if let Some(v) = self
+            .pollers
+            .codex_client_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let ok = v.len() <= MAX_CODEX_CLIENT_VERSION_LEN
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
+            if !ok {
+                return Err(CoreError::Config(format!(
+                    "pollers.codex_client_version must be 1-{MAX_CODEX_CLIENT_VERSION_LEN} characters of A-Z, a-z, 0-9, `.`, `_`, `+` or `-`"
+                )));
+            }
+        }
         if let Some(url) = &self.pollers.antigravity_quota_base_url {
             validate_quota_base_url(url.trim())?;
         }
@@ -1401,6 +1430,39 @@ mod tests {
                 .is_err()
         );
         assert!(store.current().pollers.anthropic_user_agent.is_none());
+    }
+
+    #[test]
+    fn validates_codex_client_version() {
+        let too_long = "9".repeat(MAX_CODEX_CLIENT_VERSION_LEN + 1);
+        let longest = "9".repeat(MAX_CODEX_CLIENT_VERSION_LEN);
+        for bad in [
+            "0.176.0\r\nx-evil: 1",
+            "0.176.0&limit=1",
+            "0.176 .0",
+            "0.176/0",
+            "v\u{e9}",
+            too_long.as_str(),
+        ] {
+            let mut cfg = sample();
+            cfg.pollers.codex_client_version = Some(bad.into());
+            assert!(cfg.validate().is_err(), "{bad:?} accepted");
+        }
+        for ok in [
+            "0.176.0",
+            " 0.177.0-alpha.1+build_7 ",
+            "   ",
+            "",
+            longest.as_str(),
+        ] {
+            let mut cfg = sample();
+            cfg.pollers.codex_client_version = Some(ok.into());
+            assert!(cfg.validate().is_ok(), "{ok:?} rejected");
+        }
+        let cfg = RouterConfig::parse("[pollers]\ncodex_client_version = \"0.180.0\"\n").unwrap();
+        assert_eq!(cfg.pollers.codex_client_version.as_deref(), Some("0.180.0"));
+        assert!(RouterConfig::parse("[pollers]\ncodex_client_version = \"0.1?x\"\n").is_err());
+        assert_eq!(PollerConfig::default().codex_client_version, None);
     }
 
     #[test]

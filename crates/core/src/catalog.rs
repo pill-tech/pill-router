@@ -231,10 +231,16 @@ pub fn clean_display_name(raw: Option<String>) -> Option<String> {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{200B}'..='\u{200F}'
+                    '\u{00AD}'
+                        | '\u{061C}'
+                        | '\u{180E}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
                         | '\u{202A}'..='\u{202E}'
                         | '\u{2060}'..='\u{2069}'
                         | '\u{FEFF}'
+                        | '\u{E0000}'..='\u{E007F}'
                 )
         })
         .collect();
@@ -1185,15 +1191,16 @@ fn discovered_route(
         // The provider a built-in wildcard gives this name to keeps it
         // first: another provider listing a foreign family's model (an
         // Antigravity list naming `claude-*`) must not take it from its
-        // owner. The discovering providers follow as fallbacks.
-        let owner = builtin_owner(cfg, model).filter(|p| !by_provider.contains_key(p));
+        // owner. The owner stays first whether or not it listed the name;
+        // the other discovering providers follow as fallbacks.
+        let owner = builtin_owner(cfg, model);
         let tiers = owner
             .into_iter()
             .chain(
                 SubscriptionProvider::ALL
                     .iter()
                     .copied()
-                    .filter(|p| by_provider.contains_key(p)),
+                    .filter(|p| Some(*p) != owner && by_provider.contains_key(p)),
             )
             .map(|p| subscription_tier(p, model))
             .collect();
@@ -2321,12 +2328,51 @@ mod tests {
     }
 
     #[test]
+    fn builtin_owner_is_first_even_when_it_lists_the_model_too() {
+        let mut c = cfg();
+        for a in c.accounts.iter_mut().filter(|a| a.id == "mu-off") {
+            a.enabled = true;
+        }
+        let cat = ModelCatalog::new();
+        // `ALL` order would put Codex before Antigravity and Antigravity
+        // before Muse; the built-in owner of the family leads instead.
+        cat.upsert_models([
+            row(Sub, "cx-1", "gemini-9-pro", t0()),
+            row(Sub, "ag-1", "gemini-9-pro", t0()),
+            row(Sub, "ag-1", "muse-9", t0()),
+            row(Sub, "mu-off", "muse-9", t0()),
+        ]);
+        assert_eq!(
+            tier_providers(&cat.resolve(&c, "gemini-9-pro", t0()).unwrap()),
+            vec![
+                SubscriptionProvider::Antigravity,
+                SubscriptionProvider::Codex
+            ]
+        );
+        assert_eq!(
+            tier_providers(&cat.resolve(&c, "muse-9", t0()).unwrap()),
+            vec![
+                SubscriptionProvider::Muse,
+                SubscriptionProvider::Antigravity
+            ]
+        );
+    }
+
+    #[test]
     fn display_names_are_trimmed_stripped_and_capped() {
         assert_eq!(clean_display_name(None), None);
         assert_eq!(clean_display_name(Some("  \t ".into())), None);
         assert_eq!(
             clean_display_name(Some(" GPT\u{0}-9\n Codex \u{202E}\u{200B}".into())).as_deref(),
             Some("GPT-9 Codex")
+        );
+        assert_eq!(
+            clean_display_name(Some(
+                "Gem\u{00AD}ini\u{061C} 9\u{180E}\u{2028}\u{2029} Pro\u{E0001}\u{E0041}\u{E007F}"
+                    .into()
+            ))
+            .as_deref(),
+            Some("Gemini 9 Pro")
         );
         let long = "é".repeat(MAX_DISPLAY_NAME_CHARS + 50);
         let capped = clean_display_name(Some(long)).unwrap();

@@ -8,6 +8,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
 use pill_router_core::config::{ApiProviderConfig, Pricing};
 use pill_router_core::quota::{
     DISABLED, SCOPED_FALLBACK_GENERAL_FULL_PCT, scoped_weekly_matches_model,
@@ -172,6 +173,10 @@ pub fn reference_pricing(cfg: &RouterConfig, model: &str) -> Pricing {
 fn model_unsupported_reason(code: &str) -> String {
     format!("plan does not include this model ({code})")
 }
+
+/// Lock reason when an upstream on a discovered route does not know the
+/// model at all (a definitive model-not-found).
+const DISCOVERED_MODEL_NOT_FOUND: &str = "upstream does not serve this model (model_not_found)";
 
 /// The reason to answer a plan refusal (a 400) when no target of the route
 /// can serve the model: every target was skipped as disabled or as
@@ -3198,28 +3203,49 @@ impl<'a> Engine<'a> {
                     } else {
                         None
                     };
-                    let Some(code) = refused else {
-                        self.note_model_not_found(status, &text, &self.plan.model);
-                        return Outcome::Client(self.invalid_request(status, &text, ot.dialect));
+                    let reason = match refused {
+                        Some(code) => model_unsupported_reason(code),
+                        // A discovered route may lead with a provider that
+                        // never listed the model (its family's built-in
+                        // owner), or with a listing that went stale: an
+                        // upstream that does not know the model is treated
+                        // like a plan refusal, so the providers that listed
+                        // it still get their turn.
+                        None if matches!(self.plan.source, RouteSource::Discovered { .. })
+                            && crate::canonical::is_definitive_model_not_found(
+                                status,
+                                &text,
+                                &self.plan.model,
+                                &self.plan.model,
+                            ) =>
+                        {
+                            DISCOVERED_MODEL_NOT_FOUND.to_string()
+                        }
+                        None => {
+                            self.note_model_not_found(status, &text, &self.plan.model);
+                            return Outcome::Client(
+                                self.invalid_request(status, &text, ot.dialect),
+                            );
+                        }
                     };
-                    let reason = model_unsupported_reason(code);
-                    // This account's plan does not include the model: lock
-                    // only the (account, model) pair and try the next
-                    // account. The account keeps serving its other models.
+                    let code = status.map(|s| s.as_u16());
+                    // This account cannot serve the model: lock only the
+                    // (account, model) pair and try the next account. The
+                    // account keeps serving its other models.
                     record_error(
                         self.state,
                         ErrorProvenance::Upstream,
                         &self.plan.model,
                         Some(&target.key),
-                        Some(400),
+                        code,
                         "model_unsupported",
                         &text,
                     );
                     tracing::warn!(
                         account = %acct.id,
                         model = %self.plan.model,
-                        status = 400,
-                        "account plan does not support model; locking (account, model) and failing over"
+                        status = code,
+                        "account cannot serve model; locking (account, model) and failing over"
                     );
                     // The lock carries the short reason, never the body.
                     self.state.router.observe_rejection(
@@ -3229,12 +3255,10 @@ impl<'a> Engine<'a> {
                         None,
                         &reason,
                     );
+                    // The upstream's own status is kept, for the client to
+                    // see if no other target serves the model either.
                     Outcome::ModelUnsupported {
-                        response: self.invalid_request(
-                            Some(StatusCode::BAD_REQUEST),
-                            &text,
-                            ot.dialect,
-                        ),
+                        response: self.invalid_request(status, &text, ot.dialect),
                         reason,
                     }
                 }
@@ -3599,15 +3623,38 @@ impl<'a> Engine<'a> {
     /// model name is client-chosen, so the failure may be about that name
     /// alone: only the (account, model) pair is locked, never the account,
     /// and no client string can take an account out of service for every
-    /// other model. Other routes lock the account as before.
+    /// other model. The same holds for a discovered route's built-in owner
+    /// tier when the owner never listed the model. Other routes lock the
+    /// account as before.
     fn harness_failure_target<'t>(&self, t: &Target<'t>) -> Target<'t> {
         let mut out = t.clone();
-        if self.plan.source.is_wildcard() {
-            if let Some(a) = t.account {
+        if let Some(a) = t.account {
+            if harness_failure_scoped_to_model(self.cfg, &self.plan.source, a.provider) {
                 out.key = account_model_key(&a.id, &self.plan.model);
             }
         }
         out
+    }
+}
+
+/// Whether a transient harness failure on an account of `provider` locks
+/// only the (account, model) pair: on a wildcard route, or on a subscription
+/// discovered route where no account of `provider` listed the model (the
+/// family's built-in owner, tried first on a guess).
+fn harness_failure_scoped_to_model(
+    cfg: &RouterConfig,
+    source: &RouteSource,
+    provider: SubscriptionProvider,
+) -> bool {
+    match source {
+        RouteSource::Wildcard { .. } => true,
+        RouteSource::Discovered {
+            source_kind: DiscoveredSourceKind::Subscription,
+            sources,
+        } => !sources
+            .iter()
+            .any(|id| cfg.account(id).is_some_and(|a| a.provider == provider)),
+        RouteSource::Discovered { .. } | RouteSource::Explicit => false,
     }
 }
 
@@ -4089,6 +4136,53 @@ mod tests {
         }
         assert_eq!(drained_failover(&drained_with(None)), None);
         assert_eq!(drained_failover(&Drained::TooLarge), None);
+    }
+
+    #[test]
+    fn harness_failures_lock_the_pair_on_wildcards_and_unlisted_owner_tiers() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "cc-1"
+            provider = "claude_code"
+            [[accounts]]
+            id = "ag-1"
+            provider = "antigravity"
+            [[accounts]]
+            id = "ag-off"
+            provider = "antigravity"
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        let scoped = |source: &RouteSource, p| harness_failure_scoped_to_model(&cfg, source, p);
+        let discovered = |kind, sources: &[&str]| RouteSource::Discovered {
+            source_kind: kind,
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+        };
+        // Antigravity listed a `claude-*` id; Claude Code leads on a guess.
+        let ag = discovered(DiscoveredSourceKind::Subscription, &["ag-1"]);
+        assert!(scoped(&ag, SubscriptionProvider::ClaudeCode));
+        assert!(!scoped(&ag, SubscriptionProvider::Antigravity));
+        // A disabled discovering account still marks its provider as listed.
+        let off = discovered(DiscoveredSourceKind::Subscription, &["ag-off"]);
+        assert!(!scoped(&off, SubscriptionProvider::Antigravity));
+        // Owner listed it too: the whole account, as before.
+        let both = discovered(DiscoveredSourceKind::Subscription, &["ag-1", "cc-1"]);
+        assert!(!scoped(&both, SubscriptionProvider::ClaudeCode));
+        assert!(!scoped(&both, SubscriptionProvider::Antigravity));
+        // Wildcards always scope; explicit and API-discovered routes never do.
+        let wild = RouteSource::Wildcard {
+            pattern: "claude-*".into(),
+            builtin: true,
+        };
+        assert!(scoped(&wild, SubscriptionProvider::ClaudeCode));
+        assert!(!scoped(
+            &RouteSource::Explicit,
+            SubscriptionProvider::ClaudeCode
+        ));
+        let api = discovered(DiscoveredSourceKind::ApiProvider, &["paid"]);
+        assert!(!scoped(&api, SubscriptionProvider::ClaudeCode));
     }
 
     #[test]
