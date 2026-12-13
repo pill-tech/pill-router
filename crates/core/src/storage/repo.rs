@@ -15,11 +15,15 @@ use std::collections::BTreeSet;
 use super::Database;
 use crate::catalog::{DiscoveredModel, DiscoveredOrigin, DiscoveredSourceKind};
 use crate::error::{CoreError, CoreResult};
+use crate::events::{
+    ACTIVITY_PRUNE_EVERY, ActivityEvent, ActivityEventKind, ActivityPage, ActivityQuery,
+    ActivitySeverity, MAX_ACTIVITY_EVENTS, NewActivityEvent,
+};
 use crate::grants::BankedGrant;
 use crate::provider::SubscriptionProvider;
 use crate::quota::{BucketKey, QuotaBucket};
-use crate::routing::{AffinityChange, AffinityTable, ModelRoute};
-use crate::secret::SecretString;
+use crate::routing::{AffinityChange, AffinityTable, ModelRoute, RoutingPriority};
+use crate::secret::{SecretString, redact_json, scrub_str};
 use crate::usage::{ErrorEvent, ErrorProvenance, UsageRecord, UsageRollup};
 use crate::vault::{SecretKind, Vault};
 
@@ -79,6 +83,17 @@ fn upsert_discovered_rows(
         )?;
     }
     Ok(())
+}
+
+/// Delete all but the newest `keep` activity events (by id).
+fn prune_activity(c: &rusqlite::Connection, keep: usize) -> rusqlite::Result<usize> {
+    if keep == 0 {
+        return c.execute("DELETE FROM activity_events", []);
+    }
+    c.execute(
+        "DELETE FROM activity_events WHERE id < (SELECT id FROM activity_events ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+        params![(keep - 1) as i64],
+    )
 }
 
 /// SHA-256 hex of a high-entropy token.
@@ -344,23 +359,74 @@ impl Database {
         Ok(())
     }
 
+    /// Make sure `id` has a stored row, refreshing its provider and label but
+    /// never its status (a new row starts `pending`).
+    pub fn ensure_account(
+        &self,
+        id: &str,
+        provider: SubscriptionProvider,
+        label: &str,
+    ) -> CoreResult<()> {
+        let now = ts(Utc::now());
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO accounts(id, provider, label, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'pending', ?4, ?4)
+                 ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, label=excluded.label,
+                   updated_at=excluded.updated_at",
+                params![id, provider.as_str(), label, now],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Set an account's status and last error. Returns the status it had
+    /// before, read under the same connection lock as the write, so two
+    /// writers racing on one account never both see the old status.
     pub fn set_account_status(
         &self,
         id: &str,
         status: &str,
         last_error: Option<&str>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<String> {
+        self.swap_account_status(id, status, Some(last_error))
+    }
+
+    /// [`Database::set_account_status`], leaving the last error as it is.
+    pub fn set_account_status_keeping_error(&self, id: &str, status: &str) -> CoreResult<String> {
+        self.swap_account_status(id, status, None)
+    }
+
+    fn swap_account_status(
+        &self,
+        id: &str,
+        status: &str,
+        last_error: Option<Option<&str>>,
+    ) -> CoreResult<String> {
         let now = ts(Utc::now());
-        let n = self.with(|c| {
-            c.execute(
-                "UPDATE accounts SET status=?2, last_error=?3, last_checked_at=?4, updated_at=?4 WHERE id=?1",
-                params![id, status, last_error, now],
-            )
+        let prior = self.with(|c| {
+            let prior: Option<String> = c
+                .query_row(
+                    "SELECT status FROM accounts WHERE id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if prior.is_some() {
+                match last_error {
+                    Some(err) => c.execute(
+                        "UPDATE accounts SET status=?2, last_error=?3, last_checked_at=?4, updated_at=?4 WHERE id=?1",
+                        params![id, status, err, now],
+                    )?,
+                    None => c.execute(
+                        "UPDATE accounts SET status=?2, last_checked_at=?3, updated_at=?3 WHERE id=?1",
+                        params![id, status, now],
+                    )?,
+                };
+            }
+            Ok(prior)
         })?;
-        if n == 0 {
-            return Err(CoreError::NotFound(format!("account `{id}`")));
-        }
-        Ok(())
+        prior.ok_or_else(|| CoreError::NotFound(format!("account `{id}`")))
     }
 
     /// Rename an account's stored row, leaving its status, last error,
@@ -472,12 +538,17 @@ impl Database {
             .collect()
     }
 
-    /// Remove an account and wipe its vault entry, buckets and grants.
+    /// Remove an account and wipe its vault entry, buckets, grants and
+    /// routing priority.
     pub fn delete_account(&self, id: &str) -> CoreResult<bool> {
         self.tx(|t| {
             t.execute("DELETE FROM quota_buckets WHERE account_id=?1", params![id])?;
             t.execute("DELETE FROM banked_grants WHERE account_id=?1", params![id])?;
             t.execute("DELETE FROM account_meta WHERE account_id=?1", params![id])?;
+            t.execute(
+                "DELETE FROM account_routing_priorities WHERE account_id=?1",
+                params![id],
+            )?;
             t.execute(
                 "UPDATE accounts SET credential_ct=NULL WHERE id=?1",
                 params![id],
@@ -1671,6 +1742,207 @@ impl Database {
         })
     }
 
+    // ------------------------------------------------------------ routing priorities
+
+    /// Store an account's routing priority; `Normal` deletes its row.
+    pub fn set_account_routing_priority(
+        &self,
+        account_id: &str,
+        priority: RoutingPriority,
+    ) -> CoreResult<()> {
+        self.with(|c| {
+            if priority == RoutingPriority::Normal {
+                c.execute(
+                    "DELETE FROM account_routing_priorities WHERE account_id=?1",
+                    params![account_id],
+                )
+            } else {
+                c.execute(
+                    "INSERT INTO account_routing_priorities(account_id, priority, updated_at) VALUES (?1,?2,?3)
+                     ON CONFLICT(account_id) DO UPDATE SET priority=excluded.priority, updated_at=excluded.updated_at",
+                    params![account_id, priority.as_str(), ts_sortable(Utc::now())],
+                )
+            }
+        })?;
+        Ok(())
+    }
+
+    pub fn delete_account_routing_priority(&self, account_id: &str) -> CoreResult<bool> {
+        Ok(self.with(|c| {
+            c.execute(
+                "DELETE FROM account_routing_priorities WHERE account_id=?1",
+                params![account_id],
+            )
+        })? > 0)
+    }
+
+    /// Every stored (non-`Normal`) routing priority. Rows with a value this
+    /// build does not know are skipped.
+    pub fn list_account_routing_priorities(&self) -> CoreResult<Vec<(String, RoutingPriority)>> {
+        let rows: Vec<(String, String)> = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT account_id, priority FROM account_routing_priorities ORDER BY account_id",
+            )?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect()
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, p)| match RoutingPriority::parse(&p) {
+                Some(p) => Some((id, p)),
+                None => {
+                    tracing::warn!(account = %id, priority = %p, "unknown routing priority ignored");
+                    None
+                }
+            })
+            .collect())
+    }
+
+    // ------------------------------------------------------------ activity events
+
+    /// Insert one activity event, scrubbing credential-shaped text out of
+    /// every text column first, and keep only the newest
+    /// [`MAX_ACTIVITY_EVENTS`] rows (checked every [`ACTIVITY_PRUNE_EVERY`]
+    /// inserts). Returns the new row's id.
+    pub fn insert_activity_event(&self, ev: &NewActivityEvent) -> CoreResult<i64> {
+        let scrub = |s: &Option<String>| s.as_deref().map(scrub_str);
+        let detail = ev.detail.as_ref().map(|d| {
+            let mut d = d.clone();
+            redact_json(&mut d);
+            d.to_string()
+        });
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO activity_events(ts, kind, severity, provider, account_id, model, target, summary, detail_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    ts_sortable(ev.ts),
+                    ev.kind.as_str(),
+                    ev.severity.as_str(),
+                    scrub(&ev.provider),
+                    scrub(&ev.account_id),
+                    scrub(&ev.model),
+                    scrub(&ev.target),
+                    scrub_str(&ev.summary),
+                    detail,
+                ],
+            )?;
+            let id = c.last_insert_rowid();
+            if id % ACTIVITY_PRUNE_EVERY == 0 {
+                prune_activity(c, MAX_ACTIVITY_EVENTS)?;
+            }
+            Ok(id)
+        })
+    }
+
+    /// Delete all but the newest `keep` activity events. Returns how many went.
+    pub fn prune_activity_events(&self, keep: usize) -> CoreResult<usize> {
+        self.with(|c| prune_activity(c, keep))
+    }
+
+    pub fn count_activity_events(&self) -> CoreResult<usize> {
+        self.with(|c| {
+            c.query_row("SELECT COUNT(*) FROM activity_events", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        })
+        .map(|n| n.max(0) as usize)
+    }
+
+    /// One page of events, newest first.
+    pub fn query_activity_events(&self, q: &ActivityQuery) -> CoreResult<ActivityPage> {
+        use rusqlite::types::Value as Sql;
+        let limit = q.limit.clamp(1, 1000);
+        let mut sql = String::from(
+            "SELECT id, ts, kind, severity, provider, account_id, model, target, summary, detail_json
+             FROM activity_events WHERE 1=1",
+        );
+        let mut args: Vec<Sql> = Vec::new();
+        if let Some(k) = q.kind {
+            sql.push_str(" AND kind = ?");
+            args.push(Sql::Text(k.as_str().to_string()));
+        }
+        if let Some(a) = &q.account_id {
+            sql.push_str(" AND account_id = ?");
+            args.push(Sql::Text(a.clone()));
+        }
+        if let Some(p) = &q.provider {
+            sql.push_str(" AND provider = ?");
+            args.push(Sql::Text(p.clone()));
+        }
+        if let Some(t) = q.since {
+            sql.push_str(" AND ts >= ?");
+            args.push(Sql::Text(ts_sortable(t)));
+        }
+        if let Some(b) = q.before_id {
+            sql.push_str(" AND id < ?");
+            args.push(Sql::Integer(b));
+        }
+        sql.push_str(&format!(" ORDER BY id DESC LIMIT {}", limit + 1));
+        type Row = (
+            i64,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+        );
+        let rows: Vec<Row> = self.with(|c| {
+            let mut st = c.prepare(&sql)?;
+            let it = st.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            })?;
+            it.collect()
+        })?;
+        let has_more = rows.len() > limit;
+        let rows: Vec<Row> = rows.into_iter().take(limit).collect();
+        // The cursor is the last row read, parsed or not: rows this build
+        // cannot read (an unknown kind after a downgrade) are skipped once,
+        // never re-read or turned into a dead end.
+        let last_row_id = rows.last().map(|r| r.0);
+        let events: Vec<ActivityEvent> = rows
+            .into_iter()
+            .filter_map(
+                |(id, ts, kind, severity, provider, account_id, model, target, summary, detail)| {
+                    Some(ActivityEvent {
+                        id,
+                        ts: parse_ts(&ts)?,
+                        kind: ActivityEventKind::parse(&kind)?,
+                        severity: ActivitySeverity::parse(&severity)
+                            .unwrap_or(ActivitySeverity::Info),
+                        provider,
+                        account_id,
+                        model,
+                        target,
+                        summary,
+                        detail: detail.and_then(|d| serde_json::from_str(&d).ok()),
+                    })
+                },
+            )
+            .collect();
+        let next_before_id = if has_more { last_row_id } else { None };
+        Ok(ActivityPage {
+            events,
+            has_more,
+            next_before_id,
+        })
+    }
+
     // ------------------------------------------------------------ error events
 
     pub fn record_error(&self, e: &ErrorEvent) -> CoreResult<()> {
@@ -2321,5 +2593,265 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].session_hash, session_hash("keep"));
         assert_eq!(rows[0].target, "acct:b");
+    }
+
+    #[test]
+    fn routing_priorities_persist_sparse_and_go_with_the_account() {
+        let (db, _) = setup();
+        db.upsert_account("a", SubscriptionProvider::ClaudeCode, "A", "active")
+            .unwrap();
+        db.set_account_routing_priority("a", RoutingPriority::Rest)
+            .unwrap();
+        db.set_account_routing_priority("b", RoutingPriority::UseFirst)
+            .unwrap();
+        db.set_account_routing_priority("c", RoutingPriority::SaveForLast)
+            .unwrap();
+        // Normal is the absence of a row.
+        db.set_account_routing_priority("c", RoutingPriority::Normal)
+            .unwrap();
+        assert_eq!(
+            db.list_account_routing_priorities().unwrap(),
+            vec![
+                ("a".to_string(), RoutingPriority::Rest),
+                ("b".to_string(), RoutingPriority::UseFirst)
+            ]
+        );
+        db.set_account_routing_priority("b", RoutingPriority::SaveForLast)
+            .unwrap();
+        assert!(db.delete_account("a").unwrap());
+        assert_eq!(
+            db.list_account_routing_priorities().unwrap(),
+            vec![("b".to_string(), RoutingPriority::SaveForLast)]
+        );
+        assert!(db.delete_account_routing_priority("b").unwrap());
+        assert!(!db.delete_account_routing_priority("b").unwrap());
+        // A value this build does not know is skipped, not fatal.
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO account_routing_priorities(account_id, priority, updated_at) VALUES ('z','turbo','x')",
+                [],
+            )
+        })
+        .unwrap();
+        assert!(db.list_account_routing_priorities().unwrap().is_empty());
+    }
+
+    fn ev(kind: ActivityEventKind, summary: &str) -> NewActivityEvent {
+        NewActivityEvent::new(kind, ActivitySeverity::Info, summary)
+    }
+
+    #[test]
+    fn activity_events_are_scrubbed_before_they_are_written() {
+        let (db, _) = setup();
+        let secret = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLXZhbHVl";
+        let id = db
+            .insert_activity_event(
+                &ev(
+                    ActivityEventKind::QuotaLock,
+                    &format!("limit hit with {secret}"),
+                )
+                .account("a")
+                .model("model Bearer abcdefghijklmnop123")
+                .target("api:x refresh_token=rt-1234567890abcdef")
+                .detail(serde_json::json!({
+                    "access_token": "plain-access",
+                    "grant_id": "g-1",
+                    "note": jwt,
+                })),
+            )
+            .unwrap();
+        assert!(id > 0);
+        let raw: String = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT summary || '|' || model || '|' || target || '|' || detail_json FROM activity_events",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        for bad in [
+            secret,
+            jwt,
+            "abcdefghijklmnop123",
+            "rt-1234567890abcdef",
+            "plain-access",
+        ] {
+            assert!(!raw.contains(bad), "{bad} stored: {raw}");
+        }
+        assert!(raw.contains("g-1"), "{raw}");
+        let page = db.query_activity_events(&ActivityQuery::default()).unwrap();
+        assert_eq!(page.events.len(), 1);
+        let e = &page.events[0];
+        assert_eq!(e.kind, ActivityEventKind::QuotaLock);
+        assert_eq!(e.account_id.as_deref(), Some("a"));
+        assert_eq!(e.detail.as_ref().unwrap()["grant_id"], "g-1");
+        assert_eq!(e.detail.as_ref().unwrap()["access_token"], crate::REDACTED);
+    }
+
+    #[test]
+    fn activity_events_keep_only_the_newest_rows() {
+        let (db, _) = setup();
+        let n = MAX_ACTIVITY_EVENTS + 150;
+        db.tx(|t| {
+            for i in 0..n {
+                t.execute(
+                    "INSERT INTO activity_events(ts, kind, severity, summary) VALUES (?1,'account_control','info',?2)",
+                    params![ts_sortable(Utc::now()), format!("e{i}")],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.count_activity_events().unwrap(), n);
+        // The next insert lands on id 5151; the one after the next multiple
+        // of 100 (5200) prunes back to the cap.
+        for i in 0..49 {
+            db.insert_activity_event(&ev(ActivityEventKind::AccountControl, &format!("x{i}")))
+                .unwrap();
+        }
+        assert_eq!(db.count_activity_events().unwrap(), n + 49);
+        let id = db
+            .insert_activity_event(&ev(ActivityEventKind::AccountControl, "the 5200th"))
+            .unwrap();
+        assert_eq!(id % ACTIVITY_PRUNE_EVERY, 0);
+        assert_eq!(db.count_activity_events().unwrap(), MAX_ACTIVITY_EVENTS);
+        let newest = db
+            .query_activity_events(&ActivityQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(newest.events[0].summary, "the 5200th");
+        assert_eq!(
+            db.prune_activity_events(10).unwrap(),
+            MAX_ACTIVITY_EVENTS - 10
+        );
+        assert_eq!(db.count_activity_events().unwrap(), 10);
+    }
+
+    #[test]
+    fn activity_events_filter_and_page_newest_first() {
+        let (db, _) = setup();
+        let t0 = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for i in 0..7i64 {
+            let kind = if i % 2 == 0 {
+                ActivityEventKind::AccountSwitch
+            } else {
+                ActivityEventKind::SigninAlert
+            };
+            let account = if i < 4 { "a" } else { "b" };
+            db.insert_activity_event(
+                &ev(kind, &format!("e{i}"))
+                    .account(account)
+                    .provider("claude_code")
+                    .at(t0 + chrono::Duration::minutes(i)),
+            )
+            .unwrap();
+        }
+        let q = |q: ActivityQuery| db.query_activity_events(&q).unwrap();
+        let p1 = q(ActivityQuery {
+            limit: 3,
+            ..Default::default()
+        });
+        let names = |p: &ActivityPage| {
+            p.events
+                .iter()
+                .map(|e| e.summary.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&p1), vec!["e6", "e5", "e4"]);
+        assert!(p1.has_more);
+        let p2 = q(ActivityQuery {
+            limit: 3,
+            before_id: p1.next_before_id,
+            ..Default::default()
+        });
+        assert_eq!(names(&p2), vec!["e3", "e2", "e1"]);
+        let p3 = q(ActivityQuery {
+            limit: 3,
+            before_id: p2.next_before_id,
+            ..Default::default()
+        });
+        assert_eq!(names(&p3), vec!["e0"]);
+        assert!(!p3.has_more);
+        assert_eq!(p3.next_before_id, None);
+        let switches = q(ActivityQuery {
+            kind: Some(ActivityEventKind::AccountSwitch),
+            ..Default::default()
+        });
+        assert_eq!(names(&switches), vec!["e6", "e4", "e2", "e0"]);
+        let b = q(ActivityQuery {
+            account_id: Some("b".into()),
+            ..Default::default()
+        });
+        assert_eq!(names(&b), vec!["e6", "e5", "e4"]);
+        let since = q(ActivityQuery {
+            since: Some(t0 + chrono::Duration::minutes(5)),
+            ..Default::default()
+        });
+        assert_eq!(names(&since), vec!["e6", "e5"]);
+        let none = q(ActivityQuery {
+            provider: Some("codex".into()),
+            ..Default::default()
+        });
+        assert!(none.events.is_empty());
+        assert!(!none.has_more);
+    }
+
+    #[test]
+    fn activity_paging_steps_over_rows_it_cannot_read() {
+        let db = Database::open_in_memory().unwrap();
+        // ids 1..=6; `later_kind` stands for a kind a newer build wrote.
+        for (i, kind) in [
+            "account_switch",
+            "later_kind",
+            "later_kind",
+            "later_kind",
+            "account_switch",
+            "later_kind",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO activity_events(ts, kind, severity, summary) VALUES ('2026-12-01T00:00:00.000000Z', ?1, 'info', ?2)",
+                    params![kind, format!("e{}", i + 1)],
+                )
+            })
+            .unwrap();
+        }
+        let q = |before_id| {
+            db.query_activity_events(&ActivityQuery {
+                limit: 2,
+                before_id,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let names = |p: &ActivityPage| {
+            p.events
+                .iter()
+                .map(|e| e.summary.clone())
+                .collect::<Vec<_>>()
+        };
+        // Rows 6, 5: the tail row parses, the cursor is the last row read.
+        let p1 = q(None);
+        assert_eq!(names(&p1), vec!["e5"]);
+        assert_eq!(p1.next_before_id, Some(5));
+        // Rows 4, 3: nothing readable, yet the page still leads on.
+        let p2 = q(p1.next_before_id);
+        assert!(p2.events.is_empty());
+        assert!(p2.has_more);
+        assert_eq!(p2.next_before_id, Some(3));
+        // Rows 2, 1: the last page.
+        let p3 = q(p2.next_before_id);
+        assert_eq!(names(&p3), vec!["e1"]);
+        assert!(!p3.has_more);
+        assert_eq!(p3.next_before_id, None);
     }
 }

@@ -1237,13 +1237,38 @@ impl SigninManager {
             }
         }
         if probe_error.is_some() || !self.pollers.contains_key(&provider) {
-            self.db
-                .set_account_status(account_id, &status, probe_error.as_deref())?;
+            pill_router_core::events::set_account_status_noting_signin(
+                &self.db,
+                account_id,
+                &status,
+                probe_error.as_deref(),
+                self.pool.now(),
+            )?;
         }
         // The account was created (or kept) before the probe read the plan:
         // record it now so the account list shows it straight away.
         if let Some(p) = plan_tier_change(&account, plan.as_deref()) {
             persist_plan_tiers(&self.config, vec![(account_id.to_string(), p)]);
+        }
+        if status == "active" {
+            let live = with_current_label(&self.config, &account);
+            let label = if live.label.trim().is_empty() {
+                account_id
+            } else {
+                live.label.trim()
+            };
+            pill_router_core::events::record(
+                &self.db,
+                pill_router_core::events::NewActivityEvent::new(
+                    pill_router_core::events::ActivityEventKind::SigninAlert,
+                    pill_router_core::events::ActivitySeverity::Info,
+                    pill_router_core::events::summary_signed_in(label),
+                )
+                .at(self.pool.now())
+                .provider(provider.as_str())
+                .account(account_id)
+                .detail(serde_json::json!({ "status": "active", "plan_tier": plan })),
+            );
         }
         Ok(SigninResult {
             account_id: account_id.to_string(),

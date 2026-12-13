@@ -337,9 +337,15 @@ impl OAuthRefresher {
     }
 
     fn mark_needs_signin(&self, account_id: &str, why: &str) {
-        let _ = self
-            .db
-            .set_account_status(account_id, "needs_signin", Some(why));
+        // A change into needing sign-in is logged here, where it happens
+        // (a later poll sees the status already set and stays quiet).
+        let _ = pill_router_core::events::set_account_status_noting_signin(
+            &self.db,
+            account_id,
+            "needs_signin",
+            Some(why),
+            chrono::Utc::now(),
+        );
     }
 
     async fn exchange(

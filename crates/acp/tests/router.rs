@@ -4,8 +4,9 @@ use common::{Client, chunk_texts, env};
 use pill_router_acp::ConnCtx;
 use pill_router_acp::protocol::codes;
 use pill_router_acp::{Message, PromptEvent, RequestId};
+use pill_router_core::events::{ActivityEventKind, ActivitySeverity};
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
-use pill_router_core::routing::LockKind;
+use pill_router_core::routing::{LockKind, RoutingPriority};
 use pill_router_core::{CallerIdentity, CallerPolicy, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -107,6 +108,42 @@ async fn fails_over_on_quota_error_before_first_output() {
     // New sessions skip the locked account up front.
     let (_, meta) = c.new_session().await;
     assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+
+    // Both the pause and the move are logged once, in plain words.
+    let locks = activity(&e, ActivityEventKind::QuotaLock);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].account_id.as_deref(), Some("a1"));
+    assert_eq!(locks[0].severity, ActivitySeverity::Warn);
+    assert!(
+        locks[0]
+            .summary
+            .ends_with("paused until Jan 1 2030 00:00 UTC"),
+        "{}",
+        locks[0].summary
+    );
+    assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "limit");
+    let switches = activity(&e, ActivityEventKind::AccountSwitch);
+    assert_eq!(switches.len(), 1, "{switches:?}");
+    assert_eq!(switches[0].account_id.as_deref(), Some("a2"));
+    assert_eq!(
+        switches[0].summary,
+        format!(
+            "Switched {} from a1 to a2",
+            switches[0].model.as_deref().unwrap()
+        )
+    );
+}
+
+fn activity(
+    e: &common::Env,
+    kind: ActivityEventKind,
+) -> Vec<pill_router_core::events::ActivityEvent> {
+    e.db.query_activity_events(&pill_router_core::events::ActivityQuery {
+        kind: Some(kind),
+        ..Default::default()
+    })
+    .unwrap()
+    .events
 }
 
 #[tokio::test]
@@ -154,6 +191,163 @@ async fn quota_error_for_a_scoped_model_pauses_only_that_family() {
     assert!(
         errs.iter()
             .any(|x| x.kind == "quota_exhausted" && x.target.as_deref() == Some("acct:a1"))
+    );
+}
+
+#[tokio::test]
+async fn sessions_hitting_one_limit_log_one_pause() {
+    let e = env("strict_priority");
+    let mut c = Client::new(e.router.clone());
+    let (s1, m1) = c.new_session().await;
+    let (s2, m2) = c.new_session().await;
+    assert_eq!(m1["_meta"]["pillRouter"]["accountId"], "a1");
+    assert_eq!(m2["_meta"]["pillRouter"]["accountId"], "a1");
+
+    // Both sessions run into a1's limit; each fails over, one pause is logged.
+    e.set_mode("a1", "quota");
+    let prompt = |id: i64, sid: &str, text: &str| {
+        Message::request(
+            RequestId::Num(id),
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]}),
+        )
+    };
+    let (r1, r2) = tokio::join!(
+        e.router.handle(prompt(900, &s1, "one"), Some(&c.tx)),
+        e.router.handle(prompt(901, &s2, "two"), Some(&c.tx)),
+    );
+    for r in [r1, r2] {
+        assert!(
+            matches!(r, Some(Message::Response { result: Ok(_), .. })),
+            "{r:?}"
+        );
+    }
+    assert_eq!(e.router.sessions().len(), 2);
+    assert!(
+        e.router
+            .sessions()
+            .iter()
+            .all(|s| s.account_id.as_deref() == Some("a2"))
+    );
+    let locks = activity(&e, ActivityEventKind::QuotaLock);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "limit");
+}
+
+/// Prompts sessions `s1` and `s2` at once and expects both turns to succeed.
+async fn prompt_both_at_once(e: &common::Env, c: &Client, s1: &str, s2: &str) {
+    let prompt = |id: i64, sid: &str, text: &str| {
+        Message::request(
+            RequestId::Num(id),
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]}),
+        )
+    };
+    let (r1, r2) = tokio::join!(
+        e.router.handle(prompt(900, s1, "one"), Some(&c.tx)),
+        e.router.handle(prompt(901, s2, "two"), Some(&c.tx)),
+    );
+    for r in [r1, r2] {
+        assert!(
+            matches!(r, Some(Message::Response { result: Ok(_), .. })),
+            "{r:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sessions_hitting_one_limit_with_no_readable_reset_log_one_pause() {
+    // With no reset time the lock runs an hour from each hit, so the second
+    // hit's end is moments later than the first: still the same pause.
+    let e = env("strict_priority");
+    let mut c = Client::new(e.router.clone());
+    let (s1, _) = c.new_session().await;
+    let (s2, _) = c.new_session().await;
+    e.set_mode("a1", "quota");
+    std::fs::write(
+        e.home(SubscriptionProvider::ClaudeCode, "a1")
+            .join("mock-quota-resets-at"),
+        "not a date",
+    )
+    .unwrap();
+    prompt_both_at_once(&e, &c, &s1, &s2).await;
+    assert!(
+        e.router
+            .sessions()
+            .iter()
+            .all(|s| s.account_id.as_deref() == Some("a2"))
+    );
+    let now = e.pool.now();
+    let lock = e.pool.locks().get("acct:a1", now).expect("a1 locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+    let off = (lock.until - (now + chrono::Duration::hours(1)))
+        .num_seconds()
+        .abs();
+    assert!(off < 120, "{}", lock.until);
+    let locks = activity(&e, ActivityEventKind::QuotaLock);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "limit");
+}
+
+#[tokio::test]
+async fn sessions_hitting_one_antigravity_banner_log_one_pause() {
+    // The banner's reset is relative ("3 days, 59 minutes"), read against
+    // each hit's own clock.
+    let e = ag_env();
+    let mut c = Client::new(e.router.clone());
+    let (s1, m1) = c.new_session().await;
+    let (s2, m2) = c.new_session().await;
+    assert_eq!(m1["_meta"]["pillRouter"]["accountId"], "a1");
+    assert_eq!(m2["_meta"]["pillRouter"]["accountId"], "a1");
+    set_ag_mode(&e, "a1", "antigravity_quota_banner");
+    prompt_both_at_once(&e, &c, &s1, &s2).await;
+    assert!(
+        e.router
+            .sessions()
+            .iter()
+            .all(|s| s.account_id.as_deref() == Some("a2"))
+    );
+    assert_banner_lock(&e, "a1");
+    let locks = activity(&e, ActivityEventKind::QuotaLock);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "limit");
+}
+
+#[tokio::test]
+async fn sessions_hitting_one_model_group_limit_log_one_pause() {
+    let e = env("strict_priority");
+    let now = e.pool.now();
+    let mut q = AccountQuota::new("a1", SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        60.0,
+        Some(now + chrono::Duration::days(4)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "opus"),
+        50.0,
+        None,
+    ));
+    e.pool.quotas().upsert(q);
+    let mut c = Client::new(e.router.clone());
+    let (s1, _) = c.new_session().await;
+    let (s2, _) = c.new_session().await;
+    e.set_mode("a1", "quota");
+    // One after the other: the second finds the family already paused until
+    // the same reset, so only the first is news.
+    c.prompt(&s1, "one").await.unwrap();
+    c.prompt(&s2, "two").await.unwrap();
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    let locks = activity(&e, ActivityEventKind::QuotaLock);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "model_group");
+    // Both hits are still on the operator's error record.
+    let errs = e.db.recent_errors(10).unwrap();
+    assert_eq!(
+        errs.iter()
+            .filter(|x| x.kind == "quota_exhausted" && x.target.as_deref() == Some("acct:a1"))
+            .count(),
+        2
     );
 }
 
@@ -217,6 +411,9 @@ async fn error_frame_before_output_fails_over_with_a_transient_lock() {
         .get("acct:a1", e.pool.now())
         .expect("a1 locked");
     assert_eq!(lock.kind, LockKind::Transient);
+    // A single blip is not news; the move to a2 is.
+    assert!(activity(&e, ActivityEventKind::QuotaLock).is_empty());
+    assert_eq!(activity(&e, ActivityEventKind::AccountSwitch).len(), 1);
 }
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
@@ -1114,6 +1311,90 @@ async fn failover_between_turns_replays_the_conversation() {
     // The replay happens once: the following turn is plain.
     c.prompt(&sid, "third").await.unwrap();
     assert_eq!(chunk_texts(&c.drain())[0], "echo: third");
+}
+
+#[tokio::test]
+async fn a_session_moves_off_an_account_rested_between_turns() {
+    let e = env("strict_priority");
+    let mut c = Client::new(e.router.clone());
+    let (sid, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a1");
+    c.prompt(&sid, "first question").await.unwrap();
+    assert_eq!(chunk_texts(&c.drain())[0], "echo: first question");
+
+    // Rested mid-conversation: the next turn moves to a2 with the history,
+    // and a1 is neither locked nor charged with an error.
+    e.pool.priorities().set("a1", RoutingPriority::Rest);
+    c.prompt(&sid, "second question").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    assert!(texts[0].contains("User: first question"), "{}", texts[0]);
+    assert!(texts[0].ends_with("second question"), "{}", texts[0]);
+    assert!(texts[1].ends_with("/a2"), "{}", texts[1]);
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    let switches = activity(&e, ActivityEventKind::AccountSwitch);
+    assert_eq!(switches.len(), 1, "{switches:?}");
+    assert_eq!(switches[0].account_id.as_deref(), Some("a2"));
+
+    // Un-resting a1 does not pull the warm session back.
+    e.pool.priorities().set("a1", RoutingPriority::Normal);
+    c.prompt(&sid, "third").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    assert_eq!(texts[0], "echo: third");
+    assert!(texts[1].ends_with("/a2"), "{}", texts[1]);
+}
+
+#[tokio::test]
+async fn a_rebind_skips_an_account_rested_after_the_session_was_planned() {
+    let mut cfg = pill_router_core::RouterConfig::parse(
+        r#"
+        [[accounts]]
+        id = "a1"
+        provider = "claude_code"
+        [[accounts]]
+        id = "a2"
+        provider = "claude_code"
+        [[accounts]]
+        id = "a3"
+        provider = "claude_code"
+
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = { kind = "subscription_pool", provider = "claude_code", accounts = ["a1", "a2", "a3"] }
+        "#,
+    )
+    .unwrap();
+    cfg.harness.binaries.insert(
+        SubscriptionProvider::ClaudeCode,
+        pill_router_core::config::HarnessBinary {
+            path: common::mock_bin(),
+            args: vec![],
+        },
+    );
+    let e = common::env_with(cfg);
+    let mut c = Client::new(e.router.clone());
+    let (sid, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a1");
+
+    // Planned as a1 → a2 → a3; a2 is rested afterwards. When a1 runs out,
+    // the session skips a2 (its quota stays untouched) and lands on a3.
+    e.pool.priorities().set("a2", RoutingPriority::Rest);
+    e.set_mode("a1", "quota");
+    let r = c.prompt(&sid, "work").await.unwrap();
+    assert_eq!(r["stopReason"], "end_turn");
+    let texts = chunk_texts(&c.drain());
+    assert!(texts[1].ends_with("/a3"), "{}", texts[1]);
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a3"));
+    let running = e.harness.running().await;
+    assert!(!running.contains(&"a2".to_string()), "{running:?}");
+
+    // With a3 rested too, nothing is left: the turn fails, a2 still unused.
+    e.pool.priorities().set("a3", RoutingPriority::Rest);
+    assert!(c.prompt(&sid, "more").await.is_err());
+    let running = e.harness.running().await;
+    assert!(!running.contains(&"a2".to_string()), "{running:?}");
 }
 
 fn set_harness_model(e: &common::Env, model: Option<&str>) {

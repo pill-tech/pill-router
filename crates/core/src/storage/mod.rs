@@ -119,7 +119,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
         assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
-        assert!(db.schema_version().unwrap() >= 4);
+        assert!(db.schema_version().unwrap() >= 6);
         let db_path = dir.path().join("private").join(DB_FILE);
         assert_eq!(db.path(), Some(db_path.as_path()));
         #[cfg(unix)]
@@ -153,6 +153,8 @@ mod tests {
             "error_events",
             "session_affinity",
             "discovered_models",
+            "account_routing_priorities",
+            "activity_events",
         ] {
             assert!(tables.iter().any(|x| x == t), "missing table {t}");
         }
@@ -196,7 +198,7 @@ mod tests {
             assert_eq!(v, 3);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
         assert!(db.list_discovered_models().unwrap().is_empty());
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
@@ -219,7 +221,7 @@ mod tests {
             .unwrap();
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
         let rows = db.list_discovered_models().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "gpt-9");
@@ -242,6 +244,59 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].efforts.is_empty());
         assert_eq!(rows[0].default_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn v5_database_migrates_to_v6_keeping_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v5.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrations::migrate_to(&conn, 5).unwrap();
+            conn.execute(
+                "INSERT INTO session_affinity(model, session_hash, target, last_used_at) VALUES ('m','h','acct:a','2026-12-01T00:00:00.000000Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO discovered_models(source_kind, source_id, origin, model_id, display_name, image_generation, first_seen_at, last_seen_at)
+                 VALUES ('subscription','cx-1','poll','gpt-9',NULL,0,'2026-12-01T00:00:00.000000Z','2026-12-01T00:00:00.000000Z')",
+                [],
+            )
+            .unwrap();
+            let missing: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('account_routing_priorities','activity_events')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(missing, 0);
+        }
+        let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
+        let kept: i64 = db
+            .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(kept, 1);
+        assert_eq!(db.list_discovered_models().unwrap().len(), 1);
+        assert!(db.list_account_routing_priorities().unwrap().is_empty());
+        let indexes: Vec<String> = db
+            .with(|c| {
+                let mut st = c.prepare(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='activity_events' ORDER BY name",
+                )?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                rows.collect()
+            })
+            .unwrap();
+        for want in [
+            "idx_activity_events_account_ts",
+            "idx_activity_events_kind_ts",
+            "idx_activity_events_ts",
+        ] {
+            assert!(indexes.iter().any(|i| i == want), "missing index {want}");
+        }
     }
 
     #[test]

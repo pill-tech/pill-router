@@ -13,7 +13,7 @@ use pill_router_core::grants::{
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
-use pill_router_core::routing::{HintBoard, RoutingHintKind};
+use pill_router_core::routing::{HintBoard, PriorityBoard, RoutingHintKind, RoutingPriority};
 use pill_router_core::storage::{Database, RedemptionStatus};
 use pill_router_core::usage::UsageRollup;
 use pill_router_planner::simulator::RedemptionEvent;
@@ -496,6 +496,47 @@ async fn auto_consume_on_by_default_and_overrides_block_execution() {
 }
 
 #[tokio::test]
+async fn auto_consume_skips_resting_accounts_but_manual_spends_go_through() {
+    let base = claude_dry();
+    let plan = plan(&base);
+    let board = Arc::new(PriorityBoard::new());
+    board.set("a", RoutingPriority::Rest);
+    let mock = MockRedeemer::new(vec![]);
+    let exec = RedemptionExecutor::new(Database::open_in_memory().unwrap())
+        .with_redeemer(SubscriptionProvider::ClaudeCode, mock.clone())
+        .with_priorities(board.clone());
+
+    // Resting: the due automatic spend is skipped, nothing is sent.
+    assert!(
+        exec.execute_due(&plan, &base.accounts, &base.grants, &base.policy, now())
+            .await
+            .is_empty()
+    );
+    assert!(mock.calls().is_empty());
+
+    // Save-for-last is still in rotation: spent as usual.
+    board.set("a", RoutingPriority::SaveForLast);
+    let done = exec
+        .execute_due(&plan, &base.accounts, &base.grants, &base.policy, now())
+        .await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(mock.calls().len(), 1);
+
+    // An operator's manual spend on a resting account is allowed.
+    let mock = MockRedeemer::new(vec![]);
+    let exec = RedemptionExecutor::new(Database::open_in_memory().unwrap())
+        .with_redeemer(SubscriptionProvider::ClaudeCode, mock.clone())
+        .with_priorities(board.clone());
+    board.set("a", RoutingPriority::Rest);
+    let r = exec
+        .redeem(&base.accounts[0], &base.grants[0], "manual")
+        .await
+        .unwrap();
+    assert_eq!(r.status, RedemptionStatus::Redeemed);
+    assert_eq!(mock.calls().len(), 1);
+}
+
+#[tokio::test]
 async fn redemption_is_idempotent_across_ambiguous_retries() {
     let p = SubscriptionProvider::Codex;
     let acct = account("a", p);
@@ -553,6 +594,67 @@ async fn redemption_is_idempotent_across_ambiguous_retries() {
     assert!(exec.redeem(&account("other", p), &g, "auto").await.is_err());
     let none = RedemptionExecutor::new(Database::open_in_memory().unwrap());
     assert!(none.redeem(&acct, &g, "auto").await.is_err());
+}
+
+#[tokio::test]
+async fn every_redemption_outcome_is_logged_in_plain_words() {
+    use pill_router_core::events::{ActivityEventKind, ActivityQuery, ActivitySeverity};
+    let p = SubscriptionProvider::Codex;
+    let mut acct = account("a", p);
+    acct.label = "Work".into();
+    let mut g = grant("g_1", "a", p);
+    g.resets_left = 2;
+    let mock = MockRedeemer::new(vec![
+        RedeemOutcome::Ambiguous {
+            reason: "upstream said {\"error\":\"timeout\"}".into(),
+        },
+        RedeemOutcome::Redeemed {
+            detail: "ok".into(),
+        },
+        RedeemOutcome::Rejected {
+            reason: "not at limit".into(),
+        },
+    ]);
+    let db = Database::open_in_memory().unwrap();
+    let exec = RedemptionExecutor::new(db.clone()).with_redeemer(p, mock.clone());
+    let events = || {
+        db.query_activity_events(&ActivityQuery::default())
+            .unwrap()
+            .events
+    };
+
+    exec.redeem(&acct, &g, "manual").await.unwrap();
+    exec.redeem(&acct, &g, "manual").await.unwrap();
+    // Already confirmed: nothing sent, nothing logged.
+    exec.redeem(&acct, &g, "auto").await.unwrap();
+    g.resets_left = 1;
+    exec.redeem(&acct, &g, "auto").await.unwrap();
+
+    let ev = events();
+    assert_eq!(ev.len(), 3, "{ev:?}");
+    assert!(
+        ev.iter()
+            .all(|e| e.kind == ActivityEventKind::ResetRedeemed)
+    );
+    // Newest first.
+    assert_eq!(ev[0].severity, ActivitySeverity::Error);
+    assert_eq!(
+        ev[0].summary,
+        "A banked reset on Work was turned down by the provider"
+    );
+    assert_eq!(ev[0].detail.as_ref().unwrap()["trigger"], "auto");
+    assert_eq!(ev[1].severity, ActivitySeverity::Info);
+    assert_eq!(ev[1].summary, "Used a banked reset on Work");
+    assert_eq!(ev[1].detail.as_ref().unwrap()["grant_id"], "g_1");
+    assert_eq!(ev[2].severity, ActivitySeverity::Warn);
+    assert!(ev[2].summary.contains("may not have gone through"));
+    for e in &ev {
+        assert_eq!(e.account_id.as_deref(), Some("a"));
+        assert_eq!(e.provider.as_deref(), Some("codex"));
+        // The provider's wording never reaches the log.
+        assert!(!e.summary.contains("timeout") && !e.summary.contains('{'));
+        assert!(!e.detail.as_ref().unwrap().to_string().contains("timeout"));
+    }
 }
 
 struct StaticSource(PlannerInput);
@@ -904,11 +1006,24 @@ async fn ambiguous_redemption_reconciles_from_provider_state_without_resending()
         .with_probe(Arc::new(Probe(None)));
     let first = exec.redeem(&acct, &g, "auto").await.unwrap();
     assert_eq!(first.status, RedemptionStatus::Ambiguous);
-    let second = exec.redeem(&acct, &g, "auto").await.unwrap();
+    let second = exec.redeem(&acct, &g, "manual").await.unwrap();
     assert_eq!(second.status, RedemptionStatus::Redeemed);
     assert_eq!(second.request_id, first.request_id);
     assert!(second.detail.contains("reconciled"), "{}", second.detail);
     assert_eq!(mock.calls().len(), 1, "never resent");
+    // The reconciled event credits the attempt that spent it (automatic),
+    // not the manual call that found out.
+    let ev = exec
+        .db()
+        .query_activity_events(&pill_router_core::events::ActivityQuery::default())
+        .unwrap()
+        .events;
+    let reconciled = ev
+        .iter()
+        .find(|e| e.detail.as_ref().unwrap()["reconciled"] == true)
+        .expect("reconciled event");
+    assert_eq!(reconciled.detail.as_ref().unwrap()["trigger"], "auto");
+    assert_eq!(reconciled.detail.as_ref().unwrap()["automatic"], true);
 
     // Provider still shows the grant unspent: retry with the same request id.
     let mock = MockRedeemer::new(vec![RedeemOutcome::Ambiguous {

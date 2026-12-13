@@ -632,6 +632,26 @@ async fn rejected_renewal_takes_the_account_out_of_routing_until_signin() {
     assert!(row.last_error.unwrap().contains("invalid_grant"));
     assert!(e.pool.quotas().get("a1").unwrap().needs_signin);
     assert!(!e.harness.is_live("a1"));
+    // The failover is in the activity log, in plain words.
+    let switches =
+        e.db.query_activity_events(&pill_router_core::events::ActivityQuery {
+            kind: Some(pill_router_core::events::ActivityEventKind::AccountSwitch),
+            ..Default::default()
+        })
+        .unwrap()
+        .events;
+    assert_eq!(switches.len(), 1, "{switches:?}");
+    assert_eq!(switches[0].account_id.as_deref(), Some("a2"));
+    assert_eq!(
+        switches[0].detail.as_ref().unwrap()["from_account_id"],
+        "a1"
+    );
+    assert!(
+        switches[0].summary.starts_with("Switched "),
+        "{}",
+        switches[0].summary
+    );
+    assert!(!switches[0].summary.contains("invalid_grant"));
 
     // A passive poll (no Antigravity status command) keeps the account out.
     let r = pill_router_acp::PollResult {
@@ -660,6 +680,27 @@ async fn rejected_renewal_takes_the_account_out_of_routing_until_signin() {
     assert_eq!(row.status, "needs_signin");
     assert!(row.last_error.unwrap().contains("invalid_grant"));
     assert!(e.pool.quotas().get("a1").unwrap().needs_signin);
+    // Exactly one sign-in alert: written by the rejected renewal itself; the
+    // two polls after it find the account already blocked.
+    let alerts =
+        e.db.query_activity_events(&pill_router_core::events::ActivityQuery {
+            kind: Some(pill_router_core::events::ActivityEventKind::SigninAlert),
+            ..Default::default()
+        })
+        .unwrap()
+        .events;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].account_id.as_deref(), Some("a1"));
+    assert_eq!(
+        alerts[0].severity,
+        pill_router_core::events::ActivitySeverity::Warn
+    );
+    assert!(
+        alerts[0].summary.ends_with("needs to be signed in again"),
+        "{}",
+        alerts[0].summary
+    );
+    assert!(!alerts[0].summary.contains("invalid_grant"));
 
     // Later sessions skip a1 without another renewal attempt.
     let mut c2 = Client::new(e.router.clone());

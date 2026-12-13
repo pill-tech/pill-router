@@ -54,6 +54,7 @@ use pill_router_acp::pollers::{
 use pill_router_acp::{AcpError, AcpResult, HarnessManager, account_home};
 use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::AccountConfig;
+use pill_router_core::events::set_account_status_noting_signin;
 use pill_router_core::quota::{AccountQuota, Eligibility};
 use pill_router_core::routing::{
     LockKind, ModelPoolRouter, PlannedTierKind, SessionKey, SessionKeySource, TierTarget,
@@ -865,9 +866,16 @@ fn candidates(
     }
 
     let now = s.pool.now();
-    let mut scored: Vec<(AccountConfig, f64, usize)> = Vec::new();
+    // (account, routing band, remaining quota %, config order)
+    let mut scored: Vec<(AccountConfig, u8, f64, usize)> = Vec::new();
     for (order, a) in scope_accounts(cfg, None).into_iter().enumerate() {
         if excluded.contains(&a.id) || status_blocked(&s.db, &a.id) {
+            continue;
+        }
+        // A resting account takes no traffic: it is never leased, and a
+        // session bound to it unbinds below.
+        let priority = s.pool.priorities().get(&a.id);
+        if priority.is_rest() {
             continue;
         }
         if s.pool.locks().get(&account_key(&a.id), now).is_some() {
@@ -877,11 +885,11 @@ fn candidates(
         if !v.eligible {
             continue;
         }
-        scored.push((a, v.remaining_pct, order));
+        scored.push((a, priority.band(), v.remaining_pct, order));
     }
-    scored.sort_by(|(a, ra, oa), (b, rb, ob)| {
-        rb.partial_cmp(ra)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    scored.sort_by(|(a, ba, ra, oa), (b, bb, rb, ob)| {
+        ba.cmp(bb)
+            .then(rb.partial_cmp(ra).unwrap_or(std::cmp::Ordering::Equal))
             .then(a.priority.cmp(&b.priority))
             .then(oa.cmp(ob))
     });
@@ -891,7 +899,7 @@ fn candidates(
         if let Some(target) = s.pool.affinity().get(&aff, sess, now, ttl) {
             match scored
                 .iter()
-                .position(|(a, _, _)| account_key(&a.id) == target)
+                .position(|(a, _, _, _)| account_key(&a.id) == target)
             {
                 Some(pos) => {
                     let lead = scored.remove(pos);
@@ -901,7 +909,7 @@ fn candidates(
             }
         }
     }
-    for (a, _, _) in scored {
+    for (a, _, _, _) in scored {
         push(a);
     }
     out
@@ -1176,8 +1184,13 @@ async fn grant(
             Err(ProjectRefusal::NeedsSignin(why)) => {
                 // Lifted by a poll that finds the project, or a sign-in.
                 lock_needs_signin(&s, &key, REASON_NO_PROJECT);
-                let _ =
-                    s.db.set_account_status(&acct.id, "needs_signin", Some(&why));
+                let _ = set_account_status_noting_signin(
+                    &s.db,
+                    &acct.id,
+                    "needs_signin",
+                    Some(&why),
+                    s.pool.now(),
+                );
                 no_project = true;
                 continue;
             }
@@ -1192,8 +1205,13 @@ async fn grant(
                 q.validation_required = true;
                 q.updated_at = now;
                 s.pool.quotas().upsert(q);
-                let _ =
-                    s.db.set_account_status(&acct.id, "validation_required", Some(&why));
+                let _ = set_account_status_noting_signin(
+                    &s.db,
+                    &acct.id,
+                    "validation_required",
+                    Some(&why),
+                    now,
+                );
                 no_project = true;
                 continue;
             }
@@ -1268,7 +1286,8 @@ async fn grant(
     let mut limited = false;
     let mut soonest: Option<DateTime<Utc>> = None;
     for a in &scope {
-        if signin_blocked(&s, &a.id) {
+        // A resting account is out by choice, not rate limited.
+        if signin_blocked(&s, &a.id) || s.pool.priorities().get(&a.id).is_rest() {
             continue;
         }
         let mut until = None;

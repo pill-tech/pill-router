@@ -11,8 +11,12 @@ use pill_router_core::config::{
     AccountConfig, ApiProviderConfig, ApiProviderDiscoveryConfig, BreakerConfig, ParamTransforms,
     Pricing, validate_resource_id,
 };
+use pill_router_core::events::{
+    ActivityEventKind, ActivitySeverity, NewActivityEvent, summary_enabled_changed,
+    summary_priority_changed,
+};
 use pill_router_core::grants::ConsumeMode;
-use pill_router_core::routing::{ModelRoute, RouteTier, account_key};
+use pill_router_core::routing::{ModelRoute, RouteTier, RoutingPriority, account_key};
 use pill_router_core::usage::UsageTotals;
 use pill_router_core::{ApiDialect, SecretString, SubscriptionProvider};
 
@@ -148,6 +152,7 @@ impl ControlPlane {
             "label": acct.label,
             "plan_tier": acct.plan_tier.trim(),
             "enabled": acct.enabled,
+            "routing_priority": self.router.priorities().get(id),
             "http_oauth_enabled": acct.http_oauth_enabled,
             "http_oauth_supported": acct.provider.supports_http_oauth(),
             "status": status,
@@ -184,10 +189,33 @@ impl ControlPlane {
         let label = opt_arg::<String>(&args, "label")?
             .map(|l| validate_account_label(&l))
             .transpose()?;
-        if enabled.is_none() && http.is_none() && label.is_none() {
+        let priority = opt_arg::<String>(&args, "routing_priority")?
+            .map(|p| {
+                RoutingPriority::parse(&p).ok_or_else(|| {
+                    ControlError::Invalid(format!(
+                        "`routing_priority` must be one of {}",
+                        RoutingPriority::ALL
+                            .iter()
+                            .map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })
+            })
+            .transpose()?;
+        if enabled.is_none() && http.is_none() && label.is_none() && priority.is_none() {
             return Err(ControlError::Invalid(
-                "pass `label`, `enabled` and/or `http_oauth_enabled`".into(),
+                "pass `label`, `enabled`, `http_oauth_enabled` and/or `routing_priority`".into(),
             ));
+        }
+        let was_enabled = self.config.current().account(&id).map(|a| a.enabled);
+        if enabled.is_none() && http.is_none() && label.is_none() {
+            // Only the priority changes: nothing to write to the config file.
+            if was_enabled.is_none() {
+                return Err(ControlError::NotFound(format!("account `{id}`")));
+            }
+            self.set_routing_priority(&id, priority)?;
+            return self.account_view(&id);
         }
         // Checked inside the config write, so two concurrent renames can
         // never both take the same label. Re-sending the account's own label
@@ -236,8 +264,75 @@ impl ControlPlane {
         if let Some(e) = enabled {
             let status = if e { "active" } else { "disabled" };
             let _ = self.db.set_account_status(&id, status, None);
+            if was_enabled != Some(e) {
+                self.record_account_control(
+                    &id,
+                    summary_enabled_changed(&self.account_label(&id), e),
+                    json!({"change": "enabled", "enabled": e}),
+                );
+            }
         }
+        self.set_routing_priority(&id, priority)?;
         self.account_view(&id)
+    }
+
+    /// The account's display label (its id when blank or unknown).
+    pub(crate) fn account_label(&self, id: &str) -> String {
+        self.config
+            .current()
+            .account(id)
+            .map(|a| a.label.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// Persist and apply a routing priority (`None`: unchanged), recording
+    /// an `account_control` event when it changed.
+    fn set_routing_priority(
+        &self,
+        id: &str,
+        priority: Option<RoutingPriority>,
+    ) -> Result<(), ControlError> {
+        let Some(p) = priority else {
+            return Ok(());
+        };
+        // Held through the read, the write and the event (no await inside).
+        let _serial = self
+            .priority_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-checked under the lock: a removal that got there first must not
+        // leave a priority row behind for an account that is gone.
+        if self.config.current().account(id).is_none() {
+            return Err(ControlError::NotFound(format!("account `{id}`")));
+        }
+        let before = self.router.priorities().get(id);
+        // Storage first: a failed write leaves the live board untouched.
+        self.db.set_account_routing_priority(id, p)?;
+        self.router.priorities().set(id, p);
+        if before != p {
+            self.record_account_control(
+                id,
+                summary_priority_changed(&self.account_label(id), p),
+                json!({"change": "routing_priority", "from": before, "to": p}),
+            );
+        }
+        Ok(())
+    }
+
+    fn record_account_control(&self, id: &str, summary: String, detail: Value) {
+        let mut ev = NewActivityEvent::new(
+            ActivityEventKind::AccountControl,
+            ActivitySeverity::Info,
+            summary,
+        )
+        .at(self.clock.now())
+        .account(id)
+        .detail(detail);
+        if let Some(a) = self.config.current().account(id) {
+            ev = ev.provider(a.provider.as_str());
+        }
+        self.ledger.record_activity_event(ev);
     }
 
     pub async fn account_remove(&self, args: Value) -> Result<Value, ControlError> {
@@ -271,18 +366,30 @@ impl ControlPlane {
             }
             Ok(())
         })?;
-        let wiped = self.db.delete_account(&id)?;
-        // What it discovered goes too: an account re-added under this id
-        // must not inherit discoveries it never made.
-        self.router
-            .catalog()
-            .forget_source(&self.db, DiscoveredSourceKind::Subscription, &id)?;
+        // Taken after the account left the config, so a priority write
+        // waiting on it finds the account gone; dropped before any await.
+        let wiped = {
+            let _serial = self
+                .priority_writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let wiped = self.db.delete_account(&id)?;
+            // Live state goes first, so a failure below never leaves the
+            // removed account's priority, quota or locks behind in memory.
+            self.router.priorities().remove(&id);
+            wiped
+        };
         self.router.quotas().remove(&id);
         self.router.locks().clear(&account_key(&id));
         // Its per-model locks too, so a later account with this id starts clean.
         self.router
             .locks()
             .clear_prefix(&format!("{}:", account_key(&id)));
+        // What it discovered goes too: an account re-added under this id
+        // must not inherit discoveries it never made.
+        self.router
+            .catalog()
+            .forget_source(&self.db, DiscoveredSourceKind::Subscription, &id)?;
         self.remove_account_home(&id).await;
         Ok(json!({"removed": id, "was_configured": existed, "vault_entry_wiped": wiped}))
     }

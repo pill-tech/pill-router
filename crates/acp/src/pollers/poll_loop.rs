@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
+use pill_router_core::events::note_signin_transition;
 use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
 use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
@@ -203,12 +204,9 @@ pub fn apply_poll_result_at(
             q.validation_required = r.validation_required;
             q.updated_at = now;
             pool.quotas().upsert(q);
-            db.upsert_account(
-                &account.id,
-                account.provider,
-                &account.label,
-                "needs_signin",
-            )?;
+            db.ensure_account(&account.id, account.provider, &account.label)?;
+            let prior = db.set_account_status_keeping_error(&account.id, "needs_signin")?;
+            note_signin_transition(db, &account.id, Some(&prior), "needs_signin", now);
             return Ok("needs_signin".to_string());
         }
         q.needs_signin = false;
@@ -232,7 +230,7 @@ pub fn apply_poll_result_at(
             clear_stale_quota_lock(pool, account, &r.buckets, started, now);
         }
     }
-    db.upsert_account(&account.id, account.provider, &account.label, status)?;
+    db.ensure_account(&account.id, account.provider, &account.label)?;
     // A sign-in block caused by a rejected token renewal keeps saying why.
     let why = if r.needs_signin {
         db.account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)?
@@ -240,7 +238,11 @@ pub fn apply_poll_result_at(
     } else {
         r.problem.clone()
     };
-    db.set_account_status(&account.id, status, why.as_deref())?;
+    // The status this replaced, read under the same lock as the write: only
+    // a change into needing sign-in is reported, whichever writer made it
+    // (a rejected refresh during this poll already did, and logged it).
+    let prior = db.set_account_status(&account.id, status, why.as_deref())?;
+    note_signin_transition(db, &account.id, Some(&prior), status, now);
     Ok(status.to_string())
 }
 
@@ -867,5 +869,90 @@ impl PollerLoop {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod signin_alert_tests {
+    use super::*;
+    use pill_router_core::events::{ActivityEventKind, ActivityQuery, ActivitySeverity};
+
+    fn alerts(db: &Database) -> Vec<pill_router_core::events::ActivityEvent> {
+        db.query_activity_events(&ActivityQuery {
+            kind: Some(ActivityEventKind::SigninAlert),
+            ..Default::default()
+        })
+        .unwrap()
+        .events
+    }
+
+    #[test]
+    fn signin_alerts_fire_only_on_a_change_into_a_blocked_status() {
+        let db = Database::open_in_memory().unwrap();
+        let pool = ModelPoolRouter::new(pill_router_core::system_clock());
+        let account = AccountConfig {
+            id: "cx-1".into(),
+            provider: SubscriptionProvider::Codex,
+            label: "Work".into(),
+            enabled: true,
+            http_oauth_enabled: false,
+            plan_tier: "plus".into(),
+            priority: 0,
+            weight: 1,
+        };
+        let ok = PollResult::default();
+        let signin = PollResult {
+            needs_signin: true,
+            problem: Some("upstream said {\"error\":\"invalid_grant\"}".into()),
+            ..Default::default()
+        };
+        let validation = PollResult {
+            validation_required: true,
+            ..Default::default()
+        };
+        let apply = |r: &PollResult| apply_poll_result(&pool, &db, &account, r).unwrap();
+
+        assert_eq!(apply(&ok), "active");
+        assert!(alerts(&db).is_empty());
+        assert_eq!(apply(&signin), "needs_signin");
+        // Still blocked on the next polls: no new alert.
+        assert_eq!(apply(&signin), "needs_signin");
+        assert_eq!(apply(&signin), "needs_signin");
+        let a = alerts(&db);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].severity, ActivitySeverity::Warn);
+        assert_eq!(a[0].summary, "Work needs to be signed in again");
+        assert_eq!(a[0].account_id.as_deref(), Some("cx-1"));
+        assert_eq!(a[0].provider.as_deref(), Some("codex"));
+        assert_eq!(a[0].detail.as_ref().unwrap()["previous_status"], "active");
+        // The provider's wording stays out of the log.
+        assert!(!a[0].summary.contains("invalid_grant"));
+        assert!(
+            !a[0]
+                .detail
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("invalid_grant")
+        );
+
+        // Back to active, then into validation: one more alert.
+        assert_eq!(apply(&ok), "active");
+        assert_eq!(apply(&validation), "validation_required");
+        assert_eq!(apply(&validation), "validation_required");
+        let a = alerts(&db);
+        assert_eq!(a.len(), 2);
+        assert!(a[0].summary.contains("verified"), "{}", a[0].summary);
+
+        // A first-ever poll that finds the account blocked is a change too.
+        let other = AccountConfig {
+            id: "cx-2".into(),
+            label: String::new(),
+            ..account.clone()
+        };
+        apply_poll_result(&pool, &db, &other, &signin).unwrap();
+        let a = alerts(&db);
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[0].summary, "cx-2 needs to be signed in again");
     }
 }
