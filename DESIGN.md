@@ -280,6 +280,19 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   controls all start on the sidebar's own padding edge; nothing gets an extra inline-start inset.
 - **Light and dark** both ship; the sidebar footer toggles them and the choice persists, defaulting
   to `prefers-color-scheme`.
+- **Capacity grammar:** every quota bar says three things with no new colour. Solid ink (`--tx`) is
+  what can be spent now (`usable_now_pct`); a hollow 1.5px `--mu` outline with a 45° `--mu` hatch is
+  quota that exists but is out of reach (a full 5h window, a sign-in, a lock); the track is spent.
+  Nothing spendable means no solid ink at all, never an average. Bars are 6px for the 5h window
+  ("Now") and 8px for the week. A provider's pool strips give each enabled account a segment sized
+  by `tier_weight / total_weight`, in the same order on both strips, so account N lines up.
+- **Account states:** four glyphs with plain words: `●` Ready (muted "Low" when nearly spent),
+  `◐` Waiting on 5h, `○` Week spent or Group spent, `⊘` Needs sign-in, Locked or Disabled. Only a
+  needed sign-in takes a Signal glyph. A poll older than 15 minutes mutes the row's solid ink to
+  Ash and shows its age.
+- **Account rows:** one flat four-column row per account (who, 5h and week bars, state, one
+  action); above 12 accounts a provider opens as a Wall grouped by state, with a Wall | List
+  toggle. Details open in a 400px side drawer (a full-width sheet on phones).
 
 ## Do's and Don'ts
 

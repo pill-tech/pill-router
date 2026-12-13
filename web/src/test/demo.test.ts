@@ -1,31 +1,88 @@
 import { describe, expect, test } from "vitest"
 import { demoFetch } from "../api/demo"
-import type { OverviewResponse, ResetsResponse, UsageResponse } from "../api/types"
-import { pooledBuckets } from "../views/Overview"
+import type { DetailedForecast, OverviewResponse, ResetsResponse, UsageResponse, UsageSeries } from "../api/types"
 
 describe("demo data adds up", () => {
-  test("pooled Claude buckets match the account rows", async () => {
+  test("the capacity snapshot covers every account and pools them by plan weight", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
-    const claude = ov.accounts.filter((a) => a.provider === "claude_code")
-    expect(claude).toHaveLength(5)
-    const pooled = Object.fromEntries(pooledBuckets(claude).map((b) => [b.key, Math.round(b.remaining)]))
-    expect(pooled["five_hour"]).toBe(58)
-    expect(pooled["seven_day"]).toBe(39)
-    expect(pooled["scoped_weekly:fable"]).toBe(22)
-    expect(ov.accounts).toHaveLength(10)
+    expect(ov.accounts).toHaveLength(24)
+    const cap = ov.capacity!
+    expect(cap.accounts.map((a) => a.account_id).sort()).toEqual(ov.accounts.map((a) => a.id).sort())
+    for (const p of cap.providers) {
+      const mine = cap.accounts.filter((a) => a.provider === p.provider && a.enabled)
+      const w = mine.reduce((s, a) => s + a.tier_weight, 0)
+      const usable = mine.reduce((s, a) => s + a.tier_weight * a.usable_now_pct, 0) / w
+      expect(p.usable_now_pct).toBeCloseTo(usable, 0)
+      expect(p.counts.total).toBe(cap.accounts.filter((a) => a.provider === p.provider).length)
+    }
+  })
+
+  test("the showcase cases are all there", async () => {
+    const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const cap = ov.capacity!
+    const acct = (id: string) => cap.accounts.find((a) => a.account_id === id)!
+    // Trapped: a full 5h window over half a week, next to a spent week.
+    expect(acct("codex-pro-1")).toMatchObject({ state: "waiting_5h", usable_now_pct: 0, trapped_week_pct: 50 })
+    expect(acct("codex-pro-2")).toMatchObject({ state: "week_spent", usable_now_pct: 0 })
+    expect(cap.providers.find((p) => p.provider === "codex")).toMatchObject({ usable_now_pct: 0, trapped_week_pct: 25 })
+    // A fleet big enough for Wall mode, with every state in it.
+    const ag = cap.accounts.filter((a) => a.provider === "antigravity")
+    expect(ag.length).toBeGreaterThan(12)
+    expect(new Set(ag.map((a) => a.state))).toEqual(new Set(["ready", "waiting_5h", "week_spent", "needs_signin", "locked"]))
+    // Opus spent while the week and Sonnet are healthy.
+    expect(acct("cc-max-5")).toMatchObject({ state: "ready", exhausted_scopes: ["omelette"] })
+    // Stale, weekly-only, low and estimated.
+    expect(Date.now() - Date.parse(acct("cc-max-3").updated_at!)).toBeGreaterThan(15 * 60_000)
+    expect(acct("muse-1").short_left_pct).toBeNull()
+    expect(acct("cc-max-2").low).toBe(true)
+    expect(ag.every((a) => a.calibrated === false)).toBe(true)
+    expect(acct("cc-max-1").calibrated).toBe(true)
   })
 
   test("runway and cache hit match the headline", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
     const claude = ov.summary.runway.find((r) => r.provider === "claude_code")!
-    expect(claude.days_runway.toFixed(1)).toBe("3.8")
-    expect(claude.days_runway_with_resets.toFixed(1)).toBe("4.6")
-    expect(Math.round(ov.summary.cache_hit_rate_24h * 100)).toBe(87)
-    expect(ov.summary.headline).toContain("3.8 days Claude Code")
     expect(claude.has_demand).toBe(true)
-    expect(ov.summary.headline).toContain("14+ days Muse")
+    expect(ov.summary.headline).toContain(`${claude.days_runway.toFixed(1)} days Claude Code`)
+    expect(Math.round(ov.summary.cache_hit_rate_24h * 100)).toBe(87)
+    expect(ov.summary.headline).toContain("14+ days Antigravity")
+    expect(ov.summary.headline).toContain("No recent usage: Muse")
     expect(ov.summary.headline).not.toContain("14.0 days")
-    expect(ov.summary.attention.map((a) => a.kind).sort()).toEqual(["needs_signin", "validation_required"])
+    expect(ov.summary.attention.map((a) => a.kind).sort()).toEqual(["needs_signin", "needs_signin", "needs_signin", "validation_required"])
+    expect(ov.summary.usage_24h).toMatchObject({ requests: 4334, actual_api_usd: 25.35 })
+  })
+
+  test("next up skips accounts that can't serve, in plain words", async () => {
+    const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const gpt = ov.next_up!.find((n) => n.model === "gpt-6-astra")!
+    expect(gpt.next).toMatchObject({ kind: "api", label: "OpenAI API" })
+    expect(gpt.skipped.map((s) => s.plain_reason)).toEqual(["Weekly cap spent", "5h window full", "Circuit open"])
+    expect(gpt.skipped[0]!.resets_at).not.toBeNull()
+  })
+
+  test("the forecast runs hour by hour with both scenarios", async () => {
+    const f = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=48&provider=codex")
+    expect(f.horizon_hours).toBe(48)
+    expect(Object.keys(f.series)).toEqual(["codex"])
+    const pts = f.series.codex!
+    expect(pts).toHaveLength(48)
+    expect(pts[0]!.outcome_without).toBe("paid_api")
+    expect(pts[0]!.usable_pct_with).toBeGreaterThan(pts[0]!.usable_pct_without)
+    expect(f.swimlanes.map((l) => l.account_id)).toEqual(["codex-pro-1", "codex-pro-2"])
+    expect(f.paid_api.saved_usd).toBeGreaterThan(0)
+  })
+
+  test("usage series buckets add up to the window", async () => {
+    const s = await demoFetch<UsageSeries>("GET", "/api/usage/series?hours=24&group=model")
+    expect(s.points).toHaveLength(24)
+    expect(s.bucket_kind).toBe("hour")
+    expect(s.series_keys.map((k) => k.key)).toContain("claude-opus-5-5")
+    const sum = s.points.reduce((x, p) => x + p.requests, 0)
+    expect(s.totals.requests).toBe(sum)
+    expect(s.totals.saved_vs_api_usd).toBeCloseTo(s.totals.api_equiv_usd - s.totals.actual_api_usd, 1)
+    const daily = await demoFetch<UsageSeries>("GET", "/api/usage/series?hours=720&group=provider")
+    expect(daily.bucket_kind).toBe("day")
+    expect(daily.points).toHaveLength(30)
   })
 
   test("usage totals close across models and targets", async () => {

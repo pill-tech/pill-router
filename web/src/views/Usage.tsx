@@ -1,18 +1,34 @@
 import { useState } from "react"
 import { isDemo } from "../api/client"
-import type { Account, ApiProvider, ErrorsResponse, UsageResponse } from "../api/types"
+import type { Account, ApiProvider, ErrorsResponse, UsageGroup, UsageResponse, UsageSeries } from "../api/types"
+import { UsageChart, type UsageMetric } from "../components/UsageChart"
 import { Bar, BlockError, Empty, Loading, ReloadNotice, Seg, Skel, Stamp } from "../components/ui"
 import { compact, ratioPct, targetName, usd, when } from "../lib/format"
 import { useNow, useResource } from "../lib/resource"
 
 type Window = "24" | "168" | "720"
 
-const WINDOW_LABEL: Record<Window, string> = { "24": "24h", "168": "7 days", "720": "30 days" }
+const WINDOW_LABEL: Record<Window, string> = { "24": "24h", "168": "7d", "720": "30d" }
+const WINDOW_WORDS: Record<Window, string> = { "24": "24 hours", "168": "7 days", "720": "30 days" }
+
+export const GROUPS: Array<{ value: UsageGroup; label: string }> = [
+  { value: "target", label: "Account / API" },
+  { value: "model", label: "Model" },
+  { value: "provider", label: "Provider" },
+]
+
+/** The headline figure: what the window would have cost at API prices, less what was actually paid. */
+export function savedHeadline(s: UsageSeries | undefined): string {
+  return s ? usd(s.totals.saved_vs_api_usd ?? 0) : "—"
+}
 
 export function Usage() {
   const now = useNow()
   const [win, setWin] = useState<Window>("24")
+  const [group, setGroup] = useState<UsageGroup>("target")
+  const [metric, setMetric] = useState<UsageMetric>("requests")
   const usage = useResource<UsageResponse>(`/api/usage?hours=${win}`)
+  const series = useResource<UsageSeries>(`/api/usage/series?hours=${win}&group=${group}`)
   const errors = useResource<ErrorsResponse>("/api/errors?limit=50")
   const providers = useResource<{ providers: ApiProvider[] }>("/api/providers")
   const accounts = useResource<{ accounts: Account[] }>("/api/accounts")
@@ -37,7 +53,7 @@ export function Usage() {
         />
       </div>
 
-      <ReloadNotice resources={[usage, errors, providers, accounts]} />
+      <ReloadNotice resources={[usage, series, errors, providers, accounts]} />
 
       {usage.error && !u ? (
         <BlockError error={usage.error} what="usage" onRetry={usage.reload} />
@@ -51,15 +67,18 @@ export function Usage() {
           <h2 className="lead">
             {u.overall.requests > 0 ? (
               <>
-                <span className="hit">{ratioPct(u.overall.cache_hit_rate)}</span> <span className="rest">cache hit</span>
+                <span className="rest">Saved</span> <span className="hit">{savedHeadline(series.data)}</span> <span className="rest">vs API prices</span>
               </>
             ) : (
-              <span className="rest">No requests in the last {WINDOW_LABEL[win]}</span>
+              <span className="rest">No requests in the last {WINDOW_WORDS[win]}</span>
             )}
           </h2>
           <p className="also">
             <span>
               <b>{u.overall.requests.toLocaleString("en-US")}</b> requests
+            </span>
+            <span>
+              <b>{ratioPct(u.overall.cache_hit_rate)}</b> cache hit
             </span>
             <span>
               <b>{usd(u.overall.subscription_value_usd)}</b> subscription value
@@ -71,7 +90,43 @@ export function Usage() {
         </div>
       )}
 
-      <section className="sec" aria-labelledby="models-h" style={{ marginTop: 8 }}>
+      <section className="sec" aria-labelledby="over-h" style={{ marginTop: 8 }}>
+        <div className="sec-h">
+          <h2 id="over-h">Over time</h2>
+          <Stamp at={series.updatedAt} loading={series.loading && !!series.data} />
+        </div>
+        <div className="ctrl-row">
+          <Seg label="Group by" size="sm" value={group} onChange={setGroup} items={GROUPS} />
+          <Seg
+            label="Measure"
+            size="sm"
+            value={metric}
+            onChange={setMetric}
+            items={[
+              { value: "requests", label: "Requests" },
+              { value: "value", label: "Value" },
+            ]}
+          />
+        </div>
+        {series.error && !series.data ? (
+          <BlockError error={series.error} what="usage over time" onRetry={series.reload} />
+        ) : !series.data ? (
+          <div role="status" aria-label="Loading usage over time">
+            <Skel w="100%" h={220} />
+          </div>
+        ) : series.data.points.every((p) => p.requests === 0) ? (
+          <Empty>No requests in this window.</Empty>
+        ) : (
+          <UsageChart
+            series={series.data}
+            metric={metric}
+            now={now}
+            title={`${metric === "requests" ? "Requests" : "Value at API prices"} per ${series.data.bucket_kind}, last ${WINDOW_WORDS[String(series.data.hours) as Window] ?? `${series.data.hours} hours`}, by ${GROUPS.find((g) => g.value === group)!.label.toLowerCase()}`}
+          />
+        )}
+      </section>
+
+      <section className="sec" aria-labelledby="models-h">
         <div className="sec-h">
           <h2 id="models-h">By model</h2>
           <Stamp at={usage.updatedAt} loading={usage.loading && !!u} />

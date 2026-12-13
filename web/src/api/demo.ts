@@ -1,26 +1,46 @@
-import { providerName } from "../lib/format"
+import { deriveAccountCapacity, deriveProviderCapacity } from "../lib/capacity"
+import { PROVIDERS, providerName } from "../lib/format"
 import { runwayLabel, sortRunway } from "../lib/runway"
 import { ApiError } from "./errors"
 import type {
   Account,
+  AccountCapacity,
   AccountGrant,
+  AccountSwimlane,
   ApiKeyRecord,
   ApiProvider,
   AuthSettings,
   ConsumeMode,
+  DetailedForecast,
   ErrorEvent,
-  ForecastPoint,
+  ForecastUnlock,
+  HourOutcome,
+  HourPoint,
+  LaneState,
   McpTokenRecord,
+  ModelGroupCapacity,
   ModelRoute,
+  PoolCapacitySnapshot,
+  PreviewSkip,
+  PreviewTarget,
   Provider,
   QuotaBucket,
   Recommendation,
   Redemption,
   ResetPolicy,
+  RoutePreview,
   RouteTestReport,
   Runway,
+  SeriesMoney,
   SigninProviderStatus,
+  SwimlaneEvent,
+  SwimlaneSegment,
+  Usage24h,
+  UsageGroup,
+  UsageSeries,
+  UsageSeriesPoint,
   UsageTotals,
+  WasteRisk,
 } from "./types"
 
 const H = 3_600_000
@@ -49,18 +69,50 @@ interface Seed {
   signin?: boolean
   verify?: boolean
   http?: boolean
+  /** Hours since the last quota poll (negative). Defaults to six minutes ago. */
+  checkedH?: number
+  /** Hours until a transient lock ends. */
+  lockH?: number
 }
+
+const fam = (used: { cg5: number; cg7: number; g5: number; g7: number }, h: { cg5: number; cg7: number; g5: number; g7: number }) => [
+  bucket("family_five_hour:claude_gpt", used.cg5, h.cg5),
+  bucket("family_seven_day:claude_gpt", used.cg7, h.cg7),
+  bucket("family_five_hour:gemini", used.g5, h.g5),
+  bucket("family_seven_day:gemini", used.g7, h.g7),
+]
+
+/** A large Antigravity fleet (over 12 accounts) so the portal opens it in Wall mode. */
+const AG_FLEET: Seed[] = Array.from({ length: 14 }, (_, i): Seed => {
+  const n = i + 3
+  const id = `ag-ultra-${n}`
+  const label = `Antigravity Ultra #${n}`
+  const k = i % 7
+  const hours = { cg5: 1.2 + (i % 4) * 0.9, cg7: 30 + i * 9, g5: 2 + (i % 3), g7: 50 + i * 7 }
+  // Mostly ready, with accounts waiting on 5h, week spent, needing sign-in (two) and one locked.
+  if (n === 9 || n === 15) return { id, provider: "antigravity", label, plan: "ultra", signin: true }
+  if (n === 12) return { id, provider: "antigravity", label, plan: "ultra", lockH: 0.6, buckets: fam({ cg5: 30, cg7: 45, g5: 20, g7: 40 }, hours) }
+  if (k === 2) return { id, provider: "antigravity", label, plan: "ultra", buckets: fam({ cg5: 100, cg7: 40 + i, g5: 100, g7: 30 }, hours) }
+  if (k === 4) return { id, provider: "antigravity", label, plan: "ultra", buckets: fam({ cg5: 20, cg7: 100, g5: 10, g7: 100 }, hours) }
+  return { id, provider: "antigravity", label, plan: "ultra", buckets: fam({ cg5: 15 + i * 4, cg7: 25 + i * 3, g5: 5 + i * 2, g7: 20 + i * 2 }, hours) }
+})
 
 const SEEDS: Seed[] = [
   { id: "cc-max-1", provider: "claude_code", label: "Claude Max #1", plan: "max_20x", buckets: [bucket("five_hour", 34, 2.17), bucket("seven_day", 72, 117), bucket("scoped_weekly:fable", 80, 117, { allowance_of_weekly: 0.5 })] },
-  { id: "cc-max-2", provider: "claude_code", label: "Claude Max #2", plan: "max_20x", buckets: [bucket("five_hour", 58, 3.67), bucket("seven_day", 88, 40), bucket("scoped_weekly:fable", 91, 40, { allowance_of_weekly: 0.5 })] },
-  { id: "cc-max-3", provider: "claude_code", label: "Claude Max #3", plan: "max_20x", http: true, buckets: [bucket("five_hour", 12, 4.83), bucket("seven_day", 49, 141), bucket("scoped_weekly:fable", 66, 141, { allowance_of_weekly: 0.5 })] },
+  // Low: a nearly spent week.
+  { id: "cc-max-2", provider: "claude_code", label: "Claude Max #2", plan: "max_20x", buckets: [bucket("five_hour", 58, 3.67), bucket("seven_day", 96, 40), bucket("scoped_weekly:fable", 97, 40, { allowance_of_weekly: 0.5 })] },
+  // Stale: last polled 40 minutes ago.
+  { id: "cc-max-3", provider: "claude_code", label: "Claude Max #3", plan: "max_20x", http: true, checkedH: -0.67, buckets: [bucket("five_hour", 12, 4.83), bucket("seven_day", 49, 141), bucket("scoped_weekly:fable", 66, 141, { allowance_of_weekly: 0.5 })] },
   { id: "cc-max-4", provider: "claude_code", label: "Claude Max #4", plan: "max_20x", signin: true },
-  { id: "cc-max-5", provider: "claude_code", label: "Claude Max #5", plan: "max_20x", buckets: [bucket("five_hour", 64, 1.08), bucket("seven_day", 35, 160), bucket("scoped_weekly:fable", 75, 160, { allowance_of_weekly: 0.5 })] },
-  { id: "codex-pro-1", provider: "codex", label: "OpenAI Pro #1", plan: "pro", buckets: [bucket("five_hour", 22, 3.33), bucket("seven_day", 63, 139)] },
-  { id: "codex-pro-2", provider: "codex", label: "OpenAI Pro #2", plan: "pro", buckets: [bucket("five_hour", 14, 4.5), bucket("seven_day", 47, 150)] },
+  // Scoped divergence: the Opus weekly is spent while the general week and Sonnet are healthy.
+  { id: "cc-max-5", provider: "claude_code", label: "Claude Max #5", plan: "max_20x", buckets: [bucket("five_hour", 64, 1.08), bucket("seven_day", 35, 160), bucket("scoped_weekly:omelette", 100, 61, { allowance_of_weekly: 0.5 }), bucket("scoped_weekly:sonnet", 40, 160, { allowance_of_weekly: 0.5 }), bucket("scoped_weekly:fable", 75, 160, { allowance_of_weekly: 0.5 })] },
+  // Trapped capacity: a full 5h window over half a week, next to a spent week. Nothing on Codex is usable now.
+  { id: "codex-pro-1", provider: "codex", label: "OpenAI Pro #1", plan: "pro", buckets: [bucket("five_hour", 100, 2.33), bucket("seven_day", 50, 139)] },
+  { id: "codex-pro-2", provider: "codex", label: "OpenAI Pro #2", plan: "pro", buckets: [bucket("five_hour", 0, 4.5), bucket("seven_day", 100, 30)] },
   { id: "ag-ultra-1", provider: "antigravity", label: "Antigravity Ultra #1", plan: "ultra", buckets: [bucket("family_seven_day:gemini", 48, 130), bucket("family_five_hour:claude_gpt", 60, 2.67), bucket("family_seven_day:claude_gpt", 35, 96), bucket("family_five_hour:gemini", 4, 4.9)] },
   { id: "ag-ultra-2", provider: "antigravity", label: "Antigravity Ultra #2", plan: "ultra", verify: true },
+  ...AG_FLEET,
+  // Weekly-only allowance.
   { id: "muse-1", provider: "muse", label: "Muse #1", plan: "standard", buckets: [bucket("seven_day", 24, 98)] },
 ]
 
@@ -73,10 +125,8 @@ interface GrantSeed {
 
 const CLAUDE_DRY_H = 91.2
 const CLAUDE_GAIN_H = 19
-const CODEX_DRY_H = 124.8
 const CODEX_GAIN_H = 11
 const CLAUDE_REFILL_AFTER_DRY = 117
-const CODEX_REFILL_AFTER_DRY = 139
 
 const GRANTS: GrantSeed[] = [
   {
@@ -97,16 +147,16 @@ const GRANTS: GrantSeed[] = [
   {
     accountId: "codex-pro-1",
     provider: "codex",
-    grant: { id: "g-codex1-restart", label: "Week restart", scope: { type: "all_models" }, clears: ["five_hour", "seven_day"], restarts_week: true, requires_limit: true, expires_at: at(480), usable_now: false, resets_left: 2, expiring_soon: false, effective_mode: "auto" },
+    grant: { id: "g-codex1-restart", label: "Week restart", scope: { type: "all_models" }, clears: ["five_hour", "seven_day"], restarts_week: true, requires_limit: true, expires_at: at(480), usable_now: true, resets_left: 2, expiring_soon: false, effective_mode: "auto" },
     rec: {
-      action: { type: "schedule_at", at: at(CODEX_DRY_H) },
-      scheduled_at: at(CODEX_DRY_H),
+      action: { type: "spend_now" },
+      scheduled_at: at(0),
       hours_gained: CODEX_GAIN_H,
       api_usd_saved: 95,
       forfeited_refill_usd: 18,
       net_value_usd: 77,
       trigger: "shortfall_rescue",
-      reason: `${WEEKDAY.format(new Date(NOW + CODEX_REFILL_AFTER_DRY * H))}'s refill is ${Math.round(CODEX_REFILL_AFTER_DRY - CODEX_DRY_H)}h later, so little is lost`,
+      reason: "Codex has nothing usable now; paid API covers it until the 5h window refills",
     },
   },
   {
@@ -247,10 +297,10 @@ function seedAccount(s: Seed): Account {
     validation_required: !!s.verify,
     expiring_soon: grants.some((g) => g.expiring_soon),
     last_error: s.signin ? "Refresh token was revoked" : s.verify ? "VALIDATION_REQUIRED" : null,
-    last_checked_at: at(-0.1),
+    last_checked_at: at(s.checkedH ?? -0.1),
     credential_expires_at: s.signin ? at(-30) : at(24 * 20),
     buckets: s.buckets ?? [],
-    lock: null,
+    lock: s.lockH ? { kind: "transient", rejected_at: at(-0.2), until: at(s.lockH), reason: "Rate limited; cooling down" } : null,
     active_sessions: s.buckets ? (s.provider === "claude_code" ? 3 : 1) : 0,
     grants,
   }
@@ -299,90 +349,415 @@ function seedProvider(p: ProviderSeed): ApiProvider {
   }
 }
 
-// ---------------------------------------------------------------- forecast simulation
+// ---------------------------------------------------------------- capacity and forecast simulation
 
-const shape = (tH: number) => {
-  const h = (new Date(NOW + tH * H).getHours() + 24) % 24
+const shape = (t: number) => {
+  const h = new Date(t).getHours()
   return h >= 9 && h < 23 ? 1.35 : 0.45
 }
+const AVG_SHAPE = (14 * 1.35 + 10 * 0.45) / 24
+const floorHour = (t: number) => Math.floor(t / H) * H
 
-interface SimSpec {
-  start: number
-  refills: number[]
-  refillAdd: number
-  dryH: number | null
-  gainH: number
-}
+/** Dollars at API prices one plan-weight unit holds per week, by provider; a 5h window holds 18% of it. */
+const USD_WEEK: Record<Provider, number> = { claude_code: 30, codex: 90, antigravity: 25, muse: 40 }
+const FIVE_SHARE = 0.18
+/** Providers whose tiers are measured from use; the rest are estimated from the plan. */
+const MEASURED = new Set<Provider>(["claude_code", "codex"])
 
-function simulate(spec: SimSpec, k: number, horizon: number, extra?: { at: number; add: number }) {
-  const pts: Array<[number, number]> = []
-  let L = spec.start
-  const refills: number[] = []
-  for (const r of spec.refills) for (let t = r; t <= horizon; t += 168) refills.push(+t.toFixed(1))
-  for (let i = 0; i <= horizon * 5; i++) {
-    const t = +(i * 0.2).toFixed(1)
-    if (refills.some((r) => Math.abs(r - t) < 0.1)) L = Math.min(100, L + spec.refillAdd)
-    if (extra && Math.abs(extra.at - t) < 0.1) L = Math.min(100, L + extra.add)
-    pts.push([t, L])
-    L = Math.max(0, L - k * shape(t) * 0.2)
+/** Capacity of every account as the router would report it, with calibration and route order. */
+function demoCaps(): AccountCapacity[] {
+  const caps = accountsView().map((a) => {
+    const c = deriveAccountCapacity(a, NOW)
+    const measured = MEASURED.has(a.provider)
+    return { ...c, calibrated: measured, calibration_source: measured ? ("measured" as const) : ("nominal" as const) }
+  })
+  for (const p of PROVIDERS) {
+    const ready = caps
+      .filter((c) => c.provider === p && c.state === "ready")
+      .sort((x, y) => Date.parse(x.week_resets_at ?? at(999)) - Date.parse(y.week_resets_at ?? at(999)))
+    ready.forEach((c, i) => (c.route_rank = i + 1))
   }
-  return pts
+  return caps
 }
 
-const firstZero = (pts: Array<[number, number]>, from = 0) => pts.find(([t, v]) => t > from && v <= 0.0001)?.[0] ?? null
-
-function solve(fn: (x: number) => number | null, target: number, lo = 0.01, hi = 5) {
-  for (let i = 0; i < 50; i++) {
-    const m = (lo + hi) / 2
-    const z = fn(m)
-    if (z === null || z > target) lo = m
-    else hi = m
-  }
-  return (lo + hi) / 2
-}
-
-const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length
-
-function specFor(p: Provider): SimSpec {
-  const live = state.accounts.filter((a) => a.provider === p && a.buckets.length && a.enabled)
-  const weekly = (a: Account) => a.buckets.find((b) => b.key === "seven_day" || b.key.startsWith("family_seven_day")) ?? a.buckets[0]
-  const used = live.map((a) => weekly(a)?.used_pct ?? 0)
-  const refills = live.map((a) => (Date.parse(weekly(a)?.resets_at ?? at(168)) - NOW) / H).map((x) => +x.toFixed(1))
-  const start = used.length ? 100 - avg(used) : 0
-  const refillAdd = live.length ? 100 / live.length : 0
-  if (p === "claude_code") return { start, refills, refillAdd, dryH: CLAUDE_DRY_H, gainH: CLAUDE_GAIN_H }
-  if (p === "codex") return { start, refills, refillAdd, dryH: CODEX_DRY_H, gainH: CODEX_GAIN_H }
-  if (p === "antigravity") return { start, refills, refillAdd, dryH: 153.6, gainH: 0 }
-  return { start, refills, refillAdd, dryH: null, gainH: 0 }
-}
-
-function forecastFor(p: Provider, horizon: number): ForecastPoint[] {
-  const spec = specFor(p)
-  const k = spec.dryH ? solve((x) => firstZero(simulate(spec, x, Math.max(horizon, 170))), spec.dryH) : 0.35
-  const without = simulate(spec, k, horizon)
-  let withR = without
-  if (spec.dryH && spec.gainH) {
-    const resetAt = +(spec.dryH - 0.2).toFixed(1)
-    let lo = 0
-    let hi = 100
-    for (let i = 0; i < 50; i++) {
-      const m = (lo + hi) / 2
-      const z = firstZero(simulate(spec, k, Math.max(horizon, 170), { at: resetAt, add: m }), resetAt)
-      if (z === null || z > spec.dryH + spec.gainH) hi = m
-      else lo = m
+/** Average daily dollars each provider's subscriptions serve, from the usage seeds. */
+function dailyUsd(p: Provider): number {
+  let total = 0
+  for (const u of USAGE) {
+    for (const [target, req] of Object.entries(u.targets)) {
+      if (!target.startsWith("acct:")) continue
+      const acct = state.accounts.find((a) => a.id === target.slice(5))
+      if (acct?.provider === p) total += (u.equiv * req) / u.requests
     }
-    withR = simulate(spec, k, horizon, { at: resetAt, add: (lo + hi) / 2 })
   }
-  const out: ForecastPoint[] = []
-  for (let i = 0; i < without.length; i += 1) {
-    const [t, v] = without[i]!
-    const w = withR[i]![1]
-    const keep = i % 5 === 0 || Math.abs((without[i + 1]?.[1] ?? v) - v) > 3 || Math.abs((withR[i + 1]?.[1] ?? w) - w) > 3 || Math.abs((without[i - 1]?.[1] ?? v) - v) > 3 || Math.abs((withR[i - 1]?.[1] ?? w) - w) > 3
-    if (!keep) continue
-    out.push({ t: at(t), without_resets: +v.toFixed(2), with_resets: +w.toFixed(2), api_spill_usd_without: v <= 0 ? 2.3 : 0, api_spill_usd_with: w <= 0 ? 2.3 : 0 })
+  return total
+}
+
+const apiFallback = (p: Provider) =>
+  state.routes.some((r) => r.tiers.some((t) => t.target.kind === "subscription_pool" && t.target.provider === p) && r.tiers.some((t) => t.target.kind === "api_provider_pool" && t.target.providers.length > 0))
+
+interface SimAcct {
+  cap: AccountCapacity
+  s: number | null
+  w: number | null
+  sr: number | null
+  wr: number | null
+  lockUntil: number | null
+  active: boolean
+}
+
+interface SimHour {
+  t: number
+  usable: number
+  week: number
+  demand: number
+  served: number
+  unmet: number
+  ready: number
+  waiting: number
+  spent: number
+  lanes: Array<{ state: LaneState; usable: number; week: number }>
+}
+
+interface SimRun {
+  hours: SimHour[]
+  accts: SimAcct[]
+  events: Array<SwimlaneEvent & { account: string; before: number; after: number }>
+}
+
+const ms = (iso: string | null | undefined) => (iso ? Date.parse(iso) : null)
+
+function usableOf(a: SimAcct, t: number): number {
+  if (!a.active || (a.lockUntil && t < a.lockUntil)) return 0
+  return Math.max(0, Math.min(a.s ?? 100, a.w ?? 100))
+}
+
+function laneOf(a: SimAcct, t: number): LaneState {
+  if (!a.active) return "inactive"
+  if ((a.w ?? 100) <= 0) return "week_spent"
+  if ((a.s ?? 100) <= 0 || (a.lockUntil && t < a.lockUntil)) return "waiting_5h"
+  return "ready"
+}
+
+/** Hour-by-hour run of one provider's pool against forecast demand, with or without planned resets. */
+function simulate(p: Provider, horizon: number, withResets: boolean, caps: AccountCapacity[]): SimRun {
+  const accts: SimAcct[] = caps
+    .filter((c) => c.provider === p && c.enabled)
+    .map((c) => ({
+      cap: c,
+      s: c.short_left_pct,
+      w: c.week_left_pct ?? (c.quota_known ? 100 : null),
+      sr: ms(c.short_resets_at),
+      wr: ms(c.week_resets_at),
+      lockUntil: c.state === "locked" ? ms(c.unlock_at) : null,
+      active: c.quota_known && c.state !== "needs_signin" && c.state !== "disabled",
+    }))
+  const total = accts.reduce((x, a) => x + a.cap.tier_weight, 0)
+  const grants = withResets
+    ? recommendations().flatMap((r) => {
+        const t = r.provider === p && r.effective_mode !== "hold" && r.action.type !== "hold" ? (r.action.type === "spend_now" ? NOW : ms(r.scheduled_at)) : null
+        const g = GRANTS.find((x) => x.grant.id === r.grant_id)?.grant
+        return t !== null && g ? [{ t, account: r.account_id, restarts: g.restarts_week }] : []
+      })
+    : []
+  const rate = dailyUsd(p) / 24 / AVG_SHAPE
+  const t0 = floorHour(NOW)
+  const hours: SimHour[] = []
+  const events: SimRun["events"] = []
+  for (let h = 0; h < horizon; h++) {
+    const t = t0 + h * H
+    const end = t + H
+    for (const a of accts) {
+      const before = usableOf(a, t)
+      const usd = a.cap.tier_weight * USD_WEEK[p]
+      const push = (kind: SwimlaneEvent["kind"], at: number, wasted = 0) =>
+        events.push({ at: new Date(at).toISOString(), kind, group: null, adds_pct: Math.max(0, usableOf(a, t) - before), wasted_pct: wasted, wasted_usd: (wasted / 100) * usd, calibrated: a.cap.calibrated, account: a.cap.account_id, before, after: usableOf(a, t) })
+      if (a.sr !== null && a.sr < end && a.s !== null) {
+        const at = Math.max(a.sr, t)
+        a.s = 100
+        a.sr = null
+        if (a.active) push("reset_5h", at)
+      }
+      if (a.wr !== null && a.wr < end && a.w !== null) {
+        const at = Math.max(a.wr, t)
+        const left = a.w
+        a.w = 100
+        a.wr = a.wr + 168 * H
+        if (a.active) push("reset_7d", at, left)
+      }
+      for (const g of grants) {
+        if (g.account === a.cap.account_id && g.t >= t && g.t < end) {
+          a.w = 100
+          if (a.s !== null) a.s = 100
+          if (g.restarts) a.wr = g.t + 168 * H
+          if (a.active) push("grant_redeem", g.t)
+        }
+      }
+    }
+    const lanes = accts.map((a) => ({ state: laneOf(a, t), usable: usableOf(a, t), week: a.w ?? 100 }))
+    const usable = total > 0 ? accts.reduce((x, a) => x + a.cap.tier_weight * usableOf(a, t), 0) / total : 0
+    const week = total > 0 ? accts.reduce((x, a) => x + a.cap.tier_weight * (a.active ? (a.w ?? 100) : 0), 0) / total : 0
+    const demand = rate * shape(t)
+    let left = demand
+    for (const a of [...accts].sort((x, y) => (x.wr ?? Infinity) - (y.wr ?? Infinity))) {
+      if (left <= 0) break
+      const u = usableOf(a, t)
+      if (u <= 0) continue
+      const wk = a.cap.tier_weight * USD_WEEK[p]
+      const five = wk * FIVE_SHARE
+      const room = Math.min(a.s === null ? Infinity : (a.s / 100) * five, a.w === null ? Infinity : (a.w / 100) * wk)
+      const take = Math.min(left, room)
+      if (take <= 0) continue
+      left -= take
+      if (a.s !== null) {
+        a.s = Math.max(0, a.s - (take / five) * 100)
+        if (a.sr === null) a.sr = t + 5 * H
+        if (a.s <= 0.0001) events.push({ at: new Date(t + H / 2).toISOString(), kind: "exhaust_5h", group: null, adds_pct: 0, wasted_pct: 0, wasted_usd: 0, calibrated: a.cap.calibrated, account: a.cap.account_id, before: u, after: 0 })
+      }
+      if (a.w !== null) {
+        a.w = Math.max(0, a.w - (take / wk) * 100)
+        if (a.wr === null) a.wr = t + 168 * H
+        if (a.w <= 0.0001) events.push({ at: new Date(t + H / 2).toISOString(), kind: "exhaust_7d", group: null, adds_pct: 0, wasted_pct: 0, wasted_usd: 0, calibrated: a.cap.calibrated, account: a.cap.account_id, before: u, after: 0 })
+      }
+    }
+    hours.push({
+      t,
+      usable,
+      week,
+      demand,
+      served: demand - Math.max(0, left),
+      unmet: Math.max(0, left),
+      ready: lanes.filter((l) => l.state === "ready").length,
+      waiting: lanes.filter((l) => l.state === "waiting_5h").length,
+      spent: lanes.filter((l) => l.state === "week_spent").length,
+      lanes,
+    })
+  }
+  return { hours, accts, events }
+}
+
+const r2 = (n: number) => Math.round(n * 100) / 100
+const r1 = (n: number) => Math.round(n * 10) / 10
+
+function outcome(h: SimHour, p: Provider): HourOutcome {
+  if (h.demand <= 0) return "idle"
+  if (h.unmet > 0.01) return apiFallback(p) ? "paid_api" : "outage"
+  return h.usable < 15 ? "tight" : "covered"
+}
+
+function hourPoints(p: Provider, without: SimRun, withR: SimRun): HourPoint[] {
+  return without.hours.map((a, i) => {
+    const b = withR.hours[i]!
+    return {
+      t: new Date(a.t).toISOString(),
+      without_resets: r2(a.week),
+      with_resets: r2(b.week),
+      api_spill_usd_without: r2(a.unmet),
+      api_spill_usd_with: r2(b.unmet),
+      usable_pct_without: r1(a.usable),
+      usable_pct_with: r1(b.usable),
+      demand_usd: r2(a.demand),
+      served_usd_without: r2(a.served),
+      served_usd_with: r2(b.served),
+      unmet_usd_without: r2(a.unmet),
+      unmet_usd_with: r2(b.unmet),
+      outcome_without: outcome(a, p),
+      outcome_with: outcome(b, p),
+      ready_count_without: a.ready,
+      ready_count_with: b.ready,
+      waiting_5h_count_without: a.waiting,
+      waiting_5h_count_with: b.waiting,
+      spent_count_without: a.spent,
+      spent_count_with: b.spent,
+    }
+  })
+}
+
+function swimlanes(run: SimRun): AccountSwimlane[] {
+  return run.accts.map((a, ai) => {
+    const segments: SwimlaneSegment[] = []
+    run.hours.forEach((h) => {
+      const l = h.lanes[ai]!
+      const last = segments[segments.length - 1]
+      const endT = new Date(h.t + H).toISOString()
+      if (last && last.state === l.state) {
+        last.end_t = endT
+        last.end_usable_pct = r1(l.usable)
+        last.week_left_pct = r1(l.week)
+      } else segments.push({ start_t: new Date(h.t).toISOString(), end_t: endT, state: l.state, start_usable_pct: r1(l.usable), end_usable_pct: r1(l.usable), week_left_pct: r1(l.week) })
+    })
+    return {
+      account_id: a.cap.account_id,
+      account_label: a.cap.label,
+      provider: a.cap.provider,
+      tier_weight: a.cap.tier_weight,
+      calibrated: a.cap.calibrated,
+      segments,
+      events: run.events.filter((e) => e.account === a.cap.account_id).map(({ account: _a, before: _b, after: _c, ...e }) => e),
+    }
+  })
+}
+
+/** Runway of each provider over the planning horizon, from the same simulation the chart draws. */
+function runway(): Runway[] {
+  const caps = demoCaps()
+  return PROVIDERS.filter((p) => state.accounts.some((a) => a.provider === p)).map((p) => {
+    const horizon = HORIZON_DAYS * 24
+    const wo = simulate(p, horizon, false, caps)
+    const wi = simulate(p, horizon, true, caps)
+    const dry = (run: SimRun) => run.hours.find((h) => h.unmet > 0.01)?.t ?? null
+    const d0 = dry(wo)
+    const d1 = dry(wi)
+    const days = (t: number | null) => (t === null ? HORIZON_DAYS : r1(Math.max(0, t - NOW) / (24 * H)))
+    const spill = (run: SimRun) => run.hours.reduce((x, h) => x + h.unmet, 0)
+    const hasDemand = wo.hours.some((h) => h.demand > 0)
+    const gained = d0 === null ? 0 : Math.max(0, ((d1 ?? NOW + horizon * H) - d0) / H)
+    return {
+      provider: p,
+      days_runway: days(d0),
+      runs_dry_at: d0 === null ? null : new Date(d0).toISOString(),
+      days_runway_with_resets: days(d1),
+      runs_dry_at_with_resets: d1 === null ? null : new Date(d1).toISOString(),
+      hours_gained: Math.round(gained),
+      api_usd_saved: Math.round(Math.max(0, spill(wo) - spill(wi))),
+      reason: !hasDemand ? "No recent usage" : d0 === null ? "Covers the whole forecast" : "Runs dry before the next natural refill",
+      has_demand: hasDemand,
+      horizon_days: HORIZON_DAYS,
+    }
+  })
+}
+
+/** Model groups with their own limits: Claude's scoped weeklies and Antigravity's families. */
+function modelGroups(caps: AccountCapacity[], provider?: Provider | null): ModelGroupCapacity[] {
+  const out: ModelGroupCapacity[] = []
+  for (const p of PROVIDERS) {
+    if (provider && p !== provider) continue
+    const mine = caps.filter((c) => c.provider === p && c.enabled)
+    const names = [...new Set(mine.flatMap((c) => [...c.scoped_caps.map((x) => x.scope), ...c.families.map((f) => f.family)]))]
+    for (const g of names) {
+      const members = mine.filter((c) => c.scoped_caps.some((x) => x.scope === g) || c.families.some((f) => f.family === g))
+      const total = members.reduce((x, c) => x + c.tier_weight, 0)
+      const share = (c: AccountCapacity) => {
+        const sc = c.scoped_caps.find((x) => x.scope === g)
+        const f = c.families.find((x) => x.family === g)
+        const week = sc ? sc.left_pct : (f?.week_left_pct ?? 0)
+        const usable = c.state === "ready" ? (sc ? (sc.eligible ? Math.min(c.usable_now_pct, sc.left_pct) : 0) : f && f.eligible ? f.usable_now_pct : 0) : 0
+        const resets = sc ? sc.resets_at : (f?.week_resets_at ?? null)
+        return { week: c.state === "needs_signin" ? 0 : week, usable, resets }
+      }
+      const rows = members.map((c) => ({ c, ...share(c) }))
+      out.push({
+        provider: p,
+        group: g,
+        accounts: members.length,
+        ready_accounts: rows.filter((r) => r.usable > 0).length,
+        exhausted_accounts: rows.filter((r) => r.week <= 0).length,
+        usable_now_pct: total > 0 ? r1(rows.reduce((x, r) => x + r.c.tier_weight * r.usable, 0) / total) : 0,
+        week_left_pct: total > 0 ? r1(rows.reduce((x, r) => x + r.c.tier_weight * r.week, 0) / total) : 0,
+        next_reset_at: rows.map((r) => r.resets).filter((x): x is string => !!x).sort()[0] ?? null,
+      })
+    }
   }
   return out
 }
+
+function inGroup(c: AccountCapacity | undefined, group: string | null): boolean {
+  if (!group) return true
+  return !!c && (c.scoped_caps.some((x) => x.scope === group) || c.families.some((f) => f.family === group))
+}
+
+function detailedForecast(horizon: number, provider: Provider | null, group: string | null): DetailedForecast {
+  const caps = demoCaps()
+  const providers = PROVIDERS.filter((p) => (!provider || p === provider) && caps.some((c) => c.provider === p && c.quota_known))
+  const series: DetailedForecast["series"] = {}
+  const lanes: AccountSwimlane[] = []
+  const unlocks: ForecastUnlock[] = []
+  const waste: WasteRisk[] = []
+  let first0: number | null = null
+  let first1: number | null = null
+  let spill0 = 0
+  let spill1 = 0
+  for (const p of providers) {
+    const wo = simulate(p, horizon, false, caps)
+    const wi = simulate(p, horizon, true, caps)
+    series[p] = hourPoints(p, wo, wi)
+    const total = wi.accts.reduce((x, a) => x + a.cap.tier_weight, 0)
+    const byId = new Map(caps.map((c) => [c.account_id, c]))
+    lanes.push(...swimlanes(wi).filter((l) => inGroup(byId.get(l.account_id), group)))
+    for (const e of wi.events) {
+      const c = byId.get(e.account)
+      if (!c || !inGroup(c, group)) continue
+      if ((e.kind === "reset_5h" || e.kind === "reset_7d" || e.kind === "grant_redeem") && e.adds_pct > 0) {
+        unlocks.push({
+          at: e.at,
+          provider: p,
+          account_id: c.account_id,
+          account_label: c.label,
+          kind: e.kind,
+          group: null,
+          adds_account_pct: r1(e.adds_pct),
+          adds_pool_pct: total > 0 ? r1((e.adds_pct * c.tier_weight) / total) : 0,
+          wasted_pct: r1(e.wasted_pct),
+          wasted_usd: r2(e.wasted_usd),
+          calibrated: c.calibrated,
+        })
+      }
+      if (e.kind === "reset_7d" && e.wasted_pct >= 1) {
+        waste.push({ account_id: c.account_id, account_label: c.label, provider: p, group: null, resets_at: e.at, predicted_unused_pct: r1(e.wasted_pct), predicted_unused_usd: r2(e.wasted_usd), calibrated: c.calibrated })
+      }
+    }
+    const f0 = wo.hours.find((h) => h.unmet > 0.01)?.t ?? null
+    const f1 = wi.hours.find((h) => h.unmet > 0.01)?.t ?? null
+    if (f0 !== null && (first0 === null || f0 < first0)) first0 = f0
+    if (f1 !== null && (first1 === null || f1 < first1)) first1 = f1
+    spill0 += wo.hours.reduce((x, h) => x + h.unmet, 0)
+    spill1 += wi.hours.reduce((x, h) => x + h.unmet, 0)
+  }
+  unlocks.sort((x, y) => Date.parse(x.at) - Date.parse(y.at))
+  waste.sort((x, y) => Date.parse(x.resets_at) - Date.parse(y.resets_at))
+  const iso = (t: number | null) => (t === null ? null : new Date(t).toISOString())
+  return {
+    generated_at: at(0),
+    horizon_hours: horizon,
+    provider,
+    group,
+    runway: runway().filter((r) => !provider || r.provider === provider),
+    value: VALUE,
+    series,
+    swimlanes: lanes,
+    unlocks,
+    waste_risks: waste,
+    paid_api: {
+      api_fallback_available: providers.some(apiFallback),
+      first_spill_at_without: iso(first0),
+      first_spill_at_with: iso(first1),
+      total_spill_usd_without: r2(spill0),
+      total_spill_usd_with: r2(spill1),
+      saved_usd: r2(Math.max(0, spill0 - spill1)),
+      providers: state.providers
+        .filter((x) => x.enabled)
+        .map((x) => ({
+          id: x.id,
+          name: x.name,
+          daily_cap_usd: x.daily_cap_usd,
+          monthly_cap_usd: x.monthly_cap_usd,
+          spent_24h_usd: x.health?.spend_today_usd ?? 0,
+          spent_30d_usd: x.health?.spend_month_usd ?? 0,
+          spent_today_usd: x.health?.spend_today_usd ?? 0,
+          spent_month_usd: x.health?.spend_month_usd ?? 0,
+        })),
+    },
+    model_groups: modelGroups(caps, provider).filter((g) => !group || g.group === group),
+    calibration: [
+      { tier_key: "claude_code:max_20x", kind: "seven_day", usd_per_window: 20 * USD_WEEK.claude_code, source: "measured", accounts: 4 },
+      { tier_key: "codex:pro", kind: "seven_day", usd_per_window: USD_WEEK.codex, source: "measured", accounts: 2 },
+      { tier_key: "antigravity:ultra", kind: "seven_day", usd_per_window: 10 * USD_WEEK.antigravity, source: "nominal", accounts: 0 },
+      { tier_key: "muse:standard", kind: "seven_day", usd_per_window: USD_WEEK.muse, source: "nominal", accounts: 0 },
+    ],
+  }
+}
+
+const VALUE = { avoided_api_fallback_usd: 305, recovered_working_hours: 30, recovered_hours_value_usd: 0, forfeited_natural_refill_usd: 18, unused_grant_opportunity_cost: 0, net_value_usd: 287 }
 
 // ---------------------------------------------------------------- derived views
 
@@ -411,31 +786,6 @@ function accountsView(): Account[] {
 
 /** Planning horizon of the demo plan, in days. */
 const HORIZON_DAYS = 14
-
-function runway(): Runway[] {
-  const r = (provider: Provider, d: number, gain: number, saved: number, reason: string): Runway => {
-    const withResets = Math.min(HORIZON_DAYS, +(d + gain / 24).toFixed(1))
-    return {
-      provider,
-      days_runway: Math.min(HORIZON_DAYS, d),
-      runs_dry_at: d >= HORIZON_DAYS ? null : at(d * 24),
-      days_runway_with_resets: withResets,
-      runs_dry_at_with_resets: withResets >= HORIZON_DAYS ? null : at(d * 24 + gain),
-      hours_gained: gain,
-      api_usd_saved: saved,
-      reason,
-      has_demand: true,
-      horizon_days: HORIZON_DAYS,
-    }
-  }
-  const has = (p: Provider) => state.accounts.some((a) => a.provider === p && a.buckets.length)
-  return [
-    has("claude_code") && r("claude_code", CLAUDE_DRY_H / 24, CLAUDE_GAIN_H, 210, "Weekly pool runs dry before the next natural refill"),
-    has("codex") && r("codex", CODEX_DRY_H / 24, CODEX_GAIN_H, 95, "Weekly pool runs dry a few hours before refill"),
-    has("antigravity") && r("antigravity", 153.6 / 24, 0, 0, "Family pool runs dry before the next refill"),
-    has("muse") && r("muse", HORIZON_DAYS, 0, 0, "Allowance outlasts the forecast"),
-  ].filter(Boolean) as Runway[]
-}
 
 /** Headline runway parts, worded like the router's: soonest-dry first, then "14+ days", then no usage. */
 function runwayParts(rw: Runway[]): string[] {
@@ -480,14 +830,286 @@ function summary() {
   parts.push(`${Math.round(cacheHit() * 100)}% cache hit`)
   const needs = attention.filter((a) => a.kind === "needs_signin").length
   if (needs) parts.push(`${needs} account${needs === 1 ? "" : "s"} need${needs === 1 ? "s" : ""} sign-in`)
+  const caps = demoCaps()
   return {
     headline: parts.join(" · "),
     runway: rw,
-    models: state.routes.map((m) => ({ model: m.model, subscription_accounts_available: 0, pooled_remaining_pct: 0, api_fallback_providers: 0 })),
+    models: state.routes.map((m) => modelPool(m, caps)),
     cache_hit_rate_24h: cacheHit(),
     attention,
     auto_consume_enabled: state.autoConsume,
     planner_summary: "Two resets planned this week; one Fable grant on hold",
+    usage_24h: usage24h(),
+  }
+}
+
+/** Truthful per-model pool: ready members of its subscription tiers, weighted by plan; skipped members count as 0. */
+function modelPool(m: ModelRoute, caps: AccountCapacity[]) {
+  const members = caps.filter((c) =>
+    c.enabled &&
+    m.tiers.some((t) => t.target.kind === "subscription_pool" && t.target.provider === c.provider && (t.target.accounts.length === 0 || t.target.accounts.includes(c.account_id))),
+  )
+  const total = members.reduce((x, c) => x + c.tier_weight, 0)
+  const ready = members.filter((c) => c.state === "ready")
+  const next = preview(m.model, caps).next
+  return {
+    model: m.model,
+    subscription_accounts_available: ready.length,
+    pooled_remaining_pct: total > 0 ? Math.round((ready.reduce((x, c) => x + c.tier_weight * c.usable_now_pct, 0) / total) * 10) / 10 : 0,
+    api_fallback_providers: m.tiers.filter((t) => t.target.kind === "api_provider_pool").reduce((x, t) => x + (t.target.kind === "api_provider_pool" ? t.target.providers.length : 0), 0),
+    ready_accounts: ready.length,
+    waiting_accounts: members.filter((c) => c.state === "waiting_5h").length,
+    next_account_id: next?.kind === "subscription" ? next.account_id : null,
+    next_account_label: next?.kind === "subscription" ? next.label : null,
+  }
+}
+
+function usage24h(hours = 24): Usage24h {
+  const u = usage(hours)
+  const all = Object.values(u.by_model)
+  const sum = (f: (t: UsageTotals) => number) => all.reduce((x, t) => x + f(t), 0)
+  const equiv = r2(sum((t) => t.api_equiv_usd))
+  const paid = r2(sum((t) => t.actual_api_usd))
+  return {
+    requests: sum((t) => t.requests),
+    input_tokens: sum((t) => t.input_tokens),
+    output_tokens: sum((t) => t.output_tokens),
+    reasoning_tokens: sum((t) => t.reasoning_tokens),
+    cache_read_tokens: sum((t) => t.cache_read_tokens),
+    cache_write_tokens: sum((t) => t.cache_write_tokens),
+    api_equiv_usd: equiv,
+    actual_api_usd: paid,
+    saved_vs_api_usd: r2(Math.max(0, equiv - paid)),
+    cache_hit_rate: u.overall.cache_hit_rate,
+  }
+}
+
+/** The router's capacity snapshot, worked out from the demo accounts. */
+function snapshot(): PoolCapacitySnapshot {
+  const caps = demoCaps()
+  const rw = runway()
+  const groups = modelGroups(caps)
+  const providers = PROVIDERS.filter((p) => caps.some((c) => c.provider === p)).map((p) => {
+    const pc = deriveProviderCapacity(p, caps, rw.find((r) => r.provider === p))
+    const on = caps.filter((c) => c.provider === p && c.enabled)
+    const measured = on.length > 0 && on.every((c) => c.calibrated)
+    return { ...pc, calibrated: measured, calibration_source: measured ? ("measured" as const) : ("nominal" as const), model_groups: groups.filter((g) => g.provider === p) }
+  })
+  return { generated_at: at(0), providers, accounts: caps }
+}
+
+// ---------------------------------------------------------------- route preview
+
+/** Mirrors the router's `plain_skip_reason`. */
+function plainSkip(code: string): string {
+  const upper = code.toUpperCase()
+  const [head = "", ...rest] = upper.split(":")
+  const tail = rest.join(":")
+  switch (head) {
+    case "DISABLED":
+      return "Disabled"
+    case "NEEDS_SIGNIN":
+    case "VALIDATION_REQUIRED":
+      return "Needs sign-in"
+    case "LOCKED":
+      return "Temporarily locked"
+    case "BREAKER_OPEN":
+      return "Circuit open"
+    case "DAILY_SPEND_CAP":
+    case "MONTHLY_SPEND_CAP":
+      return "Spend cap reached"
+    case "NO_KEYS":
+      return "No API key"
+    case "MODEL_UNSUPPORTED":
+      return "Model not on this plan"
+    case "EXHAUSTED":
+      if (tail.startsWith("FIVE_HOUR") || tail.startsWith("FAMILY_FIVE_HOUR")) return "5h window full"
+      if (tail.startsWith("SEVEN_DAY") || tail.startsWith("FAMILY_SEVEN_DAY")) return "Weekly cap spent"
+      if (tail.startsWith("SCOPED_WEEKLY")) return "Model weekly cap spent"
+      return "Out of quota"
+    default:
+      return upper.startsWith("INELIGIBLE") ? "Not available right now" : "Unavailable"
+  }
+}
+
+function preview(model: string, caps: AccountCapacity[], session?: string): RoutePreview {
+  const report = routeTest(model, session)
+  const byId = new Map(caps.map((c) => [c.account_id, c]))
+  const skipped: PreviewSkip[] = []
+  const chain: string[] = []
+  const skip = (key: string, code: string, resets: string | null) => {
+    if (skipped.some((x) => x.target === key)) return
+    const api = key.startsWith("api:")
+    const id = key.slice(api ? 4 : 5)
+    const label = api ? (state.providers.find((p) => p.id === id)?.name ?? id) : (byId.get(id)?.label ?? id)
+    skipped.push({ target: key, kind: api ? "api" : "subscription", id, label, reason: code, plain_reason: plainSkip(code), resets_at: resets })
+  }
+  for (const key of report.chain) {
+    if (!key.startsWith("acct:")) {
+      chain.push(key)
+      continue
+    }
+    const c = byId.get(key.slice(5))
+    if (!c || c.state === "ready") chain.push(key)
+    else if (c.state === "waiting_5h") skip(key, "EXHAUSTED:five_hour", c.unlock_at)
+    else if (c.state === "week_spent") skip(key, "EXHAUSTED:seven_day", c.unlock_at)
+    else if (c.state === "group_spent") skip(key, "EXHAUSTED:scoped_weekly", c.unlock_at)
+    else if (c.state === "locked") skip(key, "LOCKED:Transient", c.unlock_at)
+    else skip(key, c.state === "disabled" ? "DISABLED" : "NEEDS_SIGNIN", null)
+  }
+  for (const [key, code] of report.skipped) skip(key, code, null)
+  const view = (key: string): PreviewTarget => {
+    if (key.startsWith("api:")) {
+      const id = key.slice(4)
+      return { target: key, kind: "api", provider_id: id, label: state.providers.find((p) => p.id === id)?.name ?? id }
+    }
+    const c = byId.get(key.slice(5))
+    return {
+      target: key,
+      kind: "subscription",
+      account_id: key.slice(5),
+      label: c?.label ?? key.slice(5),
+      provider: c?.provider ?? null,
+      state: c?.state ?? null,
+      usable_now_pct: c?.usable_now_pct ?? null,
+      week_left_pct: c?.week_left_pct ?? null,
+      low: !!c?.low,
+    }
+  }
+  return {
+    model,
+    resolved: report.model,
+    session: session ?? null,
+    ok: chain.length > 0,
+    error: chain.length ? null : (report.error ?? "no capacity on any tier"),
+    next: chain[0] ? view(chain[0]) : null,
+    alternates: chain.slice(1, 4).map(view),
+    fallback_count: Math.max(0, chain.length - 1),
+    skipped,
+  }
+}
+
+/** `next_up`: the three most requested models and who serves each next. */
+function nextUp(caps: AccountCapacity[]): RoutePreview[] {
+  return [...USAGE]
+    .sort((a, b) => b.requests - a.requests)
+    .filter((u) => state.routes.some((r) => r.model === u.model))
+    .slice(0, 3)
+    .map((u) => ({ ...preview(u.model, caps), requests_24h: u.requests }))
+}
+
+// ---------------------------------------------------------------- usage series
+
+const SERIES_TOP = 8
+
+function seriesKey(group: UsageGroup, model: string, target: string): string {
+  if (group === "model") return model
+  if (group === "provider") {
+    if (target.startsWith("api:")) return target
+    return state.accounts.find((a) => `acct:${a.id}` === target)?.provider ?? "unknown"
+  }
+  return target
+}
+
+function seriesLabel(group: UsageGroup, key: string): string {
+  if (key === "other") return "Other"
+  if (group === "model") return key
+  if (key.startsWith("api:")) return state.providers.find((p) => p.id === key.slice(4))?.name ?? key.slice(4)
+  if (key.startsWith("acct:")) return state.accounts.find((a) => a.id === key.slice(5))?.label || key.slice(5)
+  return providerName[key as Provider] ?? key
+}
+
+function usageSeries(hours: number, group: UsageGroup): UsageSeries {
+  const hourly = hours <= 168
+  const step = hourly ? H : 24 * H
+  const count = hourly ? hours : Math.ceil(hours / 24)
+  const start = hourly
+    ? floorHour(NOW) - (hours - 1) * H
+    : (() => {
+        const d = new Date(NOW)
+        d.setUTCHours(0, 0, 0, 0)
+        return d.getTime() - (count - 1) * 24 * H
+      })()
+  const scale = hours <= 24 ? 1 : hours <= 168 ? 6.4 : 26.5
+  // Share of the window's demand that falls in each bucket.
+  const weights = Array.from({ length: count }, (_, i) => (hourly ? shape(start + i * step) : 1 + 0.25 * Math.sin(i)))
+  const wsum = weights.reduce((x, w) => x + w, 0)
+  const totalsBy = new Map<string, SeriesMoney>()
+  const cells: Array<Map<string, SeriesMoney>> = weights.map(() => new Map())
+  for (const u of USAGE) {
+    const apiReqs = Object.entries(u.targets).filter(([k]) => k.startsWith("api:")).reduce((x, [, r]) => x + r, 0)
+    for (const [target, req] of Object.entries(u.targets)) {
+      const share = (req / u.requests) * scale
+      const key = seriesKey(group, u.model, target)
+      const equiv = target.startsWith("api:") ? ((u.paid * req) / apiReqs) * scale : u.equiv * share
+      const paid = target.startsWith("api:") ? equiv : 0
+      const requests = Math.round(u.requests * share)
+      weights.forEach((w, i) => {
+        const cell = cells[i]!.get(key) ?? { requests: 0, api_equiv_usd: 0, actual_api_usd: 0 }
+        cell.requests += Math.round((requests * w) / wsum)
+        cell.api_equiv_usd += (equiv * w) / wsum
+        cell.actual_api_usd += (paid * w) / wsum
+        cells[i]!.set(key, cell)
+      })
+    }
+  }
+  for (const cell of cells) {
+    for (const [k, v] of cell) {
+      const t = totalsBy.get(k) ?? { requests: 0, api_equiv_usd: 0, actual_api_usd: 0 }
+      t.requests += v.requests
+      t.api_equiv_usd += v.api_equiv_usd
+      t.actual_api_usd += v.actual_api_usd
+      totalsBy.set(k, t)
+    }
+  }
+  const ranked = [...totalsBy.entries()].sort((a, b) => b[1].api_equiv_usd - a[1].api_equiv_usd || b[1].requests - a[1].requests)
+  const top = ranked.slice(0, SERIES_TOP).map(([k]) => k)
+  const keys = ranked.length > SERIES_TOP ? [...top, "other"] : top
+  const fold = (m: Map<string, SeriesMoney>): Record<string, SeriesMoney> => {
+    const out: Record<string, SeriesMoney> = {}
+    for (const k of keys) out[k] = { requests: 0, api_equiv_usd: 0, actual_api_usd: 0 }
+    for (const [k, v] of m) {
+      const o = out[top.includes(k) ? k : "other"]!
+      o.requests += v.requests
+      o.api_equiv_usd += v.api_equiv_usd
+      o.actual_api_usd += v.actual_api_usd
+    }
+    for (const k of keys) {
+      out[k]!.api_equiv_usd = r2(out[k]!.api_equiv_usd)
+      out[k]!.actual_api_usd = r2(out[k]!.actual_api_usd)
+    }
+    return out
+  }
+  const hit = cacheHit()
+  const points: UsageSeriesPoint[] = cells.map((m, i) => {
+    const values = fold(m)
+    const all = Object.values(values)
+    const requests = all.reduce((x, v) => x + v.requests, 0)
+    return {
+      t: new Date(start + i * step).toISOString(),
+      requests,
+      api_equiv_usd: r2(all.reduce((x, v) => x + v.api_equiv_usd, 0)),
+      actual_api_usd: r2(all.reduce((x, v) => x + v.actual_api_usd, 0)),
+      cache_hit_rate: requests > 0 ? Math.max(0, Math.min(1, hit + 0.06 * Math.sin(i / 3))) : 0,
+      values,
+    }
+  })
+  const series_keys = keys.map((k) => {
+    const v = k === "other" ? ranked.slice(SERIES_TOP).reduce((x, [, t]) => ({ requests: x.requests + t.requests, api_equiv_usd: x.api_equiv_usd + t.api_equiv_usd, actual_api_usd: x.actual_api_usd + t.actual_api_usd }), { requests: 0, api_equiv_usd: 0, actual_api_usd: 0 }) : totalsBy.get(k)!
+    return { key: k, label: seriesLabel(group, k), requests: v.requests, api_equiv_usd: r2(v.api_equiv_usd), actual_api_usd: r2(v.actual_api_usd) }
+  })
+  const equiv = r2(points.reduce((x, p) => x + p.api_equiv_usd, 0))
+  const paid = r2(points.reduce((x, p) => x + p.actual_api_usd, 0))
+  const tokens = usage24h(hours)
+  return {
+    hours,
+    bucket_kind: hourly ? "hour" : "day",
+    group,
+    start_at: new Date(start).toISOString(),
+    end_at: new Date(start + count * step).toISOString(),
+    totals: { ...tokens, requests: points.reduce((x, p) => x + p.requests, 0), api_equiv_usd: equiv, actual_api_usd: paid, saved_vs_api_usd: r2(Math.max(0, equiv - paid)) },
+    series_keys,
+    points,
   }
 }
 
@@ -693,21 +1315,33 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     state.signedIn = false
     return { authenticated: false, all_sessions_ended: true }
   }
-  if (path === "/api/overview") return { summary: summary(), accounts: accountsView() }
+  if (path === "/api/overview") {
+    const caps = demoCaps()
+    return { capacity: snapshot(), next_up: nextUp(caps), summary: summary(), accounts: accountsView() }
+  }
+  if (path === "/api/route/preview") {
+    const model = q.get("model") ?? ""
+    if (!state.routes.some((r) => r.model === model || r.aliases.includes(model))) throw notFound(`model \`${model}\``)
+    return preview(model, demoCaps(), q.get("session") ?? undefined)
+  }
+  if (path === "/api/usage/series") {
+    const hours = Math.max(1, Math.min(720, Number(q.get("hours") ?? 168)))
+    const group = (q.get("group") ?? "target") as UsageGroup
+    if (!["target", "model", "provider"].includes(group)) throw invalid(`argument \`group\`: expected \`target\`, \`model\` or \`provider\`, got \`${group}\``)
+    return usageSeries(hours, group)
+  }
   if (path === "/api/accounts" && method === "GET") return { accounts: accountsView() }
   if (path === "/api/forecast") {
-    const d = Math.min(30, Math.max(1, Number(q.get("days") ?? 7)))
-    const horizon = d * 24
-    const series: Partial<Record<Provider, ForecastPoint[]>> = {}
-    for (const p of ["claude_code", "codex", "antigravity", "muse"] as Provider[]) {
-      if (state.accounts.some((a) => a.provider === p && a.buckets.length)) series[p] = forecastFor(p, horizon)
-    }
-    return { horizon_hours: horizon, runway: runway(), series, value: { avoided_api_fallback_usd: 305, recovered_working_hours: 30, recovered_hours_value_usd: 0, forfeited_natural_refill_usd: 18, unused_grant_opportunity_cost: 0, net_value_usd: 287 } }
+    const hh = q.get("horizon_hours")
+    const horizon = hh ? Math.max(1, Math.min(720, Number(hh))) : Math.min(30, Math.max(1, Number(q.get("days") ?? 7))) * 24
+    const provider = (q.get("provider") as Provider | null) || null
+    if (provider && !PROVIDERS.includes(provider)) throw invalid(`unknown provider \`${provider}\``)
+    return detailedForecast(horizon, provider, q.get("group") || null)
   }
   if (path === "/api/resets" && method === "GET") {
     return {
       auto_consume_enabled: state.autoConsume,
-      plan: { generated_at: at(-0.05), horizon_hours: 168, recommendations: recommendations(), runway: runway(), value: { avoided_api_fallback_usd: 305, recovered_working_hours: 30, recovered_hours_value_usd: 0, forfeited_natural_refill_usd: 18, unused_grant_opportunity_cost: 0, net_value_usd: 287 }, summary: "" },
+      plan: { generated_at: at(-0.05), horizon_hours: 168, recommendations: recommendations(), runway: runway(), value: VALUE, summary: "" },
       recent_redemptions: state.redemptions,
       policy: policyView(),
     }

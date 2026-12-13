@@ -2,7 +2,7 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
-import type { ApiKeyRecord, AuthSettings, Redemption, SigninProviders } from "../api/types"
+import type { Account, ApiKeyRecord, AuthSettings, Redemption, SigninProviders } from "../api/types"
 import { Access, mcpState, spentThisMonth, utcMonth } from "../views/Access"
 import { Accounts, PROVIDER_ID, configKey, providerSlug, signinBody } from "../views/Accounts"
 import { Resets, policyScope } from "../views/Resets"
@@ -46,12 +46,12 @@ async function spendFirstGrant() {
   render(<Resets />)
   await openGroups()
   await screen.findByText("Weekly reset · Claude Max #1")
-  await user.click(within(planRow("Weekly reset · Claude Max #1")).getByRole("button", { name: /^Spend now/ }))
+  await user.click(within(planRow("Weekly reset · Claude Max #1")).getByRole("button", { name: /^Use reset/ }))
   const dlg = await screen.findByRole("alertdialog")
-  await user.click(within(dlg).getByRole("button", { name: "Spend now" }))
+  await user.click(within(dlg).getByRole("button", { name: "Use reset" }))
 }
 
-describe("Spend now", () => {
+describe("Use reset", () => {
   test("redeemed is the only success", async () => {
     calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("redeemed", "Weekly limit cleared") })
     await spendFirstGrant()
@@ -88,13 +88,15 @@ describe("Spend now", () => {
   })
 
   test("is disabled on hold or when the grant isn't usable now", async () => {
-    calls = stubFetchWithDemo()
+    const list = structuredClone((await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")).accounts)
+    list.find((a) => a.id === "codex-pro-1")!.grants[0]!.usable_now = false
+    calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: list } })
     render(<Resets />)
     await openGroups()
     await screen.findByText("Fable reset · Claude Max #5")
-    expect(screen.getByRole("button", { name: "Spend now: Fable reset on Claude Max #5" })).toBeDisabled()
-    expect(screen.getByRole("button", { name: "Spend now: Week restart on OpenAI Pro #1" })).toBeDisabled()
-    expect(screen.getByRole("button", { name: "Spend now: Weekly reset on Claude Max #1" })).toBeEnabled()
+    expect(screen.getByRole("button", { name: "Use reset: Fable reset on Claude Max #5" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "Use reset: Week restart on OpenAI Pro #1" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "Use reset: Weekly reset on Claude Max #1" })).toBeEnabled()
   })
 
   test("pending and in-flight history rows are neutral, only rejected is critical", async () => {
@@ -164,10 +166,9 @@ describe("Re-sign-in", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Accounts />)
-    await openGroups()
     await screen.findByText("Claude Max #4")
     const before = calls.length
-    await user.click(screen.getByRole("button", { name: "Sign in" }))
+    await user.click(screen.getByRole("button", { name: "Sign in Claude Max #4" }))
     const dlg = await screen.findByRole("dialog")
     await user.click(within(dlg).getByRole("button", { name: "Continue" }))
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/start")).toBe(true))
@@ -178,7 +179,7 @@ describe("Re-sign-in", () => {
     })
     await user.type(await within(dlg).findByLabelText("Address or code you land on"), "https://example.test/cb?code=abc")
     await user.click(within(dlg).getByRole("button", { name: "Finish" }))
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull())
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Sign in Claude Max #4" })).toBeNull())
     const after = await demoFetch<{ accounts: Array<{ id: string; needs_signin: boolean }> }>("GET", "/api/accounts")
     expect(after.accounts.filter((a) => a.id.startsWith("cc-") || a.id.startsWith("claude-"))).toHaveLength(5)
     expect(after.accounts.find((a) => a.id === "cc-max-4")!.needs_signin).toBe(false)
@@ -227,7 +228,6 @@ describe("Sign-in readiness", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Accounts />)
-    await openGroups()
     await screen.findByText("Claude Max #4")
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
     await user.click(screen.getByRole("button", { name: "Add account" }))
@@ -243,7 +243,6 @@ describe("Sign-in readiness", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Accounts />)
-    await openGroups()
     await screen.findByText("Claude Max #4")
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
     await user.click(screen.getByRole("button", { name: "Add account" }))
@@ -290,7 +289,6 @@ describe("Sign-in readiness", () => {
       },
     })
     render(<Accounts />)
-    await openGroups()
     await screen.findByText("Claude Max #4")
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
     await user.click(screen.getByRole("button", { name: "Add account" }))

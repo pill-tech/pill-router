@@ -23,15 +23,16 @@ test("an agent can find and change every reset control", async () => {
   render(<Resets />)
   await openGroups()
   await screen.findByText("Fable reset · Claude Max #5")
-  const entries = agent.snapshot().filter((e) => !e.offPage && e.component !== "more")
+  // `more` and `closed` are the snapshot's own summaries (components left out, closed tabs), not controls.
+  const entries = agent.snapshot().filter((e) => !e.offPage && e.component !== "more" && e.component !== "closed")
   for (const e of entries) expect(e.label, `${e.component} ${e.ref} has no name`).toBeTruthy()
   const labels = entries.map((e) => e.label)
-  for (const l of ["Auto-consume", "Horizon", "Scenario", "Policy for Fable reset on Claude Max #5"]) {
+  for (const l of ["Auto-consume", "Horizon", "Provider", "Model group", "Policy for Fable reset on Claude Max #5"]) {
     expect(labels, `${l} is missing`).toContain(l)
   }
   const r = await agent.act({
     steps: [
-      { ref: "Scenario", action: "setValue", args: ["Without resets"] },
+      { ref: "Horizon", action: "setValue", args: ["24h"] },
       { ref: "Policy for Fable reset on Claude Max #5", action: "setValue", args: ["Suggest"] },
     ],
   })
@@ -39,15 +40,16 @@ test("an agent can find and change every reset control", async () => {
   await vi.waitFor(() =>
     expect(calls.some((c) => c.url === "/api/resets/policy" && (c.body as { mode?: string }).mode === "suggest_only")).toBe(true)
   )
+  expect(calls.some((c) => c.url.startsWith("/api/forecast?horizon_hours=24"))).toBe(true)
 })
 
 test("spending a reset needs the person's approval", async () => {
   render(<Resets />)
   await openGroups()
   await screen.findByText("Fable reset · Claude Max #5")
-  const spend = agent.snapshot().find((e) => !e.offPage && e.label === "Spend now: Weekly reset on Claude Max #1")
-  expect(spend, "Spend now is missing from the snapshot").toBeTruthy()
-  const step = { steps: [{ ref: spend!.ref, action: "press", args: ["Spend now"] }] }
+  const spend = agent.snapshot().find((e) => !e.offPage && e.label === "Use reset: Weekly reset on Claude Max #1")
+  expect(spend, "Use reset is missing from the snapshot").toBeTruthy()
+  const step = { steps: [{ ref: spend!.ref, action: "press", args: ["Use reset"] }] }
 
   approve = false
   const refused = await agent.act(step)
@@ -117,7 +119,7 @@ test("an agent can't change access switches without the person", async () => {
 test("the HTTP OAuth switch needs the person", async () => {
   window.history.replaceState(null, "", "/accounts")
   render(<Accounts />)
-  await openGroups()
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Claude Max #1 details" }))
   await screen.findByRole("switch", { name: "HTTP OAuth for Claude Max #1" })
   const e = agent.snapshot().find((x) => !x.offPage && x.label === "HTTP OAuth for Claude Max #1")
   expect(e?.confirm).toBeTruthy()

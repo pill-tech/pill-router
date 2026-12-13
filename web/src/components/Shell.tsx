@@ -13,7 +13,7 @@ import { Button, Loading, Seg, notifyError } from "./ui"
 
 // Each screen is its own chunk; only the one on screen loads.
 const Overview = lazy(() => import("../views/Overview").then((m) => ({ default: m.Overview })))
-const Resets = lazy(() => import("../views/Resets").then((m) => ({ default: m.Resets })))
+const Forecast = lazy(() => import("../views/Forecast").then((m) => ({ default: m.Forecast })))
 const Routes = lazy(() => import("../views/Routes").then((m) => ({ default: m.Routes })))
 const Accounts = lazy(() => import("../views/Accounts").then((m) => ({ default: m.Accounts })))
 const Usage = lazy(() => import("../views/Usage").then((m) => ({ default: m.Usage })))
@@ -51,7 +51,7 @@ interface NavItem {
 
 const PRIMARY: NavItem[] = [
   { to: "/", label: "Overview", icon: "overview", view: () => <Overview /> },
-  { to: "/resets", label: "Resets", icon: "resets", view: () => <Resets /> },
+  { to: "/forecast", label: "Forecast", icon: "resets", view: () => <Forecast /> },
   { to: "/routes", label: "Routes", icon: "routes", view: () => <Routes /> },
 ]
 const SETUP: NavItem[] = [
@@ -61,12 +61,16 @@ const SETUP: NavItem[] = [
 ]
 const ALL = [...PRIMARY, ...SETUP]
 // The phone tab bar keeps the four screens people check most within thumb reach; the rest sit under More.
-const TABS = ["/", "/resets", "/accounts", "/routes"].map((to) => ALL.find((n) => n.to === to)!)
+const TABS = ["/", "/forecast", "/accounts", "/routes"].map((to) => ALL.find((n) => n.to === to)!)
 const MORE = ALL.filter((n) => !TABS.includes(n))
+
+/** Old paths that still open a screen under its new name. */
+const ALIASES: Record<string, string> = { "/resets": "/forecast" }
 
 function current(path: string): NavItem {
   const clean = path.replace(/\/+$/, "") || "/"
-  return ALL.find((n) => n.to === clean) ?? PRIMARY[0]!
+  const to = ALIASES[clean] ?? clean
+  return ALL.find((n) => n.to === to) ?? PRIMARY[0]!
 }
 
 function AttentionCount({ n }: { n: number }) {

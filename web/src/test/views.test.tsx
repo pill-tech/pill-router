@@ -15,78 +15,74 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
+/** Opens an account's detail drawer from its row and returns the drawer. */
+async function openDrawer(name: string) {
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole("button", { name: `${name} details` }))
+  return await screen.findByRole("dialog", { name })
+}
+
 describe("Accounts", () => {
   test("HTTP OAuth is offered only for Claude Code and Codex", async () => {
+    const user = userEvent.setup()
     render(<Accounts />)
-    await openGroups()
-    await screen.findByText("Claude Max #1")
-    expect(screen.getByRole("switch", { name: "HTTP OAuth for Claude Max #1" })).toBeInTheDocument()
-    expect(screen.getByRole("switch", { name: "HTTP OAuth for OpenAI Pro #1" })).toBeInTheDocument()
-    expect(screen.queryByRole("switch", { name: /HTTP OAuth for Antigravity/ })).toBeNull()
-    expect(screen.queryByRole("switch", { name: /HTTP OAuth for Muse/ })).toBeNull()
-    expect(screen.getAllByText("ACP only").length).toBeGreaterThanOrEqual(3)
+    let drawer = await openDrawer("Claude Max #1")
+    expect(within(drawer).getByRole("switch", { name: "HTTP OAuth for Claude Max #1" })).toBeInTheDocument()
+    await user.click(within(drawer).getByRole("button", { name: "Close" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    drawer = await openDrawer("OpenAI Pro #1")
+    expect(within(drawer).getByRole("switch", { name: "HTTP OAuth for OpenAI Pro #1" })).toBeInTheDocument()
+    await user.click(within(drawer).getByRole("button", { name: "Close" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    drawer = await openDrawer("Antigravity Ultra #1")
+    expect(within(drawer).queryByRole("switch", { name: /HTTP OAuth/ })).toBeNull()
+    expect(within(drawer).getByText("App connection only")).toBeInTheDocument()
   })
 
   test("toggling HTTP OAuth sends a PATCH with CSRF", async () => {
     const user = userEvent.setup()
     render(<Accounts />)
-    await openGroups()
-    const sw = await screen.findByRole("switch", { name: "HTTP OAuth for Claude Max #1" })
-    await user.click(sw)
+    const drawer = await openDrawer("Claude Max #1")
+    await user.click(within(drawer).getByRole("switch", { name: "HTTP OAuth for Claude Max #1" }))
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH" && c.url === "/api/accounts/cc-max-1")).toBe(true))
     const call = calls.find((c) => c.method === "PATCH")!
     expect(call.body).toEqual({ http_oauth_enabled: true })
     expect(call.headers["X-Pill-Router-CSRF"]).toBe("1")
   })
 
-  test("providers start collapsed and open to their accounts", async () => {
-    const user = userEvent.setup()
+  test("providers are always open as flat rows, with no nested accordions", async () => {
     render(<Accounts />)
-    const claude = await screen.findByRole("button", { name: /^Claude Code/ })
-    expect(claude).toHaveAttribute("aria-expanded", "false")
-    expect(claude).toHaveTextContent("5 · 1 issue")
-    expect(screen.getByRole("button", { name: /^Codex/ })).toHaveTextContent("2 accounts")
-    expect(screen.queryByText("Claude Max #1")).toBeNull()
-    expect(screen.queryByRole("button", { name: "Rename Claude Max #1" })).toBeNull()
-    await user.click(claude)
-    expect(claude).toHaveAttribute("aria-expanded", "true")
-    expect(await screen.findByText("Claude Max #1")).toBeInTheDocument()
-    expect(screen.queryByText("OpenAI Pro #1")).toBeNull()
+    const claude = await screen.findByRole("region", { name: "Claude Code" })
+    expect(within(claude).getByText("Claude Max #1")).toBeInTheDocument()
+    expect(within(claude).queryAllByRole("button", { expanded: false })).toHaveLength(0)
+    expect(screen.getByRole("region", { name: "Codex" })).toHaveTextContent("OpenAI Pro #1")
+    // Row actions sit outside the name button.
+    const open = within(claude).getByRole("button", { name: "Claude Max #1 details" })
+    expect(within(open).queryByRole("switch")).toBeNull()
   })
 
   test("an account opens to its quota, 24h usage and banked resets", async () => {
-    const user = userEvent.setup()
     render(<Accounts />)
-    await user.click(await screen.findByRole("button", { name: /^Claude Code/ }))
-    const acct = await screen.findByRole("button", { name: /^Claude Max #1/ })
-    expect(acct).toHaveAttribute("aria-expanded", "false")
-    expect(screen.queryByText(/requests ·/)).toBeNull()
-    await user.click(acct)
-    const panel = document.getElementById(acct.getAttribute("aria-controls")!)!
-    expect(within(panel).getByText("5 hour")).toBeInTheDocument()
-    expect(within(panel).getByText("Fable weekly")).toBeInTheDocument()
-    expect(within(panel).getByText("66% left")).toBeInTheDocument()
-    await waitFor(() => expect(within(panel).getByText(/requests · .* tokens/)).toBeInTheDocument())
-    expect(within(panel).getByText(/^Weekly reset · expires/)).toBeInTheDocument()
-    // Actions stay outside the trigger.
-    expect(within(acct).queryByRole("button")).toBeNull()
-    expect(within(acct).queryByRole("switch")).toBeNull()
+    const drawer = await openDrawer("Claude Max #1")
+    expect(within(drawer).getByText("5 hour")).toBeInTheDocument()
+    expect(within(drawer).getByText("Fable weekly")).toBeInTheDocument()
+    expect(within(drawer).getByText("66% left")).toBeInTheDocument()
+    await waitFor(() => expect(within(drawer).getByText(/requests · .* tokens/)).toBeInTheDocument())
+    expect(within(drawer).getByRole("button", { name: "Use reset: Weekly reset on Claude Max #1" })).toBeInTheDocument()
+    expect(within(drawer).getByText("Measured from use")).toBeInTheDocument()
   })
 
   test("Antigravity accounts show their family quota", async () => {
-    const user = userEvent.setup()
     render(<Accounts />)
-    await user.click(await screen.findByRole("button", { name: /^Antigravity/ }))
-    const acct = await screen.findByRole("button", { name: /^Antigravity Ultra #1/ })
-    await user.click(acct)
-    const panel = document.getElementById(acct.getAttribute("aria-controls")!)!
+    const drawer = await openDrawer("Antigravity Ultra #1")
     const labels = ["Claude + GPT 5h", "Claude + GPT weekly", "Gemini 5h", "Gemini weekly"]
-    const rows = labels.map((l) => within(panel).getByText(l))
+    const rows = labels.map((l) => within(drawer).getByText(l))
     // Each family's 5h window sits right above its weekly one.
     rows.slice(1).forEach((row, i) => expect(rows[i]!.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy())
-    expect(within(panel).getByText("40% left")).toBeInTheDocument()
-    expect(within(panel).getByText("65% left")).toBeInTheDocument()
-    expect(within(panel).getByText("52% left")).toBeInTheDocument()
+    expect(within(drawer).getByText("40% left")).toBeInTheDocument()
+    expect(within(drawer).getByText("65% left")).toBeInTheDocument()
+    expect(within(drawer).getByText("52% left")).toBeInTheDocument()
+    expect(within(drawer).getByText("Estimated from plan")).toBeInTheDocument()
   })
 
   test("API keys are write-only: the form never echoes a saved key", async () => {
@@ -106,12 +102,12 @@ describe("Resets", () => {
     const user = userEvent.setup()
     render(<Resets />)
     await openGroups()
-    const rows = await screen.findAllByRole("button", { name: /^Spend now/ })
+    const rows = await screen.findAllByRole("button", { name: /^Use reset/ })
     const trigger = rows.find((b) => !(b as HTMLButtonElement).disabled)!
     trigger.focus()
     await user.keyboard("{Enter}")
     const dlg = await screen.findByRole("alertdialog")
-    expect(within(dlg).getByRole("heading")).toHaveTextContent(/^Spend/)
+    expect(within(dlg).getByRole("heading")).toHaveTextContent(/^Use/)
     await user.keyboard("{Escape}")
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
     expect(document.activeElement).toBe(trigger)
@@ -133,7 +129,7 @@ describe("Resets", () => {
     expect(await screen.findByText("Weekly reset · Claude Max #1")).toBeInTheDocument()
     expect(screen.getByText("Fable reset · Claude Max #5")).toBeInTheDocument()
     expect(screen.getByRole("radiogroup", { name: "Policy for Weekly reset on Claude Max #1" })).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Spend now: Weekly reset on Claude Max #1" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Use reset: Weekly reset on Claude Max #1" })).toBeInTheDocument()
     expect(screen.queryByText("Week restart · OpenAI Pro #1")).toBeNull()
   })
 
@@ -187,10 +183,10 @@ describe("App", () => {
   test("the shell renders navigation and the overview answer", async () => {
     render(<App />)
     const nav = await screen.findByRole("navigation", { name: "Main" })
-    for (const label of ["Overview", "Resets", "Routes", "Accounts", "Usage", "Access"]) {
+    for (const label of ["Overview", "Forecast", "Routes", "Accounts", "Usage", "Access"]) {
       expect(within(nav).getByRole("link", { name: new RegExp(`^${label}`) })).toBeInTheDocument()
     }
-    expect(await screen.findByText("3.8 days")).toBeInTheDocument()
+    expect(await screen.findByRole("heading", { level: 2, name: /^0% Codex usable until/ })).toBeInTheDocument()
     await act(async () => {})
   })
 
@@ -199,7 +195,7 @@ describe("App", () => {
     window.history.replaceState(null, "", "/usage")
     render(<App />)
     const bar = await screen.findByRole("navigation", { name: "Primary" })
-    expect(within(bar).getAllByRole("link").map((a) => a.textContent)).toEqual(["Overview", "Resets", expect.stringMatching(/^Accounts/), "Routes"])
+    expect(within(bar).getAllByRole("link").map((a) => a.textContent)).toEqual(["Overview", "Forecast", expect.stringMatching(/^Accounts/), "Routes"])
     const more = within(bar).getByRole("button", { name: "More" })
     expect(more).toHaveAttribute("data-active")
     await user.click(more)
@@ -214,19 +210,23 @@ describe("App", () => {
 })
 
 describe("Rename account", () => {
+  async function openRename(name: string) {
+    const user = userEvent.setup()
+    const drawer = await openDrawer(name)
+    await user.click(within(drawer).getByRole("button", { name: `Rename ${name}` }))
+    return await screen.findByRole("dialog", { name: `Rename ${name}` })
+  }
+
   test("a blank label cannot be saved", async () => {
     const user = userEvent.setup()
     render(<Accounts />)
-    await openGroups()
-    await screen.findByText("Claude Max #1")
-    await user.click(screen.getByRole("button", { name: "Rename Claude Max #1" }))
-    const dialog = await screen.findByRole("dialog")
+    const dialog = await openRename("Claude Max #1")
     const input = within(dialog).getByLabelText("Label")
     await user.clear(input)
     await user.type(input, "   ")
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled()
     await user.keyboard("{Enter}")
-    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    expect(screen.getByRole("dialog", { name: "Rename Claude Max #1" })).toBeInTheDocument()
     expect(calls.some((c) => c.method === "PATCH")).toBe(false)
   })
 
@@ -236,25 +236,27 @@ describe("Rename account", () => {
       "PATCH /api/accounts/cc-max-1": reply(400, { error: { type: "invalid_request", message: "`label` cannot contain control characters" } }),
     })
     render(<Accounts />)
-    await openGroups()
-    await screen.findByText("Claude Max #1")
-    await user.click(screen.getByRole("button", { name: "Rename Claude Max #1" }))
-    const dialog = await screen.findByRole("dialog")
+    const dialog = await openRename("Claude Max #1")
     const input = within(dialog).getByLabelText("Label")
     await user.clear(input)
     await user.type(input, "Other{Enter}")
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("control characters")
-    expect(screen.getByText("Claude Max #1")).toBeInTheDocument()
+    expect(screen.getAllByText("Claude Max #1").length).toBeGreaterThan(0)
+  })
+
+  test("the overview's rename link opens the dialog for that account", async () => {
+    window.history.replaceState(null, "", "/accounts?rename=cc-max-3")
+    render(<Accounts />)
+    const dialog = await screen.findByRole("dialog", { name: "Rename Claude Max #3" })
+    expect((within(dialog).getByLabelText("Label") as HTMLInputElement).value).toBe("Claude Max #3")
+    window.history.replaceState(null, "", "/")
   })
 
   // Demo state persists within this file, so the rename runs last on its own account.
   test("sends the trimmed label and shows it in the list", async () => {
     const user = userEvent.setup()
     render(<Accounts />)
-    await openGroups()
-    await screen.findByText("Claude Max #2")
-    await user.click(screen.getByRole("button", { name: "Rename Claude Max #2" }))
-    const dialog = await screen.findByRole("dialog")
+    const dialog = await openRename("Claude Max #2")
     const input = within(dialog).getByLabelText("Label") as HTMLInputElement
     expect(input.value).toBe("Claude Max #2")
     await user.clear(input)
@@ -274,15 +276,11 @@ describe("Accounts edge cases", () => {
   }
 
   test("a failed usage request says usage is unavailable, not that there were none", async () => {
-    const user = userEvent.setup()
     calls = stubFetchWithDemo({ "GET /api/usage": reply(500, { error: { type: "internal", message: "boom" } }) })
     render(<Accounts />)
-    await user.click(await screen.findByRole("button", { name: /^Claude Code/ }))
-    const acct = await screen.findByRole("button", { name: /^Claude Max #1/ })
-    await user.click(acct)
-    const panel = document.getElementById(acct.getAttribute("aria-controls")!)!
-    expect(await within(panel).findByText("Usage unavailable")).toBeInTheDocument()
-    expect(within(panel).queryByText("No requests")).toBeNull()
+    const drawer = await openDrawer("Claude Max #1")
+    expect(await within(drawer).findByText("Usage unavailable")).toBeInTheDocument()
+    expect(within(drawer).queryByText("No requests")).toBeNull()
   })
 
   test("accounts without a label are named by id in every control", async () => {
@@ -291,16 +289,16 @@ describe("Accounts edge cases", () => {
     target.label = ""
     calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: list } })
     render(<Accounts />)
-    await openGroups()
+    const drawer = await openDrawer("cc-max-1")
     for (const name of ["Check cc-max-1", "Rename cc-max-1", "Remove cc-max-1"]) {
-      expect(await screen.findByRole("button", { name })).toBeInTheDocument()
+      expect(within(drawer).getByRole("button", { name })).toBeInTheDocument()
     }
-    expect(screen.getByRole("switch", { name: "Enable cc-max-1" })).toBeInTheDocument()
-    expect(screen.getByRole("switch", { name: "HTTP OAuth for cc-max-1" })).toBeInTheDocument()
+    expect(within(drawer).getByRole("switch", { name: "Enable cc-max-1" })).toBeInTheDocument()
+    expect(within(drawer).getByRole("switch", { name: "HTTP OAuth for cc-max-1" })).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Check " })).toBeNull()
   })
 
-  test("a collapsed provider flags accounts that need a sign-in or verification", async () => {
+  test("a provider flags accounts that need a sign-in or verification", async () => {
     const list = await demoAccounts()
     for (const a of list) {
       a.needs_signin = false
@@ -312,18 +310,13 @@ describe("Accounts edge cases", () => {
     ag.validation_required = true
     calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: list } })
     render(<Accounts />)
-    const codexGroup = await screen.findByRole("button", { name: /^Codex/ })
-    expect(codexGroup).toHaveAttribute("aria-expanded", "false")
+    const codexGroup = await screen.findByRole("region", { name: "Codex" })
     expect(within(codexGroup).getByText("1 needs sign-in")).toHaveClass("tag-crit")
-    const agGroup = screen.getByRole("button", { name: /^Antigravity/ })
-    expect(agGroup).toHaveAttribute("aria-expanded", "false")
+    expect(within(codexGroup).getByRole("button", { name: "Sign in OpenAI Pro #1" })).toBeInTheDocument()
+    const agGroup = screen.getByRole("region", { name: "Antigravity" })
     expect(within(agGroup).getByText("1 to verify")).toHaveClass("tag-crit")
-    const muse = screen.getByRole("button", { name: /^Muse/ })
+    const muse = screen.getByRole("region", { name: "Muse" })
     expect(within(muse).queryByText(/sign-in|verify|need action/)).toBeNull()
-    // Every group still starts collapsed.
-    for (const h of screen.getAllByRole("heading", { level: 3 })) {
-      expect(within(h).getByRole("button")).toHaveAttribute("aria-expanded", "false")
-    }
   })
 
   test("accounts of a provider the portal does not know yet are still listed", async () => {
@@ -331,10 +324,9 @@ describe("Accounts edge cases", () => {
     const extra = { ...list[0], id: "zeta-1", label: "Zeta #1", provider: "zeta" as Provider, grants: [], buckets: [] }
     calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: [...list, extra] } })
     render(<Accounts />)
-    const groups = await screen.findAllByRole("heading", { level: 3 })
+    await screen.findByText("Zeta #1")
+    const groups = screen.getAllByRole("heading", { level: 3 })
     expect(groups[groups.length - 1]).toHaveTextContent(/^zeta/)
-    await openGroups()
-    expect(await screen.findByText("Zeta #1")).toBeInTheDocument()
   })
 
   test("criticalBadge ignores disabled accounts and summarises mixes", () => {

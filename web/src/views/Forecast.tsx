@@ -1,0 +1,596 @@
+import { useState } from "react"
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
+import { isDemo, post } from "../api/client"
+import type {
+  Account,
+  AccountGrant,
+  ConsumeMode,
+  DetailedForecast,
+  EffectiveConsume,
+  ForecastUnlock,
+  Provider,
+  Recommendation,
+  RedemptionStatus,
+  ResetPolicy,
+  ResetPolicyBody,
+  ResetsResponse,
+} from "../api/types"
+import { CapBar } from "../components/Capacity"
+import { EVENT_WORD, ForecastChart, Swimlanes, type ChartMark } from "../components/ForecastChart"
+import { Icon } from "../components/Icon"
+import { Bar, BlockError, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, run } from "../components/ui"
+import { accountName, ago, hours, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
+import { reportSpend, scheduledAt, spendReset } from "../lib/resets"
+import { invalidate, useNow, useResource } from "../lib/resource"
+import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
+import { providerGroups } from "./Accounts"
+
+export { reportSpend }
+
+interface GrantRow {
+  grant: AccountGrant
+  account: Account
+  rec: Recommendation | undefined
+}
+
+function whenNote(r: Recommendation | undefined, provider: Provider): string {
+  if (!r) return "Not planned"
+  if (r.effective_mode === "hold" || r.action.type === "hold") return "On hold"
+  if (r.action.type === "spend_now") return "Due now"
+  if (r.trigger === "shortfall_rescue") return `When ${providerShort[provider] ?? provider} runs dry`
+  if (r.trigger === "expiry_harvest") return "Before it expires"
+  if (r.action.type === "wait") return "Waiting"
+  return ""
+}
+
+/**
+ * When a recommendation will spend its reset, or null when it is not
+ * planned (no time, or on hold). The chart marks and the group summary both
+ * use this, so they never disagree. The plan's own mode wins over the
+ * grant's (`fallbackMode`), which only applies without one.
+ */
+export function plannedAt(r: Recommendation | undefined, fallbackMode?: EffectiveConsume): string | null {
+  const at = scheduledAt(r)
+  if (!at || !r) return null
+  const mode = r.effective_mode ?? fallbackMode
+  return mode === "hold" || r.action.type === "hold" ? null : at
+}
+
+/** `3 resets · 1 scheduled`, or `· 2 ready` when none is scheduled. */
+export function resetSummary(rows: GrantRow[]): string {
+  const scheduled = rows.filter((r) => plannedAt(r.rec, r.grant.effective_mode)).length
+  const ready = rows.filter((r) => r.grant.usable_now).length
+  const tail = scheduled ? `${scheduled} scheduled` : ready ? `${ready} ready` : null
+  return [plural(rows.length, "reset"), tail].filter(Boolean).join(" · ")
+}
+
+export type PolicyScope = "grant" | "provider" | "global"
+
+/** Where a grant's effective mode comes from, following the router's resolution order. */
+export function policyScope(policy: ResetPolicy, provider: Provider, grantId: string): PolicyScope {
+  const grant = policy.per_grant[grantId] ?? "inherit"
+  const prov = policy.per_provider[provider] ?? "inherit"
+  if (grant === "hold") return "grant"
+  if (grant === "inherit" && prov === "hold") return "provider"
+  if (!policy.auto_consume_enabled) return "global"
+  if (grant !== "inherit") return "grant"
+  if (prov !== "inherit") return "provider"
+  return "global"
+}
+
+/** `~$12 est.` only for a measured tier; an estimated tier shows no dollars at all. */
+export function wasteDollars(w: { calibrated: boolean; predicted_unused_usd: number }): string | null {
+  return w.calibrated && w.predicted_unused_usd > 0 ? `~${usd(w.predicted_unused_usd, 0)} est.` : null
+}
+
+/** Horizon choices, in hours. */
+export const HORIZONS = [
+  { value: "24", label: "24h" },
+  { value: "48", label: "48h" },
+  { value: "168", label: "7d" },
+  { value: "336", label: "14d" },
+] as const
+type Horizon = (typeof HORIZONS)[number]["value"]
+
+export function forecastPath(horizon: string, provider: string, group: string): string {
+  const q = new URLSearchParams({ horizon_hours: horizon })
+  if (provider !== "all") q.set("provider", provider)
+  if (group !== "all") q.set("group", group)
+  return `/api/forecast?${q.toString()}`
+}
+
+const MODE_NAME: Record<EffectiveConsume, string> = { auto: "Auto", suggest_only: "Suggest", hold: "Hold" }
+
+const POLICY_ITEMS = (autoConsume: boolean) => [
+  { value: "inherit" as ConsumeMode, label: "Default" },
+  { value: "auto" as ConsumeMode, label: "Auto", disabled: !autoConsume },
+  { value: "suggest_only" as ConsumeMode, label: "Suggest" },
+  { value: "hold" as ConsumeMode, label: "Hold" },
+]
+
+const STATUS_TAG: Record<RedemptionStatus, { text: string; cls: string }> = {
+  redeemed: { text: "Spent", cls: "tag tag-mu" },
+  rejected: { text: "Rejected", cls: "tag tag-crit" },
+  ambiguous: { text: "Checking", cls: "tag tag-line" },
+  in_flight: { text: "In progress", cls: "tag tag-line" },
+  pending: { text: "Queued", cls: "tag tag-line" },
+}
+
+function PlanRow({
+  row,
+  now,
+  autoConsume,
+  policy,
+  setPolicy,
+}: {
+  row: GrantRow
+  now: number
+  autoConsume: boolean
+  policy: ResetPolicy | null
+  setPolicy: (b: ResetPolicyBody) => void
+}) {
+  const { grant: g, account: a, rec } = row
+  const scheduled = scheduledAt(rec)
+  const expSoon = !!g.expires_at && Date.parse(g.expires_at) - now < 48 * 3_600_000
+  const mode = g.effective_mode
+  const scope = g.scope.type === "all_models" ? "All models" : `${scopeName(g.scope.value)} only`
+  const source = policy ? policyScope(policy, a.provider, g.id) : null
+  const sourceName = source === "provider" ? (providerShort[a.provider] ?? a.provider) : source === "global" ? "default" : null
+  const pinned = policy ? (policy.per_grant[g.id] ?? "inherit") : null
+  const blocked = mode === "hold" || !g.usable_now
+  return (
+    <div className="row plan">
+      <div className="when">
+        {scheduled ? when(scheduled, now) : "—"}
+        <span>{whenNote(rec, a.provider)}</span>
+      </div>
+      <div className="t what">
+        <b>
+          {g.label} · {a.label}
+        </b>
+        {rec?.reason ? <span className="sub">{rec.reason}</span> : null}
+        <div className="tags">
+          {g.scope.type === "scoped" ? <span className="tag tag-mu">{scope}</span> : null}
+          <span className="tag tag-mu">{g.restarts_week ? "Restarts the week" : "Keeps reset date"}</span>
+          {g.expires_at ? <span className={expSoon ? "tag tag-crit" : "tag tag-mu"}>Expires {when(g.expires_at, now)}</span> : null}
+          <span className="tag tag-line">
+            {MODE_NAME[mode]}
+            {sourceName ? ` · ${sourceName}` : ""}
+          </span>
+        </div>
+      </div>
+      <div className="gain">
+        {rec && rec.hours_gained > 0 ? `+${hours(rec.hours_gained)}` : "—"}
+        {g.scope.type === "scoped" && rec && rec.hours_gained > 0 ? ` ${scopeName(g.scope.value)}` : ""}
+        <span>{rec && rec.api_usd_saved > 0 ? `~${usd(rec.api_usd_saved, 0)}` : ""}</span>
+      </div>
+      <div className="acts">
+        <Confirm
+          trigger="Use reset"
+          title={`Use ${g.label} on ${a.label}?`}
+          description={
+            g.restarts_week
+              ? "Clears the limit now and restarts this account's week; its upcoming natural refill is lost."
+              : "Clears the limit now. The account keeps its reset date."
+          }
+          confirmLabel="Use reset"
+          agentNote={`Redeems banked reset ${g.label} on ${a.label}`}
+          disabled={blocked}
+          triggerLabel={`Use reset: ${g.label} on ${a.label}`}
+          onConfirm={() => spendReset(g.id)}
+        />
+        <Seg label={`Policy for ${g.label} on ${a.label}`} size="sm" value={pinned} onChange={(m) => setPolicy({ grant_id: g.id, mode: m })} items={POLICY_ITEMS(autoConsume)} />
+      </div>
+    </div>
+  )
+}
+
+function UnlockRow({ u, now }: { u: ForecastUnlock; now: number }) {
+  return (
+    <div className="row unl-row">
+      <span className="num when">{when(u.at, now)}</span>
+      <span className="t">
+        <b>{u.account_label}</b>
+        <span className="sub">
+          {EVENT_WORD[u.kind]}
+          {u.group ? ` · ${scopeName(u.group)}` : ""}
+        </span>
+      </span>
+      <span className="r num fig">
+        +{pct(u.adds_account_pct)}
+        <span>+{pct(u.adds_pool_pct)} pool</span>
+      </span>
+    </div>
+  )
+}
+
+/** Chronological list of what comes back, for the phone in place of swimlanes. */
+function NextUnlocks({ unlocks, now }: { unlocks: ForecastUnlock[]; now: number }) {
+  const list = unlocks.filter((u) => u.adds_account_pct > 0).slice(0, 8)
+  if (list.length === 0) return <Empty>Nothing unlocks in this window.</Empty>
+  return (
+    <div className="rows">
+      {list.map((u) => (
+        <UnlockRow key={`${u.account_id}-${u.at}-${u.kind}`} u={u} now={now} />
+      ))}
+    </div>
+  )
+}
+
+function SpendBar({ spent, cap, what }: { spent: number; cap: number | null; what: string }) {
+  if (cap == null) return <span className="mu">{usd(spent)} · no cap</span>
+  const ratio = cap > 0 ? (spent / cap) * 100 : 0
+  return (
+    <span className="spend">
+      <Bar value={ratio} low={ratio >= 80} label={`${Math.round(ratio)}% of ${what} cap`} />
+      <span className="num">
+        {usd(spent)} of {usd(cap, 0)}
+      </span>
+    </span>
+  )
+}
+
+function ForecastTabs({ data, now, onGroup }: { data: DetailedForecast; now: number; onGroup: (g: string) => void }) {
+  const [tab, setTab] = useState("unlocks")
+  const p = data.paid_api
+  return (
+    <Tabs className="ftabs" value={tab} onValueChange={(v) => v && setTab(String(v))}>
+      <TabsList aria-label="Forecast details">
+        <TabsTab value="unlocks">Unlocks</TabsTab>
+        <TabsTab value="waste">Waste risk</TabsTab>
+        <TabsTab value="paid">Paid API</TabsTab>
+        <TabsTab value="groups">Model groups</TabsTab>
+      </TabsList>
+      <TabsPanel value="unlocks">
+        {data.unlocks.length === 0 ? (
+          <Empty>Nothing unlocks in this window.</Empty>
+        ) : (
+          <div className="rows">
+            {data.unlocks.map((u) => (
+              <UnlockRow key={`${u.account_id}-${u.at}-${u.kind}-${u.group ?? ""}`} u={u} now={now} />
+            ))}
+          </div>
+        )}
+      </TabsPanel>
+      <TabsPanel value="waste">
+        {data.waste_risks.length === 0 ? (
+          <Empty>No quota is set to go unused.</Empty>
+        ) : (
+          <div className="rows">
+            {data.waste_risks.map((w) => {
+              const dollars = wasteDollars(w)
+              return (
+                <div className="row waste-row" key={`${w.account_id}-${w.resets_at}-${w.group ?? ""}`}>
+                  <span className="t">
+                    <b>{w.account_label}</b>
+                    <span className="sub">
+                      Resets {when(w.resets_at, now)}
+                      {w.group ? ` · ${scopeName(w.group)}` : ""}
+                      {w.calibrated ? "" : " · estimated"}
+                    </span>
+                  </span>
+                  <span className="r num fig">
+                    {pct(w.predicted_unused_pct)} unused
+                    {dollars ? <span>{dollars}</span> : null}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </TabsPanel>
+      <TabsPanel value="paid">
+        <dl className="paid-kv num">
+          <div>
+            <dt>First paid hour</dt>
+            <dd>
+              {p.first_spill_at_with ? when(p.first_spill_at_with, now) : "None"}
+              <span className="mu">without resets {p.first_spill_at_without ? when(p.first_spill_at_without, now) : "none"}</span>
+            </dd>
+          </div>
+          <div>
+            <dt>Paid API spend</dt>
+            <dd>
+              {usd(p.total_spill_usd_with)}
+              <span className="mu">without resets {usd(p.total_spill_usd_without)}</span>
+            </dd>
+          </div>
+          <div>
+            <dt>Saved by resets</dt>
+            <dd>{usd(p.saved_usd)}</dd>
+          </div>
+        </dl>
+        {!p.api_fallback_available ? <p className="mu paid-none">No paid API is set up as a fallback.</p> : null}
+        {p.providers.length > 0 ? (
+          <div className="rows">
+            {p.providers.map((x) => (
+              <div className="row paid-row" key={x.id}>
+                <span className="t">
+                  <b>{x.name || x.id}</b>
+                  <span className="sub num">
+                    {usd(x.spent_24h_usd)} last 24h · {usd(x.spent_30d_usd)} last 30 days
+                  </span>
+                </span>
+                <span className="paid-bar">
+                  <span className="lbl">Today (UTC)</span>
+                  <SpendBar spent={x.spent_today_usd} cap={x.daily_cap_usd} what="daily" />
+                </span>
+                <span className="paid-bar">
+                  <span className="lbl">This month (UTC)</span>
+                  <SpendBar spent={x.spent_month_usd} cap={x.monthly_cap_usd} what="monthly" />
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </TabsPanel>
+      <TabsPanel value="groups">
+        {data.model_groups.length === 0 ? (
+          <Empty>No model groups with their own limits.</Empty>
+        ) : (
+          <div className="mgroups">
+            {data.model_groups.map((g) => (
+              <button type="button" className="mgroup" key={`${g.provider}-${g.group}`} onClick={() => onGroup(g.group)} aria-label={`Chart ${scopeName(g.group)} on ${providerName[g.provider] ?? g.provider}`}>
+                <span className="mg-h">
+                  <b>{scopeName(g.group)}</b>
+                  <span className="mu">{providerShort[g.provider] ?? g.provider}</span>
+                </span>
+                <span className="mg-v num">{pct(g.usable_now_pct)}</span>
+                <CapBar fill={{ solid: g.usable_now_pct, hatched: Math.max(0, g.week_left_pct - g.usable_now_pct) }} size="week" />
+                <span className="sub num">
+                  {g.week_left_pct > g.usable_now_pct ? `${pct(g.week_left_pct - g.usable_now_pct)} trapped · ` : ""}
+                  {g.ready_accounts} of {g.accounts} ready
+                  {g.next_reset_at ? ` · resets ${when(g.next_reset_at, now)}` : ""}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+      </TabsPanel>
+    </Tabs>
+  )
+}
+
+export function Forecast() {
+  const now = useNow()
+  const [horizon, setHorizon] = useState<Horizon>("168")
+  const [provider, setProvider] = useState<string>("all")
+  const [group, setGroup] = useState<string>("all")
+  const resets = useResource<ResetsResponse>("/api/resets")
+  // A newer selection replaces the request in flight; its reply is dropped.
+  const forecast = useResource<DetailedForecast>(forecastPath(horizon, provider, group))
+  const accounts = useResource<{ accounts: Account[] }>("/api/accounts")
+  // Newer routers return the stored overrides with the plan; otherwise use what the last change returned.
+  const [lastPolicy, setLastPolicy] = useState<ResetPolicy | null>(null)
+  const policy = resets.data?.policy ?? lastPolicy
+  const setPolicy = (body: ResetPolicyBody, ok?: string) =>
+    void run(async () => {
+      const r = await post<{ policy: ResetPolicy }>("/api/resets/policy", body)
+      if (r?.policy) setLastPolicy(r.policy)
+      invalidate()
+    }, ok)
+
+  const plan = resets.data?.plan
+  const fc = forecast.data
+  const runway = sortRunway(plan?.runway ?? fc?.runway ?? [])
+  const lead = runway[0]
+  const accts = accounts.data?.accounts ?? []
+  const chartProvider: Provider | null = provider !== "all" ? (provider as Provider) : (sortRunway(fc?.runway ?? []).find((r) => (fc?.series[r.provider]?.length ?? 0) > 0)?.provider ?? (Object.keys(fc?.series ?? {})[0] as Provider | undefined) ?? null)
+  const points = chartProvider ? (fc?.series[chartProvider] ?? []) : []
+  const lanes = (fc?.swimlanes ?? []).filter((l) => !chartProvider || l.provider === chartProvider)
+  const autoConsume = resets.data?.auto_consume_enabled ?? true
+
+  const recs = plan?.recommendations ?? []
+  const rows: GrantRow[] = accts
+    .flatMap((a) => a.grants.map((g) => ({ grant: g, account: a, rec: recs.find((r) => r.grant_id === g.id) })))
+    .sort((x, y) => {
+      const tx = x.rec?.scheduled_at ? Date.parse(x.rec.scheduled_at) : Infinity
+      const ty = y.rec?.scheduled_at ? Date.parse(y.rec.scheduled_at) : Infinity
+      return tx - ty
+    })
+  const marks: ChartMark[] = chartProvider
+    ? recs
+        .filter((r) => r.provider === chartProvider)
+        .flatMap((r) => {
+          const t = plannedAt(r)
+          return t ? [{ t, label: `Reset · ${accountName(r.account_id, accts)}` }] : []
+        })
+    : []
+  const grantProviders = providerGroups(accts.filter((a) => a.grants.length > 0))
+  const providerItems = [{ value: "all", label: "All providers" }, ...providerGroups(accts).map((p) => ({ value: p, label: providerName[p] ?? p }))]
+  const groups = [...new Set((fc?.model_groups ?? []).map((g) => g.group))]
+  const groupItems = [{ value: "all", label: "All models" }, ...[...new Set([...groups, ...(group !== "all" ? [group] : [])])].map((g) => ({ value: g, label: scopeName(g) }))]
+  const hLabel = HORIZONS.find((h) => h.value === horizon)!.label
+
+  return (
+    <>
+      <div className="tbar">
+        <h1>Forecast</h1>
+        {isDemo ? <span className="demo-flag">Demo</span> : null}
+        <SwitchRow
+          label="Auto-consume"
+          checked={autoConsume}
+          disabled={!resets.data}
+          onChange={(v) => setPolicy({ auto_consume_enabled: v }, v ? "Auto-consume on" : "Auto-consume off")}
+        >
+          <span>Auto-consume {autoConsume ? "on" : "off"}</span>
+        </SwitchRow>
+      </div>
+
+      <ReloadNotice resources={[resets, forecast, accounts]} />
+
+      {resets.error && !resets.data ? (
+        <BlockError error={resets.error} what="the reset plan" onRetry={resets.reload} />
+      ) : !resets.data ? (
+        <div className="answer" role="status" aria-label="Loading reset plan">
+          <Skel w="min(420px, 80%)" h={40} />
+          <Skel w={180} h={24} />
+        </div>
+      ) : (
+        <div className="answer">
+          <h2 className="lead">
+            {lead ? (
+              runwayState(lead) === "idle" ? (
+                <span className="rest">No usage yet</span>
+              ) : lead.hours_gained > 0 ? (
+                <>
+                  <span className="hit">{runwayLabel(lead, true)}</span> <span className="rest">with smart resets</span>
+                </>
+              ) : (
+                <>
+                  <span className="hit">{runwayLabel(lead)}</span>{" "}
+                  <span className="rest">
+                    of {providerShort[lead.provider]}
+                    {runwayState(lead) === "depletes" ? " left" : ""}
+                  </span>
+                </>
+              )
+            ) : (
+              <span className="rest">No forecast yet</span>
+            )}
+          </h2>
+          {lead ? (
+            <p className="also">
+              {lead.hours_gained > 0 ? (
+                <span>
+                  <b>+{hours(lead.hours_gained)}</b> on {runwayLabel(lead)}
+                </span>
+              ) : (
+                <span>No reset needed</span>
+              )}
+            </p>
+          ) : null}
+        </div>
+      )}
+
+      <section className="sec" aria-labelledby="fc-h" style={{ marginTop: 8 }}>
+        <div className="sec-h">
+          <h2 id="fc-h">{chartProvider ? `${providerShort[chartProvider] ?? chartProvider}${group !== "all" ? ` ${scopeName(group)}` : ""}, next ${hLabel}` : `Next ${hLabel}`}</h2>
+          <Stamp at={forecast.updatedAt} loading={forecast.loading && !!fc} />
+        </div>
+        <div className="ctrl-row">
+          <Seg label="Horizon" size="sm" value={horizon} onChange={setHorizon} items={HORIZONS.map((h) => ({ value: h.value, label: h.label }))} />
+          <Pick label="Provider" size="sm" value={provider} onChange={setProvider} items={providerItems} />
+          <Pick label="Model group" size="sm" value={group} onChange={setGroup} items={groupItems} />
+        </div>
+        {forecast.error && !fc ? (
+          <BlockError error={forecast.error} what="the forecast" onRetry={forecast.reload} />
+        ) : !fc ? (
+          <div role="status" aria-label="Loading forecast">
+            <Skel w="100%" h={240} />
+          </div>
+        ) : points.length === 0 ? (
+          <Empty>No usage history yet. The forecast appears after the first requests.</Empty>
+        ) : (
+          <>
+            <ForecastChart
+              points={points}
+              horizonHours={fc.horizon_hours}
+              marks={marks}
+              now={now}
+              title={`${providerName[chartProvider!] ?? chartProvider} usable capacity over the next ${hLabel}`}
+            />
+            {lanes.length > 0 ? (
+              <div className="hide-phone">
+                <Swimlanes lanes={lanes} points={points} horizonHours={fc.horizon_hours} now={now} />
+              </div>
+            ) : null}
+            <div className="show-phone">
+              <h3 className="sub-h">Next unlocks</h3>
+              <NextUnlocks unlocks={fc.unlocks.filter((u) => !chartProvider || u.provider === chartProvider)} now={now} />
+            </div>
+            <ForecastTabs data={fc} now={now} onGroup={setGroup} />
+          </>
+        )}
+      </section>
+
+      <section className="sec" aria-labelledby="plan-h">
+        <div className="sec-h">
+          <h2 id="plan-h">Banked resets</h2>
+          {plan && plan.value.net_value_usd > 0 ? <span className="stamp">Net value ~{usd(plan.value.net_value_usd, 0)}</span> : null}
+        </div>
+        {accounts.error && !accounts.data ? (
+          <BlockError error={accounts.error} what="grants" onRetry={accounts.reload} />
+        ) : !accounts.data || !resets.data ? (
+          <Loading label="Loading grants" />
+        ) : rows.length === 0 ? (
+          <Empty>No banked resets on any account.</Empty>
+        ) : (
+          <div className="pgroups">
+            {grantProviders.map((p) => {
+              const mine = rows.filter((r) => r.account.provider === p)
+              return (
+                <Collapsible className="pgroup" key={p}>
+                  <h3 className="pgroup-h">
+                    <CollapsibleTrigger className="disc">
+                      <Icon name="down" size="sm" />
+                      <span className="nm">{providerName[p] ?? p}</span>
+                      <span className="mu num">{resetSummary(mine)}</span>
+                    </CollapsibleTrigger>
+                  </h3>
+                  <CollapsiblePanel className="rows">
+                    {mine.map((r) => (
+                      <PlanRow key={r.grant.id} row={r} now={now} autoConsume={autoConsume} policy={policy} setPolicy={setPolicy} />
+                    ))}
+                  </CollapsiblePanel>
+                </Collapsible>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      {grantProviders.length > 0 ? (
+        <section className="sec" aria-labelledby="prov-pol-h">
+          <div className="sec-h">
+            <h2 id="prov-pol-h">By provider</h2>
+          </div>
+          <div className="rows">
+            {grantProviders.map((p) => (
+              <div className="row pol" key={p}>
+                <span className="t">
+                  <b>{providerName[p] ?? p}</b>
+                </span>
+                <span className="acts">
+                  <Seg
+                    label={`Policy for ${providerName[p] ?? p}`}
+                    size="sm"
+                    value={policy ? (policy.per_provider[p] ?? "inherit") : null}
+                    onChange={(m) => setPolicy({ provider: p, mode: m })}
+                    items={POLICY_ITEMS(autoConsume)}
+                  />
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      <section className="sec" aria-labelledby="hist-h">
+        <div className="sec-h">
+          <h2 id="hist-h">Recent</h2>
+          <Stamp at={resets.updatedAt} />
+        </div>
+        {!resets.data ? null : resets.data.recent_redemptions.length === 0 ? (
+          <Empty>No resets spent yet.</Empty>
+        ) : (
+          <div className="rows">
+            {resets.data.recent_redemptions.map((r) => (
+              <div className="row hist" key={r.request_id}>
+                <span className="num">{when(r.created_at, now)}</span>
+                <span className="t">
+                  <b>{accountName(r.account_id, accts)}</b>
+                  <span className="sub">
+                    {r.detail || r.grant_id} · {r.trigger === "manual" ? "Spent by hand" : "Auto"} · {ago(r.created_at, now)}
+                  </span>
+                </span>
+                <span className={(STATUS_TAG[r.status] ?? STATUS_TAG.pending).cls}>{(STATUS_TAG[r.status] ?? STATUS_TAG.pending).text}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </>
+  )
+}
