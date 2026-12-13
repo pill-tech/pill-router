@@ -195,6 +195,7 @@ export interface AccountCapacity {
   trapped_week_pct: number
   unlock_at: Iso | null
   unlock_adds_pct: number
+  /** 0-based place in the router's serving order: 0 is the next account to serve; null when not serving. */
   route_rank: number | null
   scoped_caps: ScopedCapCapacity[]
   families: FamilyCapacity[]

@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import { isDemo, post } from "../api/client"
@@ -9,6 +9,7 @@ import type {
   DetailedForecast,
   EffectiveConsume,
   ForecastUnlock,
+  ModelGroupCapacity,
   Provider,
   Recommendation,
   RedemptionStatus,
@@ -19,7 +20,7 @@ import type {
 import { CapBar } from "../components/Capacity"
 import { EVENT_WORD, ForecastChart, Swimlanes, type ChartMark } from "../components/ForecastChart"
 import { Icon } from "../components/Icon"
-import { Bar, BlockError, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, run } from "../components/ui"
+import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, run } from "../components/ui"
 import { accountName, ago, hours, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
 import { reportSpend, scheduledAt, spendReset } from "../lib/resets"
 import { invalidate, useNow, useResource } from "../lib/resource"
@@ -99,6 +100,27 @@ export function forecastPath(horizon: string, provider: string, group: string): 
   if (group !== "all") q.set("group", group)
   return `/api/forecast?${q.toString()}`
 }
+
+/** Groups the catalog lists for a provider choice (`all` for every provider), each once. */
+export function groupsFor(catalog: ModelGroupCapacity[], provider: string): string[] {
+  return [...new Set(catalog.filter((g) => provider === "all" || g.provider === provider).map((g) => g.group))]
+}
+
+/**
+ * Folds an unfiltered forecast reply into the group catalog. A reply for one provider replaces only that
+ * provider's groups; a reply narrowed to a group says nothing about the others, so it leaves the catalog alone.
+ */
+export function mergeCatalog(prev: ModelGroupCapacity[], fc: { provider: Provider | null; group: string | null; model_groups: ModelGroupCapacity[] }): ModelGroupCapacity[] {
+  if (fc.group != null) return prev
+  return fc.provider == null ? fc.model_groups : [...prev.filter((g) => g.provider !== fc.provider), ...fc.model_groups]
+}
+
+/** The group to keep after a provider change: the same one while that provider still reports it, else all models. */
+export function groupAfterProvider(catalog: ModelGroupCapacity[], provider: string, group: string): string {
+  return group !== "all" && groupsFor(catalog, provider).includes(group) ? group : "all"
+}
+
+const horizonLabel = (h: number) => HORIZONS.find((x) => Number(x.value) === h)?.label ?? hours(h)
 
 const MODE_NAME: Record<EffectiveConsume, string> = { auto: "Auto", suggest_only: "Suggest", hold: "Hold" }
 
@@ -231,7 +253,7 @@ function SpendBar({ spent, cap, what }: { spent: number; cap: number | null; wha
   )
 }
 
-function ForecastTabs({ data, now, onGroup }: { data: DetailedForecast; now: number; onGroup: (g: string) => void }) {
+function ForecastTabs({ data, groups, now, onGroup }: { data: DetailedForecast; groups: ModelGroupCapacity[]; now: number; onGroup: (g: ModelGroupCapacity) => void }) {
   const [tab, setTab] = useState("unlocks")
   const p = data.paid_api
   return (
@@ -326,12 +348,19 @@ function ForecastTabs({ data, now, onGroup }: { data: DetailedForecast; now: num
         ) : null}
       </TabsPanel>
       <TabsPanel value="groups">
-        {data.model_groups.length === 0 ? (
+        {groups.length === 0 ? (
           <Empty>No model groups with their own limits.</Empty>
         ) : (
           <div className="mgroups">
-            {data.model_groups.map((g) => (
-              <button type="button" className="mgroup" key={`${g.provider}-${g.group}`} onClick={() => onGroup(g.group)} aria-label={`Chart ${scopeName(g.group)} on ${providerName[g.provider] ?? g.provider}`}>
+            {groups.map((g) => (
+              <button
+                type="button"
+                className="mgroup"
+                key={`${g.provider}-${g.group}`}
+                aria-pressed={data.group === g.group && (data.provider == null || data.provider === g.provider)}
+                onClick={() => onGroup(g)}
+                aria-label={`Chart ${scopeName(g.group)} on ${providerName[g.provider] ?? g.provider}`}
+              >
                 <span className="mg-h">
                   <b>{scopeName(g.group)}</b>
                   <span className="mu">{providerShort[g.provider] ?? g.provider}</span>
@@ -357,6 +386,8 @@ export function Forecast() {
   const [horizon, setHorizon] = useState<Horizon>("168")
   const [provider, setProvider] = useState<string>("all")
   const [group, setGroup] = useState<string>("all")
+  // Model groups from the last reply with no group filter: a reply narrowed to a group lists only that group.
+  const [catalog, setCatalog] = useState<ModelGroupCapacity[]>([])
   const resets = useResource<ResetsResponse>("/api/resets")
   // A newer selection replaces the request in flight; its reply is dropped.
   const forecast = useResource<DetailedForecast>(forecastPath(horizon, provider, group))
@@ -373,10 +404,24 @@ export function Forecast() {
 
   const plan = resets.data?.plan
   const fc = forecast.data
+  useEffect(() => {
+    if (fc) setCatalog((prev) => mergeCatalog(prev, fc))
+  }, [fc])
+  // A group stays picked only while the new provider still reports it.
+  const pickProvider = (p: string) => {
+    setProvider(p)
+    setGroup(groupAfterProvider(catalog, p, group))
+  }
+  // A group card is one provider's group: chart exactly that.
+  const pickGroupCard = (g: ModelGroupCapacity) => {
+    setProvider(g.provider)
+    setGroup(g.group)
+  }
   const runway = sortRunway(plan?.runway ?? fc?.runway ?? [])
   const lead = runway[0]
   const accts = accounts.data?.accounts ?? []
-  const chartProvider: Provider | null = provider !== "all" ? (provider as Provider) : (sortRunway(fc?.runway ?? []).find((r) => (fc?.series[r.provider]?.length ?? 0) > 0)?.provider ?? (Object.keys(fc?.series ?? {})[0] as Provider | undefined) ?? null)
+  // Everything under the chart heading follows the reply on screen, not the selection still loading.
+  const chartProvider: Provider | null = fc?.provider ? fc.provider : (sortRunway(fc?.runway ?? []).find((r) => (fc?.series[r.provider]?.length ?? 0) > 0)?.provider ?? (Object.keys(fc?.series ?? {})[0] as Provider | undefined) ?? null)
   const points = chartProvider ? (fc?.series[chartProvider] ?? []) : []
   const lanes = (fc?.swimlanes ?? []).filter((l) => !chartProvider || l.provider === chartProvider)
   const autoConsume = resets.data?.auto_consume_enabled ?? true
@@ -399,9 +444,12 @@ export function Forecast() {
     : []
   const grantProviders = providerGroups(accts.filter((a) => a.grants.length > 0))
   const providerItems = [{ value: "all", label: "All providers" }, ...providerGroups(accts).map((p) => ({ value: p, label: providerName[p] ?? p }))]
-  const groups = [...new Set((fc?.model_groups ?? []).map((g) => g.group))]
-  const groupItems = [{ value: "all", label: "All models" }, ...[...new Set([...groups, ...(group !== "all" ? [group] : [])])].map((g) => ({ value: g, label: scopeName(g) }))]
-  const hLabel = HORIZONS.find((h) => h.value === horizon)!.label
+  const groupCards = catalog.filter((g) => provider === "all" || g.provider === provider)
+  const groupItems = [{ value: "all", label: "All models" }, ...[...new Set([...groupsFor(catalog, provider), ...(group !== "all" ? [group] : [])])].map((g) => ({ value: g, label: scopeName(g) }))]
+  const hLabel = fc ? horizonLabel(fc.horizon_hours) : HORIZONS.find((h) => h.value === horizon)!.label
+  const shownGroup = fc?.group ?? null
+  // The router still charts a provider for a group none of its accounts report: that line is 0% by construction.
+  const groupUnreported = !!fc && shownGroup != null && !!chartProvider && !fc.model_groups.some((g) => g.provider === chartProvider && g.group === shownGroup)
 
   return (
     <>
@@ -466,12 +514,12 @@ export function Forecast() {
 
       <section className="sec" aria-labelledby="fc-h" style={{ marginTop: 8 }}>
         <div className="sec-h">
-          <h2 id="fc-h">{chartProvider ? `${providerShort[chartProvider] ?? chartProvider}${group !== "all" ? ` ${scopeName(group)}` : ""}, next ${hLabel}` : `Next ${hLabel}`}</h2>
+          <h2 id="fc-h">{chartProvider ? `${providerShort[chartProvider] ?? chartProvider}${shownGroup ? ` ${scopeName(shownGroup)}` : ""}, next ${hLabel}` : `Next ${hLabel}`}</h2>
           <Stamp at={forecast.updatedAt} loading={forecast.loading && !!fc} />
         </div>
         <div className="ctrl-row">
           <Seg label="Horizon" size="sm" value={horizon} onChange={setHorizon} items={HORIZONS.map((h) => ({ value: h.value, label: h.label }))} />
-          <Pick label="Provider" size="sm" value={provider} onChange={setProvider} items={providerItems} />
+          <Pick label="Provider" size="sm" value={provider} onChange={pickProvider} items={providerItems} />
           <Pick label="Model group" size="sm" value={group} onChange={setGroup} items={groupItems} />
         </div>
         {forecast.error && !fc ? (
@@ -480,6 +528,16 @@ export function Forecast() {
           <div role="status" aria-label="Loading forecast">
             <Skel w="100%" h={240} />
           </div>
+        ) : groupUnreported ? (
+          <Empty
+            action={
+              <Button className="btn btn-sm" onClick={() => setGroup("all")}>
+                All models
+              </Button>
+            }
+          >
+            No {providerName[chartProvider!] ?? chartProvider} account has a {scopeName(shownGroup!)} limit.
+          </Empty>
         ) : points.length === 0 ? (
           <Empty>No usage history yet. The forecast appears after the first requests.</Empty>
         ) : (
@@ -489,7 +547,7 @@ export function Forecast() {
               horizonHours={fc.horizon_hours}
               marks={marks}
               now={now}
-              title={`${providerName[chartProvider!] ?? chartProvider} usable capacity over the next ${hLabel}`}
+              title={`${providerName[chartProvider!] ?? chartProvider}${shownGroup ? ` ${scopeName(shownGroup)}` : ""} usable capacity over the next ${hLabel}`}
             />
             {lanes.length > 0 ? (
               <div className="hide-phone">
@@ -500,7 +558,7 @@ export function Forecast() {
               <h3 className="sub-h">Next unlocks</h3>
               <NextUnlocks unlocks={fc.unlocks.filter((u) => !chartProvider || u.provider === chartProvider)} now={now} />
             </div>
-            <ForecastTabs data={fc} now={now} onGroup={setGroup} />
+            <ForecastTabs data={fc} groups={groupCards} now={now} onGroup={pickGroupCard} />
           </>
         )}
       </section>

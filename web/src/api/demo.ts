@@ -375,7 +375,7 @@ function demoCaps(): AccountCapacity[] {
     const ready = caps
       .filter((c) => c.provider === p && c.state === "ready")
       .sort((x, y) => Date.parse(x.week_resets_at ?? at(999)) - Date.parse(y.week_resets_at ?? at(999)))
-    ready.forEach((c, i) => (c.route_rank = i + 1))
+    ready.forEach((c, i) => (c.route_rank = i)) // 0 = next to serve, as the router ranks
   }
   return caps
 }
@@ -668,7 +668,10 @@ function inGroup(c: AccountCapacity | undefined, group: string | null): boolean 
 
 function detailedForecast(horizon: number, provider: Provider | null, group: string | null): DetailedForecast {
   const caps = demoCaps()
-  const providers = PROVIDERS.filter((p) => (!provider || p === provider) && caps.some((c) => c.provider === p && c.quota_known))
+  // Like the router: a group narrows the simulated pool to the accounts reporting it. Without a provider only
+  // providers with such an account are charted; a provider asked for by name is charted even with none (0%).
+  const inPool = caps.filter((c) => inGroup(c, group))
+  const providers = PROVIDERS.filter((p) => (!provider || p === provider) && caps.some((c) => c.provider === p && c.quota_known) && (!group || !!provider || inPool.some((c) => c.provider === p && c.enabled)))
   const series: DetailedForecast["series"] = {}
   const lanes: AccountSwimlane[] = []
   const unlocks: ForecastUnlock[] = []
@@ -678,8 +681,8 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
   let spill0 = 0
   let spill1 = 0
   for (const p of providers) {
-    const wo = simulate(p, horizon, false, caps)
-    const wi = simulate(p, horizon, true, caps)
+    const wo = simulate(p, horizon, false, inPool)
+    const wi = simulate(p, horizon, true, inPool)
     series[p] = hourPoints(p, wo, wi)
     const total = wi.accts.reduce((x, a) => x + a.cap.tier_weight, 0)
     const byId = new Map(caps.map((c) => [c.account_id, c]))
@@ -706,12 +709,15 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
         waste.push({ account_id: c.account_id, account_label: c.label, provider: p, group: null, resets_at: e.at, predicted_unused_pct: r1(e.wasted_pct), predicted_unused_usd: r2(e.wasted_usd), calibrated: c.calibrated })
       }
     }
-    const f0 = wo.hours.find((h) => h.unmet > 0.01)?.t ?? null
-    const f1 = wi.hours.find((h) => h.unmet > 0.01)?.t ?? null
+    // Paid API spill counts provider-wide, as the router does.
+    const sw = group ? simulate(p, horizon, false, caps) : wo
+    const sb = group ? simulate(p, horizon, true, caps) : wi
+    const f0 = sw.hours.find((h) => h.unmet > 0.01)?.t ?? null
+    const f1 = sb.hours.find((h) => h.unmet > 0.01)?.t ?? null
     if (f0 !== null && (first0 === null || f0 < first0)) first0 = f0
     if (f1 !== null && (first1 === null || f1 < first1)) first1 = f1
-    spill0 += wo.hours.reduce((x, h) => x + h.unmet, 0)
-    spill1 += wi.hours.reduce((x, h) => x + h.unmet, 0)
+    spill0 += sw.hours.reduce((x, h) => x + h.unmet, 0)
+    spill1 += sb.hours.reduce((x, h) => x + h.unmet, 0)
   }
   unlocks.sort((x, y) => Date.parse(x.at) - Date.parse(y.at))
   waste.sort((x, y) => Date.parse(x.resets_at) - Date.parse(y.resets_at))

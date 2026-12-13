@@ -3,20 +3,24 @@ import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { App } from "../App"
 import { demoFetch } from "../api/demo"
-import type { Account, AccountCapacity, DetailedForecast, OverviewResponse, QuotaBucket, Runway } from "../api/types"
+import type { Account, AccountCapacity, DetailedForecast, ModelGroupCapacity, OverviewResponse, QuotaBucket, Runway } from "../api/types"
+import { AccountDrawer } from "../components/AccountDrawer"
+import { AccountRow } from "../components/Capacity"
 import {
   deriveAccountCapacity,
   deriveProviderCapacity,
   deriveSnapshot,
   isStale,
+  leadSentence,
   poolSegments,
   scopeDivergence,
   shortFill,
   wallSections,
   weekFill,
 } from "../lib/capacity"
+import { ago } from "../lib/format"
 import { Accounts } from "../views/Accounts"
-import { Forecast, forecastPath, wasteDollars } from "../views/Forecast"
+import { Forecast, forecastPath, groupAfterProvider, groupsFor, mergeCatalog, wasteDollars } from "../views/Forecast"
 import { Overview, overviewAlerts } from "../views/Overview"
 import { Usage } from "../views/Usage"
 import { stubFetchWithDemo, type Call } from "./fetch-demo"
@@ -166,9 +170,11 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     expect(row("cc-max-5")).toHaveTextContent("Opus spent · Sonnet, Fable ready")
     expect(row("cc-max-1")).not.toHaveTextContent(/spent/)
     // Stale snapshots are muted with their age.
-    expect(row("cc-max-3")).toHaveClass("stale")
+    // Stale rows carry their own modifier, never the reload banner's `.stale` class (its margin and 13px type).
+    expect(row("cc-max-3")).toHaveClass("arow2", "is-stale")
+    expect(row("cc-max-3")).not.toHaveClass("stale")
     expect(row("cc-max-3")).toHaveTextContent(/Checked 40m ago/)
-    expect(row("cc-max-1")).not.toHaveClass("stale")
+    expect(row("cc-max-1")).not.toHaveClass("is-stale")
     // One action per row.
     expect(within(row("cc-max-4")).getByRole("button", { name: "Sign in Claude Max #4" })).toBeInTheDocument()
     expect(within(row("cc-max-1")).getAllByRole("button")).toHaveLength(2)
@@ -249,6 +255,66 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     const ok = deriveAccountCapacity(acct("z", "Z", [bucket("five_hour", 10, 1), bucket("seven_day", 10, 50), bucket("scoped_weekly:fable", 20, 50)]), NOW)
     expect(scopeDivergence(ok)).toBeNull()
   })
+
+  test("the stale-row mute is scoped to the row modifier in the stylesheet", () => {
+    const css = new TextDecoder().decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname)))
+    expect(css).toMatch(/\.arow2\.is-stale \.cap-s \{/)
+    expect(css).not.toMatch(/(^|\n)\.stale \.cap-s/)
+  })
+
+  test("a never-polled account draws no ink and says it is not checked yet", () => {
+    // The router reports a never-polled account as fully usable; nothing is known about it yet.
+    const blank = deriveAccountCapacity(acct("n", "New", []), NOW)
+    const cap: AccountCapacity = { ...blank, quota_known: false, usable_now_pct: 100, short_left_pct: null, week_left_pct: null }
+    expect(weekFill(cap)).toEqual({ solid: 0, hatched: 0 })
+    expect(poolSegments([cap])[0]!.now).toEqual({ solid: 0, hatched: 0 })
+    const { container } = render(<AccountRow cap={cap} now={NOW} onOpen={() => {}} />)
+    expect(container.querySelectorAll(".cap-s")).toHaveLength(0)
+    expect(container).toHaveTextContent("Not checked yet")
+    expect(screen.getByRole("img", { name: "New week: not checked yet" })).toBeInTheDocument()
+  })
+
+  test("a group out only for its 5h window or a provider flag reads unavailable, not spent", () => {
+    const base = deriveAccountCapacity(acct("g", "G", [bucket("five_hour", 10, 1), bucket("seven_day", 10, 50)]), NOW)
+    const fam = (family: string, week: number, eligible: boolean) => ({
+      family,
+      short_left_pct: eligible ? 80 : 0,
+      short_resets_at: inH(2),
+      week_left_pct: week,
+      week_resets_at: inH(90),
+      usable_now_pct: eligible ? 80 : 0,
+      trapped_week_pct: eligible ? 0 : week,
+      eligible,
+      ineligible_reason: eligible ? null : "EXHAUSTED:5h",
+    })
+    const waiting: AccountCapacity = { ...base, provider: "antigravity", families: [fam("gemini", 60, false), fam("claude_gpt", 70, true)], exhausted_scopes: ["gemini"] }
+    expect(scopeDivergence(waiting)).toBe("Gemini unavailable · Claude + GPT ready")
+    const gone: AccountCapacity = { ...waiting, families: [fam("gemini", 0, false), fam("claude_gpt", 70, true)] }
+    expect(scopeDivergence(gone)).toMatch(/^Gemini spent · /)
+  })
+
+  test("the drawer reads poll age and staleness from one timestamp", async () => {
+    const a = acct("d", "Drawer acct", [bucket("five_hour", 10, 1), bucket("seven_day", 10, 50)], { last_checked_at: inH(-0.03) })
+    const cap: AccountCapacity = { ...deriveAccountCapacity(a, NOW), updated_at: inH(-0.5) }
+    stubFetchWithDemo()
+    render(<AccountDrawer account={a} cap={cap} now={NOW} onClose={() => {}} onSignin={() => {}} onRename={() => {}} />)
+    const dd = screen.getByText("Last poll").nextElementSibling!
+    expect(dd).toHaveTextContent(`${ago(cap.updated_at!, NOW)} · stale`)
+    expect(dd).not.toHaveTextContent(ago(a.last_checked_at!, NOW))
+    await act(async () => {})
+  })
+
+  test("a pool under half a percent leads as 0%, never 0% beside a runway", () => {
+    const a = deriveAccountCapacity(acct("t", "Thin", [bucket("five_hour", 99.7, 2), bucket("seven_day", 50, 90)]), NOW)
+    const pool = deriveProviderCapacity("claude_code", [a])
+    expect(pool.usable_now_pct).toBe(0.3)
+    const runway: Runway = { provider: "claude_code", days_runway: 2.1, runs_dry_at: inH(50), days_runway_with_resets: 2.1, runs_dry_at_with_resets: inH(50), hours_gained: 0, api_usd_saved: 0, reason: "", has_demand: true, horizon_days: 14 }
+    const lead = leadSentence({ generated_at: inH(0), providers: [pool], accounts: [a] }, [runway], NOW)!
+    expect(lead.hit).toBe("0%")
+    expect(lead.rest).toMatch(/^Claude usable/)
+    expect(lead.rest).not.toMatch(/days/)
+    expect(lead.provider.provider).toBe("claude_code")
+  })
 })
 
 describe("AC-4: Forecast and the /resets alias", () => {
@@ -319,7 +385,76 @@ describe("AC-4: Forecast and the /resets alias", () => {
     expect(screen.getAllByText("Today (UTC)").length).toBeGreaterThan(0)
     await user.click(screen.getByRole("tab", { name: "Model groups" }))
     await user.click(await screen.findByRole("button", { name: "Chart Gemini on Antigravity" }))
-    await waitFor(() => expect(calls.some((c) => c.url.includes("group=gemini"))).toBe(true))
+    // A group card is one provider's group: the provider filter follows it.
+    await waitFor(() => expect(calls.some((c) => c.url === "/api/forecast?horizon_hours=168&provider=antigravity&group=gemini")).toBe(true))
+    await screen.findByRole("heading", { level: 2, name: /^Antigravity Gemini, next 7d$/ })
+    // The narrowed reply lists only Gemini, but the cards still offer the provider's other groups.
+    const cards = await screen.findAllByRole("button", { name: /^Chart .+ on Antigravity$/ })
+    expect(cards.length).toBeGreaterThan(1)
+    expect(screen.getByRole("button", { name: "Chart Gemini on Antigravity" })).toHaveAttribute("aria-pressed", "true")
+  })
+
+  test("model-group choices come from an unfiltered catalog and reset when the provider drops them", () => {
+    const g = (provider: ModelGroupCapacity["provider"], group: string): ModelGroupCapacity => ({ provider, group, accounts: 1, ready_accounts: 1, exhausted_accounts: 0, usable_now_pct: 50, week_left_pct: 60, next_reset_at: null })
+    const all = [g("claude_code", "opus"), g("claude_code", "fable"), g("antigravity", "gemini"), g("antigravity", "claude_gpt")]
+    let cat = mergeCatalog([], { provider: null, group: null, model_groups: all })
+    expect(groupsFor(cat, "all")).toEqual(["opus", "fable", "gemini", "claude_gpt"])
+    expect(groupsFor(cat, "antigravity")).toEqual(["gemini", "claude_gpt"])
+    // A reply narrowed to one group says nothing about the others.
+    cat = mergeCatalog(cat, { provider: "antigravity", group: "gemini", model_groups: [all[2]!] })
+    expect(groupsFor(cat, "antigravity")).toEqual(["gemini", "claude_gpt"])
+    // A provider's unfiltered reply replaces only that provider's groups.
+    cat = mergeCatalog(cat, { provider: "claude_code", group: null, model_groups: [all[0]!] })
+    expect(groupsFor(cat, "claude_code")).toEqual(["opus"])
+    expect(groupsFor(cat, "antigravity")).toEqual(["gemini", "claude_gpt"])
+    // Gemini, then Provider -> Claude Code: Claude reports no Gemini group, so the filter resets.
+    expect(groupAfterProvider(cat, "claude_code", "gemini")).toBe("all")
+    expect(groupAfterProvider(cat, "all", "gemini")).toBe("gemini")
+    expect(groupAfterProvider(cat, "antigravity", "gemini")).toBe("gemini")
+  })
+
+  test("a group no account of the charted provider reports shows an empty state, not a 0% line", async () => {
+    const user = userEvent.setup()
+    const base = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=168&provider=claude_code&group=gemini")
+    // The router still charts the named provider: a flat 0% line with nothing behind it.
+    expect(base.series.claude_code!.every((p) => p.usable_pct_with === 0)).toBe(true)
+    expect(base.model_groups).toEqual([])
+    calls = stubFetchWithDemo({ "GET /api/forecast": base })
+    render(<Forecast />)
+    expect(await screen.findByText("No Claude Code account has a Gemini limit.")).toBeInTheDocument()
+    expect(screen.queryByRole("slider")).toBeNull()
+    expect(screen.getByRole("heading", { level: 2, name: /^Claude Gemini, next 7d$/ })).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: "All models" }))
+    await act(async () => {})
+  })
+
+  test("the demo narrows a group's chart to the accounts that report it", async () => {
+    const all = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=24")
+    const gemini = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=24&group=gemini")
+    expect(Object.keys(gemini.series)).toEqual(["antigravity"])
+    expect(Object.keys(all.series).length).toBeGreaterThan(1)
+    expect(gemini.model_groups.every((g) => g.group === "gemini")).toBe(true)
+  })
+
+  test("the chart heading follows the reply on screen, not the selection", async () => {
+    const reply = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=48&provider=codex")
+    calls = stubFetchWithDemo({ "GET /api/forecast": reply })
+    render(<Forecast />)
+    // The selection is still 7d / all providers; the chart shows a 48h Codex reply.
+    expect(await screen.findByRole("heading", { level: 2, name: /^Codex, next 48h$/ })).toBeInTheDocument()
+    await act(async () => {})
+  })
+
+  test("the first arrow key from rest lands on the current hour", async () => {
+    const user = userEvent.setup()
+    render(<Forecast />)
+    const slider = await screen.findByRole("slider")
+    slider.focus()
+    await user.keyboard("{ArrowRight}")
+    expect(slider.getAttribute("aria-valuetext")).not.toBeNull()
+    expect(slider).toHaveAttribute("aria-valuenow", "0")
+    await user.keyboard("{ArrowRight}")
+    expect(slider).toHaveAttribute("aria-valuenow", "1")
   })
 
   test("banked-reset policy controls stay on the screen", async () => {

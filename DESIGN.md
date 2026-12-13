@@ -285,11 +285,15 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   quota that exists but is out of reach (a full 5h window, a sign-in, a lock); the track is spent.
   Nothing spendable means no solid ink at all, never an average. Bars are 6px for the 5h window
   ("Now") and 8px for the week. A provider's pool strips give each enabled account a segment sized
-  by `tier_weight / total_weight`, in the same order on both strips, so account N lines up.
+  by `tier_weight / total_weight`, in the same order on both strips, so account N lines up. An
+  account never polled draws no ink at all and reads "Not checked yet".
 - **Account states:** four glyphs with plain words: `●` Ready (muted "Low" when nearly spent),
   `◐` Waiting on 5h, `○` Week spent or Group spent, `⊘` Needs sign-in, Locked or Disabled. Only a
   needed sign-in takes a Signal glyph. A poll older than 15 minutes mutes the row's solid ink to
-  Ash and shows its age.
+  Ash and shows its age (the row's own `is-stale` modifier; the rest of the row keeps its type).
+  A model group out for its week reads "spent"; one only behind a full 5h window or a provider flag
+  reads "unavailable".
+- **Next:** the badge marks the router's `route_rank` 0 (0-based: 0 is the next account served).
 - **Account rows:** one flat four-column row per account (who, 5h and week bars, state, one
   action); above 12 accounts a provider opens as a Wall grouped by state, with a Wall | List
   toggle. Details open in a 400px side drawer (a full-width sheet on phones).

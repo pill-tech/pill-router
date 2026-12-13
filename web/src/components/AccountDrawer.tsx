@@ -86,7 +86,9 @@ export function AccountDrawer({
   const totals = a ? usage.data?.by_target[key] : undefined
   const spark = a && series.data ? series.data.points.map((p) => p.values[key]?.requests ?? 0) : []
   const buckets = a ? [...a.buckets].sort((x, y) => compareBuckets(x.key, y.key)) : []
-  const stale = cap ? isStale(cap.updated_at, now) : false
+  // One timestamp for both the reading and its staleness.
+  const polled = cap?.updated_at ?? a?.last_checked_at ?? null
+  const stale = isStale(polled, now)
   const toggle = (body: Record<string, boolean>, ok: string) =>
     run(async () => {
       await patch(`/api/accounts/${encodeURIComponent(a!.id)}`, body)
@@ -149,7 +151,7 @@ export function AccountDrawer({
             <dl className="drw-kv">
               <div>
                 <dt>Last poll</dt>
-                <dd className={stale ? "a-stale" : undefined}>{a.last_checked_at ? ago(a.last_checked_at, now) : "Never"}{stale ? " · stale" : ""}</dd>
+                <dd className={stale ? "a-stale" : undefined}>{polled ? ago(polled, now) : "Never"}{stale ? " · stale" : ""}</dd>
               </div>
               <div>
                 <dt>Capacity</dt>

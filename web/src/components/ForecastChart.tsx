@@ -167,10 +167,11 @@ export function ForecastChart({
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     const last = points.length - 1
     const step = e.shiftKey ? 6 : 1
-    const at = idx ?? 0
     let next: number | null = null
-    if (e.key === "ArrowRight") next = Math.min(last, at + step)
-    else if (e.key === "ArrowLeft") next = Math.max(0, at - step)
+    // From rest, the first arrow lands on the current hour.
+    if (idx === null && (e.key === "ArrowRight" || e.key === "ArrowLeft")) next = 0
+    else if (e.key === "ArrowRight") next = Math.min(last, (idx ?? 0) + step)
+    else if (e.key === "ArrowLeft") next = Math.max(0, (idx ?? 0) - step)
     else if (e.key === "Home") next = 0
     else if (e.key === "End") next = last
     else if (e.key === "Escape") {

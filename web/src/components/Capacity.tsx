@@ -117,7 +117,7 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
   const tone = STATE_TONE[cap.state]
   const plan = cap.plan_tier || account?.plan_tier
   return (
-    <div className={`arow2 tone-${tone}${stale ? " stale" : ""}`} data-account={cap.account_id}>
+    <div className={stale ? "arow2 is-stale" : "arow2"} data-account={cap.account_id}>
       <div className="a-id">
         <button type="button" className="a-open" onClick={() => onOpen(cap.account_id)} aria-label={`${name} details`}>
           <b>{name}</b>
@@ -137,14 +137,15 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
         ) : null}
         <span className="a-bar">
           <span className="a-k">Week</span>
-          <CapBar fill={week} size="week" label={fillLabel(`${name} week`, week)} />
-          <span className="a-v num">{cap.week_left_pct == null ? (cap.quota_known ? pct(cap.usable_now_pct) : "—") : pct(cap.week_left_pct)}</span>
+          <CapBar fill={week} size="week" label={cap.quota_known ? fillLabel(`${name} week`, week) : `${name} week: not checked yet`} />
+          <span className="a-v num">{!cap.quota_known ? "—" : cap.week_left_pct == null ? pct(cap.usable_now_pct) : pct(cap.week_left_pct)}</span>
         </span>
       </div>
       <div className="a-st">
         <StateMark state={cap.state} low={cap.low} />
         {back && tone !== "ready" ? <span className="a-sub num">back {back}</span> : null}
         {split ? <span className="a-sub">{split}</span> : null}
+        {!cap.quota_known && tone !== "blocked" ? <span className="a-sub">Not checked yet</span> : null}
         {stale ? <span className="a-sub a-stale">Checked {ago(cap.updated_at, now)}</span> : null}
       </div>
       <div className="a-act">
@@ -188,7 +189,7 @@ export function AccountList({ provider, caps, accounts, now, nextId, onOpen, act
       cap={c}
       account={accounts?.get(c.account_id)}
       now={now}
-      isNext={nextId ? c.account_id === nextId : c.route_rank === 1}
+      isNext={nextId ? c.account_id === nextId : c.route_rank === 0}
       onOpen={onOpen}
       action={actionFor(c)}
     />
@@ -280,7 +281,7 @@ export function ProviderHead({ cap, accounts, headingLevel = 3, end }: { cap: Pr
       <dl className="phead-figs num">
         <div>
           <dt>Usable now</dt>
-          <dd className={cap.usable_now_pct <= 0 ? "zero" : undefined}>{pct(cap.usable_now_pct)}</dd>
+          <dd>{pct(cap.usable_now_pct)}</dd>
         </div>
         <div>
           <dt>Week left</dt>

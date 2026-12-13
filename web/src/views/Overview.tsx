@@ -5,7 +5,7 @@ import { AccountDrawer } from "../components/AccountDrawer"
 import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
 import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
-import { backAt, fleetUsable, leadSentence, skipNotes, snapshotOf, soonestUnlock, targetLabel } from "../lib/capacity"
+import { backAt, leadSentence, skipNotes, snapshotOf, soonestUnlock, targetLabel } from "../lib/capacity"
 import { accountName, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
 import { focusRecommendation, scheduledAt } from "../lib/resets"
 import { useNow, useResource } from "../lib/resource"
@@ -133,7 +133,8 @@ export function Overview() {
   const lead = snapshot && data ? leadSentence(snapshot, data.summary.runway, now) : null
   const apis = providers.data?.providers ?? []
   const alerts = data && snapshot ? overviewAlerts(data, snapshot, apis) : { shown: [], more: 0 }
-  const fleet = snapshot ? fleetUsable(snapshot) : null
+  // Plan weights are not comparable across vendors, so the stat follows the headline's provider, never an average.
+  const leadCap = lead?.provider ?? null
   const unlock = snapshot ? soonestUnlock(snapshot, now) : null
   const u24 = data?.summary.usage_24h
   const cacheRate = u24?.cache_hit_rate ?? data?.summary.cache_hit_rate_24h ?? 0
@@ -183,9 +184,9 @@ export function Overview() {
 
           <div className="strip">
             <div>
-              <span className="lbl">Usable now</span>
-              <span className={fleet && fleet.usable <= 0 ? "v zero" : "v"}>{fleet ? pct(fleet.usable) : "—"}</span>
-              {fleet && fleet.trapped > 0 ? <span className="sub">{pct(fleet.trapped)} trapped this week</span> : null}
+              <span className="lbl">{leadCap ? `${providerShort[leadCap.provider] ?? leadCap.provider} usable now` : "Usable now"}</span>
+              <span className="v">{leadCap ? pct(leadCap.usable_now_pct) : "—"}</span>
+              {leadCap && leadCap.trapped_week_pct > 0 ? <span className="sub">{pct(leadCap.trapped_week_pct)} trapped this week</span> : null}
             </div>
             <div>
               <span className="lbl">Next unlock</span>

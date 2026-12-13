@@ -17,6 +17,9 @@ export const GROUPS: Array<{ value: UsageGroup; label: string }> = [
   { value: "provider", label: "Provider" },
 ]
 
+/** `by model`: the grouping a series reply was made with, as words. */
+const groupWord = (g: UsageGroup) => (GROUPS.find((x) => x.value === g) ?? GROUPS[0]!).label.toLowerCase()
+
 /** The headline figure: what the window would have cost at API prices, less what was actually paid. */
 export function savedHeadline(s: UsageSeries | undefined): string {
   return s ? usd(s.totals.saved_vs_api_usd ?? 0) : "—"
@@ -121,7 +124,7 @@ export function Usage() {
             series={series.data}
             metric={metric}
             now={now}
-            title={`${metric === "requests" ? "Requests" : "Value at API prices"} per ${series.data.bucket_kind}, last ${WINDOW_WORDS[String(series.data.hours) as Window] ?? `${series.data.hours} hours`}, by ${GROUPS.find((g) => g.value === group)!.label.toLowerCase()}`}
+            title={`${metric === "requests" ? "Requests" : "Value at API prices"} per ${series.data.bucket_kind}, last ${WINDOW_WORDS[String(series.data.hours) as Window] ?? `${series.data.hours} hours`}, by ${groupWord(series.data.group)}`}
           />
         )}
       </section>

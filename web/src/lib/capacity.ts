@@ -25,6 +25,8 @@ export const WALL_AT = 12
 export const LOW_USABLE_PCT = 5
 
 const round1 = (n: number) => Math.round(n * 10) / 10
+/** True when `pct()` would print 0%, so a "0% usable" reading never sits beside a nonzero runway. */
+export const showsZero = (n: number) => Math.round(n) <= 0
 
 // ------------------------------------------------------------------ state words
 
@@ -61,18 +63,24 @@ export function isStale(updatedAt: string | null | undefined, now: number): bool
   return now - Date.parse(updatedAt) > STALE_MS
 }
 
-/** `Opus spent · Sonnet ready`: only when some model group is spent on this account. */
+/**
+ * `Opus spent · Sonnet ready`: only when some model group is out on this account. A group whose week is gone is
+ * "spent"; one only behind a full 5h window or flagged by the provider is "unavailable" (its week may be intact).
+ */
 export function scopeDivergence(a: AccountCapacity): string | null {
   if (a.exhausted_scopes.length === 0) return null
-  const spent = [...new Set(a.exhausted_scopes.map(scopeName))]
   const exhausted = new Set(a.exhausted_scopes)
+  const weekGone = (scope: string) =>
+    a.scoped_caps.some((c) => c.scope === scope && c.left_pct <= 0) || a.families.some((f) => f.family === scope && f.week_left_pct != null && f.week_left_pct <= 0)
+  const spentNames = [...new Set(a.exhausted_scopes.filter(weekGone).map(scopeName))]
+  const outNames = [...new Set(a.exhausted_scopes.filter((s) => !weekGone(s)).map(scopeName))].filter((n) => !spentNames.includes(n))
   const open = [
     ...a.scoped_caps.filter((c) => !exhausted.has(c.scope) && c.eligible).map((c) => c.scope),
     ...a.families.filter((f) => !exhausted.has(f.family) && f.eligible && (f.week_left_pct ?? 100) > 0).map((f) => f.family),
   ].map(scopeName)
-  const head = `${spent.join(", ")} spent`
+  const head = [spentNames.length ? `${spentNames.join(", ")} spent` : null, outNames.length ? `${outNames.join(", ")} unavailable` : null].filter(Boolean).join(" · ")
   const rest = [...new Set(open)]
-  // Every group spent is no divergence: the state already says so.
+  // Every group out is no divergence: the state already says so.
   if (a.state !== "ready") return rest.length ? head : null
   return rest.length ? `${head} · ${rest.join(", ")} ready` : `${head} · others ready`
 }
@@ -94,16 +102,23 @@ export interface BarFill {
   hatched: number
 }
 
+const NO_FILL: BarFill = { solid: 0, hatched: 0 }
+
 /** The 5h bar: what the 5h window holds, solid only where it can be spent now. Null for weekly-only accounts. */
 export function shortFill(a: AccountCapacity): BarFill | null {
   if (a.short_left_pct == null) return null
+  if (!a.quota_known) return NO_FILL
   const left = clamp(a.short_left_pct)
   const solid = Math.min(left, clamp(a.usable_now_pct))
   return { solid, hatched: Math.max(0, left - solid) }
 }
 
-/** The week bar: solid is spendable now, hatched is weekly room a full 5h window or a gate traps. */
+/**
+ * The week bar: solid is spendable now, hatched is weekly room a full 5h window or a gate traps. An account
+ * never polled draws no ink: the router reports it as fully usable, but nothing is known yet.
+ */
 export function weekFill(a: AccountCapacity): BarFill {
+  if (!a.quota_known) return NO_FILL
   const solid = clamp(a.usable_now_pct)
   const week = a.week_left_pct == null ? solid + a.trapped_week_pct : a.week_left_pct
   return { solid, hatched: Math.max(0, Math.min(clamp(a.trapped_week_pct), clamp(week) - solid)) }
@@ -125,7 +140,7 @@ export function poolSegments(accounts: AccountCapacity[]): Segment[] {
   return on.map((a) => ({
     account: a,
     share: a.tier_weight / total,
-    now: shortFill(a) ?? { solid: clamp(a.usable_now_pct), hatched: 0 },
+    now: shortFill(a) ?? (a.quota_known ? { solid: clamp(a.usable_now_pct), hatched: 0 } : NO_FILL),
     week: weekFill(a),
   }))
 }
@@ -456,6 +471,8 @@ export function wallSections(accounts: AccountCapacity[], now: number): WallSect
 // ------------------------------------------------------------------ headline
 
 export interface Lead {
+  /** The provider the headline is about. */
+  provider: ProviderCapacity
   /** The figure in Signal. */
   hit: string
   rest: string
@@ -476,7 +493,7 @@ function runwayTail(r: Runway | undefined): string {
 }
 
 function providerFigure(p: ProviderCapacity, runway: Runway | undefined, now: number): string {
-  if (p.usable_now_pct <= 0) {
+  if (showsZero(p.usable_now_pct)) {
     const back = p.next_unlock ? backAt(p.next_unlock.at, now) : null
     return back ? `0% until ${back}` : "0% usable"
   }
@@ -491,7 +508,7 @@ function providerFigure(p: ProviderCapacity, runway: Runway | undefined, now: nu
 export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], now: number): Lead | null {
   const live = snapshot.providers.filter((p) => p.counts.enabled > 0)
   if (live.length === 0) return null
-  const zero = live.filter((p) => p.usable_now_pct <= 0)
+  const zero = live.filter((p) => showsZero(p.usable_now_pct))
   const rw = (p: Provider) => runway.find((r) => r.provider === p)
   let lead: ProviderCapacity
   let hit: string
@@ -518,18 +535,7 @@ export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], n
     rest = `of ${providerShort[lead.provider] ?? lead.provider} usable now${runwayTail(rw(lead.provider))}`
   }
   const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, text: providerFigure(p, rw(p.provider), now) }))
-  return { hit, rest, others }
-}
-
-/** Fleet-wide usable share, weighted across every provider. */
-export function fleetUsable(snapshot: PoolCapacitySnapshot): { usable: number; trapped: number } {
-  const on = snapshot.providers.filter((p) => p.total_weight > 0)
-  const total = on.reduce((s, p) => s + p.total_weight, 0)
-  if (total <= 0) return { usable: 0, trapped: 0 }
-  return {
-    usable: round1(on.reduce((s, p) => s + p.usable_now_pct * p.total_weight, 0) / total),
-    trapped: round1(on.reduce((s, p) => s + p.trapped_week_pct * p.total_weight, 0) / total),
-  }
+  return { provider: lead, hit, rest, others }
 }
 
 export function soonestUnlock(snapshot: PoolCapacitySnapshot, now: number) {
