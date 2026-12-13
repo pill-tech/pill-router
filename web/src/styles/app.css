@@ -2551,6 +2551,11 @@ pre.snippet {
     position: absolute;
     inset: -8px -2px;
   }
+  /* Bordered buttons: the box starts at the padding edge, inside the 1px border; 26 + 9 + 9 = 44. */
+  .btn-line::after,
+  .btn-danger::after {
+    inset: -9px -2px;
+  }
   /* Every hit box reaches 44x44 without overlapping its neighbour. */
   .btn:not(.btn-icon),
   [data-slot="segmented-control-item"],
@@ -2564,6 +2569,10 @@ pre.snippet {
   }
   [data-slot="segmented-control-item"]::after {
     inset: -9px 0;
+  }
+  /* Bordered trigger: 26 + 9 + 9 = 44 from the padding edge. */
+  [data-slot="select-trigger"]::after {
+    inset: -9px -2px;
   }
   .guides [data-slot="tabs-tab"]::after {
     inset: -6px -2px;
@@ -2599,12 +2608,14 @@ pre.snippet {
   [data-slot="select-item"] {
     min-height: 44px;
   }
-  /* Route-editor toggles: 28 + 8 + 8 = 44 tall; wrapped rows sit 16px apart so boxes never overlap. */
+  /* Route-editor toggles: 26 + 9 + 9 = 44 from inside the 1px border, reaching 8px past it;
+     wrapped rows sit 16px apart, and the first row 16px below the tier header controls. */
   [data-slot="toggle"]::after {
-    inset: -8px 0;
+    inset: -9px 0;
   }
   .pills {
     row-gap: 16px;
+    margin-top: 16px;
   }
   .switch-row {
     min-height: 44px;

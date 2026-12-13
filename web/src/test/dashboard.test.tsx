@@ -215,6 +215,17 @@ describe("AC-2: Direction C and clean copy", () => {
     const top = blocks(null)
     const phone = blocks("(max-width: 768px)")
     const coarse = blocks("(pointer: coarse) and (min-width: 769px)")
+    // Border-box sizing puts a control's border inside its height, and its ::after insets from the
+    // padding edge, so a bordered control's hit box is height - 2 * border + growth tall.
+    expect(top).toMatch(/\*,\s*\*::before,\s*\*::after\s*\{[^}]*box-sizing: border-box;/)
+    const border = (selector: string): number => {
+      const v = decl(top, selector, "border")
+      expect(v, `${selector} border`).toBeDefined()
+      return v === "0" ? 0 : px(v!.split(/\s+/)[0])
+    }
+    const hit = (height: number, b: number, growth: number): number => height - 2 * b + growth
+    // How far a hit box reaches past the control's outer (border) edge on each side.
+    const over = (growth: number, b: number): number => growth / 2 - b
     expect(phone.length).toBeGreaterThan(1000)
     expect(coarse.length).toBeGreaterThan(200)
 
@@ -264,7 +275,16 @@ describe("AC-2: Direction C and clean copy", () => {
     expect(grow(coarse, seg).x).toBe(0)
     expect(px(decl(top, '[data-slot="segmented-control"].sm [data-slot="segmented-control-item"]', "height")) + grow(coarse, seg).y).toBeGreaterThanOrEqual(44)
     expect(decl(coarse, ".btn:not(.btn-icon)", "min-width")).toBe("44px")
-    expect(px(decl(top, ".btn-sm", "height")) + grow(coarse, ".btn").y).toBeGreaterThanOrEqual(44)
+    const btnSm = px(decl(top, ".btn-sm", "height"))
+    expect(border(".btn")).toBe(0)
+    expect(hit(btnSm, border(".btn"), grow(coarse, ".btn").y)).toBeGreaterThanOrEqual(44)
+    // Bordered buttons (Sign out, Set password, Delete) grow past the border too, and their rule
+    // follows the grouped .btn::after so it wins the cascade.
+    for (const mod of [".btn-line", ".btn-danger"]) {
+      expect(border(mod), `${mod} border`).toBe(1)
+      expect(hit(btnSm, border(mod), grow(coarse, mod, ".btn").y), `.btn-sm${mod} hit height`).toBeGreaterThanOrEqual(44)
+      expect(coarse.indexOf(`${mod}::after`), `${mod}::after after .btn::after`).toBeGreaterThan(coarse.lastIndexOf(".btn::after"))
+    }
     expect(px(decl(top, ".btn-icon", "width")) + grow(coarse, ".btn-icon", ".btn").x).toBeGreaterThanOrEqual(44)
     expect(decl(coarse, ".nav a", "position")).toBe("relative")
     expect(px(decl(top, ".nav a", "height")) + grow(coarse, ".nav a").y).toBeGreaterThanOrEqual(44)
@@ -291,17 +311,24 @@ describe("AC-2: Direction C and clean copy", () => {
     // Route-editor toggles: 44x44 hit boxes that grow only vertically, and wrapped rows far enough apart.
     const tg = '[data-slot="toggle"]'
     expect(decl(top, tg, "height")).toBe("28px")
+    expect(border(tg)).toBe(1)
     expect(decl(coarse, tg, "min-width")).toBe("44px")
     expect(decl(coarse, tg, "position")).toBe("relative")
     expect(grow(coarse, tg).x).toBe(0)
-    expect(px(decl(top, tg, "height")) + grow(coarse, tg).y).toBeGreaterThanOrEqual(44)
+    expect(hit(px(decl(top, tg, "height")), border(tg), grow(coarse, tg).y)).toBeGreaterThanOrEqual(44)
+    const tgOver = over(grow(coarse, tg).y, border(tg))
     const pillsGap = px(decl(coarse, ".pills", "row-gap"))
-    expect(pillsGap).toBeGreaterThanOrEqual(grow(coarse, tg).y)
+    expect(pillsGap).toBeGreaterThanOrEqual(2 * tgOver)
     // The tier's segmented control shares the row: its item box overhangs the control's own padding.
     const segOver = grow(coarse, seg).y / 2 - px(decl(top, '[data-slot="segmented-control"]', "padding"))
-    expect(pillsGap).toBeGreaterThanOrEqual(segOver + grow(coarse, tg).y / 2)
+    expect(pillsGap).toBeGreaterThanOrEqual(segOver + tgOver)
+    // The first row clears the tier header's Strategy picker and Remove button above it.
+    const st = '[data-slot="select-trigger"]'
+    const headerOver = Math.max(over(grow(coarse, st).y, border(st)), over(grow(coarse, ".btn").y, border(".btn")))
+    expect(px(decl(coarse, ".pills", "margin-top"))).toBeGreaterThanOrEqual(headerOver + tgOver)
     expect(decl(coarse, ".a-open", "min-width")).toBe("44px")
-    expect(px(decl(top, '[data-slot="select-trigger"].sm', "height")) + grow(coarse, '[data-slot="select-trigger"]').y).toBeGreaterThanOrEqual(44)
+    expect(border(st)).toBe(1)
+    expect(hit(px(decl(top, `${st}.sm`, "height")), border(st), grow(coarse, st).y)).toBeGreaterThanOrEqual(44)
     for (const sel of [".switch-row", ".a-open"]) expect(decl(coarse, sel, "min-height"), `${sel} min-height`).toBe("44px")
   })
 
