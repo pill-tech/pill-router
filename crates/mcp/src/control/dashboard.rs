@@ -527,9 +527,11 @@ impl ControlPlane {
             .iter()
             .filter(|a| remaining.contains_key(&a.account_id) && a.state == AccountState::Ready)
             .count();
+        // A resting account keeps its quota state, but it is not waiting to
+        // come back: it stays out until the operator puts it back.
         let waiting = members
             .iter()
-            .filter(|a| a.state == AccountState::Waiting5h)
+            .filter(|a| a.state == AccountState::Waiting5h && !a.routing_priority.is_rest())
             .count();
         json!({
             "pooled_remaining_pct": (pooled * 10.0).round() / 10.0,

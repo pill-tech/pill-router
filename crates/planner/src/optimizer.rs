@@ -970,7 +970,7 @@ pub(crate) fn tier_calibration(
 /// Whether account `id` is enabled and signed in (as configured and last
 /// polled): what is left holding back an inactive simulated account that is
 /// set to rest.
-fn enabled_and_signed_in(input: &PlannerInput, id: &str) -> bool {
+pub(crate) fn enabled_and_signed_in(input: &PlannerInput, id: &str) -> bool {
     input.accounts.iter().any(|a| a.id == id && a.enabled)
         && input
             .quotas

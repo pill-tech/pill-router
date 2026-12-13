@@ -432,6 +432,29 @@ pub fn summary_signin_pause(label: &str, model: &str) -> String {
     )
 }
 
+/// An account paused until `until` because it needs sign-in for `model`
+/// (worded for a reader at `now`).
+pub fn summary_signin_lock(
+    label: &str,
+    model: &str,
+    until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> String {
+    match until {
+        Some(t) => format!(
+            "{} needs sign-in for {}; paused until {}",
+            trimmed(label),
+            trimmed(model),
+            when(t, now)
+        ),
+        None => format!(
+            "{} needs sign-in for {}; paused for now",
+            trimmed(label),
+            trimmed(model)
+        ),
+    }
+}
+
 /// How a banked reset attempt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetOutcome {

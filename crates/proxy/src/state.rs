@@ -3,8 +3,8 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use pill_router_core::config::{AccountConfig, ApiProviderConfig};
 use pill_router_core::events::{
-    ActivityEventKind, ActivitySeverity, NewActivityEvent, SpillThrottle, is_duplicate_hard_lock, summary_account_switch, summary_quota_lock, summary_repeated_failures,
-    summary_signin_pause,
+    ActivityEventKind, ActivitySeverity, NewActivityEvent, SpillThrottle, is_duplicate_hard_lock,
+    summary_account_switch, summary_quota_lock, summary_repeated_failures, summary_signin_pause,
 };
 use pill_router_core::routing::{
     LockKind, ModelPoolRouter, PlannedTierKind, QuotaLock, RoutePlan,
@@ -421,7 +421,9 @@ impl ProxyState {
                 LockKind::Hard => locks
                     .get(key, now)
                     .filter(|a| a.kind == LockKind::Hard)
-                    .filter(|a| hard_lock_news(&mut reports, key, prior.as_ref(), a.until, auth, quiet))
+                    .filter(|a| {
+                        hard_lock_news(&mut reports, key, prior.as_ref(), a.until, auth, quiet)
+                    })
                     .map(|a| Some(a.until)),
                 LockKind::Transient => {
                     let streak = locks.transient_streak(key);

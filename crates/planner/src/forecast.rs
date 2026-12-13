@@ -16,7 +16,9 @@ use crate::calibration::{
 };
 use crate::capacity::{ModelGroupCapacity, compute_capacity_with_priorities};
 use crate::demand::{MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER};
-use crate::optimizer::{Objective, build_world, plan_run, runway, tier_calibration};
+use crate::optimizer::{
+    Objective, build_world, enabled_and_signed_in, plan_run, runway, tier_calibration,
+};
 use crate::simulator::{SimAccount, SimResult, Window, WindowSel, World, recoverable};
 use crate::types::{PlannerInput, RunwaySummary, ValueBreakdown};
 
@@ -406,16 +408,34 @@ fn delta_parts(
             let spill = if api { s.spill_total() } else { 0.0 };
             if before_side {
                 d.runway_before = first(d.runway_before, s.first_dry());
-                d.dry_before += s.dry_hours();
                 d.paid_before += spill;
             } else {
                 d.runway_after = first(d.runway_after, s.first_dry());
-                d.dry_after += s.dry_hours();
                 d.paid_after += spill;
             }
         }
+        // Dry hours count once per hour across the providers shown, as the
+        // planner counts them everywhere else: two providers dry in the same
+        // hour are one dry hour, never two.
+        let dry = union_dry_hours(sim, &keep);
+        if before_side {
+            d.dry_before = dry;
+        } else {
+            d.dry_after = dry;
+        }
     }
     d
+}
+
+/// Hours in which at least one provider `keep` admits is dry.
+fn union_dry_hours(sim: &SimResult, keep: &impl Fn(SubscriptionProvider) -> bool) -> usize {
+    (0..sim.hours)
+        .filter(|&h| {
+            sim.providers
+                .iter()
+                .any(|(p, s)| keep(*p) && s.dry.get(h).copied().unwrap_or(false))
+        })
+        .count()
 }
 
 impl DeltaParts {
@@ -540,6 +560,12 @@ fn scenario(input: &PlannerInput, opts: &ForecastOptions) -> Scenario {
 /// Dry run of redeeming `grant_id` now: one pass without it and one with it
 /// at hour 0 (no search), scoped to the grant's provider. `None` when the
 /// input holds no such grant. Nothing is spent or stored.
+///
+/// `redeemable_now` answers whether spending the grant now would redeem it,
+/// as a manual spend does: a manual spend goes through on a resting, turned
+/// off or signed-out account, so the redemption is judged with the account
+/// counted as active (one more pass). The runway and paid-API figures stay
+/// those of the real world, where such an account serves nothing: no change.
 pub fn preview_reset_grant(input: &PlannerInput, grant_id: &str) -> Option<ResetPreview> {
     let grant = input.grants.iter().find(|g| g.id == grant_id)?;
     let (world, _) = build_world(input);
@@ -551,12 +577,24 @@ pub fn preview_reset_grant(input: &PlannerInput, grant_id: &str) -> Option<Reset
         .grants
         .iter()
         .position(|g| g.grant.id == grant.id && g.slot == 0);
+    let account = gi.map(|gi| &world.accounts[world.grants[gi].account_index]);
+    let inactive = account.is_some_and(|a| !a.active);
     let (after, event) = match gi {
         Some(gi) => {
             let mut at_now = empty.clone();
             at_now[gi] = Some(0);
             let after = world.simulate(&at_now, false);
-            let event = after.events.iter().find(|e| e.grant_index == gi).cloned();
+            let event = if inactive {
+                // The same redemption on the account counted as active.
+                let mut probe = world.clone();
+                let ai = probe.grants[gi].account_index;
+                probe.accounts[ai].active = true;
+                probe.accounts[ai].resting = false;
+                let probed = probe.simulate(&at_now, false);
+                probed.events.into_iter().find(|e| e.grant_index == gi)
+            } else {
+                after.events.iter().find(|e| e.grant_index == gi).cloned()
+            };
             (after, event)
         }
         None => (baseline.clone(), None),
@@ -565,32 +603,37 @@ pub fn preview_reset_grant(input: &PlannerInput, grant_id: &str) -> Option<Reset
     let parts = delta_parts(&world, &baseline, &after, |p| p == provider);
     let hours_gained = parts.hours_gained();
     let paid_delta = r2(parts.paid_delta());
-    let summary = if applied {
-        let mut s = format!(
-            "Using it now: {}",
-            delta_summary(hours_gained, paid_delta, parts.has_api)
-        );
-        if on_hold {
-            s.push_str(". It is on hold, so it will not be used until its policy changes");
+    let hold_note = ". It is on hold, so it will not be used until its policy changes";
+    let summary = match account {
+        None => "This reset's account is not set up, so it cannot be used.".to_string(),
+        Some(a) if applied && inactive => {
+            let mut s = if a.resting && enabled_and_signed_in(input, &a.id) {
+                "This account is set to rest: using this reset refills it, but nothing draws on it until it is back in rotation".to_string()
+            } else {
+                "This account is turned off or needs sign-in: using this reset refills it, but nothing draws on it until it is active again".to_string()
+            };
+            if on_hold {
+                s.push_str(hold_note);
+            }
+            s.push('.');
+            s
         }
-        s
-    } else {
-        let account = gi.map(|gi| &world.accounts[world.grants[gi].account_index]);
-        let note = event.as_ref().map(|e| e.note.as_str()).unwrap_or("");
-        match account {
-            None => "This reset's account is not set up, so it cannot be used.".to_string(),
-            Some(a) if !a.active && a.resting => {
-                "This account is set to rest, so this reset cannot be used now.".to_string()
+        Some(_) if applied => {
+            let mut s = format!(
+                "Using it now: {}",
+                delta_summary(hours_gained, paid_delta, parts.has_api)
+            );
+            if on_hold {
+                s.push_str(hold_note);
             }
-            Some(a) if !a.active => {
-                "This account is turned off or needs sign-in, so this reset cannot be used now."
-                    .to_string()
-            }
-            Some(_) if note == "account not at limit yet" => {
+            s
+        }
+        Some(_) => {
+            let note = event.as_ref().map(|e| e.note.as_str()).unwrap_or("");
+            if note == "account not at limit yet" {
                 "This reset only works once the account reaches its limit, and it has not yet."
                     .to_string()
-            }
-            Some(_) => {
+            } else {
                 "This reset cannot be used right now (paused, expired, cooling down or used up)."
                     .to_string()
             }
@@ -1330,6 +1373,60 @@ pub fn build_detailed_forecast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delta_dry_hours_are_a_per_hour_union_across_providers() {
+        use crate::simulator::ProviderSeries;
+        let start = DateTime::parse_from_rfc3339("2026-12-07T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut input = PlannerInput::new(start);
+        input.horizon_hours = Some(168);
+        let (world, _) = build_world(&input);
+        let base = world.simulate(&world.empty_schedule(), false);
+        let hours = base.hours;
+        let dry_from = |from: usize| -> SimResult {
+            let mut r = base.clone();
+            r.providers.clear();
+            for p in [
+                SubscriptionProvider::ClaudeCode,
+                SubscriptionProvider::Codex,
+            ] {
+                r.providers.insert(
+                    p,
+                    ProviderSeries {
+                        dry: (0..hours).map(|h| h >= from).collect(),
+                        ..ProviderSeries::default()
+                    },
+                );
+            }
+            r
+        };
+        // Both providers go dry 40 hours earlier (hour 100 -> hour 60): the
+        // headline loses 40 hours, as the runway does, never 80.
+        let d = delta_parts(&world, &dry_from(100), &dry_from(60), |_| true);
+        assert_eq!(d.dry_before, hours - 100);
+        assert_eq!(d.dry_after, hours - 60);
+        assert_eq!(d.hours_gained(), -40.0);
+        assert_eq!((d.runway_before, d.runway_after), (Some(100), Some(60)));
+        // Hours where only one is dry still count.
+        let mut split = dry_from(hours);
+        split
+            .providers
+            .get_mut(&SubscriptionProvider::ClaudeCode)
+            .unwrap()
+            .dry = (0..hours).map(|h| (10..20).contains(&h)).collect();
+        split
+            .providers
+            .get_mut(&SubscriptionProvider::Codex)
+            .unwrap()
+            .dry = (0..hours).map(|h| (15..25).contains(&h)).collect();
+        assert_eq!(union_dry_hours(&split, &|_| true), 15);
+        assert_eq!(
+            union_dry_hours(&split, &|p| p == SubscriptionProvider::Codex),
+            10
+        );
+    }
 
     #[test]
     fn what_if_summaries_read_as_plain_english() {

@@ -1916,3 +1916,50 @@ async fn all_busy_reports_busy_and_never_hides_a_real_failure() {
     assert_eq!(image_generation_rows(&h, "acct:ag-2"), 0);
     assert!(h.router.locks().get("acct:ag-2", h.router.now()).is_none());
 }
+
+fn image_events(
+    h: &Harness,
+    kind: pill_router_core::events::ActivityEventKind,
+) -> Vec<pill_router_core::events::ActivityEvent> {
+    h.db.query_activity_events(&pill_router_core::events::ActivityQuery {
+        kind: Some(kind),
+        ..Default::default()
+    })
+    .unwrap()
+    .events
+}
+
+#[tokio::test]
+async fn a_harness_limit_on_images_logs_the_pause_and_the_paid_spill_once() {
+    use pill_router_core::events::ActivityEventKind;
+    let c = subscription_case(Mode::StreamQuota).await;
+    for _ in 0..2 {
+        let (s, out) = generate(&c.h).await;
+        assert_eq!(s, 200, "{out}");
+        assert_eq!(out["data"][0]["b64_json"], "QVBJ");
+    }
+    // The harness tried once; the second request went straight to the paid
+    // API with the account paused.
+    assert_eq!(c.prompts.lock().len(), 1);
+    assert_eq!(c.api.count(), 2);
+    let locks = image_events(&c.h, ActivityEventKind::QuotaLock);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].account_id.as_deref(), Some("ag-1"));
+    assert_eq!(locks[0].model.as_deref(), Some(MODEL));
+    assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "limit");
+    let spills = image_events(&c.h, ActivityEventKind::PaidApiSpill);
+    assert_eq!(spills.len(), 1, "{spills:?}");
+    assert_eq!(spills[0].target.as_deref(), Some("api:openrouter"));
+    assert!(spills[0].summary.contains(MODEL), "{}", spills[0].summary);
+}
+
+#[tokio::test]
+async fn a_busy_harness_on_images_logs_nothing_but_the_spill() {
+    use pill_router_core::events::ActivityEventKind;
+    let c = subscription_case(Mode::StartBusy).await;
+    let (s, out) = generate(&c.h).await;
+    assert_eq!(s, 200, "{out}");
+    assert!(image_events(&c.h, ActivityEventKind::QuotaLock).is_empty());
+    assert!(image_events(&c.h, ActivityEventKind::AccountSwitch).is_empty());
+    assert_eq!(image_events(&c.h, ActivityEventKind::PaidApiSpill).len(), 1);
+}

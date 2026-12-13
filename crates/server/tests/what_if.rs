@@ -356,17 +356,70 @@ async fn reset_dry_run_previews_without_spending_anything() {
     let r = send(&h.app, post("/api/resets/g-1/spend?dry_run=0")).await;
     assert_eq!(r.status, 400, "{}", r.text);
 
-    // A resting account: nothing would redeem, and it says why.
+    // A resting account: a manual spend still redeems the reset (as the real
+    // spend does), but nothing draws on the account, so the forecast does
+    // not move. The preview says so.
     let r = send(&h.app, patch("cc-1", json!({"routing_priority": "rest"}))).await;
     assert_eq!(r.status, 200, "{}", r.text);
     let r = send(&h.app, post("/api/resets/g-1/spend?dry_run=1")).await;
     assert_eq!(r.status, 200, "{}", r.text);
-    assert_eq!(r.body["redeemable_now"], false);
-    assert_eq!(r.body["recovered_usd"], 0.0);
-    assert!(
-        r.body["summary"].as_str().unwrap().contains("set to rest"),
-        "{}",
-        r.body
-    );
+    let p = &r.body;
+    assert_eq!(p["redeemable_now"], true, "{p}");
+    assert_eq!(p["on_hold"], true, "{p}");
+    assert!(p["recovered_usd"].as_f64().unwrap() > 0.0, "{p}");
+    assert_eq!(p["hours_gained"], 0.0, "{p}");
+    assert_eq!(p["paid_api_delta_usd"], 0.0, "{p}");
+    let summary = p["summary"].as_str().unwrap();
+    assert!(summary.contains("set to rest"), "{summary}");
+    assert!(summary.contains("refills it"), "{summary}");
+    assert!(summary.contains("on hold"), "{summary}");
+    let (err, v, t) = tool(
+        &h,
+        "reset_spend",
+        json!({"grant_id": "g-1", "dry_run": true}),
+    )
+    .await;
+    assert!(!err, "{t}");
+    assert_eq!(v["redeemable_now"], true);
+    assert_eq!(v["summary"], p["summary"]);
+
+    // Turned off and resting: the same answer, with the turned-off wording.
+    let r = send(&h.app, patch("cc-1", json!({"enabled": false}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = send(&h.app, post("/api/resets/g-1/spend?dry_run=1")).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let p = &r.body;
+    assert_eq!(p["redeemable_now"], true, "{p}");
+    assert_eq!(p["hours_gained"], 0.0, "{p}");
+    let summary = p["summary"].as_str().unwrap();
+    assert!(summary.contains("turned off"), "{summary}");
+    assert!(!summary.contains("set to rest"), "{summary}");
     assert!(db.list_redemptions(100).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_resting_account_is_not_counted_as_waiting() {
+    let h = harness().await;
+    // 5h window full, half the week left: waiting for its 5h window.
+    set_cc_quota(&h, 100.0, 50.0);
+    let opus = |body: &Value| find(&body["summary"]["models"], "model", "claude-opus-5-5").clone();
+    let r = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(opus(&r.body)["waiting_accounts"], 1);
+
+    let r = send(&h.app, patch("cc-1", json!({"routing_priority": "rest"}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(opus(&r.body)["waiting_accounts"], 0, "{}", r.body);
+    let (err, v, t) = tool(&h, "quotas_summary", json!({})).await;
+    assert!(!err, "{t}");
+    assert_eq!(
+        find(&v["models"], "model", "claude-opus-5-5")["waiting_accounts"],
+        0
+    );
+
+    let r = send(&h.app, patch("cc-1", json!({"routing_priority": "normal"}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(opus(&r.body)["waiting_accounts"], 1);
 }

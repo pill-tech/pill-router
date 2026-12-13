@@ -1228,16 +1228,63 @@ fn reset_preview_explains_why_a_grant_would_not_redeem() {
     assert!(p.redeemable_now);
     assert!(p.summary.contains("on hold"), "{}", p.summary);
 
-    // Resting account: nothing redeems, and it says why.
+    // Resting account: a manual spend still redeems the reset, so the
+    // preview says it would; nothing draws on the account, so the forecast
+    // does not move.
     let mut i = spent_week_input();
     i.routing_priorities
         .insert("a".into(), RoutingPriority::Rest);
     let p = preview_reset_grant(&i, "g").unwrap();
-    assert!(!p.redeemable_now);
-    assert_eq!(p.recovered_usd, 0.0);
+    assert!(p.redeemable_now);
+    assert!(p.recovered_usd > 0.0, "{p:?}");
     assert_eq!(p.paid_api_delta_usd, 0.0);
     assert_eq!(p.hours_gained, 0.0);
+    assert_eq!(
+        p.summary,
+        "This account is set to rest: using this reset refills it, but nothing draws on it until it is back in rotation."
+    );
+    // The same recovery as on the account in rotation.
+    let active = preview_reset_grant(&spent_week_input(), "g").unwrap();
+    assert_eq!(p.recovered_usd, active.recovered_usd);
+
+    // Resting and turned off: the turned-off wording, never "set to rest".
+    let mut i = spent_week_input();
+    i.routing_priorities
+        .insert("a".into(), RoutingPriority::Rest);
+    i.accounts[0].enabled = false;
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(p.redeemable_now);
+    assert_eq!(p.hours_gained, 0.0);
+    assert!(
+        p.summary.starts_with(
+            "This account is turned off or needs sign-in: using this reset refills it"
+        ),
+        "{}",
+        p.summary
+    );
+
+    // Resting, but the reset needs the account at its limit and it is not:
+    // the limit rule still applies.
+    let mut i = spent_week_input();
+    i.routing_priorities
+        .insert("a".into(), RoutingPriority::Rest);
+    i.quotas = vec![quota("a", CC, (10.0, 3), (20.0, 96))];
+    i.grants[0].requires_limit = true;
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(!p.redeemable_now);
+    assert_eq!(p.recovered_usd, 0.0);
+    assert!(p.summary.contains("reaches its limit"), "{}", p.summary);
+
+    // Resting and at its limit (on hold too): it would redeem.
+    let mut i = spent_week_input();
+    i.routing_priorities
+        .insert("a".into(), RoutingPriority::Rest);
+    i.grants[0].requires_limit = true;
+    i.policy.per_grant.insert("g".into(), ConsumeMode::Hold);
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(p.redeemable_now && p.on_hold, "{p:?}");
     assert!(p.summary.contains("set to rest"), "{}", p.summary);
+    assert!(p.summary.contains("on hold"), "{}", p.summary);
 
     // Needs the account at its limit, and it is not.
     let mut i = spent_week_input();
@@ -1309,4 +1356,49 @@ fn resting_accounts_serve_nothing_and_their_grants_wait() {
         rec.reason,
         "The account is disabled or needs sign-in, so this grant waits."
     );
+}
+
+#[test]
+fn a_what_if_counts_a_dry_hour_once_across_providers() {
+    const CX: SubscriptionProvider = SubscriptionProvider::Codex;
+    // A Claude and a Codex account with room to spare: no dry hour live.
+    let mut usage = flat_usage("acct:a", "claude-opus-5-5", 0.2);
+    usage.extend(flat_usage("acct:c", "gpt-6-astra", 0.2));
+    let mut i = input(
+        vec![account("a", CC, "pro"), account("c", CX, "pro")],
+        vec![
+            quota("a", CC, (0.0, 3), (10.0, 100)),
+            quota("c", CX, (0.0, 3), (10.0, 100)),
+        ],
+        vec![],
+        usage,
+    );
+    i.horizon_hours = Some(48);
+    i.api_fallback_available = false;
+    // Both offline: each provider is dry in the same hours.
+    let what_if = |provider: Option<SubscriptionProvider>| {
+        let opts = ForecastOptions {
+            offline_accounts: ["a".to_string(), "c".to_string()].into_iter().collect(),
+            provider,
+            ..ForecastOptions::default()
+        };
+        build_detailed_forecast(&i, &[], &opts)
+            .what_if
+            .expect("what_if")
+            .delta
+    };
+    let cc = what_if(Some(CC));
+    let cx = what_if(Some(CX));
+    assert!(cc.hours_gained < 0.0, "{cc:?}");
+    assert!(cx.hours_gained < 0.0, "{cx:?}");
+    let all = what_if(None);
+    // Never more dry hours than the horizon has, so never the sum of both
+    // providers' losses: an hour both are dry counts once.
+    assert!(all.hours_gained >= -48.0, "{all:?}");
+    assert!(
+        all.hours_gained > cc.hours_gained + cx.hours_gained,
+        "{all:?} vs {cc:?} + {cx:?}"
+    );
+    assert_eq!(all.hours_gained, cc.hours_gained.min(cx.hours_gained));
+    assert_eq!(all.runway_after_hours, Some(0.0));
 }

@@ -54,11 +54,15 @@ use pill_router_acp::pollers::{
 use pill_router_acp::{AcpError, AcpResult, HarnessManager, account_home};
 use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::AccountConfig;
-use pill_router_core::events::set_account_status_noting_signin;
+use pill_router_core::events::{
+    ActivityEventKind, ActivitySeverity, NewActivityEvent, is_duplicate_hard_lock,
+    set_account_status_noting_signin, summary_quota_lock, summary_repeated_failures,
+    summary_signin_lock,
+};
 use pill_router_core::quota::{AccountQuota, Eligibility};
 use pill_router_core::routing::{
-    LockKind, ModelPoolRouter, PlannedTierKind, SessionKey, SessionKeySource, TierTarget,
-    account_key,
+    LockKind, ModelPoolRouter, PlannedTierKind, SessionKey, SessionKeySource,
+    TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key,
 };
 use pill_router_core::{
     CallerIdentity, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider,
@@ -1058,19 +1062,119 @@ fn retry_after_secs(t: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     ((ms + 999) / 1000).max(1)
 }
 
-fn lock_needs_signin(s: &GrantState, key: &str, reason: &str) {
-    s.pool
-        .observe_rejection(key, LockKind::Hard, None, None, reason);
+fn lock_needs_signin(s: &GrantState, account_id: &str, model: Option<&str>, reason: &str) {
+    lock_reporting(
+        s,
+        GrantLock {
+            account_id,
+            model,
+            kind: LockKind::Hard,
+            retry_after: None,
+            until: None,
+            reason,
+            sign_in: true,
+        },
+    );
 }
 
-fn lock_transient(s: &GrantState, key: &str, reason: &str) {
-    s.pool.observe_rejection(
-        key,
-        LockKind::Transient,
-        Some(Duration::seconds(TOKEN_UNAVAILABLE_LOCK_SECS)),
-        None,
-        reason,
+fn lock_transient(s: &GrantState, account_id: &str, model: Option<&str>, reason: &str) {
+    lock_reporting(
+        s,
+        GrantLock {
+            account_id,
+            model,
+            kind: LockKind::Transient,
+            retry_after: Some(Duration::seconds(TOKEN_UNAVAILABLE_LOCK_SECS)),
+            until: None,
+            reason,
+            sign_in: false,
+        },
     );
+}
+
+/// A lock on an Antigravity account's own key (see [`lock_reporting`]).
+struct GrantLock<'a> {
+    account_id: &'a str,
+    /// The model the grant or its feedback named, if any.
+    model: Option<&'a str>,
+    kind: LockKind,
+    retry_after: Option<Duration>,
+    until: Option<DateTime<Utc>>,
+    reason: &'a str,
+    /// The account needs sign-in (paused, not at a limit).
+    sign_in: bool,
+}
+
+/// Serialises [`lock_reporting`]'s read, lock and re-read, so concurrent
+/// grant requests or feedback on one account report its lock once.
+static LOCK_EVENTS: Mutex<()> = parking_lot::const_mutex(());
+
+/// Lock the account as [`ModelPoolRouter::observe_rejection`] does and
+/// record a `quota_lock` activity event when the lock is news: a hard lock
+/// not already in place for about as long (see [`is_duplicate_hard_lock`];
+/// whoever installed that one reported it), or a run of transient failures
+/// just reaching [`TRANSIENT_ESCALATION_THRESHOLD`]. Its detail carries the
+/// same `why` as the proxy's and the harness router's: `limit`,
+/// `repeated_failures` or `sign_in`.
+fn lock_reporting(s: &GrantState, l: GrantLock<'_>) {
+    let key = account_key(l.account_id);
+    let news = {
+        let _serial = LOCK_EVENTS.lock();
+        let now = s.pool.now();
+        let locks = s.pool.locks();
+        let prior = locks.get(&key, now);
+        let streak_before = locks.transient_streak(&key);
+        s.pool
+            .observe_rejection(&key, l.kind, l.retry_after, l.until, l.reason);
+        match l.kind {
+            LockKind::Hard => locks
+                .get(&key, now)
+                .filter(|a| a.kind == LockKind::Hard)
+                .filter(|a| {
+                    prior.as_ref().is_none_or(|p| {
+                        p.kind != LockKind::Hard || !is_duplicate_hard_lock(p.until, a.until)
+                    })
+                })
+                .map(|a| Some(a.until)),
+            LockKind::Transient => (streak_before < TRANSIENT_ESCALATION_THRESHOLD
+                && locks.transient_streak(&key) >= TRANSIENT_ESCALATION_THRESHOLD)
+                .then_some(None),
+        }
+    };
+    let Some(until) = news else {
+        return;
+    };
+    let now = s.pool.now();
+    let cfg = s.config.current();
+    let label = cfg
+        .account(l.account_id)
+        .map(|a| a.label.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| l.account_id.to_string());
+    let model = l.model.unwrap_or("all models");
+    let (summary, why) = match l.kind {
+        LockKind::Transient => (
+            summary_repeated_failures(&label, model),
+            "repeated_failures",
+        ),
+        LockKind::Hard if l.sign_in => (summary_signin_lock(&label, model, until, now), "sign_in"),
+        LockKind::Hard => (summary_quota_lock(&label, model, until, now), "limit"),
+    };
+    let mut ev = NewActivityEvent::new(
+        ActivityEventKind::QuotaLock,
+        ActivitySeverity::Warn,
+        summary,
+    )
+    .at(now)
+    .account(l.account_id)
+    .detail(json!({ "why": why, "until": until }));
+    if let Some(m) = l.model {
+        ev = ev.model(m);
+    }
+    if let Some(a) = cfg.account(l.account_id) {
+        ev = ev.provider(a.provider.as_str());
+    }
+    pill_router_core::events::record(&s.db, ev);
 }
 
 /// `POST /v1/grants/antigravity`.
@@ -1128,7 +1232,7 @@ async fn grant(
             Ok(None) => continue,
             Err(AcpError::NeedsSignin { .. }) => {
                 tracing::warn!(account = %acct.id, "Antigravity grant: account needs sign-in");
-                lock_needs_signin(&s, &key, REASON_NEEDS_SIGNIN);
+                lock_needs_signin(&s, &acct.id, model.as_deref(), REASON_NEEDS_SIGNIN);
                 continue;
             }
             Err(e) => {
@@ -1146,7 +1250,7 @@ async fn grant(
                 Ok(Some(c)) => c,
                 Ok(None) => continue,
                 Err(AcpError::NeedsSignin { .. }) => {
-                    lock_needs_signin(&s, &key, REASON_NEEDS_SIGNIN);
+                    lock_needs_signin(&s, &acct.id, model.as_deref(), REASON_NEEDS_SIGNIN);
                     continue;
                 }
                 Err(e) => {
@@ -1173,7 +1277,7 @@ async fn grant(
                 // Renewal failed softly (network, token endpoint): never hand
                 // out a token about to expire.
                 tracing::warn!(account = %acct.id, "Antigravity grant: no fresh access token; trying the next account");
-                lock_transient(&s, &key, REASON_TOKEN_UNAVAILABLE);
+                lock_transient(&s, &acct.id, model.as_deref(), REASON_TOKEN_UNAVAILABLE);
                 continue;
             }
         };
@@ -1183,7 +1287,7 @@ async fn grant(
             Ok(p) => p,
             Err(ProjectRefusal::NeedsSignin(why)) => {
                 // Lifted by a poll that finds the project, or a sign-in.
-                lock_needs_signin(&s, &key, REASON_NO_PROJECT);
+                lock_needs_signin(&s, &acct.id, model.as_deref(), REASON_NO_PROJECT);
                 let _ = set_account_status_noting_signin(
                     &s.db,
                     &acct.id,
@@ -1547,12 +1651,17 @@ async fn feedback(
             };
             let lock_until = now + Duration::seconds(secs as i64);
             if is_quota {
-                s.pool.observe_rejection(
-                    &key,
-                    LockKind::Hard,
-                    None,
-                    Some(lock_until),
-                    &reason(REASON_QUOTA_EXHAUSTED),
+                lock_reporting(
+                    &s,
+                    GrantLock {
+                        account_id: &account_id,
+                        model: model.as_deref(),
+                        kind: LockKind::Hard,
+                        retry_after: None,
+                        until: Some(lock_until),
+                        reason: &reason(REASON_QUOTA_EXHAUSTED),
+                        sign_in: false,
+                    },
                 );
                 let verdict_model = antigravity_route(&cfg, model.as_deref())
                     .map(|r| r.model.clone())
@@ -1572,12 +1681,17 @@ async fn feedback(
                     );
                 }
             } else {
-                s.pool.observe_rejection(
-                    &key,
-                    LockKind::Transient,
-                    Some(Duration::seconds(secs as i64)),
-                    None,
-                    &reason(REASON_RATE_LIMITED),
+                lock_reporting(
+                    &s,
+                    GrantLock {
+                        account_id: &account_id,
+                        model: model.as_deref(),
+                        kind: LockKind::Transient,
+                        retry_after: Some(Duration::seconds(secs as i64)),
+                        until: None,
+                        reason: &reason(REASON_RATE_LIMITED),
+                        sign_in: false,
+                    },
                 );
             }
             unbind();
@@ -1599,11 +1713,21 @@ async fn feedback(
                     tracing::info!(account = %account_id, "renewed a rejected Antigravity grant token");
                 }
                 Err(LockKind::Hard) => {
-                    lock_needs_signin(&s, &key, &reason(REASON_NEEDS_SIGNIN));
+                    lock_needs_signin(
+                        &s,
+                        &account_id,
+                        model.as_deref(),
+                        &reason(REASON_NEEDS_SIGNIN),
+                    );
                     unbind();
                 }
                 Err(LockKind::Transient) => {
-                    lock_transient(&s, &key, &reason(REASON_UNAUTHORIZED));
+                    lock_transient(
+                        &s,
+                        &account_id,
+                        model.as_deref(),
+                        &reason(REASON_UNAUTHORIZED),
+                    );
                     unbind();
                 }
             }
