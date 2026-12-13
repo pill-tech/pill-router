@@ -2260,6 +2260,7 @@ pre.snippet {
   .btn,
   .btn-sm,
   .btn-lg {
+    min-width: 44px;
     height: 44px;
     padding: 0 16px;
     font-size: 14px;
@@ -2284,6 +2285,7 @@ pre.snippet {
   }
   [data-slot="segmented-control-item"],
   [data-slot="segmented-control"].sm [data-slot="segmented-control-item"] {
+    min-width: 44px;
     height: 44px;
     padding: 0 14px;
     font-size: 14px;
@@ -2291,6 +2293,12 @@ pre.snippet {
   .switch-row {
     min-height: 44px;
     font-size: 14px;
+  }
+  /* The 34x20 pill keeps its look; an invisible 44x44 box takes the tap. */
+  [data-slot="switch"]::after {
+    content: "";
+    position: absolute;
+    inset: -12px -5px;
   }
   [data-slot="select-trigger"],
   [data-slot="select-trigger"].sm {
@@ -2326,11 +2334,23 @@ pre.snippet {
   [data-slot="number-input-control"] {
     height: 44px;
   }
+  /* Sits inside the 1px field border; the hit box reaches the full 44px. */
   [data-slot="password-input-toggle"] {
     top: 1px;
     right: 1px;
+    min-width: 44px;
     height: 42px;
     padding: 0 16px;
+  }
+  [data-slot="password-input-toggle"]::after {
+    content: "";
+    position: absolute;
+    inset: -1px;
+  }
+  .mb-more::after {
+    content: "";
+    position: absolute;
+    inset: -14px -8px;
   }
   .tbar h1 {
     position: absolute;
@@ -2506,16 +2526,50 @@ pre.snippet {
   .btn,
   [data-slot="segmented-control-item"],
   [data-slot="select-trigger"],
-  [data-slot="collapsible-trigger"]:not(.disc) {
+  [data-slot="collapsible-trigger"]:not(.disc),
+  .guides [data-slot="tabs-tab"],
+  .nav a {
     position: relative;
   }
   .btn::after,
   [data-slot="segmented-control-item"]::after,
   [data-slot="select-trigger"]::after,
-  [data-slot="collapsible-trigger"]:not(.disc)::after {
+  [data-slot="collapsible-trigger"]:not(.disc)::after,
+  .guides [data-slot="tabs-tab"]::after,
+  .nav a::after,
+  [data-slot="switch"]::after,
+  [data-slot="password-input-toggle"]::after {
     content: "";
     position: absolute;
     inset: -8px -2px;
+  }
+  /* Every hit box reaches 44x44 without overlapping its neighbour. */
+  .btn:not(.btn-icon),
+  [data-slot="segmented-control-item"],
+  .guides [data-slot="tabs-tab"],
+  [data-slot="password-input-toggle"] {
+    min-width: 44px;
+  }
+  .btn-icon::after {
+    inset: -8px -6px;
+  }
+  [data-slot="segmented-control-item"]::after {
+    inset: -9px 0;
+  }
+  .guides [data-slot="tabs-tab"]::after {
+    inset: -6px -2px;
+  }
+  .nav {
+    gap: 10px;
+  }
+  .nav a::after {
+    inset: -5px 0;
+  }
+  [data-slot="switch"]::after {
+    inset: -12px -5px;
+  }
+  [data-slot="password-input-toggle"]::after {
+    inset: -7px -4px;
   }
   .switch-row {
     min-height: 44px;
@@ -3310,6 +3364,7 @@ pre.snippet {
     grid-template-columns: minmax(0, 1fr);
   }
   .ftabs [data-slot="tabs-tab"] {
+    min-width: 44px;
     height: 44px;
     padding: 0 16px;
   }
@@ -3326,6 +3381,7 @@ pre.snippet {
   }
   .ftabs [data-slot="tabs-tab"] {
     position: relative;
+    min-width: 44px;
   }
   .ftabs [data-slot="tabs-tab"]::after {
     content: "";

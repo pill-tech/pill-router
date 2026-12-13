@@ -156,6 +156,126 @@ describe("AC-2: Direction C and clean copy", () => {
     expect(css).toMatch(/\.tab \.count \{[^}]*font: 600 12px\/18px var\(--sans\);/)
   })
 
+  test("every phone and coarse-pointer control reaches a 44x44 hit box", () => {
+    const css = new TextDecoder().decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname))).replace(/\/\*[\s\S]*?\*\//g, "")
+    // Splits the sheet into the top level and the bodies of each `@media <query>` block.
+    const blocks = (query: string | null): string => {
+      let top = ""
+      const inner: string[] = []
+      let i = 0
+      while (i < css.length) {
+        const at = css.indexOf("@", i)
+        if (at < 0) {
+          top += css.slice(i)
+          break
+        }
+        top += css.slice(i, at)
+        const open = css.indexOf("{", at)
+        const semi = css.indexOf(";", at)
+        if (semi >= 0 && semi < open) {
+          // A statement at-rule such as `@layer x;` has no block.
+          i = semi + 1
+          continue
+        }
+        let depth = 1
+        let j = open + 1
+        while (depth > 0 && j < css.length) {
+          if (css[j] === "{") depth++
+          else if (css[j] === "}") depth--
+          j++
+        }
+        if (query && css.slice(at, open).trim() === `@media ${query}`) inner.push(css.slice(open + 1, j - 1))
+        i = j
+      }
+      return query ? inner.join("\n") : top
+    }
+    // The last value a selector gets for a property in that scope (later rules win at equal specificity).
+    const decl = (scope: string, selector: string, prop: string): string | undefined => {
+      let value: string | undefined
+      for (const [, sel = "", body = ""] of scope.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!sel.split(",").some((s) => s.trim() === selector)) continue
+        for (const [, p = "", v = ""] of body.matchAll(/([a-z-]+)\s*:\s*([^;]+);/g)) if (p === prop) value = v.trim()
+      }
+      return value
+    }
+    const px = (v: string | undefined): number => {
+      expect(v, "missing length").toMatch(/^-?\d+(\.\d+)?px$|^0$/)
+      return Number.parseFloat(v!)
+    }
+    // CSS `inset` shorthand to how far the box grows vertically and horizontally.
+    // `from` names the selector whose rule draws the box when a modifier only moves its edges.
+    const grow = (scope: string, selector: string, from = selector): { y: number; x: number } => {
+      expect(decl(scope, `${from}::after`, "content"), `${from}::after content`).toBe('""')
+      expect(decl(scope, `${from}::after`, "position"), `${from}::after position`).toBe("absolute")
+      const parts = (decl(scope, `${selector}::after`, "inset") ?? "").split(/\s+/).map(px)
+      const [t = 0, r = t, b = t, l = r] = parts
+      return { y: 0 - (t + b), x: 0 - (r + l) }
+    }
+    const top = blocks(null)
+    const phone = blocks("(max-width: 768px)")
+    const coarse = blocks("(pointer: coarse) and (min-width: 769px)")
+    expect(phone.length).toBeGreaterThan(1000)
+    expect(coarse.length).toBeGreaterThan(200)
+
+    // Phone: the controls themselves are 44px boxes.
+    for (const sel of [
+      ".btn",
+      ".btn-sm",
+      ".btn-lg",
+      '[data-slot="segmented-control-item"]',
+      '[data-slot="segmented-control"].sm [data-slot="segmented-control-item"]',
+      ".guides [data-slot=\"tabs-tab\"]",
+      ".ftabs [data-slot=\"tabs-tab\"]",
+    ]) {
+      expect(decl(phone, sel, "min-width"), `${sel} min-width`).toBe("44px")
+      expect(decl(phone, sel, "height"), `${sel} height`).toBe("44px")
+    }
+    expect(decl(phone, ".btn-icon", "width")).toBe("44px")
+    for (const sel of ['[data-slot="select-trigger"].sm', '[data-slot="collapsible-trigger"]', ".nav a", '[data-slot="input"]'])
+      expect(decl(phone, sel, "height"), `${sel} height`).toBe("44px")
+    expect(decl(phone, ".tab", "min-width")).toBe("44px")
+    for (const sel of [".switch-row", '[data-slot="select-item"]', ".a-open"])
+      expect(px(decl(phone, sel, "min-height")), `${sel} min-height`).toBeGreaterThanOrEqual(44)
+    // The password toggle sits inside the field border; its hit box makes up the difference.
+    const toggle = '[data-slot="password-input-toggle"]'
+    expect(decl(phone, toggle, "min-width")).toBe("44px")
+    expect(px(decl(phone, toggle, "height")) + grow(phone, toggle).y).toBeGreaterThanOrEqual(44)
+    // The switch keeps its 34x20 pill and gains an invisible 44x44 hit box, at both scopes.
+    const sw = '[data-slot="switch"]'
+    expect(decl(top, sw, "width")).toBe("34px")
+    expect(decl(top, sw, "height")).toBe("20px")
+    expect(decl(top, sw, "position")).toBe("relative")
+    for (const scope of [phone, coarse]) {
+      const g = grow(scope, sw)
+      expect(34 + g.x).toBeGreaterThanOrEqual(44)
+      expect(20 + g.y).toBeGreaterThanOrEqual(44)
+    }
+    expect(16 + grow(phone, ".mb-more").y).toBeGreaterThanOrEqual(44)
+
+    // Coarse pointers at desktop widths: desktop look, 44x44 hit boxes that never overlap a neighbour.
+    const seg = '[data-slot="segmented-control-item"]'
+    expect(decl(coarse, seg, "min-width")).toBe("44px")
+    expect(decl(coarse, seg, "position")).toBe("relative")
+    expect(grow(coarse, seg).x).toBe(0)
+    expect(px(decl(top, '[data-slot="segmented-control"].sm [data-slot="segmented-control-item"]', "height")) + grow(coarse, seg).y).toBeGreaterThanOrEqual(44)
+    expect(decl(coarse, ".btn:not(.btn-icon)", "min-width")).toBe("44px")
+    expect(px(decl(top, ".btn-sm", "height")) + grow(coarse, ".btn").y).toBeGreaterThanOrEqual(44)
+    expect(px(decl(top, ".btn-icon", "width")) + grow(coarse, ".btn-icon", ".btn").x).toBeGreaterThanOrEqual(44)
+    expect(decl(coarse, ".nav a", "position")).toBe("relative")
+    expect(px(decl(top, ".nav a", "height")) + grow(coarse, ".nav a").y).toBeGreaterThanOrEqual(44)
+    expect(px(decl(coarse, ".nav", "gap"))).toBeGreaterThanOrEqual(grow(coarse, ".nav a").y)
+    for (const tabs of [".guides", ".ftabs"]) {
+      const sel = `${tabs} [data-slot="tabs-tab"]`
+      expect(decl(coarse, sel, "min-width"), `${sel} min-width`).toBe("44px")
+      expect(decl(coarse, sel, "position"), `${sel} position`).toBe("relative")
+      expect(px(decl(top, sel, "height")) + grow(coarse, sel).y).toBeGreaterThanOrEqual(44)
+    }
+    expect(decl(coarse, toggle, "min-width")).toBe("44px")
+    expect(px(decl(top, toggle, "height")) + grow(coarse, toggle).y).toBeGreaterThanOrEqual(44)
+    expect(px(decl(top, '[data-slot="select-trigger"].sm', "height")) + grow(coarse, '[data-slot="select-trigger"]').y).toBeGreaterThanOrEqual(44)
+    for (const sel of [".switch-row", ".a-open"]) expect(decl(coarse, sel, "min-height"), `${sel} min-height`).toBe("44px")
+  })
+
   test("no protocol jargon on the redesigned screens", async () => {
     const ready: Array<[typeof Overview, () => Promise<unknown>]> = [
       [Overview, () => screen.findByRole("region", { name: "Codex" })],
