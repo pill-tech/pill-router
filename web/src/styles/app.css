@@ -1658,7 +1658,7 @@ textarea.input {
   grid-template-columns: minmax(0, 1fr) 128px 132px auto;
 }
 .prov {
-  /* Wide enough for Edit, Delete and Refresh on one line; at 900px and under the actions take the full row. */
+  /* Wide enough for Edit, Delete and Refresh on one line; 132px at 1100px and under, the full row at 900px and under. */
   grid-template-columns: minmax(0, 1fr) 150px minmax(120px, 200px) 200px;
 }
 /* Breaker tag with the degraded model names under it. */
@@ -2116,6 +2116,10 @@ pre.snippet {
   .plan .acts {
     grid-column: 2 / -1;
     justify-content: flex-start;
+  }
+  /* Narrower actions column so the API name keeps its room; Refresh wraps. */
+  .prov {
+    grid-template-columns: minmax(0, 1fr) 150px minmax(120px, 200px) 132px;
   }
 }
 
