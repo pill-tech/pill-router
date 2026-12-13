@@ -33,7 +33,9 @@ use crate::canonical::{
     CanonicalRequest, ErrorKind, StreamEvent, Usage, classify_credit_body,
     credit_affordable_tokens, extract_error_message, is_explicit_credit_error,
 };
-use crate::diagnostics::{self, CommitDiag, PrefixDiag, RouteSwitchReason, TransportKind};
+use crate::diagnostics::{
+    self, CommitDiag, PrefixDiag, PrefixLaneKey, RouteSwitchReason, TransportKind,
+};
 use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, gemini};
 use crate::oauth::{
@@ -813,9 +815,14 @@ struct Tracker {
     usage: Usage,
     images: u64,
     capture: SignatureCapture,
-    /// The upstream's message id (`msg_...`, `resp_...`), for joining the
-    /// cache diagnostic log line with client transcripts.
+    /// The message id the client received (`msg_...`, `chatcmpl-...`,
+    /// `resp_...`), for joining the cache diagnostic log line with client
+    /// transcripts.
     message_id: Option<String>,
+    /// The client gets a translated reply: only the id the router's writer
+    /// or assembler put on the wire is recorded, never one read off the
+    /// upstream stream (see [`Tracker::note_client_message_id`]).
+    translated: bool,
     /// Cache diagnostics of the committed reply (see [`crate::diagnostics`]).
     diag: CommitDiag,
     /// The attempt failed before any byte reached the client and the request
@@ -833,10 +840,8 @@ struct Tracker {
 impl Tracker {
     fn observe(&mut self, ev: &StreamEvent) {
         match ev {
-            StreamEvent::MessageStart { id: Some(id), .. } if self.message_id.is_none() => {
-                if crate::cache_diag::valid_message_id(id) {
-                    self.message_id = Some(id.clone());
-                }
+            StreamEvent::MessageStart { id: Some(id), .. } if !self.translated => {
+                self.note_client_message_id(Some(id));
             }
             StreamEvent::Usage { usage } => self.usage.merge(usage),
             StreamEvent::ImageOutput { .. } => self.images += 1,
@@ -844,13 +849,23 @@ impl Tracker {
         }
         self.capture.observe(ev, self.ns, &self.state.signatures);
     }
+
+    /// Record the message id the client received (the first valid one wins).
+    fn note_client_message_id(&mut self, id: Option<&str>) {
+        if self.message_id.is_some() {
+            return;
+        }
+        if let Some(id) = id.filter(|id| crate::cache_diag::valid_message_id(id)) {
+            self.message_id = Some(id.to_string());
+        }
+    }
 }
 
 impl Tracker {
     /// One structured log line and one [`crate::cache_diag::CacheDiagRing`]
     /// entry per served, non-private reply: diagnostic digests and enums,
-    /// token counts and the upstream message id only. A failed-over attempt
-    /// is no served reply, so it reports nothing.
+    /// token counts and the client-visible message id only. A failed-over
+    /// attempt is no served reply, so it reports nothing.
     fn report_cache_diag(&self) {
         if self.failed_over || self.diag.private {
             return;
@@ -1779,9 +1794,12 @@ pub(crate) fn assembled_response(
             &format!("upstream error: {message}"),
         );
     }
-    let mut resp = Response::new(Body::from(
-        dialect::assemble_parts(client, model, a).to_string(),
-    ));
+    assembled_json_response(dialect::assemble_parts(client, model, a))
+}
+
+/// A `200` carrying an assembled reply body.
+fn assembled_json_response(v: Value) -> Response {
+    let mut resp = Response::new(Body::from(v.to_string()));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -1892,41 +1910,80 @@ async fn drain_non_stream(
 }
 
 /// Client response for a drained reply.
+#[cfg(test)]
 fn drained_response(
     client: ApiDialect,
     model: &str,
     keep_signatures: bool,
     d: Drained,
 ) -> Response {
+    drained_reply(client, model, keep_signatures, d).0
+}
+
+/// Client response for a drained reply, and the message id its body carries
+/// (`None` for an error response).
+fn drained_reply(
+    client: ApiDialect,
+    model: &str,
+    keep_signatures: bool,
+    d: Drained,
+) -> (Response, Option<String>) {
+    let body_id = |v: &Value| v.get("id").and_then(Value::as_str).map(str::to_string);
     match d {
-        Drained::Truncated => error_response(
-            client,
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            TRUNCATED_STREAM_MSG,
+        Drained::Truncated => (
+            error_response(
+                client,
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                TRUNCATED_STREAM_MSG,
+            ),
+            None,
         ),
-        Drained::TooLarge => error_response(
-            client,
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            "upstream response exceeded maximum buffered size",
+        Drained::TooLarge => (
+            error_response(
+                client,
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "upstream response exceeded maximum buffered size",
+            ),
+            None,
         ),
         Drained::Done {
             assembled,
             lossless,
         } => {
-            if assembled.error.is_none() {
-                if let Some(v) = lossless.and_then(|c| c.into_response(model, keep_signatures)) {
-                    // An upstream object with no output items (deltas only,
-                    // no `output_item.done`) must not hide what streamed.
-                    let has_items = v["output"].as_array().is_some_and(|o| !o.is_empty());
-                    if has_items || !assembled.has_output() {
-                        return json_response(StatusCode::OK, v);
-                    }
+            if assembled.error.is_some() {
+                return (assembled_response(client, model, &assembled), None);
+            }
+            if let Some(v) = lossless.and_then(|c| c.into_response(model, keep_signatures)) {
+                // An upstream object with no output items (deltas only,
+                // no `output_item.done`) must not hide what streamed.
+                let has_items = v["output"].as_array().is_some_and(|o| !o.is_empty());
+                if has_items || !assembled.has_output() {
+                    let id = body_id(&v);
+                    return (json_response(StatusCode::OK, v), id);
                 }
             }
-            assembled_response(client, model, &assembled)
+            let v = dialect::assemble_parts(client, model, &assembled);
+            let id = body_id(&v);
+            (assembled_json_response(v), id)
         }
+    }
+}
+
+/// The route switch reason a failed attempt reports.
+///
+/// A transient failure is reported as a transient lock only when the
+/// upstream answered with an HTTP status; a network or in-stream failure is
+/// an attempt error, although [`Engine::reject`] locks the target either way.
+fn attempt_fail_reason(kind: ErrorKind, status: Option<StatusCode>) -> RouteSwitchReason {
+    match kind {
+        ErrorKind::QuotaExhausted | ErrorKind::CreditReservation | ErrorKind::CreditExhausted => {
+            RouteSwitchReason::FailoverExhausted
+        }
+        ErrorKind::Auth => RouteSwitchReason::FailoverHardLock,
+        ErrorKind::Transient if status.is_some() => RouteSwitchReason::FailoverTransientLock,
+        _ => RouteSwitchReason::FailoverAttemptError,
     }
 }
 
@@ -2121,8 +2178,9 @@ struct Engine<'a> {
     credit: parking_lot::Mutex<CreditFailure>,
     /// SHA-256 of the session key (never the key itself), when there is one.
     session_hash: Option<String>,
-    /// The current attempt's outbound prefix analysis; `None` when private.
-    diag_pending: Option<PrefixDiag>,
+    /// The current attempt's lane kind and outbound prefix analysis; `None`
+    /// when private.
+    diag_pending: Option<(PrefixLaneKey, PrefixDiag)>,
     /// The current attempt's body had a foreign signature removed or replaced.
     sanitizer_modified: bool,
     /// The current attempt is an HTTP OAuth account served through its
@@ -2187,18 +2245,20 @@ impl<'a> Engine<'a> {
         self.sticky_fail.get_or_insert(reason);
     }
 
-    /// The session's last committed prefix state (none when private).
-    fn prev_prefix(&self) -> Option<diagnostics::PrevPrefixState> {
+    /// The session's last committed prefix state on `lane` (none when private).
+    fn prev_prefix(&self, lane: &PrefixLaneKey) -> Option<diagnostics::PrevPrefixState> {
         if self.ctx.private {
             return None;
         }
         let h = self.session_hash.as_deref()?;
-        self.state.cache_prefixes.get(&self.plan.model, h)
+        self.state.cache_prefixes.get(&self.plan.model, h, lane)
     }
 
-    /// Analyse the outbound JSON body this attempt is about to send.
+    /// Analyse the outbound JSON body this attempt is about to send over
+    /// `transport` (`HttpOauth` or `Api`).
     fn note_outbound_json(
         &mut self,
+        transport: TransportKind,
         dialect: ApiDialect,
         upstream_model: &str,
         anthropic_beta: Option<&str>,
@@ -2207,15 +2267,17 @@ impl<'a> Engine<'a> {
         self.diag_pending = if self.ctx.private {
             None
         } else {
-            let prev = self.prev_prefix();
-            Some(diagnostics::analyze_json(
+            let lane = PrefixLaneKey::new(transport, Some(dialect), upstream_model);
+            let prev = self.prev_prefix(&lane);
+            let d = diagnostics::analyze_json(
                 &self.state.vault,
                 dialect,
                 upstream_model,
                 anthropic_beta,
                 body,
                 prev.as_ref(),
-            ))
+            );
+            Some((lane, d))
         };
     }
 
@@ -2224,13 +2286,15 @@ impl<'a> Engine<'a> {
         self.diag_pending = if self.ctx.private {
             None
         } else {
-            let prev = self.prev_prefix();
-            Some(diagnostics::analyze_canonical(
+            let lane = PrefixLaneKey::new(TransportKind::Acp, None, upstream_model);
+            let prev = self.prev_prefix(&lane);
+            let d = diagnostics::analyze_canonical(
                 &self.state.vault,
                 upstream_model,
                 req,
                 prev.as_ref(),
-            ))
+            );
+            Some((lane, d))
         };
     }
 
@@ -2255,7 +2319,11 @@ impl<'a> Engine<'a> {
             None => t.key.clone(),
         };
         let private = self.ctx.private;
-        let pending = self.diag_pending.as_ref().filter(|_| !private);
+        let pending = self
+            .diag_pending
+            .as_ref()
+            .filter(|_| !private)
+            .map(|(_, d)| d);
         CommitDiag {
             private,
             cache_cohort: diagnostics::cache_cohort(&self.state.vault, transport, &lane),
@@ -2288,10 +2356,10 @@ impl<'a> Engine<'a> {
         if self.ctx.private {
             return;
         }
-        if let (Some(h), Some(p)) = (&self.session_hash, &self.diag_pending) {
+        if let (Some(h), Some((lane, p))) = (&self.session_hash, &self.diag_pending) {
             self.state
                 .cache_prefixes
-                .record(&self.plan.model, h, p.state());
+                .record(&self.plan.model, h, lane, p.state());
         }
     }
 
@@ -2468,14 +2536,7 @@ impl<'a> Engine<'a> {
     ) {
         self.record_rejection(t, kind, status, msg);
         self.note_failed_attempt(kind, status);
-        self.note_attempt_fail(match kind {
-            ErrorKind::QuotaExhausted => RouteSwitchReason::FailoverExhausted,
-            ErrorKind::Auth => RouteSwitchReason::FailoverHardLock,
-            // An upstream status locks the target; a network or in-stream
-            // failure is an attempt error.
-            ErrorKind::Transient if status.is_some() => RouteSwitchReason::FailoverTransientLock,
-            _ => RouteSwitchReason::FailoverAttemptError,
-        });
+        self.note_attempt_fail(attempt_fail_reason(kind, status));
         match kind {
             ErrorKind::QuotaExhausted => {
                 self.state
@@ -2630,6 +2691,7 @@ impl<'a> Engine<'a> {
             images: 0,
             capture: SignatureCapture::new(producer),
             message_id: None,
+            translated: matches!(mode, Mode::Translate),
             diag: diag.clone(),
             failed_over: false,
             _session: Some(state.router.session_started(&t.key)),
@@ -2779,7 +2841,9 @@ impl<'a> Engine<'a> {
                                 break 'read;
                             }
                             terminal |= matches!(ev, StreamEvent::Stop { .. });
-                            for b in writer.write(ev) { yield Ok(b); }
+                            let out = writer.write(ev);
+                            tracker.note_client_message_id(writer.emitted_message_id());
+                            for b in out { yield Ok(b); }
                         }
                     }
                     if !failed {
@@ -2795,6 +2859,7 @@ impl<'a> Engine<'a> {
                             for b in writer.finish() { yield Ok(b); }
                         }
                     }
+                    tracker.note_client_message_id(writer.emitted_message_id());
                     drop(tracker);
                 };
                 let mut resp = Response::new(Body::from_stream(body));
@@ -2833,7 +2898,7 @@ impl<'a> Engine<'a> {
                 if let Some((kind, code, msg)) = drained_failover(&drained) {
                     settle.penalize(kind, code, &msg);
                     self.note_failed_attempt(kind, None);
-                    self.note_attempt_fail(RouteSwitchReason::FailoverAttemptError);
+                    self.note_attempt_fail(attempt_fail_reason(kind, None));
                     // The request is still in flight on its next target.
                     self.request_guard = tracker._request.take();
                     tracker.failed_over = true;
@@ -2864,8 +2929,9 @@ impl<'a> Engine<'a> {
                         TRUNCATED_STREAM_MSG,
                     ),
                 }
+                let (mut resp, id) = drained_reply(client, &model, keep, drained);
+                tracker.note_client_message_id(id.as_deref());
                 drop(tracker);
-                let mut resp = drained_response(client, &model, keep, drained);
                 diag.apply_headers(resp.headers_mut());
                 Outcome::Done(resp)
             }
@@ -3163,6 +3229,7 @@ impl<'a> Engine<'a> {
         };
         let defaulted = prepare_api_body(&mut body, p, &upstream_model, defaulted);
         self.note_outbound_json(
+            TransportKind::Api,
             p.dialect,
             &upstream_model,
             self.ctx.anthropic_beta.as_deref(),
@@ -3442,7 +3509,13 @@ impl<'a> Engine<'a> {
             .map(|(_, v)| v.clone())
             .or_else(|| self.ctx.anthropic_beta.clone());
         let upstream_model = self.plan.model.clone();
-        self.note_outbound_json(ot.dialect, &upstream_model, beta.as_deref(), &body);
+        self.note_outbound_json(
+            TransportKind::HttpOauth,
+            ot.dialect,
+            &upstream_model,
+            beta.as_deref(),
+            &body,
+        );
         let body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(600);
         let mut refreshed = false;

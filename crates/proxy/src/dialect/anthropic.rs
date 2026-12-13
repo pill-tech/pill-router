@@ -918,6 +918,8 @@ enum Block {
 pub struct AnthropicWriter {
     model: String,
     started: bool,
+    /// The `message_start` id sent to the client.
+    id: Option<String>,
     open: Option<(Block, u64, Option<String>)>,
     next_index: u64,
     usage: Usage,
@@ -937,6 +939,7 @@ impl AnthropicWriter {
         Self {
             model: model.to_string(),
             started: false,
+            id: None,
             open: None,
             next_index: 0,
             usage: Usage::default(),
@@ -963,12 +966,13 @@ impl AnthropicWriter {
         let data = json!({
             "type": "message_start",
             "message": {
-                "id": id, "type": "message", "role": "assistant", "model": self.model,
+                "id": &id, "type": "message", "role": "assistant", "model": self.model,
                 "content": [], "stop_reason": null, "stop_sequence": null,
                 "usage": {"input_tokens": 0, "output_tokens": 0}
             }
         });
         out.push(frame(Some("message_start"), &data.to_string()));
+        self.id = Some(id);
     }
 
     fn close(&mut self, out: &mut Vec<Bytes>) {
@@ -1120,6 +1124,10 @@ impl Writer for AnthropicWriter {
             }
         }
         out
+    }
+
+    fn emitted_message_id(&self) -> Option<&str> {
+        self.id.as_deref()
     }
 
     fn finish(&mut self) -> Vec<Bytes> {

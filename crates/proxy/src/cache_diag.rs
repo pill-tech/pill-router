@@ -1,10 +1,10 @@
 //! Bounded in-memory ring of recent cache diagnostics, for joining client
-//! transcripts (which record the upstream `message.id`, not HTTP headers)
+//! transcripts (which record the reply's `id`, not HTTP headers)
 //! with the router's cache lane, route reason and prefix digests.
 //!
 //! Every entry carries what the `x-pill-router-*` headers and the
 //! `pill_router::cache_diag` log line carry, plus token counts: closed enums,
-//! keyed digests, counters and the upstream message id. Never prompt text,
+//! keyed digests, counters and the client-visible message id. Never prompt text,
 //! account ids or labels, credentials or session keys. Nothing is persisted:
 //! the ring lives and dies with the process. `x-pill-private` replies and
 //! failed-over attempts are never recorded.
@@ -27,7 +27,9 @@ pub const MAX_LOOKUP_LIMIT: usize = 1000;
 /// One served reply's cache diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CacheDiagEntry {
-    /// The upstream's message id (`msg_...`, `chatcmpl-...`, `resp_...`).
+    /// The message id the client received (`msg_...`, `chatcmpl-...`,
+    /// `resp_...`): the upstream's on passthrough, else the one the router's
+    /// translation wrote.
     pub message_id: Option<String>,
     /// When the reply finished, in Unix epoch milliseconds.
     pub at_ms: i64,
@@ -53,7 +55,7 @@ pub struct CacheDiagEntry {
     pub wait_ms: u64,
 }
 
-/// The upstream message id worth recording: non-empty, at most
+/// A client-visible message id worth recording: non-empty, at most
 /// [`MAX_MESSAGE_ID_LEN`] bytes of printable ASCII. Anything else is
 /// dropped rather than truncated, so a recorded id always matches the
 /// client's transcript exactly.
@@ -91,7 +93,7 @@ impl CacheDiagQuery {
             }
             if id.len() > MAX_MESSAGE_ID_LEN {
                 return Err(format!(
-                    "a message id is longer than {MAX_MESSAGE_ID_LEN} characters"
+                    "a message id is longer than {MAX_MESSAGE_ID_LEN} bytes"
                 ));
             }
             ids.insert(id.to_string());

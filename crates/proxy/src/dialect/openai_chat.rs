@@ -806,6 +806,10 @@ impl Writer for ChatWriter {
         out
     }
 
+    fn emitted_message_id(&self) -> Option<&str> {
+        self.started.then_some(self.id.as_str())
+    }
+
     fn finish(&mut self) -> Vec<Bytes> {
         let mut out = Vec::new();
         self.ensure_started(&mut out);

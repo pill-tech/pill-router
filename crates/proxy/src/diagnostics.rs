@@ -1,16 +1,17 @@
 //! Zero-PII prompt-cache diagnostics for committed responses.
 //!
-//! Every committed `/v1/*` response carries `x-pill-router-*` headers that
+//! Every committed `/v1/*` model-inference reply carries `x-pill-router-*`
+//! headers that
 //! say which cache lane served it, why the route kept or left the session's
 //! account, and whether the outbound cacheable prefix still matches the one
-//! the session sent last turn. Every value is a closed enum or a short keyed
+//! the session last sent on the same lane kind (see [`PrefixLaneKey`]). Every value is a closed enum or a short keyed
 //! digest (HMAC under a vault-derived subkey): no prompt text, account id,
 //! API key or session value ever appears in a header, the log line or the
 //! in-memory tracker.
 //!
-//! `x-pill-private` requests carry only the cohort, reason and transport; no
-//! prefix digest is computed, no tracker entry is read or written and no
-//! correlation log line is emitted.
+//! `x-pill-private` replies carry no `x-pill-router-*` header at all: no
+//! prefix digest is computed, no tracker entry is read or written, and no
+//! ring entry or correlation log line is recorded.
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use lru::LruCache;
@@ -256,10 +257,41 @@ pub struct PrevPrefixState {
     pub last_bp: Option<TrackedBreakpoint>,
 }
 
-/// Bounded in-memory map `(canonical model, session hash) -> PrevPrefixState`.
+/// The kind of lane an outbound prefix was built for. Its cache only warms
+/// for the same transport, wire dialect and upstream model, so a session's
+/// prefix is compared only with what it last sent on the same lane kind.
+/// Accounts of one transport and the keys of one API provider share it, so
+/// a failover or key rotation still compares the client's prompt.
+/// Holds no account id, key or prompt text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PrefixLaneKey {
+    pub transport: TransportKind,
+    /// `None` for a harness (ACP) request.
+    pub dialect: Option<ApiDialect>,
+    pub upstream_model: String,
+}
+
+impl PrefixLaneKey {
+    pub fn new(
+        transport: TransportKind,
+        dialect: Option<ApiDialect>,
+        upstream_model: impl Into<String>,
+    ) -> Self {
+        Self {
+            transport,
+            dialect,
+            upstream_model: upstream_model.into(),
+        }
+    }
+}
+
+type TrackerKey = (String, String, PrefixLaneKey);
+
+/// Bounded in-memory map
+/// `(canonical model, session hash, lane kind) -> PrevPrefixState`.
 /// Written only when a reply commits; never for `x-pill-private` requests.
 pub struct CachePrefixTracker {
-    entries: Mutex<LruCache<(String, String), PrevPrefixState>>,
+    entries: Mutex<LruCache<TrackerKey, PrevPrefixState>>,
 }
 
 impl Default for CachePrefixTracker {
@@ -284,18 +316,31 @@ impl CachePrefixTracker {
         }
     }
 
-    /// The session's last committed state, without refreshing its recency.
-    pub fn get(&self, model: &str, session_hash: &str) -> Option<PrevPrefixState> {
+    /// The session's last committed state on `lane`, without refreshing its
+    /// recency.
+    pub fn get(
+        &self,
+        model: &str,
+        session_hash: &str,
+        lane: &PrefixLaneKey,
+    ) -> Option<PrevPrefixState> {
         self.entries
             .lock()
-            .peek(&(model.to_string(), session_hash.to_string()))
+            .peek(&(model.to_string(), session_hash.to_string(), lane.clone()))
             .copied()
     }
 
-    pub fn record(&self, model: &str, session_hash: &str, state: PrevPrefixState) {
-        self.entries
-            .lock()
-            .put((model.to_string(), session_hash.to_string()), state);
+    pub fn record(
+        &self,
+        model: &str,
+        session_hash: &str,
+        lane: &PrefixLaneKey,
+        state: PrevPrefixState,
+    ) {
+        self.entries.lock().put(
+            (model.to_string(), session_hash.to_string(), lane.clone()),
+            state,
+        );
     }
 
     pub fn len(&self) -> usize {
@@ -688,9 +733,11 @@ pub struct CommitDiag {
 }
 
 impl CommitDiag {
-    /// Set the `x-pill-router-*` headers. A private request gets only the
-    /// cohort, the reason and the transport.
+    /// Set the `x-pill-router-*` headers. A private request gets none.
     pub fn apply_headers(&self, headers: &mut HeaderMap) {
+        if self.private {
+            return;
+        }
         let mut set = |name: &'static str, value: &str| {
             if let Ok(v) = HeaderValue::from_str(value) {
                 headers.insert(HeaderName::from_static(name), v);
@@ -702,9 +749,6 @@ impl CommitDiag {
             self.route_switch_reason.as_str(),
         );
         set(HEADER_TRANSPORT, self.transport.as_str());
-        if self.private {
-            return;
-        }
         if let Some(p) = &self.prefix_hash {
             set(HEADER_PREFIX_HASH, p);
         }
@@ -888,14 +932,32 @@ mod tests {
         assert!(!dbg.contains("turn"));
         // Fixed-size: digests and indices only.
         assert!(std::mem::size_of::<PrevPrefixState>() <= 64);
+        let lane = PrefixLaneKey::new(
+            TransportKind::HttpOauth,
+            Some(ApiDialect::AnthropicMessages),
+            M,
+        );
         let t = CachePrefixTracker::with_capacity(2);
-        t.record(M, "h1", s);
-        t.record(M, "h2", s);
-        t.record(M, "h3", s);
+        t.record(M, "h1", &lane, s);
+        t.record(M, "h2", &lane, s);
+        t.record(M, "h3", &lane, s);
         assert_eq!(t.len(), 2);
-        assert_eq!(t.get(M, "h1"), None);
-        assert_eq!(t.get(M, "h3"), Some(s));
-        assert_eq!(t.get("other-model", "h3"), None);
+        assert_eq!(t.get(M, "h1", &lane), None);
+        assert_eq!(t.get(M, "h3", &lane), Some(s));
+        assert_eq!(t.get("other-model", "h3", &lane), None);
+        // Each lane kind has its own slot.
+        for other in [
+            PrefixLaneKey::new(TransportKind::Acp, None, M),
+            PrefixLaneKey::new(TransportKind::Api, Some(ApiDialect::AnthropicMessages), M),
+            PrefixLaneKey::new(TransportKind::HttpOauth, Some(ApiDialect::OpenaiChat), M),
+            PrefixLaneKey::new(
+                TransportKind::HttpOauth,
+                Some(ApiDialect::AnthropicMessages),
+                "claude-other",
+            ),
+        ] {
+            assert_eq!(t.get(M, "h3", &other), None, "{other:?}");
+        }
         assert_eq!(
             CachePrefixTracker::default().entries.lock().cap().get(),
             CACHE_PREFIX_TRACKER_CAPACITY
@@ -1169,7 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn private_diagnostics_set_only_cohort_reason_and_transport() {
+    fn private_diagnostics_set_no_headers() {
         let d = CommitDiag {
             private: true,
             cache_cohort: "c1_0011223344556677".into(),
@@ -1186,9 +1248,7 @@ mod tests {
         };
         let mut h = HeaderMap::new();
         d.apply_headers(&mut h);
-        assert_eq!(h.len(), 3);
-        assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], "sticky_hit");
-        assert_eq!(h[HEADER_TRANSPORT], "http_oauth");
+        assert!(h.is_empty(), "{h:?}");
         let mut h = HeaderMap::new();
         CommitDiag {
             private: false,
@@ -1196,6 +1256,8 @@ mod tests {
         }
         .apply_headers(&mut h);
         assert_eq!(h.len(), 6);
+        assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], "sticky_hit");
+        assert_eq!(h[HEADER_TRANSPORT], "http_oauth");
         assert_eq!(h[HEADER_PREV_PREFIX_MATCH], "hit");
     }
 }

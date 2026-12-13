@@ -1,7 +1,8 @@
 //! `GET /api/diagnostics/cache-recent` and the read-only MCP tool
 //! `diagnostics_cache_recent`: lookups by message id and time, `no-store`,
-//! private replies left out, redaction leaving every field intact, and the
-//! portal gate versus a read-only MCP bearer.
+//! private replies left out (and given no `x-pill-router-*` header),
+//! redaction leaving every field intact, and the portal gate versus a
+//! read-only MCP bearer.
 
 mod common;
 
@@ -120,6 +121,13 @@ async fn private_replies_never_reach_the_ring() {
     let h = harness().await;
     let r = chat(&h, &[("x-pill-private", "1")]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(
+        r.headers
+            .keys()
+            .all(|n| !n.as_str().starts_with("x-pill-router-")),
+        "{:?}",
+        r.headers
+    );
     assert!(h.services.proxy.cache_diag_ring.is_empty());
     let all = send(&h.app, get("/api/diagnostics/cache-recent", &[])).await;
     assert_eq!(all.body["buffered"], 0);

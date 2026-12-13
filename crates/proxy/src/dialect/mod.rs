@@ -22,6 +22,11 @@ pub trait Decoder: Send {
 pub trait Writer: Send {
     fn write(&mut self, ev: &StreamEvent) -> Vec<Bytes>;
     fn finish(&mut self) -> Vec<Bytes>;
+    /// The message id this writer has put on the wire (its own minted one or
+    /// the upstream's it forwarded), once it has emitted one.
+    fn emitted_message_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 pub fn decoder_for(dialect: ApiDialect) -> Box<dyn Decoder> {

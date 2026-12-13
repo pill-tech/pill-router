@@ -316,7 +316,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "diagnostics_cache_recent",
-        description: "Recent served replies' prompt-cache diagnostics (cache lane, route switch reason, prefix digests, cache read/write tokens with the 5m/1h split), newest first, looked up by upstream message id and/or time. Held in memory only; private requests are never recorded.",
+        description: "Recent served replies' prompt-cache diagnostics (cache lane, route switch reason, prefix digests, cache read/write tokens with the 5m/1h split), newest first, looked up by the message id the client received and/or time. Held in memory only; private requests are never recorded.",
         admin: false,
         schema: || {
             json!({"type": "object", "properties": {

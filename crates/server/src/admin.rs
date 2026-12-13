@@ -415,7 +415,7 @@ async fn events(State(s): State<AdminState>, Query(q): Query<EventsQ>) -> Respon
 
 #[derive(Deserialize)]
 struct CacheRecentQ {
-    /// Comma-separated upstream message ids.
+    /// Comma-separated client-visible message ids.
     message_ids: Option<String>,
     since_ms: Option<i64>,
     limit: Option<usize>,

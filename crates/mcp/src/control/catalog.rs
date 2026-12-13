@@ -943,7 +943,7 @@ impl ControlPlane {
     }
 
     /// Recent served replies' cache diagnostics from the in-memory ring,
-    /// newest first: by upstream `message_ids` (at most 256), from
+    /// newest first: by client-visible `message_ids` (at most 256), from
     /// `since_ms` (inclusive) and/or up to `limit` (default 200, 1..=1000).
     /// Digests, enums and counters only; private replies are never held.
     pub async fn diagnostics_cache_recent(&self, args: Value) -> Result<Value, ControlError> {
