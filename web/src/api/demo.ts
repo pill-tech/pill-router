@@ -73,6 +73,8 @@ interface Seed {
   checkedH?: number
   /** Hours until a transient lock ends. */
   lockH?: number
+  /** Hours until a hard lock (out of quota) ends. */
+  hardLockH?: number
 }
 
 const fam = (used: { cg5: number; cg7: number; g5: number; g7: number }, h: { cg5: number; cg7: number; g5: number; g7: number }) => [
@@ -89,9 +91,11 @@ const AG_FLEET: Seed[] = Array.from({ length: 14 }, (_, i): Seed => {
   const label = `Antigravity Ultra #${n}`
   const k = i % 7
   const hours = { cg5: 1.2 + (i % 4) * 0.9, cg7: 30 + i * 9, g5: 2 + (i % 3), g7: 50 + i * 7 }
-  // Mostly ready, with accounts waiting on 5h, week spent, needing sign-in (two) and one locked.
+  // Mostly ready, with accounts waiting on 5h, week spent, needing sign-in (two), one cooling down and one out of quota.
   if (n === 9 || n === 15) return { id, provider: "antigravity", label, plan: "ultra", signin: true }
   if (n === 12) return { id, provider: "antigravity", label, plan: "ultra", lockH: 0.6, buckets: fam({ cg5: 30, cg7: 45, g5: 20, g7: 40 }, hours) }
+  // Out of quota while the last poll still reads under 100%, so only the hard lock holds it back.
+  if (n === 13) return { id, provider: "antigravity", label, plan: "ultra", hardLockH: 6, buckets: fam({ cg5: 85, cg7: 60, g5: 70, g7: 55 }, hours) }
   if (k === 2) return { id, provider: "antigravity", label, plan: "ultra", buckets: fam({ cg5: 100, cg7: 40 + i, g5: 100, g7: 30 }, hours) }
   if (k === 4) return { id, provider: "antigravity", label, plan: "ultra", buckets: fam({ cg5: 20, cg7: 100, g5: 10, g7: 100 }, hours) }
   return { id, provider: "antigravity", label, plan: "ultra", buckets: fam({ cg5: 15 + i * 4, cg7: 25 + i * 3, g5: 5 + i * 2, g7: 20 + i * 2 }, hours) }
@@ -300,7 +304,11 @@ function seedAccount(s: Seed): Account {
     last_checked_at: at(s.checkedH ?? -0.1),
     credential_expires_at: s.signin ? at(-30) : at(24 * 20),
     buckets: s.buckets ?? [],
-    lock: s.lockH ? { kind: "transient", rejected_at: at(-0.2), until: at(s.lockH), reason: "Rate limited; cooling down" } : null,
+    lock: s.hardLockH
+      ? { kind: "hard", rejected_at: at(-0.3), until: at(s.hardLockH), reason: "Quota exhausted" }
+      : s.lockH
+        ? { kind: "transient", rejected_at: at(-0.2), until: at(s.lockH), reason: "Rate limited; cooling down" }
+        : null,
     active_sessions: s.buckets ? (s.provider === "claude_code" ? 3 : 1) : 0,
     grants,
   }
@@ -434,8 +442,10 @@ function usableOf(a: SimAcct, t: number): number {
 
 function laneOf(a: SimAcct, t: number): LaneState {
   if (!a.active) return "inactive"
+  // A hard lock wins over the windows, as in the router's forecast. Transient locks never get here.
+  if (a.lockUntil && t < a.lockUntil) return "locked"
   if ((a.w ?? 100) <= 0) return "week_spent"
-  if ((a.s ?? 100) <= 0 || (a.lockUntil && t < a.lockUntil)) return "waiting_5h"
+  if ((a.s ?? 100) <= 0) return "waiting_5h"
   return "ready"
 }
 
@@ -443,15 +453,19 @@ function laneOf(a: SimAcct, t: number): LaneState {
 function simulate(p: Provider, horizon: number, withResets: boolean, caps: AccountCapacity[]): SimRun {
   const accts: SimAcct[] = caps
     .filter((c) => c.provider === p && c.enabled)
-    .map((c) => ({
-      cap: c,
-      s: c.short_left_pct,
-      w: c.week_left_pct ?? (c.quota_known ? 100 : null),
-      sr: ms(c.short_resets_at),
-      wr: ms(c.week_resets_at),
-      lockUntil: c.state === "locked" ? ms(c.unlock_at) : null,
-      active: c.quota_known && c.state !== "needs_signin" && c.state !== "disabled",
-    }))
+    .map((c) => {
+      // Only hard locks reach the hourly simulation, as in the router; a transient lock stays in the snapshot.
+      const lock = state.accounts.find((x) => x.id === c.account_id)?.lock
+      return {
+        cap: c,
+        s: c.short_left_pct,
+        w: c.week_left_pct ?? (c.quota_known ? 100 : null),
+        sr: ms(c.short_resets_at),
+        wr: ms(c.week_resets_at),
+        lockUntil: lock?.kind === "hard" ? ms(lock.until) : null,
+        active: c.quota_known && c.state !== "needs_signin" && c.state !== "disabled",
+      }
+    })
   const total = accts.reduce((x, a) => x + a.cap.tier_weight, 0)
   const grants = withResets
     ? recommendations().flatMap((r) => {
@@ -960,7 +974,10 @@ function preview(model: string, caps: AccountCapacity[], session?: string): Rout
     else if (c.state === "waiting_5h") skip(key, "EXHAUSTED:five_hour", c.unlock_at)
     else if (c.state === "week_spent") skip(key, "EXHAUSTED:seven_day", c.unlock_at)
     else if (c.state === "group_spent") skip(key, "EXHAUSTED:scoped_weekly", c.unlock_at)
-    else if (c.state === "locked") skip(key, "LOCKED:Transient", c.unlock_at)
+    else if (c.state === "locked") {
+      const lock = state.accounts.find((x) => x.id === c.account_id)?.lock
+      skip(key, lock?.kind === "hard" ? `LOCKED:Hard:${lock.reason}` : "LOCKED:Transient", c.unlock_at)
+    }
     else skip(key, c.state === "disabled" ? "DISABLED" : "NEEDS_SIGNIN", null)
   }
   for (const [key, code] of report.skipped) skip(key, code, null)

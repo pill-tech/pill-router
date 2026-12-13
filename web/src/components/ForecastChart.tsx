@@ -35,7 +35,12 @@ export const LANE_WORD: Record<LaneState, string> = {
   waiting_5h: "Waiting on 5h",
   week_spent: "Week spent",
   inactive: "Needs sign-in",
+  locked: "Locked",
 }
+
+/** Legend order. A `Record` so a new lane state fails to compile until it is ordered here. */
+const LANE_RANK: Record<LaneState, number> = { ready: 0, waiting_5h: 1, week_spent: 2, locked: 3, inactive: 4 }
+const LANE_ORDER = (Object.keys(LANE_RANK) as LaneState[]).sort((a, b) => LANE_RANK[a] - LANE_RANK[b])
 
 export const EVENT_WORD: Record<ForecastEventKind, string> = {
   reset_5h: "5h window refills",
@@ -322,7 +327,7 @@ export function Swimlanes({ lanes, points, horizonHours, now }: { lanes: Account
                 if (x1 - x0 <= 0) return null
                 return (
                   <rect key={j} className={`ln ln-${s.state}`} x={x0} y={top + 15} width={Math.max(0.5, x1 - x0 - 1)} height={LANE} fill={s.state === "waiting_5h" ? `url(#${hatchId})` : undefined}>
-                    <title>{`${l.account_label}: ${LANE_WORD[s.state]} ${when(s.start_t, now)} to ${when(s.end_t, now)}`}</title>
+                    <title>{`${l.account_label}: ${LANE_WORD[s.state] ?? s.state} ${when(s.start_t, now)} to ${when(s.end_t, now)}`}</title>
                   </rect>
                 )
               })}
@@ -342,12 +347,12 @@ export function Swimlanes({ lanes, points, horizonHours, now }: { lanes: Account
         })}
       </svg>
       <div className="legend">
-        {(["ready", "waiting_5h", "week_spent", "inactive"] as LaneState[])
+        {LANE_ORDER
           .filter((s) => lanes.some((l) => l.segments.some((g) => g.state === s)))
           .map((s) => (
             <span key={s}>
               <i className={`lnl ln-${s}`} />
-              {LANE_WORD[s]}
+              {LANE_WORD[s] ?? s}
             </span>
           ))}
         <span>

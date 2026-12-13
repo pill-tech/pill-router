@@ -3163,6 +3163,10 @@ pre.snippet {
   background: var(--track);
   opacity: 0.5;
 }
+.legend i.ln-locked {
+  border: 1px solid var(--mu);
+  background: transparent;
+}
 .lanes {
   margin-top: 20px;
 }
@@ -3183,6 +3187,13 @@ pre.snippet {
 .lanes .ln-inactive {
   fill: var(--track);
   opacity: 0.5;
+}
+.lanes .ln-locked {
+  fill: none;
+  stroke: var(--mu);
+  stroke-width: 1;
+  /* Hollow, so keep the whole box hoverable for its title. */
+  pointer-events: all;
 }
 .lanes .ev {
   stroke: var(--tx);

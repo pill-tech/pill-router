@@ -6,6 +6,7 @@ import { demoFetch } from "../api/demo"
 import type { Account, AccountCapacity, AccountGrant, DetailedForecast, ModelGroupCapacity, OverviewResponse, QuotaBucket, Runway } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { AccountRow } from "../components/Capacity"
+import { LANE_WORD, Swimlanes } from "../components/ForecastChart"
 import {
   deriveAccountCapacity,
   deriveProviderCapacity,
@@ -612,6 +613,30 @@ describe("AC-4: Forecast and the /resets alias", () => {
     expect(screen.getByRole("heading", { level: 3, name: "Next unlocks" }).closest(".show-phone")).not.toBeNull()
   })
 
+  test("a hard-locked account gets its own Locked swimlane, a transient lock never does", async () => {
+    // Mirrors the router: hard locks enter the hourly simulation, transient ones only the capacity snapshot
+    // (transient_locks_reach_the_capacity_snapshot_but_never_the_hourly_simulation).
+    const f = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=24&provider=antigravity")
+    const lane = f.swimlanes.find((l) => l.account_id === "ag-ultra-13")!
+    expect(lane.segments[0]!.state).toBe("locked")
+    const lane12 = f.swimlanes.find((l) => l.account_id === "ag-ultra-12")!
+    expect(lane12.segments.length).toBeGreaterThan(0)
+    expect(lane12.segments.every((s) => s.state !== "locked")).toBe(true)
+    const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    expect(ov.capacity!.accounts.find((a) => a.account_id === "ag-ultra-12")!.state).toBe("locked")
+    expect(LANE_WORD.locked).toBe("Locked")
+    const { container } = render(<Swimlanes lanes={[lane, lane12]} points={f.series.antigravity!} horizonHours={24} now={NOW} />)
+    const segs = container.querySelectorAll<SVGRectElement>("rect.ln-locked")
+    expect(segs).toHaveLength(1)
+    expect(segs[0]!.getAttribute("class")).toBe("ln ln-locked")
+    expect(segs[0]!.querySelector("title")!.textContent).toMatch(/^Antigravity Ultra #13: Locked /)
+    const legend = container.querySelector(".legend")!
+    expect(legend.querySelector("i.lnl.ln-locked")).not.toBeNull()
+    expect([...legend.querySelectorAll("span")].map((e) => e.textContent)).toContain("Locked")
+    expect(container.textContent).not.toMatch(/undefined/)
+    for (const title of container.querySelectorAll("title")) expect(title.textContent).not.toMatch(/undefined/)
+  })
+
   test("waste risk hides dollars for an estimated tier", async () => {
     const user = userEvent.setup()
     const base = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=168")
@@ -743,7 +768,7 @@ describe("Overview alerts", () => {
   test("at most three, sign-ins grouped, with the reset advice and next-up strip", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
     const alerts = overviewAlerts(ov, ov.capacity!, [])
-    expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "Antigravity Ultra #12 is locked"])
+    expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "2 accounts are locked"])
     render(<Overview />)
     const advice = await screen.findByRole("region", { name: "Reset advice" })
     expect(advice).toHaveTextContent("Use Week restart on OpenAI Pro #1 now")

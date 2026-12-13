@@ -356,7 +356,7 @@ export interface HourPoint extends ForecastPoint {
   spent_count_with: number
 }
 
-export type LaneState = "ready" | "waiting_5h" | "week_spent" | "inactive"
+export type LaneState = "ready" | "waiting_5h" | "week_spent" | "inactive" | "locked"
 export type ForecastEventKind = "reset_5h" | "reset_7d" | "grant_redeem" | "grant_expire" | "exhaust_5h" | "exhaust_7d"
 
 export interface SwimlaneSegment {
