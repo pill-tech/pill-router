@@ -1,29 +1,35 @@
 import { useEffect, useState } from "react"
 import { get } from "../api/client"
-import type { ModelListEntry, ModelRoute } from "../api/types"
+import type { ModelRoute, ModelsListResponse } from "../api/types"
 import { useResource } from "./resource"
 
+/** `GET /api/models`: the route list, plus wildcards and catalog status on newer routers. */
 export function useRoutes() {
-  const list = useResource<{ models: ModelListEntry[] }>("/api/models")
-  const [routes, setRoutes] = useState<Record<string, ModelRoute>>({})
-  const [error, setError] = useState<unknown>(null)
-  const names = list.data?.models.map((m) => m.model).join("\n") ?? null
-  const stamp = list.updatedAt?.getTime() ?? 0
+  return useResource<ModelsListResponse>("/api/models")
+}
+
+/**
+ * `GET /api/models/{model}` for the selected model only: the list can hold hundreds of discovered
+ * models, so they are never fetched up front. `refreshedAt` reloads it when the list reloads. A
+ * reply for an earlier model or an earlier load is aborted and dropped, so it never flashes.
+ */
+export function useRoute(model: string | null, refreshedAt: Date | null) {
+  const [state, setState] = useState<{ model: string; route?: ModelRoute; error?: unknown } | null>(null)
+  const [tick, setTick] = useState(0)
+  const stamp = refreshedAt?.getTime() ?? 0
   useEffect(() => {
-    if (names === null) return
-    let live = true
-    const models = names ? names.split("\n") : []
-    Promise.all(models.map((m) => get<ModelRoute>(`/api/models/${encodeURIComponent(m)}`))).then(
-      (rs) => {
-        if (!live) return
-        setRoutes(Object.fromEntries(rs.map((r) => [r.model, r])))
-        setError(null)
+    if (model === null) return
+    const ctrl = new AbortController()
+    get<ModelRoute>(`/api/models/${encodeURIComponent(model)}`, { signal: ctrl.signal }).then(
+      (route) => {
+        if (!ctrl.signal.aborted) setState({ model, route })
       },
-      (e) => live && setError(e)
+      (error) => {
+        if (!ctrl.signal.aborted) setState((s) => ({ model, route: s?.model === model ? s.route : undefined, error }))
+      }
     )
-    return () => {
-      live = false
-    }
-  }, [names, stamp])
-  return { list, routes, error: list.error ?? error }
+    return () => ctrl.abort()
+  }, [model, stamp, tick])
+  const mine = model !== null && state?.model === model ? state : null
+  return { route: mine?.route, error: mine?.error, reload: () => setTick((t) => t + 1) }
 }
