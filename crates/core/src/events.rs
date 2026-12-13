@@ -302,9 +302,13 @@ pub fn set_account_status_noting_signin(
 /// reported again, so hours of continuous spill never read as one line).
 #[derive(Debug, Default)]
 pub struct SpillThrottle {
-    /// `(last reported, last spill)` per key.
-    last: Mutex<HashMap<(String, String), (DateTime<Utc>, DateTime<Utc>)>>,
+    last: Mutex<HashMap<SpillKey, SpellTimes>>,
 }
+
+/// `(provider_id, model)`.
+type SpillKey = (String, String);
+/// `(last reported, last spill)` of a spell.
+type SpellTimes = (DateTime<Utc>, DateTime<Utc>);
 
 impl SpillThrottle {
     pub fn new() -> Self {
