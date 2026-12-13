@@ -278,6 +278,10 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   flush with the left edge of the heading or label above it. No negative inline-start margins.
   In the sidebar the brand lockup, the group labels, the nav pills' outer boxes and the footer
   controls all start on the sidebar's own padding edge; nothing gets an extra inline-start inset.
+- **Touch targets:** on touch, every control takes a 44x44 tap. Phones grow the controls themselves
+  to 44px; coarse pointers at desktop widths keep the desktop look and add an invisible `::after`
+  hit box that never overlaps a neighbour's (so the tablet sidebar nav gap is 10px, not 2px). Text
+  fields take no `::after`, so they grow to 44px on both.
 - **Light and dark** both ship; the sidebar footer toggles them and the choice persists, defaulting
   to `prefers-color-scheme`.
 - **Capacity grammar:** every quota bar says three things with no new colour. Solid ink (`--tx`) is

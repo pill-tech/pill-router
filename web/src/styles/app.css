@@ -2310,6 +2310,12 @@ pre.snippet {
     min-height: 44px;
     font-size: 15px;
   }
+  [data-slot="toggle"] {
+    min-width: 44px;
+    height: 44px;
+    padding: 0 16px;
+    font-size: 14px;
+  }
   [data-slot="collapsible-trigger"] {
     height: 44px;
     padding: 0 14px 0 16px;
@@ -2528,7 +2534,8 @@ pre.snippet {
   [data-slot="select-trigger"],
   [data-slot="collapsible-trigger"]:not(.disc),
   .guides [data-slot="tabs-tab"],
-  .nav a {
+  .nav a,
+  [data-slot="toggle"] {
     position: relative;
   }
   .btn::after,
@@ -2538,7 +2545,8 @@ pre.snippet {
   .guides [data-slot="tabs-tab"]::after,
   .nav a::after,
   [data-slot="switch"]::after,
-  [data-slot="password-input-toggle"]::after {
+  [data-slot="password-input-toggle"]::after,
+  [data-slot="toggle"]::after {
     content: "";
     position: absolute;
     inset: -8px -2px;
@@ -2547,7 +2555,8 @@ pre.snippet {
   .btn:not(.btn-icon),
   [data-slot="segmented-control-item"],
   .guides [data-slot="tabs-tab"],
-  [data-slot="password-input-toggle"] {
+  [data-slot="password-input-toggle"],
+  [data-slot="toggle"] {
     min-width: 44px;
   }
   .btn-icon::after {
@@ -2559,6 +2568,10 @@ pre.snippet {
   .guides [data-slot="tabs-tab"]::after {
     inset: -6px -2px;
   }
+  /* Wrapped guide tabs: 6px + 6px of hit box meet in the 12px row gap. */
+  .guide-tabs {
+    row-gap: 12px;
+  }
   .nav {
     gap: 10px;
   }
@@ -2568,8 +2581,30 @@ pre.snippet {
   [data-slot="switch"]::after {
     inset: -12px -5px;
   }
+  /* Fields are 44px tall; inputs take no ::after, so they grow like the phone ones. */
+  [data-slot="input"],
+  [data-slot="password-input-control"],
+  [data-slot="number-input-control"] {
+    height: 44px;
+  }
+  /* Sits inside the 1px field border; the hit box reaches the full 44px. */
+  [data-slot="password-input-toggle"] {
+    top: 1px;
+    right: 1px;
+    height: 42px;
+  }
   [data-slot="password-input-toggle"]::after {
-    inset: -7px -4px;
+    inset: -1px;
+  }
+  [data-slot="select-item"] {
+    min-height: 44px;
+  }
+  /* Route-editor toggles: 28 + 8 + 8 = 44 tall; wrapped rows sit 16px apart so boxes never overlap. */
+  [data-slot="toggle"]::after {
+    inset: -8px 0;
+  }
+  .pills {
+    row-gap: 16px;
   }
   .switch-row {
     min-height: 44px;
@@ -3331,6 +3366,7 @@ pre.snippet {
     gap: 8px 12px;
   }
   .a-open {
+    min-width: 44px;
     min-height: 44px;
   }
   .pool-row {
@@ -3377,6 +3413,7 @@ pre.snippet {
 
 @media (pointer: coarse) and (min-width: 769px) {
   .a-open {
+    min-width: 44px;
     min-height: 44px;
   }
   .ftabs [data-slot="tabs-tab"] {

@@ -227,6 +227,7 @@ describe("AC-2: Direction C and clean copy", () => {
       '[data-slot="segmented-control"].sm [data-slot="segmented-control-item"]',
       ".guides [data-slot=\"tabs-tab\"]",
       ".ftabs [data-slot=\"tabs-tab\"]",
+      '[data-slot="toggle"]',
     ]) {
       expect(decl(phone, sel, "min-width"), `${sel} min-width`).toBe("44px")
       expect(decl(phone, sel, "height"), `${sel} height`).toBe("44px")
@@ -237,6 +238,9 @@ describe("AC-2: Direction C and clean copy", () => {
     expect(decl(phone, ".tab", "min-width")).toBe("44px")
     for (const sel of [".switch-row", '[data-slot="select-item"]', ".a-open"])
       expect(px(decl(phone, sel, "min-height")), `${sel} min-height`).toBeGreaterThanOrEqual(44)
+    for (const sel of ['[data-slot="password-input-control"]', '[data-slot="number-input-control"]'])
+      expect(decl(phone, sel, "height"), `${sel} height`).toBe("44px")
+    expect(decl(phone, ".a-open", "min-width")).toBe("44px")
     // The password toggle sits inside the field border; its hit box makes up the difference.
     const toggle = '[data-slot="password-input-toggle"]'
     expect(decl(phone, toggle, "min-width")).toBe("44px")
@@ -271,8 +275,32 @@ describe("AC-2: Direction C and clean copy", () => {
       expect(decl(coarse, sel, "position"), `${sel} position`).toBe("relative")
       expect(px(decl(top, sel, "height")) + grow(coarse, sel).y).toBeGreaterThanOrEqual(44)
     }
+    // Wrapped guide tabs: a row gap at least the two facing hit-box overhangs, so rows never share a strip.
+    const guideTab = '.guides [data-slot="tabs-tab"]'
+    expect(px(decl(coarse, ".guide-tabs", "row-gap"))).toBeGreaterThanOrEqual(grow(coarse, guideTab).y)
+    // Text fields grow to 44px (inputs take no ::after); the password toggle fills the field inside its border.
+    for (const sel of ['[data-slot="input"]', '[data-slot="password-input-control"]', '[data-slot="number-input-control"]'])
+      expect(decl(coarse, sel, "height"), `coarse ${sel} height`).toBe("44px")
     expect(decl(coarse, toggle, "min-width")).toBe("44px")
-    expect(px(decl(top, toggle, "height")) + grow(coarse, toggle).y).toBeGreaterThanOrEqual(44)
+    expect(decl(coarse, toggle, "top")).toBe("1px")
+    expect(decl(coarse, toggle, "right")).toBe("1px")
+    expect(decl(coarse, toggle, "height")).toBe("42px")
+    expect(decl(coarse, `${toggle}::after`, "inset")).toBe("-1px")
+    expect(px(decl(coarse, toggle, "height")) + grow(coarse, toggle).y).toBeGreaterThanOrEqual(44)
+    expect(decl(coarse, '[data-slot="select-item"]', "min-height")).toBe("44px")
+    // Route-editor toggles: 44x44 hit boxes that grow only vertically, and wrapped rows far enough apart.
+    const tg = '[data-slot="toggle"]'
+    expect(decl(top, tg, "height")).toBe("28px")
+    expect(decl(coarse, tg, "min-width")).toBe("44px")
+    expect(decl(coarse, tg, "position")).toBe("relative")
+    expect(grow(coarse, tg).x).toBe(0)
+    expect(px(decl(top, tg, "height")) + grow(coarse, tg).y).toBeGreaterThanOrEqual(44)
+    const pillsGap = px(decl(coarse, ".pills", "row-gap"))
+    expect(pillsGap).toBeGreaterThanOrEqual(grow(coarse, tg).y)
+    // The tier's segmented control shares the row: its item box overhangs the control's own padding.
+    const segOver = grow(coarse, seg).y / 2 - px(decl(top, '[data-slot="segmented-control"]', "padding"))
+    expect(pillsGap).toBeGreaterThanOrEqual(segOver + grow(coarse, tg).y / 2)
+    expect(decl(coarse, ".a-open", "min-width")).toBe("44px")
     expect(px(decl(top, '[data-slot="select-trigger"].sm', "height")) + grow(coarse, '[data-slot="select-trigger"]').y).toBeGreaterThanOrEqual(44)
     for (const sel of [".switch-row", ".a-open"]) expect(decl(coarse, sel, "min-height"), `${sel} min-height`).toBe("44px")
   })
