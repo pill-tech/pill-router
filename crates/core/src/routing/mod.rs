@@ -2,6 +2,7 @@
 
 mod hints;
 mod lock;
+mod priority;
 mod router;
 mod session;
 
@@ -10,11 +11,12 @@ pub use lock::{
     LockKind, QuotaLock, QuotaLockTable, TRANSIENT_ESCALATED_LOCK_SECS,
     TRANSIENT_ESCALATION_THRESHOLD, TRANSIENT_STREAK_WINDOW_SECS,
 };
+pub use priority::{PriorityBoard, RoutingPriority};
 pub use router::{
     AffinityDecision, Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED,
-    MODEL_UNSUPPORTED, ModelPoolRouter, PlannedTier, PlannedTierKind, RouteError, RoutePlan,
-    SessionGuard, UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key,
-    skip_is_harness_rejection,
+    MODEL_UNSUPPORTED, ModelPoolRouter, PlannedTier, PlannedTierKind, RESTING, RouteError,
+    RoutePlan, SessionGuard, UNKNOWN_TARGET, account_key, account_model_key, api_key,
+    api_model_key, skip_is_harness_rejection,
 };
 pub use session::{
     AffinityChange, AffinityTable, BindingInfo, SESSION_BODY_FIELDS, SESSION_HEADERS, SessionKey,

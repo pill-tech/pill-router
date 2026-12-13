@@ -4,6 +4,7 @@
 mod catalog;
 mod dashboard;
 mod error;
+mod events;
 mod planning;
 
 pub use error::ControlError;
@@ -122,6 +123,7 @@ impl ControlPlane {
             "usage_series" => self.usage_series(args).await,
             "usage_stats" => self.usage_stats(args).await,
             "errors_recent" => self.errors_recent(args).await,
+            "events_recent" => self.events_recent(args).await,
             other => Err(ControlError::NotFound(format!("tool `{other}`"))),
         }
     }

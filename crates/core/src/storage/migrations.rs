@@ -252,6 +252,37 @@ CREATE INDEX idx_discovered_models_model ON discovered_models(model_id);
 CREATE INDEX idx_discovered_models_last_seen ON discovered_models(last_seen_at);
 "#,
     ),
+    (
+        6,
+        r#"
+-- Operator routing priority per account (`use_first`, `save_for_last`,
+-- `rest`). Sparse: an account at `normal` has no row.
+CREATE TABLE account_routing_priorities (
+    account_id TEXT PRIMARY KEY,
+    priority TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- The plain-English activity event log. Text columns are scrubbed of
+-- credential-shaped values before insert; `ts` is fixed-width RFC 3339 UTC
+-- so it sorts as text. Only the newest rows are kept.
+CREATE TABLE activity_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    provider TEXT,
+    account_id TEXT,
+    model TEXT,
+    target TEXT,
+    summary TEXT NOT NULL,
+    detail_json TEXT
+);
+CREATE INDEX idx_activity_events_ts ON activity_events(ts);
+CREATE INDEX idx_activity_events_kind_ts ON activity_events(kind, ts);
+CREATE INDEX idx_activity_events_account_ts ON activity_events(account_id, ts);
+"#,
+    ),
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

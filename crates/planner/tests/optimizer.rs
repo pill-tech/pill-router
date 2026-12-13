@@ -555,6 +555,67 @@ async fn redemption_is_idempotent_across_ambiguous_retries() {
     assert!(none.redeem(&acct, &g, "auto").await.is_err());
 }
 
+#[tokio::test]
+async fn every_redemption_outcome_is_logged_in_plain_words() {
+    use pill_router_core::events::{ActivityEventKind, ActivityQuery, ActivitySeverity};
+    let p = SubscriptionProvider::Codex;
+    let mut acct = account("a", p);
+    acct.label = "Work".into();
+    let mut g = grant("g_1", "a", p);
+    g.resets_left = 2;
+    let mock = MockRedeemer::new(vec![
+        RedeemOutcome::Ambiguous {
+            reason: "upstream said {\"error\":\"timeout\"}".into(),
+        },
+        RedeemOutcome::Redeemed {
+            detail: "ok".into(),
+        },
+        RedeemOutcome::Rejected {
+            reason: "not at limit".into(),
+        },
+    ]);
+    let db = Database::open_in_memory().unwrap();
+    let exec = RedemptionExecutor::new(db.clone()).with_redeemer(p, mock.clone());
+    let events = || {
+        db.query_activity_events(&ActivityQuery::default())
+            .unwrap()
+            .events
+    };
+
+    exec.redeem(&acct, &g, "manual").await.unwrap();
+    exec.redeem(&acct, &g, "manual").await.unwrap();
+    // Already confirmed: nothing sent, nothing logged.
+    exec.redeem(&acct, &g, "auto").await.unwrap();
+    g.resets_left = 1;
+    exec.redeem(&acct, &g, "auto").await.unwrap();
+
+    let ev = events();
+    assert_eq!(ev.len(), 3, "{ev:?}");
+    assert!(
+        ev.iter()
+            .all(|e| e.kind == ActivityEventKind::ResetRedeemed)
+    );
+    // Newest first.
+    assert_eq!(ev[0].severity, ActivitySeverity::Error);
+    assert_eq!(
+        ev[0].summary,
+        "A banked reset on Work was turned down by the provider"
+    );
+    assert_eq!(ev[0].detail.as_ref().unwrap()["trigger"], "auto");
+    assert_eq!(ev[1].severity, ActivitySeverity::Info);
+    assert_eq!(ev[1].summary, "Used a banked reset on Work");
+    assert_eq!(ev[1].detail.as_ref().unwrap()["grant_id"], "g_1");
+    assert_eq!(ev[2].severity, ActivitySeverity::Warn);
+    assert!(ev[2].summary.contains("may not have gone through"));
+    for e in &ev {
+        assert_eq!(e.account_id.as_deref(), Some("a"));
+        assert_eq!(e.provider.as_deref(), Some("codex"));
+        // The provider's wording never reaches the log.
+        assert!(!e.summary.contains("timeout") && !e.summary.contains('{'));
+        assert!(!e.detail.as_ref().unwrap().to_string().contains("timeout"));
+    }
+}
+
 struct StaticSource(PlannerInput);
 
 #[async_trait]

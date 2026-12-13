@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::error::CoreResult;
+use crate::events::{
+    ActivityEventKind, ActivitySeverity, NewActivityEvent, SpillThrottle, summary_paid_api_spill,
+};
 use crate::storage::Database;
 
 pub fn floor_hour(t: DateTime<Utc>) -> DateTime<Utc> {
@@ -189,11 +192,13 @@ pub struct ErrorEvent {
     pub message: String,
 }
 
-/// Writes usage to SQLite rollups and live metrics together.
+/// Writes usage to SQLite rollups and live metrics together, and records
+/// activity events.
 #[derive(Clone)]
 pub struct UsageLedger {
     db: Database,
     live: std::sync::Arc<LiveMetrics>,
+    spill: std::sync::Arc<SpillThrottle>,
 }
 
 impl UsageLedger {
@@ -201,7 +206,46 @@ impl UsageLedger {
         Self {
             db,
             live: std::sync::Arc::new(LiveMetrics::default()),
+            spill: std::sync::Arc::new(SpillThrottle::new()),
         }
+    }
+
+    /// Record an activity event (scrubbed on write). Never fails the caller:
+    /// a storage error is logged and the event dropped.
+    pub fn record_activity_event(&self, ev: NewActivityEvent) -> Option<i64> {
+        crate::events::record(&self.db, ev)
+    }
+
+    /// A request for `model` went to paid API `provider_id` because no
+    /// subscription account could serve it. Reported once per spell (see
+    /// [`SpillThrottle`]); returns whether an event was recorded.
+    pub fn record_paid_api_spill(
+        &self,
+        provider_id: &str,
+        provider_label: &str,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if !self.spill.observe(provider_id, model, now) {
+            return false;
+        }
+        let label = if provider_label.trim().is_empty() {
+            provider_id
+        } else {
+            provider_label
+        };
+        self.record_activity_event(
+            NewActivityEvent::new(
+                ActivityEventKind::PaidApiSpill,
+                ActivitySeverity::Warn,
+                summary_paid_api_spill(model, label),
+            )
+            .at(now)
+            .model(model)
+            .target(crate::routing::api_key(provider_id))
+            .detail(serde_json::json!({ "api_provider": provider_id })),
+        )
+        .is_some()
     }
 
     pub fn record(&self, r: &UsageRecord) -> CoreResult<()> {
@@ -263,5 +307,30 @@ mod tests {
             .per_model_since(Utc::now() - Duration::hours(2))
             .unwrap();
         assert_eq!(per["m"].requests, 1);
+    }
+
+    #[test]
+    fn paid_api_spill_is_recorded_once_per_spell() {
+        let ledger = UsageLedger::new(Database::open_in_memory().unwrap());
+        let t0 = Utc::now();
+        assert!(ledger.record_paid_api_spill("mock", "Mock", "m", t0));
+        assert!(!ledger.record_paid_api_spill("mock", "Mock", "m", t0 + Duration::seconds(30)));
+        assert!(ledger.record_paid_api_spill("mock", "", "other", t0 + Duration::seconds(30)));
+        let page = ledger
+            .db()
+            .query_activity_events(&crate::events::ActivityQuery::default())
+            .unwrap();
+        assert_eq!(page.events.len(), 2);
+        let e = &page.events[1];
+        assert_eq!(e.kind, ActivityEventKind::PaidApiSpill);
+        assert_eq!(e.severity, ActivitySeverity::Warn);
+        assert_eq!(e.target.as_deref(), Some("api:mock"));
+        assert_eq!(e.model.as_deref(), Some("m"));
+        assert!(e.summary.contains("Mock"), "{}", e.summary);
+        // A blank label falls back to the provider id.
+        assert!(page.events[0].summary.contains("mock"));
+        // Clones share the throttle.
+        let clone = ledger.clone();
+        assert!(!clone.record_paid_api_spill("mock", "Mock", "m", t0 + Duration::seconds(60)));
     }
 }

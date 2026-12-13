@@ -107,14 +107,15 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "account_toggle",
-        description: "Rename an account, enable/disable it, or toggle opt-in http_oauth_enabled (rejected for Antigravity and Muse). Pass any combination; status and credentials are kept.",
+        description: "Rename an account, enable/disable it, set its routing priority, or toggle opt-in http_oauth_enabled (rejected for Antigravity and Muse). Pass any combination; status and credentials are kept.",
         admin: true,
         schema: || {
             json!({"type": "object", "required": ["account_id"], "properties": {
                 "account_id": {"type": "string"},
                 "label": {"type": "string", "maxLength": 128, "description": "New display label (trimmed; no control characters; unique per provider, ignoring case)."},
                 "enabled": {"type": "boolean"},
-                "http_oauth_enabled": {"type": "boolean"}
+                "http_oauth_enabled": {"type": "boolean"},
+                "routing_priority": {"type": "string", "enum": ["use_first", "normal", "save_for_last", "rest"], "description": "use_first: served before normal accounts of its tier; save_for_last: only after them; rest: takes no requests (sessions on it move to another account)."}
             }})
         },
     },
@@ -297,6 +298,21 @@ pub const TOOLS: &[ToolDef] = &[
         description: "Recent failures with upstream vs local provenance.",
         admin: false,
         schema: || json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 500}}}),
+    },
+    ToolDef {
+        name: "events_recent",
+        description: "Plain-English activity log, newest first: account switches, accounts paused at their limit, banked resets used, paid-API spill, sign-in alerts and operator changes. Page with before_id (the previous page's next_before_id).",
+        admin: false,
+        schema: || {
+            json!({"type": "object", "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50."},
+                "kind": {"type": "string", "enum": ["account_switch", "quota_lock", "reset_redeemed", "paid_api_spill", "signin_alert", "account_control"]},
+                "account_id": {"type": "string"},
+                "provider": provider_enum(),
+                "since": {"type": "string", "format": "date-time", "description": "Only events at or after this time (RFC 3339)."},
+                "before_id": {"type": "integer", "minimum": 1, "description": "Only events older than this event id."}
+            }})
+        },
     },
 ];
 

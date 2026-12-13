@@ -22,6 +22,7 @@ pub use calibration::{
 pub use capacity::{
     AccountCapacity, AccountState, FamilyCapacity, ModelGroupCapacity, NextUnlock,
     PoolCapacitySnapshot, ProviderCapacity, ScopedCapCapacity, StateCounts, compute_capacity,
+    compute_capacity_with_priorities,
 };
 pub use demand::{
     DemandProfile, StreamKey, observed_burn_usd_per_hour, quota_observed_rates,

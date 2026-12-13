@@ -1245,6 +1245,26 @@ impl SigninManager {
         if let Some(p) = plan_tier_change(&account, plan.as_deref()) {
             persist_plan_tiers(&self.config, vec![(account_id.to_string(), p)]);
         }
+        if status == "active" {
+            let live = with_current_label(&self.config, &account);
+            let label = if live.label.trim().is_empty() {
+                account_id
+            } else {
+                live.label.trim()
+            };
+            pill_router_core::events::record(
+                &self.db,
+                pill_router_core::events::NewActivityEvent::new(
+                    pill_router_core::events::ActivityEventKind::SigninAlert,
+                    pill_router_core::events::ActivitySeverity::Info,
+                    pill_router_core::events::summary_signed_in(label),
+                )
+                .at(self.pool.now())
+                .provider(provider.as_str())
+                .account(account_id)
+                .detail(serde_json::json!({ "status": "active", "plan_tier": plan })),
+            );
+        }
         Ok(SigninResult {
             account_id: account_id.to_string(),
             provider,

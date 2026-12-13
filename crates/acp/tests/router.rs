@@ -4,6 +4,7 @@ use common::{Client, chunk_texts, env};
 use pill_router_acp::ConnCtx;
 use pill_router_acp::protocol::codes;
 use pill_router_acp::{Message, PromptEvent, RequestId};
+use pill_router_core::events::{ActivityEventKind, ActivitySeverity};
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::LockKind;
 use pill_router_core::{CallerIdentity, CallerPolicy, SubscriptionProvider};
@@ -107,6 +108,42 @@ async fn fails_over_on_quota_error_before_first_output() {
     // New sessions skip the locked account up front.
     let (_, meta) = c.new_session().await;
     assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+
+    // Both the pause and the move are logged once, in plain words.
+    let locks = activity(&e, ActivityEventKind::QuotaLock);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].account_id.as_deref(), Some("a1"));
+    assert_eq!(locks[0].severity, ActivitySeverity::Warn);
+    assert!(
+        locks[0]
+            .summary
+            .ends_with("paused until Jan 1 2030 00:00 UTC"),
+        "{}",
+        locks[0].summary
+    );
+    assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "limit");
+    let switches = activity(&e, ActivityEventKind::AccountSwitch);
+    assert_eq!(switches.len(), 1, "{switches:?}");
+    assert_eq!(switches[0].account_id.as_deref(), Some("a2"));
+    assert_eq!(
+        switches[0].summary,
+        format!(
+            "Switched {} from a1 to a2",
+            switches[0].model.as_deref().unwrap()
+        )
+    );
+}
+
+fn activity(
+    e: &common::Env,
+    kind: ActivityEventKind,
+) -> Vec<pill_router_core::events::ActivityEvent> {
+    e.db.query_activity_events(&pill_router_core::events::ActivityQuery {
+        kind: Some(kind),
+        ..Default::default()
+    })
+    .unwrap()
+    .events
 }
 
 #[tokio::test]
@@ -217,6 +254,9 @@ async fn error_frame_before_output_fails_over_with_a_transient_lock() {
         .get("acct:a1", e.pool.now())
         .expect("a1 locked");
     assert_eq!(lock.kind, LockKind::Transient);
+    // A single blip is not news; the move to a2 is.
+    assert!(activity(&e, ActivityEventKind::QuotaLock).is_empty());
+    assert_eq!(activity(&e, ActivityEventKind::AccountSwitch).len(), 1);
 }
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;

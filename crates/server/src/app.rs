@@ -171,6 +171,17 @@ fn restore_catalog(cfg: &RouterConfig, db: &Database, pool: &ModelPoolRouter, cl
     }
 }
 
+/// Load operator routing priorities (use first, save for last, rest) so the
+/// first request after a restart routes as configured. A failure leaves
+/// every account at normal priority; it is logged, never fatal.
+fn restore_priorities(db: &Database, pool: &ModelPoolRouter) {
+    match pool.priorities().restore_from_db(db) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(accounts = n, "restored account routing priorities"),
+        Err(e) => tracing::warn!(error = %e, "could not restore account routing priorities"),
+    }
+}
+
 /// Write pending sticky session binding changes to storage.
 pub fn flush_affinity(db: &Database, pool: &ModelPoolRouter) {
     if let Err(e) = db.flush_session_affinity(pool.affinity()) {
@@ -208,6 +219,7 @@ pub fn bootstrap(
     restore_quotas(&cfg, &db, &pool, &clock)?;
     restore_affinity(&cfg, &db, &pool, &clock);
     restore_catalog(&cfg, &db, &pool, &clock);
+    restore_priorities(&db, &pool);
     // Accounts the poller never reaches (disabled, needing sign-in, pollers
     // off) still list the plan their stored credential knows.
     let filled = backfill_plan_tiers_from_vault(&config, &db, &vault);
@@ -775,6 +787,30 @@ mod tests {
             source: SessionKeySource::Header,
             field: "x-claude-code-session-id".into(),
         }
+    }
+
+    #[test]
+    fn routing_priorities_restore_into_a_fresh_router() {
+        use pill_router_core::routing::{RESTING, RoutingPriority};
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let clock: SharedClock = Arc::new(ManualClock::new(chrono::Utc::now()));
+        db.set_account_routing_priority("a", RoutingPriority::Rest)
+            .unwrap();
+        db.set_account_routing_priority("b", RoutingPriority::UseFirst)
+            .unwrap();
+        let pool = ModelPoolRouter::new(clock);
+        restore_priorities(&db, &pool);
+        assert_eq!(pool.priorities().get("a"), RoutingPriority::Rest);
+        assert_eq!(pool.priorities().get("b"), RoutingPriority::UseFirst);
+        let plan = pool.plan(&cfg, "claude-opus-5-5", None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:b"]);
+        assert!(
+            plan.tiers[0]
+                .skipped
+                .iter()
+                .any(|(k, why)| k == "acct:a" && why == RESTING)
+        );
     }
 
     #[test]

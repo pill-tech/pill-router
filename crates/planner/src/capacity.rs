@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
+use pill_router_core::routing::RoutingPriority;
 
 use crate::calibration::{
     Calibration, CalibrationSource, WindowKind, nominal_tier_weight, tier_key,
@@ -117,6 +118,11 @@ pub struct AccountCapacity {
     pub unlock_adds_pct: f64,
     /// Position in the router's current order (0 = next to serve).
     pub route_rank: Option<usize>,
+    /// The operator's routing priority. A resting account (not disabled,
+    /// needing sign-in or locked) serves nothing: its weekly room counts as
+    /// trapped and it is counted under [`StateCounts::resting`].
+    #[serde(default)]
+    pub routing_priority: RoutingPriority,
     pub scoped_caps: Vec<ScopedCapCapacity>,
     pub families: Vec<FamilyCapacity>,
     pub exhausted_scopes: Vec<String>,
@@ -135,6 +141,20 @@ pub struct StateCounts {
     pub locked: usize,
     pub needs_signin: usize,
     pub disabled: usize,
+    /// Accounts set to rest by their operator (and not disabled, needing
+    /// sign-in or locked), counted here instead of under their quota state.
+    #[serde(default)]
+    pub resting: usize,
+}
+
+/// Whether `a` is resting: set to rest and not held back by a gate
+/// (disabled, needing sign-in, locked), which wins over the priority.
+fn is_resting(routing_priority: RoutingPriority, state: AccountState) -> bool {
+    routing_priority.is_rest()
+        && !matches!(
+            state,
+            AccountState::Disabled | AccountState::NeedsSignin | AccountState::Locked
+        )
 }
 
 impl StateCounts {
@@ -145,6 +165,10 @@ impl StateCounts {
         }
         if a.low {
             self.low += 1;
+        }
+        if is_resting(a.routing_priority, a.state) {
+            self.resting += 1;
+            return;
         }
         match a.state {
             AccountState::Disabled => self.disabled += 1,
@@ -278,7 +302,15 @@ fn gate_state(gate: &Gate) -> Option<AccountState> {
     }
 }
 
+/// Whether any live quota window is known for the account. An unpolled
+/// account is still routable, but it contributes nothing usable or trapped
+/// to capacity: no share is ever shown above an empty quota strip.
+fn quota_known(q: Option<&AccountQuota>) -> bool {
+    q.is_some_and(|q| !q.buckets.is_empty())
+}
+
 fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) -> Evaluated {
+    let known = quota_known(q);
     let find = |kind: BucketKind| {
         q.and_then(|q| {
             q.buckets
@@ -342,7 +374,11 @@ fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) 
     let s = short_left.unwrap_or(100.0);
     let w = week_left.unwrap_or(100.0);
     let sp = spend_left.unwrap_or(100.0);
-    let open = s.min(w).min(sp).clamp(0.0, 100.0);
+    let open = if known {
+        s.min(w).min(sp).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     // A general window the provider marked ineligible blocks every model
     // while weekly room remains.
     let general_blocked = [five, week, spend]
@@ -451,6 +487,7 @@ fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) 
 }
 
 fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) -> Evaluated {
+    let known = quota_known(q);
     let mut names: BTreeSet<String> = BTreeSet::new();
     if let Some(q) = q {
         for b in &q.buckets {
@@ -534,8 +571,9 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
     let short_left = mean(&|f| f.short_left_pct);
     let week_left = mean(&|f| f.week_left_pct);
     let (usable, trapped) = if families.is_empty() {
-        // Nothing polled yet: routable, like `AccountQuota::eligibility`.
-        (100.0, 0.0)
+        // Nothing polled yet: routable, like `AccountQuota::eligibility`,
+        // but nothing is shown usable before a window is known.
+        if known { (100.0, 0.0) } else { (0.0, 0.0) }
     } else {
         (
             families.iter().map(|f| f.usable_now_pct).sum::<f64>() / n,
@@ -644,11 +682,36 @@ pub fn compute_capacity(
     active_locks: &BTreeMap<String, DateTime<Utc>>,
     route_ranks: &BTreeMap<String, usize>,
 ) -> PoolCapacitySnapshot {
+    compute_capacity_with_priorities(
+        input,
+        calibration,
+        runway,
+        active_locks,
+        route_ranks,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`compute_capacity`] with the operator's routing priorities (account id
+/// to priority; absent = normal). A resting account that is not disabled,
+/// needing sign-in or locked serves nothing now: its weekly room is trapped,
+/// it is never low and never the next unlock.
+pub fn compute_capacity_with_priorities(
+    input: &PlannerInput,
+    calibration: &Calibration,
+    runway: &[RunwaySummary],
+    active_locks: &BTreeMap<String, DateTime<Utc>>,
+    route_ranks: &BTreeMap<String, usize>,
+    priorities: &BTreeMap<String, RoutingPriority>,
+) -> PoolCapacitySnapshot {
     let now = input.now;
     let accounts: Vec<AccountCapacity> = input
         .accounts
         .iter()
-        .map(|a| account_capacity(a, input, calibration, active_locks, route_ranks))
+        .map(|a| {
+            let priority = priorities.get(&a.id).copied().unwrap_or_default();
+            account_capacity(a, input, calibration, active_locks, route_ranks, priority)
+        })
         .collect();
     let mut providers_seen: Vec<SubscriptionProvider> = Vec::new();
     for p in SubscriptionProvider::ALL {
@@ -673,6 +736,7 @@ fn account_capacity(
     calibration: &Calibration,
     active_locks: &BTreeMap<String, DateTime<Utc>>,
     route_ranks: &BTreeMap<String, usize>,
+    routing_priority: RoutingPriority,
 ) -> AccountCapacity {
     let now = input.now;
     let q = input.quotas.iter().find(|q| q.account_id == a.id);
@@ -681,18 +745,29 @@ fn account_capacity(
         needs_signin: q.is_some_and(|q| q.needs_signin || q.validation_required),
         lock_until: active_locks.get(&a.id).copied().filter(|u| *u > now),
     };
-    let e = if a.provider == SubscriptionProvider::Antigravity {
+    let mut e = if a.provider == SubscriptionProvider::Antigravity {
         evaluate_antigravity(q, &gate, now)
     } else {
         evaluate_standard(q, &gate, now)
     };
+    let resting = is_resting(routing_priority, e.state);
+    if resting {
+        e.usable = 0.0;
+        e.trapped = e.week_left.unwrap_or(0.0);
+        e.binding = Some("rest".into());
+        e.unlock_at = None;
+        e.unlock_adds = 0.0;
+    }
     let source = calibration
         .capacity(&tier_key(a.provider, &a.plan_tier), WindowKind::SevenDay)
         .source;
-    let quota_known = q.is_some_and(|q| !q.buckets.is_empty());
+    let quota_known = quota_known(q);
     let usable = round1(e.usable.clamp(0.0, 100.0));
-    let low =
-        e.state == AccountState::Ready && quota_known && usable > 0.0 && usable <= LOW_USABLE_PCT;
+    let low = !resting
+        && e.state == AccountState::Ready
+        && quota_known
+        && usable > 0.0
+        && usable <= LOW_USABLE_PCT;
     AccountCapacity {
         account_id: a.id.clone(),
         label: if a.label.trim().is_empty() {
@@ -723,6 +798,7 @@ fn account_capacity(
             0.0
         },
         route_rank: route_ranks.get(&a.id).copied(),
+        routing_priority,
         scoped_caps: e.scoped_caps,
         families: e.families,
         exhausted_scopes: e.exhausted_scopes,
@@ -806,7 +882,8 @@ fn model_groups(p: SubscriptionProvider, enabled: &[&AccountCapacity]) -> Vec<Mo
     type Row = (f64, f64, f64, bool, bool, Option<DateTime<Utc>>);
     let mut groups: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     for a in enabled {
-        let serving = matches!(a.state, AccountState::Ready);
+        let serving =
+            matches!(a.state, AccountState::Ready) && !is_resting(a.routing_priority, a.state);
         for c in &a.scoped_caps {
             let usable = if serving && c.eligible {
                 a.usable_now_pct.min(c.left_pct)
@@ -1130,7 +1207,7 @@ mod tests {
         let a = run(&i).accounts[0].clone();
         assert!(!a.quota_known);
         assert_eq!(a.state, AccountState::Ready);
-        assert_eq!(a.usable_now_pct, 100.0);
+        assert_eq!(a.usable_now_pct, 0.0);
         assert!(!a.low);
     }
 
@@ -1592,5 +1669,179 @@ mod tests {
         assert_eq!(p.total_weight, 2.0);
         assert_eq!(p.usable_now_pct, 80.0);
         assert!(p.week_left_pct.is_finite());
+    }
+
+    #[test]
+    fn unknown_quota_contributes_nothing_usable_or_trapped() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let ag = SubscriptionProvider::Antigravity;
+        let mut locked = acct("locked", cc, "pro");
+        locked.label = "locked".into();
+        let i = input(
+            vec![
+                acct("fresh", cc, "pro"),
+                acct("polled", cc, "pro"),
+                acct("empty", cc, "pro"),
+                locked,
+                acct("ag", ag, ""),
+            ],
+            vec![
+                std_quota("polled", 20.0, Some(2), 40.0, Some(50)),
+                // A quota record without windows is still unknown.
+                quota("empty", cc, vec![]),
+            ],
+        );
+        let mut locks = BTreeMap::new();
+        locks.insert("locked".to_string(), t0() + Duration::minutes(30));
+        let snap = compute_capacity(&i, &Calibration::default(), &[], &locks, &BTreeMap::new());
+        for id in ["fresh", "empty", "ag"] {
+            let a = snap.account(id).unwrap();
+            assert!(!a.quota_known, "{id}");
+            assert_eq!(a.state, AccountState::Ready, "{id}");
+            assert_eq!(a.usable_now_pct, 0.0, "{id}");
+            assert_eq!(a.trapped_week_pct, 0.0, "{id}");
+            assert_eq!(a.binding, None, "{id}");
+            assert_eq!(a.unlock_at, None, "{id}");
+            assert_eq!(a.unlock_adds_pct, 0.0, "{id}");
+            assert!(!a.low, "{id}");
+        }
+        // A gate on an unknown account adds nothing at unlock either.
+        let l = snap.account("locked").unwrap();
+        assert_eq!(l.state, AccountState::Locked);
+        assert_eq!(l.usable_now_pct, 0.0);
+        assert_eq!(l.trapped_week_pct, 0.0);
+        assert_eq!(l.unlock_adds_pct, 0.0);
+        // The pool counts unpolled accounts at zero, never at 100%.
+        let p = snap.provider(cc).unwrap();
+        assert_eq!(p.total_weight, 4.0);
+        // Only `polled` holds anything: 60 usable of 4 equal weights.
+        assert_eq!(p.usable_now_pct, 15.0);
+        assert_eq!(p.week_left_pct, 15.0);
+        assert!(p.next_unlock.is_none());
+        let p = snap.provider(ag).unwrap();
+        assert_eq!(p.usable_now_pct, 0.0);
+        assert_eq!(p.week_left_pct, 0.0);
+    }
+
+    #[test]
+    fn resting_accounts_serve_nothing_and_count_as_resting() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let ag = SubscriptionProvider::Antigravity;
+        let mut off = acct("off", cc, "pro");
+        off.enabled = false;
+        let mut signin_q = std_quota("signin", 0.0, Some(3), 0.0, Some(10));
+        signin_q.needs_signin = true;
+        let mut opus = bucket(BucketKind::ScopedWeekly, Some("opus"), 10.0, Some(40));
+        opus.allowance_of_weekly = Some(0.5);
+        let mut rest_q = std_quota("rest", 10.0, Some(2), 40.0, Some(90));
+        rest_q.buckets.push(opus);
+        let i = input(
+            vec![
+                acct("rest", cc, "pro"),
+                acct("waiting", cc, "pro"),
+                acct("ready", cc, "pro"),
+                off,
+                acct("signin", cc, "pro"),
+                acct("locked", cc, "pro"),
+                acct("ag", ag, ""),
+            ],
+            vec![
+                rest_q,
+                std_quota("waiting", 100.0, Some(2), 30.0, Some(90)),
+                std_quota("ready", 98.0, Some(2), 30.0, Some(90)),
+                signin_q,
+                std_quota("locked", 0.0, Some(2), 0.0, Some(90)),
+                quota(
+                    "ag",
+                    ag,
+                    vec![
+                        bucket(BucketKind::FamilyFiveHour, Some("gemini"), 10.0, Some(3)),
+                        bucket(BucketKind::FamilySevenDay, Some("gemini"), 50.0, Some(90)),
+                    ],
+                ),
+            ],
+        );
+        let mut locks = BTreeMap::new();
+        locks.insert("locked".to_string(), t0() + Duration::minutes(30));
+        let mut prio = BTreeMap::new();
+        for id in ["rest", "waiting", "ready", "off", "signin", "locked", "ag"] {
+            prio.insert(id.to_string(), RoutingPriority::Rest);
+        }
+        let snap = compute_capacity_with_priorities(
+            &i,
+            &Calibration::default(),
+            &[],
+            &locks,
+            &BTreeMap::new(),
+            &prio,
+        );
+        let r = snap.account("rest").unwrap();
+        assert_eq!(r.routing_priority, RoutingPriority::Rest);
+        // The quota state is kept; nothing is usable and the week is trapped.
+        assert_eq!(r.state, AccountState::Ready);
+        assert_eq!(r.usable_now_pct, 0.0);
+        assert_eq!(r.trapped_week_pct, 60.0);
+        assert_eq!(r.binding.as_deref(), Some("rest"));
+        assert!(!r.low);
+        // A full 5h window on a resting account never makes it the next unlock.
+        let w = snap.account("waiting").unwrap();
+        assert_eq!(w.state, AccountState::Waiting5h);
+        assert_eq!(w.unlock_at, None);
+        assert_eq!(w.unlock_adds_pct, 0.0);
+        assert_eq!(w.binding.as_deref(), Some("rest"));
+        // Would be low at 2% usable; resting accounts never are.
+        assert!(!snap.account("ready").unwrap().low);
+        // Gates win over rest.
+        assert_eq!(snap.account("off").unwrap().state, AccountState::Disabled);
+        assert_eq!(snap.account("off").unwrap().binding, None);
+        assert_eq!(
+            snap.account("signin").unwrap().state,
+            AccountState::NeedsSignin
+        );
+        let l = snap.account("locked").unwrap();
+        assert_eq!(l.state, AccountState::Locked);
+        assert_eq!(l.binding.as_deref(), Some("lock"));
+        assert!(l.unlock_at.is_some());
+        let a = snap.account("ag").unwrap();
+        assert_eq!(a.usable_now_pct, 0.0);
+        assert_eq!(a.trapped_week_pct, 50.0);
+        assert_eq!(a.binding.as_deref(), Some("rest"));
+
+        let p = snap.provider(cc).unwrap();
+        assert_eq!(p.counts.resting, 3);
+        assert_eq!(p.counts.ready, 0);
+        assert_eq!(p.counts.waiting_5h, 0);
+        assert_eq!(p.counts.disabled, 1);
+        assert_eq!(p.counts.needs_signin, 1);
+        assert_eq!(p.counts.locked, 1);
+        assert_eq!(p.counts.low, 0);
+        assert_eq!(p.usable_now_pct, 0.0);
+        assert_eq!(
+            p.next_unlock.as_ref().map(|n| n.account_id.as_str()),
+            Some("locked")
+        );
+        // A resting account's model groups show nothing usable.
+        let g = p.model_groups.iter().find(|g| g.group == "opus").unwrap();
+        assert_eq!(g.usable_now_pct, 0.0);
+        assert_eq!(g.ready_accounts, 0);
+        assert_eq!(snap.provider(ag).unwrap().counts.resting, 1);
+
+        // Without priorities nothing changes, and the field defaults.
+        let plain = run(&i);
+        let r = plain.account("rest").unwrap();
+        assert_eq!(r.routing_priority, RoutingPriority::Normal);
+        assert_eq!(r.usable_now_pct, 60.0);
+        assert_eq!(plain.provider(cc).unwrap().counts.resting, 0);
+        // Older payloads without the new fields still deserialize.
+        let mut v = serde_json::to_value(r).unwrap();
+        v.as_object_mut().unwrap().remove("routing_priority");
+        let back: AccountCapacity = serde_json::from_value(v).unwrap();
+        assert_eq!(back.routing_priority, RoutingPriority::Normal);
+        let mut c = serde_json::to_value(StateCounts::default()).unwrap();
+        c.as_object_mut().unwrap().remove("resting");
+        assert_eq!(
+            serde_json::from_value::<StateCounts>(c).unwrap(),
+            StateCounts::default()
+        );
     }
 }

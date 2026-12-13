@@ -1,0 +1,520 @@
+//! The plain-English activity event log: what the router did on its own
+//! (switched accounts, paused one at its limit, used a banked reset, spilled
+//! to a paid API) and what an operator changed.
+//!
+//! Every event is written through [`Database::insert_activity_event`], which
+//! scrubs credential-shaped text out of `summary`, `target`, `model` and
+//! `detail` before the row is stored, and keeps only the newest
+//! [`MAX_ACTIVITY_EVENTS`] rows. Summaries are built here, in plain words:
+//! no raw upstream payloads, internal jargon or lock codes.
+
+use chrono::{DateTime, Duration, Utc};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+use crate::routing::RoutingPriority;
+use crate::storage::Database;
+
+/// Rows kept in `activity_events` (older ones are pruned).
+pub const MAX_ACTIVITY_EVENTS: usize = 5000;
+
+/// Retention is enforced every this many inserts.
+pub const ACTIVITY_PRUNE_EVERY: i64 = 100;
+
+/// Spills to one paid API for one model closer together than this are one
+/// spell, reported once.
+pub const PAID_API_SPILL_SPELL_SECS: i64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityEventKind {
+    /// A request or session moved to another account.
+    AccountSwitch,
+    /// An account was paused at its limit (or after repeated failures).
+    QuotaLock,
+    /// A banked reset was used (confirmed, refused or unclear).
+    ResetRedeemed,
+    /// No subscription account could serve, so a paid API did.
+    PaidApiSpill,
+    /// An account needs signing in again, or finished signing in.
+    SigninAlert,
+    /// An operator changed an account (priority, on/off).
+    AccountControl,
+}
+
+impl ActivityEventKind {
+    pub const ALL: [ActivityEventKind; 6] = [
+        ActivityEventKind::AccountSwitch,
+        ActivityEventKind::QuotaLock,
+        ActivityEventKind::ResetRedeemed,
+        ActivityEventKind::PaidApiSpill,
+        ActivityEventKind::SigninAlert,
+        ActivityEventKind::AccountControl,
+    ];
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ActivityEventKind::AccountSwitch => "account_switch",
+            ActivityEventKind::QuotaLock => "quota_lock",
+            ActivityEventKind::ResetRedeemed => "reset_redeemed",
+            ActivityEventKind::PaidApiSpill => "paid_api_spill",
+            ActivityEventKind::SigninAlert => "signin_alert",
+            ActivityEventKind::AccountControl => "account_control",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s.trim())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivitySeverity {
+    Info,
+    Warn,
+    Error,
+}
+
+impl ActivitySeverity {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ActivitySeverity::Info => "info",
+            ActivitySeverity::Warn => "warn",
+            ActivitySeverity::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "info" => Some(ActivitySeverity::Info),
+            "warn" => Some(ActivitySeverity::Warn),
+            "error" => Some(ActivitySeverity::Error),
+            _ => None,
+        }
+    }
+}
+
+/// One stored event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityEvent {
+    pub id: i64,
+    pub ts: DateTime<Utc>,
+    pub kind: ActivityEventKind,
+    pub severity: ActivitySeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+}
+
+/// An event to record (the id is assigned on insert).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewActivityEvent {
+    pub ts: DateTime<Utc>,
+    pub kind: ActivityEventKind,
+    pub severity: ActivitySeverity,
+    pub provider: Option<String>,
+    pub account_id: Option<String>,
+    pub model: Option<String>,
+    pub target: Option<String>,
+    pub summary: String,
+    pub detail: Option<Value>,
+}
+
+impl NewActivityEvent {
+    pub fn new(
+        kind: ActivityEventKind,
+        severity: ActivitySeverity,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            ts: Utc::now(),
+            kind,
+            severity,
+            provider: None,
+            account_id: None,
+            model: None,
+            target: None,
+            summary: summary.into(),
+            detail: None,
+        }
+    }
+
+    pub fn at(mut self, ts: DateTime<Utc>) -> Self {
+        self.ts = ts;
+        self
+    }
+
+    pub fn provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+
+    /// The account, and its `acct:<id>` target unless one is set already.
+    pub fn account(mut self, account_id: impl Into<String>) -> Self {
+        let id = account_id.into();
+        if self.target.is_none() {
+            self.target = Some(crate::routing::account_key(&id));
+        }
+        self.account_id = Some(id);
+        self
+    }
+
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+
+    pub fn detail(mut self, detail: Value) -> Self {
+        self.detail = Some(detail);
+        self
+    }
+}
+
+/// Filters for reading events back, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityQuery {
+    pub limit: usize,
+    pub kind: Option<ActivityEventKind>,
+    pub account_id: Option<String>,
+    pub provider: Option<String>,
+    /// Only events at or after this time.
+    pub since: Option<DateTime<Utc>>,
+    /// Only events older than this id (the previous page's `next_before_id`).
+    pub before_id: Option<i64>,
+}
+
+impl Default for ActivityQuery {
+    fn default() -> Self {
+        Self {
+            limit: 50,
+            kind: None,
+            account_id: None,
+            provider: None,
+            since: None,
+            before_id: None,
+        }
+    }
+}
+
+/// One page of events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityPage {
+    pub events: Vec<ActivityEvent>,
+    pub has_more: bool,
+    /// Pass as `before_id` for the next (older) page; `None` on the last one.
+    pub next_before_id: Option<i64>,
+}
+
+/// Record `ev`, never failing the caller: a storage error is logged and the
+/// event dropped. Returns the new row's id.
+pub fn record(db: &Database, ev: NewActivityEvent) -> Option<i64> {
+    match db.insert_activity_event(&ev) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::warn!(kind = ev.kind.as_str(), error = %e, "could not record activity event");
+            None
+        }
+    }
+}
+
+/// Per-`(provider_id, model)` spells of paid-API spill: the first spill of a
+/// spell is reported, later ones within [`PAID_API_SPILL_SPELL_SECS`] of the
+/// previous spill are not.
+#[derive(Debug, Default)]
+pub struct SpillThrottle {
+    last: Mutex<HashMap<(String, String), DateTime<Utc>>>,
+}
+
+impl SpillThrottle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Note a spill at `now`; whether it starts a new spell (and should be
+    /// reported).
+    pub fn observe(&self, provider_id: &str, model: &str, now: DateTime<Utc>) -> bool {
+        let mut g = self.last.lock();
+        let key = (provider_id.to_string(), model.to_string());
+        let starts = g
+            .get(&key)
+            .is_none_or(|t| now - *t >= Duration::seconds(PAID_API_SPILL_SPELL_SECS) || now < *t);
+        g.insert(key, now);
+        // Spells that ended long ago are forgotten.
+        let horizon = now - Duration::seconds(PAID_API_SPILL_SPELL_SECS * 12);
+        g.retain(|_, t| *t >= horizon);
+        starts
+    }
+}
+
+// ---------------------------------------------------------------- summaries
+
+/// What a person calls a model in a sentence: the requested name as is.
+fn quoted(s: &str) -> String {
+    s.trim().to_string()
+}
+
+/// `t` for a sentence read at `now`: the time of day when it is today,
+/// with the date otherwise (and the year when it is another year).
+fn when(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    use chrono::Datelike;
+    if t.date_naive() == now.date_naive() {
+        t.format("%H:%M UTC").to_string()
+    } else if t.year() == now.year() {
+        t.format("%b %-d %H:%M UTC").to_string()
+    } else {
+        t.format("%b %-d %Y %H:%M UTC").to_string()
+    }
+}
+
+/// "Switched claude-opus-5-5 from Work to Personal"
+pub fn summary_account_switch(model: &str, from_label: &str, to_label: &str) -> String {
+    format!(
+        "Switched {} from {} to {}",
+        quoted(model),
+        quoted(from_label),
+        quoted(to_label)
+    )
+}
+
+/// An account paused at its limit for `model`, until `until` when known
+/// (worded for a reader at `now`).
+pub fn summary_quota_lock(
+    label: &str,
+    model: &str,
+    until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> String {
+    match until {
+        Some(t) => format!(
+            "{} reached its limit for {}; paused until {}",
+            quoted(label),
+            quoted(model),
+            when(t, now)
+        ),
+        None => format!(
+            "{} reached its limit for {}; paused for now",
+            quoted(label),
+            quoted(model)
+        ),
+    }
+}
+
+/// An account paused after failing several times in a row.
+pub fn summary_repeated_failures(label: &str, model: &str) -> String {
+    format!(
+        "{} kept failing for {}; paused for a few minutes",
+        quoted(label),
+        quoted(model)
+    )
+}
+
+/// How a banked reset attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetOutcome {
+    Confirmed,
+    Rejected,
+    Ambiguous,
+}
+
+impl ResetOutcome {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ResetOutcome::Confirmed => "confirmed",
+            ResetOutcome::Rejected => "rejected",
+            ResetOutcome::Ambiguous => "ambiguous",
+        }
+    }
+
+    pub const fn severity(&self) -> ActivitySeverity {
+        match self {
+            ResetOutcome::Confirmed => ActivitySeverity::Info,
+            ResetOutcome::Rejected => ActivitySeverity::Error,
+            ResetOutcome::Ambiguous => ActivitySeverity::Warn,
+        }
+    }
+}
+
+/// A banked reset on `label`, used automatically or by hand.
+pub fn summary_reset_redeemed(label: &str, outcome: ResetOutcome, automatic: bool) -> String {
+    let how = if automatic { " automatically" } else { "" };
+    match outcome {
+        ResetOutcome::Confirmed => format!("Used a banked reset on {}{how}", quoted(label)),
+        ResetOutcome::Rejected => {
+            format!(
+                "A banked reset on {} was turned down by the provider",
+                quoted(label)
+            )
+        }
+        ResetOutcome::Ambiguous => format!(
+            "A banked reset on {} may not have gone through; it will be checked again",
+            quoted(label)
+        ),
+    }
+}
+
+/// No subscription account could serve `model`, so `provider_label` did.
+pub fn summary_paid_api_spill(model: &str, provider_label: &str) -> String {
+    format!(
+        "No subscription account could serve {}, so paid API {} took over",
+        quoted(model),
+        quoted(provider_label)
+    )
+}
+
+/// An account that needs signing in again (`validation`: the provider asks
+/// for the account to be verified instead).
+pub fn summary_signin_needed(label: &str, validation: bool) -> String {
+    if validation {
+        format!(
+            "{} needs to be verified with its provider before it can serve again",
+            quoted(label)
+        )
+    } else {
+        format!("{} needs to be signed in again", quoted(label))
+    }
+}
+
+/// An account finished signing in.
+pub fn summary_signed_in(label: &str) -> String {
+    format!("{} is signed in and ready", quoted(label))
+}
+
+/// An operator changed an account's routing priority.
+pub fn summary_priority_changed(label: &str, priority: RoutingPriority) -> String {
+    match priority {
+        RoutingPriority::Rest => format!("{} is resting and takes no requests", quoted(label)),
+        p => format!("{} set to {}", quoted(label), p.plain_label()),
+    }
+}
+
+/// An operator turned an account on or off.
+pub fn summary_enabled_changed(label: &str, enabled: bool) -> String {
+    if enabled {
+        format!("{} turned on", quoted(label))
+    } else {
+        format!("{} turned off", quoted(label))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(secs: i64) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+            + Duration::seconds(secs)
+    }
+
+    #[test]
+    fn kinds_and_severities_round_trip() {
+        for k in ActivityEventKind::ALL {
+            let json = serde_json::to_string(&k).unwrap();
+            assert_eq!(json, format!("\"{}\"", k.as_str()));
+            assert_eq!(ActivityEventKind::parse(k.as_str()), Some(k));
+        }
+        assert_eq!(ActivityEventKind::parse("nope"), None);
+        for s in [
+            ActivitySeverity::Info,
+            ActivitySeverity::Warn,
+            ActivitySeverity::Error,
+        ] {
+            assert_eq!(ActivitySeverity::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(ActivitySeverity::parse("fatal"), None);
+    }
+
+    #[test]
+    fn spill_spells_are_reported_once() {
+        let th = SpillThrottle::new();
+        assert!(th.observe("api", "m", t(0)));
+        // Continuous spill: one spell.
+        assert!(!th.observe("api", "m", t(60)));
+        assert!(!th.observe("api", "m", t(340)));
+        // Another model or provider is its own spell.
+        assert!(th.observe("api", "other", t(340)));
+        assert!(th.observe("api2", "m", t(340)));
+        // A quiet gap of at least the spell length starts a new one.
+        assert!(th.observe("api", "m", t(340 + PAID_API_SPILL_SPELL_SECS)));
+        assert!(!th.observe("api", "m", t(341 + PAID_API_SPILL_SPELL_SECS)));
+    }
+
+    #[test]
+    fn summaries_are_plain_english() {
+        let all = [
+            summary_account_switch("claude-opus-5-5", "Work", "Personal"),
+            summary_quota_lock("Work", "claude-opus-5-5", Some(t(3600)), t(0)),
+            summary_quota_lock("Work", "claude-opus-5-5", None, t(0)),
+            summary_repeated_failures("Work", "gpt-5"),
+            summary_reset_redeemed("Work", ResetOutcome::Confirmed, true),
+            summary_reset_redeemed("Work", ResetOutcome::Rejected, false),
+            summary_reset_redeemed("Work", ResetOutcome::Ambiguous, false),
+            summary_paid_api_spill("claude-opus-5-5", "Mock"),
+            summary_signin_needed("Work", false),
+            summary_signin_needed("Work", true),
+            summary_signed_in("Work"),
+            summary_priority_changed("Work", RoutingPriority::SaveForLast),
+            summary_priority_changed("Work", RoutingPriority::Rest),
+            summary_enabled_changed("Work", false),
+        ];
+        for s in &all {
+            for jargon in [
+                "ACP", "SSE", "SQLite", "TOML", "PKCE", "LOCKED:", "Hard", "{", "acct:",
+            ] {
+                assert!(!s.contains(jargon), "{jargon} in {s}");
+            }
+        }
+        assert_eq!(
+            summary_quota_lock("Work", "m", Some(t(3600)), t(0)),
+            "Work reached its limit for m; paused until 01:00 UTC"
+        );
+        assert_eq!(
+            summary_quota_lock("Work", "m", Some(t(86_400 * 3 + 600)), t(0)),
+            "Work reached its limit for m; paused until Dec 4 00:10 UTC"
+        );
+        assert_eq!(
+            summary_quota_lock("Work", "m", Some(t(86_400 * 40)), t(0)),
+            "Work reached its limit for m; paused until Jan 10 2027 00:00 UTC"
+        );
+        assert_eq!(
+            summary_reset_redeemed("Work", ResetOutcome::Confirmed, true),
+            "Used a banked reset on Work automatically"
+        );
+        assert_eq!(
+            summary_priority_changed("Work", RoutingPriority::UseFirst),
+            "Work set to Use first"
+        );
+    }
+
+    #[test]
+    fn builder_sets_account_target() {
+        let e = NewActivityEvent::new(
+            ActivityEventKind::AccountControl,
+            ActivitySeverity::Info,
+            "x",
+        )
+        .account("a1");
+        assert_eq!(e.target.as_deref(), Some("acct:a1"));
+        let e = NewActivityEvent::new(ActivityEventKind::PaidApiSpill, ActivitySeverity::Warn, "x")
+            .target("api:p")
+            .account("a1");
+        assert_eq!(e.target.as_deref(), Some("api:p"));
+    }
+}

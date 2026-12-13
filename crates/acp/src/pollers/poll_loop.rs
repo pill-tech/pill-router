@@ -7,6 +7,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
+use pill_router_core::events::{
+    ActivityEventKind, ActivitySeverity, NewActivityEvent, summary_signin_needed,
+};
 use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
 use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
@@ -141,6 +144,9 @@ pub fn apply_poll_result_at(
     poll_started_at: Option<DateTime<Utc>>,
 ) -> CoreResult<String> {
     let now = pool.now();
+    // What the account was before this poll, to report only a change into
+    // needing sign-in (never every poll that finds it still blocked).
+    let prior_status = db.get_account(&account.id)?.map(|a| a.status);
     if let Some(org) = &r.org_ref {
         db.set_account_meta(&account.id, META_ORG_REF, org)?;
     }
@@ -209,6 +215,7 @@ pub fn apply_poll_result_at(
                 &account.label,
                 "needs_signin",
             )?;
+            note_signin_transition(db, account, prior_status.as_deref(), "needs_signin", now);
             return Ok("needs_signin".to_string());
         }
         q.needs_signin = false;
@@ -241,7 +248,47 @@ pub fn apply_poll_result_at(
         r.problem.clone()
     };
     db.set_account_status(&account.id, status, why.as_deref())?;
+    note_signin_transition(db, account, prior_status.as_deref(), status, now);
     Ok(status.to_string())
+}
+
+/// A `signin_alert` (warn) when a poll moves `account` into `needs_signin`
+/// or `validation_required` from any other status. Staying there is not news.
+fn note_signin_transition(
+    db: &Database,
+    account: &AccountConfig,
+    prior: Option<&str>,
+    status: &str,
+    now: DateTime<Utc>,
+) {
+    let validation = match status {
+        "needs_signin" => false,
+        "validation_required" => true,
+        _ => return,
+    };
+    if prior == Some(status) {
+        return;
+    }
+    let label = if account.label.trim().is_empty() {
+        account.id.as_str()
+    } else {
+        account.label.trim()
+    };
+    pill_router_core::events::record(
+        db,
+        NewActivityEvent::new(
+            ActivityEventKind::SigninAlert,
+            ActivitySeverity::Warn,
+            summary_signin_needed(label, validation),
+        )
+        .at(now)
+        .provider(account.provider.as_str())
+        .account(&account.id)
+        .detail(serde_json::json!({
+            "status": status,
+            "previous_status": prior,
+        })),
+    );
 }
 
 /// Clear `account`'s account-wide hard lock when a poll sent at `started`
@@ -867,5 +914,90 @@ impl PollerLoop {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod signin_alert_tests {
+    use super::*;
+    use pill_router_core::events::ActivityQuery;
+
+    fn alerts(db: &Database) -> Vec<pill_router_core::events::ActivityEvent> {
+        db.query_activity_events(&ActivityQuery {
+            kind: Some(ActivityEventKind::SigninAlert),
+            ..Default::default()
+        })
+        .unwrap()
+        .events
+    }
+
+    #[test]
+    fn signin_alerts_fire_only_on_a_change_into_a_blocked_status() {
+        let db = Database::open_in_memory().unwrap();
+        let pool = ModelPoolRouter::new(pill_router_core::system_clock());
+        let account = AccountConfig {
+            id: "cx-1".into(),
+            provider: SubscriptionProvider::Codex,
+            label: "Work".into(),
+            enabled: true,
+            http_oauth_enabled: false,
+            plan_tier: "plus".into(),
+            priority: 0,
+            weight: 1,
+        };
+        let ok = PollResult::default();
+        let signin = PollResult {
+            needs_signin: true,
+            problem: Some("upstream said {\"error\":\"invalid_grant\"}".into()),
+            ..Default::default()
+        };
+        let validation = PollResult {
+            validation_required: true,
+            ..Default::default()
+        };
+        let apply = |r: &PollResult| apply_poll_result(&pool, &db, &account, r).unwrap();
+
+        assert_eq!(apply(&ok), "active");
+        assert!(alerts(&db).is_empty());
+        assert_eq!(apply(&signin), "needs_signin");
+        // Still blocked on the next polls: no new alert.
+        assert_eq!(apply(&signin), "needs_signin");
+        assert_eq!(apply(&signin), "needs_signin");
+        let a = alerts(&db);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].severity, ActivitySeverity::Warn);
+        assert_eq!(a[0].summary, "Work needs to be signed in again");
+        assert_eq!(a[0].account_id.as_deref(), Some("cx-1"));
+        assert_eq!(a[0].provider.as_deref(), Some("codex"));
+        assert_eq!(a[0].detail.as_ref().unwrap()["previous_status"], "active");
+        // The provider's wording stays out of the log.
+        assert!(!a[0].summary.contains("invalid_grant"));
+        assert!(
+            !a[0]
+                .detail
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("invalid_grant")
+        );
+
+        // Back to active, then into validation: one more alert.
+        assert_eq!(apply(&ok), "active");
+        assert_eq!(apply(&validation), "validation_required");
+        assert_eq!(apply(&validation), "validation_required");
+        let a = alerts(&db);
+        assert_eq!(a.len(), 2);
+        assert!(a[0].summary.contains("verified"), "{}", a[0].summary);
+
+        // A first-ever poll that finds the account blocked is a change too.
+        let other = AccountConfig {
+            id: "cx-2".into(),
+            label: String::new(),
+            ..account.clone()
+        };
+        apply_poll_result(&pool, &db, &other, &signin).unwrap();
+        let a = alerts(&db);
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[0].summary, "cx-2 needs to be signed in again");
     }
 }

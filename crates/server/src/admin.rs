@@ -95,6 +95,7 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
         .route("/api/usage", get(usage))
         .route("/api/usage/series", get(usage_series))
         .route("/api/errors", get(errors))
+        .route("/api/events", get(events))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/logout-all", post(logout_all))
         .route(
@@ -381,6 +382,34 @@ struct LimitQ {
 
 async fn errors(State(s): State<AdminState>, Query(q): Query<LimitQ>) -> Response {
     respond(s.control.errors_recent(json!({"limit": q.limit})).await)
+}
+
+/// Every filter as text: the control plane validates them (a bad value is a
+/// JSON 400, exactly as over MCP).
+#[derive(Deserialize)]
+struct EventsQ {
+    limit: Option<String>,
+    kind: Option<String>,
+    account_id: Option<String>,
+    provider: Option<String>,
+    since: Option<String>,
+    before_id: Option<String>,
+}
+
+/// `GET /api/events?limit=&kind=&account_id=&provider=&since=&before_id=`
+async fn events(State(s): State<AdminState>, Query(q): Query<EventsQ>) -> Response {
+    respond(
+        s.control
+            .events_recent(json!({
+                "limit": q.limit,
+                "kind": q.kind,
+                "account_id": q.account_id,
+                "provider": q.provider,
+                "since": q.since,
+                "before_id": q.before_id,
+            }))
+            .await,
+    )
 }
 
 // ---------------------------------------------------------------- auth

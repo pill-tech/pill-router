@@ -12,6 +12,7 @@ use super::hints::HintBoard;
 use super::lock::{
     LockKind, QuotaLockTable, TRANSIENT_ESCALATED_LOCK_SECS, TRANSIENT_ESCALATION_THRESHOLD,
 };
+use super::priority::PriorityBoard;
 use super::session::{AffinityTable, SessionKey};
 use super::{RoutingStrategy, TierTarget};
 use crate::catalog::{ModelCatalog, ResolvedRoute, RouteSource};
@@ -138,6 +139,11 @@ pub const HARNESS_MODEL_REJECTED: &str = "harness rejected this model";
 /// How long a harness model rejection keeps the (account, model) pair off.
 pub const HARNESS_MODEL_REJECT_LOCK_SECS: i64 = 300;
 
+/// Skip reason for an account its operator set to rest
+/// ([`super::RoutingPriority::Rest`]): it takes no traffic, and a session bound to
+/// it fails over.
+pub const RESTING: &str = "RESTING";
+
 /// Whether a plan skip reason ([`PlannedTier::skipped`]) leaves nothing
 /// that target could serve for this model: the target
 /// is disabled, or its harness already rejected the model
@@ -229,6 +235,9 @@ struct Scored {
     priority: i32,
     weight: u32,
     order: usize,
+    /// Routing priority band ([`super::RoutingPriority::band`]): `0` use first,
+    /// `1` normal, `2` save for last.
+    band: u8,
 }
 
 pub struct ModelPoolRouter {
@@ -241,6 +250,7 @@ pub struct ModelPoolRouter {
     latency_ms: Mutex<HashMap<String, f64>>,
     wrr: Mutex<HashMap<(String, usize), HashMap<String, i64>>>,
     catalog: Arc<ModelCatalog>,
+    priorities: Arc<PriorityBoard>,
 }
 
 impl ModelPoolRouter {
@@ -255,7 +265,13 @@ impl ModelPoolRouter {
             latency_ms: Mutex::new(HashMap::new()),
             wrr: Mutex::new(HashMap::new()),
             catalog: Arc::new(ModelCatalog::new()),
+            priorities: Arc::new(PriorityBoard::new()),
         }
+    }
+
+    /// Operator routing priorities (use first, save for last, rest).
+    pub fn priorities(&self) -> &Arc<PriorityBoard> {
+        &self.priorities
     }
 
     /// The dynamic model catalog (discovered models, negative cache).
@@ -482,6 +498,14 @@ impl ModelPoolRouter {
                             excluded.insert(key, DISABLED.to_string());
                             continue;
                         }
+                        // Resting: no traffic at all, and a session bound to
+                        // it fails over (the binding is dropped).
+                        let routing_priority = self.priorities.get(&acct.id);
+                        if routing_priority.is_rest() {
+                            skipped.push((key.clone(), RESTING.to_string()));
+                            excluded.insert(key, RESTING.to_string());
+                            continue;
+                        }
                         // The account's plan refused this model: skip it for
                         // this model only, whatever its quota or locks say.
                         let model_lock = self
@@ -540,6 +564,7 @@ impl ModelPoolRouter {
                             priority: acct.priority,
                             weight: acct.weight,
                             order,
+                            band: routing_priority.band(),
                         });
                     }
                     let candidates = self.order(&canonical, idx, strategy, scored, readonly);
@@ -764,13 +789,53 @@ impl ModelPoolRouter {
         }
     }
 
+    /// Order a tier's eligible accounts: by routing priority band first
+    /// (use first, normal, save for last), then by the tier's strategy and
+    /// planner hints inside each band. Weighted round robin only runs (and
+    /// only advances its cursors) in the first non-empty band, so accounts
+    /// held back never perturb it.
     fn order(
+        &self,
+        model: &str,
+        tier_idx: usize,
+        strategy: RoutingStrategy,
+        v: Vec<Scored>,
+        readonly: bool,
+    ) -> Vec<Candidate> {
+        let mut bands: [Vec<Scored>; 3] = Default::default();
+        for s in v {
+            bands[usize::from(s.band.min(2))].push(s);
+        }
+        let mut out = Vec::new();
+        let mut first = true;
+        for (band, items) in bands.into_iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let suffix = match band {
+                0 => "; use first",
+                2 => "; save for last",
+                _ => "",
+            };
+            out.extend(self.order_band(model, tier_idx, strategy, items, readonly, first, suffix));
+            first = false;
+        }
+        out
+    }
+
+    /// [`ModelPoolRouter::order`] inside one priority band. `run_wrr`: pick
+    /// the weighted round robin winner (only for the first non-empty band);
+    /// otherwise a weighted tier is ordered by weight alone.
+    #[allow(clippy::too_many_arguments)]
+    fn order_band(
         &self,
         model: &str,
         tier_idx: usize,
         strategy: RoutingStrategy,
         mut v: Vec<Scored>,
         readonly: bool,
+        run_wrr: bool,
+        suffix: &str,
     ) -> Vec<Candidate> {
         fn opt_asc(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Ordering {
             match (a, b) {
@@ -844,21 +909,23 @@ impl ModelPoolRouter {
                 "lowest EWMA latency"
             }
             RoutingStrategy::WeightedLb => {
-                if !v.is_empty() {
+                // The pick is computed over the accounts in member order
+                // (its tie-break), before they are sorted by weight.
+                let pick = (run_wrr && !v.is_empty()).then(|| {
                     let items = v
                         .iter()
                         .map(|s| (s.cand.key(), s.weight))
                         .collect::<Vec<_>>();
-                    let pick = if readonly {
+                    if readonly {
                         self.peek_wrr(model, tier_idx, &items)
                     } else {
                         self.smooth_wrr(model, tier_idx, &items)
-                    };
-                    v.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.order.cmp(&b.order)));
-                    if let Some(pos) = v.iter().position(|s| s.cand.key() == pick) {
-                        let s = v.remove(pos);
-                        v.insert(0, s);
                     }
+                });
+                v.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.order.cmp(&b.order)));
+                if let Some(pos) = pick.and_then(|p| v.iter().position(|s| s.cand.key() == p)) {
+                    let s = v.remove(pos);
+                    v.insert(0, s);
                 }
                 "weighted round robin"
             }
@@ -873,11 +940,12 @@ impl ModelPoolRouter {
         v.into_iter()
             .map(|s| {
                 let mut c = s.cand;
-                c.reason = if c.hint_weight > 0.0 {
-                    format!("{reason}; planner hint")
+                let hint = if c.hint_weight > 0.0 {
+                    "; planner hint"
                 } else {
-                    reason.to_string()
+                    ""
                 };
+                c.reason = format!("{reason}{hint}{suffix}");
                 c
             })
             .collect()
@@ -975,7 +1043,7 @@ mod tests {
     use crate::clock::ManualClock;
     use crate::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
     use crate::routing::session::SessionKeySource;
-    use crate::routing::{RoutingHint, RoutingHintKind};
+    use crate::routing::{RoutingHint, RoutingHintKind, RoutingPriority};
 
     fn t0() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
@@ -2106,5 +2174,152 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["claude-opus-5-5", "claude-fable-9"]);
         assert!(r.resolve_listed_route(&c, "claude-other").is_none());
+    }
+
+    fn tier0_reason(plan: &RoutePlan, key: &str) -> String {
+        plan.tiers
+            .iter()
+            .find_map(|t| match &t.kind {
+                PlannedTierKind::Subscription { candidates, .. } => candidates
+                    .iter()
+                    .find(|c| c.key() == key)
+                    .map(|c| c.reason.clone()),
+                PlannedTierKind::Api { .. } => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn routing_priority_bands_order_before_the_strategy() {
+        let (r, _) = router();
+        let c = cfg();
+        // Soonest 7d reset alone: b, c, a.
+        assert_eq!(
+            r.plan(&c, "claude-opus-5-5", None).unwrap().chain(),
+            vec!["acct:b", "acct:c", "acct:a", "api:api"]
+        );
+        r.priorities().set("a", RoutingPriority::UseFirst);
+        r.priorities().set("b", RoutingPriority::SaveForLast);
+        let plan = r.plan(&c, "claude-opus-5-5", None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:a", "acct:c", "acct:b", "api:api"]);
+        assert_eq!(tier0_reason(&plan, "acct:a"), "soonest 7d reset; use first");
+        assert_eq!(tier0_reason(&plan, "acct:c"), "soonest 7d reset");
+        assert_eq!(
+            tier0_reason(&plan, "acct:b"),
+            "soonest 7d reset; save for last"
+        );
+        // The strategy still orders accounts inside one band.
+        r.priorities().set("c", RoutingPriority::UseFirst);
+        assert_eq!(
+            r.plan(&c, "claude-opus-5-5", None).unwrap().chain(),
+            vec!["acct:c", "acct:a", "acct:b", "api:api"]
+        );
+        // Back to normal: the original order.
+        for id in ["a", "b", "c"] {
+            r.priorities().set(id, RoutingPriority::Normal);
+        }
+        assert_eq!(
+            r.plan(&c, "claude-opus-5-5", None).unwrap().chain(),
+            vec!["acct:b", "acct:c", "acct:a", "api:api"]
+        );
+    }
+
+    #[test]
+    fn planner_hints_reorder_only_inside_a_band() {
+        let (r, _) = router();
+        r.priorities().set("a", RoutingPriority::SaveForLast);
+        r.hints().publish(vec![RoutingHint {
+            account_id: "a".into(),
+            kind: RoutingHintKind::DrainForRestartCredit,
+            weight: 1.0,
+            expires_at: t0() + Duration::hours(1),
+            reason: "drain".into(),
+        }]);
+        let plan = r.plan(&cfg(), "claude-opus-5-5", None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:b", "acct:c", "acct:a", "api:api"]);
+        assert_eq!(
+            tier0_reason(&plan, "acct:a"),
+            "soonest 7d reset; planner hint; save for last"
+        );
+        // Inside the same band the hint wins.
+        r.priorities().set("a", RoutingPriority::Normal);
+        assert_eq!(
+            r.plan(&cfg(), "claude-opus-5-5", None).unwrap().chain()[0],
+            "acct:a"
+        );
+    }
+
+    #[test]
+    fn resting_accounts_are_skipped_and_break_session_affinity() {
+        let (r, _) = router();
+        let c = cfg();
+        r.priorities().set("c", RoutingPriority::Rest);
+        let plan = r.plan(&c, "claude-opus-5-5", None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:b", "acct:a", "api:api"]);
+        assert!(
+            plan.tiers[0]
+                .skipped
+                .iter()
+                .any(|(k, why)| k == "acct:c" && why == RESTING)
+        );
+
+        // A session pinned to an account that goes to rest fails over and
+        // forgets the binding.
+        let s = sess("s1");
+        r.bind("claude-opus-5-5", &s, "acct:b");
+        assert_eq!(serve(&r, &c, &s).affinity, hit("acct:b"));
+        r.priorities().set("b", RoutingPriority::Rest);
+        let plan = r.plan(&c, "claude-opus-5-5", Some(&s)).unwrap();
+        assert_eq!(
+            plan.affinity,
+            AffinityDecision::Failover {
+                from: "acct:b".into(),
+                reason: RESTING.into()
+            }
+        );
+        assert_eq!(plan.chain(), vec!["acct:a", "api:api"]);
+        assert_eq!(bound(&r, "s1"), None);
+
+        // Every account resting: the API tier serves.
+        r.priorities().set("a", RoutingPriority::Rest);
+        assert_eq!(
+            r.plan(&c, "claude-opus-5-5", None).unwrap().chain(),
+            vec!["api:api"]
+        );
+        // Waking one up brings it back.
+        r.priorities().set("a", RoutingPriority::Normal);
+        assert_eq!(
+            r.plan(&c, "claude-opus-5-5", None).unwrap().chain(),
+            vec!["acct:a", "api:api"]
+        );
+    }
+
+    #[test]
+    fn weighted_round_robin_runs_only_in_the_first_band() {
+        let (r, _) = router();
+        let mut c = cfg();
+        c.models[0].tiers[0].strategy = RoutingStrategy::WeightedLb;
+        r.priorities().set("b", RoutingPriority::SaveForLast);
+        let mut firsts: HashMap<String, usize> = HashMap::new();
+        for _ in 0..40 {
+            let chain = r.plan(&c, "claude-opus-5-5", None).unwrap().chain();
+            assert_eq!(chain[2], "acct:b", "{chain:?}");
+            *firsts.entry(chain[0].clone()).or_insert(0) += 1;
+        }
+        // a (weight 1) and c (weight 3) share the rotation; b never enters it.
+        assert_eq!(firsts["acct:c"], 30);
+        assert_eq!(firsts["acct:a"], 10);
+        assert!(!firsts.contains_key("acct:b"));
+        let wrr = r.wrr.lock();
+        let cursors = wrr.get(&("claude-opus-5-5".to_string(), 0)).unwrap();
+        assert!(!cursors.contains_key("acct:b"), "{cursors:?}");
+        drop(wrr);
+
+        // With everything held back but one account, it alone rotates.
+        r.priorities().set("a", RoutingPriority::SaveForLast);
+        let plan = r.plan(&c, "claude-opus-5-5", None).unwrap();
+        assert_eq!(plan.chain()[0], "acct:c");
+        // The held-back band is ordered by weight (equal here: member order).
+        assert_eq!(plan.chain(), vec!["acct:c", "acct:a", "acct:b", "api:api"]);
     }
 }

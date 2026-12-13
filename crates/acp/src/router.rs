@@ -25,12 +25,16 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::AccountConfig;
+use pill_router_core::events::{
+    ActivityEventKind, ActivitySeverity, NewActivityEvent, summary_account_switch,
+    summary_quota_lock, summary_repeated_failures,
+};
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
 use pill_router_core::quota::{AccountQuota, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
     Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, ModelPoolRouter,
-    PlannedTierKind, RouteError, SessionGuard, SessionKey, SessionKeySource, account_key,
-    account_model_key, skip_is_harness_rejection,
+    PlannedTierKind, RouteError, SessionGuard, SessionKey, SessionKeySource,
+    TRANSIENT_ESCALATION_THRESHOLD, account_key, account_model_key, skip_is_harness_rejection,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
@@ -620,6 +624,9 @@ struct RoutedSession {
     binding: tokio::sync::Mutex<Option<Binding>>,
     /// `(harness, harness session id)` of the current binding, for cancellation.
     current: Mutex<Option<(Arc<AcpChild>, String, String)>>,
+    /// The account the session was last bound to (kept across failures, to
+    /// report a switch to another account).
+    served_by: Mutex<Option<String>>,
     outbox: Mutex<Outbox>,
     last_used: Mutex<Instant>,
     last_error: Mutex<Option<Failure>>,
@@ -1385,6 +1392,7 @@ impl AcpRouter {
             candidates: Mutex::new(candidates),
             binding: tokio::sync::Mutex::new(None),
             current: Mutex::new(None),
+            served_by: Mutex::new(None),
             outbox: Mutex::new(Outbox {
                 sink: opts.sink,
                 backlog: VecDeque::new(),
@@ -1467,6 +1475,7 @@ impl AcpRouter {
                 ErrorProvenance::Upstream,
                 reason,
             );
+            self.note_quota_lock(model, account_id, resets_at, "model_group");
             return;
         }
         // A transient lock never inherits a far-future provider reset time.
@@ -1474,7 +1483,23 @@ impl AcpRouter {
             LockKind::Hard => resets_at,
             LockKind::Transient => None,
         };
+        let streak_before = self.pool.locks().transient_streak(&key);
         self.pool.observe_rejection(&key, kind, None, until, reason);
+        match kind {
+            LockKind::Hard => {
+                let until = self.pool.locks().get(&key, now).map(|l| l.until);
+                self.note_quota_lock(model, account_id, until, "limit");
+            }
+            // Reported once, when repeated failures first stretch the lock.
+            LockKind::Transient
+                if streak_before < TRANSIENT_ESCALATION_THRESHOLD
+                    && self.pool.locks().transient_streak(&key)
+                        >= TRANSIENT_ESCALATION_THRESHOLD =>
+            {
+                self.note_quota_lock(model, account_id, None, "repeated_failures");
+            }
+            LockKind::Transient => {}
+        }
         let antigravity = self
             .pool
             .quotas()
@@ -1505,6 +1530,71 @@ impl AcpRouter {
             model,
             ?kind,
             "account limited; failing over"
+        );
+    }
+
+    /// The account's display label (its id when blank or unknown).
+    fn account_label(&self, account_id: &str) -> String {
+        self.config
+            .current()
+            .account(account_id)
+            .map(|a| a.label.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| account_id.to_string())
+    }
+
+    /// A `quota_lock` activity event: `why` is `limit` (a hard quota limit),
+    /// `model_group` (only the model's scoped weekly allowance is paused) or
+    /// `repeated_failures` (an escalated transient lock). The harness's own
+    /// wording is never copied into it.
+    fn note_quota_lock(
+        &self,
+        model: &str,
+        account_id: &str,
+        until: Option<DateTime<Utc>>,
+        why: &str,
+    ) {
+        let label = self.account_label(account_id);
+        let summary = if why == "repeated_failures" {
+            summary_repeated_failures(&label, model)
+        } else {
+            summary_quota_lock(&label, model, until, self.pool.now())
+        };
+        let mut ev = NewActivityEvent::new(
+            ActivityEventKind::QuotaLock,
+            ActivitySeverity::Warn,
+            summary,
+        )
+        .at(self.pool.now())
+        .account(account_id)
+        .model(model)
+        .detail(json!({ "why": why, "until": until }));
+        if let Some(a) = self.config.current().account(account_id) {
+            ev = ev.provider(a.provider.as_str());
+        }
+        pill_router_core::events::record(&self.db, ev);
+    }
+
+    /// An `account_switch` activity event: a session moved from `from` to
+    /// `to` after `from` failed or could not serve.
+    fn note_account_switch(&self, session: &RoutedSession, from: &str, to: &AccountConfig) {
+        let summary = summary_account_switch(
+            &session.model,
+            &self.account_label(from),
+            &self.account_label(&to.id),
+        );
+        pill_router_core::events::record(
+            &self.db,
+            NewActivityEvent::new(
+                ActivityEventKind::AccountSwitch,
+                ActivitySeverity::Info,
+                summary,
+            )
+            .at(self.pool.now())
+            .provider(to.provider.as_str())
+            .account(&to.id)
+            .model(&session.model)
+            .detail(json!({ "from_account_id": from, "to_account_id": to.id })),
         );
     }
 
@@ -1741,6 +1831,8 @@ impl AcpRouter {
         // Candidates that were at their concurrent session limit: skipped
         // for the others, and waited on only once those are used up.
         let mut deferred_full: Vec<Candidate> = Vec::new();
+        // The first account this bind tried, to report a failover away from it.
+        let mut first_tried: Option<String> = None;
         loop {
             let popped = session.candidates.lock().pop_front();
             // Offered to the first candidate only: skipping it frees the slot.
@@ -1817,6 +1909,9 @@ impl AcpRouter {
             let key = account_key(&cand.account_id);
             let now = self.pool.now();
             let cfg = self.config.current();
+            if first_tried.is_none() {
+                first_tried = Some(account.id.clone());
+            }
             let guard = match self.harness.acquire_session_child(&account).await {
                 Ok(g) => g,
                 Err(AcpError::NeedsSignin { account_id, reason }) => {
@@ -2114,6 +2209,14 @@ impl AcpRouter {
                 gate.clone(),
             ));
             *session.current.lock() = Some((child.clone(), child_sid.clone(), account.id.clone()));
+            // Pinned sessions never fail over here (the proxy decides).
+            let previous = session.served_by.lock().replace(account.id.clone());
+            let switched_from = previous
+                .or(first_tried)
+                .filter(|f| !session.pinned && f != &account.id);
+            if let Some(from) = switched_from {
+                self.note_account_switch(session, &from, &account);
+            }
             let pool_guard = (!session.pinned).then(|| self.pool.session_started(&key));
             let needs_replay = !session.history.lock().is_empty();
             return Ok(Binding {

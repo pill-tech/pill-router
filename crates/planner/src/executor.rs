@@ -19,6 +19,9 @@ use std::sync::Arc;
 
 use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
+use pill_router_core::events::{
+    ActivityEventKind, NewActivityEvent, ResetOutcome, summary_reset_redeemed,
+};
 use pill_router_core::grants::{
     BankedGrant, GrantRedeemer, GrantStateProbe, RedeemOutcome, ResetPolicyConfig,
 };
@@ -153,6 +156,14 @@ impl RedemptionExecutor {
                         request_id = %r.request_id,
                         "open redemption reconciled from provider state; not resent"
                     );
+                    self.record_event(
+                        account,
+                        grant,
+                        &r.request_id,
+                        RedemptionStatus::Redeemed,
+                        trigger,
+                        true,
+                    );
                     return self.reload(&r.request_id);
                 }
                 r
@@ -180,7 +191,51 @@ impl RedemptionExecutor {
             status = status.as_str(),
             "grant redemption"
         );
+        self.record_event(account, grant, &record.request_id, status, trigger, false);
         self.reload(&record.request_id)
+    }
+
+    /// A `reset_redeemed` activity event for an attempt that ended in
+    /// `status`. The provider's own wording is never copied into it.
+    fn record_event(
+        &self,
+        account: &AccountConfig,
+        grant: &BankedGrant,
+        request_id: &str,
+        status: RedemptionStatus,
+        trigger: &str,
+        reconciled: bool,
+    ) {
+        let outcome = match status {
+            RedemptionStatus::Redeemed => ResetOutcome::Confirmed,
+            RedemptionStatus::Rejected => ResetOutcome::Rejected,
+            RedemptionStatus::Ambiguous => ResetOutcome::Ambiguous,
+            RedemptionStatus::Pending | RedemptionStatus::InFlight => return,
+        };
+        let label = if account.label.trim().is_empty() {
+            account.id.as_str()
+        } else {
+            account.label.trim()
+        };
+        let automatic = trigger == "auto";
+        pill_router_core::events::record(
+            &self.db,
+            NewActivityEvent::new(
+                ActivityEventKind::ResetRedeemed,
+                outcome.severity(),
+                summary_reset_redeemed(label, outcome, automatic),
+            )
+            .provider(grant.provider.as_str())
+            .account(&account.id)
+            .detail(serde_json::json!({
+                "grant_id": grant.id,
+                "request_id": request_id,
+                "outcome": outcome.as_str(),
+                "trigger": trigger,
+                "automatic": automatic,
+                "reconciled": reconciled,
+            })),
+        );
     }
 
     /// Whether an open attempt `open` already took effect upstream.
