@@ -63,8 +63,8 @@ use crate::calibration::{
 use crate::demand::{DemandProfile, quota_observed_rates_with_history};
 use crate::simulator::{
     DRY_FRAC, RedemptionEvent, Schedule, SimResult, WindowSel, World, attach_grants,
-    build_accounts_with_locks, clear_targets, giveback_five_usd, giveback_weekly_usd, recoverable,
-    recoverable_for_targets,
+    build_accounts_with_locks_and_priorities, clear_targets, giveback_five_usd,
+    giveback_weekly_usd, recoverable, recoverable_for_targets,
 };
 use crate::types::*;
 
@@ -818,12 +818,13 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
     ));
     let hours = input.effective_horizon_hours();
     demand.horizon_hours = hours as i64;
-    let accounts = build_accounts_with_locks(
+    let accounts = build_accounts_with_locks_and_priorities(
         &input.accounts,
         &input.quotas,
         &calibration,
         now,
         &input.active_locks,
+        &input.routing_priorities,
     );
     let grants = attach_grants(&accounts, &input.grants);
     let world = World {
@@ -926,16 +927,7 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
     let routing_hints = routing_hints(input, &world, &baseline, &best, &modes);
     let runway = runway(&world, &baseline, &best_sim);
     let forecast = forecast(&world, &baseline, &best_sim);
-    let mut calibration_out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for a in &input.accounts {
-        let key = tier_key(a.provider, &a.plan_tier);
-        if seen.insert(key.clone()) {
-            for kind in [WindowKind::FiveHour, WindowKind::SevenDay] {
-                calibration_out.push(calibration.capacity(&key, kind));
-            }
-        }
-    }
+    let calibration_out = tier_calibration(input, &calibration);
     let summary = summary(&runway, &recommendations, &value);
     let plan = ResetPlan {
         generated_at: now,
@@ -955,6 +947,36 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
         baseline,
         schedule: best,
     }
+}
+
+/// Calibration of every plan tier `input` has accounts on (5h, then 7d).
+pub(crate) fn tier_calibration(
+    input: &PlannerInput,
+    calibration: &Calibration,
+) -> Vec<crate::calibration::TierCalibration> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for a in &input.accounts {
+        let key = tier_key(a.provider, &a.plan_tier);
+        if seen.insert(key.clone()) {
+            for kind in [WindowKind::FiveHour, WindowKind::SevenDay] {
+                out.push(calibration.capacity(&key, kind));
+            }
+        }
+    }
+    out
+}
+
+/// Whether account `id` is enabled and signed in (as configured and last
+/// polled): what is left holding back an inactive simulated account that is
+/// set to rest.
+fn enabled_and_signed_in(input: &PlannerInput, id: &str) -> bool {
+    input.accounts.iter().any(|a| a.id == id && a.enabled)
+        && input
+            .quotas
+            .iter()
+            .find(|q| q.account_id == id)
+            .is_none_or(|q| !q.needs_signin && !q.validation_required)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1005,7 +1027,11 @@ fn recommendations(
             continue;
         }
         if !acct.active {
-            rec.reason = "The account is disabled or needs sign-in, so this grant waits.".into();
+            rec.reason = if acct.resting && enabled_and_signed_in(input, &acct.id) {
+                "This account is set to rest, so this grant waits.".into()
+            } else {
+                "The account is disabled or needs sign-in, so this grant waits.".into()
+            };
             out.push(rec);
             continue;
         }
@@ -1289,7 +1315,7 @@ fn routing_hints(
     hints
 }
 
-fn runway(world: &World, baseline: &SimResult, best: &SimResult) -> Vec<RunwaySummary> {
+pub(crate) fn runway(world: &World, baseline: &SimResult, best: &SimResult) -> Vec<RunwaySummary> {
     let horizon_days = world.hours as f64 / 24.0;
     let mut out = Vec::new();
     for (p, base) in &baseline.providers {

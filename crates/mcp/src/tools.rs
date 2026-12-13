@@ -133,14 +133,17 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "quotas_forecast",
-        description: "Hourly projection with and without smart resets: usable capacity, hourly outcome (covered, tight, paid_api, outage, idle), per-account swimlanes, upcoming unlocks, weekly quota at risk of expiring unused and paid-API spill.",
+        description: "Hourly projection with and without smart resets: usable capacity, hourly outcome (covered, tight, paid_api, outage, idle), per-account swimlanes, upcoming unlocks, weekly quota at risk of expiring unused and paid-API spill. What-if (read-only): demand_multiplier, offline_accounts and preview_grant_id add `what_if` with the change in plain English.",
         admin: false,
         schema: || {
             json!({"type": "object", "properties": {
                 "horizon_hours": {"type": "integer", "minimum": 1, "maximum": 720, "description": "Exact horizon in hours (e.g. 24, 48, 168, 336); wins over days."},
                 "days": {"type": "integer", "minimum": 1, "maximum": 30},
                 "provider": provider_enum(),
-                "group": {"type": "string", "description": "Model group: a scoped weekly allowance (e.g. opus) or an Antigravity family (e.g. gemini)."}
+                "group": {"type": "string", "description": "Model group: a scoped weekly allowance (e.g. opus) or an Antigravity family (e.g. gemini)."},
+                "demand_multiplier": {"type": "number", "minimum": 0.25, "maximum": 4.0, "description": "What-if: scale forecast demand (e.g. 1.5 for 50% more work)."},
+                "offline_accounts": {"type": "array", "items": {"type": "string"}, "description": "What-if: account ids to simulate as offline."},
+                "preview_grant_id": {"type": "string", "description": "What-if: a banked reset to simulate as used now."}
             }})
         },
     },
@@ -152,9 +155,9 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "reset_spend",
-        description: "Redeem a banked reset grant now (idempotent request_id; never double-spends).",
+        description: "Redeem a banked reset grant now (idempotent request_id; never double-spends). With dry_run, only preview what using it now would change; nothing is spent.",
         admin: true,
-        schema: || json!({"type": "object", "required": ["grant_id"], "properties": {"grant_id": {"type": "string"}}}),
+        schema: || json!({"type": "object", "required": ["grant_id"], "properties": {"grant_id": {"type": "string"}, "dry_run": {"type": "boolean", "default": false, "description": "Preview only: no spend, no lock, nothing stored."}}}),
     },
     ToolDef {
         name: "reset_policy_set",

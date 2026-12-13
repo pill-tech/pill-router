@@ -5,16 +5,18 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use pill_router_core::grants::GrantClears;
+use pill_router_core::grants::{EffectiveConsume, GrantClears};
 use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::routing::RoutingPriority;
 
 use crate::calibration::{
-    CalibrationSource, TierCalibration, WindowKind, nominal_tier_weight, tier_key,
+    Calibration, CalibrationSource, TierCalibration, WindowKind, nominal_tier_weight, tier_key,
 };
-use crate::capacity::{ModelGroupCapacity, compute_capacity};
-use crate::optimizer::plan_run;
+use crate::capacity::{ModelGroupCapacity, compute_capacity_with_priorities};
+use crate::demand::{MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER};
+use crate::optimizer::{Objective, build_world, plan_run, runway, tier_calibration};
 use crate::simulator::{SimAccount, SimResult, Window, WindowSel, World, recoverable};
 use crate::types::{PlannerInput, RunwaySummary, ValueBreakdown};
 
@@ -65,6 +67,88 @@ pub struct ForecastOptions {
     /// simulation uses [`PlannerInput::active_locks`] (hard locks) alone; the
     /// snapshot sees both, the later end winning for an account in both.
     pub active_locks: BTreeMap<String, DateTime<Utc>>,
+    /// What-if: forecast demand scaled by this factor (kept within
+    /// [`MIN_DEMAND_MULTIPLIER`]`..=`[`MAX_DEMAND_MULTIPLIER`]; `1.0` or
+    /// `None` is no change).
+    pub demand_multiplier: Option<f64>,
+    /// What-if: accounts simulated as offline. Live state is never touched.
+    pub offline_accounts: BTreeSet<String>,
+    /// What-if: a banked grant simulated as redeemed now (hour 0).
+    pub preview_grant_id: Option<String>,
+}
+
+impl ForecastOptions {
+    /// Whether any what-if is asked for. Without one the forecast is the
+    /// planner's own (searched) plan; with one it is a fast single pass.
+    pub fn what_if_active(&self) -> bool {
+        self.demand_multiplier
+            .is_some_and(|m| (m - 1.0).abs() > 1e-9)
+            || !self.offline_accounts.is_empty()
+            || self.preview_grant_id.is_some()
+    }
+
+    /// The demand multiplier applied: finite and within bounds, else `1.0`.
+    pub fn effective_demand_multiplier(&self) -> f64 {
+        match self.demand_multiplier {
+            Some(m) if m.is_finite() => m.clamp(MIN_DEMAND_MULTIPLIER, MAX_DEMAND_MULTIPLIER),
+            _ => 1.0,
+        }
+    }
+}
+
+/// How a what-if changes the forecast, for the providers shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WhatIfDelta {
+    /// Hours until subscriptions first fail to cover demand before the
+    /// change (`None`: never inside the horizon).
+    pub runway_before_hours: Option<f64>,
+    pub runway_after_hours: Option<f64>,
+    /// Hours short of capacity before minus after (positive: the change
+    /// buys hours).
+    pub hours_gained: f64,
+    /// Paid-API spill over the horizon (0 for subscription-only providers).
+    pub paid_api_before_usd: f64,
+    pub paid_api_after_usd: f64,
+    /// After minus before: negative is money saved.
+    pub paid_api_delta_usd: f64,
+    /// Plain English, e.g. `"+2d 4h runway · −$38 paid API"`.
+    pub summary: String,
+}
+
+/// The what-if a forecast was run with, and what it changes. Without a
+/// previewed grant the change is measured against the live forecast; with
+/// one, against the same what-if without the grant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForecastWhatIf {
+    pub demand_multiplier: f64,
+    pub offline_accounts: Vec<String>,
+    pub preview_grant_id: Option<String>,
+    pub delta: WhatIfDelta,
+}
+
+/// A dry run of redeeming one banked grant now: nothing is spent, stored or
+/// sent upstream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetPreview {
+    pub dry_run: bool,
+    pub grant_id: String,
+    pub account_id: String,
+    pub provider: SubscriptionProvider,
+    pub label: String,
+    /// The grant would be redeemed if spent now (hold aside).
+    pub redeemable_now: bool,
+    /// Held by the reset policy: a real spend is refused until it changes.
+    pub on_hold: bool,
+    pub runway_before_hours: Option<f64>,
+    pub runway_after_hours: Option<f64>,
+    pub hours_gained: f64,
+    pub paid_api_before_usd: f64,
+    pub paid_api_after_usd: f64,
+    pub paid_api_delta_usd: f64,
+    pub recovered_usd: f64,
+    pub weekly_giveback_usd: f64,
+    pub forfeited_refill_usd: f64,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +329,307 @@ pub struct DetailedForecast {
     pub paid_api: PaidApiForecast,
     pub model_groups: Vec<ModelGroupCapacity>,
     pub calibration: Vec<TierCalibration>,
+    /// Present only when a what-if was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what_if: Option<ForecastWhatIf>,
+}
+
+/// `"2d 4h"`, `"5h"`, `"3d"` for a whole number of hours (sign dropped).
+fn fmt_span(hours: f64) -> String {
+    let h = hours.abs().round() as i64;
+    match (h / 24, h % 24) {
+        (0, r) => format!("{r}h"),
+        (d, 0) => format!("{d}d"),
+        (d, r) => format!("{d}d {r}h"),
+    }
+}
+
+/// `"+2d 4h runway · −$38 paid API"`: the runway part always, the paid-API
+/// part only when the providers have a paid fallback.
+fn delta_summary(hours_gained: f64, paid_delta: f64, has_api: bool) -> String {
+    let h = hours_gained.round();
+    let mut parts = vec![if h >= 1.0 {
+        format!("+{} runway", fmt_span(h))
+    } else if h <= -1.0 {
+        format!("\u{2212}{} runway", fmt_span(h))
+    } else {
+        "Same runway".to_string()
+    }];
+    if has_api {
+        let d = paid_delta.round();
+        parts.push(if d <= -1.0 {
+            format!("\u{2212}${:.0} paid API", -d)
+        } else if d >= 1.0 {
+            format!("+${d:.0} paid API")
+        } else {
+            "same paid API".to_string()
+        });
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// Runway and paid-API figures of `before` and `after` over the providers
+/// `keep` lets through (paid API only where it is a real fallback).
+struct DeltaParts {
+    runway_before: Option<usize>,
+    runway_after: Option<usize>,
+    dry_before: usize,
+    dry_after: usize,
+    paid_before: f64,
+    paid_after: f64,
+    has_api: bool,
+}
+
+fn delta_parts(
+    world: &World,
+    before: &SimResult,
+    after: &SimResult,
+    keep: impl Fn(SubscriptionProvider) -> bool,
+) -> DeltaParts {
+    let mut d = DeltaParts {
+        runway_before: None,
+        runway_after: None,
+        dry_before: 0,
+        dry_after: 0,
+        paid_before: 0.0,
+        paid_after: 0.0,
+        has_api: false,
+    };
+    let first = |a: Option<usize>, b: Option<usize>| match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    };
+    for (sim, before_side) in [(before, true), (after, false)] {
+        for (p, s) in sim.providers.iter().filter(|(p, _)| keep(**p)) {
+            let api = world.has_api_fallback(*p);
+            d.has_api |= api;
+            let spill = if api { s.spill_total() } else { 0.0 };
+            if before_side {
+                d.runway_before = first(d.runway_before, s.first_dry());
+                d.dry_before += s.dry_hours();
+                d.paid_before += spill;
+            } else {
+                d.runway_after = first(d.runway_after, s.first_dry());
+                d.dry_after += s.dry_hours();
+                d.paid_after += spill;
+            }
+        }
+    }
+    d
+}
+
+impl DeltaParts {
+    fn hours_gained(&self) -> f64 {
+        self.dry_before as f64 - self.dry_after as f64
+    }
+
+    fn paid_delta(&self) -> f64 {
+        if self.has_api {
+            r2(self.paid_after) - r2(self.paid_before)
+        } else {
+            0.0
+        }
+    }
+
+    fn into_delta(self) -> WhatIfDelta {
+        let hours_gained = self.hours_gained();
+        let paid_delta = r2(self.paid_delta());
+        WhatIfDelta {
+            runway_before_hours: self.runway_before.map(|h| h as f64),
+            runway_after_hours: self.runway_after.map(|h| h as f64),
+            hours_gained,
+            paid_api_before_usd: if self.has_api {
+                r2(self.paid_before)
+            } else {
+                0.0
+            },
+            paid_api_after_usd: if self.has_api {
+                r2(self.paid_after)
+            } else {
+                0.0
+            },
+            paid_api_delta_usd: paid_delta,
+            summary: delta_summary(hours_gained, paid_delta, self.has_api),
+        }
+    }
+}
+
+/// The simulations a detailed forecast reads.
+struct Scenario {
+    world: World,
+    calibration: Calibration,
+    /// Without resets (traced).
+    baseline: SimResult,
+    /// With the chosen (or previewed) resets (traced).
+    best: SimResult,
+    runway: Vec<RunwaySummary>,
+    value: ValueBreakdown,
+    tier_calibration: Vec<TierCalibration>,
+    what_if: Option<ForecastWhatIf>,
+}
+
+/// The live plan, or with a what-if a single pass over a changed world: no
+/// search, so a what-if answers fast. Demand is scaled, offline accounts
+/// serve nothing, and a previewed grant is redeemed at hour 0.
+fn scenario(input: &PlannerInput, opts: &ForecastOptions) -> Scenario {
+    if !opts.what_if_active() {
+        let run = plan_run(input);
+        let best = run.world.simulate(&run.schedule, true);
+        return Scenario {
+            world: run.world,
+            calibration: run.calibration,
+            baseline: run.baseline,
+            best,
+            runway: run.plan.runway,
+            value: run.plan.value,
+            tier_calibration: run.plan.calibration,
+            what_if: None,
+        };
+    }
+    let keep = |p: SubscriptionProvider| opts.provider.is_none_or(|x| x == p);
+    let (world_base, calibration) = build_world(input);
+    let multiplier = opts.effective_demand_multiplier();
+    let mut world = world_base.clone();
+    world.demand.scale(multiplier);
+    for a in &mut world.accounts {
+        if opts.offline_accounts.contains(&a.id) {
+            a.active = false;
+        }
+    }
+    let empty = world.empty_schedule();
+    let baseline = world.simulate(&empty, true);
+    let (best, value, delta) = match &opts.preview_grant_id {
+        Some(gid) => {
+            let mut schedule = empty.clone();
+            if let Some(gi) = world
+                .grants
+                .iter()
+                .position(|g| g.grant.id == *gid && g.slot == 0)
+            {
+                schedule[gi] = Some(0);
+            }
+            let best = world.simulate(&schedule, true);
+            let value = Objective::new(&world, &baseline, &input.config).score(&best);
+            let delta = delta_parts(&world, &baseline, &best, keep).into_delta();
+            (best, value, delta)
+        }
+        None => {
+            let live = world_base.simulate(&world_base.empty_schedule(), false);
+            let delta = delta_parts(&world, &live, &baseline, keep).into_delta();
+            (baseline.clone(), ValueBreakdown::default(), delta)
+        }
+    };
+    let runway = runway(&world, &baseline, &best);
+    Scenario {
+        tier_calibration: tier_calibration(input, &calibration),
+        world,
+        calibration,
+        baseline,
+        best,
+        runway,
+        value,
+        what_if: Some(ForecastWhatIf {
+            demand_multiplier: multiplier,
+            offline_accounts: opts.offline_accounts.iter().cloned().collect(),
+            preview_grant_id: opts.preview_grant_id.clone(),
+            delta,
+        }),
+    }
+}
+
+/// Dry run of redeeming `grant_id` now: one pass without it and one with it
+/// at hour 0 (no search), scoped to the grant's provider. `None` when the
+/// input holds no such grant. Nothing is spent or stored.
+pub fn preview_reset_grant(input: &PlannerInput, grant_id: &str) -> Option<ResetPreview> {
+    let grant = input.grants.iter().find(|g| g.id == grant_id)?;
+    let (world, _) = build_world(input);
+    let provider = grant.provider;
+    let on_hold = input.policy.effective(provider, &grant.id) == EffectiveConsume::Hold;
+    let empty = world.empty_schedule();
+    let baseline = world.simulate(&empty, false);
+    let gi = world
+        .grants
+        .iter()
+        .position(|g| g.grant.id == grant.id && g.slot == 0);
+    let (after, event) = match gi {
+        Some(gi) => {
+            let mut at_now = empty.clone();
+            at_now[gi] = Some(0);
+            let after = world.simulate(&at_now, false);
+            let event = after.events.iter().find(|e| e.grant_index == gi).cloned();
+            (after, event)
+        }
+        None => (baseline.clone(), None),
+    };
+    let applied = event.as_ref().is_some_and(|e| e.applied);
+    let parts = delta_parts(&world, &baseline, &after, |p| p == provider);
+    let hours_gained = parts.hours_gained();
+    let paid_delta = r2(parts.paid_delta());
+    let summary = if applied {
+        let mut s = format!(
+            "Using it now: {}",
+            delta_summary(hours_gained, paid_delta, parts.has_api)
+        );
+        if on_hold {
+            s.push_str(". It is on hold, so it will not be used until its policy changes");
+        }
+        s
+    } else {
+        let account = gi.map(|gi| &world.accounts[world.grants[gi].account_index]);
+        let note = event.as_ref().map(|e| e.note.as_str()).unwrap_or("");
+        match account {
+            None => "This reset's account is not set up, so it cannot be used.".to_string(),
+            Some(a) if !a.active && a.resting => {
+                "This account is set to rest, so this reset cannot be used now.".to_string()
+            }
+            Some(a) if !a.active => {
+                "This account is turned off or needs sign-in, so this reset cannot be used now."
+                    .to_string()
+            }
+            Some(_) if note == "account not at limit yet" => {
+                "This reset only works once the account reaches its limit, and it has not yet."
+                    .to_string()
+            }
+            Some(_) => {
+                "This reset cannot be used right now (paused, expired, cooling down or used up)."
+                    .to_string()
+            }
+        }
+    };
+    let ev = |f: fn(&crate::simulator::RedemptionEvent) -> f64| {
+        event
+            .as_ref()
+            .filter(|e| e.applied)
+            .map(|e| r2(f(e)))
+            .unwrap_or(0.0)
+    };
+    Some(ResetPreview {
+        dry_run: true,
+        grant_id: grant.id.clone(),
+        account_id: grant.account_id.clone(),
+        provider,
+        label: grant.label.clone(),
+        redeemable_now: applied,
+        on_hold,
+        runway_before_hours: parts.runway_before.map(|h| h as f64),
+        runway_after_hours: parts.runway_after.map(|h| h as f64),
+        hours_gained,
+        paid_api_before_usd: if parts.has_api {
+            r2(parts.paid_before)
+        } else {
+            0.0
+        },
+        paid_api_after_usd: if parts.has_api {
+            r2(parts.paid_after)
+        } else {
+            0.0
+        },
+        paid_api_delta_usd: paid_delta,
+        recovered_usd: ev(|e| e.recovered_usd),
+        weekly_giveback_usd: ev(|e| e.weekly_giveback_usd),
+        forfeited_refill_usd: ev(|e| e.forfeited_usd),
+        summary,
+    })
 }
 
 /// Per-account facts the trace reader needs.
@@ -406,10 +791,10 @@ pub fn build_detailed_forecast(
     // The hourly simulation holds accounts back only for the input's hard
     // locks: `opts.active_locks` also carries seconds-long transient locks,
     // which must never read as a whole hour's outage.
-    let run = plan_run(input);
-    let world: &World = &run.world;
-    let best: SimResult = world.simulate(&run.schedule, true);
-    let baseline = &run.baseline;
+    let sc = scenario(input, opts);
+    let world: &World = &sc.world;
+    let best: &SimResult = &sc.best;
+    let baseline = &sc.baseline;
     let group = opts.group.as_deref().map(str::to_ascii_lowercase);
     let group = group.as_deref();
     let keep = |p: SubscriptionProvider| opts.provider.is_none_or(|x| x == p);
@@ -436,7 +821,7 @@ pub fn build_detailed_forecast(
                 label,
                 enabled,
                 weight: nominal_tier_weight(tier),
-                calibrated: run
+                calibrated: sc
                     .calibration
                     .capacity(&tier_key(provider, tier), WindowKind::SevenDay)
                     .source
@@ -888,12 +1273,18 @@ pub fn build_detailed_forecast(
         let e = snapshot_locks.entry(id.clone()).or_insert(*until);
         *e = (*e).max(*until);
     }
-    let capacity = compute_capacity(
+    // Resting accounts (and, in a what-if, offline ones) serve nothing now.
+    let mut priorities = input.routing_priorities.clone();
+    for id in &opts.offline_accounts {
+        priorities.insert(id.clone(), RoutingPriority::Rest);
+    }
+    let capacity = compute_capacity_with_priorities(
         input,
-        &run.calibration,
-        &run.plan.runway,
+        &sc.calibration,
+        &sc.runway,
         &snapshot_locks,
         &BTreeMap::new(),
+        &priorities,
     );
     let model_groups = capacity
         .providers
@@ -902,9 +1293,8 @@ pub fn build_detailed_forecast(
         .flat_map(|p| p.model_groups)
         .filter(|g| group.is_none_or(|x| g.group == x))
         .collect();
-    let calibration = run
-        .plan
-        .calibration
+    let calibration = sc
+        .tier_calibration
         .iter()
         .filter(|c| {
             opts.provider
@@ -912,8 +1302,7 @@ pub fn build_detailed_forecast(
         })
         .cloned()
         .collect();
-    let runway = run
-        .plan
+    let runway = sc
         .runway
         .iter()
         .filter(|r| keep(r.provider))
@@ -926,7 +1315,7 @@ pub fn build_detailed_forecast(
         provider: opts.provider,
         group: group.map(str::to_string),
         runway,
-        value: run.plan.value,
+        value: sc.value,
         series,
         swimlanes,
         unlocks,
@@ -934,5 +1323,46 @@ pub fn build_detailed_forecast(
         paid_api,
         model_groups,
         calibration,
+        what_if: sc.what_if,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_if_summaries_read_as_plain_english() {
+        assert_eq!(fmt_span(52.0), "2d 4h");
+        assert_eq!(fmt_span(-5.0), "5h");
+        assert_eq!(fmt_span(72.0), "3d");
+        assert_eq!(
+            delta_summary(52.0, -38.2, true),
+            "+2d 4h runway \u{b7} \u{2212}$38 paid API"
+        );
+        assert_eq!(
+            delta_summary(-5.0, 12.0, true),
+            "\u{2212}5h runway \u{b7} +$12 paid API"
+        );
+        assert_eq!(
+            delta_summary(0.2, 0.3, true),
+            "Same runway \u{b7} same paid API"
+        );
+        assert_eq!(delta_summary(3.0, -50.0, false), "+3h runway");
+    }
+
+    #[test]
+    fn what_if_is_active_only_when_something_changes() {
+        let mut o = ForecastOptions::default();
+        assert!(!o.what_if_active());
+        o.demand_multiplier = Some(1.0);
+        assert!(!o.what_if_active());
+        o.demand_multiplier = Some(1.5);
+        assert!(o.what_if_active());
+        let o = ForecastOptions {
+            preview_grant_id: Some("g".into()),
+            ..ForecastOptions::default()
+        };
+        assert!(o.what_if_active());
     }
 }

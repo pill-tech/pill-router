@@ -40,7 +40,9 @@ pub const HARD_LOCK_DEDUP_SLACK_SECS: i64 = 300;
 /// Whether a hard lock ending at `new_until` repeats one already reported
 /// as ending at `prior_until` (within [`HARD_LOCK_DEDUP_SLACK_SECS`]).
 pub fn is_duplicate_hard_lock(prior_until: DateTime<Utc>, new_until: DateTime<Utc>) -> bool {
-    new_until <= prior_until + Duration::seconds(HARD_LOCK_DEDUP_SLACK_SECS)
+    prior_until
+        .checked_add_signed(Duration::seconds(HARD_LOCK_DEDUP_SLACK_SECS))
+        .is_none_or(|limit| new_until <= limit)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -312,13 +314,15 @@ pub fn set_account_status_noting_signin(
 /// previous spill are not, until the spell has run for
 /// [`PAID_API_SPILL_MAX_SPELL_SECS`] since it was last reported (then it is
 /// reported again, so hours of continuous spill never read as one line).
+/// [`SpillThrottle::observe_spell`] keys the same spells on any parts (the
+/// proxy's account switches use `(model, from, to)`).
 #[derive(Debug, Default)]
 pub struct SpillThrottle {
-    last: Mutex<HashMap<SpillKey, SpellTimes>>,
+    last: Mutex<HashMap<SpellKey, SpellTimes>>,
 }
 
-/// `(provider_id, model)`.
-type SpillKey = (String, String);
+/// The parts a spell is keyed on, such as `(provider_id, model)`.
+type SpellKey = Vec<String>;
 /// `(last reported, last spill)` of a spell.
 type SpellTimes = (DateTime<Utc>, DateTime<Utc>);
 
@@ -330,8 +334,14 @@ impl SpillThrottle {
     /// Note a spill at `now`; whether it starts a new spell (and should be
     /// reported).
     pub fn observe(&self, provider_id: &str, model: &str, now: DateTime<Utc>) -> bool {
+        self.observe_spell(&[provider_id, model], now)
+    }
+
+    /// Note an occurrence keyed on `parts` at `now`; whether it starts a new
+    /// spell (and should be reported).
+    pub fn observe_spell(&self, parts: &[&str], now: DateTime<Utc>) -> bool {
         let mut g = self.last.lock();
-        let key = (provider_id.to_string(), model.to_string());
+        let key: SpellKey = parts.iter().map(|p| p.to_string()).collect();
         let prior = g.get(&key).copied();
         let report = prior.is_none_or(|(reported, last)| {
             now - last >= Duration::seconds(PAID_API_SPILL_SPELL_SECS)
@@ -407,6 +417,16 @@ pub fn summary_quota_lock(
 pub fn summary_repeated_failures(label: &str, model: &str) -> String {
     format!(
         "{} kept failing for {}; paused for a few minutes",
+        trimmed(label),
+        trimmed(model)
+    )
+}
+
+/// An account paused for a few minutes after the provider refused its
+/// sign-in for `model`.
+pub fn summary_signin_pause(label: &str, model: &str) -> String {
+    format!(
+        "{} was refused sign-in for {}; paused for a few minutes",
         trimmed(label),
         trimmed(model)
     )
@@ -529,6 +549,18 @@ mod tests {
     }
 
     #[test]
+    fn hard_lock_dedup_does_not_overflow_at_the_end_of_time() {
+        let max = DateTime::<Utc>::MAX_UTC;
+        // The slack cannot be added past the end of time: any lock is the
+        // same one, and nothing panics.
+        assert!(is_duplicate_hard_lock(max, max));
+        assert!(is_duplicate_hard_lock(max, t(0)));
+        let near = max - Duration::seconds(HARD_LOCK_DEDUP_SLACK_SECS / 2);
+        assert!(is_duplicate_hard_lock(near, max));
+        assert!(!is_duplicate_hard_lock(t(0), max));
+    }
+
+    #[test]
     fn kinds_and_severities_round_trip() {
         for k in ActivityEventKind::ALL {
             let json = serde_json::to_string(&k).unwrap();
@@ -625,6 +657,7 @@ mod tests {
             summary_quota_lock("Work", "claude-opus-5-5", Some(t(3600)), t(0)),
             summary_quota_lock("Work", "claude-opus-5-5", None, t(0)),
             summary_repeated_failures("Work", "gpt-5"),
+            summary_signin_pause("Work", "gpt-5"),
             summary_reset_redeemed("Work", ResetOutcome::Confirmed, true),
             summary_reset_redeemed("Work", ResetOutcome::Rejected, false),
             summary_reset_redeemed("Work", ResetOutcome::Ambiguous, false),

@@ -159,12 +159,18 @@ async fn quotas(State(s): State<AdminState>) -> Response {
     }))
 }
 
+/// The what-if fields stay text: the control plane validates them (a bad
+/// value is a JSON 400, exactly as over MCP).
 #[derive(Deserialize)]
 struct ForecastQ {
     days: Option<u32>,
     horizon_hours: Option<usize>,
     provider: Option<String>,
     group: Option<String>,
+    demand_multiplier: Option<String>,
+    /// Comma-separated account ids.
+    offline_accounts: Option<String>,
+    preview_grant_id: Option<String>,
 }
 
 async fn forecast(State(s): State<AdminState>, Query(q): Query<ForecastQ>) -> Response {
@@ -175,6 +181,9 @@ async fn forecast(State(s): State<AdminState>, Query(q): Query<ForecastQ>) -> Re
                 "horizon_hours": q.horizon_hours,
                 "provider": q.provider,
                 "group": q.group,
+                "demand_multiplier": q.demand_multiplier,
+                "offline_accounts": q.offline_accounts,
+                "preview_grant_id": q.preview_grant_id,
             }))
             .await,
     )
@@ -184,8 +193,24 @@ async fn resets(State(s): State<AdminState>) -> Response {
     respond(s.control.resets_plan().await)
 }
 
-async fn reset_spend(State(s): State<AdminState>, Path(id): Path<String>) -> Response {
-    respond(s.control.reset_spend(json!({"grant_id": id})).await)
+#[derive(Deserialize)]
+struct SpendQ {
+    /// `1`/`true` previews the spend without making it (validated by the
+    /// control plane).
+    dry_run: Option<String>,
+}
+
+/// `POST /api/resets/{id}/spend[?dry_run=1]`
+async fn reset_spend(
+    State(s): State<AdminState>,
+    Path(id): Path<String>,
+    Query(q): Query<SpendQ>,
+) -> Response {
+    respond(
+        s.control
+            .reset_spend(json!({"grant_id": id, "dry_run": q.dry_run}))
+            .await,
+    )
 }
 
 async fn reset_policy(State(s): State<AdminState>, Json(body): Json<Value>) -> Response {

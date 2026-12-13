@@ -20,6 +20,7 @@ use pill_router_core::quota::{
     ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON, AccountQuota, BucketKind, QuotaBucket,
     scoped_weekly_matches_scope,
 };
+use pill_router_core::routing::RoutingPriority;
 
 use crate::calibration::{Calibration, WindowKind};
 use crate::demand::{DemandProfile, StreamKey};
@@ -150,6 +151,10 @@ pub struct SimAccount {
     /// lifts it.
     #[serde(default)]
     pub lock_until: Option<DateTime<Utc>>,
+    /// Set to rest by its operator: inactive (serves nothing, never
+    /// redeems), told apart from disabled or needing sign-in for reasons.
+    #[serde(default)]
+    pub resting: bool,
 }
 
 impl SimAccount {
@@ -1120,13 +1125,37 @@ pub fn build_accounts_with_locks(
     now: DateTime<Utc>,
     active_locks: &BTreeMap<String, DateTime<Utc>>,
 ) -> Vec<SimAccount> {
+    build_accounts_with_locks_and_priorities(
+        accounts,
+        quotas,
+        calibration,
+        now,
+        active_locks,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`build_accounts_with_locks`] with the operator's routing priorities
+/// (account id -> priority; absent = normal): a resting account is
+/// inactive, so it serves no demand and no grant is redeemed on it.
+pub fn build_accounts_with_locks_and_priorities(
+    accounts: &[AccountConfig],
+    quotas: &[AccountQuota],
+    calibration: &Calibration,
+    now: DateTime<Utc>,
+    active_locks: &BTreeMap<String, DateTime<Utc>>,
+    priorities: &BTreeMap<String, RoutingPriority>,
+) -> Vec<SimAccount> {
     accounts
         .iter()
         .map(|a| {
             let q = quotas.iter().find(|q| q.account_id == a.id);
             let cap7 = calibration.account_capacity(a, WindowKind::SevenDay);
             let cap5 = calibration.account_capacity(a, WindowKind::FiveHour);
-            let active = a.enabled && q.is_none_or(|q| !q.needs_signin && !q.validation_required);
+            let resting = priorities.get(&a.id).is_some_and(|p| p.is_rest());
+            let active = a.enabled
+                && !resting
+                && q.is_none_or(|q| !q.needs_signin && !q.validation_required);
             let find = |kind: BucketKind, scope: Option<&str>| {
                 q.and_then(|q| {
                     q.buckets
@@ -1201,6 +1230,7 @@ pub fn build_accounts_with_locks(
                 cap_5h_usd: cap5,
                 lanes,
                 lock_until: active_locks.get(&a.id).copied().filter(|u| *u > now),
+                resting,
             }
         })
         .collect()
@@ -1284,6 +1314,7 @@ pub(crate) mod tests {
                 draws_base: false,
             }],
             lock_until: None,
+            resting: false,
         }
     }
 

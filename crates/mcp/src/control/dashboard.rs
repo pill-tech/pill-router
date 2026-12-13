@@ -16,7 +16,8 @@ use pill_router_core::routing::{LockKind, PlannedTierKind, TierTarget, account_k
 use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
 use pill_router_planner::{
     AccountCapacity, AccountState, ApiProviderSpend, Calibration, ForecastOptions, PlannerInput,
-    PoolCapacitySnapshot, RunwaySummary, build_detailed_forecast, compute_capacity, provider_name,
+    PoolCapacitySnapshot, RunwaySummary, build_detailed_forecast, compute_capacity_with_priorities,
+    provider_name,
 };
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
@@ -36,6 +37,7 @@ pub fn plain_skip_reason(code: &str) -> &'static str {
     let rest = upper.split_once(':').map(|(_, r)| r).unwrap_or("");
     match upper.split(':').next().unwrap_or("") {
         "DISABLED" => "Disabled",
+        "RESTING" => "Resting",
         "NEEDS_SIGNIN" | "VALIDATION_REQUIRED" => "Needs sign-in",
         "LOCKED" => "Temporarily locked",
         "BREAKER_OPEN" => "Circuit open",
@@ -241,12 +243,13 @@ impl ControlPlane {
         lead: &[String],
     ) -> Result<PoolCapacitySnapshot, ControlError> {
         let cfg = self.config.current();
-        let mut snap = compute_capacity(
+        let mut snap = compute_capacity_with_priorities(
             &self.capacity_input(input)?,
             calibration,
             runway,
             &self.active_account_locks(),
             &self.route_ranks(&cfg, lead),
+            &self.router.priorities().snapshot(),
         );
         // A quota folded in only for its sign-in flags was never polled.
         for a in &mut snap.accounts {
@@ -752,13 +755,16 @@ impl ControlPlane {
             .collect()
     }
 
-    /// Detailed forecast for `quotas_forecast`.
+    /// Detailed forecast for `quotas_forecast`. `what_if` carries the
+    /// already validated what-if fields (demand multiplier, offline
+    /// accounts, previewed grant); the rest of `ForecastOptions` is set here.
     pub(crate) fn detailed_forecast(
         &self,
         horizon_hours: Option<usize>,
         days: Option<u32>,
         provider: Option<SubscriptionProvider>,
         group: Option<String>,
+        what_if: ForecastOptions,
     ) -> Result<Value, ControlError> {
         let mut input = self.calibrated_input(days)?;
         input.horizon_hours = Some(match horizon_hours {
@@ -769,6 +775,7 @@ impl ControlPlane {
             provider,
             group: group.filter(|g| !g.trim().is_empty()),
             active_locks: self.active_account_locks(),
+            ..what_if
         };
         let spend = self.api_provider_spend(&input.usage, input.now);
         let f = build_detailed_forecast(&input, &spend, &opts);
@@ -794,6 +801,7 @@ mod tests {
             ("LOCKED:Hard:usage limit", "Temporarily locked"),
             ("LOCKED:Transient:overloaded", "Temporarily locked"),
             ("DISABLED", "Disabled"),
+            ("RESTING", "Resting"),
             ("BREAKER_OPEN", "Circuit open"),
             ("DAILY_SPEND_CAP", "Spend cap reached"),
             ("MONTHLY_SPEND_CAP", "Spend cap reached"),

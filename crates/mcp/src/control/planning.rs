@@ -2,13 +2,17 @@
 
 use chrono::Duration;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Weak;
 
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::RouterConfig;
 use pill_router_core::routing::{PlannedTierKind, TierTarget, account_key};
 use pill_router_core::usage::UsageTotals;
-use pill_router_planner::{PlannerInput, ResetPlan, plan, plan_run, runway_parts};
+use pill_router_planner::{
+    ForecastOptions, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, PlannerInput, ResetPlan, plan,
+    plan_run, preview_reset_grant, runway_parts,
+};
 use pill_router_proxy::pool::CreditWarningKind;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
@@ -37,6 +41,69 @@ fn provider_has_api_fallback(
                 })
             })
     })
+}
+
+/// `demand_multiplier`: a number (MCP) or its text (HTTP query), finite and
+/// within `0.25..=4`. Absent, `null` or empty text is no multiplier.
+fn demand_multiplier_arg(args: &Value) -> Result<Option<f64>, ControlError> {
+    let invalid = || {
+        ControlError::Invalid(format!(
+            "argument `demand_multiplier` must be a number from {MIN_DEMAND_MULTIPLIER} to {MAX_DEMAND_MULTIPLIER}"
+        ))
+    };
+    let m = match args.get("demand_multiplier") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n.as_f64().ok_or_else(invalid)?,
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(None),
+        Some(Value::String(s)) => s.trim().parse::<f64>().map_err(|_| invalid())?,
+        Some(_) => return Err(invalid()),
+    };
+    if !m.is_finite() || !(MIN_DEMAND_MULTIPLIER..=MAX_DEMAND_MULTIPLIER).contains(&m) {
+        return Err(invalid());
+    }
+    Ok(Some(m))
+}
+
+/// `offline_accounts`: a list of account ids (MCP) or comma-separated text
+/// (HTTP query). Ids are trimmed, empty ones skipped and repeats dropped.
+fn offline_accounts_arg(args: &Value) -> Result<BTreeSet<String>, ControlError> {
+    let invalid = || {
+        ControlError::Invalid(
+            "argument `offline_accounts` must be a list of account ids or comma-separated text"
+                .into(),
+        )
+    };
+    let raw: Vec<String> = match args.get("offline_accounts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => s.split(',').map(str::to_string).collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(invalid))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(invalid()),
+    };
+    Ok(raw
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// `dry_run`: a boolean (MCP) or `1`/`true`/`0`/`false` (HTTP query).
+/// Absent or `null` is `false`.
+fn dry_run_arg(args: &Value) -> Result<bool, ControlError> {
+    let invalid = || ControlError::Invalid("argument `dry_run` must be true or false".into());
+    match args.get("dry_run") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            _ => Err(invalid()),
+        },
+        Some(_) => Err(invalid()),
+    }
 }
 
 impl ControlPlane {
@@ -76,6 +143,8 @@ impl ControlPlane {
         // Transient overload locks last seconds and stay out of the hourly
         // simulation.
         input.active_locks = self.hard_account_locks();
+        // Resting accounts serve nothing and get no grant schedule.
+        input.routing_priorities = self.router.priorities().snapshot();
         Ok(input)
     }
 
@@ -256,12 +325,43 @@ impl ControlPlane {
     /// (`1..=720`) wins over the legacy `days` (`1..=30`, default 7);
     /// `provider` and `group` narrow the result. The legacy per-point fields
     /// (`t`, `without_resets`, `with_resets`, `api_spill_usd_*`) are kept.
+    ///
+    /// What-if (read-only; nothing live changes): `demand_multiplier`
+    /// (`0.25..=4`), `offline_accounts` (simulated offline) and
+    /// `preview_grant_id` (simulated as redeemed now). Any of them runs a
+    /// fast single pass and adds `what_if` with the change in plain English.
     pub async fn quotas_forecast(&self, args: Value) -> Result<Value, ControlError> {
         let days: Option<u32> = opt_arg(&args, "days")?;
         let horizon_hours: Option<usize> = opt_arg(&args, "horizon_hours")?;
         let provider: Option<SubscriptionProvider> = opt_arg(&args, "provider")?;
         let group: Option<String> = opt_arg(&args, "group")?;
-        self.detailed_forecast(horizon_hours, Some(days.unwrap_or(7)), provider, group)
+        let demand_multiplier = demand_multiplier_arg(&args)?;
+        let offline_accounts = offline_accounts_arg(&args)?;
+        let preview_grant_id: Option<String> = opt_arg::<String>(&args, "preview_grant_id")?
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
+        let cfg = self.config.current();
+        if let Some(id) = offline_accounts.iter().find(|id| cfg.account(id).is_none()) {
+            return Err(ControlError::NotFound(format!("account `{id}`")));
+        }
+        if let Some(gid) = &preview_grant_id {
+            if self.db.get_grant(gid)?.is_none() {
+                return Err(ControlError::NotFound(format!("grant `{gid}`")));
+            }
+        }
+        let what_if = ForecastOptions {
+            demand_multiplier,
+            offline_accounts,
+            preview_grant_id,
+            ..ForecastOptions::default()
+        };
+        self.detailed_forecast(
+            horizon_hours,
+            Some(days.unwrap_or(7)),
+            provider,
+            group,
+            what_if,
+        )
     }
 
     pub async fn resets_plan(&self) -> Result<Value, ControlError> {
@@ -275,8 +375,12 @@ impl ControlPlane {
         }))
     }
 
+    /// Redeem a banked grant now. With `dry_run` it only previews what
+    /// redeeming now would do (see [`Self::reset_preview`]): nothing is
+    /// stored, locked or sent upstream.
     pub async fn reset_spend(&self, args: Value) -> Result<Value, ControlError> {
         let grant_id: String = arg(&args, "grant_id")?;
+        let dry_run = dry_run_arg(&args)?;
         let grant = self
             .db
             .get_grant(&grant_id)?
@@ -285,6 +389,9 @@ impl ControlPlane {
         let account = cfg
             .account(&grant.account_id)
             .ok_or_else(|| ControlError::NotFound(format!("account `{}`", grant.account_id)))?;
+        if dry_run {
+            return self.reset_preview(&grant_id);
+        }
         if cfg.reset_policy.effective(grant.provider, &grant.id)
             == pill_router_core::grants::EffectiveConsume::Hold
         {
@@ -305,6 +412,17 @@ impl ControlPlane {
             None => self.executor.redeem(account, &grant, "manual").await?,
         };
         Ok(json!({ "redemption": rec }))
+    }
+
+    /// Dry run of redeeming `grant_id` now: the forecast without and with it
+    /// (one pass each, no search) for its provider. Read-only: no redeemer
+    /// call, no grant lock and no stored row. On hold or not redeemable now
+    /// still answers, with those flags and a plain-English summary.
+    fn reset_preview(&self, grant_id: &str) -> Result<Value, ControlError> {
+        let input = self.calibrated_input(None)?;
+        let preview = preview_reset_grant(&input, grant_id)
+            .ok_or_else(|| ControlError::NotFound(format!("grant `{grant_id}`")))?;
+        Ok(serde_json::to_value(preview)?)
     }
 }
 

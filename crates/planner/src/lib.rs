@@ -25,14 +25,15 @@ pub use capacity::{
     compute_capacity_with_priorities,
 };
 pub use demand::{
-    DemandProfile, StreamKey, observed_burn_usd_per_hour, quota_observed_rates,
-    quota_observed_rates_with_history,
+    DemandProfile, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, StreamKey,
+    observed_burn_usd_per_hour, quota_observed_rates, quota_observed_rates_with_history,
 };
 pub use executor::RedemptionExecutor;
 pub use forecast::{
     AccountSwimlane, ApiProviderSpend, DetailedForecast, ForecastEventKind, ForecastOptions,
-    ForecastUnlock, HourOutcome, HourPoint, LaneState, PaidApiForecast, SwimlaneEvent,
-    SwimlaneSegment, WasteRisk, build_detailed_forecast, hour_outcome,
+    ForecastUnlock, ForecastWhatIf, HourOutcome, HourPoint, LaneState, PaidApiForecast,
+    ResetPreview, SwimlaneEvent, SwimlaneSegment, WasteRisk, WhatIfDelta, build_detailed_forecast,
+    hour_outcome, preview_reset_grant,
 };
 pub use optimizer::{
     PlanRun, auto_due, build_world, evaluate_schedule, plan, plan_run, provider_name, runway_parts,
