@@ -2234,7 +2234,7 @@ pre.snippet {
     border-radius: var(--r-pill);
     background: var(--sig);
     color: var(--onsig);
-    font: 600 11px/18px var(--sans);
+    font: 600 12px/18px var(--sans);
     text-align: center;
     outline: 2px solid var(--g);
   }

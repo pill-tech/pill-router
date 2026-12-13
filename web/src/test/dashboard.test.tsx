@@ -137,6 +137,25 @@ describe("AC-2: Direction C and clean copy", () => {
     expect(css).toMatch(/\.cap-week \{\s*height: 8px;/)
   })
 
+  test("no type is set below the 12px floor", () => {
+    const css = new TextDecoder().decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname)))
+    // Every `font-size:` and `font:` value, comments stripped so prose can't hide or fake a rule.
+    const decls = [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/(?:^|[;{\s])(font-size|font)\s*:\s*([^;}]+)/g)]
+    expect(decls.length).toBeGreaterThan(50)
+    const tooSmall: string[] = []
+    for (const [, prop = "", value = ""] of decls) {
+      // In the `font` shorthand the size is the first length before any `/line-height`.
+      const size = prop === "font-size" ? value : (value.split("/")[0] ?? "")
+      for (const [, n = "", unit = ""] of size.matchAll(/(\d*\.?\d+)(px|rem|em)\b/g)) {
+        const px = unit === "px" ? Number(n) : Number(n) * 16
+        if (px < 12) tooSmall.push(`${prop}: ${value.trim()}`)
+      }
+    }
+    expect(tooSmall).toEqual([])
+    // The phone tab-bar badge matches the desktop nav badge.
+    expect(css).toMatch(/\.tab \.count \{[^}]*font: 600 12px\/18px var\(--sans\);/)
+  })
+
   test("no protocol jargon on the redesigned screens", async () => {
     const ready: Array<[typeof Overview, () => Promise<unknown>]> = [
       [Overview, () => screen.findByRole("region", { name: "Codex" })],
