@@ -45,6 +45,7 @@ use std::collections::BTreeSet;
 use pill_router_core::config::PlannerConfig;
 use pill_router_core::grants::{EffectiveConsume, GrantScope, ResetPolicyConfig};
 use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::quota::scoped_weekly_codename_family;
 use pill_router_core::routing::{RoutingHint, RoutingHintKind};
 
 use crate::calibration::{
@@ -877,7 +878,7 @@ fn recommendations(
                     .take_while(|i| world.grants[*i].grant.id == g.id)
                     .filter_map(|i| best[i].map(|h| world.t(h)))
                     .collect();
-                let (v_without, _) = obj.evaluate(&without);
+                let (v_without, sim_without) = obj.evaluate(&without);
                 let event = best_sim.events.iter().find(|e| e.grant_index == gi);
                 let recovered = event.map(|e| e.recovered_usd).unwrap_or(0.0);
                 let forfeited = event.map(|e| e.forfeited_usd).unwrap_or(0.0);
@@ -885,7 +886,14 @@ fn recommendations(
                 let hours = best_value.recovered_working_hours - v_without.recovered_working_hours;
                 let saved =
                     best_value.avoided_api_fallback_usd - v_without.avoided_api_fallback_usd;
-                let sim_gain = saved + obj.hours_value(hours);
+                // What the redemption avoids in the simulation: paid API with a
+                // fallback, unmet demand without one.
+                let avoided_shortfall = if world.api_fallback_available {
+                    saved
+                } else {
+                    sim_without.unmet_usd - best_sim.unmet_usd
+                };
+                let sim_gain = avoided_shortfall + obj.hours_value(hours);
                 let trigger = if sim_gain > MIN_GAIN_USD * 0.5 || !obj.expiring[gi] {
                     RecommendationTrigger::ShortfallRescue
                 } else {
@@ -968,13 +976,36 @@ fn recommendations(
     out
 }
 
-/// A scoped grant's model as people name it: `fable` reads `Fable`,
-/// `claude_fable_5.2` reads `Claude Fable 5.2`.
+/// Display names of known scopes. Mirrors `SCOPE_NAMES` in
+/// `web/src/lib/format.ts`: change both together.
+const SCOPE_NAMES: &[(&str, &str)] = &[
+    ("fable", "Fable"),
+    ("omelette", "Opus"),
+    ("claude_gpt", "Claude + GPT"),
+    ("gemini_argon", "Gemini Argon"),
+    ("gemini", "Gemini"),
+];
+
+/// A scoped grant's model as people name it, never by codename: `fable`
+/// reads `Fable`, `omelette` reads `Opus`, `claude_omelette` reads
+/// `Claude Opus` and `claude_fable_5.2` reads `Claude Fable 5.2`.
 fn scope_display_name(scope: &str) -> String {
+    let scope = scope.trim();
+    if let Some((_, name)) = SCOPE_NAMES
+        .iter()
+        .find(|(s, _)| s.eq_ignore_ascii_case(scope))
+    {
+        return (*name).to_string();
+    }
     scope
         .split(['_', '-', ' '])
         .filter(|w| !w.is_empty())
         .map(|w| {
+            // A codename word reads as the family it caps.
+            let w = match scoped_weekly_codename_family(w) {
+                Some(family) if w.chars().all(|c| c.is_ascii_alphabetic()) => family,
+                _ => w,
+            };
             let mut c = w.chars();
             match c.next() {
                 Some(f) => f.to_uppercase().chain(c).collect::<String>(),
@@ -1279,4 +1310,26 @@ pub fn effective_mode(
     grant_id: &str,
 ) -> EffectiveConsume {
     policy.effective(provider, grant_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_display_names_never_show_codenames() {
+        for (scope, want) in [
+            ("fable", "Fable"),
+            ("FABLE", "Fable"),
+            ("omelette", "Opus"),
+            ("Omelette", "Opus"),
+            ("claude_gpt", "Claude + GPT"),
+            ("gemini_argon", "Gemini Argon"),
+            ("gemini", "Gemini"),
+            ("claude_omelette", "Claude Opus"),
+            ("claude_fable_5.2", "Claude Fable 5.2"),
+        ] {
+            assert_eq!(scope_display_name(scope), want, "{scope:?}");
+        }
+    }
 }

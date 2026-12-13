@@ -575,6 +575,10 @@ pub fn apply_redemption(
                 out.weekly_giveback_usd += back;
             }
         }
+        // An upper bound: the whole cleared scoped share comes off the shared
+        // 5h window (capped at its use) when `clears` leaves that window out.
+        // The live Anthropic Fable grant clears `five_hour` itself, so this
+        // only shapes grants that do not.
         if give_back_five {
             if let Some(bf) = acct.lanes[b].five.as_mut() {
                 bf.used_usd -= cleared.min(bf.used_usd.max(0.0));
@@ -1945,6 +1949,46 @@ pub(crate) mod tests {
         assert!((e.usable_usd - 490.0).abs() < 1e-6, "{e:?}");
         assert!(e.usable_usd <= e.recovered_usd + 1e-9, "{e:?}");
         assert!((idle.unmet_usd - r.unmet_usd - 490.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn give_back_usable_is_credited_as_each_paired_window_closes() {
+        // The fable week refills at hour 30, the base week only at hour 100:
+        // the pair closes in two steps, and each step credits only what the
+        // larger side adds, never the sum.
+        let (mut acct, g) = exhausted_fable_account();
+        acct.lanes[1].week.as_mut().unwrap().resets_at = t0() + Duration::hours(30);
+        let p = SubscriptionProvider::ClaudeCode;
+        let fable = StreamKey {
+            provider: p,
+            scope: Some("fable".into()),
+        };
+        let usable_after = |hours: usize| {
+            let world = World {
+                start: t0(),
+                hours,
+                accounts: vec![acct.clone()],
+                grants: attach_grants(std::slice::from_ref(&acct), std::slice::from_ref(&g)),
+                demand: flat_demand(&[(fable.clone(), 5.0)], hours as i64),
+                api_fallback_available: false,
+                dry_spill_threshold_usd: 0.0,
+            };
+            let e = world.simulate(&vec![Some(0)], false).events[0].clone();
+            assert!(e.applied, "{e:?}");
+            assert_eq!(e.recovered_usd, 490.0);
+            assert!(e.usable_usd <= e.recovered_usd + 1e-9, "{e:?}");
+            e.usable_usd
+        };
+        // Horizon ends before the fable refill: 150 used on both lanes; the
+        // fable lane had 10 of headroom, the base week none.
+        assert!((usable_after(30) - 150.0).abs() < 1e-9);
+        // The fable week closes at hour 30 with 140 beyond its headroom; by
+        // hour 40 the base week (still open) has 200 used: credited 200.
+        assert!((usable_after(40) - 200.0).abs() < 1e-9);
+        // By hour 60 the base week has 300 used: 300 in all, not 140 + 300.
+        assert!((usable_after(60) - 300.0).abs() < 1e-9);
+        // The base week refills at hour 100 with all 490 used by hour 98.
+        assert!((usable_after(120) - 490.0).abs() < 1e-9);
     }
 
     #[test]

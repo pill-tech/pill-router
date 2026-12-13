@@ -137,7 +137,7 @@ describe("Resets", () => {
     expect(screen.queryByText("Week restart · OpenAI Pro #1")).toBeNull()
   })
 
-  test("a scoped reset that refunds the weekly limit says so", async () => {
+  test("a scoped reset that restores its weekly share says so", async () => {
     const user = userEvent.setup()
     const list = structuredClone((await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")).accounts)
     const owner = list.find((a) => a.grants.some((g) => g.id === "g-cc5-fable"))!
@@ -148,7 +148,7 @@ describe("Resets", () => {
     calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: list } })
     render(<Resets />)
     await user.click(await screen.findByRole("button", { name: /^Claude Code/ }))
-    expect(await screen.findByText("Fable + weekly refund")).toBeInTheDocument()
+    expect(await screen.findByText("Fable + weekly share")).toBeInTheDocument()
     expect(screen.getByText("Fable only")).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: "Spend now: Fable reset on Claude Max #5" }))
     const dlg = await screen.findByRole("alertdialog")

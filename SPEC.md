@@ -134,11 +134,15 @@ Runs every 5 minutes (and on demand after quota changes). Searches grant-redempt
 
 ```
 NetValue(schedule) =
-    avoided_api_fallback_usd
+    avoided_shortfall_usd               // paid API avoided, or API-equivalent unmet demand served without a fallback
   + recovered_working_hours * value_per_hour
   - forfeited_natural_refill_usd        // penalizes premature OpenAI restarts_week
   - unused_grant_opportunity_cost       // favors spending expiring grants before non-expiring ones
 ```
+
+The beam ranks partial schedules by a discounted `search_score` (36h half-life): shortfall avoided and hours recovered count by the hour they happen, refills forfeited by the hour they are given up, and a non-expiring grant's waste over the hours its usable capacity serves demand. A live outage is rescued now rather than held for a bigger recovery days later, and among grants spendable now the one recovering most goes first. Expiry-harvest costs stay undiscounted. Reported values (`ValueBreakdown`, recommendation net values) and the `MIN_GAIN_USD` pruning of redemptions that add nothing stay undiscounted.
+
+A scoped grant with `gives_back_weekly` (e.g. a Fable launch reset that keeps the reset date) clears its model's weekly lane and hands that use back to the base weekly window (and the shared 5h window): one model's request draws on both, so the refund is counted once. A drained base week it would refund counts as a shortfall to rescue even while the scoped lane itself is not full.
 
 **Three intelligent mechanisms:**
 1. **Shortfall Rescue (5h-blip immune):** Ignores transient 5h dips that resolve within the session window; schedules a reset only when weekly capacity runs genuinely dry (or spills onto paid API fallback above the configured threshold).

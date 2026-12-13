@@ -156,7 +156,7 @@ function PlanRow({
   const scope =
     g.scope.type === "all_models"
       ? "All models"
-      : `${scopeName(g.scope.value)}${givesBack ? " + weekly refund" : " only"}`
+      : `${scopeName(g.scope.value)}${givesBack ? " + weekly share" : " only"}`
   const source = policy ? policyScope(policy, a.provider, g.id) : null
   const sourceName = source === "provider" ? (providerShort[a.provider] ?? a.provider) : source === "global" ? "default" : null
   const pinned = policy ? (policy.per_grant[g.id] ?? "inherit") : null
