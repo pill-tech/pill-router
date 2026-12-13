@@ -219,6 +219,75 @@ async fn mcp_account_toggle_sets_priority_and_remove_clears_it() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn priority_writes_racing_a_removal_leave_no_priority_behind() {
+    for _ in 0..6 {
+        let h = harness().await;
+        let mut races = Vec::new();
+        for id in ["cc-1", "ag-1"] {
+            let (a, b) = (h.app.clone(), h.app.clone());
+            let set = tokio::spawn(async move {
+                send(&a, patch(id, json!({"routing_priority": "rest"}))).await
+            });
+            let remove = tokio::spawn(async move {
+                send(
+                    &b,
+                    json_req("DELETE", &format!("/api/accounts/{id}"), json!({}), &[]),
+                )
+                .await
+            });
+            races.push((set, remove));
+        }
+        for (set, remove) in races {
+            let (set, remove) = (set.await.unwrap(), remove.await.unwrap());
+            assert_eq!(remove.status, 200, "{}", remove.text);
+            assert!(matches!(set.status.as_u16(), 200 | 404), "{}", set.text);
+        }
+        // Whichever ran first, the removed accounts keep no priority.
+        for id in ["cc-1", "ag-1"] {
+            assert_eq!(
+                h.services.pool.priorities().get(id),
+                RoutingPriority::Normal
+            );
+        }
+        assert!(
+            h.services
+                .db
+                .list_account_routing_priorities()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    // A priority write after the removal is refused and stores nothing.
+    let h = harness().await;
+    let r = send(
+        &h.app,
+        json_req("DELETE", "/api/accounts/ag-1", json!({}), &[]),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = send(&h.app, patch("ag-1", json!({"routing_priority": "rest"}))).await;
+    assert_eq!(r.status, 404, "{}", r.text);
+    let (err, _, t) = tool(
+        &h,
+        "account_toggle",
+        json!({"account_id": "ag-1", "routing_priority": "rest"}),
+    )
+    .await;
+    assert!(err, "{t}");
+    assert_eq!(
+        h.services.pool.priorities().get("ag-1"),
+        RoutingPriority::Normal
+    );
+    assert!(
+        h.services
+            .db
+            .list_account_routing_priorities()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 fn seed_events(h: &Harness) -> Vec<i64> {
     let t0 = Utc::now() - Duration::minutes(30);
     let mut ids = Vec::new();

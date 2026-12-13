@@ -234,6 +234,85 @@ async fn sessions_hitting_one_limit_log_one_pause() {
     assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "limit");
 }
 
+/// Prompts sessions `s1` and `s2` at once and expects both turns to succeed.
+async fn prompt_both_at_once(e: &common::Env, c: &Client, s1: &str, s2: &str) {
+    let prompt = |id: i64, sid: &str, text: &str| {
+        Message::request(
+            RequestId::Num(id),
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]}),
+        )
+    };
+    let (r1, r2) = tokio::join!(
+        e.router.handle(prompt(900, s1, "one"), Some(&c.tx)),
+        e.router.handle(prompt(901, s2, "two"), Some(&c.tx)),
+    );
+    for r in [r1, r2] {
+        assert!(
+            matches!(r, Some(Message::Response { result: Ok(_), .. })),
+            "{r:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sessions_hitting_one_limit_with_no_readable_reset_log_one_pause() {
+    // With no reset time the lock runs an hour from each hit, so the second
+    // hit's end is moments later than the first: still the same pause.
+    let e = env("strict_priority");
+    let mut c = Client::new(e.router.clone());
+    let (s1, _) = c.new_session().await;
+    let (s2, _) = c.new_session().await;
+    e.set_mode("a1", "quota");
+    std::fs::write(
+        e.home(SubscriptionProvider::ClaudeCode, "a1")
+            .join("mock-quota-resets-at"),
+        "not a date",
+    )
+    .unwrap();
+    prompt_both_at_once(&e, &c, &s1, &s2).await;
+    assert!(
+        e.router
+            .sessions()
+            .iter()
+            .all(|s| s.account_id.as_deref() == Some("a2"))
+    );
+    let now = e.pool.now();
+    let lock = e.pool.locks().get("acct:a1", now).expect("a1 locked");
+    assert_eq!(lock.kind, LockKind::Hard);
+    let off = (lock.until - (now + chrono::Duration::hours(1)))
+        .num_seconds()
+        .abs();
+    assert!(off < 120, "{}", lock.until);
+    let locks = activity(&e, ActivityEventKind::QuotaLock);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "limit");
+}
+
+#[tokio::test]
+async fn sessions_hitting_one_antigravity_banner_log_one_pause() {
+    // The banner's reset is relative ("3 days, 59 minutes"), read against
+    // each hit's own clock.
+    let e = ag_env();
+    let mut c = Client::new(e.router.clone());
+    let (s1, m1) = c.new_session().await;
+    let (s2, m2) = c.new_session().await;
+    assert_eq!(m1["_meta"]["pillRouter"]["accountId"], "a1");
+    assert_eq!(m2["_meta"]["pillRouter"]["accountId"], "a1");
+    set_ag_mode(&e, "a1", "antigravity_quota_banner");
+    prompt_both_at_once(&e, &c, &s1, &s2).await;
+    assert!(
+        e.router
+            .sessions()
+            .iter()
+            .all(|s| s.account_id.as_deref() == Some("a2"))
+    );
+    assert_banner_lock(&e, "a1");
+    let locks = activity(&e, ActivityEventKind::QuotaLock);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].detail.as_ref().unwrap()["why"], "limit");
+}
+
 #[tokio::test]
 async fn sessions_hitting_one_model_group_limit_log_one_pause() {
     let e = env("strict_priority");

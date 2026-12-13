@@ -26,8 +26,8 @@ use parking_lot::Mutex;
 use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::{
-    ActivityEventKind, ActivitySeverity, NewActivityEvent, summary_account_switch,
-    summary_quota_lock, summary_repeated_failures,
+    ActivityEventKind, ActivitySeverity, NewActivityEvent, is_duplicate_hard_lock,
+    summary_account_switch, summary_quota_lock, summary_repeated_failures,
 };
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
 use pill_router_core::quota::{AccountQuota, BucketKind, SCOPED_FALLBACK_GENERAL_FULL_PCT};
@@ -1502,7 +1502,8 @@ impl AcpRouter {
             LockKind::Hard => {
                 let until = self.pool.locks().get(&key, now).map(|l| l.until);
                 let already = prior.is_some_and(|p| {
-                    p.kind == LockKind::Hard && until.is_some_and(|u| p.until >= u)
+                    p.kind == LockKind::Hard
+                        && until.is_some_and(|u| is_duplicate_hard_lock(p.until, u))
                 });
                 if !already {
                     self.note_quota_lock(model, account_id, until, "limit");

@@ -301,6 +301,11 @@ impl ControlPlane {
             .priority_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-checked under the lock: a removal that got there first must not
+        // leave a priority row behind for an account that is gone.
+        if self.config.current().account(id).is_none() {
+            return Err(ControlError::NotFound(format!("account `{id}`")));
+        }
         let before = self.router.priorities().get(id);
         // Storage first: a failed write leaves the live board untouched.
         self.db.set_account_routing_priority(id, p)?;
@@ -361,11 +366,20 @@ impl ControlPlane {
             }
             Ok(())
         })?;
-        let wiped = self.db.delete_account(&id)?;
-        // Live state goes first, so a failure below never leaves the removed
-        // account's priority, quota or locks behind in memory.
+        // Taken after the account left the config, so a priority write
+        // waiting on it finds the account gone; dropped before any await.
+        let wiped = {
+            let _serial = self
+                .priority_writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let wiped = self.db.delete_account(&id)?;
+            // Live state goes first, so a failure below never leaves the
+            // removed account's priority, quota or locks behind in memory.
+            self.router.priorities().remove(&id);
+            wiped
+        };
         self.router.quotas().remove(&id);
-        self.router.priorities().remove(&id);
         self.router.locks().clear(&account_key(&id));
         // Its per-model locks too, so a later account with this id starts clean.
         self.router

@@ -31,6 +31,18 @@ pub const PAID_API_SPILL_SPELL_SECS: i64 = 300;
 /// lasted this long since it was last reported.
 pub const PAID_API_SPILL_MAX_SPELL_SECS: i64 = 3600;
 
+/// A hard lock whose end lands at most this long after an already-reported
+/// one is the same limit, reported once. Relative resets ("in 3 days") and
+/// the no-reset fallback are built from a fresh clock read per hit, so
+/// concurrent hits differ by moments, not by a real change.
+pub const HARD_LOCK_DEDUP_SLACK_SECS: i64 = 300;
+
+/// Whether a hard lock ending at `new_until` repeats one already reported
+/// as ending at `prior_until` (within [`HARD_LOCK_DEDUP_SLACK_SECS`]).
+pub fn is_duplicate_hard_lock(prior_until: DateTime<Utc>, new_until: DateTime<Utc>) -> bool {
+    new_until <= prior_until + Duration::seconds(HARD_LOCK_DEDUP_SLACK_SECS)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityEventKind {
@@ -497,6 +509,23 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc)
             + Duration::seconds(secs)
+    }
+
+    #[test]
+    fn hard_lock_dedup_allows_slack_and_flags_later_resets() {
+        let prior = t(3600);
+        assert!(is_duplicate_hard_lock(prior, prior));
+        assert!(is_duplicate_hard_lock(prior, t(0)));
+        assert!(is_duplicate_hard_lock(prior, t(3601)));
+        assert!(is_duplicate_hard_lock(
+            prior,
+            prior + Duration::seconds(HARD_LOCK_DEDUP_SLACK_SECS)
+        ));
+        assert!(!is_duplicate_hard_lock(
+            prior,
+            prior + Duration::seconds(HARD_LOCK_DEDUP_SLACK_SECS + 1)
+        ));
+        assert!(!is_duplicate_hard_lock(prior, t(3600 + 86_400)));
     }
 
     #[test]
