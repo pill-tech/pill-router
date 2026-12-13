@@ -22,7 +22,7 @@ use pill_router_acp::{account_home, store_vault_credential};
 use pill_router_core::config::ApiAuthMode;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{
-    LockKind, ModelRoute, RouteTier, RoutingStrategy, TierTarget, account_key,
+    LockKind, ModelRoute, RouteTier, RoutingPriority, RoutingStrategy, TierTarget, account_key,
 };
 use pill_router_core::storage::NewApiKey;
 use pill_router_core::{
@@ -586,6 +586,53 @@ async fn session_affinity_holds_then_rotates_after_rate_limit() {
     let r = h.grant(json!({"model": MODEL, "session": "thr-9"})).await;
     assert_eq!(r.body["account_id"], "ag-a");
     assert_eq!(h.bound(MODEL, "thr-9").as_deref(), Some("acct:ag-a"));
+}
+
+#[tokio::test]
+async fn fallback_grants_skip_resting_accounts_and_follow_priority_bands() {
+    let h = harness(&["ag-a", "ag-b", "ag-c"]).await;
+    for id in ["ag-a", "ag-b", "ag-c"] {
+        h.store_valid(id);
+    }
+    // A session on ag-a, then the operator rests ag-a.
+    let r = h.grant(json!({"session": "thr-r"})).await;
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+    h.s.pool.priorities().set("ag-a", RoutingPriority::Rest);
+
+    // Never leased, even though it is idle and has the most room; the
+    // session bound to it unbinds and moves on.
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+    let r = h.grant(json!({"session": "thr-r"})).await;
+    assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+    assert_eq!(
+        h.bound("antigravity", "thr-r").as_deref(),
+        Some("acct:ag-b")
+    );
+
+    // The band comes before remaining quota: a use-first account with less
+    // room beats a normal one with more, and save-for-last goes behind it.
+    let mut q = AccountQuota::new("ag-c", AG, Utc::now());
+    q.buckets.push(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+        40.0,
+        Some(Utc::now() + Duration::hours(3)),
+    ));
+    h.s.pool.quotas().upsert(q);
+    h.s.pool.priorities().set("ag-c", RoutingPriority::UseFirst);
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.body["account_id"], "ag-c", "{}", r.text);
+    h.s.pool
+        .priorities()
+        .set("ag-c", RoutingPriority::SaveForLast);
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+    let r = h.grant(json!({"exclude_accounts": ["ag-b"]})).await;
+    assert_eq!(r.body["account_id"], "ag-c", "{}", r.text);
+
+    // Only resting accounts left: no grant.
+    let r = h.grant(json!({"exclude_accounts": ["ag-b", "ag-c"]})).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
 }
 
 #[tokio::test]

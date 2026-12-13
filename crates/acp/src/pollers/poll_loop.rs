@@ -7,9 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
-use pill_router_core::events::{
-    ActivityEventKind, ActivitySeverity, NewActivityEvent, summary_signin_needed,
-};
+use pill_router_core::events::note_signin_transition;
 use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
 use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
@@ -144,9 +142,6 @@ pub fn apply_poll_result_at(
     poll_started_at: Option<DateTime<Utc>>,
 ) -> CoreResult<String> {
     let now = pool.now();
-    // What the account was before this poll, to report only a change into
-    // needing sign-in (never every poll that finds it still blocked).
-    let prior_status = db.get_account(&account.id)?.map(|a| a.status);
     if let Some(org) = &r.org_ref {
         db.set_account_meta(&account.id, META_ORG_REF, org)?;
     }
@@ -209,13 +204,9 @@ pub fn apply_poll_result_at(
             q.validation_required = r.validation_required;
             q.updated_at = now;
             pool.quotas().upsert(q);
-            db.upsert_account(
-                &account.id,
-                account.provider,
-                &account.label,
-                "needs_signin",
-            )?;
-            note_signin_transition(db, account, prior_status.as_deref(), "needs_signin", now);
+            db.ensure_account(&account.id, account.provider, &account.label)?;
+            let prior = db.set_account_status_keeping_error(&account.id, "needs_signin")?;
+            note_signin_transition(db, &account.id, Some(&prior), "needs_signin", now);
             return Ok("needs_signin".to_string());
         }
         q.needs_signin = false;
@@ -239,7 +230,7 @@ pub fn apply_poll_result_at(
             clear_stale_quota_lock(pool, account, &r.buckets, started, now);
         }
     }
-    db.upsert_account(&account.id, account.provider, &account.label, status)?;
+    db.ensure_account(&account.id, account.provider, &account.label)?;
     // A sign-in block caused by a rejected token renewal keeps saying why.
     let why = if r.needs_signin {
         db.account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)?
@@ -247,48 +238,12 @@ pub fn apply_poll_result_at(
     } else {
         r.problem.clone()
     };
-    db.set_account_status(&account.id, status, why.as_deref())?;
-    note_signin_transition(db, account, prior_status.as_deref(), status, now);
+    // The status this replaced, read under the same lock as the write: only
+    // a change into needing sign-in is reported, whichever writer made it
+    // (a rejected refresh during this poll already did, and logged it).
+    let prior = db.set_account_status(&account.id, status, why.as_deref())?;
+    note_signin_transition(db, &account.id, Some(&prior), status, now);
     Ok(status.to_string())
-}
-
-/// A `signin_alert` (warn) when a poll moves `account` into `needs_signin`
-/// or `validation_required` from any other status. Staying there is not news.
-fn note_signin_transition(
-    db: &Database,
-    account: &AccountConfig,
-    prior: Option<&str>,
-    status: &str,
-    now: DateTime<Utc>,
-) {
-    let validation = match status {
-        "needs_signin" => false,
-        "validation_required" => true,
-        _ => return,
-    };
-    if prior == Some(status) {
-        return;
-    }
-    let label = if account.label.trim().is_empty() {
-        account.id.as_str()
-    } else {
-        account.label.trim()
-    };
-    pill_router_core::events::record(
-        db,
-        NewActivityEvent::new(
-            ActivityEventKind::SigninAlert,
-            ActivitySeverity::Warn,
-            summary_signin_needed(label, validation),
-        )
-        .at(now)
-        .provider(account.provider.as_str())
-        .account(&account.id)
-        .detail(serde_json::json!({
-            "status": status,
-            "previous_status": prior,
-        })),
-    );
 }
 
 /// Clear `account`'s account-wide hard lock when a poll sent at `started`
@@ -920,7 +875,7 @@ impl PollerLoop {
 #[cfg(test)]
 mod signin_alert_tests {
     use super::*;
-    use pill_router_core::events::ActivityQuery;
+    use pill_router_core::events::{ActivityEventKind, ActivityQuery, ActivitySeverity};
 
     fn alerts(db: &Database) -> Vec<pill_router_core::events::ActivityEvent> {
         db.query_activity_events(&ActivityQuery {

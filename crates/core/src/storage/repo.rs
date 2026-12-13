@@ -359,23 +359,74 @@ impl Database {
         Ok(())
     }
 
+    /// Make sure `id` has a stored row, refreshing its provider and label but
+    /// never its status (a new row starts `pending`).
+    pub fn ensure_account(
+        &self,
+        id: &str,
+        provider: SubscriptionProvider,
+        label: &str,
+    ) -> CoreResult<()> {
+        let now = ts(Utc::now());
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO accounts(id, provider, label, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'pending', ?4, ?4)
+                 ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, label=excluded.label,
+                   updated_at=excluded.updated_at",
+                params![id, provider.as_str(), label, now],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Set an account's status and last error. Returns the status it had
+    /// before, read under the same connection lock as the write, so two
+    /// writers racing on one account never both see the old status.
     pub fn set_account_status(
         &self,
         id: &str,
         status: &str,
         last_error: Option<&str>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<String> {
+        self.swap_account_status(id, status, Some(last_error))
+    }
+
+    /// [`Database::set_account_status`], leaving the last error as it is.
+    pub fn set_account_status_keeping_error(&self, id: &str, status: &str) -> CoreResult<String> {
+        self.swap_account_status(id, status, None)
+    }
+
+    fn swap_account_status(
+        &self,
+        id: &str,
+        status: &str,
+        last_error: Option<Option<&str>>,
+    ) -> CoreResult<String> {
         let now = ts(Utc::now());
-        let n = self.with(|c| {
-            c.execute(
-                "UPDATE accounts SET status=?2, last_error=?3, last_checked_at=?4, updated_at=?4 WHERE id=?1",
-                params![id, status, last_error, now],
-            )
+        let prior = self.with(|c| {
+            let prior: Option<String> = c
+                .query_row(
+                    "SELECT status FROM accounts WHERE id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if prior.is_some() {
+                match last_error {
+                    Some(err) => c.execute(
+                        "UPDATE accounts SET status=?2, last_error=?3, last_checked_at=?4, updated_at=?4 WHERE id=?1",
+                        params![id, status, err, now],
+                    )?,
+                    None => c.execute(
+                        "UPDATE accounts SET status=?2, last_checked_at=?3, updated_at=?3 WHERE id=?1",
+                        params![id, status, now],
+                    )?,
+                };
+            }
+            Ok(prior)
         })?;
-        if n == 0 {
-            return Err(CoreError::NotFound(format!("account `{id}`")));
-        }
-        Ok(())
+        prior.ok_or_else(|| CoreError::NotFound(format!("account `{id}`")))
     }
 
     /// Rename an account's stored row, leaving its status, last error,
@@ -1859,9 +1910,13 @@ impl Database {
             it.collect()
         })?;
         let has_more = rows.len() > limit;
+        let rows: Vec<Row> = rows.into_iter().take(limit).collect();
+        // The cursor is the last row read, parsed or not: rows this build
+        // cannot read (an unknown kind after a downgrade) are skipped once,
+        // never re-read or turned into a dead end.
+        let last_row_id = rows.last().map(|r| r.0);
         let events: Vec<ActivityEvent> = rows
             .into_iter()
-            .take(limit)
             .filter_map(
                 |(id, ts, kind, severity, provider, account_id, model, target, summary, detail)| {
                     Some(ActivityEvent {
@@ -1880,11 +1935,7 @@ impl Database {
                 },
             )
             .collect();
-        let next_before_id = if has_more {
-            events.last().map(|e| e.id)
-        } else {
-            None
-        };
+        let next_before_id = if has_more { last_row_id } else { None };
         Ok(ActivityPage {
             events,
             has_more,
@@ -2749,5 +2800,58 @@ mod tests {
         });
         assert!(none.events.is_empty());
         assert!(!none.has_more);
+    }
+
+    #[test]
+    fn activity_paging_steps_over_rows_it_cannot_read() {
+        let db = Database::open_in_memory().unwrap();
+        // ids 1..=6; `later_kind` stands for a kind a newer build wrote.
+        for (i, kind) in [
+            "account_switch",
+            "later_kind",
+            "later_kind",
+            "later_kind",
+            "account_switch",
+            "later_kind",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO activity_events(ts, kind, severity, summary) VALUES ('2026-12-01T00:00:00.000000Z', ?1, 'info', ?2)",
+                    params![kind, format!("e{}", i + 1)],
+                )
+            })
+            .unwrap();
+        }
+        let q = |before_id| {
+            db.query_activity_events(&ActivityQuery {
+                limit: 2,
+                before_id,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let names = |p: &ActivityPage| {
+            p.events
+                .iter()
+                .map(|e| e.summary.clone())
+                .collect::<Vec<_>>()
+        };
+        // Rows 6, 5: the tail row parses, the cursor is the last row read.
+        let p1 = q(None);
+        assert_eq!(names(&p1), vec!["e5"]);
+        assert_eq!(p1.next_before_id, Some(5));
+        // Rows 4, 3: nothing readable, yet the page still leads on.
+        let p2 = q(p1.next_before_id);
+        assert!(p2.events.is_empty());
+        assert!(p2.has_more);
+        assert_eq!(p2.next_before_id, Some(3));
+        // Rows 2, 1: the last page.
+        let p3 = q(p2.next_before_id);
+        assert_eq!(names(&p3), vec!["e1"]);
+        assert!(!p3.has_more);
+        assert_eq!(p3.next_before_id, None);
     }
 }

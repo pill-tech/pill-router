@@ -30,7 +30,7 @@ use pill_router_core::events::{
     summary_quota_lock, summary_repeated_failures,
 };
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
-use pill_router_core::quota::{AccountQuota, SCOPED_FALLBACK_GENERAL_FULL_PCT};
+use pill_router_core::quota::{AccountQuota, BucketKind, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
     Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, ModelPoolRouter,
     PlannedTierKind, RouteError, SessionGuard, SessionKey, SessionKeySource,
@@ -760,6 +760,9 @@ pub struct AcpRouter {
     /// Last passive model capture per account: when, and a digest of the
     /// list (see [`MODEL_CAPTURE_EVERY`]).
     model_captures: Mutex<HashMap<String, (Instant, u64)>>,
+    /// Serializes "was it already paused?" with the pause itself, so
+    /// sessions hitting one account's limit together log one `quota_lock`.
+    lock_notes: Mutex<()>,
 }
 
 impl AcpRouter {
@@ -783,6 +786,7 @@ impl AcpRouter {
             stream_capacity: AtomicUsize::new(STREAM_CAPACITY),
             model_select_timeout: Mutex::new(SESSION_NEW_TIMEOUT),
             model_captures: Mutex::new(HashMap::new()),
+            lock_notes: Mutex::new(()),
         })
     }
 
@@ -1467,28 +1471,42 @@ impl AcpRouter {
         let now = self.pool.now();
         // A reset already in the past falls back to the default lock length.
         let resets_at = resets_at.filter(|r| *r > now);
-        if kind == LockKind::Hard && self.pause_scoped_weekly(model, account_id, now, resets_at) {
-            self.record_error(
-                model,
-                &key,
-                "quota_exhausted",
-                ErrorProvenance::Upstream,
-                reason,
-            );
-            self.note_quota_lock(model, account_id, resets_at, "model_group");
-            return;
+        // Each pause is logged once: not again for every session that runs
+        // into the same limit while the account is already paused for it.
+        let notes = self.lock_notes.lock();
+        if kind == LockKind::Hard {
+            if let Some(news) = self.pause_scoped_weekly(model, account_id, now, resets_at) {
+                drop(notes);
+                self.record_error(
+                    model,
+                    &key,
+                    "quota_exhausted",
+                    ErrorProvenance::Upstream,
+                    reason,
+                );
+                if news {
+                    self.note_quota_lock(model, account_id, resets_at, "model_group");
+                }
+                return;
+            }
         }
         // A transient lock never inherits a far-future provider reset time.
         let until = match kind {
             LockKind::Hard => resets_at,
             LockKind::Transient => None,
         };
+        let prior = self.pool.locks().get(&key, now);
         let streak_before = self.pool.locks().transient_streak(&key);
         self.pool.observe_rejection(&key, kind, None, until, reason);
         match kind {
             LockKind::Hard => {
                 let until = self.pool.locks().get(&key, now).map(|l| l.until);
-                self.note_quota_lock(model, account_id, until, "limit");
+                let already = prior.is_some_and(|p| {
+                    p.kind == LockKind::Hard && until.is_some_and(|u| p.until >= u)
+                });
+                if !already {
+                    self.note_quota_lock(model, account_id, until, "limit");
+                }
             }
             // Reported once, when repeated failures first stretch the lock.
             LockKind::Transient
@@ -1500,6 +1518,7 @@ impl AcpRouter {
             }
             LockKind::Transient => {}
         }
+        drop(notes);
         let antigravity = self
             .pool
             .quotas()
@@ -1601,29 +1620,45 @@ impl AcpRouter {
     /// A Claude Code quota limit for `model`, when `model` draws on one of the
     /// account's scoped weekly buckets and the account's general windows have
     /// room: mark only that bucket exhausted (no account lock), so the
-    /// account keeps serving its other models. Returns whether it did.
+    /// account keeps serving its other models. Returns `None` when it did
+    /// not, else whether this was news: the bucket was not spent before, or
+    /// its reset moved later.
     fn pause_scoped_weekly(
         &self,
         model: &str,
         account_id: &str,
         now: DateTime<Utc>,
         resets_at: Option<DateTime<Utc>>,
-    ) -> bool {
+    ) -> Option<bool> {
         let quotas = self.pool.quotas();
         if !quotas
             .get(account_id)
             .is_some_and(|q| q.provider == SubscriptionProvider::ClaudeCode)
         {
-            return false;
+            return None;
         }
-        let Some(scope) = quotas.scoped_weekly_for_model(
+        let scope = quotas.scoped_weekly_for_model(
             account_id,
             model,
             now,
             SCOPED_FALLBACK_GENERAL_FULL_PCT,
-        ) else {
-            return false;
+        )?;
+        // The scoped bucket as `(still spent, reset)`.
+        let bucket = || {
+            quotas.get(account_id).and_then(|q| {
+                q.buckets
+                    .iter()
+                    .find(|b| {
+                        b.key.kind == BucketKind::ScopedWeekly
+                            && b.key
+                                .scope
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&scope))
+                    })
+                    .map(|b| (b.used_at(now) >= 100.0, b.resets_at))
+            })
         };
+        let before = bucket();
         quotas.mark_scoped_weekly_exhausted(
             account_id,
             SubscriptionProvider::ClaudeCode,
@@ -1637,7 +1672,12 @@ impl AcpRouter {
             scope = %scope,
             "quota limit matches this model's scoped weekly limit; only that model family is paused on this account"
         );
-        true
+        // News when the bucket was not spent yet, or its reset moved later.
+        let news = match (before, bucket()) {
+            (Some((true, prior_reset)), Some((_, reset))) => reset > prior_reset,
+            _ => true,
+        };
+        Some(news)
     }
 
     /// Record why `account_id` could not open a harness session; a limit
@@ -1734,7 +1774,7 @@ impl AcpRouter {
             let cfg = self.config.current();
             let now = self.pool.now();
             deferred.retain(|c| {
-                cfg.account(&c.account_id).is_some_and(|a| a.enabled)
+                cfg.account(&c.account_id).is_some_and(|a| self.routable(a))
                     && self
                         .pool
                         .locks()
@@ -1766,13 +1806,13 @@ impl AcpRouter {
             }
             if let Some((i, permit)) = found {
                 let cand = deferred.remove(i);
-                // Checked again after the wait: an account disabled, removed
-                // or locked while its slot freed up is not bound.
+                // Checked again after the wait: an account disabled, rested,
+                // removed or locked while its slot freed up is not bound.
                 let cfg = self.config.current();
                 let now = self.pool.now();
                 let usable = cfg
                     .account(&cand.account_id)
-                    .filter(|a| a.enabled)
+                    .filter(|a| self.routable(a))
                     .filter(|_| {
                         self.pool
                             .locks()
@@ -1803,6 +1843,11 @@ impl AcpRouter {
         );
         note_at_capacity(session);
         None
+    }
+
+    /// Whether new work may go to `account`: enabled and not resting.
+    fn routable(&self, account: &AccountConfig) -> bool {
+        account.enabled && !self.pool.priorities().get(&account.id).is_rest()
     }
 
     /// Bind the session to the next usable candidate account.
@@ -1873,7 +1918,8 @@ impl AcpRouter {
                     let Some(account) = cfg.account(&cand.account_id).cloned() else {
                         continue;
                     };
-                    if !account.enabled {
+                    // Disabled or rested since the session was planned.
+                    if !self.routable(&account) {
                         continue;
                     }
                     let permit = match reuse {
@@ -2245,8 +2291,14 @@ impl AcpRouter {
         if !self.has_session(&session.id) {
             return Err(AcpError::SessionNotFound(session.id.clone()).to_rpc());
         }
-        // A harness that died between turns is replaced (with history replay).
-        if slot.as_ref().is_some_and(|b| !b.child.is_alive()) {
+        // A harness that died between turns is replaced (with history replay),
+        // and so is a binding whose account was rested since: a resting
+        // account takes no more turns, so the conversation moves on. (A
+        // pinned session never moves; its caller decides.)
+        if slot.as_ref().is_some_and(|b| {
+            !b.child.is_alive()
+                || (!session.pinned && self.pool.priorities().get(&b.account.id).is_rest())
+        }) {
             *slot = None;
             *session.current.lock() = None;
         }

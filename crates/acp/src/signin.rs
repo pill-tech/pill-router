@@ -1237,8 +1237,13 @@ impl SigninManager {
             }
         }
         if probe_error.is_some() || !self.pollers.contains_key(&provider) {
-            self.db
-                .set_account_status(account_id, &status, probe_error.as_deref())?;
+            pill_router_core::events::set_account_status_noting_signin(
+                &self.db,
+                account_id,
+                &status,
+                probe_error.as_deref(),
+                self.pool.now(),
+            )?;
         }
         // The account was created (or kept) before the probe read the plan:
         // record it now so the account list shows it straight away.

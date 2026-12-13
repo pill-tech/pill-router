@@ -754,6 +754,54 @@ async fn refresher_is_single_flight_and_persists_rotated_tokens() {
 }
 
 #[tokio::test]
+async fn refresh_rejected_during_a_poll_logs_exactly_one_signin_alert() {
+    use pill_router_core::events::{ActivityEventKind, ActivityQuery, ActivitySeverity};
+    let (e, seen) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    // Expiring with a revoked refresh token: the poll's own credential
+    // refresh is rejected and marks the account before the poll result lands.
+    store(&e, "a2", "dead-at", "revoked", 10);
+    let pollers = PollerLoop::default_pollers(
+        &e.config,
+        &e.data_dir(),
+        reqwest::Client::new(),
+        &e.db,
+        &e.vault,
+    );
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    );
+    lp.set_refresher(refresher(&e, &base));
+    let alerts = || {
+        e.db.query_activity_events(&ActivityQuery {
+            kind: Some(ActivityEventKind::SigninAlert),
+            account_id: Some("a2".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .events
+    };
+
+    let h = lp.poll_now(Some("a2")).await;
+    assert_eq!(h[0].status, "needs_signin", "{h:?}");
+    assert!(seen.token_posts.load(Ordering::SeqCst) >= 1);
+    let a = alerts();
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(a[0].severity, ActivitySeverity::Warn);
+    assert_eq!(a[0].summary, "a2 needs to be signed in again");
+    assert_eq!(a[0].detail.as_ref().unwrap()["previous_status"], "active");
+
+    // Later polls that find it still blocked add nothing.
+    lp.poll_now(Some("a2")).await;
+    lp.poll_now(Some("a2")).await;
+    assert_eq!(alerts().len(), 1);
+}
+
+#[tokio::test]
 async fn redeemer_refreshes_once_after_401_and_retries_same_request_id() {
     let (e, seen) = setup().await;
     let base = e.config.current().pollers.anthropic_base_url.clone();

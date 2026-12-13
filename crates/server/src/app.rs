@@ -288,6 +288,7 @@ pub fn bootstrap(
 
     let executor = Arc::new(
         RedemptionExecutor::new(db.clone())
+            .with_priorities(pool.priorities().clone())
             .with_probe(Arc::new(PollerGrantProbe {
                 poller: poller.clone(),
             }))
@@ -332,6 +333,7 @@ pub fn bootstrap(
         data_dir,
         calibration: calibration.clone(),
         scheduler: std::sync::OnceLock::new(),
+        priority_writes: std::sync::Mutex::new(()),
     });
     let source: Arc<dyn PlannerInputSource> = control.clone();
     let scheduler = Arc::new(AutoConsumeScheduler::with_calibration(

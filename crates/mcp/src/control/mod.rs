@@ -51,6 +51,10 @@ pub struct ControlPlane {
     /// The auto-consume scheduler (set after construction; weak to avoid a
     /// cycle, since the scheduler reads its input through this control plane).
     pub scheduler: OnceLock<Weak<AutoConsumeScheduler>>,
+    /// Serializes routing priority changes (read, store, apply, log), so
+    /// concurrent changes to one account never leave storage and the live
+    /// board disagreeing, or log one change twice.
+    pub priority_writes: std::sync::Mutex<()>,
 }
 
 /// Required argument.

@@ -296,6 +296,11 @@ impl ControlPlane {
         let Some(p) = priority else {
             return Ok(());
         };
+        // Held through the read, the write and the event (no await inside).
+        let _serial = self
+            .priority_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = self.router.priorities().get(id);
         // Storage first: a failed write leaves the live board untouched.
         self.db.set_account_routing_priority(id, p)?;
@@ -357,11 +362,8 @@ impl ControlPlane {
             Ok(())
         })?;
         let wiped = self.db.delete_account(&id)?;
-        // What it discovered goes too: an account re-added under this id
-        // must not inherit discoveries it never made.
-        self.router
-            .catalog()
-            .forget_source(&self.db, DiscoveredSourceKind::Subscription, &id)?;
+        // Live state goes first, so a failure below never leaves the removed
+        // account's priority, quota or locks behind in memory.
         self.router.quotas().remove(&id);
         self.router.priorities().remove(&id);
         self.router.locks().clear(&account_key(&id));
@@ -369,6 +371,11 @@ impl ControlPlane {
         self.router
             .locks()
             .clear_prefix(&format!("{}:", account_key(&id)));
+        // What it discovered goes too: an account re-added under this id
+        // must not inherit discoveries it never made.
+        self.router
+            .catalog()
+            .forget_source(&self.db, DiscoveredSourceKind::Subscription, &id)?;
         self.remove_account_home(&id).await;
         Ok(json!({"removed": id, "was_configured": existed, "vault_entry_wiped": wiped}))
     }

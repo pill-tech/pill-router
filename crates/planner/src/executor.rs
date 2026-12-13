@@ -26,6 +26,7 @@ use pill_router_core::grants::{
     BankedGrant, GrantRedeemer, GrantStateProbe, RedeemOutcome, ResetPolicyConfig,
 };
 use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::routing::PriorityBoard;
 use pill_router_core::storage::{Database, RedemptionClaim, RedemptionRecord, RedemptionStatus};
 
 use crate::optimizer::auto_due;
@@ -37,6 +38,8 @@ pub struct RedemptionExecutor {
     db: Database,
     redeemers: HashMap<SubscriptionProvider, Arc<dyn GrantRedeemer>>,
     probe: Option<Arc<dyn GrantStateProbe>>,
+    /// Routing priorities: automatic spends skip resting accounts.
+    priorities: Option<Arc<PriorityBoard>>,
     grant_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -54,6 +57,7 @@ impl RedemptionExecutor {
             db,
             redeemers: HashMap::new(),
             probe: None,
+            priorities: None,
             grant_locks: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -79,6 +83,19 @@ impl RedemptionExecutor {
 
     pub fn set_probe(&mut self, probe: Arc<dyn GrantStateProbe>) {
         self.probe = Some(probe);
+    }
+
+    /// The live routing priorities: an account set to rest is never spent on
+    /// automatically (an operator's manual spend still goes through).
+    pub fn with_priorities(mut self, priorities: Arc<PriorityBoard>) -> Self {
+        self.priorities = Some(priorities);
+        self
+    }
+
+    fn resting(&self, account_id: &str) -> bool {
+        self.priorities
+            .as_ref()
+            .is_some_and(|p| p.get(account_id).is_rest())
     }
 
     pub fn db(&self) -> &Database {
@@ -156,12 +173,18 @@ impl RedemptionExecutor {
                         request_id = %r.request_id,
                         "open redemption reconciled from provider state; not resent"
                     );
+                    // Credited to the attempt that actually spent it.
+                    let original = if r.trigger.is_empty() {
+                        trigger
+                    } else {
+                        r.trigger.as_str()
+                    };
                     self.record_event(
                         account,
                         grant,
                         &r.request_id,
                         RedemptionStatus::Redeemed,
-                        trigger,
+                        original,
                         true,
                     );
                     return self.reload(&r.request_id);
@@ -300,7 +323,9 @@ impl RedemptionExecutor {
             ) else {
                 continue;
             };
-            if !account.enabled {
+            // Disabled or resting: its quota is not to be used, so a reset
+            // spent on it now would be wasted.
+            if !account.enabled || self.resting(&account.id) {
                 continue;
             }
             match self.redeem(account, grant, "auto").await {

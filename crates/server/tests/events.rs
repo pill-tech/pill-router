@@ -344,6 +344,8 @@ async fn events_reject_bad_filters_with_400() {
         "limit=abc",
         "before_id=x",
         "before_id=0",
+        "provider=foo",
+        "provider=openai",
     ] {
         let r = send(&h.app, get(&format!("/api/events?{q}"), &[])).await;
         assert_eq!(r.status, 400, "{q}: {}", r.text);
@@ -353,10 +355,17 @@ async fn events_reject_bad_filters_with_400() {
         json!({"kind": "nope"}),
         json!({"since": "yesterday"}),
         json!({"limit": "abc"}),
+        json!({"provider": "foo"}),
     ] {
         let (err, _, t) = tool(&h, "events_recent", args.clone()).await;
         assert!(err, "{args}: {t}");
     }
+    // A provider in another casing reads as its canonical name.
+    let canonical = send(&h.app, get("/api/events?provider=antigravity", &[])).await;
+    let cased = send(&h.app, get("/api/events?provider=Antigravity", &[])).await;
+    assert_eq!(cased.status, 200, "{}", cased.text);
+    assert_eq!(cased.body, canonical.body);
+    assert_eq!(cased.body["events"].as_array().unwrap().len(), 1);
     // Out-of-range limits are clamped, not refused.
     let r = send(&h.app, get("/api/events?limit=0", &[])).await;
     assert_eq!(r.status, 200, "{}", r.text);

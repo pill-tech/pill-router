@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
+use pill_router_core::SubscriptionProvider;
 use pill_router_core::events::{ActivityEventKind, ActivityQuery};
 
 use super::{ControlError, ControlPlane, opt_arg};
@@ -60,6 +61,25 @@ impl ControlPlane {
                 ))
             })?),
         };
+        // Stored under the canonical name: anything else would only ever
+        // match nothing, so it is refused like an unknown `kind`.
+        let provider = match text_arg(&args, "provider")? {
+            None => None,
+            Some(p) => Some(
+                p.parse::<SubscriptionProvider>()
+                    .map(|p| p.as_str().to_string())
+                    .map_err(|_| {
+                        ControlError::Invalid(format!(
+                            "`provider` must be one of {}",
+                            SubscriptionProvider::ALL
+                                .iter()
+                                .map(|p| p.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                    })?,
+            ),
+        };
         let since = match text_arg(&args, "since")? {
             None => None,
             Some(s) => Some(
@@ -82,7 +102,7 @@ impl ControlPlane {
             limit: limit as usize,
             kind,
             account_id: text_arg(&args, "account_id")?,
-            provider: text_arg(&args, "provider")?,
+            provider,
             since,
             before_id,
         })?;

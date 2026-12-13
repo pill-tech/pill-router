@@ -1667,7 +1667,13 @@ async fn renew_antigravity_token_inner(
                 "Antigravity token renewal rejected (HTTP {}): {summary}",
                 status.as_u16()
             );
-            let _ = db.set_account_status(account_id, "needs_signin", Some(&why));
+            let _ = pill_router_core::events::set_account_status_noting_signin(
+                db,
+                account_id,
+                "needs_signin",
+                Some(&why),
+                chrono::Utc::now(),
+            );
             // The explicit verdict quota probes honour (a `needs_signin`
             // status alone may come from weaker evidence and is retried).
             let _ =

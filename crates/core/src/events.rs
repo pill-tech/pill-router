@@ -27,6 +27,10 @@ pub const ACTIVITY_PRUNE_EVERY: i64 = 100;
 /// spell, reported once.
 pub const PAID_API_SPILL_SPELL_SECS: i64 = 300;
 
+/// A spell of paid-API spill that keeps going is reported again once it has
+/// lasted this long since it was last reported.
+pub const PAID_API_SPILL_MAX_SPELL_SECS: i64 = 3600;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityEventKind {
@@ -233,12 +237,73 @@ pub fn record(db: &Database, ev: NewActivityEvent) -> Option<i64> {
     }
 }
 
+/// A `signin_alert` (warn) when `account_id` moved from `prior` into
+/// `needs_signin` or `validation_required`. Staying there is not news, nor is
+/// any other status. Call it with the status a write replaced (as
+/// [`Database::set_account_status`] returns it), so each change into a
+/// sign-in block is reported once, whichever writer made it. The account's
+/// label and provider come from its stored row.
+pub fn note_signin_transition(
+    db: &Database,
+    account_id: &str,
+    prior: Option<&str>,
+    status: &str,
+    now: DateTime<Utc>,
+) -> Option<i64> {
+    let validation = match status {
+        "needs_signin" => false,
+        "validation_required" => true,
+        _ => return None,
+    };
+    if prior == Some(status) {
+        return None;
+    }
+    let row = db.get_account(account_id).ok().flatten();
+    let label = row
+        .as_ref()
+        .map(|r| r.label.trim())
+        .filter(|l| !l.is_empty())
+        .unwrap_or(account_id);
+    let mut ev = NewActivityEvent::new(
+        ActivityEventKind::SigninAlert,
+        ActivitySeverity::Warn,
+        summary_signin_needed(label, validation),
+    )
+    .at(now)
+    .account(account_id)
+    .detail(serde_json::json!({
+        "status": status,
+        "previous_status": prior,
+    }));
+    if let Some(r) = &row {
+        ev = ev.provider(r.provider.as_str());
+    }
+    record(db, ev)
+}
+
+/// [`Database::set_account_status`] followed by [`note_signin_transition`]
+/// for the status it replaced. Returns that prior status.
+pub fn set_account_status_noting_signin(
+    db: &Database,
+    account_id: &str,
+    status: &str,
+    last_error: Option<&str>,
+    now: DateTime<Utc>,
+) -> crate::error::CoreResult<String> {
+    let prior = db.set_account_status(account_id, status, last_error)?;
+    note_signin_transition(db, account_id, Some(&prior), status, now);
+    Ok(prior)
+}
+
 /// Per-`(provider_id, model)` spells of paid-API spill: the first spill of a
 /// spell is reported, later ones within [`PAID_API_SPILL_SPELL_SECS`] of the
-/// previous spill are not.
+/// previous spill are not, until the spell has run for
+/// [`PAID_API_SPILL_MAX_SPELL_SECS`] since it was last reported (then it is
+/// reported again, so hours of continuous spill never read as one line).
 #[derive(Debug, Default)]
 pub struct SpillThrottle {
-    last: Mutex<HashMap<(String, String), DateTime<Utc>>>,
+    /// `(last reported, last spill)` per key.
+    last: Mutex<HashMap<(String, String), (DateTime<Utc>, DateTime<Utc>)>>,
 }
 
 impl SpillThrottle {
@@ -251,21 +316,28 @@ impl SpillThrottle {
     pub fn observe(&self, provider_id: &str, model: &str, now: DateTime<Utc>) -> bool {
         let mut g = self.last.lock();
         let key = (provider_id.to_string(), model.to_string());
-        let starts = g
-            .get(&key)
-            .is_none_or(|t| now - *t >= Duration::seconds(PAID_API_SPILL_SPELL_SECS) || now < *t);
-        g.insert(key, now);
+        let prior = g.get(&key).copied();
+        let report = prior.is_none_or(|(reported, last)| {
+            now - last >= Duration::seconds(PAID_API_SPILL_SPELL_SECS)
+                || now < last
+                || now - reported >= Duration::seconds(PAID_API_SPILL_MAX_SPELL_SECS)
+        });
+        let reported = match prior {
+            Some((reported, _)) if !report => reported,
+            _ => now,
+        };
+        g.insert(key, (reported, now));
         // Spells that ended long ago are forgotten.
         let horizon = now - Duration::seconds(PAID_API_SPILL_SPELL_SECS * 12);
-        g.retain(|_, t| *t >= horizon);
-        starts
+        g.retain(|_, (_, last)| *last >= horizon);
+        report
     }
 }
 
 // ---------------------------------------------------------------- summaries
 
-/// What a person calls a model in a sentence: the requested name as is.
-fn quoted(s: &str) -> String {
+/// A name for a sentence: as given, without surrounding whitespace.
+fn trimmed(s: &str) -> String {
     s.trim().to_string()
 }
 
@@ -286,9 +358,9 @@ fn when(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
 pub fn summary_account_switch(model: &str, from_label: &str, to_label: &str) -> String {
     format!(
         "Switched {} from {} to {}",
-        quoted(model),
-        quoted(from_label),
-        quoted(to_label)
+        trimmed(model),
+        trimmed(from_label),
+        trimmed(to_label)
     )
 }
 
@@ -303,14 +375,14 @@ pub fn summary_quota_lock(
     match until {
         Some(t) => format!(
             "{} reached its limit for {}; paused until {}",
-            quoted(label),
-            quoted(model),
+            trimmed(label),
+            trimmed(model),
             when(t, now)
         ),
         None => format!(
             "{} reached its limit for {}; paused for now",
-            quoted(label),
-            quoted(model)
+            trimmed(label),
+            trimmed(model)
         ),
     }
 }
@@ -319,8 +391,8 @@ pub fn summary_quota_lock(
 pub fn summary_repeated_failures(label: &str, model: &str) -> String {
     format!(
         "{} kept failing for {}; paused for a few minutes",
-        quoted(label),
-        quoted(model)
+        trimmed(label),
+        trimmed(model)
     )
 }
 
@@ -354,16 +426,16 @@ impl ResetOutcome {
 pub fn summary_reset_redeemed(label: &str, outcome: ResetOutcome, automatic: bool) -> String {
     let how = if automatic { " automatically" } else { "" };
     match outcome {
-        ResetOutcome::Confirmed => format!("Used a banked reset on {}{how}", quoted(label)),
+        ResetOutcome::Confirmed => format!("Used a banked reset on {}{how}", trimmed(label)),
         ResetOutcome::Rejected => {
             format!(
                 "A banked reset on {} was turned down by the provider",
-                quoted(label)
+                trimmed(label)
             )
         }
         ResetOutcome::Ambiguous => format!(
             "A banked reset on {} may not have gone through; it will be checked again",
-            quoted(label)
+            trimmed(label)
         ),
     }
 }
@@ -372,8 +444,8 @@ pub fn summary_reset_redeemed(label: &str, outcome: ResetOutcome, automatic: boo
 pub fn summary_paid_api_spill(model: &str, provider_label: &str) -> String {
     format!(
         "No subscription account could serve {}, so paid API {} took over",
-        quoted(model),
-        quoted(provider_label)
+        trimmed(model),
+        trimmed(provider_label)
     )
 }
 
@@ -383,32 +455,32 @@ pub fn summary_signin_needed(label: &str, validation: bool) -> String {
     if validation {
         format!(
             "{} needs to be verified with its provider before it can serve again",
-            quoted(label)
+            trimmed(label)
         )
     } else {
-        format!("{} needs to be signed in again", quoted(label))
+        format!("{} needs to be signed in again", trimmed(label))
     }
 }
 
 /// An account finished signing in.
 pub fn summary_signed_in(label: &str) -> String {
-    format!("{} is signed in and ready", quoted(label))
+    format!("{} is signed in and ready", trimmed(label))
 }
 
 /// An operator changed an account's routing priority.
 pub fn summary_priority_changed(label: &str, priority: RoutingPriority) -> String {
     match priority {
-        RoutingPriority::Rest => format!("{} is resting and takes no requests", quoted(label)),
-        p => format!("{} set to {}", quoted(label), p.plain_label()),
+        RoutingPriority::Rest => format!("{} is resting and takes no requests", trimmed(label)),
+        p => format!("{} set to {}", trimmed(label), p.plain_label()),
     }
 }
 
 /// An operator turned an account on or off.
 pub fn summary_enabled_changed(label: &str, enabled: bool) -> String {
     if enabled {
-        format!("{} turned on", quoted(label))
+        format!("{} turned on", trimmed(label))
     } else {
-        format!("{} turned off", quoted(label))
+        format!("{} turned off", trimmed(label))
     }
 }
 
@@ -454,6 +526,63 @@ mod tests {
         // A quiet gap of at least the spell length starts a new one.
         assert!(th.observe("api", "m", t(340 + PAID_API_SPILL_SPELL_SECS)));
         assert!(!th.observe("api", "m", t(341 + PAID_API_SPILL_SPELL_SECS)));
+    }
+
+    #[test]
+    fn a_long_spill_spell_is_reported_again_every_hour() {
+        let th = SpillThrottle::new();
+        assert!(th.observe("api", "m", t(0)));
+        // Spills every minute, never a quiet gap: re-reported once an hour.
+        let mut reported = vec![];
+        for minute in 1..=150 {
+            if th.observe("api", "m", t(minute * 60)) {
+                reported.push(minute);
+            }
+        }
+        assert_eq!(reported, vec![60, 120]);
+        // A quiet gap still starts a fresh spell (and a fresh hour).
+        let resumed = 150 * 60 + PAID_API_SPILL_SPELL_SECS;
+        assert!(th.observe("api", "m", t(resumed)));
+        let again: Vec<i64> = (1..=60)
+            .filter(|m| th.observe("api", "m", t(resumed + m * 60)))
+            .collect();
+        assert_eq!(again, vec![PAID_API_SPILL_MAX_SPELL_SECS / 60]);
+    }
+
+    #[test]
+    fn signin_transitions_are_noted_once_per_change_by_any_writer() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("a1", crate::SubscriptionProvider::Codex, "Work", "active")
+            .unwrap();
+        let alerts = |db: &Database| {
+            db.query_activity_events(&ActivityQuery {
+                kind: Some(ActivityEventKind::SigninAlert),
+                ..Default::default()
+            })
+            .unwrap()
+            .events
+        };
+        // Two writers in a row (e.g. a rejected refresh, then the poll that
+        // made it): only the first one changed anything.
+        let prior =
+            set_account_status_noting_signin(&db, "a1", "needs_signin", Some("x"), t(0)).unwrap();
+        assert_eq!(prior, "active");
+        let prior =
+            set_account_status_noting_signin(&db, "a1", "needs_signin", Some("y"), t(1)).unwrap();
+        assert_eq!(prior, "needs_signin");
+        let a = alerts(&db);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].severity, ActivitySeverity::Warn);
+        assert_eq!(a[0].summary, "Work needs to be signed in again");
+        assert_eq!(a[0].provider.as_deref(), Some("codex"));
+        assert_eq!(a[0].detail.as_ref().unwrap()["previous_status"], "active");
+        // Other statuses are not sign-in news; validation is.
+        set_account_status_noting_signin(&db, "a1", "error", None, t(2)).unwrap();
+        set_account_status_noting_signin(&db, "a1", "validation_required", None, t(3)).unwrap();
+        assert_eq!(alerts(&db).len(), 2);
+        // An unknown account is an error, and no alert.
+        assert!(set_account_status_noting_signin(&db, "zz", "needs_signin", None, t(4)).is_err());
+        assert_eq!(alerts(&db).len(), 2);
     }
 
     #[test]
