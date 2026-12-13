@@ -128,6 +128,7 @@ impl ControlPlane {
             "usage_stats" => self.usage_stats(args).await,
             "errors_recent" => self.errors_recent(args).await,
             "events_recent" => self.events_recent(args).await,
+            "diagnostics_cache_recent" => self.diagnostics_cache_recent(args).await,
             other => Err(ControlError::NotFound(format!("tool `{other}`"))),
         }
     }

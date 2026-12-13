@@ -333,6 +333,7 @@ pub(crate) fn usage_from(u: &Value) -> Usage {
             .unwrap_or(0),
         cache_read_tokens: cached,
         cache_write_tokens: 0,
+        ..Default::default()
     }
 }
 

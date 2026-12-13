@@ -314,6 +314,19 @@ pub const TOOLS: &[ToolDef] = &[
             }})
         },
     },
+    ToolDef {
+        name: "diagnostics_cache_recent",
+        description: "Recent served replies' prompt-cache diagnostics (cache lane, route switch reason, prefix digests, cache read/write tokens with the 5m/1h split), newest first, looked up by upstream message id and/or time. Held in memory only; private requests are never recorded.",
+        admin: false,
+        schema: || {
+            json!({"type": "object", "properties": {
+                "message_ids": {"type": "array", "maxItems": 256,
+                                "items": {"type": "string", "maxLength": 128}},
+                "since_ms": {"type": "integer"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
+            }, "additionalProperties": false})
+        },
+    },
 ];
 
 pub fn find(name: &str) -> Option<&'static ToolDef> {

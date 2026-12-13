@@ -28,4 +28,4 @@ pub use error::{CoreError, CoreResult};
 pub use provider::{ApiDialect, ModelFamily, SubscriptionProvider};
 pub use secret::{REDACTED, SecretString};
 pub use storage::Database;
-pub use vault::{MasterKey, SecretKind, Vault};
+pub use vault::{DiagnosticHasher, MasterKey, SecretKind, Vault};

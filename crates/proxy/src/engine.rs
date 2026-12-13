@@ -33,6 +33,7 @@ use crate::canonical::{
     CanonicalRequest, ErrorKind, StreamEvent, Usage, classify_credit_body,
     credit_affordable_tokens, extract_error_message, is_explicit_credit_error,
 };
+use crate::diagnostics::{self, CommitDiag, PrefixDiag, RouteSwitchReason, TransportKind};
 use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, gemini};
 use crate::oauth::{
@@ -812,6 +813,11 @@ struct Tracker {
     usage: Usage,
     images: u64,
     capture: SignatureCapture,
+    /// The upstream's message id (`msg_...`, `resp_...`), for joining the
+    /// cache diagnostic log line with client transcripts.
+    message_id: Option<String>,
+    /// Cache diagnostics of the committed reply (see [`crate::diagnostics`]).
+    diag: CommitDiag,
     /// The attempt failed before any byte reached the client and the request
     /// moved on to another target: it is no served request, so it records
     /// only the usage it spent (and nothing when it spent none).
@@ -827,6 +833,11 @@ struct Tracker {
 impl Tracker {
     fn observe(&mut self, ev: &StreamEvent) {
         match ev {
+            StreamEvent::MessageStart { id: Some(id), .. } if self.message_id.is_none() => {
+                if crate::cache_diag::valid_message_id(id) {
+                    self.message_id = Some(id.clone());
+                }
+            }
             StreamEvent::Usage { usage } => self.usage.merge(usage),
             StreamEvent::ImageOutput { .. } => self.images += 1,
             _ => {}
@@ -835,8 +846,74 @@ impl Tracker {
     }
 }
 
+impl Tracker {
+    /// One structured log line and one [`crate::cache_diag::CacheDiagRing`]
+    /// entry per served, non-private reply: diagnostic digests and enums,
+    /// token counts and the upstream message id only. A failed-over attempt
+    /// is no served reply, so it reports nothing.
+    fn report_cache_diag(&self) {
+        if self.failed_over || self.diag.private {
+            return;
+        }
+        let d = &self.diag;
+        let u = &self.usage;
+        self.state
+            .cache_diag_ring
+            .push(crate::cache_diag::CacheDiagEntry {
+                message_id: self.message_id.clone(),
+                at_ms: self.state.clock.now().timestamp_millis(),
+                model: self.model.clone(),
+                cache_cohort: d.cache_cohort.clone(),
+                route_switch_reason: d.route_switch_reason.as_str().to_string(),
+                transport: d.transport.as_str().to_string(),
+                mode: d.mode.to_string(),
+                prefix_hash: d.prefix_hash.clone(),
+                breakpoint_hashes: d.breakpoint_hashes.clone(),
+                prev_prefix_match: d
+                    .prev_prefix_match
+                    .unwrap_or(diagnostics::PrevPrefixMatch::None)
+                    .as_str()
+                    .to_string(),
+                sanitizer_modified: d.sanitizer_modified,
+                session_source: d.session_source.unwrap_or("none").to_string(),
+                cache_read_tokens: u.cache_read_tokens,
+                cache_write_tokens: u.cache_write_tokens,
+                cache_write_5m_tokens: u.cache_write_5m_tokens.unwrap_or(0),
+                cache_write_1h_tokens: u.cache_write_1h_tokens.unwrap_or(0),
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                ttft_ms: d.ttft_ms,
+                wait_ms: d.wait_ms,
+            });
+        tracing::info!(
+            target: "pill_router::cache_diag",
+            message_id = self.message_id.as_deref().unwrap_or(""),
+            model = %self.model,
+            cache_cohort = %d.cache_cohort,
+            route_switch_reason = d.route_switch_reason.as_str(),
+            transport = d.transport.as_str(),
+            mode = d.mode,
+            prefix_hash = d.prefix_hash.as_deref().unwrap_or(""),
+            breakpoint_hashes = d.breakpoint_hashes.as_deref().unwrap_or(""),
+            prev_prefix_match = d.prev_prefix_match.map(|m| m.as_str()).unwrap_or(""),
+            sanitizer_modified = d.sanitizer_modified,
+            session_source = d.session_source.unwrap_or("none"),
+            cache_read_tokens = self.usage.cache_read_tokens,
+            cache_write_tokens = self.usage.cache_write_tokens,
+            cache_write_5m_tokens = ?self.usage.cache_write_5m_tokens,
+            cache_write_1h_tokens = ?self.usage.cache_write_1h_tokens,
+            input_tokens = self.usage.input_tokens,
+            output_tokens = self.usage.output_tokens,
+            ttft_ms = d.ttft_ms,
+            wait_ms = d.wait_ms,
+            "cache diagnostic"
+        );
+    }
+}
+
 impl Drop for Tracker {
     fn drop(&mut self) {
+        self.report_cache_diag();
         if self.failed_over && self.usage == Usage::default() && self.images == 0 {
             return;
         }
@@ -2042,6 +2119,23 @@ struct Engine<'a> {
     transient_failure: AtomicBool,
     /// Upstream credit failures seen by this request, across targets.
     credit: parking_lot::Mutex<CreditFailure>,
+    /// SHA-256 of the session key (never the key itself), when there is one.
+    session_hash: Option<String>,
+    /// The current attempt's outbound prefix analysis; `None` when private.
+    diag_pending: Option<PrefixDiag>,
+    /// The current attempt's body had a foreign signature removed or replaced.
+    sanitizer_modified: bool,
+    /// The current attempt is an HTTP OAuth account served through its
+    /// harness instead (terse 429 or its memo).
+    transport_fallback: bool,
+    /// Vault id of the API key the current attempt sends with.
+    api_key_id: Option<String>,
+    /// Time this request spent waiting out its sticky target's short locks.
+    waited_ms: u64,
+    /// Why the current attempt failed, as a route switch reason (first wins).
+    attempt_fail: parking_lot::Mutex<Option<RouteSwitchReason>>,
+    /// Why the session's sticky target failed during this request.
+    sticky_fail: Option<RouteSwitchReason>,
 }
 
 impl<'a> Engine<'a> {
@@ -2069,6 +2163,138 @@ impl<'a> Engine<'a> {
         self.ctx.endpoint.client_dialect()
     }
 
+    /// Reset the per-attempt diagnostic state before trying a target.
+    fn begin_attempt(&mut self) {
+        self.diag_pending = None;
+        self.sanitizer_modified = false;
+        self.transport_fallback = false;
+        self.api_key_id = None;
+        *self.attempt_fail.lock() = None;
+    }
+
+    /// Note why the current attempt failed (the first reason wins).
+    fn note_attempt_fail(&self, reason: RouteSwitchReason) {
+        self.attempt_fail.lock().get_or_insert(reason);
+    }
+
+    /// Why the current attempt failed, if it said.
+    fn attempt_fail(&self) -> Option<RouteSwitchReason> {
+        *self.attempt_fail.lock()
+    }
+
+    /// Note why the sticky target failed in this request (the first wins).
+    fn note_sticky_fail(&mut self, reason: RouteSwitchReason) {
+        self.sticky_fail.get_or_insert(reason);
+    }
+
+    /// The session's last committed prefix state (none when private).
+    fn prev_prefix(&self) -> Option<diagnostics::PrevPrefixState> {
+        if self.ctx.private {
+            return None;
+        }
+        let h = self.session_hash.as_deref()?;
+        self.state.cache_prefixes.get(&self.plan.model, h)
+    }
+
+    /// Analyse the outbound JSON body this attempt is about to send.
+    fn note_outbound_json(
+        &mut self,
+        dialect: ApiDialect,
+        upstream_model: &str,
+        anthropic_beta: Option<&str>,
+        body: &Value,
+    ) {
+        self.diag_pending = if self.ctx.private {
+            None
+        } else {
+            let prev = self.prev_prefix();
+            Some(diagnostics::analyze_json(
+                &self.state.vault,
+                dialect,
+                upstream_model,
+                anthropic_beta,
+                body,
+                prev.as_ref(),
+            ))
+        };
+    }
+
+    /// Analyse the harness request this attempt is about to send.
+    fn note_outbound_canonical(&mut self, upstream_model: &str, req: &CanonicalRequest) {
+        self.diag_pending = if self.ctx.private {
+            None
+        } else {
+            let prev = self.prev_prefix();
+            Some(diagnostics::analyze_canonical(
+                &self.state.vault,
+                upstream_model,
+                req,
+                prev.as_ref(),
+            ))
+        };
+    }
+
+    /// The committed reply's diagnostics.
+    fn commit_diag(&self, t: &Target<'_>, passthrough: bool, ttft_ms: f64) -> CommitDiag {
+        let transport = match (t.api, t.upstream_dialect) {
+            (Some(_), _) => TransportKind::Api,
+            (None, None) => TransportKind::Acp,
+            (None, Some(_)) => TransportKind::HttpOauth,
+        };
+        let mode = match transport {
+            TransportKind::Acp => "acp",
+            _ if passthrough => "passthrough",
+            _ => "translated",
+        };
+        let lane = match t.api {
+            Some(p) => format!(
+                "api:{}:{}",
+                p.id,
+                self.api_key_id.as_deref().unwrap_or("nokey")
+            ),
+            None => t.key.clone(),
+        };
+        let private = self.ctx.private;
+        let pending = self.diag_pending.as_ref().filter(|_| !private);
+        CommitDiag {
+            private,
+            cache_cohort: diagnostics::cache_cohort(&self.state.vault, transport, &lane),
+            route_switch_reason: diagnostics::route_switch_reason(
+                &self.plan.affinity,
+                &t.key,
+                self.transport_fallback,
+                self.waited_ms,
+                self.sticky_fail,
+            ),
+            transport,
+            mode,
+            prefix_hash: pending.map(PrefixDiag::prefix_hash),
+            breakpoint_hashes: pending.and_then(PrefixDiag::breakpoint_header),
+            prev_prefix_match: pending.map(|p| p.prev_match),
+            sanitizer_modified: self.sanitizer_modified,
+            session_source: self
+                .ctx
+                .session
+                .as_ref()
+                .map(|s| diagnostics::session_source_str(s.source)),
+            ttft_ms: ttft_ms.max(0.0).round() as u64,
+            wait_ms: self.waited_ms,
+        }
+    }
+
+    /// The reply committed: remember the session's prefix for its next turn.
+    /// Never for private requests, failed attempts or drained failovers.
+    fn record_committed_prefix(&self) {
+        if self.ctx.private {
+            return;
+        }
+        if let (Some(h), Some(p)) = (&self.session_hash, &self.diag_pending) {
+            self.state
+                .cache_prefixes
+                .record(&self.plan.model, h, p.state());
+        }
+    }
+
     /// Build the upstream body for `dialect`: passthrough of the client body or a translation.
     /// `producer` is the family of the upstream model that will answer.
     ///
@@ -2094,13 +2320,13 @@ impl<'a> Engine<'a> {
                 o.insert("model".into(), json!(upstream_model));
             }
             // Same-dialect passthrough still never forwards a foreign signature.
-            sanitize_passthrough_json(
+            self.sanitizer_modified = sanitize_passthrough_json(
                 &mut b,
                 dialect,
                 producer,
                 self.ctx.ns(),
                 &self.state.signatures,
-            );
+            ) > 0;
             if dialect == ApiDialect::OpenaiChat && self.ctx.client_stream {
                 self.strip_usage_chunk = ensure_stream_usage(&mut b);
             }
@@ -2109,7 +2335,8 @@ impl<'a> Engine<'a> {
         let mut c = self.canonical()?;
         c.check_image_urls()?;
         c.stream = self.ctx.client_stream || dialect == ApiDialect::AnthropicMessages;
-        sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures);
+        self.sanitizer_modified =
+            sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures) > 0;
         if inline_images || dialect == ApiDialect::GeminiNative {
             self.state
                 .fetcher
@@ -2241,6 +2468,14 @@ impl<'a> Engine<'a> {
     ) {
         self.record_rejection(t, kind, status, msg);
         self.note_failed_attempt(kind, status);
+        self.note_attempt_fail(match kind {
+            ErrorKind::QuotaExhausted => RouteSwitchReason::FailoverExhausted,
+            ErrorKind::Auth => RouteSwitchReason::FailoverHardLock,
+            // An upstream status locks the target; a network or in-stream
+            // failure is an attempt error.
+            ErrorKind::Transient if status.is_some() => RouteSwitchReason::FailoverTransientLock,
+            _ => RouteSwitchReason::FailoverAttemptError,
+        });
         match kind {
             ErrorKind::QuotaExhausted => {
                 self.state
@@ -2350,8 +2585,10 @@ impl<'a> Engine<'a> {
     ) -> Outcome {
         let state = self.state.clone();
         let drains = matches!(mode, Mode::Translate) && !self.ctx.client_stream;
+        let diag = self.commit_diag(t, matches!(mode, Mode::Passthrough), ttft_ms);
         if !drains {
             self.note_committed(t, ttft_ms);
+            self.record_committed_prefix();
         }
         // A half-open probe that made progress frees its slot now, so other
         // requests are not refused for a whole (possibly long) stream. The
@@ -2392,6 +2629,8 @@ impl<'a> Engine<'a> {
             usage: Usage::default(),
             images: 0,
             capture: SignatureCapture::new(producer),
+            message_id: None,
+            diag: diag.clone(),
             failed_over: false,
             _session: Some(state.router.session_started(&t.key)),
             _provider: provider_guard,
@@ -2504,6 +2743,7 @@ impl<'a> Engine<'a> {
                 let mut resp = Response::new(Body::from_stream(body));
                 resp.headers_mut()
                     .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                diag.apply_headers(resp.headers_mut());
                 Outcome::Done(resp)
             }
             Mode::Translate if self.ctx.client_stream => {
@@ -2564,6 +2804,7 @@ impl<'a> Engine<'a> {
                 );
                 resp.headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                diag.apply_headers(resp.headers_mut());
                 Outcome::Done(resp)
             }
             Mode::Translate => {
@@ -2592,6 +2833,7 @@ impl<'a> Engine<'a> {
                 if let Some((kind, code, msg)) = drained_failover(&drained) {
                     settle.penalize(kind, code, &msg);
                     self.note_failed_attempt(kind, None);
+                    self.note_attempt_fail(RouteSwitchReason::FailoverAttemptError);
                     // The request is still in flight on its next target.
                     self.request_guard = tracker._request.take();
                     tracker.failed_over = true;
@@ -2605,6 +2847,7 @@ impl<'a> Engine<'a> {
                     return Outcome::Next(msg);
                 }
                 self.note_committed(t, ttft_ms);
+                self.record_committed_prefix();
                 match &drained {
                     Drained::Done { assembled, .. } => match &assembled.error {
                         // Not retryable elsewhere (see `drained_failover`):
@@ -2622,7 +2865,9 @@ impl<'a> Engine<'a> {
                     ),
                 }
                 drop(tracker);
-                Outcome::Done(drained_response(client, &model, keep, drained))
+                let mut resp = drained_response(client, &model, keep, drained);
+                diag.apply_headers(resp.headers_mut());
+                Outcome::Done(resp)
             }
         }
     }
@@ -2917,19 +3162,26 @@ impl<'a> Engine<'a> {
             }
         };
         let defaulted = prepare_api_body(&mut body, p, &upstream_model, defaulted);
+        self.note_outbound_json(
+            p.dialect,
+            &upstream_model,
+            self.ctx.anthropic_beta.as_deref(),
+            &body,
+        );
         let body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(p.timeout_secs);
         let keys = self.state.pool.keys(&p.id);
-        let key_iter: Vec<Option<String>> = if keys.is_empty() {
-            vec![None]
+        let key_iter: Vec<(Option<String>, Option<String>)> = if keys.is_empty() {
+            vec![(None, None)]
         } else {
             keys.iter()
-                .map(|(_, k)| Some(k.expose().to_string()))
+                .map(|(id, k)| (Some(id.clone()), Some(k.expose().to_string())))
                 .collect()
         };
         let mut last = String::new();
         let mut credit = KeyCredit::default();
-        for key in key_iter {
+        for (key_id, key) in key_iter {
+            self.api_key_id = key_id;
             let headers = auth_headers(p, key.as_deref(), self.ctx.anthropic_beta.as_deref());
             let mut payload = body_bytes.clone();
             // A router-chosen cap the key's credit cannot reserve gets one
@@ -3018,6 +3270,7 @@ impl<'a> Engine<'a> {
                     text,
                 )) => {
                     self.record_rejection(&target, kind, status, &text);
+                    self.note_attempt_fail(RouteSwitchReason::FailoverExhausted);
                     credit.note(kind, status, &headers, &text);
                     last = text;
                     continue;
@@ -3117,8 +3370,10 @@ impl<'a> Engine<'a> {
                 model = %self.plan.model,
                 "recent terse 429 on Anthropic HTTP OAuth; using the ACP harness backend directly"
             );
+            self.transport_fallback = true;
             match self.run_backend(acct).await {
                 Ok(Outcome::Client(_)) | Err(_) => {
+                    self.transport_fallback = false;
                     self.state
                         .terse_oauth_memo
                         .evict(&acct.id, &self.plan.model);
@@ -3180,6 +3435,14 @@ impl<'a> Engine<'a> {
         // still gets JSON because `mode_for` then picks `Mode::Translate` and
         // `commit` assembles the SSE reply.
         normalize_oauth_body(acct.provider, compact, &mut body);
+        let beta = ot
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+            .map(|(_, v)| v.clone())
+            .or_else(|| self.ctx.anthropic_beta.clone());
+        let upstream_model = self.plan.model.clone();
+        self.note_outbound_json(ot.dialect, &upstream_model, beta.as_deref(), &body);
         let body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(600);
         let mut refreshed = false;
@@ -3350,6 +3613,7 @@ impl<'a> Engine<'a> {
                     if scoped_weekly_matches_model(&scope, &self.plan.model) {
                         // The scoped bucket now keeps this model off the
                         // account; other models on it are unaffected.
+                        self.note_attempt_fail(RouteSwitchReason::FailoverExhausted);
                         self.record_rejection(&target, ErrorKind::QuotaExhausted, status, &text);
                     } else {
                         // A scope that does not match this model: back off
@@ -3357,6 +3621,7 @@ impl<'a> Engine<'a> {
                         // pause is capped (a weekly limit's Retry-After can be
                         // days) and is not a sign the account is failing, so
                         // it does not count toward escalation.
+                        self.note_attempt_fail(RouteSwitchReason::FailoverTransientLock);
                         self.record_rejection(&target, ErrorKind::Transient, status, &text);
                         let cap = ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS);
                         let pause = retry_hint(&headers, &text)
@@ -3390,11 +3655,12 @@ impl<'a> Engine<'a> {
                             model = %self.plan.model,
                             "Anthropic HTTP OAuth returned terse 429; falling back to ACP harness backend"
                         );
+                        self.transport_fallback = true;
                         match self.run_backend(acct).await {
                             // The harness refusing the request's shape or declining
                             // it must not end failover or skip the account unlocked:
                             // treat it as the original 429 below, which records it.
-                            Ok(Outcome::Client(_)) | Err(_) => {}
+                            Ok(Outcome::Client(_)) | Err(_) => self.transport_fallback = false,
                             Ok(o) => {
                                 // The harness took over (whatever it answered): no
                                 // lock for the 429, but the refusal stays visible.
@@ -3435,6 +3701,7 @@ impl<'a> Engine<'a> {
                         )
                         .is_some()
                     {
+                        self.note_attempt_fail(RouteSwitchReason::FailoverExhausted);
                         self.record_rejection(&target, ErrorKind::QuotaExhausted, status, &text);
                         return Outcome::Next(text);
                     }
@@ -3504,12 +3771,14 @@ impl<'a> Engine<'a> {
             api: None,
             account: Some(acct),
         };
-        sanitize_signatures(
+        self.sanitizer_modified = sanitize_signatures(
             &mut req,
             target.family(),
             self.ctx.ns(),
             &self.state.signatures,
-        );
+        ) > 0;
+        let upstream_model = self.plan.model.clone();
+        self.note_outbound_canonical(&upstream_model, &req);
         let started = Instant::now();
         let first_progress = std::time::Duration::from_secs(
             self.cfg
@@ -3596,6 +3865,7 @@ impl<'a> Engine<'a> {
     ) -> Result<Outcome, String> {
         Ok(match &e {
             ExecError::QuotaExhausted { reset_at } => {
+                self.note_attempt_fail(RouteSwitchReason::FailoverExhausted);
                 record_error(
                     self.state,
                     ErrorProvenance::Upstream,
@@ -3631,6 +3901,7 @@ impl<'a> Engine<'a> {
             ExecError::RateLimited { retry_at } => {
                 let retry = retry_at.map(|t| t - self.state.router.now());
                 let retry = retry.filter(|d| *d > ChronoDuration::zero());
+                self.note_attempt_fail(RouteSwitchReason::FailoverTransientLock);
                 self.reject(
                     target,
                     sent_at,
@@ -3681,7 +3952,10 @@ impl<'a> Engine<'a> {
                 }
             }
             // Busy, not failing: no lock, no failure count, no retry blip.
-            ExecError::Busy(m) => Outcome::Next(m.clone()),
+            ExecError::Busy(m) => {
+                self.note_attempt_fail(RouteSwitchReason::FailoverBusy);
+                Outcome::Next(m.clone())
+            }
             ExecError::Client(m) => Outcome::Client(error_response(
                 self.client(),
                 StatusCode::BAD_REQUEST,
@@ -3918,6 +4192,18 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         strip_usage_chunk: false,
         transient_failure: AtomicBool::new(false),
         credit: parking_lot::Mutex::new(CreditFailure::default()),
+        session_hash: ctx
+            .session
+            .as_ref()
+            .filter(|_| !ctx.private)
+            .map(|s| session_hash(&s.value)),
+        diag_pending: None,
+        sanitizer_modified: false,
+        transport_fallback: false,
+        api_key_id: None,
+        waited_ms: 0,
+        attempt_fail: parking_lot::Mutex::new(None),
+        sticky_fail: None,
     };
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip
@@ -3936,6 +4222,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let sticky = sticky_lead(&plan).map(str::to_string);
     // Time this request may spend waiting on its sticky account's short locks.
     let mut wait_budget_ms = cfg.affinity.short_lock_wait_ms;
+    let wait_budget_start = wait_budget_ms;
     // Targets that answered with an empty completion, across all tiers.
     let mut empty_attempts = 0usize;
     for tier in &plan.tiers {
@@ -3946,22 +4233,40 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         continue;
                     };
                     considered += 1;
+                    let key = cand.key();
+                    let is_sticky = sticky.as_deref() == Some(key.as_str());
                     let via_oauth = crate::oauth::http_oauth_allowed(acct).is_ok();
                     if client_tools && !via_oauth {
                         // No `last` here: should the request still end in a
                         // 503, its detail must be why the targets that could
                         // run the tools failed, never "tools unsupported".
                         tool_skips += 1;
+                        if is_sticky {
+                            engine.note_sticky_fail(RouteSwitchReason::FailoverAttemptError);
+                        }
                         continue;
                     }
-                    let key = cand.key();
                     // WaitThenUse: wait out the short lock, but skip the target
                     // when it turned hard or grew past the budget meanwhile.
-                    if cand.wait_ms.is_some()
-                        && !wait_out_lock(state, &key, &mut wait_budget_ms).await
-                    {
-                        last = format!("{key} stayed locked past the wait budget");
-                        continue;
+                    if cand.wait_ms.is_some() {
+                        let waited = wait_out_lock(state, &key, &mut wait_budget_ms).await;
+                        engine.waited_ms = wait_budget_start.saturating_sub(wait_budget_ms);
+                        if !waited {
+                            if is_sticky {
+                                let hard = state
+                                    .router
+                                    .locks()
+                                    .get(&key, state.router.now())
+                                    .is_some_and(|l| l.kind == LockKind::Hard);
+                                engine.note_sticky_fail(if hard {
+                                    RouteSwitchReason::FailoverHardLock
+                                } else {
+                                    RouteSwitchReason::FailoverTransientLock
+                                });
+                            }
+                            last = format!("{key} stayed locked past the wait budget");
+                            continue;
+                        }
                     }
                     // Another request may have found this model off the
                     // account's plan since the route was planned (or while
@@ -3973,6 +4278,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         .get(&pair, state.router.now())
                         .filter(|l| l.kind == LockKind::Hard)
                     {
+                        if is_sticky {
+                            engine.note_sticky_fail(RouteSwitchReason::FailoverHardLock);
+                        }
                         last = l.reason.clone();
                         unsupported.insert(key, l.reason);
                         if client_tools {
@@ -3984,11 +4292,21 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     loop {
                         let attempt_at = state.router.now();
                         engine.transient_failure.store(false, Ordering::Relaxed);
+                        engine.begin_attempt();
                         let outcome = if via_oauth {
                             engine.attempt_oauth(acct, client_tools).await
                         } else {
                             engine.attempt_backend(acct).await
                         };
+                        if is_sticky && !matches!(outcome, Outcome::Done(_) | Outcome::Client(_)) {
+                            let fallback = match outcome {
+                                Outcome::ModelUnsupported { .. } => {
+                                    RouteSwitchReason::FailoverHardLock
+                                }
+                                _ => RouteSwitchReason::FailoverAttemptError,
+                            };
+                            engine.note_sticky_fail(engine.attempt_fail().unwrap_or(fallback));
+                        }
                         match outcome {
                             Outcome::Done(r) | Outcome::Client(r) => return r,
                             Outcome::Next(e) => last = e,
@@ -4038,9 +4356,13 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             && state.router.locks().get(&key, now).is_some_and(|l| {
                                 l.kind == LockKind::Transient && l.rejected_at >= attempt_at
                             });
-                        if blip && wait_out_lock(state, &key, &mut wait_budget_ms).await {
-                            retried = true;
-                            continue;
+                        if blip {
+                            let waited = wait_out_lock(state, &key, &mut wait_budget_ms).await;
+                            engine.waited_ms = wait_budget_start.saturating_sub(wait_budget_ms);
+                            if waited {
+                                retried = true;
+                                continue;
+                            }
                         }
                         break;
                     }
@@ -4052,16 +4374,29 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         continue;
                     };
                     considered += 1;
+                    let is_sticky = sticky.as_deref() == Some(api_key(&id).as_str());
                     let estimate = estimate_cost_usd(&p.pricing, &ctx.body, ctx.body_len);
                     let admission =
                         match state.pool.admit(p, p.upstream_model(&plan.model), estimate) {
                             Ok(a) => a,
                             Err(reason) => {
+                                if is_sticky {
+                                    engine.note_sticky_fail(RouteSwitchReason::FailoverExhausted);
+                                }
                                 last = format!("provider `{id}` skipped: {}", reason.as_str());
                                 continue;
                             }
                         };
-                    match engine.attempt_api(p, admission).await {
+                    engine.begin_attempt();
+                    let outcome = engine.attempt_api(p, admission).await;
+                    if is_sticky && !matches!(outcome, Outcome::Done(_) | Outcome::Client(_)) {
+                        engine.note_sticky_fail(
+                            engine
+                                .attempt_fail()
+                                .unwrap_or(RouteSwitchReason::FailoverAttemptError),
+                        );
+                    }
+                    match outcome {
                         Outcome::Done(r) | Outcome::Client(r) => return r,
                         Outcome::Next(e) => last = e,
                         // Only subscription accounts report plan refusals;

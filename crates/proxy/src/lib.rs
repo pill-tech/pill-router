@@ -17,8 +17,10 @@
 //! (`/v1/messages`, `/v1beta/models/{model}:generateContent` are appended).
 
 pub mod backend;
+pub mod cache_diag;
 pub mod canonical;
 pub mod capabilities;
+pub mod diagnostics;
 pub mod dialect;
 pub mod engine;
 pub mod handlers;
@@ -45,6 +47,9 @@ pub fn build_http_client(connect_timeout: std::time::Duration) -> reqwest::Clien
 }
 
 pub use backend::{CanonicalStream, ExecContext, ExecError, SubscriptionBackend};
+pub use cache_diag::{
+    CACHE_DIAG_RING_CAP, CacheDiagEntry, CacheDiagLookup, CacheDiagQuery, CacheDiagRing,
+};
 pub use canonical::{
     CanonMessage, CanonicalRequest, ContentPart, ErrorKind, ImageSource, Role, StreamEvent, Usage,
 };

@@ -153,6 +153,10 @@ pub struct ProxyInner {
     pub clock: SharedClock,
     /// Pairs whose HTTP OAuth was just refused with a terse 429 (see [`TerseOAuthMemo`]).
     pub terse_oauth_memo: TerseOAuthMemo,
+    /// Each session's last committed cacheable prefix (digests only).
+    pub cache_prefixes: crate::diagnostics::CachePrefixTracker,
+    /// Recent served replies' cache diagnostics, for message id lookups.
+    pub cache_diag_ring: crate::cache_diag::CacheDiagRing,
     refresher: parking_lot::RwLock<Option<Arc<dyn CredentialRefresher>>>,
     subscription_gate: parking_lot::RwLock<Option<SubscriptionGate>>,
 }
@@ -244,6 +248,8 @@ impl ProxyState {
             inflight: InFlight::default(),
             clock: d.clock,
             terse_oauth_memo: TerseOAuthMemo::default(),
+            cache_prefixes: Default::default(),
+            cache_diag_ring: Default::default(),
             refresher: parking_lot::RwLock::new(d.refresher),
             subscription_gate: parking_lot::RwLock::new(None),
         }))
