@@ -648,3 +648,58 @@ async fn models_refresh_reports_sources_without_secrets() {
     assert!(v["errors"].as_array().unwrap().is_empty(), "{v}");
     assert_eq!(v["passive_sources"][0]["source_id"], "ag-1");
 }
+
+#[tokio::test]
+async fn planner_input_holds_only_hard_locks_and_judges_fallback_per_provider() {
+    use pill_router_core::routing::{LockKind, account_key};
+    use std::collections::BTreeMap;
+    let h = harness().await;
+    let locks = h.services.pool.locks();
+    let now = h.services.pool.now();
+    // `cc-1` is out of quota for 2h; `ag-1` only had a 30s overload.
+    locks.observe_rejection(
+        &account_key("cc-1"),
+        LockKind::Hard,
+        now,
+        now + Duration::hours(2),
+        "EXHAUSTED:seven_day",
+    );
+    locks.observe_rejection(
+        &account_key("ag-1"),
+        LockKind::Transient,
+        now,
+        now + Duration::seconds(30),
+        "529",
+    );
+    let input = h.services.control.planner_input(None).unwrap();
+    // The hourly simulation holds back only the hard-locked account: a
+    // seconds-long overload must never read as an hour's outage.
+    assert_eq!(
+        input.active_locks,
+        BTreeMap::from([("cc-1".to_string(), now + Duration::hours(2))])
+    );
+    // Every provider is judged on its own routes, accounts or not: only
+    // Claude Code's route spills onto the enabled `mock` API provider.
+    let expect = |claude: bool| -> BTreeMap<SubscriptionProvider, bool> {
+        SubscriptionProvider::ALL
+            .iter()
+            .map(|&p| (p, claude && p == SubscriptionProvider::ClaudeCode))
+            .collect()
+    };
+    assert_eq!(input.api_fallback_by_provider, expect(true));
+    assert!(input.api_fallback_available);
+
+    // A disabled API provider is skipped by the router: no fallback left.
+    h.services
+        .config
+        .update(|c| {
+            for p in c.api_providers.iter_mut() {
+                p.enabled = false;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let input = h.services.control.planner_input(None).unwrap();
+    assert_eq!(input.api_fallback_by_provider, expect(false));
+    assert!(!input.api_fallback_available);
+}

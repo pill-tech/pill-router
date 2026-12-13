@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use pill_router_core::config::{AccountConfig, PlannerConfig};
 use pill_router_core::grants::{BankedGrant, EffectiveConsume, ResetPolicyConfig};
@@ -26,7 +27,17 @@ pub struct PlannerInput {
     /// Historical calibration samples (current-window samples are derived automatically).
     pub calibration_samples: Vec<CalibrationSample>,
     /// Whether demand subscriptions cannot serve spills onto a paid API tier.
+    /// The default for providers missing from `api_fallback_by_provider`.
     pub api_fallback_available: bool,
+    /// Per provider: whether its routes fall back to a paid API tier once
+    /// its subscriptions run out. Providers missing here use
+    /// `api_fallback_available`.
+    pub api_fallback_by_provider: BTreeMap<SubscriptionProvider, bool>,
+    /// Hard (quota-exhausted) account-wide locks active now (account id ->
+    /// end). A locked account serves nothing in the hourly simulation until
+    /// its lock ends, whatever its last quota reading. Transient overload
+    /// locks (seconds long) never belong here.
+    pub active_locks: BTreeMap<String, DateTime<Utc>>,
     /// Exact simulated horizon in hours (clamped to `1..=720`). `None` uses
     /// `config.horizon_days * 24`.
     pub horizon_hours: Option<usize>,
@@ -57,6 +68,8 @@ impl PlannerInput {
             config: PlannerConfig::default(),
             calibration_samples: Vec::new(),
             api_fallback_available: true,
+            api_fallback_by_provider: BTreeMap::new(),
+            active_locks: BTreeMap::new(),
             horizon_hours: None,
         }
     }

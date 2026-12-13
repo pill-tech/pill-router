@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::RouterConfig;
 use pill_router_core::quota::{AccountQuota, BucketKey};
-use pill_router_core::routing::{PlannedTierKind, TierTarget, account_key};
+use pill_router_core::routing::{LockKind, PlannedTierKind, TierTarget, account_key};
 use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
 use pill_router_planner::{
     AccountCapacity, AccountState, ApiProviderSpend, Calibration, ForecastOptions, PlannerInput,
@@ -133,6 +133,24 @@ impl ControlPlane {
                     .locks()
                     .get(&account_key(&a.id), now)
                     .filter(|l| l.until > now)
+                    .map(|l| (a.id.clone(), l.until))
+            })
+            .collect()
+    }
+
+    /// Hard (quota-exhausted) account-wide locks active now (account id ->
+    /// end): what the planner's hourly simulation holds accounts back for.
+    /// Transient overload locks last seconds, so they stay out of it.
+    pub(crate) fn hard_account_locks(&self) -> BTreeMap<String, DateTime<Utc>> {
+        let cfg = self.config.current();
+        let now = self.clock.now();
+        cfg.accounts
+            .iter()
+            .filter_map(|a| {
+                self.router
+                    .locks()
+                    .get(&account_key(&a.id), now)
+                    .filter(|l| l.kind == LockKind::Hard && l.until > now)
                     .map(|l| (a.id.clone(), l.until))
             })
             .collect()
