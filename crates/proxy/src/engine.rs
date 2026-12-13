@@ -339,6 +339,47 @@ fn client_tools_unsupported_response(
     )
 }
 
+/// Whether `key` names a Claude Code account.
+fn is_claude_code_account(cfg: &RouterConfig, key: &str) -> bool {
+    key.strip_prefix("acct:")
+        .and_then(|id| cfg.account(id))
+        .is_some_and(|a| a.provider == SubscriptionProvider::ClaudeCode)
+}
+
+/// The client 400 when Anthropic refused the request's shape over Claude
+/// Code HTTP OAuth (terse 429) and no other target can serve it. Not
+/// retryable; names only the model the client asked for.
+fn oauth_transport_refused_response(client: ApiDialect, model: &str, has_tools: bool) -> Response {
+    let msg = if has_tools {
+        format!(
+            "Anthropic HTTP OAuth refused this request with client-side tools for `{model}` \
+             (terse 429) and no non-OAuth API provider is available; configure an API-key \
+             provider or send a tool-free request"
+        )
+    } else {
+        format!(
+            "Anthropic HTTP OAuth refused this request shape for `{model}` (terse 429) and no \
+             non-OAuth API provider is available"
+        )
+    };
+    let mut resp = error_response(
+        client,
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        &msg,
+    );
+    let h = resp.headers_mut();
+    h.insert(
+        header::HeaderName::from_static("x-pill-router-error"),
+        HeaderValue::from_static("oauth_terse_429_unsupported"),
+    );
+    h.insert(
+        header::HeaderName::from_static("x-should-retry"),
+        HeaderValue::from_static("false"),
+    );
+    resp
+}
+
 /// The client 400 for a model no account's plan in the route includes.
 fn model_unsupported_response(
     state: &ProxyState,
@@ -989,7 +1030,21 @@ enum Outcome {
         response: Response,
         reason: String,
     },
+    /// Anthropic refused a Claude Code account's raw HTTP OAuth transport
+    /// with its terse 429 on a request the ACP harness cannot take over
+    /// (client-side `tools`, compaction, or a body that does not parse to the
+    /// neutral form). Not the account's fault: it is neither locked nor
+    /// counted as a failure, and every other Claude Code HTTP OAuth account
+    /// would refuse the same request, so failover skips them.
+    /// The string is a short fixed reason, never upstream text.
+    OAuthTransportRefused(String),
 }
+
+/// Why a [`Outcome::OAuthTransportRefused`] happened, for the error ledger and
+/// as the failover loop's last error.
+const OAUTH_TRANSPORT_REFUSED: &str = "Anthropic refused HTTP OAuth with a terse 429 on a request \
+     shape the ACP harness cannot take over; skipped remaining Claude HTTP OAuth accounts \
+     without locking";
 
 /// How the client response is produced from the upstream.
 enum Mode {
@@ -3717,12 +3772,18 @@ impl<'a> Engine<'a> {
                     // the request through its harness, unlocked. A passthrough body
                     // that does not parse to the neutral form cannot reach the harness,
                     // nor is it retried there when the harness just declined it.
-                    if status == Some(StatusCode::TOO_MANY_REQUESTS)
-                        && harness_ok
-                        && !harness_declined
-                        && is_anthropic_terse_oauth_429(acct.provider, &headers, &text)
-                        && self.has_valid_canonical()
-                    {
+                    let terse = status == Some(StatusCode::TOO_MANY_REQUESTS)
+                        && is_anthropic_terse_oauth_429(acct.provider, &headers, &text);
+                    // A request shape no harness can take over (client-side
+                    // `tools`, compaction, or a body that does not parse to
+                    // the neutral form), which every Claude Code HTTP OAuth
+                    // account refuses alike: never lock (or count a strike
+                    // against) a healthy account for it, and stop the fanout
+                    // across its siblings.
+                    if terse && (client_tools || compact || !self.has_valid_canonical()) {
+                        return self.oauth_transport_refused(acct, &target, client_tools, compact);
+                    }
+                    if terse && harness_ok && !harness_declined {
                         tracing::warn!(
                             account = %acct.id,
                             model = %self.plan.model,
@@ -3784,6 +3845,35 @@ impl<'a> Engine<'a> {
                 }
             };
         }
+    }
+
+    /// [`Outcome::OAuthTransportRefused`] for `acct`'s terse 429: one
+    /// visible, unlocked error event; no lock, no strike, no affinity change.
+    fn oauth_transport_refused(
+        &self,
+        acct: &AccountConfig,
+        target: &Target<'_>,
+        client_tools: bool,
+        compact: bool,
+    ) -> Outcome {
+        record_error(
+            self.state,
+            ErrorProvenance::Upstream,
+            &self.plan.model,
+            Some(&target.key),
+            Some(429),
+            "oauth_terse_429_unfallbackable",
+            OAUTH_TRANSPORT_REFUSED,
+        );
+        tracing::warn!(
+            account = %acct.id,
+            model = %self.plan.model,
+            has_tools = client_tools,
+            compact,
+            "Anthropic HTTP OAuth returned terse 429 on a request the ACP harness cannot take; \
+             skipping Claude HTTP OAuth accounts without locking"
+        );
+        Outcome::OAuthTransportRefused(OAUTH_TRANSPORT_REFUSED.to_string())
     }
 
     async fn attempt_backend(&mut self, acct: &'a AccountConfig) -> Outcome {
@@ -4298,6 +4388,14 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let wait_budget_start = wait_budget_ms;
     // Targets that answered with an empty completion, across all tiers.
     let mut empty_attempts = 0usize;
+    // Anthropic refused this request's shape over Claude Code HTTP OAuth
+    // (terse 429, no harness fallback): the other such accounts are skipped.
+    let mut claude_oauth_transport_refused = false;
+    // A target other than a Claude Code HTTP OAuth account failed for now
+    // (it was locked, ran empty, or was skipped as out of service), so a
+    // retry may succeed: a refused request then still ends in a retryable
+    // 503, never a 400.
+    let mut other_retryable = false;
     for tier in &plan.tiers {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
@@ -4314,6 +4412,17 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         // 503, its detail must be why the targets that could
                         // run the tools failed, never "tools unsupported".
                         tool_skips += 1;
+                        if is_sticky {
+                            engine.note_sticky_fail(RouteSwitchReason::FailoverAttemptError);
+                        }
+                        continue;
+                    }
+                    let claude_oauth =
+                        via_oauth && acct.provider == SubscriptionProvider::ClaudeCode;
+                    // Anthropic already refused this request's shape over
+                    // Claude Code HTTP OAuth: every such account would refuse
+                    // it alike. Skip without a request, lock or error event.
+                    if claude_oauth && claude_oauth_transport_refused {
                         if is_sticky {
                             engine.note_sticky_fail(RouteSwitchReason::FailoverAttemptError);
                         }
@@ -4338,6 +4447,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 });
                             }
                             last = format!("{key} stayed locked past the wait budget");
+                            other_retryable |= !claude_oauth;
                             continue;
                         }
                     }
@@ -4382,7 +4492,19 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         }
                         match outcome {
                             Outcome::Done(r) | Outcome::Client(r) => return r,
-                            Outcome::Next(e) => last = e,
+                            Outcome::Next(e) => {
+                                // A lock means the target failed (a decline,
+                                // such as no harness, leaves none).
+                                other_retryable |= !claude_oauth
+                                    && state.router.locks().get(&key, state.router.now()).is_some();
+                                last = e;
+                            }
+                            // Never waited out or retried on this account.
+                            Outcome::OAuthTransportRefused(e) => {
+                                claude_oauth_transport_refused = true;
+                                last = e;
+                                break;
+                            }
                             // Not a blip: never retried on this account.
                             Outcome::ModelUnsupported { response, reason } => {
                                 last_unsupported = Some(response);
@@ -4396,6 +4518,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             // Never retried on the same account: move on, or
                             // stop once the cap is reached.
                             Outcome::Empty(e) => {
+                                other_retryable |= !claude_oauth;
                                 empty_attempts += 1;
                                 if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                     return empty_completion_response(
@@ -4457,6 +4580,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                                     engine.note_sticky_fail(RouteSwitchReason::FailoverExhausted);
                                 }
                                 last = format!("provider `{id}` skipped: {}", reason.as_str());
+                                other_retryable = true;
                                 continue;
                             }
                         };
@@ -4471,7 +4595,10 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     }
                     match outcome {
                         Outcome::Done(r) | Outcome::Client(r) => return r,
-                        Outcome::Next(e) => last = e,
+                        Outcome::Next(e) => {
+                            other_retryable = true;
+                            last = e;
+                        }
                         // Only subscription accounts report plan refusals;
                         // an API provider doing so would still count as a
                         // failure (a 503), never as a plan refusal.
@@ -4481,7 +4608,16 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             }
                             last = reason;
                         }
+                        // Only Claude Code HTTP OAuth reports this.
+                        Outcome::OAuthTransportRefused(e) => {
+                            if cfg!(debug_assertions) {
+                                unreachable!("API providers never report a transport refusal");
+                            }
+                            other_retryable = true;
+                            last = e;
+                        }
                         Outcome::Empty(e) => {
+                            other_retryable = true;
                             empty_attempts += 1;
                             if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                 return empty_completion_response(
@@ -4525,6 +4661,20 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
             Some(r) => r,
             None => model_unsupported_response(state, client, &ctx.model, &reason),
         };
+    }
+    // Anthropic refused the request's shape over Claude Code HTTP OAuth and
+    // nothing else could serve it: no other target failed only for now, and
+    // none that could take the request (an API provider, or another
+    // provider's HTTP OAuth account) was skipped by the plan as out of
+    // service. A retry would only be refused again: a non-retryable 400. The
+    // refusal itself is already recorded, so nothing more is.
+    if claude_oauth_transport_refused
+        && !other_retryable
+        && !tool_capable_skips(&cfg, &skipped, &chain)
+            .iter()
+            .any(|(key, _)| !is_claude_code_account(&cfg, key))
+    {
+        return oauth_transport_refused_response(client, &ctx.model, client_tools);
     }
     // Client-side tools only an ACP harness candidate was left to refuse:
     // a 400 only when no target that could run them is merely out of
