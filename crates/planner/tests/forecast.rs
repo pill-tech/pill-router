@@ -869,3 +869,69 @@ fn fable_give_back_redemption_adds_its_weekly_share_once() {
     assert!((redeem.adds_pct - 49.0).abs() < 0.11, "{redeem:?}");
     assert!(redeem.wasted_pct < 0.11, "{redeem:?}");
 }
+
+#[test]
+fn transient_locks_reach_the_capacity_snapshot_but_never_the_hourly_simulation() {
+    use std::collections::BTreeMap;
+    // A healthy Claude account with a Fable allowance.
+    let mut q = quota("a", CC, (0.0, 3), (10.0, 100));
+    let mut fable = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+        10.0,
+        Some(now() + Duration::hours(100)),
+    );
+    fable.allowance_of_weekly = Some(0.5);
+    q.upsert_bucket(fable);
+    let mut i = input(
+        vec![account("a", CC, "max_20x")],
+        vec![q],
+        vec![],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    i.horizon_hours = Some(24);
+    let ready = |f: &DetailedForecast| {
+        let groups: Vec<_> = f.model_groups.iter().filter(|g| g.provider == CC).collect();
+        assert_eq!(groups.len(), 1, "{:?}", f.model_groups);
+        groups[0].ready_accounts
+    };
+    let locked_hours = |f: &DetailedForecast| -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+        f.swimlanes
+            .iter()
+            .find(|s| s.account_id == "a")
+            .unwrap()
+            .segments
+            .iter()
+            .filter(|s| s.state == LaneState::Locked)
+            .map(|s| (s.start_t, s.end_t))
+            .collect()
+    };
+    let free = build_detailed_forecast(&i, &[], &ForecastOptions::default());
+    assert_eq!(ready(&free), 1);
+    assert!(locked_hours(&free).is_empty());
+
+    // A 30s overload lock (passed only as a real-time lock): the snapshot
+    // holds the account back, the hourly simulation never does.
+    let transient = ForecastOptions {
+        active_locks: BTreeMap::from([("a".to_string(), now() + Duration::seconds(30))]),
+        ..ForecastOptions::default()
+    };
+    let f = build_detailed_forecast(&i, &[], &transient);
+    assert_eq!(ready(&f), 0);
+    assert!(locked_hours(&f).is_empty(), "{:?}", f.swimlanes);
+    assert_eq!(
+        f.series[&CC][0].outcome_without,
+        free.series[&CC][0].outcome_without
+    );
+
+    // A hard lock on the input reaches both.
+    i.active_locks
+        .insert("a".into(), now() + Duration::hours(2));
+    let f = build_detailed_forecast(&i, &[], &transient);
+    assert_eq!(ready(&f), 0);
+    assert_eq!(
+        locked_hours(&f),
+        vec![(now(), now() + Duration::hours(2))],
+        "{:?}",
+        f.swimlanes
+    );
+}

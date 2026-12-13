@@ -60,7 +60,10 @@ pub struct ForecastOptions {
     /// shares, counts and swimlanes read only that group's windows. Demand
     /// and spill stay provider-wide (the simulator routes per provider).
     pub group: Option<String>,
-    /// Account-wide locks active now (account id -> end), for model groups.
+    /// Account-wide locks active now (account id -> end), hard and transient,
+    /// for the real-time model-group capacity snapshot only. The hourly
+    /// simulation uses [`PlannerInput::active_locks`] (hard locks) alone; the
+    /// snapshot sees both, the later end winning for an account in both.
     pub active_locks: BTreeMap<String, DateTime<Utc>>,
 }
 
@@ -130,6 +133,9 @@ pub enum LaneState {
     WeekSpent,
     /// Needs sign-in (the simulator never routes to it).
     Inactive,
+    /// Hard-locked until its lock ends: serves nothing, whatever its windows
+    /// last read.
+    Locked,
 }
 
 /// A run of hours in one state; `end_t` is exclusive.
@@ -314,6 +320,9 @@ fn account_read(a: &SimAccount, group: Option<&str>) -> Option<(LaneState, f64, 
     if !a.active {
         return Some((LaneState::Inactive, 0.0, week));
     }
+    if a.lock_until.is_some() {
+        return Some((LaneState::Locked, 0.0, week));
+    }
     let state = if reads.iter().all(|r| r.2.is_some_and(|w| w <= 0.0)) {
         LaneState::WeekSpent
     } else if reads.iter().any(|r| usable_of(r) > 0.0) {
@@ -358,6 +367,8 @@ fn tally(
         t.usable_w += m.weight * usable;
         match state {
             LaneState::Inactive => {}
+            // Enabled and signed in, but nothing it can serve right now.
+            LaneState::Locked => t.active += 1,
             LaneState::Ready => {
                 t.active += 1;
                 t.ready += 1;
@@ -392,6 +403,9 @@ pub fn build_detailed_forecast(
     api_providers: &[ApiProviderSpend],
     opts: &ForecastOptions,
 ) -> DetailedForecast {
+    // The hourly simulation holds accounts back only for the input's hard
+    // locks: `opts.active_locks` also carries seconds-long transient locks,
+    // which must never read as a whole hour's outage.
     let run = plan_run(input);
     let world: &World = &run.world;
     let best: SimResult = world.simulate(&run.schedule, true);
@@ -454,7 +468,8 @@ pub fn build_detailed_forecast(
             continue;
         }
         let with = best.providers.get(p).cloned().unwrap_or_default();
-        if world.api_fallback_available {
+        let has_api = world.has_api_fallback(*p);
+        if has_api {
             for h in 0..world.hours {
                 let spill_wo = base.spill_usd.get(h).copied().unwrap_or(0.0);
                 let spill_w = with.spill_usd.get(h).copied().unwrap_or(0.0);
@@ -474,7 +489,7 @@ pub fn build_detailed_forecast(
             let demand = base.demand_usd.get(h).copied().unwrap_or(0.0);
             let spill_wo = base.spill_usd.get(h).copied().unwrap_or(0.0);
             let spill_w = with.spill_usd.get(h).copied().unwrap_or(0.0);
-            let (unmet_wo, unmet_w) = if world.api_fallback_available {
+            let (unmet_wo, unmet_w) = if has_api {
                 (0.0, 0.0)
             } else {
                 (spill_wo, spill_w)
@@ -845,8 +860,20 @@ pub fn build_detailed_forecast(
     });
 
     let at_hour = |h: Option<usize>| h.map(|h| world.t(h));
+    // Whether any provider shown falls back to paid API.
+    let kept: Vec<SubscriptionProvider> = baseline
+        .providers
+        .keys()
+        .copied()
+        .filter(|p| keep(*p))
+        .collect();
+    let api_fallback_available = if kept.is_empty() {
+        world.api_fallback_available
+    } else {
+        kept.iter().any(|p| world.has_api_fallback(*p))
+    };
     let paid_api = PaidApiForecast {
-        api_fallback_available: world.api_fallback_available,
+        api_fallback_available,
         first_spill_at_without: at_hour(first_spill[0]),
         first_spill_at_with: at_hour(first_spill[1]),
         total_spill_usd_without: r2(spill_total[0]),
@@ -855,11 +882,17 @@ pub fn build_detailed_forecast(
         providers: api_providers.to_vec(),
     };
 
+    // The real-time snapshot sees every lock, hard and transient.
+    let mut snapshot_locks = input.active_locks.clone();
+    for (id, until) in &opts.active_locks {
+        let e = snapshot_locks.entry(id.clone()).or_insert(*until);
+        *e = (*e).max(*until);
+    }
     let capacity = compute_capacity(
         input,
         &run.calibration,
         &run.plan.runway,
-        &opts.active_locks,
+        &snapshot_locks,
         &BTreeMap::new(),
     );
     let model_groups = capacity

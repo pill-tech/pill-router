@@ -11,13 +11,16 @@
 //!          - unused_grant_opportunity_cost
 //! ```
 //!
-//! The avoided shortfall is the paid-API spill saved, or the unmet demand
-//! served when no paid fallback exists. Working hours only carry a value when
-//! no paid fallback exists: with one, the work keeps going and its only cost
-//! is the spill, already counted in `avoided_api_fallback_usd`. A spent
-//! banked grant is credited only with the capacity demand actually uses
-//! before the cleared windows next refill, so clearing a window that would
-//! have refilled for free counts as waste.
+//! The avoided shortfall is the paid-API spill saved plus the unmet demand
+//! served, each provider judged by whether its own routes fall back to a paid
+//! API tier. Working hours only carry a value for providers without such a
+//! fallback: with one, the work keeps going and its only cost is the spill,
+//! already counted in `avoided_api_fallback_usd`. A spent banked grant is
+//! credited only with the capacity demand actually uses before the cleared
+//! windows next refill, so clearing a window that would have refilled for
+//! free counts as waste. A grant sized by the weekly capacity it clears is
+//! netted only against the use of cleared weekly windows: a 5h window it also
+//! clears refills every few hours anyway.
 //!
 //! Candidate hours encode the three triggers: shortfall rescue (weekly window
 //! dry, or a 5h dip whose next-24h spill exceeds the per-day paid-API
@@ -34,6 +37,11 @@
 //! they happen (see `SEARCH_DISCOUNT_HALF_LIFE_HOURS`), so a live outage is
 //! rescued now rather than a grant held for a bigger recovery days later.
 //! Reported values and the final zero-value pruning stay undiscounted.
+//!
+//! A grant that rescues a provider that is dry right now, with positive
+//! undiscounted value, is never deferred to a later hour in the hope of a
+//! bigger fill: the live pool is rescued first, and later grants still chain
+//! onto later shortfalls.
 //!
 //! Auto grants are searched first; suggest-only grants are then searched on
 //! top of the fixed auto schedule, so a suggestion can never displace a grant
@@ -54,8 +62,9 @@ use crate::calibration::{
 };
 use crate::demand::{DemandProfile, quota_observed_rates_with_history};
 use crate::simulator::{
-    DRY_FRAC, Schedule, SimResult, WindowSel, World, attach_grants, build_accounts, clear_targets,
-    giveback_five_usd, giveback_weekly_usd, recoverable, recoverable_for_targets,
+    DRY_FRAC, RedemptionEvent, Schedule, SimResult, WindowSel, World, attach_grants,
+    build_accounts_with_locks, clear_targets, giveback_five_usd, giveback_weekly_usd, recoverable,
+    recoverable_for_targets,
 };
 use crate::types::*;
 
@@ -69,8 +78,11 @@ pub const MAX_HARVEST_CANDIDATES: usize = 3;
 pub const MIN_GAIN_USD: f64 = 0.5;
 /// Share of a non-expiring grant's capacity that is wasted (cleared while
 /// unused) counted as opportunity cost: that grant could instead have rescued
-/// a fully drained window later.
-pub const NONEXPIRING_WASTE_WEIGHT: f64 = 0.5;
+/// a fully drained window later. A redemption breaks even once demand uses
+/// about `w / (1 + w)` (13%) of the grant's size, the same share on every
+/// tier: nearly empty lanes and resets due to refill anyway are still kept,
+/// while a meaningful rescue on a big account is not turned down.
+pub const NONEXPIRING_WASTE_WEIGHT: f64 = 0.15;
 /// Recovered capacity only counts as harvestable up to the provider's
 /// forecast demand over this many following hours.
 pub const HARVEST_DEMAND_WINDOW_HOURS: usize = 168;
@@ -128,6 +140,9 @@ pub struct Objective<'a> {
     pub expiring: Vec<bool>,
     pub best_recoverable: Vec<f64>,
     pub grant_value: Vec<f64>,
+    /// Whether each grant slot is sized by the weekly capacity it clears
+    /// (else by its 5h windows).
+    pub grant_sized_weekly: Vec<bool>,
     /// `clear_targets` of each grant slot on its account. Lane names and
     /// shapes never change during a simulation, so they hold at every hour.
     pub grant_targets: Vec<Vec<(usize, WindowSel)>>,
@@ -140,6 +155,7 @@ impl<'a> Objective<'a> {
         let mut expiring = Vec::new();
         let mut best_recoverable = Vec::new();
         let mut grant_value = Vec::new();
+        let mut grant_sized_weekly = Vec::new();
         let mut grant_targets = Vec::new();
         for g in &world.grants {
             expiring.push(g.grant.expires_at.is_some_and(|e| e <= end));
@@ -154,6 +170,7 @@ impl<'a> Objective<'a> {
             } else {
                 WindowSel::Five
             };
+            grant_sized_weekly.push(sized_by == WindowSel::Week);
             grant_value.push(
                 targets
                     .iter()
@@ -185,18 +202,35 @@ impl<'a> Objective<'a> {
             expiring,
             best_recoverable,
             grant_value,
+            grant_sized_weekly,
             grant_targets,
         }
     }
 
-    /// Value of `hours` of recovered working time. With a paid fallback the
-    /// work never stops, so the spill cost alone is what a reset saves.
+    /// Value of `hours` of recovered working time on providers without a
+    /// paid fallback (see [`World::no_fallback_dry_hours`]). With a fallback
+    /// the work never stops, so the spill cost alone is what a reset saves.
     pub fn hours_value(&self, hours: f64) -> f64 {
-        if self.world.api_fallback_available {
-            0.0
+        hours * self.config.value_per_hour_usd
+    }
+
+    /// Usable capacity grant slot `gi`'s redemption `e` is netted against:
+    /// only cleared weekly windows for a weekly-sized grant, so a 5h window
+    /// that refills on its own never shrinks the waste of a weekly reset.
+    pub fn usable_for_grant(&self, gi: usize, e: &RedemptionEvent) -> f64 {
+        if self.grant_sized_weekly[gi] {
+            e.weekly_usable_usd
         } else {
-            hours * self.config.value_per_hour_usd
+            e.usable_usd
         }
+    }
+
+    /// Opportunity cost of grant slot `gi` (non-expiring) redeemed as `e`.
+    fn nonexpiring_waste(&self, gi: usize, e: &RedemptionEvent) -> f64 {
+        self.option_cost(gi).max(
+            NONEXPIRING_WASTE_WEIGHT
+                * (self.grant_value[gi] - self.usable_for_grant(gi, e)).max(0.0),
+        )
     }
 
     fn option_cost(&self, gi: usize) -> f64 {
@@ -211,20 +245,14 @@ impl<'a> Objective<'a> {
     }
 
     pub fn score(&self, sim: &SimResult) -> ValueBreakdown {
-        let avoided = if self.world.api_fallback_available {
-            self.baseline.api_fallback_usd - sim.api_fallback_usd
-        } else {
-            0.0
-        };
+        let avoided = self.baseline.api_fallback_usd - sim.api_fallback_usd;
         // Without a paid fallback the shortfall is unmet work: what a reset
         // serves still counts, at its API-equivalent value, so the grant's
         // own size (in the same units) cannot drown it out.
-        let avoided_shortfall = if self.world.api_fallback_available {
-            avoided
-        } else {
-            self.baseline.unmet_usd - sim.unmet_usd
-        };
+        let avoided_shortfall = avoided + (self.baseline.unmet_usd - sim.unmet_usd);
         let hours = self.baseline.dry_hours as f64 - sim.dry_hours as f64;
+        let lost_hours = self.world.no_fallback_dry_hours(&self.baseline.providers) as f64
+            - self.world.no_fallback_dry_hours(&sim.providers) as f64;
         let forfeited = sim
             .events
             .iter()
@@ -238,14 +266,12 @@ impl<'a> Objective<'a> {
                 (Some(e), true) => {
                     HARVEST_WEIGHT * (self.best_recoverable[gi] - e.recovered_usd).max(0.0)
                 }
-                (Some(e), false) => self
-                    .option_cost(gi)
-                    .max(NONEXPIRING_WASTE_WEIGHT * (self.grant_value[gi] - e.usable_usd).max(0.0)),
+                (Some(e), false) => self.nonexpiring_waste(gi, e),
                 (None, true) => HARVEST_WEIGHT * self.best_recoverable[gi],
                 (None, false) => 0.0,
             };
         }
-        let hours_value = self.hours_value(hours);
+        let hours_value = self.hours_value(lost_hours);
         ValueBreakdown {
             avoided_api_fallback_usd: avoided,
             recovered_working_hours: hours,
@@ -279,13 +305,11 @@ impl<'a> Objective<'a> {
                 v += (b - w) * search_discount(h);
             }
         }
-        if !self.world.api_fallback_available {
-            let b = self.world.counted_dry_flags(&self.baseline.providers);
-            let w = self.world.counted_dry_flags(&sim.providers);
-            for (h, (b, w)) in b.iter().zip(&w).enumerate() {
-                let diff = f64::from(u8::from(*b)) - f64::from(u8::from(*w));
-                v += self.hours_value(diff) * search_discount(h);
-            }
+        let b = self.world.no_fallback_dry_flags(&self.baseline.providers);
+        let w = self.world.no_fallback_dry_flags(&sim.providers);
+        for (h, (b, w)) in b.iter().zip(&w).enumerate() {
+            let diff = f64::from(u8::from(*b)) - f64::from(u8::from(*w));
+            v += self.hours_value(diff) * search_discount(h);
         }
         for e in sim.events.iter().filter(|e| e.applied) {
             v -= e.forfeited_usd * search_discount(e.hour);
@@ -296,13 +320,7 @@ impl<'a> Objective<'a> {
                 (Some(e), true) => {
                     HARVEST_WEIGHT * (self.best_recoverable[gi] - e.recovered_usd).max(0.0)
                 }
-                (Some(e), false) => {
-                    self.waste_discount(gi, e)
-                        * self.option_cost(gi).max(
-                            NONEXPIRING_WASTE_WEIGHT
-                                * (self.grant_value[gi] - e.usable_usd).max(0.0),
-                        )
-                }
+                (Some(e), false) => self.waste_discount(gi, e) * self.nonexpiring_waste(gi, e),
                 (None, true) => HARVEST_WEIGHT * self.best_recoverable[gi],
                 (None, false) => 0.0,
             };
@@ -311,9 +329,10 @@ impl<'a> Objective<'a> {
     }
 
     /// Discount on grant slot `gi`'s waste for redemption `e`: the mean
-    /// discount over the hours `e.usable_usd` lasts at the provider's mean
-    /// forecast demand from `e.hour` (just `e.hour`'s when nothing is used).
-    fn waste_discount(&self, gi: usize, e: &crate::simulator::RedemptionEvent) -> f64 {
+    /// discount over the hours its usable capacity
+    /// ([`Self::usable_for_grant`]) lasts at the provider's mean forecast
+    /// demand from `e.hour` (just `e.hour`'s when nothing is used).
+    fn waste_discount(&self, gi: usize, e: &RedemptionEvent) -> f64 {
         let provider = self.world.accounts[self.world.grants[gi].account_index].provider;
         let left = self.world.hours.saturating_sub(e.hour);
         let rate = self
@@ -325,7 +344,7 @@ impl<'a> Objective<'a> {
                 s.demand_usd.iter().skip(e.hour).take(left).sum::<f64>() / left as f64
             });
         let span = if rate > 1e-9 {
-            (e.usable_usd.max(0.0) / rate).min(left as f64)
+            (self.usable_for_grant(gi, e).max(0.0) / rate).min(left as f64)
         } else {
             0.0
         };
@@ -437,7 +456,16 @@ pub fn candidate_hours(
                     .sum()
             })
             .unwrap_or(0.0);
-        let rescue_now = week_dry || (five_dry && dip_spill > config.fallback_threshold_usd);
+        // A hard-locked account serves nothing until its lock ends, whatever
+        // its last reading says: while the pool is dry it needs rescuing like
+        // a drained one, when the spill is real (over the tolerated paid-API
+        // spend, or work that stops for want of a fallback).
+        let locked_dry = acct.lock_until.is_some() && pool_dry && !g.grant.requires_limit;
+        let rescue_now = week_dry
+            || (five_dry && dip_spill > config.fallback_threshold_usd)
+            || (locked_dry
+                && (dip_spill > config.fallback_threshold_usd
+                    || !world.has_api_fallback(provider)));
         // The first hour the account needs rescuing, and every hour the
         // provider's pool runs dry again while it still does: an account
         // that stays drained can chain onto a shortfall that only appears
@@ -485,10 +513,20 @@ struct Node {
 impl Node {
     fn new(obj: &Objective<'_>, schedule: Schedule) -> Self {
         let (value, sim) = obj.evaluate(&schedule);
+        Self::from_eval(obj, schedule, value, &sim)
+    }
+
+    /// A node from an evaluation already run for `schedule`.
+    fn from_eval(
+        obj: &Objective<'_>,
+        schedule: Schedule,
+        value: ValueBreakdown,
+        sim: &SimResult,
+    ) -> Self {
         Self {
             schedule,
             value,
-            search: obj.search_score(&sim),
+            search: obj.search_score(sim),
             recovered: sim
                 .events
                 .iter()
@@ -533,6 +571,81 @@ fn clear_from(world: &World, s: &mut Schedule, gi: usize) {
     }
 }
 
+/// What [`live_rescue`] found for one grant slot at hour 0.
+enum LiveRescue {
+    /// Not judged: hour 0 is no live rescue for this slot.
+    NotApplicable,
+    /// A live rescue: the slot is redeemed now and never deferred.
+    Rescue(Node),
+    /// Hour 0 was simulated but is no live rescue: the node stays an
+    /// ordinary hour-0 candidate, so it is never simulated twice.
+    Declined(Node),
+}
+
+/// Grant slot `gi` redeemed now on top of `node` (simulated as `sim`), when
+/// that is a live rescue: the grant does not lapse inside the horizon (a
+/// lapsing grant gets its own rescue and harvest candidates, and the
+/// no-redeem node it is judged against already pays its harvest cost), its
+/// provider is dry right now with a real shortfall (no paid fallback, or a
+/// next-day spill over the tolerated paid-API spend), the grant can be
+/// redeemed now, and doing so cuts this hour's spill and adds at least
+/// [`MIN_GAIN_USD`] of undiscounted net value. Such a grant is never deferred
+/// to a later hour chasing a bigger fill while the pool stays starved.
+fn live_rescue(
+    world: &World,
+    obj: &Objective<'_>,
+    node: &Node,
+    sim: &SimResult,
+    gi: usize,
+    config: &PlannerConfig,
+) -> LiveRescue {
+    if obj.expiring[gi] {
+        return LiveRescue::NotApplicable;
+    }
+    let g = &world.grants[gi];
+    let provider = world.accounts[g.account_index].provider;
+    let Some(series) = sim.providers.get(&provider) else {
+        return LiveRescue::NotApplicable;
+    };
+    if series.dry.first() != Some(&true) {
+        return LiveRescue::NotApplicable;
+    }
+    let day0_spill: f64 = series.spill_usd.iter().take(DIP_SPILL_WINDOW_HOURS).sum();
+    if world.has_api_fallback(provider) && day0_spill <= config.fallback_threshold_usd {
+        return LiveRescue::NotApplicable;
+    }
+    let Some(state) = sim
+        .trace
+        .as_ref()
+        .and_then(|tr| tr.first())
+        .and_then(|s| s.get(g.account_index))
+    else {
+        return LiveRescue::NotApplicable;
+    };
+    match usable_recoverable(world, g, state, 0, &obj.grant_targets[gi]) {
+        Some(rec) if rec >= MIN_GAIN_USD => {}
+        _ => return LiveRescue::NotApplicable,
+    }
+    let mut s0 = node.schedule.clone();
+    s0[gi] = Some(0);
+    let (v0, sim0) = obj.evaluate(&s0);
+    let spill_now = |s: &SimResult| {
+        s.providers
+            .get(&provider)
+            .and_then(|p| p.spill_usd.first())
+            .copied()
+            .unwrap_or(0.0)
+    };
+    let rescues_now = spill_now(&sim0) < spill_now(sim) - 1e-9;
+    let worth_it = v0.net_value_usd - node.value.net_value_usd >= MIN_GAIN_USD;
+    let n0 = Node::from_eval(obj, s0, v0, &sim0);
+    if rescues_now && worth_it {
+        LiveRescue::Rescue(n0)
+    } else {
+        LiveRescue::Declined(n0)
+    }
+}
+
 /// Bounded beam search over the `searchable` slots, starting from `initial`
 /// (other slots stay as in `initial`). Candidate hours for each slot are the
 /// static `candidates` plus those found in the partial schedule's own
@@ -550,14 +663,27 @@ pub fn beam_search(
     let start = initial.unwrap_or_else(|| world.empty_schedule());
     let mut beam = vec![Node::new(obj, start)];
     // Grants lapsing inside the horizon first, soonest expiry first; then
-    // the ones recovering the most right now, so the fullest scoped lanes
-    // enter the beam before emptier ones can crowd them out.
+    // the ones most worth spending right now (what they recover, net of the
+    // capacity they would waste), so the most valuable scoped lanes enter
+    // the beam before lesser ones can crowd them out. A weekly-sized grant
+    // is judged on its weekly windows alone: a full 5h window refills soon
+    // anyway and must not rank a nearly empty Fable lane ahead of a full one.
     let immediate: Vec<f64> = world
         .grants
         .iter()
         .enumerate()
         .map(|(gi, g)| {
-            recoverable_for_targets(&world.accounts[g.account_index], &obj.grant_targets[gi]).0
+            let targets: Vec<(usize, WindowSel)> = obj.grant_targets[gi]
+                .iter()
+                .copied()
+                .filter(|(_, sel)| !obj.grant_sized_weekly[gi] || *sel == WindowSel::Week)
+                .collect();
+            let rec = recoverable_for_targets(&world.accounts[g.account_index], &targets).0;
+            if obj.expiring[gi] {
+                rec
+            } else {
+                rec - NONEXPIRING_WASTE_WEIGHT * (obj.grant_value[gi] - rec).max(0.0)
+            }
         })
         .collect();
     let mut order: Vec<usize> = (0..world.grants.len())
@@ -589,9 +715,26 @@ pub fn beam_search(
                 None => 0,
             };
             let sim = world.simulate(&node.schedule, true);
+            let mut at_zero = None;
+            if min_hour == 0 {
+                match live_rescue(world, obj, node, &sim, gi, config) {
+                    LiveRescue::Rescue(rescue) => {
+                        next.push(rescue);
+                        continue;
+                    }
+                    LiveRescue::Declined(n0) => at_zero = Some(n0),
+                    LiveRescue::NotApplicable => {}
+                }
+            }
             let mut hours: BTreeSet<usize> = candidates[gi].iter().copied().collect();
             hours.extend(candidate_hours(world, &sim, obj, gi, config));
             for h in hours.into_iter().filter(|h| *h >= min_hour) {
+                if h == 0 {
+                    if let Some(n0) = at_zero.take() {
+                        next.push(n0);
+                        continue;
+                    }
+                }
                 let mut s = node.schedule.clone();
                 s[gi] = Some(h);
                 next.push(Node::new(obj, s));
@@ -675,7 +818,13 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
     ));
     let hours = input.effective_horizon_hours();
     demand.horizon_hours = hours as i64;
-    let accounts = build_accounts(&input.accounts, &input.quotas, &calibration, now);
+    let accounts = build_accounts_with_locks(
+        &input.accounts,
+        &input.quotas,
+        &calibration,
+        now,
+        &input.active_locks,
+    );
     let grants = attach_grants(&accounts, &input.grants);
     let world = World {
         start: now,
@@ -684,6 +833,7 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         grants,
         demand,
         api_fallback_available: input.api_fallback_available,
+        api_fallback_by_provider: input.api_fallback_by_provider.clone(),
         dry_spill_threshold_usd: input.config.fallback_threshold_usd.max(0.0),
     };
     (world, calibration)
@@ -774,7 +924,7 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
         &candidates,
     );
     let routing_hints = routing_hints(input, &world, &baseline, &best, &modes);
-    let runway = runway(&world, &baseline, &best_sim, input);
+    let runway = runway(&world, &baseline, &best_sim);
     let forecast = forecast(&world, &baseline, &best_sim);
     let mut calibration_out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -786,12 +936,7 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
             }
         }
     }
-    let summary = summary(
-        &runway,
-        &recommendations,
-        &value,
-        input.api_fallback_available,
-    );
+    let summary = summary(&runway, &recommendations, &value);
     let plan = ResetPlan {
         generated_at: now,
         horizon_hours: hours as i64,
@@ -886,14 +1031,11 @@ fn recommendations(
                 let hours = best_value.recovered_working_hours - v_without.recovered_working_hours;
                 let saved =
                     best_value.avoided_api_fallback_usd - v_without.avoided_api_fallback_usd;
-                // What the redemption avoids in the simulation: paid API with a
-                // fallback, unmet demand without one.
-                let avoided_shortfall = if world.api_fallback_available {
-                    saved
-                } else {
-                    sim_without.unmet_usd - best_sim.unmet_usd
-                };
-                let sim_gain = avoided_shortfall + obj.hours_value(hours);
+                // What the redemption avoids in the simulation: paid API on
+                // providers with a fallback, unmet demand on the rest.
+                let avoided_shortfall = saved + (sim_without.unmet_usd - best_sim.unmet_usd);
+                let sim_gain = avoided_shortfall
+                    + (best_value.recovered_hours_value_usd - v_without.recovered_hours_value_usd);
                 let trigger = if sim_gain > MIN_GAIN_USD * 0.5 || !obj.expiring[gi] {
                     RecommendationTrigger::ShortfallRescue
                 } else {
@@ -926,9 +1068,12 @@ fn recommendations(
                             (GrantScope::Scoped(scope), true)
                                 if given_back > 0.0 && acct.cap_7d_usd > 0.0 =>
                             {
+                                // The weekly share and its dollars name the same
+                                // capacity: a 5h window cleared alongside is
+                                // never added to the weekly figure.
                                 let pct = (100.0 * given_back / acct.cap_7d_usd).round() as u32;
                                 format!(
-                                    "{} account `{}` runs out of weekly capacity; redeeming {when} clears {} usage and restores ~{pct}% of the weekly limit (~${recovered:.0})",
+                                    "{} account `{}` runs out of weekly capacity; redeeming {when} clears {} usage and restores ~{pct}% of the weekly limit (~${given_back:.0})",
                                     provider_name(g.provider),
                                     g.account_id,
                                     scope_display_name(scope)
@@ -1144,12 +1289,7 @@ fn routing_hints(
     hints
 }
 
-fn runway(
-    world: &World,
-    baseline: &SimResult,
-    best: &SimResult,
-    input: &PlannerInput,
-) -> Vec<RunwaySummary> {
+fn runway(world: &World, baseline: &SimResult, best: &SimResult) -> Vec<RunwaySummary> {
     let horizon_days = world.hours as f64 / 24.0;
     let mut out = Vec::new();
     for (p, base) in &baseline.providers {
@@ -1159,7 +1299,7 @@ fn runway(
         let days = |h: Option<usize>| h.map(|h| h as f64 / 24.0).unwrap_or(horizon_days);
         let at = |h: Option<usize>| h.map(|h| world.t(h));
         let hours_gained = base.dry_hours() as f64 - with.dry_hours() as f64;
-        let api_saved = if input.api_fallback_available {
+        let api_saved = if world.has_api_fallback(*p) {
             base.spill_total() - with.spill_total()
         } else {
             0.0
@@ -1261,7 +1401,6 @@ fn summary(
     runway: &[RunwaySummary],
     recs: &[GrantRecommendation],
     value: &ValueBreakdown,
-    api: bool,
 ) -> String {
     let mut parts = runway_parts(runway, true);
     if parts.is_empty() {
@@ -1287,7 +1426,7 @@ fn summary(
         s.push_str(&format!(". {now} reset(s) to spend now, {later} scheduled"));
         let saved = value.avoided_api_fallback_usd.max(0.0);
         let hours = value.recovered_working_hours.max(0.0);
-        if api && saved > 0.0 {
+        if saved > 0.0 {
             s.push_str(&format!(", saving ${saved:.2} of paid API"));
         }
         if hours > 0.0 {

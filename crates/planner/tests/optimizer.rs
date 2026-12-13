@@ -16,6 +16,7 @@ use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{HintBoard, RoutingHintKind};
 use pill_router_core::storage::{Database, RedemptionStatus};
 use pill_router_core::usage::UsageRollup;
+use pill_router_planner::simulator::RedemptionEvent;
 use pill_router_planner::*;
 
 fn now() -> DateTime<Utc> {
@@ -2033,9 +2034,19 @@ fn exhausted_fable(
     fable_pct: f64,
     reset_h: i64,
 ) -> (AccountConfig, AccountQuota, BankedGrant) {
+    exhausted_fable_on(id, "max_20x", fable_pct, reset_h)
+}
+
+/// [`exhausted_fable`] on a Claude account of plan `tier`.
+fn exhausted_fable_on(
+    id: &str,
+    tier: &str,
+    fable_pct: f64,
+    reset_h: i64,
+) -> (AccountConfig, AccountQuota, BankedGrant) {
     let p = SubscriptionProvider::ClaudeCode;
     let mut acct = account(id, p);
-    acct.plan_tier = "max_20x".into();
+    acct.plan_tier = tier.into();
     let mut q = quota(id, p, (0.0, 3), (100.0, reset_h));
     let mut fable = QuotaBucket::new(
         BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
@@ -2242,4 +2253,517 @@ fn fable_resets_chain_when_the_pool_runs_dry_again() {
         }
         ref other => panic!("{other:?}: {}", second.reason),
     }
+}
+
+// --- Live Fable starvation: rescue now, tier-fair waste, weekly-only use,
+// per-provider paid fallback and hard locks. ---
+
+const CC: SubscriptionProvider = SubscriptionProvider::ClaudeCode;
+
+/// The planned redemption of grant `id` alone, simulated at `hour`.
+fn redemption_at(i: &PlannerInput, id: &str, hour: usize) -> RedemptionEvent {
+    let (world, _) = build_world(i);
+    let gi = world.grants.iter().position(|g| g.grant.id == id).unwrap();
+    let mut s = world.empty_schedule();
+    s[gi] = Some(hour);
+    let e = world
+        .simulate(&s, false)
+        .events
+        .into_iter()
+        .find(|e| e.grant_index == gi)
+        .unwrap();
+    assert!(e.applied, "{e:?}");
+    e
+}
+
+fn assert_no_paid_api_claims(r: &GrantRecommendation) {
+    assert_eq!(
+        r.api_usd_saved, 0.0,
+        "no paid fallback, no API savings: {r:?}"
+    );
+    assert!(!r.reason.contains("paid API"), "{}", r.reason);
+}
+
+#[test]
+fn a_starved_max_20x_pool_spends_its_fable_reset_now_instead_of_tomorrow() {
+    // Weekly limit spent, Fable lane at 32%, natural reset 35h away, every
+    // Claude account out right now and no paid fallback for Claude.
+    let mut i = fable_fleet(&[("a", 32.0, 35)], 10.0, 4.0);
+    i.api_fallback_by_provider.insert(CC, false);
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert_eq!(r.trigger, RecommendationTrigger::ShortfallRescue);
+    assert!(r.hours_gained > 0.0, "{r:?}");
+    assert!(r.net_value_usd > 0.0, "{r:?}");
+    assert_no_paid_api_claims(r);
+    assert!(!plan.summary.contains("paid API"), "{}", plan.summary);
+    // The reason's dollars are the weekly share it names, never inflated
+    // by the 5h window the grant also clears.
+    let e = redemption_at(&i, "a:launch-fable", 0);
+    assert!(
+        r.reason
+            .contains(&format!("(~${:.0})", e.weekly_giveback_usd)),
+        "{}: {e:?}",
+        r.reason
+    );
+}
+
+#[test]
+fn a_max_20x_fable_rescue_outranks_a_fuller_max_5x_lane() {
+    // 32% of a Max 20x Fable lane is several times the capacity of 41% of
+    // a Max 5x one; either covers the pool's next hours alone.
+    let mut i = input(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (id, tier, pct) in [("small", "max_5x", 41.0), ("big", "max_20x", 32.0)] {
+        let (a, q, g) = exhausted_fable_on(id, tier, pct, 35);
+        i.accounts.push(a);
+        i.quotas.push(q);
+        i.grants.push(g);
+        i.usage
+            .extend(claude_and_fable_usage(&format!("acct:{id}"), 3.0, 1.5));
+    }
+    i.api_fallback_by_provider.insert(CC, false);
+    let big = redemption_at(&i, "big:launch-fable", 0);
+    let small = redemption_at(&i, "small:launch-fable", 0);
+    assert!(
+        big.weekly_giveback_usd > small.weekly_giveback_usd,
+        "{big:?} {small:?}"
+    );
+    let plan = plan(&i);
+    let r = rec(&plan, "big:launch-fable");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert_no_paid_api_claims(r);
+    let other = rec(&plan, "small:launch-fable");
+    assert_ne!(
+        other.action,
+        RecommendationAction::SpendNow,
+        "{:?}",
+        plan.recommendations
+    );
+}
+
+#[test]
+fn a_fleet_stuck_behind_five_hour_caps_is_rescued_now() {
+    // Two Max 5x accounts with half their week left but full 5h windows
+    // (back in 1h and 4h, and then capped at their 5h rate), and a Max 20x
+    // account whose week is spent with its Fable lane at 32%.
+    let mut i = fable_fleet(&[("a", 32.0, 35)], 20.0, 6.0);
+    for (id, five_h) in [("b", 1), ("c", 4)] {
+        let mut acct = account(id, CC);
+        acct.plan_tier = "max_5x".into();
+        i.accounts.push(acct);
+        i.quotas.push(quota(id, CC, (100.0, five_h), (50.0, 100)));
+        i.usage
+            .extend(flat_usage(&format!("acct:{id}"), "claude-opus-5-5", 1.0));
+    }
+    i.api_fallback_by_provider.insert(CC, false);
+    let (world, _) = build_world(&i);
+    let baseline = world.simulate(&world.empty_schedule(), false);
+    assert_eq!(baseline.providers[&CC].dry.first(), Some(&true));
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert_no_paid_api_claims(r);
+    // Later hours, once the account's 5h window has filled, credit only the
+    // weekly capacity handed back as weekly use.
+    for h in [0, 6, 12, 20, 30] {
+        let e = redemption_at(&i, "a:launch-fable", h);
+        assert!(
+            e.weekly_usable_usd <= e.weekly_giveback_usd + 1e-6,
+            "hour {h}: {e:?}"
+        );
+        assert!(
+            e.weekly_usable_usd <= e.usable_usd + 1e-9,
+            "hour {h}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn a_hard_locked_account_with_a_stale_reading_does_not_hide_a_starved_pool() {
+    // `l` last read 80% of its week and 50% of its 5h window, but it is
+    // rate-limited for the next 4h: right now nothing serves Claude.
+    let mut i = fable_fleet(&[("a", 32.0, 35)], 20.0, 6.0);
+    let mut l = account("l", CC);
+    l.plan_tier = "max_20x".into();
+    i.accounts.push(l);
+    i.quotas.push(quota("l", CC, (50.0, 3), (80.0, 100)));
+    i.usage.extend(flat_usage("acct:l", "claude-opus-5-5", 4.0));
+    let unlocked = {
+        let (world, _) = build_world(&i);
+        world.simulate(&world.empty_schedule(), false)
+    };
+    assert_eq!(unlocked.providers[&CC].dry.first(), Some(&false));
+    i.active_locks
+        .insert("l".into(), now() + Duration::hours(4));
+    let (world, _) = build_world(&i);
+    let locked = world.simulate(&world.empty_schedule(), false);
+    assert!(
+        locked.providers[&CC].dry[..4].iter().all(|d| *d),
+        "{locked:?}"
+    );
+
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+
+    let mut fi = i.clone();
+    fi.horizon_hours = Some(24);
+    let f = build_detailed_forecast(&fi, &[], &ForecastOptions::default());
+    let lane = f.swimlanes.iter().find(|s| s.account_id == "l").unwrap();
+    let first = &lane.segments[0];
+    assert_eq!(first.state, LaneState::Locked, "{lane:?}");
+    assert_eq!(first.start_usable_pct, 0.0, "{lane:?}");
+    assert_eq!(first.end_t, now() + Duration::hours(4), "{lane:?}");
+    assert_ne!(lane.segments[1].state, LaneState::Locked, "{lane:?}");
+}
+
+#[test]
+fn another_providers_paid_fallback_never_covers_claude() {
+    // Codex routes fall back to a paid API; Claude Code's are
+    // subscription-only, so Claude's shortfall is work that stops.
+    let mut i = fable_fleet(&[("a", 32.0, 35)], 10.0, 4.0);
+    let cx = SubscriptionProvider::Codex;
+    i.accounts.push(account("x", cx));
+    i.quotas.push(quota("x", cx, (0.0, 3), (0.0, 100)));
+    i.usage.extend(flat_usage("acct:x", "gpt-6", 0.2));
+    i.api_fallback_available = true;
+    i.api_fallback_by_provider.insert(cx, true);
+    i.api_fallback_by_provider.insert(CC, false);
+
+    let (world, _) = build_world(&i);
+    assert!(world.has_api_fallback(cx));
+    assert!(!world.has_api_fallback(CC));
+    let baseline = world.simulate(&world.empty_schedule(), false);
+    assert!(baseline.unmet_usd > 0.0, "{baseline:?}");
+    assert_eq!(baseline.api_fallback_usd, 0.0, "Codex never spills");
+
+    let v = evaluate_schedule(&i, &[("a:launch-fable", 0)]);
+    assert!(v.recovered_hours_value_usd > 0.0, "{v:?}");
+    assert_eq!(v.avoided_api_fallback_usd, 0.0, "{v:?}");
+
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert!(r.hours_gained > 0.0, "{r:?}");
+    assert_no_paid_api_claims(r);
+    assert!(!plan.summary.contains("paid API"), "{}", plan.summary);
+    let claude = plan.runway.iter().find(|w| w.provider == CC).unwrap();
+    assert_eq!(claude.api_usd_saved, 0.0, "{claude:?}");
+
+    let mut fi = i.clone();
+    fi.horizon_hours = Some(24);
+    let f = build_detailed_forecast(&fi, &[], &ForecastOptions::default());
+    let pts = &f.series[&CC];
+    assert_eq!(pts[0].outcome_without, HourOutcome::Outage);
+    assert!(pts[0].unmet_usd_without > 0.0);
+    // Codex still has its fallback, so the forecast says one exists.
+    assert!(f.paid_api.api_fallback_available);
+    assert_eq!(f.paid_api.total_spill_usd_without, 0.0);
+    let only_claude = build_detailed_forecast(
+        &fi,
+        &[],
+        &ForecastOptions {
+            provider: Some(CC),
+            ..ForecastOptions::default()
+        },
+    );
+    assert!(!only_claude.paid_api.api_fallback_available);
+}
+
+#[test]
+fn the_weekly_reason_names_the_weekly_give_back_not_the_cleared_five_hour_window() {
+    // The account's 5h window is 80% used: the grant also clears it, so it
+    // recovers more than the weekly share it hands back.
+    let (a, mut q, g) = exhausted_fable("a", 32.0, 35);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        80.0,
+        Some(now() + Duration::hours(3)),
+    ));
+    let mut i = input(
+        vec![a],
+        vec![q],
+        vec![g],
+        claude_and_fable_usage("acct:a", 10.0, 4.0),
+    );
+    i.api_fallback_by_provider.insert(CC, false);
+    let e = redemption_at(&i, "a:launch-fable", 0);
+    assert!(
+        e.recovered_usd > e.weekly_giveback_usd + 1.0,
+        "the 5h window must add to the recovery: {e:?}"
+    );
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert!(
+        r.reason
+            .contains(&format!("(~${:.0})", e.weekly_giveback_usd)),
+        "{}: {e:?}",
+        r.reason
+    );
+    assert!(
+        !r.reason.contains(&format!("(~${:.0})", e.recovered_usd)),
+        "{}: {e:?}",
+        r.reason
+    );
+}
+
+#[test]
+fn a_live_rescue_is_never_deferred_for_a_bigger_fill_later() {
+    use pill_router_planner::optimizer::{Objective, candidate_hours};
+    // 20% of a Max 20x Fable lane, the week back in 12h and heavy demand
+    // after it: holding the grant for the next drained week (a full Fable
+    // lane) scores higher on the discounted search than rescuing now.
+    let mut i = fable_fleet(&[("a", 20.0, 12)], 30.0, 15.0);
+    i.api_fallback_by_provider.insert(CC, false);
+    let (world, _) = build_world(&i);
+    let baseline = world.simulate(&world.empty_schedule(), true);
+    assert_eq!(baseline.providers[&CC].dry.first(), Some(&true));
+    let obj = Objective::new(&world, &baseline, &i.config);
+    let search_at = |h: usize| {
+        let (_, sim) = obj.evaluate(&vec![Some(h)]);
+        obj.search_score(&sim)
+    };
+    let now_score = search_at(0);
+    let (later, later_score) = candidate_hours(&world, &baseline, &obj, 0, &i.config)
+        .into_iter()
+        .filter(|h| *h > 0)
+        .map(|h| (h, search_at(h)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("a later rescue candidate");
+    assert!(
+        later_score > now_score + 1.0,
+        "the later hour {later} must win the plain search: {later_score} vs {now_score}"
+    );
+
+    // The pool is starved now: the grant is spent now all the same.
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert!(r.net_value_usd > 0.0, "{r:?}");
+    assert_no_paid_api_claims(r);
+}
+
+#[test]
+fn an_expiring_grant_is_not_spent_early_on_a_brief_five_hour_dip() {
+    // A Pro account whose 5h window is full for 2h while 70% of its week is
+    // left: the grant lapses in 5 days, and its best use is once the week
+    // drains (around hour 86), not the 2h dip now. Live rescue never
+    // overrides the expiry harvest, with or without a paid fallback.
+    for fallback in [true, false] {
+        let mut g = grant("g", "a", CC);
+        g.expires_at = Some(now() + Duration::hours(120));
+        let mut i = input(
+            vec![account("a", CC)],
+            vec![quota("a", CC, (100.0, 2), (30.0, 150))],
+            vec![g],
+            flat_usage("acct:a", "claude-opus-5-5", 1.0),
+        );
+        i.api_fallback_by_provider.insert(CC, fallback);
+        let (world, _) = build_world(&i);
+        let baseline = world.simulate(&world.empty_schedule(), false);
+        assert_eq!(baseline.providers[&CC].dry.first(), Some(&true));
+        let plan = plan(&i);
+        let r = rec(&plan, "g");
+        match r.action {
+            RecommendationAction::ScheduleAt(t) => {
+                assert!(t >= now() + Duration::hours(60), "fallback {fallback}: {t}")
+            }
+            ref other => panic!("fallback {fallback}: {other:?}: {}", r.reason),
+        }
+    }
+}
+
+#[test]
+fn grants_enter_a_narrow_beam_by_their_weekly_worth_not_a_full_five_hour_window() {
+    // `x`'s 5h window is full and its Fable lane at 20%; `y`'s 5h window is
+    // empty and its Fable lane at 40%. Either covers the pool alone. With a
+    // single-node beam the first grant searched is the one kept, so `y`
+    // (worth more on the weekly capacity it clears) must go first.
+    let mut i = input(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    i.config.beam_width = 1;
+    for (id, five, pct) in [("x", 100.0, 20.0), ("y", 0.0, 40.0)] {
+        let (a, mut q, g) = exhausted_fable(id, pct, 24);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            five,
+            Some(now() + Duration::hours(4)),
+        ));
+        i.accounts.push(a);
+        i.quotas.push(q);
+        i.grants.push(g);
+        i.usage
+            .extend(claude_and_fable_usage(&format!("acct:{id}"), 5.0, 2.0));
+    }
+    i.api_fallback_by_provider.insert(CC, false);
+    let plan = plan(&i);
+    let y = rec(&plan, "y:launch-fable");
+    assert_eq!(y.action, RecommendationAction::SpendNow, "{}", y.reason);
+    let x = rec(&plan, "x:launch-fable");
+    assert_ne!(
+        x.action,
+        RecommendationAction::SpendNow,
+        "{:?}",
+        plan.recommendations
+    );
+}
+
+/// A Max 20x account `l` whose last reading shows 80% of its week (and 50%
+/// of its 5h window) used, with its Fable lane at `fable_pct`, but which is
+/// hard-locked for the next 100h, with $10/h of general demand.
+fn locked_stale_fable(fable_pct: f64) -> PlannerInput {
+    let (a, mut q, g) = exhausted_fable_on("l", "max_20x", fable_pct, 120);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        50.0,
+        Some(now() + Duration::hours(3)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        80.0,
+        Some(now() + Duration::hours(120)),
+    ));
+    let mut i = input(
+        vec![a],
+        vec![q],
+        vec![g],
+        flat_usage("acct:l", "claude-opus-5-5", 10.0),
+    );
+    i.active_locks
+        .insert("l".into(), now() + Duration::hours(100));
+    i
+}
+
+#[test]
+fn a_reset_on_a_locked_account_restores_only_what_it_hands_back() {
+    use pill_router_planner::simulator::apply_redemption;
+    for (pct, spend) in [(10.0, false), (32.0, true)] {
+        let i = locked_stale_fable(pct);
+        let (world, _) = build_world(&i);
+        let mut acct = world.accounts[0].clone();
+        assert!(acct.lock_until.is_some());
+        let base = acct.base_lane().unwrap();
+        let out = apply_redemption(&mut acct, &world.grants[0].grant, now(), true);
+        assert!(out.applied, "{}", out.note);
+        let week = acct.lanes[base].week.as_ref().unwrap();
+        // Only the Fable share handed back is weekly headroom: the 20% the
+        // stale reading showed is not.
+        let handed = pct / 100.0 * 0.5 * week.cap_usd;
+        assert!((out.weekly_giveback_usd - handed).abs() < 1e-6, "{out:?}");
+        assert!(
+            (week.cap_usd - week.used_usd - handed).abs() < 1e-6,
+            "{week:?}"
+        );
+        assert_eq!(acct.lock_until, None, "the reset lifts the lock");
+        let e = redemption_at(&i, "l:launch-fable", 0);
+        assert!(e.weekly_usable_usd <= e.weekly_giveback_usd + 1e-6, "{e:?}");
+
+        // A 10% lane (5% of the week) is not worth a reset, even though the
+        // account is locked and the pool starved; a 32% lane is spent now.
+        let plan = plan(&i);
+        let r = rec(&plan, "l:launch-fable");
+        if spend {
+            assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+        } else {
+            assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
+        }
+    }
+}
+
+#[test]
+fn a_dip_under_the_paid_api_threshold_is_no_live_rescue() {
+    // A Pro account with a paid fallback: its 5h window is full for one more
+    // hour (about $1 of paid API, within the tolerated $1/day) and its week
+    // drains in about a day. The grant waits for the drained week instead of
+    // being spent on the dip.
+    let i = input(
+        vec![account("a", CC)],
+        vec![quota("a", CC, (100.0, 1), (80.0, 150))],
+        vec![grant("g", "a", CC)],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    assert_eq!(i.config.fallback_threshold_usd, 1.0);
+    let (world, _) = build_world(&i);
+    let baseline = world.simulate(&world.empty_schedule(), false);
+    let s = &baseline.providers[&CC];
+    assert_eq!(s.dry.first(), Some(&true));
+    let day0: f64 = s.spill_usd.iter().take(24).sum();
+    assert!(day0 <= i.config.fallback_threshold_usd + 1e-9, "{day0}");
+    let plan = plan(&i);
+    let r = rec(&plan, "g");
+    match r.action {
+        RecommendationAction::ScheduleAt(t) => {
+            assert!(t >= now() + Duration::hours(12), "{t}")
+        }
+        ref other => panic!("{other:?}: {}", r.reason),
+    }
+}
+
+#[test]
+fn a_weekly_reset_is_netted_only_against_weekly_use() {
+    use pill_router_planner::optimizer::{NONEXPIRING_WASTE_WEIGHT, OPTION_FRACTION, Objective};
+    // After the natural reset the account runs into its 5h cap: at those
+    // hours the Fable reset also clears a full 5h window whose use refills
+    // on its own and must not shrink the reset's waste.
+    let mut i = fable_fleet(&[("a", 20.0, 12)], 40.0, 30.0);
+    i.api_fallback_by_provider.insert(CC, false);
+    let (world, _) = build_world(&i);
+    let baseline = world.simulate(&world.empty_schedule(), true);
+    let obj = Objective::new(&world, &baseline, &i.config);
+    let gv = obj.grant_value[0];
+    let floor = OPTION_FRACTION * gv;
+    // The waste of a redemption netted against `used` (with the option
+    // floor every redemption pays at least).
+    let waste = |used: f64| (NONEXPIRING_WASTE_WEIGHT * (gv - used).max(0.0)).max(floor);
+    // The hour where netting the 5h window's use too would shrink the
+    // waste the most.
+    let (h, v, e) = (1..world.hours)
+        .filter_map(|h| {
+            let (v, sim) = obj.evaluate(&vec![Some(h)]);
+            let e = sim.events.into_iter().find(|e| e.applied)?;
+            Some((h, v, e))
+        })
+        .max_by(|a, b| {
+            (waste(a.2.weekly_usable_usd) - waste(a.2.usable_usd))
+                .total_cmp(&(waste(b.2.weekly_usable_usd) - waste(b.2.usable_usd)))
+        })
+        .unwrap();
+    // Some hour's 5h use is large enough to change the waste.
+    let by_week = waste(e.weekly_usable_usd);
+    assert!(
+        by_week > waste(e.usable_usd) + 1.0,
+        "hour {h}: {e:?} (grant {gv})"
+    );
+    assert!(
+        (v.unused_grant_opportunity_cost - by_week).abs() < 1e-6,
+        "hour {h}: {v:?} {e:?}"
+    );
+}
+
+#[test]
+fn a_starved_pool_spends_a_lapsing_grant_on_a_locked_account_now() {
+    // `l` is locked until its week resets (35h) while its stale reading
+    // shows 20% of the week left and an empty 5h window, so nothing about
+    // the reading itself says it is drained. Its Fable grant lapses in
+    // 150h. The lock alone makes hour 0 a rescue: the grant is spent now,
+    // not held to the last hour before the reset.
+    let (a, mut q, mut g) = exhausted_fable_on("l", "max_20x", 32.0, 35);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        80.0,
+        Some(now() + Duration::hours(35)),
+    ));
+    g.expires_at = Some(now() + Duration::hours(150));
+    let mut i = input(
+        vec![a],
+        vec![q],
+        vec![g],
+        flat_usage("acct:l", "claude-opus-5-5", 10.0),
+    );
+    i.active_locks
+        .insert("l".into(), now() + Duration::hours(35));
+    let plan = plan(&i);
+    let r = rec(&plan, "l:launch-fable");
+    assert_eq!(r.scheduled_at, Some(now()), "{:?}: {}", r.action, r.reason);
 }

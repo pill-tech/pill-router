@@ -5,12 +5,39 @@ use serde_json::{Value, json};
 use std::sync::Weak;
 
 use pill_router_core::SubscriptionProvider;
-use pill_router_core::routing::{PlannedTierKind, account_key};
+use pill_router_core::config::RouterConfig;
+use pill_router_core::routing::{PlannedTierKind, TierTarget, account_key};
 use pill_router_core::usage::UsageTotals;
 use pill_router_planner::{PlannerInput, ResetPlan, plan, plan_run, runway_parts};
 use pill_router_proxy::pool::CreditWarningKind;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
+
+/// Whether some route sends `provider`'s subscription spill on to a paid API
+/// tier: a `SubscriptionPool` tier of that provider followed, at a later
+/// index, by an `ApiProviderPool` tier naming at least one API provider that
+/// exists in `cfg` and is enabled (the router skips the rest).
+fn provider_has_api_fallback(
+    cfg: &RouterConfig,
+    routes: &[Vec<TierTarget>],
+    provider: SubscriptionProvider,
+) -> bool {
+    routes.iter().any(|tiers| {
+        tiers
+            .iter()
+            .position(
+                |t| matches!(t, TierTarget::SubscriptionPool { provider: p, .. } if *p == provider),
+            )
+            .is_some_and(|i| {
+                tiers[i + 1..].iter().any(|t| match t {
+                    TierTarget::ApiProviderPool { providers } => providers
+                        .iter()
+                        .any(|id| cfg.api_provider(id).is_some_and(|p| p.enabled)),
+                    _ => false,
+                })
+            })
+    })
+}
 
 impl ControlPlane {
     /// Snapshot everything the planner needs from live state.
@@ -29,15 +56,26 @@ impl ControlPlane {
         }
         // Explicit and discovered routes (M8). A discovered subscription
         // route never carries an API tier (subscription wins), so a model a
-        // subscription discovered never counts as API fallback here.
-        input.api_fallback_available = self.router.effective_models(&cfg).iter().any(|r| {
-            r.route.tiers.iter().any(|t| {
-                matches!(
-                    t.target,
-                    pill_router_core::routing::TierTarget::ApiProviderPool { .. }
-                )
-            })
-        });
+        // subscription discovered never counts as API fallback here. Each
+        // provider is judged on its own routes: an API tier behind another
+        // provider's subscriptions never catches this one's spill.
+        let routes = self.router.effective_models(&cfg);
+        let tiers: Vec<Vec<TierTarget>> = routes
+            .iter()
+            .map(|r| r.route.tiers.iter().map(|t| t.target.clone()).collect())
+            .collect();
+        // Every provider gets its own entry, accounts enabled or not, so none
+        // ever borrows another's fallback through the global default.
+        input.api_fallback_by_provider = SubscriptionProvider::ALL
+            .iter()
+            .map(|&p| (p, provider_has_api_fallback(&cfg, &tiers, p)))
+            .collect();
+        input.api_fallback_available = input.api_fallback_by_provider.values().any(|&v| v);
+        // Hard-locked (quota-exhausted) accounts serve nothing until their
+        // lock ends, even when their last quota reading still shows headroom.
+        // Transient overload locks last seconds and stay out of the hourly
+        // simulation.
+        input.active_locks = self.hard_account_locks();
         Ok(input)
     }
 
@@ -267,5 +305,81 @@ impl ControlPlane {
             None => self.executor.redeem(account, &grant, "manual").await?,
         };
         Ok(json!({ "redemption": rec }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sub(provider: SubscriptionProvider) -> TierTarget {
+        TierTarget::SubscriptionPool {
+            provider,
+            accounts: Vec::new(),
+            harness_model: None,
+        }
+    }
+
+    fn api(id: &str) -> TierTarget {
+        TierTarget::ApiProviderPool {
+            providers: vec![id.into()],
+        }
+    }
+
+    /// A config with API providers `paid` (enabled) and `off` (disabled).
+    fn config() -> RouterConfig {
+        let provider = |id: &str, enabled: bool| {
+            serde_json::from_value(json!({
+                "id": id,
+                "dialect": "openai_chat",
+                "base_url": "http://127.0.0.1:9/v1",
+                "enabled": enabled,
+            }))
+            .unwrap()
+        };
+        RouterConfig {
+            api_providers: vec![provider("paid", true), provider("off", false)],
+            ..RouterConfig::default()
+        }
+    }
+
+    #[test]
+    fn api_fallback_is_judged_per_provider() {
+        let cfg = config();
+        let cc = SubscriptionProvider::ClaudeCode;
+        let cx = SubscriptionProvider::Codex;
+        // Codex spills onto a paid API tier; Claude Code routes are
+        // subscription-only.
+        let routes = vec![vec![sub(cx), api("paid")], vec![sub(cc)]];
+        assert!(provider_has_api_fallback(&cfg, &routes, cx));
+        assert!(!provider_has_api_fallback(&cfg, &routes, cc));
+        // An API tier ahead of the subscription tier never catches its spill.
+        let routes = vec![vec![api("paid"), sub(cc)]];
+        assert!(!provider_has_api_fallback(&cfg, &routes, cc));
+        // Behind another provider's tier, after this one's: it does.
+        let routes = vec![vec![sub(cc), sub(cx), api("paid")]];
+        assert!(provider_has_api_fallback(&cfg, &routes, cc));
+        assert!(provider_has_api_fallback(&cfg, &routes, cx));
+        assert!(!provider_has_api_fallback(&cfg, &[], cc));
+    }
+
+    #[test]
+    fn a_disabled_or_unknown_api_provider_is_no_fallback() {
+        let cfg = config();
+        let cc = SubscriptionProvider::ClaudeCode;
+        // The router skips disabled and unknown API providers, so the
+        // subscription's spill has nowhere paid to go.
+        for id in ["off", "gone"] {
+            let routes = vec![vec![sub(cc), api(id)]];
+            assert!(!provider_has_api_fallback(&cfg, &routes, cc), "{id}");
+        }
+        // One usable provider in the tier is enough.
+        let routes = vec![vec![
+            sub(cc),
+            TierTarget::ApiProviderPool {
+                providers: vec!["off".into(), "gone".into(), "paid".into()],
+            },
+        ]];
+        assert!(provider_has_api_fallback(&cfg, &routes, cc));
     }
 }
