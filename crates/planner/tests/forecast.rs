@@ -751,3 +751,90 @@ fn scoped_weekly_refill_on_a_spent_general_week_unlocks_nothing() {
     assert_eq!(ev.adds_pct, 0.0, "{ev:?}");
     assert!(reset_unlocks(&f, "a").is_empty(), "{:?}", f.unlocks);
 }
+
+#[test]
+fn same_hour_week_bound_refill_pair_lists_only_the_weekly_gain() {
+    // 5h 40% used and week 90% used, both refilling at +2h: before the
+    // roll the week held usable at 10% or less, so the 5h refill frees
+    // nothing and the weekly refill carries the whole gain: the 90% read
+    // plus the unmetered demand inferred from it until the roll.
+    let mut i = input(
+        vec![account("a", CC, "pro")],
+        vec![quota("a", CC, (40.0, 2), (90.0, 2))],
+        vec![],
+        vec![],
+    );
+    i.horizon_hours = Some(24);
+    let f = detailed(&i);
+    let at = now() + Duration::hours(2);
+    let pair: Vec<_> = reset_unlocks(&f, "a")
+        .into_iter()
+        .filter(|u| u.at == at)
+        .collect();
+    assert_eq!(pair.len(), 1, "{pair:?}");
+    assert_eq!(pair[0].kind, ForecastEventKind::Reset7d);
+    let gain = pair[0].adds_account_pct;
+    let restored = 100.0 - pair[0].wasted_pct;
+    assert!(
+        (90.0..=100.0).contains(&gain) && (gain - restored).abs() <= 0.11,
+        "{pair:?}"
+    );
+    assert!(
+        f.swimlanes[0]
+            .events
+            .iter()
+            .all(|e| e.kind != ForecastEventKind::Reset5h || e.at != at),
+        "{:?}",
+        f.swimlanes[0].events
+    );
+}
+
+#[test]
+fn same_hour_refill_pairs_never_top_the_whole_account() {
+    let accounts: Vec<AccountConfig> = (0..40)
+        .map(|k| {
+            account(
+                &format!("a{k:02}"),
+                CC,
+                if k % 5 == 0 { "max_5x" } else { "pro" },
+            )
+        })
+        .collect();
+    let quotas: Vec<AccountQuota> = (0..40)
+        .map(|k| {
+            quota(
+                &format!("a{k:02}"),
+                CC,
+                ((k * 7 % 100) as f64, 1 + k as i64 % 5),
+                ((k * 13 % 90) as f64, 6 + 4 * k as i64),
+            )
+        })
+        .collect();
+    let mut i = input(
+        accounts,
+        quotas,
+        vec![],
+        flat_usage("acct:a00", "claude-sonnet-4-5", 40.0),
+    );
+    i.horizon_hours = Some(336);
+    let f = detailed(&i);
+    // a00's 5h (+1h, +6h, ...) and week (+6h) refill in the same hour.
+    let a00: f64 = reset_unlocks(&f, "a00")
+        .iter()
+        .filter(|u| u.at == now() + Duration::hours(6))
+        .map(|u| u.adds_account_pct)
+        .sum();
+    assert!(a00 <= 100.0, "a00 +6h adds {a00}");
+    let mut per_hour: std::collections::BTreeMap<(String, DateTime<Utc>), f64> = Default::default();
+    for u in f.unlocks.iter().filter(|u| {
+        matches!(
+            u.kind,
+            ForecastEventKind::Reset5h | ForecastEventKind::Reset7d
+        )
+    }) {
+        *per_hour.entry((u.account_id.clone(), u.at)).or_default() += u.adds_account_pct;
+    }
+    for ((id, at), sum) in per_hour {
+        assert!(sum <= 100.0, "{id} at {at}: {sum}");
+    }
+}
