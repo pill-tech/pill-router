@@ -199,6 +199,57 @@ fn model_unsupported_everywhere(
         .next()
 }
 
+/// Skip reason the planner gives a route's API provider id that is missing
+/// from the config (see `ModelPoolRouter::plan`).
+const UNKNOWN_TARGET: &str = "UNKNOWN";
+
+/// The plan-skipped targets (`(key, reason)`) that could run client-side
+/// `tools` but are only out of service for now: locked, exhausted or
+/// otherwise ineligible. A disabled or unknown target, an account whose plan
+/// refused this model, and an ACP-only account (no HTTP OAuth) never count.
+/// While any such target exists, a tools request the remaining candidates
+/// could not serve is a retryable `503`, not `client_tools_unsupported`.
+fn tool_capable_skips<'a>(
+    cfg: &RouterConfig,
+    skipped: &'a [(String, String)],
+) -> Vec<&'a (String, String)> {
+    skipped
+        .iter()
+        .filter(|(key, why)| {
+            if why == DISABLED || why.starts_with(MODEL_UNSUPPORTED) {
+                return false;
+            }
+            if let Some(id) = key.strip_prefix("acct:") {
+                cfg.account(id)
+                    .is_some_and(|a| crate::oauth::http_oauth_allowed(a).is_ok())
+            } else if key.starts_with("api:") {
+                why != UNKNOWN_TARGET
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+/// The failure detail when every candidate was an ACP-only account skipped
+/// for client-side `tools` while tool-capable targets were skipped by the
+/// plan: names (a bounded number of) those targets and why they are out.
+fn tool_capable_unavailable_message(skips: &[&(String, String)]) -> String {
+    const SHOWN: usize = 3;
+    let mut parts: Vec<String> = skips
+        .iter()
+        .take(SHOWN)
+        .map(|(key, why)| format!("{key} ({why})"))
+        .collect();
+    if skips.len() > SHOWN {
+        parts.push(format!("{} more", skips.len() - SHOWN));
+    }
+    format!(
+        "every target that can run client-side `tools` is temporarily unavailable: {}",
+        parts.join(", ")
+    )
+}
+
 /// Every refusal reason behind [`model_unsupported_everywhere`], in order
 /// (`None` under the same conditions, or when nothing refused).
 fn refusal_reasons(
@@ -252,6 +303,32 @@ fn unknown_model_response(state: &ProxyState, client: ApiDialect, model: &str) -
         StatusCode::NOT_FOUND,
         "not_found_error",
         &format!("unknown model `{model}`"),
+    )
+}
+
+/// The client 400 for client-side `tools` on a route where no target that
+/// could run them (HTTP OAuth account or API provider) can serve the model.
+fn client_tools_unsupported_response(
+    state: &ProxyState,
+    client: ApiDialect,
+    model: &str,
+) -> Response {
+    let msg = "client-side `tools` are not supported on subscription (ACP harness) routes; \
+               connect via ACP (/acp) or add an API provider tier to this model";
+    record_error(
+        state,
+        ErrorProvenance::Local,
+        model,
+        None,
+        Some(400),
+        "client_tools_unsupported",
+        msg,
+    );
+    error_response(
+        client,
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        msg,
     )
 }
 
@@ -3844,6 +3921,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let client_tools = ctx.body.get("tools").is_some()
         && engine.canonical_ref().is_ok_and(|c| !c.tools.is_empty());
     let (mut considered, mut tool_skips) = (0usize, 0usize);
+    // Tool-capable (HTTP OAuth) candidates whose plan refused this model
+    // during this request: like the ACP-only skips, they cannot serve it.
+    let mut tool_refusals = 0usize;
     // Accounts whose plan refused this model (key -> short reason), and the
     // last such upstream 400: when no target of the route can serve the
     // model, the client gets that 400, not a 503.
@@ -3864,8 +3944,10 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     considered += 1;
                     let via_oauth = crate::oauth::http_oauth_allowed(acct).is_ok();
                     if client_tools && !via_oauth {
+                        // No `last` here: should the request still end in a
+                        // 503, its detail must be why the targets that could
+                        // run the tools failed, never "tools unsupported".
                         tool_skips += 1;
-                        last = crate::backend::CLIENT_TOOLS_UNSUPPORTED.to_string();
                         continue;
                     }
                     let key = cand.key();
@@ -3889,6 +3971,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     {
                         last = l.reason.clone();
                         unsupported.insert(key, l.reason);
+                        if client_tools {
+                            tool_refusals += 1;
+                        }
                         continue;
                     }
                     let mut retried = false;
@@ -3908,6 +3993,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 last_unsupported = Some(response);
                                 last = reason.clone();
                                 unsupported.insert(key.clone(), reason);
+                                if client_tools {
+                                    tool_refusals += 1;
+                                }
                                 break;
                             }
                             // Never retried on the same account: move on, or
@@ -4026,24 +4114,17 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
             None => model_unsupported_response(state, client, &ctx.model, &reason),
         };
     }
-    if considered > 0 && tool_skips == considered {
-        let msg = "client-side `tools` are not supported on subscription (ACP harness) routes; \
-                   connect via ACP (/acp) or add an API provider tier to this model";
-        record_error(
-            state,
-            ErrorProvenance::Local,
-            &plan.model,
-            None,
-            Some(400),
-            "client_tools_unsupported",
-            msg,
-        );
-        return error_response(
-            client,
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            msg,
-        );
+    // Client-side tools only an ACP harness candidate was left to refuse:
+    // a 400 only when no target that could run them is merely out of
+    // service for now (exhausted or locked, skipped by the plan). Then the
+    // request is retryable, so it gets the 503 below, with a detail naming
+    // those targets rather than "tools unsupported".
+    if tool_skips > 0 && tool_skips + tool_refusals == considered {
+        let tool_capable_out = tool_capable_skips(&cfg, &skipped);
+        if tool_capable_out.is_empty() {
+            return client_tools_unsupported_response(state, client, &plan.model);
+        }
+        last = tool_capable_unavailable_message(&tool_capable_out);
     }
     record_error(
         state,
