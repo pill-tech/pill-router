@@ -33,6 +33,14 @@ impl SubscriptionProvider {
         }
     }
 
+    /// `http_oauth_enabled` for an account a sign-in adds, when the caller
+    /// does not choose. Claude Code accounts serve tool-calling clients, which
+    /// only the HTTP OAuth plane can carry, so they start on it; every other
+    /// provider starts ACP-only. Never applies to accounts already configured.
+    pub const fn new_account_http_oauth_default(&self) -> bool {
+        matches!(self, SubscriptionProvider::ClaudeCode)
+    }
+
     /// Validate an `http_oauth_enabled` request against the compliance invariant.
     pub fn check_http_oauth(&self, enabled: bool) -> Result<(), CoreError> {
         if enabled && !self.supports_http_oauth() {
@@ -245,6 +253,22 @@ mod tests {
         assert!(SubscriptionProvider::Muse.check_http_oauth(true).is_err());
         assert!(SubscriptionProvider::Muse.check_http_oauth(false).is_ok());
         assert!(SubscriptionProvider::Codex.check_http_oauth(true).is_ok());
+    }
+
+    #[test]
+    fn only_new_claude_code_accounts_default_to_http_oauth() {
+        for p in SubscriptionProvider::ALL {
+            assert_eq!(
+                p.new_account_http_oauth_default(),
+                p == SubscriptionProvider::ClaudeCode,
+                "{p}"
+            );
+            // The default never breaks the compliance invariant.
+            assert!(
+                p.check_http_oauth(p.new_account_http_oauth_default())
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

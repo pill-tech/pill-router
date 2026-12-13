@@ -83,7 +83,8 @@ pub const TOOLS: &[ToolDef] = &[
             json!({"type": "object", "required": ["provider"], "properties": {
                 "provider": provider_enum(),
                 "label": {"type": "string", "maxLength": 128, "description": "Label for a new account (trimmed; no control characters; unique per provider, ignoring case). Blank uses the generated account id; ignored when re-signing."},
-                "account_id": {"type": "string", "description": "Existing account of the same provider to re-sign instead of adding a new one."}
+                "account_id": {"type": "string", "description": "Existing account of the same provider to re-sign instead of adding a new one."},
+                "http_oauth_enabled": {"type": "boolean", "description": "Whether the new account runs over HTTP OAuth. Left out: on for claude_code, off for every other provider. Refused with account_id (a re-sign keeps the account's setting) and when true for antigravity or muse."}
             }})
         },
     },

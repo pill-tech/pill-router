@@ -269,7 +269,7 @@ const state = {
     { id: "mcp-ops", name: "Ops agent", token_hint: "prm_…0b7e", scope: "admin", expires_at: null, created_at: at(-24 * 20) },
     { id: "mcp-dash", name: "Dashboard", token_hint: "prm_…e4a2", scope: "read_only", expires_at: at(24 * 30), created_at: at(-24 * 3) },
   ] as McpTokenRecord[],
-  flows: new Map<string, { provider: Provider; label: string; accountId?: string }>(),
+  flows: new Map<string, { provider: Provider; label: string; accountId?: string; http: boolean }>(),
 }
 
 if (typeof window !== "undefined") {
@@ -1421,13 +1421,18 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     const readiness = signinProviders().find((p) => p.provider === provider)
     if (readiness && !readiness.ready) throw invalid(`${provider} sign-in needs an OAuth client: set ${readiness.missing.join(" and ")} or [${readiness.config_section}]`)
     const accountId = typeof b.account_id === "string" ? b.account_id : undefined
+    // As the router: a new Claude Code account starts on HTTP OAuth unless the caller says no.
+    const httpChoice = typeof b.http_oauth_enabled === "boolean" ? b.http_oauth_enabled : undefined
+    if (accountId && httpChoice !== undefined) throw invalid("http_oauth_enabled applies only to a new account")
+    const http = httpChoice ?? provider === "claude_code"
+    if (http && provider !== "claude_code" && provider !== "codex") throw new ApiError(422, "compliance_violation", `${provider} is ACP-only`)
     if (accountId) {
       const existing = state.accounts.find((a) => a.id === accountId)
       if (!existing) throw notFound(`account \`${accountId}\``)
       if (existing.provider !== provider) throw invalid(`account \`${accountId}\` is not a ${provider} account`)
     }
     const flow_id = `flow-${rid()}`
-    state.flows.set(flow_id, { provider, label: String(b.label ?? ""), accountId })
+    state.flows.set(flow_id, { provider, label: String(b.label ?? ""), accountId, http })
     const device = provider === "codex" || provider === "muse"
     return {
       flow_id,
@@ -1464,7 +1469,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     }
     const label = flow.label || `${flow.provider} account`
     const id = `${flow.provider.replace("_code", "")}-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}-${rid().slice(0, 3)}`
-    const acct = seedAccount({ id, provider: flow.provider, label, plan: "pro", buckets: flow.provider === "muse" ? [bucket("seven_day", 0, 168)] : [bucket("five_hour", 0, 5), bucket("seven_day", 0, 168)] })
+    const acct = seedAccount({ id, provider: flow.provider, label, plan: "pro", http: flow.http, buckets: flow.provider === "muse" ? [bucket("seven_day", 0, 168)] : [bucket("five_hour", 0, 5), bucket("seven_day", 0, 168)] })
     state.accounts.push(acct)
     return { result: { account_id: id, provider: flow.provider, status: "active", plan_tier: "pro", probe_error: null }, account: acct }
   }

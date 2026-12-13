@@ -176,6 +176,113 @@ async fn signin_complete_returns_and_lists_the_polled_plan() {
     assert_eq!(listed(&h, id).await["label"], "Fresh");
     assert_eq!(id, "cc-fresh");
     assert!(!done.text.contains("at-signin-test"));
+    // A new Claude Code account starts on HTTP OAuth, persisted explicitly.
+    assert_eq!(done.body["account"]["http_oauth_enabled"], true);
+    assert_eq!(listed(&h, id).await["http_oauth_enabled"], true);
+    assert!(
+        h.services
+            .config
+            .current()
+            .account(id)
+            .unwrap()
+            .http_oauth_enabled
+    );
+}
+
+/// Starts and completes a new Claude Code sign-in through the HTTP API.
+async fn add_via_signin(h: &Harness, start_body: Value) -> Value {
+    let start = send(&h.app, signin_start(start_body)).await;
+    assert_eq!(start.status, 200, "{}", start.text);
+    let auth_url = start.body["auth_url"].as_str().unwrap();
+    let state = auth_url
+        .split(['?', '&'])
+        .find_map(|kv| kv.strip_prefix("state="))
+        .unwrap();
+    let done = send(
+        &h.app,
+        json_req(
+            "POST",
+            "/api/accounts/signin/complete",
+            json!({"flow_id": start.body["flow_id"], "input": format!("code1#{state}")}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(done.status, 200, "{}", done.text);
+    done.body["account"].clone()
+}
+
+#[tokio::test]
+async fn signin_start_http_oauth_choice_is_kept_and_checked() {
+    let h = harness().await;
+    with_mock(&h).await;
+    // An explicit `false` keeps a new Claude Code account ACP-only, `true`
+    // and the default put it on HTTP OAuth.
+    for (label, body, want) in [
+        (
+            "Opt out",
+            json!({"provider": "claude_code", "label": "Opt out", "http_oauth_enabled": false}),
+            false,
+        ),
+        (
+            "Opt in",
+            json!({"provider": "claude_code", "label": "Opt in", "http_oauth_enabled": true}),
+            true,
+        ),
+        (
+            "Plain",
+            json!({"provider": "claude_code", "label": "Plain"}),
+            true,
+        ),
+    ] {
+        let acct = add_via_signin(&h, body).await;
+        assert_eq!(acct["http_oauth_enabled"], want, "{label}");
+        let id = acct["id"].as_str().unwrap();
+        assert_eq!(listed(&h, id).await["http_oauth_enabled"], want, "{label}");
+    }
+    // The opt-out is written to the config file explicitly, so a reload keeps it.
+    let reloaded = pill_router_core::config::RouterConfig::parse(&config_file(&h)).unwrap();
+    assert!(!reloaded.account("cc-opt-out").unwrap().http_oauth_enabled);
+    assert!(reloaded.account("cc-plain").unwrap().http_oauth_enabled);
+
+    let pending = h.services.signin.pending().await;
+    // ACP-only providers can never start on HTTP OAuth.
+    for provider in ["antigravity", "muse"] {
+        let r = send(
+            &h.app,
+            signin_start(json!({"provider": provider, "label": "x", "http_oauth_enabled": true})),
+        )
+        .await;
+        assert_eq!(r.status, 422, "{provider}: {}", r.text);
+        assert!(r.text.contains("compliance_violation"), "{}", r.text);
+    }
+    // A re-sign keeps the account's own setting; choosing one is refused.
+    let before = h.services.config.current().account("cc-1").unwrap().clone();
+    let r = send(
+        &h.app,
+        signin_start(
+            json!({"provider": "claude_code", "account_id": "cc-1", "http_oauth_enabled": true}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.text);
+    assert!(r.text.contains("http_oauth_enabled"), "{}", r.text);
+    assert_eq!(
+        h.services.signin.pending().await,
+        pending,
+        "no flow started"
+    );
+    assert_eq!(
+        h.services.config.current().account("cc-1").unwrap(),
+        &before
+    );
+    // A wrong type is a plain bad request.
+    let r = send(
+        &h.app,
+        signin_start(json!({"provider": "claude_code", "label": "y", "http_oauth_enabled": "yes"})),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.text);
 }
 
 #[tokio::test]

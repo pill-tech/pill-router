@@ -101,6 +101,21 @@ describe("demo data adds up", () => {
     expect(JSON.stringify(r)).not.toMatch(/sk-|token|password/i)
   })
 
+  test("a new Claude Code sign-in starts on HTTP OAuth unless the caller says no", async () => {
+    type Done = { account: { id: string; provider: string; http_oauth_enabled: boolean } }
+    const add = async (body: Record<string, unknown>) => {
+      const s = await demoFetch<{ flow_id: string }>("POST", "/api/accounts/signin/start", body)
+      return (await demoFetch<Done>("POST", "/api/accounts/signin/complete", { flow_id: s.flow_id, input: "code" })).account
+    }
+    expect((await add({ provider: "claude_code", label: "Fresh" })).http_oauth_enabled).toBe(true)
+    expect((await add({ provider: "claude_code", label: "Opt out", http_oauth_enabled: false })).http_oauth_enabled).toBe(false)
+    expect((await add({ provider: "codex", label: "Fresh" })).http_oauth_enabled).toBe(false)
+    await expect(demoFetch("POST", "/api/accounts/signin/start", { provider: "muse", label: "x", http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
+    await expect(
+      demoFetch("POST", "/api/accounts/signin/start", { provider: "claude_code", account_id: "cc-max-4", http_oauth_enabled: true }),
+    ).rejects.toMatchObject({ status: 400 })
+  })
+
   test("Antigravity and Muse refuse HTTP OAuth", async () => {
     await expect(demoFetch("PATCH", "/api/accounts/ag-ultra-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
     await expect(demoFetch("PATCH", "/api/accounts/muse-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })

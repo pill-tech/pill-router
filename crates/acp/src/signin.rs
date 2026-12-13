@@ -7,7 +7,9 @@
 //! 2. `complete_signin(flow_id, input)` accepts the pasted callback URL, the bare
 //!    code, or `code#state`; validates `state`; exchanges the code; seals the
 //!    resulting credential in the vault; adds the account to the live config
-//!    (with `http_oauth_enabled = false`, so the compliance invariant holds);
+//!    (`http_oauth_enabled` as the caller chose at start, else the provider's
+//!    [`SubscriptionProvider::new_account_http_oauth_default`]: on for Claude
+//!    Code, off for the rest, so the compliance invariant holds);
 //!    runs a first quota probe; and marks the account active. For Antigravity
 //!    that probe also discovers and persists the account's Cloud Code project;
 //!    an account left without one is reported `needs_signin` or `error` with a
@@ -393,6 +395,9 @@ struct Flow {
     label: String,
     /// Existing account this flow re-signs, if any.
     target_account_id: Option<String>,
+    /// `http_oauth_enabled` of the account a new sign-in adds (unused when
+    /// re-signing: the existing account keeps its own).
+    http_oauth_enabled: bool,
     kind: FlowKind,
     expires_at: DateTime<Utc>,
 }
@@ -407,6 +412,7 @@ impl fmt::Debug for Flow {
             .field("provider", &self.provider)
             .field("kind", &kind)
             .field("target_account_id", &self.target_account_id)
+            .field("http_oauth_enabled", &self.http_oauth_enabled)
             .field("verifier", &pill_router_core::REDACTED)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -653,6 +659,33 @@ impl SigninManager {
         label: &str,
         account_id: Option<&str>,
     ) -> AcpResult<SigninStart> {
+        self.start_with(provider, label, account_id, None).await
+    }
+
+    /// [`Self::start`], choosing `http_oauth_enabled` for the account a new
+    /// sign-in adds. `None` takes the provider's
+    /// [`SubscriptionProvider::new_account_http_oauth_default`]. A re-sign
+    /// never changes the existing account's setting, so it refuses `Some`;
+    /// `Some(true)` for an ACP-only provider breaks the compliance invariant
+    /// and is refused before any flow starts.
+    pub async fn start_with(
+        &self,
+        provider: SubscriptionProvider,
+        label: &str,
+        account_id: Option<&str>,
+        http_oauth_enabled: Option<bool>,
+    ) -> AcpResult<SigninStart> {
+        if account_id.is_some() && http_oauth_enabled.is_some() {
+            return Err(CoreError::Invalid(
+                "http_oauth_enabled applies only to a new account; \
+                 a re-sign keeps the account's own setting"
+                    .into(),
+            )
+            .into());
+        }
+        let http_oauth_enabled =
+            http_oauth_enabled.unwrap_or(provider.new_account_http_oauth_default());
+        provider.check_http_oauth(http_oauth_enabled)?;
         let target = account_id
             .map(|id| self.existing_account(provider, id))
             .transpose()?;
@@ -669,7 +702,13 @@ impl SigninManager {
 
         if provider == SubscriptionProvider::Muse {
             return self
-                .start_device(flow_id, label, target_account_id, expires_at)
+                .start_device(
+                    flow_id,
+                    label,
+                    target_account_id,
+                    http_oauth_enabled,
+                    expires_at,
+                )
                 .await;
         }
         let ep = settings
@@ -711,6 +750,7 @@ impl SigninManager {
                 provider,
                 label: label.to_string(),
                 target_account_id,
+                http_oauth_enabled,
                 kind: FlowKind::Pkce {
                     verifier,
                     state,
@@ -736,6 +776,7 @@ impl SigninManager {
         flow_id: String,
         label: &str,
         target_account_id: Option<String>,
+        http_oauth_enabled: bool,
         expires_at: DateTime<Utc>,
     ) -> AcpResult<SigninStart> {
         let provider = SubscriptionProvider::Muse;
@@ -802,6 +843,7 @@ impl SigninManager {
                 provider,
                 label: label.to_string(),
                 target_account_id,
+                http_oauth_enabled,
                 kind: FlowKind::Device {
                     child,
                     account_id,
@@ -864,6 +906,7 @@ impl SigninManager {
                             &flow.label,
                             Some(&cred),
                             Some(target),
+                            flow.http_oauth_enabled,
                         )
                         .await
                     }
@@ -875,6 +918,7 @@ impl SigninManager {
                             &flow.label,
                             Some(&cred),
                             None,
+                            flow.http_oauth_enabled,
                         )
                         .await
                     }
@@ -931,6 +975,7 @@ impl SigninManager {
                     &flow.label,
                     cred.as_ref(),
                     target,
+                    flow.http_oauth_enabled,
                 )
                 .await
             }
@@ -1095,7 +1140,8 @@ impl SigninManager {
     }
 
     /// Seal the credential and probe the account. `existing` is the configured
-    /// account a re-sign-in updates in place; otherwise a new account is added.
+    /// account a re-sign-in updates in place (its `http_oauth_enabled` kept as
+    /// is); otherwise a new account is added with `http_oauth_enabled`.
     async fn record_account(
         &self,
         provider: SubscriptionProvider,
@@ -1103,6 +1149,7 @@ impl SigninManager {
         label: &str,
         cred: Option<&OAuthCredential>,
         existing: Option<AccountConfig>,
+        http_oauth_enabled: bool,
     ) -> AcpResult<SigninResult> {
         let label = if label.trim().is_empty() {
             account_id
@@ -1133,8 +1180,8 @@ impl SigninManager {
                     provider,
                     label: label.to_string(),
                     enabled: true,
-                    // Sign-in never opts into raw HTTP OAuth; ACP stays the default plane.
-                    http_oauth_enabled: false,
+                    // Chosen (and checked against the compliance invariant) at start.
+                    http_oauth_enabled,
                     plan_tier,
                     priority: 0,
                     weight: 1,

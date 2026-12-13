@@ -139,6 +139,10 @@ impl ControlPlane {
         if let Some(id) = &account_id {
             validate_resource_id("account", id)?;
         }
+        // Left out, a new account takes its provider's default (Claude Code
+        // starts on HTTP OAuth, the rest ACP-only); an explicit `false` keeps
+        // a new Claude Code account ACP-only.
+        let http_oauth_enabled: Option<bool> = opt_arg(&args, "http_oauth_enabled")?;
         // A new account's label follows the rename rules and is refused
         // before any OAuth flow starts. A blank one still falls back to the
         // generated account id; a re-sign keeps the account's own label.
@@ -151,7 +155,7 @@ impl ControlPlane {
         }
         let start = self
             .signin
-            .start(provider, &label, account_id.as_deref())
+            .start_with(provider, &label, account_id.as_deref(), http_oauth_enabled)
             .await
             .map_err(acp_err)?;
         Ok(serde_json::to_value(start)?)

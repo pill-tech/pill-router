@@ -26,7 +26,7 @@
 
 | Provider | Primary Plane | Isolated Home | Opt-In HTTP OAuth | Quota & Grant Source |
 | --- | --- | --- | --- | --- |
-| **Claude Code** | ACP (`claude`) | Per-account dir | Allowed (`http_oauth_enabled`, default `false`) | `api.anthropic.com/api/oauth/usage?cedar_ember=1` + unified response headers |
+| **Claude Code** | ACP (`claude`) | Per-account dir | Allowed (`http_oauth_enabled`; `false` when absent from config, `true` for an account a sign-in adds unless the caller passes `false`) | `api.anthropic.com/api/oauth/usage?cedar_ember=1` + unified response headers |
 | **Codex** | ACP (`codex`) | Per-account dir | Allowed (`http_oauth_enabled`, default `false`) | `chatgpt.com/backend-api/wham/usage` + `/wham/rate-limit-reset-credits` |
 | **Antigravity** | ACP (`antigravity`) | Per-account dir | **Forbidden** (strictly ACP-only) | Cloud Code quota summary (`retrieveUserQuotaSummary` + `loadCodeAssist`: per-family 5h + weekly windows, plan, project, `VALIDATION_REQUIRED` gating) and project setup (`onboardUser`, which changes the Google account, for an account on a managed tier that has none), both only when `pollers.antigravity_quota_summary = true` (default) and never for completions, with an ACP probe (`initialize` + `session/new`, per-model quota from the server's debug log) as fallback |
 | **Muse** | ACP (`muse acp`) | Per-account dir | **Forbidden** (strictly ACP-only) | `muse usage` / ACP allowance reporting |
@@ -38,7 +38,7 @@ Antigravity quota polling is separate from completions: the poller reads Google'
 
 ### Remote Sign-In Flow (Web Portal + MCP)
 Because `pill-router` may run headless on a remote server, every subscription provider supports a two-step remote sign-in state machine:
-1. `account_signin_start(provider, label)` → returns `{ flow_id, kind: "oauth_url" | "device_code", auth_url, user_code?, expires_at, instructions }`. A new account's `label` follows the rename rules (trimmed, 1-128 characters, no control characters, unique per provider ignoring case, else `conflict`) and is checked before any flow starts; a blank label uses the generated account id, and a re-sign (`account_id`) keeps the account's own label.
+1. `account_signin_start(provider, label)` → returns `{ flow_id, kind: "oauth_url" | "device_code", auth_url, user_code?, expires_at, instructions }`. A new account's `label` follows the rename rules (trimmed, 1-128 characters, no control characters, unique per provider ignoring case, else `conflict`) and is checked before any flow starts; a blank label uses the generated account id, and a re-sign (`account_id`) keeps the account's own label. Optional `http_oauth_enabled` sets the new account's plane: left out, a new Claude Code account starts on HTTP OAuth (tool-calling clients need it) and every other provider ACP-only; `true` for Antigravity/Muse is a `compliance_violation`, and any value with `account_id` is `invalid_request` (a re-sign never changes an existing account's setting, including an explicit `false`).
 2. `account_signin_complete(flow_id, callback_url_or_code)` → exchanges/verifies credentials, stores tokens in the encrypted vault, runs an initial quota/profile probe, and marks the account active.
 
 ---
@@ -168,7 +168,7 @@ Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-
 ### Tool Catalog (Full Control-Plane Parity)
 - **Accounts & Sign-In:**
   - `accounts_list` — list all subscription accounts, status, `needs_signin`, `validation_required`, `expiring_soon`, active buckets
-  - `account_signin_start` — begin remote OAuth / device-code flow
+  - `account_signin_start` — begin remote OAuth / device-code flow (optional `http_oauth_enabled` for a new account; Claude Code defaults to `true`)
   - `account_signin_complete` — complete remote sign-in with callback URL / code
   - `account_health_check` — trigger live quota/auth probe on one or all accounts
   - `account_toggle` — rename an account (`label`: trimmed, 1-128 characters, no control characters, unique per provider ignoring case, else `conflict`; the id, credential, grants and routing pools are untouched), enable/disable it, or toggle opt-in `http_oauth_enabled` (rejected for Antigravity/Muse)

@@ -178,10 +178,11 @@ async fn pkce_flow_with_callback_url_seals_credential_and_adds_account() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&raw).contains("at-code1"));
 
-    // Added to the live config, ACP-only, and probed into the quota graph.
+    // Added to the live config on HTTP OAuth (Claude Code's default for a
+    // new account), and probed into the quota graph.
     let cfg = e.config.current();
     let acct = cfg.account("cc-work").unwrap();
-    assert!(!acct.http_oauth_enabled);
+    assert!(acct.http_oauth_enabled);
     assert_eq!(acct.label, "Work");
     let q = e.pool.quotas().get("cc-work").unwrap();
     assert_eq!(q.buckets.len(), 2);
@@ -278,6 +279,11 @@ async fn bare_code_and_code_hash_state_with_form_exchange() {
         .unwrap();
     let r3 = m.complete_signin(&s3.flow_id, "code3").await.unwrap();
     assert_eq!(r3.account_id, "codex-home-2");
+    // New Codex accounts still start ACP-only.
+    let cfg = e.config.current();
+    for id in [&r1.account_id, &r2.account_id, &r3.account_id] {
+        assert!(!cfg.account(id).unwrap().http_oauth_enabled, "{id}");
+    }
 
     // Token endpoint failures are reported without leaking the request.
     let s4 = m
@@ -618,6 +624,19 @@ async fn resignin_updates_the_existing_account_in_place() {
     );
     assert_eq!(m.pending().await, 0);
 
+    // A re-sign keeps the account's own HTTP OAuth setting: choosing one is refused.
+    for http in [true, false] {
+        let err = m
+            .start_with(SubscriptionProvider::ClaudeCode, "", Some("a1"), Some(http))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AcpError::Core(CoreError::Invalid(_))),
+            "{err}"
+        );
+    }
+    assert_eq!(m.pending().await, 0);
+
     let start = m
         .start(SubscriptionProvider::ClaudeCode, "", Some("a1"))
         .await
@@ -630,7 +649,10 @@ async fn resignin_updates_the_existing_account_in_place() {
     assert_eq!(res.account_id, "a1");
     assert_eq!(res.status, "active");
 
-    // No duplicate account: same config entries, same storage rows.
+    // No duplicate account: same config entries, same storage rows. The
+    // ACP-only Claude Code account stays ACP-only: the new-account default
+    // never touches an account already configured.
+    assert!(!accounts_before[0].http_oauth_enabled);
     assert_eq!(e.config.current().accounts, accounts_before);
     assert_eq!(e.config.revision(), revision_before);
     assert!(e.db.get_account("a1-2").unwrap().is_none());
@@ -725,4 +747,60 @@ async fn resignin_records_an_upgraded_plan() {
     // Nothing else about the account changed.
     assert_eq!(cfg.account("a1").unwrap().label, "");
     assert_eq!(cfg.accounts.len(), 2);
+}
+
+#[tokio::test]
+async fn new_claude_code_signin_honours_an_explicit_http_oauth_choice() {
+    let (e, _base, _seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    let mut added = Vec::new();
+    for (label, choice, want) in [
+        ("Default", None, true),
+        ("Opted out", Some(false), false),
+        ("Opted in", Some(true), true),
+    ] {
+        let start = m
+            .start_with(SubscriptionProvider::ClaudeCode, label, None, choice)
+            .await
+            .unwrap();
+        let state = query(&start.auth_url, "state");
+        let res = m
+            .complete_signin(&start.flow_id, &format!("code-{want}#{state}"))
+            .await
+            .unwrap();
+        let acct = e.config.current().account(&res.account_id).unwrap().clone();
+        assert_eq!(acct.http_oauth_enabled, want, "{label}");
+        added.push((res.account_id, want));
+    }
+    // Pre-existing accounts are untouched by any new sign-in.
+    let cfg = e.config.current();
+    assert!(!cfg.account("a1").unwrap().http_oauth_enabled);
+    assert!(!cfg.account("a2").unwrap().http_oauth_enabled);
+    // The written config persists each choice explicitly, so a reload keeps it.
+    let reparsed = pill_router_core::config::RouterConfig::parse(&cfg.to_toml().unwrap()).unwrap();
+    for (id, want) in added {
+        assert_eq!(
+            reparsed.account(&id).unwrap().http_oauth_enabled,
+            want,
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn acp_only_providers_refuse_an_http_oauth_choice_before_any_flow() {
+    let (e, _base, _seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    for p in [
+        SubscriptionProvider::Antigravity,
+        SubscriptionProvider::Muse,
+    ] {
+        let err = m.start_with(p, "x", None, Some(true)).await.unwrap_err();
+        assert!(
+            matches!(err, AcpError::Core(CoreError::Compliance(_))),
+            "{p}: {err}"
+        );
+    }
+    assert_eq!(m.pending().await, 0);
+    assert_eq!(e.config.current().accounts.len(), 2);
 }
