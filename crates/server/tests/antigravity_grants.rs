@@ -1030,6 +1030,8 @@ async fn image_only_keys_get_no_grant() {
                 model: IMAGE_MODEL.into(),
                 aliases: vec![],
                 image_generation: true,
+                efforts: Vec::new(),
+                default_effort: None,
                 tiers: vec![RouteTier {
                     name: None,
                     strategy: RoutingStrategy::default(),
@@ -2388,4 +2390,263 @@ async fn grant_validation_is_flagged_like_a_poll() {
             .get(&account_key("ag-a"), Utc::now())
             .is_none()
     );
+}
+
+fn discovered_on(account: &str, model: &str) -> pill_router_core::catalog::DiscoveredModel {
+    pill_router_core::catalog::DiscoveredModel {
+        source_kind: pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+        source_id: account.into(),
+        origin: Default::default(),
+        model_id: model.into(),
+        display_name: None,
+        image_generation: false,
+        efforts: Vec::new(),
+        default_effort: None,
+        first_seen_at: Utc::now(),
+        last_seen_at: Utc::now(),
+    }
+}
+
+#[tokio::test]
+async fn catalog_models_get_grants_only_for_keys_that_allow_them() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    h.s.pool
+        .catalog()
+        .upsert_models([discovered_on("ag-a", "gemini-9-found")]);
+    let found = api_key(&h, "found", &["gemini-9-found"], None);
+    let wild = api_key(&h, "wild", &["gemini-9-wild"], None);
+    let image = api_key(&h, "image", &["gemini-9-image"], None);
+
+    // A discovered model and an unconfigured `gemini-*` model (built-in
+    // wildcard) are Antigravity chat models for keys that allow them.
+    for (key, model) in [(&found, "gemini-9-found"), (&wild, "gemini-9-wild")] {
+        let r = post_as(&h, GRANT, json!({"model": model}), key).await;
+        assert_eq!(r.status, StatusCode::OK, "{model}: {}", r.text);
+        assert_eq!(r.body["access_token"], access_of("ag-a"));
+    }
+    // Never a model the key does not name, whatever the catalog serves.
+    for (key, model) in [
+        (&found, "gemini-9-wild"),
+        (&wild, "gemini-9-found"),
+        (&found, MODEL),
+        (&found, "claude-fable-9"),
+    ] {
+        let r = post_as(&h, GRANT, json!({"model": model}), key).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{model}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "model_not_allowed", "{model}");
+        assert!(!r.text.contains("access-ag-a"));
+    }
+    // Image names never match the Antigravity wildcard.
+    let r = post_as(&h, GRANT, json!({"model": "gemini-9-image"}), &image).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert!(!r.text.contains("access-ag-a"));
+    // Discovery never reached the config file.
+    let text = std::fs::read_to_string(h.s.config.path().unwrap()).unwrap();
+    assert!(!text.contains("gemini-9-found"), "{text}");
+}
+
+#[tokio::test]
+async fn operator_catalog_views_name_sources_and_wildcards() {
+    let h = harness(&["ag-a"]).await;
+    h.s.pool
+        .catalog()
+        .upsert_models([discovered_on("ag-a", "gemini-9-found")]);
+    let v = h.s.control.models_list().await.unwrap();
+    let models = v["models"].as_array().unwrap();
+    let by = |name: &str| {
+        models
+            .iter()
+            .find(|m| m["model"] == name)
+            .unwrap_or_else(|| panic!("{name} missing: {v}"))
+            .clone()
+    };
+    assert_eq!(by(MODEL)["source"], "explicit");
+    assert!(by(MODEL).get("discovered_from").is_none());
+    let found = by("gemini-9-found");
+    assert_eq!(found["source"], "discovered");
+    assert_eq!(found["discovered_from"]["kind"], "subscription");
+    assert_eq!(found["discovered_from"]["sources"], json!(["ag-a"]));
+    let patterns: Vec<&str> = v["wildcards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["pattern"].as_str().unwrap())
+        .collect();
+    // Antigravity and Claude Code have accounts; Codex and Muse have none.
+    assert!(patterns.contains(&"gemini-*") && patterns.contains(&"claude-*"));
+    assert!(!patterns.contains(&"gpt-*") && !patterns.contains(&"muse-*"));
+    assert!(models.iter().all(|m| m["source"] != "wildcard"));
+
+    let r =
+        h.s.control
+            .model_route_get(json!({"model": "gemini-9-wild"}))
+            .await
+            .unwrap();
+    assert_eq!(r["source"]["kind"], "wildcard");
+    assert_eq!(r["model"], "gemini-9-wild");
+
+    // An explicit route evicts its names from the negative cache.
+    let cat = h.s.pool.catalog().clone();
+    let now = h.s.pool.now();
+    cat.record_negative("gemini-9-new", now, 300);
+    cat.record_negative("gemini-9-alias", now, 300);
+    h.s.control
+        .model_route_set(json!({
+            "model": "gemini-9-new",
+            "aliases": ["gemini-9-alias"],
+            "tiers": [{"target": {"kind": "subscription_pool", "provider": "antigravity"}}]
+        }))
+        .await
+        .unwrap();
+    assert!(!cat.is_negative("gemini-9-new", now));
+    assert!(!cat.is_negative("gemini-9-alias", now));
+    let r =
+        h.s.control
+            .model_route_get(json!({"model": "gemini-9-alias"}))
+            .await
+            .unwrap();
+    assert_eq!(r["source"]["kind"], "explicit");
+}
+
+#[tokio::test]
+async fn removing_a_source_forgets_its_discoveries() {
+    use pill_router_core::catalog::DiscoveredSourceKind as Kind;
+    let h = harness(&["ag-a", "ag-b"]).await;
+    let cat = h.s.pool.catalog().clone();
+    let now = h.s.pool.now();
+    h.s.control
+        .api_provider_upsert(json!({
+            "id": "disc-p",
+            "dialect": "openai_chat",
+            "base_url": "https://example.invalid/v1",
+            "discovery": {"enabled": true}
+        }))
+        .await
+        .unwrap();
+    let one = |id: &str| vec![(id.to_string(), None, false)];
+    cat.record_discovery(&h.s.db, Kind::Subscription, "ag-a", &one("gemini-9-a"), now)
+        .unwrap();
+    cat.record_discovery(&h.s.db, Kind::Subscription, "ag-b", &one("gemini-9-b"), now)
+        .unwrap();
+    cat.record_discovery(&h.s.db, Kind::ApiProvider, "disc-p", &one("llama-9-p"), now)
+        .unwrap();
+    let held = |kind: Kind, id: &str| {
+        let in_db =
+            h.s.db
+                .list_discovered_models()
+                .unwrap()
+                .iter()
+                .any(|m| m.source_kind == kind && m.source_id == id);
+        let in_memory = cat
+            .discovered()
+            .iter()
+            .any(|m| m.source_kind == kind && m.source_id == id);
+        (in_db, in_memory)
+    };
+    assert_eq!(held(Kind::ApiProvider, "disc-p"), (true, true));
+
+    h.s.control
+        .api_provider_delete(json!({"id": "disc-p"}))
+        .await
+        .unwrap();
+    assert_eq!(held(Kind::ApiProvider, "disc-p"), (false, false));
+
+    h.s.control
+        .account_remove(json!({"account_id": "ag-a"}))
+        .await
+        .unwrap();
+    assert_eq!(held(Kind::Subscription, "ag-a"), (false, false));
+    // Other sources are untouched.
+    assert_eq!(held(Kind::Subscription, "ag-b"), (true, true));
+}
+
+#[tokio::test]
+async fn deleting_an_api_provider_reports_the_wildcard_rules_it_left() {
+    use pill_router_core::config::WildcardRoute;
+    use pill_router_core::routing::{RouteTier, RoutingStrategy, TierTarget};
+    let h = harness(&["ag-a"]).await;
+    for id in ["gone-p", "kept-p"] {
+        h.s.control
+            .api_provider_upsert(json!({
+                "id": id,
+                "dialect": "openai_chat",
+                "base_url": "https://example.invalid/v1"
+            }))
+            .await
+            .unwrap();
+    }
+    let api = |providers: &[&str]| RouteTier {
+        name: None,
+        strategy: RoutingStrategy::OptimalDefault,
+        target: TierTarget::ApiProviderPool {
+            providers: providers.iter().map(|p| p.to_string()).collect(),
+        },
+    };
+    let rule = |pattern: &str, tiers: Vec<RouteTier>| WildcardRoute {
+        pattern: pattern.into(),
+        image_generation: false,
+        tiers,
+    };
+    h.s.config
+        .update(|c| {
+            c.catalog.wildcards = vec![
+                rule("only-gone-*", vec![api(&["gone-p"])]),
+                rule("shared-*", vec![api(&["gone-p", "kept-p"])]),
+                rule("other-*", vec![api(&["kept-p"])]),
+            ];
+            Ok(())
+        })
+        .unwrap();
+    let r =
+        h.s.control
+            .api_provider_delete(json!({"id": "gone-p"}))
+            .await
+            .unwrap();
+    assert_eq!(r["wildcards_removed"], json!(["only-gone-*"]), "{r}");
+    assert_eq!(r["wildcards_updated"], json!(["shared-*"]), "{r}");
+    let left: Vec<String> =
+        h.s.config
+            .current()
+            .catalog
+            .wildcards
+            .iter()
+            .map(|w| w.pattern.clone())
+            .collect();
+    assert_eq!(left, ["shared-*", "other-*"]);
+}
+
+#[tokio::test]
+async fn discovery_models_path_must_stay_on_the_provider_host() {
+    let h = harness(&["ag-a"]).await;
+    for bad in [
+        "https://evil.invalid/models",
+        "//evil.invalid/models",
+        "/v1/../models",
+        "/models?key=x",
+        "@evil.example/models",
+        "/%2e%2e/models",
+    ] {
+        let err =
+            h.s.control
+                .api_provider_upsert(json!({
+                    "id": "disc-p",
+                    "dialect": "openai_chat",
+                    "base_url": "https://example.invalid/v1",
+                    "discovery": {"enabled": true, "models_path": bad}
+                }))
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("models_path"), "{bad}: {err}");
+    }
+    h.s.control
+        .api_provider_upsert(json!({
+            "id": "disc-p",
+            "dialect": "openai_chat",
+            "base_url": "https://example.invalid/v1",
+            "discovery": {"enabled": true, "models_path": "/models"}
+        }))
+        .await
+        .unwrap();
 }

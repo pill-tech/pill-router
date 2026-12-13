@@ -45,6 +45,8 @@ export interface AccountGrant {
   scope: GrantScope
   clears: Array<"five_hour" | "seven_day" | "scoped_weekly">
   restarts_week: boolean
+  /** A scoped reset that also refunds that model's share of the 5-hour and weekly limits. */
+  gives_back_weekly?: boolean
   requires_limit: boolean
   expires_at: Iso | null
   usable_now: boolean

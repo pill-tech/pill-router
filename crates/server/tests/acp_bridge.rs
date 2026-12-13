@@ -572,12 +572,10 @@ async fn alias_only_key_bridge_failures_never_name_the_canonical_model_or_accoun
         )
         .await
         .expect("bridge request must not hang");
-        assert_eq!(
-            r.status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{path}: {}",
-            r.text
-        );
+        // The harness rejected the model itself: a client error scoped to
+        // the model (the account keeps serving everything else), never a
+        // retryable 503.
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.text);
         assert!(r.text.contains(&alias), "{path}: {}", r.text);
         assert!(!r.text.contains("bad-harness-secret"), "{path}: {}", r.text);
         assert_no_internal_names(path, &r.text);
@@ -719,4 +717,247 @@ async fn healthz_and_accounts_report_harness_metrics_without_account_ids_on_heal
         assert!(std::time::Instant::now() < deadline, "{}", health.text);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// ---------------------------------------------------------------- wildcard models on harnesses
+
+/// A custom wildcard rule sending `pattern` to the Claude Code accounts,
+/// with the requested name as the harness model.
+fn add_harness_wildcard(h: &Harness, pattern: &str) {
+    use pill_router_core::config::WildcardRoute;
+    use pill_router_core::routing::{RouteTier, RoutingStrategy, TierTarget};
+    h.services
+        .config
+        .update(|c| {
+            c.catalog.wildcards.push(WildcardRoute {
+                pattern: pattern.into(),
+                image_generation: false,
+                tiers: vec![RouteTier {
+                    name: None,
+                    strategy: RoutingStrategy::OptimalDefault,
+                    target: TierTarget::SubscriptionPool {
+                        provider: SubscriptionProvider::ClaudeCode,
+                        accounts: Vec::new(),
+                        harness_model: None,
+                    },
+                }],
+            });
+            Ok(())
+        })
+        .unwrap();
+}
+
+async fn chat(h: &Harness, model: &str) -> Resp {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        send(
+            &h.app,
+            json_req(
+                "POST",
+                "/v1/chat/completions",
+                json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
+                &[],
+            ),
+        ),
+    )
+    .await
+    .expect("bridge request must not hang")
+}
+
+fn sessions_opened(h: &Harness) -> usize {
+    std::fs::read_to_string(home(h, "cc-1").join("mock-methods.log"))
+        .unwrap_or_default()
+        .matches("session/new")
+        .count()
+}
+
+/// A wildcard name the harness refuses (at model selection, or by failing
+/// the turn naming the model as unknown) answers 404, locks only the
+/// (account, model) pair, and is negative-cached: the repeat never opens a
+/// harness session, and the account keeps serving its explicit model.
+#[tokio::test]
+async fn wildcard_model_every_harness_rejects_is_a_cached_404_without_account_locks() {
+    // Names holding a limit phrase (`quota`, `tpm`) are echoed back by the
+    // harness: still a model rejection, never an account limit.
+    for (pattern, model) in [
+        ("bad-*", "bad-wild-1"),
+        ("ghost-*", "ghost-wild-1"),
+        ("bad-*", "bad-quota"),
+        ("ghost-*", "ghost-quota-1"),
+        ("ghost-*", "ghost-tpm-1"),
+    ] {
+        let h = acp_harness().await;
+        add_harness_wildcard(&h, pattern);
+        let pool = &h.services.pool;
+
+        let r = chat(&h, model).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{model}: {}", r.text);
+        assert!(
+            r.text.contains(&format!("unknown model `{model}`")),
+            "{model}: {}",
+            r.text
+        );
+        assert_no_secrets(&r.text);
+        let now = pool.now();
+        assert!(
+            pool.locks().get("acct:cc-1", now).is_none(),
+            "{model}: account locked"
+        );
+        let pair = pool
+            .locks()
+            .get(&format!("acct:cc-1:{model}"), now)
+            .unwrap_or_else(|| panic!("{model}: no pair lock"));
+        assert_eq!(
+            pair.reason,
+            pill_router_core::routing::HARNESS_MODEL_REJECTED
+        );
+        assert!(pool.catalog().is_negative(model, now), "{model}");
+
+        // The explicit model on the same account is served at once.
+        let ok = chat(&h, "claude-opus-5-5").await;
+        assert_eq!(ok.status, StatusCode::OK, "{model}: {}", ok.text);
+
+        // The repeat fails fast without reaching a harness.
+        let before = sessions_opened(&h);
+        let again = chat(&h, model).await;
+        assert_eq!(
+            again.status,
+            StatusCode::NOT_FOUND,
+            "{model}: {}",
+            again.text
+        );
+        assert_eq!(
+            sessions_opened(&h),
+            before,
+            "{model}: opened a harness session"
+        );
+    }
+}
+
+/// Any other pre-output failure of a wildcard-routed turn is retryable, but
+/// locks only the (account, model) pair and never feeds the negative cache.
+#[tokio::test]
+async fn wildcard_turn_failure_never_locks_the_account_or_caches_the_name() {
+    let h = acp_harness().await;
+    add_harness_wildcard(&h, "flaky-*");
+    let pool = &h.services.pool;
+    let r = chat(&h, "flaky-wild-1").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    let now = pool.now();
+    assert!(
+        pool.locks().get("acct:cc-1", now).is_none(),
+        "account locked"
+    );
+    let pair = pool
+        .locks()
+        .get("acct:cc-1:flaky-wild-1", now)
+        .expect("pair lock");
+    assert_eq!(pair.kind, pill_router_core::routing::LockKind::Transient);
+    assert!(!pool.catalog().is_negative("flaky-wild-1", now));
+    let ok = chat(&h, "claude-opus-5-5").await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+}
+
+/// The harness exits, or never answers, while a wildcard name holding a
+/// limit phrase is being selected: no model rejection, no account limit,
+/// no negative-cache entry, and the explicit model is served right after.
+#[tokio::test]
+async fn harness_lost_during_model_selection_is_no_rejection_and_no_limit() {
+    for failure in ["exit", "hang"] {
+        let h = acp_harness().await;
+        add_harness_wildcard(&h, "bad-*");
+        h.services
+            .acp
+            .set_model_select_timeout(Duration::from_millis(300));
+        let dir = home(&h, "cc-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mock-set-model-error"), failure).unwrap();
+        let pool = &h.services.pool;
+
+        let r = chat(&h, "bad-quota").await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{failure}: {}",
+            r.text
+        );
+        assert_no_secrets(&r.text);
+        let now = pool.now();
+        assert!(
+            pool.locks().get("acct:cc-1", now).is_none(),
+            "{failure}: account locked"
+        );
+        let pair = pool.locks().get("acct:cc-1:bad-quota", now);
+        assert!(
+            pair.as_ref()
+                .is_none_or(|l| l.reason != pill_router_core::routing::HARNESS_MODEL_REJECTED),
+            "{failure}: {pair:?}"
+        );
+        assert!(
+            !pool.catalog().is_negative("bad-quota", now),
+            "{failure}: negative-cached"
+        );
+
+        std::fs::remove_file(dir.join("mock-set-model-error")).unwrap();
+        let ok = chat(&h, "claude-opus-5-5").await;
+        assert_eq!(ok.status, StatusCode::OK, "{failure}: {}", ok.text);
+    }
+}
+
+/// An image wildcard name one harness rejects while another account was
+/// skipped for a lock is not negative-cached: that account may serve it.
+#[tokio::test]
+async fn image_wildcard_miss_is_not_cached_while_an_account_was_skipped() {
+    use pill_router_core::config::WildcardRoute;
+    use pill_router_core::routing::{RouteTier, RoutingStrategy, TierTarget};
+    let h = acp_harness().await;
+    h.services
+        .config
+        .update(|c| {
+            let mut second = c.accounts.iter().find(|a| a.id == "cc-1").unwrap().clone();
+            second.id = "cc-2".into();
+            c.accounts.push(second);
+            c.catalog.wildcards.push(WildcardRoute {
+                pattern: "bad-img-*".into(),
+                image_generation: true,
+                tiers: vec![RouteTier {
+                    name: None,
+                    strategy: RoutingStrategy::StrictPriority,
+                    target: TierTarget::SubscriptionPool {
+                        provider: SubscriptionProvider::ClaudeCode,
+                        accounts: Vec::new(),
+                        harness_model: None,
+                    },
+                }],
+            });
+            Ok(())
+        })
+        .unwrap();
+    let pool = &h.services.pool;
+    pool.observe_rejection(
+        "acct:cc-2",
+        pill_router_core::routing::LockKind::Transient,
+        Some(chrono::Duration::seconds(60)),
+        None,
+        "rate limited",
+    );
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        send(
+            &h.app,
+            json_req(
+                "POST",
+                "/v1/images/generations",
+                json!({"model": "bad-img-1", "prompt": "a cat"}),
+                &[],
+            ),
+        ),
+    )
+    .await
+    .expect("images request must not hang");
+    assert_ne!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    assert_ne!(r.status, StatusCode::OK, "{}", r.text);
+    let now = pool.now();
+    assert!(!pool.catalog().is_negative("bad-img-1", now));
+    assert!(pool.locks().get("acct:cc-1", now).is_none());
 }

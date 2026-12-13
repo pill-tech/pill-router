@@ -1022,7 +1022,7 @@ async fn codex_response_failed_before_output_fails_over_and_never_returns_200() 
 }
 
 #[tokio::test]
-async fn codex_error_after_text_delta_is_a_client_error_not_partial_200() {
+async fn codex_error_after_text_delta_fails_over_never_a_partial_200() {
     let (codex, codex_rec) = codex_mock_replying(|| {
         sse(
             "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex\",\"status\":\"in_progress\",\"output\":[]}}\n\n\
@@ -1038,23 +1038,17 @@ event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"
         .post("/v1/responses", non_streaming_client_request())
         .await;
     let text = String::from_utf8_lossy(&body).to_string();
-    // Output had started, so the reply is committed to Codex: no failover...
+    // Output had started upstream, but a non-streaming client had not seen
+    // any of it: the request fails over to the API tier...
     assert_eq!(codex_rec.count(), 1);
-    assert_eq!(api_rec.count(), 0);
-    // ...and the error reaches the client as a Responses-dialect error.
-    assert_eq!(status, 502, "{text}");
+    assert_eq!(api_rec.count(), 1);
+    assert_eq!(status, 200, "{text}");
     assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["error"]["type"], "api_error", "{text}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("stream interrupted"),
-        "{text}"
-    );
+    assert_eq!(v["output"][0]["content"][0]["text"], "via api", "{text}");
+    // ...never answering Codex's partial output.
     assert!(!text.contains("partial answ"), "{text}");
-    assert!(v.get("output").is_none(), "{text}");
+    assert_eq!(lock_kind(&h, "acct:cx"), Some(LockKind::Transient));
 }
 
 // ------------------------------------------- Anthropic terse OAuth 429 -> ACP
@@ -1123,6 +1117,9 @@ async fn anthropic_api_mock() -> (String, Recorder) {
 #[derive(Clone, Copy)]
 enum AcpReply {
     Text,
+    /// On this account: some text, then a rate limit failing the turn (the
+    /// harness's limit notice streams before its error). Others: `Text`.
+    RateLimitedAfterTextOn(&'static str),
     QuotaExhausted,
     Transient,
     ClientError,
@@ -1165,11 +1162,24 @@ impl SubscriptionBackend for AcpBackend {
         self.calls.lock().unwrap().push(account.id.clone());
         let reply = *self.reply.lock().unwrap();
         match reply {
+            AcpReply::RateLimitedAfterTextOn(id) if account.id == id => {
+                let evs: Vec<Result<StreamEvent, ExecError>> = vec![
+                    Ok(StreamEvent::MessageStart {
+                        id: None,
+                        model: None,
+                    }),
+                    Ok(StreamEvent::TextDelta {
+                        text: "You've hit your limit".into(),
+                    }),
+                    Err(ExecError::RateLimited { retry_at: None }),
+                ];
+                Ok(futures::stream::iter(evs).boxed())
+            }
             AcpReply::QuotaExhausted => Err(ExecError::QuotaExhausted { reset_at: None }),
             AcpReply::Transient => Err(ExecError::Transient("harness overloaded".into())),
             AcpReply::ClientError => Err(ExecError::Client("unsupported shape".into())),
             AcpReply::Unsupported => Err(ExecError::Unsupported("harness declined".into())),
-            AcpReply::Text => {
+            AcpReply::Text | AcpReply::RateLimitedAfterTextOn(_) => {
                 let evs: Vec<Result<StreamEvent, ExecError>> = vec![
                     Ok(StreamEvent::MessageStart {
                         id: None,
@@ -1757,4 +1767,37 @@ async fn memoized_bypass_declined_by_the_harness_evicts_and_uses_http_oauth() {
         assert!(!memo_active(&h));
         assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
     }
+}
+
+/// The live failure: Anthropic refuses `cc`'s HTTP OAuth with a terse 429,
+/// the harness on the same account streams its limit notice and then fails
+/// the turn with a rate limit. A non-streaming client saw none of it, so the
+/// request fails over to `cc2`; the harness fallback that failed is never
+/// remembered as the way to reach `cc`.
+#[tokio::test]
+async fn terse_429_harness_rate_limit_after_text_fails_over_without_the_memo() {
+    let (anthropic, oauth_rec) = anthropic_terse_429_mock(Vec::new()).await;
+    let backend = AcpBackend::new(AcpReply::RateLimitedAfterTextOn("cc"));
+    let h = claude_oauth_harness(&anthropic, true, None, Some(backend.clone()));
+    let (status, _, body) = h.post("/v1/messages", haiku_request(false)).await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 200, "{text}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["content"][0]["text"], "via acp cc2", "{text}");
+    assert!(!text.contains("hit your limit"), "{text}");
+    assert_eq!(oauth_rec.count(), 1);
+    assert_eq!(backend.calls(), ["cc", "cc2"]);
+    assert!(h.state.terse_oauth_memo.is_empty());
+    assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
+    let errors = h.db.recent_errors(20).unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.target.as_deref() == Some("acct:cc") && e.kind == "mid_stream_error"),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().all(|e| !e.message.contains("None")),
+        "{errors:?}"
+    );
 }

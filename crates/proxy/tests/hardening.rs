@@ -148,8 +148,10 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
     );
     let h = Harness::new(&toml);
     // Upstream streams but the client asked for JSON: translate + assemble.
+    // The overload is retryable elsewhere, so the request fails over; with
+    // no other target it ends as every target failed, never a 200.
     let (s, _, body) = h.post("/v1/chat/completions", msg(false)).await;
-    assert_eq!(s, 502, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(s, 503, "{}", String::from_utf8_lossy(&body));
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!(
         v["error"]["message"]

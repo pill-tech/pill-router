@@ -8,13 +8,15 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
 use pill_router_core::config::{ApiProviderConfig, Pricing};
 use pill_router_core::quota::{
     DISABLED, SCOPED_FALLBACK_GENERAL_FULL_PCT, scoped_weekly_matches_model,
 };
 use pill_router_core::routing::{
-    AffinityDecision, LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan,
-    SessionGuard, SessionKey, account_key, account_model_key, api_key, api_model_key, session_hash,
+    AffinityDecision, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind,
+    MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey,
+    account_key, account_model_key, api_key, api_model_key, session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -172,6 +174,10 @@ fn model_unsupported_reason(code: &str) -> String {
     format!("plan does not include this model ({code})")
 }
 
+/// Lock reason when an upstream on a discovered route does not know the
+/// model at all (a definitive model-not-found).
+const DISCOVERED_MODEL_NOT_FOUND: &str = "upstream does not serve this model (model_not_found)";
+
 /// The reason to answer a plan refusal (a 400) when no target of the route
 /// can serve the model: every target was skipped as disabled or as
 /// `MODEL_UNSUPPORTED`, or (for `remaining`, the targets planned for this
@@ -188,23 +194,65 @@ fn model_unsupported_everywhere(
     remaining: &[String],
     unsupported: &HashMap<String, String>,
 ) -> Option<String> {
-    let mut reason = None;
+    refusal_reasons(skipped, remaining, unsupported)?
+        .into_iter()
+        .next()
+}
+
+/// Every refusal reason behind [`model_unsupported_everywhere`], in order
+/// (`None` under the same conditions, or when nothing refused).
+fn refusal_reasons(
+    skipped: &[(String, String)],
+    remaining: &[String],
+    unsupported: &HashMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut reasons = Vec::new();
     for (key, why) in skipped {
         if remaining.contains(key) {
             continue;
         }
         match why.strip_prefix(MODEL_UNSUPPORTED) {
-            Some(r) => {
-                reason.get_or_insert_with(|| r.trim_start_matches(':').to_string());
-            }
+            Some(r) => reasons.push(r.trim_start_matches(':').to_string()),
             None if why == DISABLED => {}
             None => return None,
         }
     }
     for key in remaining {
-        reason.get_or_insert(unsupported.get(key)?.clone());
+        reasons.push(unsupported.get(key)?.clone());
     }
-    reason
+    (!reasons.is_empty()).then_some(reasons)
+}
+
+/// Whether every target of a wildcard route refused the model because its
+/// harness rejected the name itself (not a plan refusal: that model exists).
+/// Then nobody here serves it, and the miss may be negative-cached.
+fn harness_rejected_everywhere(
+    skipped: &[(String, String)],
+    remaining: &[String],
+    unsupported: &HashMap<String, String>,
+) -> bool {
+    refusal_reasons(skipped, remaining, unsupported)
+        .is_some_and(|r| r.iter().all(|x| x == HARNESS_MODEL_REJECTED))
+}
+
+/// The client 404 for a model nothing routes (or a wildcard model every
+/// harness rejected).
+fn unknown_model_response(state: &ProxyState, client: ApiDialect, model: &str) -> Response {
+    record_error(
+        state,
+        ErrorProvenance::Local,
+        model,
+        None,
+        Some(404),
+        "unknown_model",
+        "model has no route",
+    );
+    error_response(
+        client,
+        StatusCode::NOT_FOUND,
+        "not_found_error",
+        &format!("unknown model `{model}`"),
+    )
 }
 
 /// The client 400 for a model no account's plan in the route includes.
@@ -264,6 +312,23 @@ pub(crate) struct Chunk {
     events: Vec<StreamEvent>,
 }
 
+/// Re-read the kind of each in-stream error with the client-controlled
+/// model names in `mask` masked out of its text
+/// ([`crate::canonical::reclassify_stream_error`]): a decoder classifies
+/// the raw text, where an echoed `claude-quota` reads as a quota.
+fn remask_errors(mut events: Vec<StreamEvent>, mask: &[String]) -> Vec<StreamEvent> {
+    if mask.is_empty() {
+        return events;
+    }
+    let ids: Vec<&str> = mask.iter().map(String::as_str).collect();
+    for ev in &mut events {
+        if let StreamEvent::Error { kind, message } = ev {
+            *kind = crate::canonical::reclassify_stream_error(*kind, message, &ids);
+        }
+    }
+    events
+}
+
 pub(crate) enum Source {
     Sse {
         body: BoxStream<'static, Result<Bytes, reqwest::Error>>,
@@ -271,11 +336,16 @@ pub(crate) enum Source {
         decoder: Box<dyn Decoder>,
         done: bool,
         idle: std::time::Duration,
+        /// Client-controlled model names masked out of in-stream error
+        /// text before it is read as a limit ([`remask_errors`]).
+        mask: Vec<String>,
     },
     Json {
         body: Option<BoxStream<'static, Result<Bytes, reqwest::Error>>>,
         dialect: ApiDialect,
         idle: std::time::Duration,
+        /// As for [`Source::Sse`].
+        mask: Vec<String>,
     },
     Events(CanonicalStream),
 }
@@ -289,6 +359,7 @@ impl Source {
                 decoder,
                 done,
                 idle,
+                mask,
             } => {
                 if *done {
                     return None;
@@ -313,7 +384,7 @@ impl Source {
                         }
                         Some(Ok(Chunk {
                             raw: Some(bytes),
-                            events,
+                            events: remask_errors(events, mask),
                         }))
                     }
                     Some(Err(e)) => {
@@ -329,7 +400,10 @@ impl Source {
                         if events.is_empty() {
                             None
                         } else {
-                            Some(Ok(Chunk { raw: None, events }))
+                            Some(Ok(Chunk {
+                                raw: None,
+                                events: remask_errors(events, mask),
+                            }))
                         }
                     }
                 }
@@ -338,6 +412,7 @@ impl Source {
                 body,
                 dialect,
                 idle,
+                mask,
             } => {
                 let mut b = body.take()?;
                 let mut buf = Vec::new();
@@ -368,7 +443,7 @@ impl Source {
                 };
                 Some(Ok(Chunk {
                     raw: Some(Bytes::from(buf)),
-                    events: dialect::decode_json(*dialect, &v),
+                    events: remask_errors(dialect::decode_json(*dialect, &v), mask),
                 }))
             }
             Source::Events(s) => match s.next().await? {
@@ -656,6 +731,10 @@ struct Tracker {
     usage: Usage,
     images: u64,
     capture: SignatureCapture,
+    /// The attempt failed before any byte reached the client and the request
+    /// moved on to another target: it is no served request, so it records
+    /// only the usage it spent (and nothing when it spent none).
+    failed_over: bool,
     _session: Option<SessionGuard>,
     _provider: Option<InFlightGuard>,
     _request: Option<RequestGuard>,
@@ -677,6 +756,9 @@ impl Tracker {
 
 impl Drop for Tracker {
     fn drop(&mut self) {
+        if self.failed_over && self.usage == Usage::default() && self.images == 0 {
+            return;
+        }
         let actual = self
             .paid_pricing
             .as_ref()
@@ -694,7 +776,7 @@ impl Drop for Tracker {
             ts: self.state.clock.now(),
             model: self.model.clone(),
             target: self.target.clone(),
-            requests: 1,
+            requests: u64::from(!self.failed_over),
             input_tokens: self.usage.input_tokens,
             output_tokens: self.usage.output_tokens,
             reasoning_tokens: self.usage.reasoning_tokens,
@@ -744,6 +826,7 @@ enum Mode {
     Translate,
 }
 
+#[derive(Clone)]
 struct Target<'a> {
     key: String,
     upstream_dialect: Option<ApiDialect>,
@@ -1213,6 +1296,9 @@ fn classify_status(
     headers: &HeaderMap,
     body: &str,
     retry_statuses: &[u16],
+    // Client-controlled model names, masked out of the body before its
+    // text can promote a 429 to a quota.
+    ids: &[&str],
 ) -> ErrorKind {
     let code = status.as_u16();
     if code == 401 || code == 403 {
@@ -1230,7 +1316,7 @@ fn classify_status(
             .get("anthropic-ratelimit-unified-status")
             .and_then(|v| v.to_str().ok())
             == Some("rejected");
-        let text_kind = crate::canonical::classify_error_text("", body);
+        let text_kind = crate::canonical::classify_error_text_masking("", body, ids);
         return if unified_rejected || text_kind == ErrorKind::QuotaExhausted {
             ErrorKind::QuotaExhausted
         } else if matches!(
@@ -1389,35 +1475,8 @@ fn api_url(
     })
 }
 
-/// Upstream headers for an API provider: dialect auth, then custom headers
-/// overriding any same-named header case-insensitively (no duplicates).
-pub(crate) fn auth_headers(
-    p: &ApiProviderConfig,
-    key: Option<&str>,
-    beta: Option<&str>,
-) -> Vec<(String, String)> {
-    let mut h: Vec<(String, String)> = Vec::new();
-    if let Some(k) = key {
-        match p.dialect {
-            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => {
-                h.push(("authorization".into(), format!("Bearer {k}")))
-            }
-            ApiDialect::AnthropicMessages => h.push(("x-api-key".into(), k.to_string())),
-            ApiDialect::GeminiNative => h.push(("x-goog-api-key".into(), k.to_string())),
-        }
-    }
-    if p.dialect == ApiDialect::AnthropicMessages {
-        h.push(("anthropic-version".into(), "2023-06-01".into()));
-        if let Some(b) = beta.filter(|b| !b.is_empty()) {
-            h.push(("anthropic-beta".into(), b.to_string()));
-        }
-    }
-    for (k, v) in &p.headers {
-        h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
-        h.push((k.clone(), v.clone()));
-    }
-    h
-}
+/// Upstream headers for an API provider (shared with model discovery).
+pub(crate) use pill_router_core::config::api_auth_headers as auth_headers;
 
 /// Make a streaming OpenAI chat request report usage. Returns `true` when the
 /// router added it (the client did not ask), so the usage-only final chunk
@@ -1710,6 +1769,34 @@ fn drained_response(
             }
             assembled_response(client, model, &assembled)
         }
+    }
+}
+
+/// Whether a drained (never sent) reply's failure is the target's, so the
+/// request may fail over: a stream cut short, or an in-stream error a retry
+/// elsewhere can get past. Returns the kind, the error-event code and the
+/// message. An invalid request fails the same everywhere, an unknown failure
+/// is no verdict on the target, and a reply too large to buffer would be on
+/// any target: those are answered, never failed over.
+fn drained_failover(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
+    match d {
+        Drained::Truncated => Some((
+            ErrorKind::Transient,
+            "truncated_stream",
+            TRUNCATED_STREAM_MSG.to_string(),
+        )),
+        Drained::Done { assembled, .. } => match &assembled.error {
+            Some((
+                kind @ (ErrorKind::QuotaExhausted
+                | ErrorKind::Transient
+                | ErrorKind::Auth
+                | ErrorKind::CreditReservation
+                | ErrorKind::CreditExhausted),
+                msg,
+            )) => Some((*kind, "mid_stream_error", msg.clone())),
+            Some((ErrorKind::Invalid | ErrorKind::Other, _)) | None => None,
+        },
+        Drained::TooLarge => None,
     }
 }
 
@@ -2072,13 +2159,7 @@ impl<'a> Engine<'a> {
         msg: &str,
     ) {
         self.record_rejection(t, kind, status, msg);
-        self.transient_failure
-            .store(kind == ErrorKind::Transient, Ordering::Relaxed);
-        if matches!(kind, ErrorKind::Transient | ErrorKind::QuotaExhausted) {
-            // A retry may get past this one, so a credit answer must not
-            // tell the client to stop retrying.
-            self.credit.lock().had_retryable_failure = true;
-        }
+        self.note_failed_attempt(kind, status);
         match kind {
             ErrorKind::QuotaExhausted => {
                 self.state
@@ -2121,16 +2202,44 @@ impl<'a> Engine<'a> {
                 }
             }
             // Subscription targets: no lock (a prepaid-credit error is not a
-            // quota window); the request fails over and the answer says why.
-            // API providers handle credit in `attempt_api` instead.
+            // quota window); the request fails over and the answer says why
+            // (noted by `note_failed_attempt`). API providers handle credit
+            // in `attempt_api` instead.
+            ErrorKind::CreditReservation | ErrorKind::CreditExhausted => {}
+            // The admission guard releases an undecided half-open probe.
+            ErrorKind::Invalid | ErrorKind::Other => {}
+        }
+    }
+
+    /// Request-level bookkeeping for an attempt that failed with `kind`,
+    /// before commit ([`Self::reject`]) or in a drained reply the client
+    /// never saw: the same-account blip retry, and the all-targets-failed
+    /// credit answer.
+    fn note_failed_attempt(&self, kind: ErrorKind, status: Option<StatusCode>) {
+        self.transient_failure
+            .store(kind == ErrorKind::Transient, Ordering::Relaxed);
+        if matches!(kind, ErrorKind::Transient | ErrorKind::QuotaExhausted) {
+            // A retry may get past this one, so a credit answer must not
+            // tell the client to stop retrying.
+            self.credit.lock().had_retryable_failure = true;
+        }
+        match kind {
             ErrorKind::CreditReservation => {
                 self.note_credit(CreditWarningKind::LowCredit, status, None);
             }
             ErrorKind::CreditExhausted => {
                 self.note_credit(CreditWarningKind::Exhausted, status, None);
             }
-            // The admission guard releases an undecided half-open probe.
-            ErrorKind::Invalid | ErrorKind::Other => {}
+            _ => {}
+        }
+    }
+
+    /// A target's reply is going to the client: record its latency and bind
+    /// the session to it.
+    fn note_committed(&self, t: &Target<'_>, ttft_ms: f64) {
+        self.state.router.record_latency(&t.key, ttft_ms);
+        if let Some(s) = &self.ctx.session {
+            self.state.router.bind(&self.plan.model, s, &t.key);
         }
     }
 
@@ -2138,6 +2247,13 @@ impl<'a> Engine<'a> {
     ///
     /// The target's latency and the session binding are recorded now; its
     /// success is only recorded once the stream completes (see [`Settle`]).
+    ///
+    /// A non-streaming translated reply is drained whole before the client
+    /// sees a byte, so a retryable upstream failure inside it (see
+    /// [`drained_failover`]) penalizes the target and answers
+    /// [`Outcome::Next`]: the request fails over like a rejection before
+    /// commit. Its latency and binding are then only recorded once the drain
+    /// gives an answer the client gets.
     #[allow(clippy::too_many_arguments)]
     async fn commit(
         &mut self,
@@ -2150,11 +2266,11 @@ impl<'a> Engine<'a> {
         provider_guard: Option<InFlightGuard>,
         admission: Option<Admission>,
         typed: Option<TypedErrorSlot>,
-    ) -> Response {
+    ) -> Outcome {
         let state = self.state.clone();
-        state.router.record_latency(&t.key, ttft_ms);
-        if let Some(s) = &self.ctx.session {
-            state.router.bind(&self.plan.model, s, &t.key);
+        let drains = matches!(mode, Mode::Translate) && !self.ctx.client_stream;
+        if !drains {
+            self.note_committed(t, ttft_ms);
         }
         // A half-open probe that made progress frees its slot now, so other
         // requests are not refused for a whole (possibly long) stream. The
@@ -2195,6 +2311,7 @@ impl<'a> Engine<'a> {
             usage: Usage::default(),
             images: 0,
             capture: SignatureCapture::new(producer),
+            failed_over: false,
             _session: Some(state.router.session_started(&t.key)),
             _provider: provider_guard,
             _request: self.request_guard.take(),
@@ -2306,7 +2423,7 @@ impl<'a> Engine<'a> {
                 let mut resp = Response::new(Body::from_stream(body));
                 resp.headers_mut()
                     .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                resp
+                Outcome::Done(resp)
             }
             Mode::Translate if self.ctx.client_stream => {
                 let mut writer = dialect::writer_for_producer(client, &model, producer);
@@ -2366,7 +2483,7 @@ impl<'a> Engine<'a> {
                 );
                 resp.headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-                resp
+                Outcome::Done(resp)
             }
             Mode::Translate => {
                 // Non-stream client: drain everything first so an upstream error
@@ -2389,21 +2506,42 @@ impl<'a> Engine<'a> {
                     MAX_NON_STREAM_ASSEMBLE_BYTES,
                 )
                 .await;
+                // Nothing reached the client yet: a retryable failure moves
+                // the request on to the next target instead of answering it.
+                if let Some((kind, code, msg)) = drained_failover(&drained) {
+                    settle.penalize(kind, code, &msg);
+                    self.note_failed_attempt(kind, None);
+                    // The request is still in flight on its next target.
+                    self.request_guard = tracker._request.take();
+                    tracker.failed_over = true;
+                    drop(tracker);
+                    tracing::warn!(
+                        target = %t.key,
+                        model = %self.plan.model,
+                        code,
+                        "non-streaming reply failed before reaching the client; failing over"
+                    );
+                    return Outcome::Next(msg);
+                }
+                self.note_committed(t, ttft_ms);
                 match &drained {
-                    Drained::Truncated => settle.penalize(
-                        ErrorKind::Transient,
-                        "truncated_stream",
-                        TRUNCATED_STREAM_MSG,
-                    ),
                     Drained::Done { assembled, .. } => match &assembled.error {
+                        // Not retryable elsewhere (see `drained_failover`):
+                        // recorded only, and answered to the client.
                         Some((ek, msg)) => settle.penalize(*ek, "mid_stream_error", msg),
                         None => settle.record_clean_success(),
                     },
                     // Too large to assemble is no verdict on the target.
                     Drained::TooLarge => {}
+                    // Always failed over above; settled the same way regardless.
+                    Drained::Truncated => settle.penalize(
+                        ErrorKind::Transient,
+                        "truncated_stream",
+                        TRUNCATED_STREAM_MSG,
+                    ),
                 }
                 drop(tracker);
-                drained_response(client, &model, keep, drained)
+                Outcome::Done(drained_response(client, &model, keep, drained))
             }
         }
     }
@@ -2417,6 +2555,7 @@ impl<'a> Engine<'a> {
         dialect: ApiDialect,
         timeouts: Timeouts,
         deadline: tokio::time::Instant,
+        mask: Vec<String>,
     ) -> Result<(Source, BodyKind), String> {
         let stream = resp.bytes_stream().boxed();
         let (kind, body) = match tokio::time::timeout_at(deadline, sniff_body(stream)).await {
@@ -2431,11 +2570,13 @@ impl<'a> Engine<'a> {
                 decoder: dialect::decoder_for(dialect),
                 done: false,
                 idle,
+                mask,
             },
             BodyKind::Json => Source::Json {
                 body: Some(body),
                 dialect,
                 idle,
+                mask,
             },
             BodyKind::Unknown => {
                 // Empty or unrecognized: decode as SSE so an empty body reads as an empty stream.
@@ -2445,6 +2586,7 @@ impl<'a> Engine<'a> {
                     decoder: dialect::decoder_for(dialect),
                     done: false,
                     idle,
+                    mask,
                 }
             }
         };
@@ -2502,13 +2644,24 @@ impl<'a> Engine<'a> {
         match sent {
             Sent::Network(e) => Err((ErrorKind::Transient, None, HeaderMap::new(), e)),
             Sent::Status(status, headers, text) => {
-                let kind = classify_status(status, &headers, &text, retry_statuses);
+                let ids = [
+                    self.ctx.model.as_str(),
+                    self.plan.model.as_str(),
+                    t.upstream_model.as_str(),
+                ];
+                let kind = classify_status(status, &headers, &text, retry_statuses, &ids);
                 Err((kind, Some(status), headers, text))
             }
             Sent::Ok(resp) => {
                 let request_id = upstream_request_id(resp.headers());
+                // Every model name the client controls in this attempt.
+                let mask = vec![
+                    self.ctx.model.clone(),
+                    self.plan.model.clone(),
+                    t.upstream_model.clone(),
+                ];
                 let (mut source, sniffed) = self
-                    .http_source(resp, dialect, timeouts, deadline)
+                    .http_source(resp, dialect, timeouts, deadline, mask)
                     .await
                     .map_err(|e| (ErrorKind::Transient, None, HeaderMap::new(), e))?;
                 let require_progress = self.ctx.endpoint != Endpoint::Compact;
@@ -2525,8 +2678,8 @@ impl<'a> Engine<'a> {
                         let producer = committed_family(t, &buffered);
                         let mode =
                             self.mode_for(dialect, source.body_kind(), passthrough_body, producer);
-                        Ok(Outcome::Done(
-                            self.commit(
+                        Ok(self
+                            .commit(
                                 t,
                                 source,
                                 buffered,
@@ -2537,8 +2690,7 @@ impl<'a> Engine<'a> {
                                 admission.take(),
                                 None,
                             )
-                            .await,
-                        ))
+                            .await)
                     }
                     Peek::Failed { kind, message } => Err((kind, None, HeaderMap::new(), message)),
                     Peek::Empty(mut info) => {
@@ -2580,6 +2732,34 @@ impl<'a> Engine<'a> {
             return resp;
         }
         error_response(self.client(), status, "invalid_request_error", text)
+    }
+
+    /// A wildcard route's upstream said the model definitively does not
+    /// exist: hold it in the negative cache so repeats fail fast (404)
+    /// without reaching the upstream. Explicit and discovered routes, plan
+    /// refusals and every other failure never touch the cache.
+    fn note_model_not_found(&self, status: Option<StatusCode>, text: &str, upstream_model: &str) {
+        if !self.plan.source.is_wildcard()
+            || !crate::canonical::is_definitive_model_not_found(
+                status,
+                text,
+                &self.plan.model,
+                upstream_model,
+            )
+        {
+            return;
+        }
+        let router = &self.state.router;
+        router.catalog().record_negative(
+            &self.plan.model,
+            router.now(),
+            self.cfg.catalog.negative_cache_ttl_secs,
+        );
+        tracing::info!(
+            model = %self.plan.model,
+            status = status.map(|s| s.as_u16()),
+            "upstream does not know this wildcard-routed model; refusing it for a while"
+        );
     }
 
     /// Client response for an upstream `Invalid` rejection. With an HTTP
@@ -2767,6 +2947,7 @@ impl<'a> Engine<'a> {
                 Err((ErrorKind::Invalid, status, _, text)) => {
                     self.finish_credit(&credit, p, &target.upstream_model, false);
                     self.reject(&target, sent_at, ErrorKind::Invalid, status, None, &text);
+                    self.note_model_not_found(status, &text, &target.upstream_model);
                     return Outcome::Client(self.invalid_request(status, &text, p.dialect));
                 }
                 // A later key failed for another reason: an earlier key's
@@ -3022,27 +3203,49 @@ impl<'a> Engine<'a> {
                     } else {
                         None
                     };
-                    let Some(code) = refused else {
-                        return Outcome::Client(self.invalid_request(status, &text, ot.dialect));
+                    let reason = match refused {
+                        Some(code) => model_unsupported_reason(code),
+                        // A discovered route may lead with a provider that
+                        // never listed the model (its family's built-in
+                        // owner), or with a listing that went stale: an
+                        // upstream that does not know the model is treated
+                        // like a plan refusal, so the providers that listed
+                        // it still get their turn.
+                        None if matches!(self.plan.source, RouteSource::Discovered { .. })
+                            && crate::canonical::is_definitive_model_not_found(
+                                status,
+                                &text,
+                                &self.plan.model,
+                                &self.plan.model,
+                            ) =>
+                        {
+                            DISCOVERED_MODEL_NOT_FOUND.to_string()
+                        }
+                        None => {
+                            self.note_model_not_found(status, &text, &self.plan.model);
+                            return Outcome::Client(
+                                self.invalid_request(status, &text, ot.dialect),
+                            );
+                        }
                     };
-                    let reason = model_unsupported_reason(code);
-                    // This account's plan does not include the model: lock
-                    // only the (account, model) pair and try the next
-                    // account. The account keeps serving its other models.
+                    let code = status.map(|s| s.as_u16());
+                    // This account cannot serve the model: lock only the
+                    // (account, model) pair and try the next account. The
+                    // account keeps serving its other models.
                     record_error(
                         self.state,
                         ErrorProvenance::Upstream,
                         &self.plan.model,
                         Some(&target.key),
-                        Some(400),
+                        code,
                         "model_unsupported",
                         &text,
                     );
                     tracing::warn!(
                         account = %acct.id,
                         model = %self.plan.model,
-                        status = 400,
-                        "account plan does not support model; locking (account, model) and failing over"
+                        status = code,
+                        "account cannot serve model; locking (account, model) and failing over"
                     );
                     // The lock carries the short reason, never the body.
                     self.state.router.observe_rejection(
@@ -3052,12 +3255,10 @@ impl<'a> Engine<'a> {
                         None,
                         &reason,
                     );
+                    // The upstream's own status is kept, for the client to
+                    // see if no other target serves the model either.
                     Outcome::ModelUnsupported {
-                        response: self.invalid_request(
-                            Some(StatusCode::BAD_REQUEST),
-                            &text,
-                            ot.dialect,
-                        ),
+                        response: self.invalid_request(status, &text, ot.dialect),
                         reason,
                     }
                 }
@@ -3254,7 +3455,8 @@ impl<'a> Engine<'a> {
                 Ok(Err(e)) => return self.backend_error(&target, sent_at, e),
                 Err(_) => {
                     let msg = "timed out starting the harness session";
-                    self.reject(&target, sent_at, ErrorKind::Transient, None, None, msg);
+                    let t = self.harness_failure_target(&target);
+                    self.reject(&t, sent_at, ErrorKind::Transient, None, None, msg);
                     return Ok(Outcome::Next(msg.into()));
                 }
             };
@@ -3264,7 +3466,7 @@ impl<'a> Engine<'a> {
                 buffered,
                 ttft_ms,
                 budget_stop,
-            } => Outcome::Done({
+            } => {
                 if let Some(info) = &budget_stop {
                     self.log_budget_stop(&target, info, "harness");
                 }
@@ -3280,13 +3482,18 @@ impl<'a> Engine<'a> {
                     Some(first_err.clone()),
                 )
                 .await
-            }),
+            }
             Peek::Failed { kind, message } => {
                 let typed = first_err.lock().unwrap_or_else(|p| p.into_inner()).take();
                 if let Some(e) = typed {
                     return self.backend_error(&target, sent_at, e);
                 }
-                self.reject(&target, sent_at, kind, None, None, &message);
+                let t = if kind == ErrorKind::Transient {
+                    self.harness_failure_target(&target)
+                } else {
+                    target.clone()
+                };
+                self.reject(&t, sent_at, kind, None, None, &message);
                 Outcome::Next(message)
             }
             Peek::Empty(info) => {
@@ -3354,6 +3561,44 @@ impl<'a> Engine<'a> {
                 Outcome::Next(e.to_string())
             }
             ExecError::Unsupported(m) => return Err(m.clone()),
+            // The harness rejected the model: lock only the (account, model)
+            // pair, like a plan refusal, and move on. The client gets a 400
+            // (a 404 for a wildcard every harness rejected) only when no
+            // target of the route can serve the model.
+            ExecError::ModelUnsupported(m) => {
+                record_error(
+                    self.state,
+                    ErrorProvenance::Upstream,
+                    &self.plan.model,
+                    Some(&target.key),
+                    None,
+                    "model_unsupported",
+                    m,
+                );
+                if let Some(acct) = target.account {
+                    tracing::warn!(
+                        account = %acct.id,
+                        model = %self.plan.model,
+                        "harness rejected model; locking (account, model) and failing over"
+                    );
+                    self.state.router.observe_rejection(
+                        &account_model_key(&acct.id, &self.plan.model),
+                        LockKind::Hard,
+                        Some(ChronoDuration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)),
+                        None,
+                        HARNESS_MODEL_REJECTED,
+                    );
+                }
+                Outcome::ModelUnsupported {
+                    response: error_response(
+                        self.client(),
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        m,
+                    ),
+                    reason: HARNESS_MODEL_REJECTED.to_string(),
+                }
+            }
             // Busy, not failing: no lock, no failure count, no retry blip.
             ExecError::Busy(m) => Outcome::Next(m.clone()),
             ExecError::Client(m) => Outcome::Client(error_response(
@@ -3363,10 +3608,53 @@ impl<'a> Engine<'a> {
                 m,
             )),
             _ => {
-                self.reject(target, sent_at, e.kind(), None, None, &e.to_string());
+                let t = if e.kind() == ErrorKind::Transient {
+                    self.harness_failure_target(target)
+                } else {
+                    target.clone()
+                };
+                self.reject(&t, sent_at, e.kind(), None, None, &e.to_string());
                 Outcome::Next(e.to_string())
             }
         })
+    }
+
+    /// The target a transient harness failure locks. On a wildcard route the
+    /// model name is client-chosen, so the failure may be about that name
+    /// alone: only the (account, model) pair is locked, never the account,
+    /// and no client string can take an account out of service for every
+    /// other model. The same holds for a discovered route's built-in owner
+    /// tier when the owner never listed the model. Other routes lock the
+    /// account as before.
+    fn harness_failure_target<'t>(&self, t: &Target<'t>) -> Target<'t> {
+        let mut out = t.clone();
+        if let Some(a) = t.account {
+            if harness_failure_scoped_to_model(self.cfg, &self.plan.source, a.provider) {
+                out.key = account_model_key(&a.id, &self.plan.model);
+            }
+        }
+        out
+    }
+}
+
+/// Whether a transient harness failure on an account of `provider` locks
+/// only the (account, model) pair: on a wildcard route, or on a subscription
+/// discovered route where no account of `provider` listed the model (the
+/// family's built-in owner, tried first on a guess).
+fn harness_failure_scoped_to_model(
+    cfg: &RouterConfig,
+    source: &RouteSource,
+    provider: SubscriptionProvider,
+) -> bool {
+    match source {
+        RouteSource::Wildcard { .. } => true,
+        RouteSource::Discovered {
+            source_kind: DiscoveredSourceKind::Subscription,
+            sources,
+        } => !sources
+            .iter()
+            .any(|id| cfg.account(id).is_some_and(|a| a.provider == provider)),
+        RouteSource::Discovered { .. } | RouteSource::Explicit => false,
     }
 }
 
@@ -3509,21 +3797,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let plan = match state.router.plan(&cfg, &ctx.model, ctx.session.as_ref()) {
         Ok(p) => p,
         Err(RouteError::UnknownModel(m)) => {
-            record_error(
-                state,
-                ErrorProvenance::Local,
-                &m,
-                None,
-                Some(404),
-                "unknown_model",
-                "model has no route",
-            );
-            return error_response(
-                client,
-                StatusCode::NOT_FOUND,
-                "not_found_error",
-                &format!("unknown model `{m}`"),
-            );
+            return unknown_model_response(state, client, &m);
         }
         Err(ref e @ RouteError::NoCapacity { ref skipped, .. }) => {
             if let Some(reason) = model_unsupported_everywhere(skipped, &[], &HashMap::new()) {
@@ -3731,6 +4005,22 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         .flat_map(|t| t.skipped.iter().cloned())
         .collect();
     if let Some(reason) = model_unsupported_everywhere(&skipped, &plan.chain(), &unsupported) {
+        // A wildcard name every harness rejected: no model anyone here
+        // serves. Cache the miss so repeats answer 404 without a harness.
+        if plan.source.is_wildcard()
+            && harness_rejected_everywhere(&skipped, &plan.chain(), &unsupported)
+        {
+            state.router.catalog().record_negative(
+                &plan.model,
+                state.router.now(),
+                cfg.catalog.negative_cache_ttl_secs,
+            );
+            tracing::info!(
+                model = %plan.model,
+                "every harness rejected this wildcard-routed model; refusing it for a while"
+            );
+            return unknown_model_response(state, client, &ctx.model);
+        }
         return match last_unsupported {
             Some(r) => r,
             None => model_unsupported_response(state, client, &ctx.model, &reason),
@@ -3792,6 +4082,108 @@ fn empty_log_label(decoded: bool, from: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drained_with(error: Option<ErrorKind>) -> Drained {
+        let mut assembled = dialect::Assembled::default();
+        assembled.push(&StreamEvent::TextDelta {
+            text: "half".into(),
+        });
+        match error {
+            Some(kind) => assembled.push(&StreamEvent::Error {
+                kind,
+                message: "boom".into(),
+            }),
+            None => assembled.push(&StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        }
+        Drained::Done {
+            assembled: Box::new(assembled),
+            lossless: None,
+        }
+    }
+
+    #[test]
+    fn only_retryable_drained_failures_fail_over() {
+        let (kind, code, msg) = drained_failover(&Drained::Truncated).unwrap();
+        assert_eq!(
+            (kind, code, msg.as_str()),
+            (
+                ErrorKind::Transient,
+                "truncated_stream",
+                TRUNCATED_STREAM_MSG
+            )
+        );
+        for kind in [
+            ErrorKind::QuotaExhausted,
+            ErrorKind::Transient,
+            ErrorKind::Auth,
+            ErrorKind::CreditReservation,
+            ErrorKind::CreditExhausted,
+        ] {
+            assert_eq!(
+                drained_failover(&drained_with(Some(kind))),
+                Some((kind, "mid_stream_error", "boom".to_string())),
+                "{kind:?}"
+            );
+        }
+        for kind in [ErrorKind::Invalid, ErrorKind::Other] {
+            assert_eq!(
+                drained_failover(&drained_with(Some(kind))),
+                None,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(drained_failover(&drained_with(None)), None);
+        assert_eq!(drained_failover(&Drained::TooLarge), None);
+    }
+
+    #[test]
+    fn harness_failures_lock_the_pair_on_wildcards_and_unlisted_owner_tiers() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "cc-1"
+            provider = "claude_code"
+            [[accounts]]
+            id = "ag-1"
+            provider = "antigravity"
+            [[accounts]]
+            id = "ag-off"
+            provider = "antigravity"
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        let scoped = |source: &RouteSource, p| harness_failure_scoped_to_model(&cfg, source, p);
+        let discovered = |kind, sources: &[&str]| RouteSource::Discovered {
+            source_kind: kind,
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+        };
+        // Antigravity listed a `claude-*` id; Claude Code leads on a guess.
+        let ag = discovered(DiscoveredSourceKind::Subscription, &["ag-1"]);
+        assert!(scoped(&ag, SubscriptionProvider::ClaudeCode));
+        assert!(!scoped(&ag, SubscriptionProvider::Antigravity));
+        // A disabled discovering account still marks its provider as listed.
+        let off = discovered(DiscoveredSourceKind::Subscription, &["ag-off"]);
+        assert!(!scoped(&off, SubscriptionProvider::Antigravity));
+        // Owner listed it too: the whole account, as before.
+        let both = discovered(DiscoveredSourceKind::Subscription, &["ag-1", "cc-1"]);
+        assert!(!scoped(&both, SubscriptionProvider::ClaudeCode));
+        assert!(!scoped(&both, SubscriptionProvider::Antigravity));
+        // Wildcards always scope; explicit and API-discovered routes never do.
+        let wild = RouteSource::Wildcard {
+            pattern: "claude-*".into(),
+            builtin: true,
+        };
+        assert!(scoped(&wild, SubscriptionProvider::ClaudeCode));
+        assert!(!scoped(
+            &RouteSource::Explicit,
+            SubscriptionProvider::ClaudeCode
+        ));
+        let api = discovered(DiscoveredSourceKind::ApiProvider, &["paid"]);
+        assert!(!scoped(&api, SubscriptionProvider::ClaudeCode));
+    }
 
     #[test]
     fn empty_log_label_names_non_api_bodies_only_for_upstream() {
@@ -4161,7 +4553,7 @@ mod tests {
     fn credit_statuses_classify_as_credit_never_invalid() {
         let h = HeaderMap::new();
         let st = |code: u16, body: &str| {
-            classify_status(StatusCode::from_u16(code).unwrap(), &h, body, &[402])
+            classify_status(StatusCode::from_u16(code).unwrap(), &h, body, &[402], &[])
         };
         let usdc_reservation_payload = "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 1151431 (input bound 1048576, output bound 65536 tokens)";
         assert_eq!(
@@ -4233,8 +4625,9 @@ mod tests {
 
     #[test]
     fn a_validation_400_that_echoes_a_client_field_is_never_credit() {
-        let st =
-            |body: &str| classify_status(StatusCode::BAD_REQUEST, &HeaderMap::new(), body, &[]);
+        let st = |body: &str| {
+            classify_status(StatusCode::BAD_REQUEST, &HeaderMap::new(), body, &[], &[])
+        };
         for body in [
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"insufficient_balance: Extra inputs are not permitted"}}"#,
             r#"{"error":{"type":"invalid_request_error","message":"Unrecognized request argument supplied: insufficient_credit"}}"#,
@@ -4497,6 +4890,7 @@ mod tests {
             decoder: dialect::decoder_for(ApiDialect::OpenaiResponses),
             done: false,
             idle: std::time::Duration::from_secs(5),
+            mask: Vec::new(),
         }
     }
 
@@ -4623,6 +5017,7 @@ mod tests {
             body: Some(futures::stream::iter(parts).boxed()),
             dialect: ApiDialect::OpenaiResponses,
             idle: std::time::Duration::from_secs(5),
+            mask: Vec::new(),
         }
     }
 
@@ -4708,6 +5103,7 @@ mod tests {
             decoder: dialect::decoder_for(dialect),
             done: false,
             idle: std::time::Duration::from_secs(5),
+            mask: Vec::new(),
         }
     }
 

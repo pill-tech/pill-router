@@ -1,6 +1,7 @@
 //! Protocol-neutral request and stream model used for dialect translation.
 
 use pill_router_core::ApiDialect;
+use pill_router_core::catalog::mask_model_ids;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -859,6 +860,177 @@ pub fn account_model_unsupported(body: &str, model: &str) -> Option<&'static str
     None
 }
 
+/// Whether an upstream answer says, definitively, that the requested model
+/// (`requested`, sent upstream as `upstream`) does not exist, so a wildcard
+/// route may cache the miss and fail repeats fast.
+///
+/// Strict on purpose: only a 400 or 404 whose JSON body carries a
+/// structured not-found marker counts:
+///
+/// - OpenAI / Codex: `error.code` or `detail.code` is `model_not_found`;
+/// - Anthropic: `error.type` is `not_found_error`;
+/// - Gemini: `error.status` is `NOT_FOUND` (or `error.code` is `404`).
+///
+/// The miss must also be about *this* model, not another one the request
+/// referenced (a tool's model, a fallback list, cached content): an
+/// `error.param` other than `model` never counts, and a message, when the
+/// error carries one, must name `requested` or `upstream` as a whole id
+/// unless `param` is `model`. Anthropic and Gemini errors need that message.
+///
+/// Never a plan refusal ([`account_model_unsupported`]: the model exists,
+/// this account may not use it), and never a 401 / 403 / 429 / 5xx, an
+/// in-stream error (no status) or a body that is not JSON.
+pub fn is_definitive_model_not_found(
+    status: Option<http::StatusCode>,
+    body: &str,
+    requested: &str,
+    upstream: &str,
+) -> bool {
+    if !matches!(
+        status,
+        Some(http::StatusCode::BAD_REQUEST | http::StatusCode::NOT_FOUND)
+    ) {
+        return false;
+    }
+    if account_model_unsupported(body, requested).is_some()
+        || account_model_unsupported(body, upstream).is_some()
+    {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let str_at = |p: &str| v.pointer(p).and_then(Value::as_str);
+    let param = str_at("/error/param").or_else(|| str_at("/detail/param"));
+    if param.is_some_and(|p| p != "model") {
+        return false;
+    }
+    let param_is_model = param == Some("model");
+    let message = str_at("/error/message").or_else(|| str_at("/detail/message"));
+    let names_model = || {
+        param_is_model
+            || message
+                .is_some_and(|m| mentions_model_id(m, requested) || mentions_model_id(m, upstream))
+    };
+    if str_at("/error/code") == Some("model_not_found")
+        || str_at("/detail/code") == Some("model_not_found")
+    {
+        // A bare code with no message is about the request's own model.
+        return message.is_none() || names_model();
+    }
+    if str_at("/error/type") == Some("not_found_error") {
+        return message.is_some() && names_model();
+    }
+    let gemini_not_found = str_at("/error/status") == Some("NOT_FOUND")
+        || v.pointer("/error/code").and_then(Value::as_u64) == Some(404);
+    gemini_not_found && message.is_some() && names_model()
+}
+
+/// Whether `message` names `id` as a whole model id (ASCII
+/// case-insensitive): the bytes around it are not letters, digits, `-` or
+/// `_`, so `gpt-9` is not found inside `gpt-9-mini` and `o1` not inside
+/// `o1-pro`. `.`, `:`, `@` and `+` are legal inside ids, so they count as
+/// part of the id when an id byte lies beyond them: `gpt-7` is not found
+/// inside `gpt-7.1-mini` or `gpt-7:beta`, but is in "model gpt-7." or
+/// "gpt-7: not found".
+pub fn mentions_model_id(message: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let hay = message.to_ascii_lowercase();
+    let needle = id.to_ascii_lowercase();
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let joiner = |b: u8| matches!(b, b'.' | b':' | b'@' | b'+');
+    let bytes = hay.as_bytes();
+    // Whether the id goes on at byte `at`, `next` being the byte past it.
+    let continues = |at: usize, next: Option<usize>| {
+        part(bytes[at]) || (joiner(bytes[at]) && next.is_some_and(|n| part(bytes[n])))
+    };
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(&needle) {
+        let start = from + i;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !continues(start - 1, (start - 1).checked_sub(1));
+        let after_ok =
+            end == bytes.len() || !continues(end, Some(end + 1).filter(|n| *n < bytes.len()));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+        while !hay.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
+}
+
+/// Whether a harness's free-form turn error says the model itself is
+/// unknown or unavailable: it names one of `ids` as a whole id (see
+/// [`mentions_model_id`]) next to an unknown-model phrase. A Codex plan
+/// refusal ("not supported when using Codex with a ChatGPT account": the
+/// model exists, this account may not use it) never counts, nor does any
+/// limit or overload message.
+pub fn harness_model_unknown(message: &str, ids: &[&str]) -> bool {
+    const PHRASES: [&str; 9] = [
+        "not found",
+        "not_found",
+        "unknown model",
+        "does not exist",
+        "invalid model",
+        "unsupported model",
+        "model not supported",
+        "no such model",
+        "not a valid model",
+    ];
+    let m = message.to_ascii_lowercase();
+    if m.contains("when using codex") || m.contains("rate limit") || m.contains("usage limit") {
+        return false;
+    }
+    PHRASES.iter().any(|p| m.contains(p)) && ids.iter().any(|id| mentions_model_id(message, id))
+}
+
+/// [`classify_error_text`] with the client-controlled model names in `ids`
+/// (requested, canonical, upstream) masked out of the limit checks: an error
+/// that merely echoes a wildcard-routed name such as `claude-quota` or
+/// `gpt-tpm` is not a limit, so it never locks an account.
+///
+/// The credit and validation guards read the **unmasked** text first: a
+/// client-chosen name (say `value`, behind a catch-all `*` wildcard) must
+/// not mask the validation wording (`invalid value`) away and let the rest
+/// of the message read as a quota. Credit sentences and validation phrases
+/// hold spaces, which no routable model name does, so masking never has to
+/// apply to them.
+pub fn classify_error_text_masking(kind_hint: &str, message: &str, ids: &[&str]) -> ErrorKind {
+    let raw = format!("{kind_hint} {message}").to_ascii_lowercase();
+    let masked = format!(
+        "{} {}",
+        mask_model_ids(kind_hint, ids),
+        mask_model_ids(message, ids)
+    );
+    if is_explicit_credit_error(kind_hint, message) {
+        return classify_credit_body(&masked);
+    }
+    if is_validation_error(kind_hint, &raw) {
+        return ErrorKind::Invalid;
+    }
+    classify_unguarded(&masked)
+}
+
+/// Re-read an in-stream error's kind with `ids` masked (see
+/// [`classify_error_text_masking`]). `message` is a decoder's
+/// `"<type>: <message>"`. Left as `kind` when it names none of `ids`.
+pub fn reclassify_stream_error(kind: ErrorKind, message: &str, ids: &[&str]) -> ErrorKind {
+    let lower = message.to_ascii_lowercase();
+    if !ids
+        .iter()
+        .any(|id| !id.is_empty() && lower.contains(&id.to_ascii_lowercase()))
+    {
+        return kind;
+    }
+    let (hint, msg) = message.split_once(": ").unwrap_or(("", message));
+    classify_error_text_masking(hint, msg, ids)
+}
+
 /// Classify a free-form upstream error into an [`ErrorKind`].
 ///
 /// Per-minute (TPM/RPM) rate limiting is checked *before* the broad
@@ -875,10 +1047,16 @@ pub fn classify_error_text(kind_hint: &str, message: &str) -> ErrorKind {
     if is_validation_error(kind_hint, &s) {
         return ErrorKind::Invalid;
     }
-    if is_explicit_quota_exhaustion(&s) {
+    classify_unguarded(&s)
+}
+
+/// The limit / transient / auth reading of lowercased `s`, once the credit
+/// and validation guards have passed.
+fn classify_unguarded(s: &str) -> ErrorKind {
+    if is_explicit_quota_exhaustion(s) {
         return ErrorKind::QuotaExhausted;
     }
-    if is_short_window_rate_limit(&s) {
+    if is_short_window_rate_limit(s) {
         return ErrorKind::Transient;
     }
     if s.contains("quota") || s.contains("limit reached") {
@@ -1457,6 +1635,275 @@ mod tests {
         // Case-insensitive on the model and the sentence.
         let upper = json!({"detail": msg.to_uppercase()}).to_string();
         assert!(account_model_unsupported(&upper, TERRA).is_some());
+    }
+
+    #[test]
+    fn definitive_model_not_found_is_strict() {
+        use http::StatusCode as S;
+        let m = "gpt-9";
+        let nf = |status: S, body: &str| is_definitive_model_not_found(Some(status), body, m, m);
+        for (status, body) in [
+            (
+                S::NOT_FOUND,
+                r#"{"error":{"code":"model_not_found","message":"The model `gpt-9` does not exist"}}"#,
+            ),
+            (S::BAD_REQUEST, r#"{"detail":{"code":"model_not_found"}}"#),
+            (S::NOT_FOUND, r#"{"error":{"code":"model_not_found"}}"#),
+            (
+                S::NOT_FOUND,
+                r#"{"error":{"code":"model_not_found","param":"model","message":"no such model"}}"#,
+            ),
+            (
+                S::NOT_FOUND,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: GPT-9"}}"#,
+            ),
+            (
+                S::NOT_FOUND,
+                r#"{"error":{"code":404,"status":"NOT_FOUND","message":"models/gpt-9 is not found for API version v1beta"}}"#,
+            ),
+            (
+                S::BAD_REQUEST,
+                r#"{"error":{"status":"NOT_FOUND","message":"Requested model gpt-9."}}"#,
+            ),
+        ] {
+            assert!(nf(status, body), "{body}");
+        }
+        let code_only = r#"{"error":{"code":"model_not_found"}}"#;
+        // Wrong status classes never count, nor does an in-stream error.
+        for status in [
+            S::UNAUTHORIZED,
+            S::FORBIDDEN,
+            S::TOO_MANY_REQUESTS,
+            S::INTERNAL_SERVER_ERROR,
+            S::BAD_GATEWAY,
+            S::SERVICE_UNAVAILABLE,
+            S::OK,
+        ] {
+            assert!(!nf(status, code_only), "{status}");
+        }
+        assert!(!is_definitive_model_not_found(None, code_only, m, m));
+        for body in [
+            // Plan refusals: the model exists, this account may not use it.
+            r#"{"error":{"code":"model_not_found","subreason":"model_not_in_accessible_catalog"}}"#,
+            r#"{"detail":"The 'gpt-9' model is not supported when using Codex with a ChatGPT account."}"#,
+            r#"{"error":{"code":"model_not_found","message":"The 'gpt-9' model is not supported when using Codex with a ChatGPT account."}}"#,
+            // Other not-found errors and other invalid requests.
+            r#"{"error":{"type":"not_found_error","message":"file not found"}}"#,
+            r#"{"error":{"status":"NOT_FOUND","message":"project not found"}}"#,
+            r#"{"error":{"type":"not_found_error","message":"model not found"}}"#,
+            r#"{"error":{"status":"NOT_FOUND","message":"Requested Model not found"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"model is required"}}"#,
+            r#"{"error":{"code":"context_length_exceeded"}}"#,
+            "model_not_found",
+            "",
+        ] {
+            assert!(
+                !nf(S::BAD_REQUEST, body) && !nf(S::NOT_FOUND, body),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_model_unknown_needs_the_model_and_a_phrase() {
+        let ids = ["gpt-wild-1", "gpt-wild-1"];
+        for yes in [
+            "model `gpt-wild-1` not found",
+            "Unknown model: gpt-wild-1",
+            "The model gpt-wild-1 does not exist or you do not have access to it.",
+            "invalid model: GPT-WILD-1",
+        ] {
+            assert!(harness_model_unknown(yes, &ids), "{yes}");
+        }
+        for no in [
+            "internal failure",
+            "model `gpt-other` not found",
+            "model `gpt-wild-1-mini` not found",
+            "file not found",
+            "The 'gpt-wild-1' model is not supported when using Codex with a ChatGPT account.",
+            "rate limit reached for gpt-wild-1, model not found in cache",
+            "gpt-wild-1 is overloaded",
+        ] {
+            assert!(!harness_model_unknown(no, &ids), "{no}");
+        }
+    }
+
+    #[test]
+    fn model_not_found_for_another_model_never_counts() {
+        use http::StatusCode as S;
+        let (requested, upstream) = ("gpt-9", "gpt-9-2026-12-01");
+        for body in [
+            // A tool's or fallback's model, named in the message.
+            r#"{"error":{"code":"model_not_found","message":"The model `gpt-4-tool` does not exist"}}"#,
+            r#"{"error":{"code":"model_not_found","message":"The model `gpt-9-mini` does not exist"}}"#,
+            r#"{"detail":{"code":"model_not_found","message":"unknown model o1-x"}}"#,
+            // A parameter other than `model`.
+            r#"{"error":{"code":"model_not_found","param":"tools[0].model","message":"The model `gpt-9` does not exist"}}"#,
+            r#"{"error":{"code":"model_not_found","param":"models"}}"#,
+            r#"{"error":{"type":"not_found_error","message":"model: claude-other"}}"#,
+            r#"{"error":{"code":404,"status":"NOT_FOUND","message":"cachedContents/abc for model gemini-x is not found"}}"#,
+        ] {
+            for status in [S::BAD_REQUEST, S::NOT_FOUND] {
+                assert!(
+                    !is_definitive_model_not_found(Some(status), body, requested, upstream),
+                    "{body}"
+                );
+            }
+        }
+        // The upstream id counts as well as the requested one.
+        assert!(is_definitive_model_not_found(
+            Some(S::NOT_FOUND),
+            r#"{"error":{"code":"model_not_found","message":"The model `gpt-9-2026-12-01` does not exist"}}"#,
+            requested,
+            upstream,
+        ));
+        assert!(mentions_model_id("models/o1 not found", "o1"));
+        assert!(!mentions_model_id("models/o1-pro not found", "o1"));
+        assert!(!mentions_model_id("foo1 not found", "o1"));
+        assert!(mentions_model_id("unknown model 'GPT-9'.", "gpt-9"));
+        // `.:@+` are id bytes when the id goes on past them.
+        assert!(!mentions_model_id(
+            "The model `gpt-7.1-mini` does not exist",
+            "gpt-7"
+        ));
+        for sibling in [
+            "gpt-7:beta",
+            "gpt-7@2026",
+            "gpt-7+tools",
+            "v1.gpt-7",
+            "acme:gpt-7",
+        ] {
+            assert!(
+                !mentions_model_id(&format!("model {sibling} not found"), "gpt-7"),
+                "{sibling}"
+            );
+        }
+        assert!(mentions_model_id("model gpt-7.", "gpt-7"));
+        assert!(mentions_model_id("gpt-7: not found", "gpt-7"));
+        assert!(mentions_model_id("model gpt-7. Try another", "gpt-7"));
+        assert!(mentions_model_id(
+            "unknown model gpt-7.1-mini",
+            "gpt-7.1-mini"
+        ));
+        // A miss about the sibling (no `param`) never poisons `gpt-7`.
+        assert!(!is_definitive_model_not_found(
+            Some(S::NOT_FOUND),
+            r#"{"error":{"code":"model_not_found","message":"The model `gpt-7.1-mini` does not exist"}}"#,
+            "gpt-7",
+            "gpt-7",
+        ));
+    }
+
+    #[test]
+    fn echoed_limit_words_in_model_names_are_not_limits() {
+        let ids = ["claude-quota", "gpt-tpm", "gemini-overloaded"];
+        for (hint, msg) in [
+            ("not_found_error", "model: claude-quota"),
+            ("error", "model gpt-tpm: not found"),
+            ("NOT_FOUND", "models/gemini-overloaded is not found"),
+            ("error", "unknown model CLAUDE-QUOTA"),
+        ] {
+            assert_ne!(
+                classify_error_text_masking(hint, msg, &ids),
+                ErrorKind::QuotaExhausted,
+                "{msg}"
+            );
+            assert_ne!(
+                classify_error_text_masking(hint, msg, &ids),
+                ErrorKind::Transient,
+                "{msg}"
+            );
+            let formatted = format!("{hint}: {msg}");
+            let raw = classify_error_text(hint, msg);
+            assert_eq!(
+                reclassify_stream_error(raw, &formatted, &ids),
+                classify_error_text_masking(hint, msg, &ids),
+                "{msg}"
+            );
+        }
+        // Unmasked, the echo alone would have read as a limit.
+        assert_eq!(
+            classify_error_text("error", "model: claude-quota"),
+            ErrorKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_error_text("error", "model gpt-tpm: not found"),
+            ErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_text("NOT_FOUND", "models/gemini-overloaded is not found"),
+            ErrorKind::Transient
+        );
+        // A real limit next to an echoed name still counts.
+        assert_eq!(
+            classify_error_text_masking("rate_limit_error", "tpm exceeded for gpt-tpm", &ids),
+            ErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_text_masking("", "insufficient_quota on claude-quota", &ids),
+            ErrorKind::QuotaExhausted
+        );
+        // An error naming none of the ids keeps its kind.
+        assert_eq!(
+            reclassify_stream_error(ErrorKind::QuotaExhausted, "error: quota", &ids),
+            ErrorKind::QuotaExhausted
+        );
+    }
+
+    #[test]
+    fn validation_and_credit_guards_read_the_unmasked_text() {
+        // m-a: a catch-all `*` wildcard lets a client pick `value`. Masking
+        // first would turn "invalid value" into "invalid <model>", drop the
+        // validation guard and let the quota wording below lock an account.
+        let ids = ["value"];
+        let msg = "Invalid value for 'model': value exceeds your quota";
+        assert_eq!(
+            classify_error_text_masking("error", msg, &ids),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            reclassify_stream_error(
+                classify_error_text("error", msg),
+                &format!("error: {msg}"),
+                &ids
+            ),
+            ErrorKind::Invalid
+        );
+        // The same for every validation phrase a name could mask.
+        for (name, msg) in [
+            ("parameter", "invalid parameter: quota"),
+            ("field", "unknown field model, quota exceeded"),
+            ("match", "pattern does not match; rate_limit"),
+            (
+                "inputs",
+                "Extra inputs are not permitted: usage limit reached",
+            ),
+        ] {
+            assert_eq!(
+                classify_error_text_masking("error", msg, &[name]),
+                ErrorKind::Invalid,
+                "{name}: {msg}"
+            );
+        }
+        // A validation code in the hint wins even when the name equals it.
+        assert_eq!(
+            classify_error_text_masking("invalid_value", "quota", &["invalid_value"]),
+            ErrorKind::Invalid
+        );
+        // An explicit credit error still reads as credit with names masked.
+        assert_eq!(
+            classify_error_text_masking(
+                "error",
+                "Your credit balance is too low to access gpt-credit",
+                &["gpt-credit"]
+            ),
+            ErrorKind::CreditExhausted
+        );
+        // A real limit with no validation wording still counts.
+        assert_eq!(
+            classify_error_text_masking("", "insufficient_quota on value", &ids),
+            ErrorKind::QuotaExhausted
+        );
     }
 
     #[test]

@@ -6,8 +6,10 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
 use pill_router_core::config::{
-    AccountConfig, ApiProviderConfig, BreakerConfig, ParamTransforms, Pricing, validate_resource_id,
+    AccountConfig, ApiProviderConfig, ApiProviderDiscoveryConfig, BreakerConfig, ParamTransforms,
+    Pricing, validate_resource_id,
 };
 use pill_router_core::grants::ConsumeMode;
 use pill_router_core::routing::{ModelRoute, RouteTier, account_key};
@@ -121,6 +123,7 @@ impl ControlPlane {
                 json!({
                     "id": g.id, "label": g.label, "scope": g.scope, "clears": g.clears,
                     "restarts_week": g.restarts_week, "requires_limit": g.requires_limit,
+                    "gives_back_weekly": g.gives_back_weekly,
                     "expires_at": g.expires_at, "usable_now": g.redeemable_at(now),
                     "resets_left": g.resets_left, "expiring_soon": expiring_soon,
                     "effective_mode": cfg.reset_policy.effective(g.provider, &g.id),
@@ -252,20 +255,28 @@ impl ControlPlane {
             let before = c.accounts.len();
             c.accounts.retain(|a| a.id != id);
             existed = c.accounts.len() != before;
-            for m in &mut c.models {
-                for t in &mut m.tiers {
-                    if let pill_router_core::routing::TierTarget::SubscriptionPool {
-                        accounts,
-                        ..
-                    } = &mut t.target
-                    {
-                        accounts.retain(|a| a != &id);
-                    }
+            let wildcard_tiers = c.catalog.wildcards.iter_mut().flat_map(|w| &mut w.tiers);
+            for t in c
+                .models
+                .iter_mut()
+                .flat_map(|m| &mut m.tiers)
+                .chain(wildcard_tiers)
+            {
+                if let pill_router_core::routing::TierTarget::SubscriptionPool {
+                    accounts, ..
+                } = &mut t.target
+                {
+                    accounts.retain(|a| a != &id);
                 }
             }
             Ok(())
         })?;
         let wiped = self.db.delete_account(&id)?;
+        // What it discovered goes too: an account re-added under this id
+        // must not inherit discoveries it never made.
+        self.router
+            .catalog()
+            .forget_source(&self.db, DiscoveredSourceKind::Subscription, &id)?;
         self.router.quotas().remove(&id);
         self.router.locks().clear(&account_key(&id));
         // Its per-model locks too, so a later account with this id starts clean.
@@ -278,8 +289,10 @@ impl ControlPlane {
 
     pub async fn models_list(&self) -> Result<Value, ControlError> {
         let cfg = self.config.current();
-        let mut models = Vec::with_capacity(cfg.models.len());
-        for m in &cfg.models {
+        let effective = self.router.effective_models(&cfg);
+        let mut models = Vec::with_capacity(effective.len());
+        for r in &effective {
+            let m = &r.route;
             // Same dry run as `/v1/models` and `route_test`, so per-model
             // breakers and spend caps count here too; the summary skips the
             // per-provider health snapshot this listing never reads.
@@ -289,45 +302,143 @@ impl ControlPlane {
             } else {
                 json!({"available": false, "targets": 0, "reason": report.error})
             };
-            models.push(json!({
+            let mut v = json!({
                 "model": m.model,
                 "aliases": m.aliases,
                 "image_generation": m.image_generation,
                 "tiers": m.tiers.len(),
+                "source": r.source.label(),
                 "health": health,
-            }));
+            });
+            if let RouteSource::Discovered {
+                source_kind,
+                sources,
+            } = &r.source
+            {
+                v["discovered_from"] = json!({"kind": source_kind, "sources": sources});
+            }
+            models.push(v);
         }
-        Ok(json!({ "models": models }))
+        // Wildcards route at request time only; they are listed here for
+        // operators, never on `/v1/models`.
+        let wildcards = self.router.catalog().active_wildcards(&cfg);
+        let catalog = json!({
+            "enabled": cfg.catalog.enabled,
+            "wildcard_enabled": cfg.catalog.wildcard_enabled,
+            "poll_interval_secs": cfg.catalog.poll_interval_secs,
+            "stale_ttl_secs": cfg.catalog.stale_ttl_secs,
+            "last_refresh_at": self.catalog_sync.last_refresh_at(),
+            "discovered_count": self.router.catalog().discovered_model_count(),
+        });
+        Ok(json!({ "models": models, "wildcards": wildcards, "catalog": catalog }))
+    }
+
+    /// `models_catalog_refresh`: ask providers for their model lists now
+    /// (every source, one kind, or one source) and report what was
+    /// refreshed. Ids, counts and plain error words only, never secrets.
+    pub async fn models_catalog_refresh(&self, args: Value) -> Result<Value, ControlError> {
+        let source_kind = match opt_arg::<String>(&args, "source_kind")? {
+            None => None,
+            Some(k) => Some(DiscoveredSourceKind::parse(&k).ok_or_else(|| {
+                ControlError::Invalid(format!(
+                    "argument `source_kind`: expected `subscription` or `api_provider`, got `{k}`"
+                ))
+            })?),
+        };
+        let source_id: Option<String> = opt_arg(&args, "source_id")?;
+        let scope = pill_router_acp::RefreshScope {
+            source_kind,
+            source_id,
+        };
+        let summary = self
+            .catalog_sync
+            .refresh(&scope)
+            .await
+            .map_err(|e| match e {
+                pill_router_acp::RefreshScopeError::UnknownSource(_) => {
+                    ControlError::NotFound(e.to_string())
+                }
+                pill_router_acp::RefreshScopeError::DiscoveryDisabled(_) => {
+                    ControlError::Invalid(e.to_string())
+                }
+            })?;
+        Ok(serde_json::to_value(summary)?)
     }
 
     pub async fn model_route_get(&self, args: Value) -> Result<Value, ControlError> {
         let model: String = arg(&args, "model")?;
         let cfg = self.config.current();
-        let route = cfg
-            .route(&model)
+        let resolved = self
+            .router
+            .resolve_route(&cfg, &model)
             .ok_or_else(|| ControlError::NotFound(format!("model `{model}`")))?;
-        Ok(serde_json::to_value(route)?)
+        let mut v = serde_json::to_value(&resolved.route)?;
+        v["source"] = serde_json::to_value(&resolved.source)?;
+        Ok(v)
     }
 
     pub async fn model_route_set(&self, args: Value) -> Result<Value, ControlError> {
         let model: String = arg(&args, "model")?;
+        let model_name = model.clone();
         let tiers: Vec<RouteTier> = arg(&args, "tiers")?;
         let aliases: Vec<String> = opt_arg(&args, "aliases")?.unwrap_or_default();
         let image_generation: bool = opt_arg(&args, "image_generation")?.unwrap_or(false);
-        let route = ModelRoute {
-            model: model.clone(),
-            aliases,
-            image_generation,
-            tiers,
+        // Effort overrides: an absent key keeps the route's current value
+        // (callers that only edit tiers, like the portal, must not wipe
+        // them); `null` or `[]` clears it.
+        let efforts: Option<Vec<String>> = match args.get("efforts") {
+            None => None,
+            Some(Value::Null) => Some(Vec::new()),
+            Some(_) => opt_arg(&args, "efforts")?,
         };
-        let r2 = route.clone();
-        self.config.update(move |c| {
-            match c.models.iter_mut().find(|m| m.model == r2.model) {
-                Some(m) => *m = r2,
-                None => c.models.push(r2),
+        let default_effort: Option<Option<String>> = match args.get("default_effort") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(_) => Some(opt_arg(&args, "default_effort")?),
+        };
+        let next = self.config.update(move |c| {
+            let existing = c.models.iter().find(|m| m.model == model);
+            let efforts_given = efforts.is_some();
+            let efforts = efforts
+                .or_else(|| existing.map(|m| m.efforts.clone()))
+                .unwrap_or_default();
+            let default_effort = match default_effort {
+                Some(d) => d,
+                // Kept only while it still fits the efforts: a new effort
+                // list without it drops the old default.
+                None => existing.and_then(|m| m.default_effort.clone()).filter(|d| {
+                    if efforts_given {
+                        efforts.contains(d)
+                    } else {
+                        efforts.is_empty() || efforts.contains(d)
+                    }
+                }),
+            };
+            let route = ModelRoute {
+                model: model.clone(),
+                aliases,
+                image_generation,
+                efforts,
+                default_effort,
+                tiers,
+            };
+            match c.models.iter_mut().find(|m| m.model == route.model) {
+                Some(m) => *m = route,
+                None => c.models.push(route),
             }
             Ok(())
         })?;
+        let route = next
+            .models
+            .iter()
+            .find(|m| m.model == model_name)
+            .cloned()
+            .ok_or_else(|| ControlError::NotFound(format!("model `{model_name}`")))?;
+        // The names now route explicitly: forget any earlier "no such model".
+        let catalog = self.router.catalog();
+        for name in std::iter::once(&route.model).chain(&route.aliases) {
+            catalog.evict_negative(name);
+        }
         self.db.save_model_route(&route)?;
         Ok(serde_json::to_value(route)?)
     }
@@ -375,6 +486,7 @@ impl ControlPlane {
             "priority": p.priority,
             "pricing": p.pricing,
             "breaker": p.breaker,
+            "discovery": p.discovery,
             "keys": keys.iter().map(|k| json!({"id": k.id, "hint": k.hint})).collect::<Vec<_>>(),
         }))
     }
@@ -426,6 +538,8 @@ impl ControlPlane {
             breaker: Option<BreakerConfig>,
             #[serde(default)]
             enabled: Option<bool>,
+            #[serde(default)]
+            discovery: Option<ApiProviderDiscoveryConfig>,
         }
         let u: Upsert =
             serde_json::from_value(args).map_err(|e| ControlError::Invalid(e.to_string()))?;
@@ -453,6 +567,7 @@ impl ControlPlane {
                     pricing: Pricing::default(),
                     enabled: true,
                     timeout_secs: 600,
+                    discovery: ApiProviderDiscoveryConfig::default(),
                 },
             };
             p.dialect = u.dialect;
@@ -489,6 +604,9 @@ impl ControlPlane {
             }
             if let Some(e) = u.enabled {
                 p.enabled = e;
+            }
+            if let Some(d) = &u.discovery {
+                p.discovery = d.clone();
             }
             match existing {
                 Some(i) => c.api_providers[i] = p,
@@ -528,6 +646,30 @@ impl ControlPlane {
             })
             .map(|m| m.model.clone())
             .collect();
+        // Wildcard rules drawing on the provider: kept with their other
+        // tiers, or dropped when it was their only one.
+        let uses_provider = |t: &pill_router_core::routing::RouteTier| matches!(&t.target, pill_router_core::routing::TierTarget::ApiProviderPool { providers } if providers.contains(&id));
+        let (wildcards_removed, wildcards_updated): (Vec<_>, Vec<_>) = cfg
+            .catalog
+            .wildcards
+            .iter()
+            .filter(|w| w.tiers.iter().any(uses_provider))
+            .partition(|w| {
+                w.tiers.iter().all(|t| match &t.target {
+                    pill_router_core::routing::TierTarget::ApiProviderPool { providers } => {
+                        providers.iter().all(|p| p == &id)
+                    }
+                    _ => false,
+                })
+            });
+        let wildcards_removed: Vec<String> = wildcards_removed
+            .into_iter()
+            .map(|w| w.pattern.clone())
+            .collect();
+        let wildcards_updated: Vec<String> = wildcards_updated
+            .into_iter()
+            .map(|w| w.pattern.clone())
+            .collect();
         self.config.update(|c| {
             c.api_providers.retain(|p| p.id != id);
             for m in &mut c.models {
@@ -541,12 +683,33 @@ impl ControlPlane {
                 });
             }
             c.models.retain(|m| !m.tiers.is_empty());
+            for w in &mut c.catalog.wildcards {
+                for t in &mut w.tiers {
+                    if let pill_router_core::routing::TierTarget::ApiProviderPool { providers } = &mut t.target {
+                        providers.retain(|p| p != &id);
+                    }
+                }
+                w.tiers.retain(|t| {
+                    !matches!(&t.target, pill_router_core::routing::TierTarget::ApiProviderPool { providers } if providers.is_empty())
+                });
+            }
+            c.catalog.wildcards.retain(|w| !w.tiers.is_empty());
             Ok(())
         })?;
         self.db.delete_api_provider(&id)?;
+        // Its discoveries go too: a provider re-created under this id must
+        // not inherit models it never listed.
+        self.router
+            .catalog()
+            .forget_source(&self.db, DiscoveredSourceKind::ApiProvider, &id)?;
         // A provider re-created under this id starts without old verdicts.
         self.proxy.pool.clear_credit_state(&id);
-        Ok(json!({"deleted": id, "routes_updated": referenced}))
+        Ok(json!({
+            "deleted": id,
+            "routes_updated": referenced,
+            "wildcards_updated": wildcards_updated,
+            "wildcards_removed": wildcards_removed,
+        }))
     }
 
     pub async fn reset_policy_set(&self, args: Value) -> Result<Value, ControlError> {

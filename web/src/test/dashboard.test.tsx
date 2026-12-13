@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { App } from "../App"
 import { demoFetch } from "../api/demo"
-import type { Account, AccountCapacity, DetailedForecast, ModelGroupCapacity, OverviewResponse, QuotaBucket, Runway } from "../api/types"
+import type { Account, AccountCapacity, AccountGrant, DetailedForecast, ModelGroupCapacity, OverviewResponse, QuotaBucket, Runway } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { AccountRow } from "../components/Capacity"
 import {
@@ -19,6 +19,7 @@ import {
   weekFill,
 } from "../lib/capacity"
 import { ago } from "../lib/format"
+import { givesBackWeekly, resetEffect } from "../lib/resets"
 import { Accounts } from "../views/Accounts"
 import { Forecast, forecastPath, groupAfterProvider, groupsFor, mergeCatalog, wasteDollars } from "../views/Forecast"
 import { Overview, overviewAlerts } from "../views/Overview"
@@ -441,6 +442,68 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     expect(dd).toHaveTextContent(`${ago(cap.updated_at!, NOW)} · stale`)
     expect(dd).not.toHaveTextContent(ago(a.last_checked_at!, NOW))
     await act(async () => {})
+  })
+
+  test("the drawer's Use reset confirm says when a scoped reset gives back its weekly share", async () => {
+    const user = userEvent.setup()
+    const grant = (id: string, label: string, over: Partial<AccountGrant>): AccountGrant => ({
+      id,
+      label,
+      scope: { type: "scoped", value: "fable" },
+      clears: ["scoped_weekly"],
+      restarts_week: false,
+      requires_limit: false,
+      expires_at: inH(48),
+      usable_now: true,
+      resets_left: 1,
+      expiring_soon: false,
+      effective_mode: "auto",
+      ...over,
+    })
+    const a = acct("gb", "Give back", [bucket("five_hour", 10, 1), bucket("seven_day", 10, 50)], {
+      grants: [
+        grant("gb-share", "Fable share reset", { gives_back_weekly: true }),
+        grant("gb-only", "Fable-only reset", { gives_back_weekly: false }),
+        grant("gb-week", "Week restart", { scope: { type: "all_models" }, clears: ["five_hour", "seven_day"], restarts_week: true }),
+      ],
+    })
+    render(<AccountDrawer account={a} cap={deriveAccountCapacity(a, NOW)} now={NOW} onClose={() => {}} onSignin={() => {}} onRename={() => {}} />)
+    const copy = {
+      "Fable share reset": "Clears Fable usage and restores its share of your 5-hour and weekly limits. The account keeps its reset date.",
+      "Fable-only reset": "Clears the limit now. The account keeps its reset date.",
+      "Week restart": "Clears the limit now and restarts this account's week; its upcoming natural refill is lost.",
+    }
+    for (const [label, description] of Object.entries(copy)) {
+      await user.click(screen.getByRole("button", { name: `Use reset: ${label} on Give back` }))
+      const dlg = await screen.findByRole("alertdialog")
+      expect(dlg).toHaveTextContent(description)
+      await user.keyboard("{Escape}")
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+    }
+    expect(calls.some((c) => c.url.includes("/spend"))).toBe(false)
+  })
+
+  test("givesBackWeekly trusts the router and infers only when it is silent", () => {
+    const g = (over: Partial<AccountGrant>): AccountGrant => ({
+      id: "g",
+      label: "G",
+      scope: { type: "scoped", value: "fable" },
+      clears: ["scoped_weekly"],
+      restarts_week: false,
+      requires_limit: false,
+      expires_at: null,
+      usable_now: true,
+      resets_left: 1,
+      expiring_soon: false,
+      effective_mode: "auto",
+      ...over,
+    })
+    expect(givesBackWeekly(g({}))).toBe(true)
+    expect(givesBackWeekly(g({ gives_back_weekly: false }))).toBe(false)
+    expect(givesBackWeekly(g({ clears: ["scoped_weekly", "seven_day"] }))).toBe(false)
+    expect(givesBackWeekly(g({ gives_back_weekly: true, restarts_week: true }))).toBe(false)
+    expect(givesBackWeekly(g({ gives_back_weekly: true, scope: { type: "all_models" } }))).toBe(false)
+    expect(resetEffect(g({ scope: { type: "all_models" }, gives_back_weekly: true }))).toBe("Clears the limit now. The account keeps its reset date.")
   })
 
   test("a pool under half a percent leads as 0%, never 0% beside a runway", () => {

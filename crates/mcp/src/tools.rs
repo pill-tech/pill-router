@@ -169,9 +169,20 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "models_list",
-        description: "List canonical models and their effective health.",
+        description: "List explicit and discovered models with their source and effective health, plus the wildcard rules in force.",
         admin: false,
         schema: empty,
+    },
+    ToolDef {
+        name: "models_catalog_refresh",
+        description: "Ask providers for their model lists now (every enabled subscription account and every API provider with discovery on, or one source). Returns what was refreshed and per-source errors; secrets are never included.",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "properties": {
+                "source_kind": {"type": "string", "enum": ["subscription", "api_provider"]},
+                "source_id": {"type": "string"}
+            }})
+        },
     },
     ToolDef {
         name: "model_route_get",
@@ -181,13 +192,15 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "model_route_set",
-        description: "Create or replace a canonical model route (ordered tiers and per-tier strategy).",
+        description: "Create or replace a canonical model route (ordered tiers and per-tier strategy). Omitted `efforts` / `default_effort` keep the route's current values; `null` or `[]` clears them.",
         admin: true,
         schema: || {
             json!({"type": "object", "required": ["model", "tiers"], "properties": {
                 "model": {"type": "string"},
                 "aliases": {"type": "array", "items": {"type": "string"}},
                 "image_generation": {"type": "boolean"},
+                "efforts": {"type": ["array", "null"], "items": {"type": "string", "pattern": "^[a-z0-9_-]{1,32}$"}},
+                "default_effort": {"type": ["string", "null"], "pattern": "^[a-z0-9_-]{1,32}$"},
                 "tiers": {"type": "array", "minItems": 1, "items": tier_schema()}
             }})
         },
@@ -223,13 +236,19 @@ pub const TOOLS: &[ToolDef] = &[
                 "weight": {"type": "integer", "minimum": 1},
                 "priority": {"type": "integer"},
                 "pricing": {"type": "object"},
-                "enabled": {"type": "boolean"}
+                "enabled": {"type": "boolean"},
+                "discovery": {"type": "object", "properties": {
+                    "enabled": {"type": "boolean"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "models_path": {"type": ["string", "null"]}
+                }}
             }})
         },
     },
     ToolDef {
         name: "api_provider_delete",
-        description: "Delete a custom API provider and its stored keys.",
+        description: "Delete a custom API provider and its stored keys. Reports the model routes (`routes_updated`) and wildcard rules (`wildcards_updated`, `wildcards_removed`) it was taken out of.",
         admin: true,
         schema: || json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}),
     },

@@ -1,7 +1,8 @@
 import { toast } from "@ui-sdk/react/toast"
 import { ApiError, post } from "../api/client"
-import type { Recommendation, Redemption, SpendResponse } from "../api/types"
+import type { AccountGrant, Recommendation, Redemption, SpendResponse } from "../api/types"
 import { notifyInfo, notifyOk, notifyWarn } from "../components/ui"
+import { scopeName } from "./format"
 import { invalidate } from "./resource"
 
 /** Tells the person what the router actually did with a spend; only `redeemed` is a success. */
@@ -32,6 +33,23 @@ export async function spendReset(grantId: string) {
   } finally {
     invalidate()
   }
+}
+
+/**
+ * A scoped reset that keeps the reset date also refunds that model's share of
+ * the shared limits, unless the provider says it does not.
+ */
+export function givesBackWeekly(g: AccountGrant): boolean {
+  if (g.scope.type !== "scoped" || g.restarts_week) return false
+  return g.gives_back_weekly ?? (g.clears.includes("scoped_weekly") && !g.clears.includes("seven_day"))
+}
+
+/** What using a banked reset does, for its confirm dialog. Forecast and the account drawer share it. */
+export function resetEffect(g: AccountGrant): string {
+  if (g.restarts_week) return "Clears the limit now and restarts this account's week; its upcoming natural refill is lost."
+  if (g.scope.type === "scoped" && givesBackWeekly(g))
+    return `Clears ${scopeName(g.scope.value)} usage and restores its share of your 5-hour and weekly limits. The account keeps its reset date.`
+  return "Clears the limit now. The account keeps its reset date."
 }
 
 function scheduledAt(r: Recommendation | undefined): string | null {

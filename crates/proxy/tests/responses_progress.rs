@@ -475,7 +475,7 @@ async fn codex_oauth_non_stream_keeps_ids_annotations_and_incomplete_details() {
 }
 
 #[tokio::test]
-async fn codex_oauth_non_stream_truncated_stream_is_502_not_completed() {
+async fn codex_oauth_non_stream_truncated_stream_fails_over_not_completed() {
     let events = vec![
         created(),
         json!({"type": "response.output_text.delta", "item_id": "msg_1",
@@ -486,7 +486,9 @@ async fn codex_oauth_non_stream_truncated_stream_is_502_not_completed() {
     let h = codex_harness(&base);
     let (status, _, out) = h.post("/v1/responses", non_stream(codex_request())).await;
     let text = String::from_utf8_lossy(&out);
-    assert_eq!(status, 502, "{text}");
+    // Nothing reached the client, so the request failed over; with no other
+    // target it ends as every target failed.
+    assert_eq!(status, 503, "{text}");
     assert!(
         text.contains("upstream stream ended before completion"),
         "{text}"

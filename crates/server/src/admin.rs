@@ -68,6 +68,7 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
         .route("/api/resets/{id}/spend", post(reset_spend))
         .route("/api/resets/policy", post(reset_policy).put(reset_policy))
         .route("/api/models", get(models))
+        .route("/api/models/refresh", post(models_refresh))
         .route(
             "/api/models/{model}",
             get(model_get).put(model_set).delete(delete_model_route),
@@ -195,6 +196,23 @@ async fn reset_policy(State(s): State<AdminState>, Json(body): Json<Value>) -> R
 
 async fn models(State(s): State<AdminState>) -> Response {
     respond(s.control.models_list().await)
+}
+
+/// `POST /api/models/refresh`: optional JSON body
+/// `{"source_kind"?, "source_id"?}` (an empty body refreshes every source).
+async fn models_refresh(State(s): State<AdminState>, body: axum::body::Bytes) -> Response {
+    let body = if body.iter().all(u8::is_ascii_whitespace) {
+        json!({})
+    } else {
+        let parsed = serde_json::from_slice::<Value>(&body)
+            .map_err(|_| err(ControlError::Invalid("request body must be JSON".into())))
+            .and_then(object_body);
+        match parsed {
+            Ok(b) => b,
+            Err(r) => return r,
+        }
+    };
+    respond(s.control.models_catalog_refresh(body).await)
 }
 
 async fn model_get(State(s): State<AdminState>, Path(model): Path<String>) -> Response {

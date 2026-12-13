@@ -11,8 +11,10 @@ pub use lock::{
     TRANSIENT_ESCALATION_THRESHOLD, TRANSIENT_STREAK_WINDOW_SECS,
 };
 pub use router::{
-    AffinityDecision, Candidate, MODEL_UNSUPPORTED, ModelPoolRouter, PlannedTier, PlannedTierKind,
-    RouteError, RoutePlan, SessionGuard, account_key, account_model_key, api_key, api_model_key,
+    AffinityDecision, Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED,
+    MODEL_UNSUPPORTED, ModelPoolRouter, PlannedTier, PlannedTierKind, RouteError, RoutePlan,
+    SessionGuard, account_key, account_model_key, api_key, api_model_key,
+    skip_is_harness_rejection,
 };
 pub use session::{
     AffinityChange, AffinityTable, BindingInfo, SESSION_BODY_FIELDS, SESSION_HEADERS, SessionKey,
@@ -98,7 +100,40 @@ pub struct ModelRoute {
     /// The model produces images (served by `/v1/images/generations`).
     #[serde(default)]
     pub image_generation: bool,
+    /// Reasoning efforts clients may pick, overriding what providers
+    /// advertise (`/v1/capabilities`). Empty: use discovered metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// The default effort, overriding what providers advertise. Must be one
+    /// of `efforts` when both are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     pub tiers: Vec<RouteTier>,
+}
+
+impl ModelRoute {
+    /// The `harness_model` of the first subscription tier that serves `account`.
+    pub fn harness_model_for(&self, account: &crate::config::AccountConfig) -> Option<String> {
+        self.tiers.iter().find_map(|t| match &t.target {
+            TierTarget::SubscriptionPool {
+                provider,
+                accounts,
+                harness_model,
+            } if *provider == account.provider
+                && (accounts.is_empty() || accounts.iter().any(|a| a == &account.id)) =>
+            {
+                Some(harness_model.clone())
+            }
+            _ => None,
+        })?
+    }
+
+    /// Whether any tier draws from subscription accounts.
+    pub fn has_subscription_tier(&self) -> bool {
+        self.tiers
+            .iter()
+            .any(|t| matches!(t.target, TierTarget::SubscriptionPool { .. }))
+    }
 }
 
 #[cfg(test)]

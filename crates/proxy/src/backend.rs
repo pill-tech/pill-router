@@ -26,10 +26,10 @@ pub struct ExecContext {
 
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum ExecError {
-    #[error("quota exhausted (resets at {reset_at:?})")]
+    #[error("quota exhausted{}", at_suffix("resets at", .reset_at))]
     QuotaExhausted { reset_at: Option<DateTime<Utc>> },
     /// Short-lived rate limit: lock the target briefly (until `retry_at` when known).
-    #[error("rate limited (retry at {retry_at:?})")]
+    #[error("rate limited{}", at_suffix("retry at", .retry_at))]
     RateLimited { retry_at: Option<DateTime<Utc>> },
     /// This target cannot serve this request (e.g. client-side tools on a
     /// harness route): skip it without locking it.
@@ -37,6 +37,14 @@ pub enum ExecError {
     Unsupported(String),
     #[error("transient upstream failure: {0}")]
     Transient(String),
+    /// The target's harness rejected the requested model (its model
+    /// selection refused it, or the turn failed naming the model as
+    /// unknown). Scoped to the (account, model) pair: the proxy locks only
+    /// that pair, fails over, and answers a client error when every target
+    /// refused. The message is client-safe (it names only the model the
+    /// client asked for).
+    #[error("model unsupported on this target: {0}")]
+    ModelUnsupported(String),
     /// The target is healthy but has no free slot right now (e.g. a harness
     /// account at its concurrent session limit): move on to the next target
     /// at once, without locking or penalising this one.
@@ -48,6 +56,18 @@ pub enum ExecError {
     Client(String),
 }
 
+/// ` (<label> <RFC 3339 time>)` when the time is known, else nothing: a
+/// client or log line never sees a Rust `None`.
+fn at_suffix(label: &str, at: &Option<DateTime<Utc>>) -> String {
+    at.map(|t| {
+        format!(
+            " ({label} {})",
+            t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        )
+    })
+    .unwrap_or_default()
+}
+
 impl ExecError {
     pub fn kind(&self) -> ErrorKind {
         match self {
@@ -56,7 +76,7 @@ impl ExecError {
                 ErrorKind::Transient
             }
             ExecError::Fatal(_) | ExecError::Unsupported(_) => ErrorKind::Other,
-            ExecError::Client(_) => ErrorKind::Invalid,
+            ExecError::Client(_) | ExecError::ModelUnsupported(_) => ErrorKind::Invalid,
         }
     }
 }
@@ -93,5 +113,39 @@ pub trait SubscriptionBackend: Send + Sync {
         ctx: &ExecContext,
     ) -> Result<CanonicalStream, ExecError> {
         self.execute(account, req, ctx).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn limit_errors_never_print_a_missing_time() {
+        assert_eq!(
+            ExecError::RateLimited { retry_at: None }.to_string(),
+            "rate limited"
+        );
+        assert_eq!(
+            ExecError::QuotaExhausted { reset_at: None }.to_string(),
+            "quota exhausted"
+        );
+        let at = Utc.with_ymd_and_hms(2026, 12, 13, 9, 30, 0).unwrap();
+        assert_eq!(
+            ExecError::RateLimited { retry_at: Some(at) }.to_string(),
+            "rate limited (retry at 2026-12-13T09:30:00Z)"
+        );
+        assert_eq!(
+            ExecError::QuotaExhausted { reset_at: Some(at) }.to_string(),
+            "quota exhausted (resets at 2026-12-13T09:30:00Z)"
+        );
+        for e in [
+            ExecError::RateLimited { retry_at: None },
+            ExecError::QuotaExhausted { reset_at: Some(at) },
+        ] {
+            assert!(!e.to_string().contains("None"));
+            assert!(!e.to_string().contains("Some("));
+        }
     }
 }

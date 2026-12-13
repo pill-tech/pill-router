@@ -22,12 +22,12 @@ import { EVENT_WORD, ForecastChart, Swimlanes, type ChartMark } from "../compone
 import { Icon } from "../components/Icon"
 import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, run } from "../components/ui"
 import { accountName, ago, hours, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
-import { reportSpend, scheduledAt, spendReset } from "../lib/resets"
+import { givesBackWeekly, reportSpend, resetEffect, scheduledAt, spendReset } from "../lib/resets"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
 import { providerGroups } from "./Accounts"
 
-export { reportSpend }
+export { givesBackWeekly, reportSpend }
 
 interface GrantRow {
   grant: AccountGrant
@@ -156,7 +156,7 @@ function PlanRow({
   const scheduled = scheduledAt(rec)
   const expSoon = !!g.expires_at && Date.parse(g.expires_at) - now < 48 * 3_600_000
   const mode = g.effective_mode
-  const scope = g.scope.type === "all_models" ? "All models" : `${scopeName(g.scope.value)} only`
+  const scope = g.scope.type === "all_models" ? "All models" : `${scopeName(g.scope.value)}${givesBackWeekly(g) ? " + weekly share" : " only"}`
   const source = policy ? policyScope(policy, a.provider, g.id) : null
   const sourceName = source === "provider" ? (providerShort[a.provider] ?? a.provider) : source === "global" ? "default" : null
   const pinned = policy ? (policy.per_grant[g.id] ?? "inherit") : null
@@ -191,11 +191,7 @@ function PlanRow({
         <Confirm
           trigger="Use reset"
           title={`Use ${g.label} on ${a.label}?`}
-          description={
-            g.restarts_week
-              ? "Clears the limit now and restarts this account's week; its upcoming natural refill is lost."
-              : "Clears the limit now. The account keeps its reset date."
-          }
+          description={resetEffect(g)}
           confirmLabel="Use reset"
           agentNote={`Redeems banked reset ${g.label} on ${a.label}`}
           disabled={blocked}

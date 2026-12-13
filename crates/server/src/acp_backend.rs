@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use pill_router_acp::{AcpError, AcpRouter, PromptEvent};
 use pill_router_core::AccountConfig;
 use pill_router_core::routing::LockKind;
-use pill_router_proxy::canonical::Role;
+use pill_router_proxy::canonical::{Role, harness_model_unknown};
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ContentPart, ErrorKind, ExecContext, ExecError, ImageSource,
     StreamEvent, SubscriptionBackend,
@@ -244,7 +244,23 @@ pub fn map_update(update: &Value) -> Option<StreamEvent> {
 
 /// Map one prompt's ACP events to the canonical stream (after the
 /// `MessageStart` head), with one mapper for the whole stream.
-pub fn map_prompt_events<S>(events: S, mut mapper: UpdateMapper) -> CanonicalStream
+pub fn map_prompt_events<S>(events: S, mapper: UpdateMapper) -> CanonicalStream
+where
+    S: futures::Stream<Item = PromptEvent> + Send + 'static,
+{
+    map_prompt_events_for(events, mapper, Vec::new())
+}
+
+/// [`map_prompt_events`] for a turn on `model_ids` (the routed and the
+/// requested name): a turn error that names one of them as unknown
+/// ([`harness_model_unknown`]) becomes [`ExecError::ModelUnsupported`], so
+/// the proxy locks only the (account, model) pair, never the account. Its
+/// message names only the requested model (the last id).
+pub fn map_prompt_events_for<S>(
+    events: S,
+    mut mapper: UpdateMapper,
+    model_ids: Vec<String>,
+) -> CanonicalStream
 where
     S: futures::Stream<Item = PromptEvent> + Send + 'static,
 {
@@ -263,10 +279,20 @@ where
                 PromptEvent::Error { quota: true, .. } => {
                     vec![Err(ExecError::QuotaExhausted { reset_at: None })]
                 }
-                PromptEvent::Error { message, .. } => vec![Ok(StreamEvent::Error {
-                    kind: ErrorKind::Transient,
-                    message,
-                })],
+                PromptEvent::Error { message, .. } => {
+                    let ids: Vec<&str> = model_ids.iter().map(String::as_str).collect();
+                    match ids.last() {
+                        Some(requested) if harness_model_unknown(&message, &ids) => {
+                            vec![Err(ExecError::ModelUnsupported(format!(
+                                "harness does not know model `{requested}`"
+                            )))]
+                        }
+                        _ => vec![Ok(StreamEvent::Error {
+                            kind: ErrorKind::Transient,
+                            message,
+                        })],
+                    }
+                }
             };
             futures::stream::iter(out)
         })
@@ -327,6 +353,8 @@ impl AcpBackend {
                 // The account is at its concurrent session limit: the proxy
                 // moves to the next account without locking this one.
                 e @ AcpError::AtCapacity(_) => ExecError::Busy(e.to_string()),
+                // The harness rejected the model: scoped to (account, model).
+                AcpError::ModelUnsupported(m) => ExecError::ModelUnsupported(m),
                 other => ExecError::Transient(other.to_string()),
             })?;
         let model = ctx.requested_model.clone();
@@ -336,7 +364,11 @@ impl AcpBackend {
                 model: Some(model),
             })
         });
-        let body = map_prompt_events(ReceiverStream::new(rx), mapper);
+        let body = map_prompt_events_for(
+            ReceiverStream::new(rx),
+            mapper,
+            vec![ctx.model.clone(), ctx.requested_model.clone()],
+        );
         Ok(head.chain(body).boxed())
     }
 }
@@ -819,6 +851,48 @@ mod tests {
                 }),
                 Err(ExecError::QuotaExhausted { reset_at: None }),
                 Err(ExecError::RateLimited { retry_at: None }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_errors_naming_the_model_as_unknown_are_model_rejections() {
+        let err = |message: &str| PromptEvent::Error {
+            quota: false,
+            message: message.into(),
+            lock_kind: None,
+            resets_at: None,
+        };
+        let evs = vec![
+            err("-32603: model `claude-wild-1` not found"),
+            err("-32603: internal failure"),
+            err("-32603: model `claude-other` not found"),
+            err("-32603: Unknown model: canon-secret-model"),
+        ];
+        let out: Vec<_> = map_prompt_events_for(
+            futures::stream::iter(evs),
+            UpdateMapper::chat(),
+            vec!["canon-secret-model".into(), "claude-wild-1".into()],
+        )
+        .collect()
+        .await;
+        let unknown = Err(ExecError::ModelUnsupported(
+            "harness does not know model `claude-wild-1`".into(),
+        ));
+        assert_eq!(
+            out,
+            vec![
+                unknown.clone(),
+                Ok(StreamEvent::Error {
+                    kind: ErrorKind::Transient,
+                    message: "-32603: internal failure".into()
+                }),
+                Ok(StreamEvent::Error {
+                    kind: ErrorKind::Transient,
+                    message: "-32603: model `claude-other` not found".into()
+                }),
+                // The canonical name counts, but only the requested one is shown.
+                unknown,
             ]
         );
     }

@@ -11,8 +11,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use pill_router_acp::{
-    AcpRouter, AnthropicRedeemer, HarnessManager, OAuthRefresher, OpenAiRedeemer, PollerLoop,
-    PostPollHook, SigninManager, SigninSettingsSource, backfill_plan_tiers_from_vault, http_router,
+    AcpRouter, AnthropicRedeemer, CatalogSync, HarnessManager, OAuthRefresher, OpenAiRedeemer,
+    PollerLoop, PostPollHook, SigninManager, SigninSettingsSource, backfill_plan_tiers_from_vault,
+    http_router,
 };
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
 use pill_router_core::quota::AccountQuota;
@@ -46,6 +47,8 @@ pub struct Services {
     pub harness: Arc<HarnessManager>,
     pub acp: Arc<AcpRouter>,
     pub poller: Arc<PollerLoop>,
+    /// Live model discovery (background passes and manual refresh).
+    pub catalog_sync: Arc<CatalogSync>,
     pub signin: Arc<SigninManager>,
     pub control: Arc<ControlPlane>,
     pub scheduler: Arc<AutoConsumeScheduler>,
@@ -156,6 +159,18 @@ fn restore_affinity(
     pool.affinity().enable_persistence();
 }
 
+/// Load discovered models from storage (pruning stale rows first) so they
+/// route before the first catalog poll. Never written to the config file. A
+/// failure only delays discovered routes until the next poll, so it is
+/// logged, never fatal.
+fn restore_catalog(cfg: &RouterConfig, db: &Database, pool: &ModelPoolRouter, clock: &SharedClock) {
+    match pill_router_core::catalog::restore_catalog(cfg, db, pool.catalog(), clock.now()) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(restored = n, "restored discovered models"),
+        Err(e) => tracing::warn!(error = %e, "could not restore discovered models"),
+    }
+}
+
 /// Write pending sticky session binding changes to storage.
 pub fn flush_affinity(db: &Database, pool: &ModelPoolRouter) {
     if let Err(e) = db.flush_session_affinity(pool.affinity()) {
@@ -192,6 +207,7 @@ pub fn bootstrap(
     let pool = Arc::new(ModelPoolRouter::new(clock.clone()));
     restore_quotas(&cfg, &db, &pool, &clock)?;
     restore_affinity(&cfg, &db, &pool, &clock);
+    restore_catalog(&cfg, &db, &pool, &clock);
     // Accounts the poller never reaches (disabled, needing sign-in, pollers
     // off) still list the plan their stored credential knows.
     let filled = backfill_plan_tiers_from_vault(&config, &db, &vault);
@@ -279,6 +295,14 @@ pub fn bootstrap(
             ),
     );
 
+    let catalog_sync = Arc::new(CatalogSync::new(
+        config.clone(),
+        db.clone(),
+        pool.clone(),
+        vault.clone(),
+        poller.clone(),
+    ));
+
     let calibration = SharedCalibration::new(32);
     let control = Arc::new(ControlPlane {
         config: config.clone(),
@@ -291,6 +315,7 @@ pub fn bootstrap(
         executor: executor.clone(),
         signin: signin.clone(),
         poller: poller.clone(),
+        catalog_sync: catalog_sync.clone(),
         harness: harness.clone(),
         data_dir,
         calibration: calibration.clone(),
@@ -326,6 +351,7 @@ pub fn bootstrap(
         harness,
         acp,
         poller,
+        catalog_sync,
         signin,
         control,
         scheduler,
@@ -475,6 +501,14 @@ pub async fn serve(
     let (stop_tx, stop_rx) = watch::channel(false);
     if cfg.pollers.enabled {
         services.poller.clone().spawn(stop_rx.clone());
+    }
+    // Model discovery: a first pass right away (in the background, never
+    // delaying startup), then every `catalog.poll_interval_secs`. Each pass
+    // checks `catalog.enabled`, so the switch applies without a restart.
+    // Like quota polling, it never runs in the background while
+    // `pollers.enabled = false` (a manual refresh still works).
+    if cfg.pollers.enabled {
+        services.catalog_sync.clone().spawn(stop_rx.clone());
     }
     services
         .scheduler

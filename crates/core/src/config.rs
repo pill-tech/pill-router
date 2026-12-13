@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
 
+use crate::catalog::glob_match;
 use crate::error::{CoreError, CoreResult};
 use crate::grants::ResetPolicyConfig;
 use crate::provider::{ApiDialect, SubscriptionProvider};
-use crate::routing::{ModelRoute, TierTarget};
+use crate::routing::{ModelRoute, RouteTier, TierTarget};
 use crate::secret::SecretString;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -31,6 +32,9 @@ pub struct RouterConfig {
     pub accounts: Vec<AccountConfig>,
     pub api_providers: Vec<ApiProviderConfig>,
     pub models: Vec<ModelRoute>,
+    /// Dynamic model catalog: discovered models and day-0 wildcard routes.
+    #[serde(skip_serializing_if = "CatalogConfig::is_default")]
+    pub catalog: CatalogConfig,
     /// OAuth client overrides for remote sign-in (`[signin.<provider>]`).
     #[serde(skip_serializing_if = "SigninConfig::is_empty")]
     pub signin: SigninConfig,
@@ -464,7 +468,17 @@ pub struct PollerConfig {
     /// version (the usage endpoint then answers `ineligible_reason: "surface"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_user_agent: Option<String>,
+    /// Codex CLI version reported to the Codex model list (the
+    /// `client_version` query and the `codex_cli_rs/<version>` user agent).
+    /// The list hides models whose minimum client version is newer, so raise
+    /// it when new Codex models do not appear. Unset or blank uses the
+    /// built-in version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_client_version: Option<String>,
 }
+
+/// Longest `pollers.codex_client_version` accepted.
+pub const MAX_CODEX_CLIENT_VERSION_LEN: usize = 64;
 
 impl Default for PollerConfig {
     fn default() -> Self {
@@ -476,9 +490,95 @@ impl Default for PollerConfig {
             antigravity_status_command: None,
             antigravity_quota_summary: true,
             anthropic_user_agent: None,
+            codex_client_version: None,
             antigravity_quota_base_url: None,
             antigravity_user_agent: None,
         }
+    }
+}
+
+/// `[catalog]`: the dynamic model catalog.
+///
+/// Explicit `[[models]]` always win. Models discovered from providers come
+/// next (kept in storage, never written to the config file), then wildcard
+/// routes, which are matched at request time only and never listed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CatalogConfig {
+    /// Route discovered models and wildcards. Off: only `[[models]]` route.
+    pub enabled: bool,
+    /// How often providers are asked for their model lists.
+    pub poll_interval_secs: u64,
+    /// A discovered model not seen again for this long stops routing.
+    pub stale_ttl_secs: u64,
+    /// How long a model an upstream definitively does not know is refused
+    /// without asking the upstream again (wildcard routes only). `0` = never.
+    pub negative_cache_ttl_secs: u64,
+    /// Route unconfigured `gpt-*`, `claude-*`, `gemini-*` and `muse-*`
+    /// models to their subscription provider when it has an enabled account.
+    pub wildcard_enabled: bool,
+    /// Custom wildcard routes, matched in order before the built-in ones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wildcards: Vec<WildcardRoute>,
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_secs: 900,
+            stale_ttl_secs: 86_400,
+            negative_cache_ttl_secs: 300,
+            wildcard_enabled: true,
+            wildcards: Vec::new(),
+        }
+    }
+}
+
+impl CatalogConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A wildcard route: requests for any model matching `pattern` (`*` matches
+/// any run of characters, ASCII case-insensitive) use `tiers`. Subscription
+/// tiers without a `harness_model` select the requested model in the harness.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WildcardRoute {
+    pub pattern: String,
+    #[serde(default)]
+    pub image_generation: bool,
+    pub tiers: Vec<RouteTier>,
+}
+
+/// `[api_providers.discovery]`: opt-in model discovery for one API provider.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ApiProviderDiscoveryConfig {
+    /// Route models this provider lists. Off by default: a paid API never
+    /// serves a model nobody configured unless asked to.
+    pub enabled: bool,
+    /// Globs a discovered model must match (empty: every model).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Globs that drop a discovered model (checked after `include`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Path of the provider's model list, relative to `base_url`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_path: Option<String>,
+}
+
+impl ApiProviderDiscoveryConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether `include` / `exclude` let `model` through.
+    pub fn accepts(&self, model: &str) -> bool {
+        (self.include.is_empty() || self.include.iter().any(|g| glob_match(g, model)))
+            && !self.exclude.iter().any(|g| glob_match(g, model))
     }
 }
 
@@ -594,6 +694,11 @@ pub struct ApiProviderConfig {
     pub enabled: bool,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "ApiProviderDiscoveryConfig::is_default"
+    )]
+    pub discovery: ApiProviderDiscoveryConfig,
 }
 
 impl ApiProviderConfig {
@@ -622,6 +727,42 @@ impl ApiProviderConfig {
             })
             .collect()
     }
+}
+
+/// `anthropic-version` sent to Anthropic-dialect providers.
+pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+
+/// Upstream headers for an API provider (completions and model lists
+/// alike): dialect auth (when a key is given), then custom `headers`
+/// replacing any same-named header case-insensitively, so there are never
+/// duplicates and a provider may authenticate with a custom header and no
+/// stored key at all.
+pub fn api_auth_headers(
+    p: &ApiProviderConfig,
+    key: Option<&str>,
+    beta: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut h: Vec<(String, String)> = Vec::new();
+    if let Some(k) = key {
+        match p.dialect {
+            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => {
+                h.push(("authorization".into(), format!("Bearer {k}")))
+            }
+            ApiDialect::AnthropicMessages => h.push(("x-api-key".into(), k.to_string())),
+            ApiDialect::GeminiNative => h.push(("x-goog-api-key".into(), k.to_string())),
+        }
+    }
+    if p.dialect == ApiDialect::AnthropicMessages {
+        h.push(("anthropic-version".into(), ANTHROPIC_API_VERSION.into()));
+        if let Some(b) = beta.filter(|b| !b.is_empty()) {
+            h.push(("anthropic-beta".into(), b.to_string()));
+        }
+    }
+    for (k, v) in &p.headers {
+        h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
+        h.push((k.clone(), v.clone()));
+    }
+    h
 }
 
 fn default_true() -> bool {
@@ -729,23 +870,110 @@ impl RouterConfig {
     }
 
     /// The `harness_model` of the first subscription tier of `model`'s route
-    /// that serves `account`.
+    /// that serves `account` (explicit routes only; see
+    /// [`crate::routing::ModelPoolRouter::harness_model_for`]).
     pub fn harness_model_for(&self, model: &str, account: &AccountConfig) -> Option<String> {
-        self.route(model)?
-            .tiers
-            .iter()
-            .find_map(|t| match &t.target {
+        self.route(model)?.harness_model_for(account)
+    }
+
+    /// Account and provider references of one route's (or wildcard's) tiers.
+    fn validate_tiers(&self, what: &str, tiers: &[RouteTier]) -> CoreResult<()> {
+        if tiers.is_empty() {
+            return Err(CoreError::Config(format!("{what} has no tiers")));
+        }
+        for t in tiers {
+            match &t.target {
                 TierTarget::SubscriptionPool {
-                    provider,
-                    accounts,
-                    harness_model,
-                } if *provider == account.provider
-                    && (accounts.is_empty() || accounts.iter().any(|a| a == &account.id)) =>
-                {
-                    Some(harness_model.clone())
+                    provider, accounts, ..
+                } => {
+                    for id in accounts {
+                        let acct = self.account(id).ok_or_else(|| {
+                            CoreError::Config(format!("{what} references unknown account `{id}`"))
+                        })?;
+                        if acct.provider != *provider {
+                            return Err(CoreError::Config(format!(
+                                "{what}: account `{id}` is not a {provider} account"
+                            )));
+                        }
+                    }
                 }
-                _ => None,
-            })?
+                TierTarget::ApiProviderPool { providers } => {
+                    if providers.is_empty() {
+                        return Err(CoreError::Config(format!(
+                            "{what} has an empty api provider tier"
+                        )));
+                    }
+                    for id in providers {
+                        if self.api_provider(id).is_none() {
+                            return Err(CoreError::Config(format!(
+                                "{what} references unknown api provider `{id}`"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_catalog(&self) -> CoreResult<()> {
+        let c = &self.catalog;
+        if c.poll_interval_secs == 0 {
+            return Err(CoreError::Config(
+                "catalog.poll_interval_secs must be > 0".into(),
+            ));
+        }
+        if c.stale_ttl_secs == 0 {
+            return Err(CoreError::Config(
+                "catalog.stale_ttl_secs must be > 0".into(),
+            ));
+        }
+        for w in &c.wildcards {
+            let p = &w.pattern;
+            if p.is_empty() || !p.contains('*') || p.chars().any(char::is_whitespace) {
+                return Err(CoreError::Config(format!(
+                    "catalog wildcard `{p}` must be a non-empty pattern with a `*` and no whitespace"
+                )));
+            }
+            if p.len() > crate::catalog::MAX_PATTERN_LEN {
+                return Err(CoreError::Config(format!(
+                    "catalog wildcard `{p}` is longer than {} bytes",
+                    crate::catalog::MAX_PATTERN_LEN
+                )));
+            }
+            self.validate_tiers(&format!("catalog wildcard `{p}`"), &w.tiers)?;
+        }
+        for p in &self.api_providers {
+            for (field, globs) in [
+                ("include", &p.discovery.include),
+                ("exclude", &p.discovery.exclude),
+            ] {
+                for g in globs {
+                    if g.is_empty() || g.trim() != g {
+                        return Err(CoreError::Config(format!(
+                            "api provider `{}` discovery.{field} globs must be non-empty with no leading or trailing whitespace",
+                            p.id
+                        )));
+                    }
+                    if g.len() > crate::catalog::MAX_PATTERN_LEN {
+                        return Err(CoreError::Config(format!(
+                            "api provider `{}` discovery.{field} glob is longer than {} bytes",
+                            p.id,
+                            crate::catalog::MAX_PATTERN_LEN
+                        )));
+                    }
+                }
+            }
+            if let Some(path) = &p.discovery.models_path {
+                validate_models_path(path).map_err(|why| {
+                    CoreError::Config(format!(
+                        "api provider `{}` discovery.models_path {why}",
+                        p.id
+                    ))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Validate the whole config, including the provider compliance invariant.
@@ -819,6 +1047,24 @@ impl RouterConfig {
                 )));
             }
         }
+        // Sent in a query string and a header: a short version made only of
+        // characters that need no escaping in either.
+        if let Some(v) = self
+            .pollers
+            .codex_client_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let ok = v.len() <= MAX_CODEX_CLIENT_VERSION_LEN
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
+            if !ok {
+                return Err(CoreError::Config(format!(
+                    "pollers.codex_client_version must be 1-{MAX_CODEX_CLIENT_VERSION_LEN} characters of A-Z, a-z, 0-9, `.`, `_`, `+` or `-`"
+                )));
+            }
+        }
         if let Some(url) = &self.pollers.antigravity_quota_base_url {
             validate_quota_base_url(url.trim())?;
         }
@@ -835,53 +1081,50 @@ impl RouterConfig {
                     m.model
                 )));
             }
-            if m.tiers.is_empty() {
-                return Err(CoreError::Config(format!(
-                    "model `{}` has no tiers",
-                    m.model
-                )));
-            }
-            for t in &m.tiers {
-                match &t.target {
-                    TierTarget::SubscriptionPool {
-                        provider, accounts, ..
-                    } => {
-                        for id in accounts {
-                            let acct = self.account(id).ok_or_else(|| {
-                                CoreError::Config(format!(
-                                    "model `{}` references unknown account `{id}`",
-                                    m.model
-                                ))
-                            })?;
-                            if acct.provider != *provider {
-                                return Err(CoreError::Config(format!(
-                                    "model `{}`: account `{id}` is not a {provider} account",
-                                    m.model
-                                )));
-                            }
-                        }
-                    }
-                    TierTarget::ApiProviderPool { providers } => {
-                        if providers.is_empty() {
-                            return Err(CoreError::Config(format!(
-                                "model `{}` has an empty api provider tier",
-                                m.model
-                            )));
-                        }
-                        for id in providers {
-                            if self.api_provider(id).is_none() {
-                                return Err(CoreError::Config(format!(
-                                    "model `{}` references unknown api provider `{id}`",
-                                    m.model
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
+            self.validate_tiers(&format!("model `{}`", m.model), &m.tiers)?;
+            validate_route_efforts(m)?;
         }
+        self.validate_catalog()?;
         Ok(())
     }
+}
+
+/// A route's explicit `efforts` / `default_effort`: each a 1-32 byte
+/// `[a-z0-9_-]` name, no duplicates, and a default that is one of `efforts`
+/// when both are set.
+fn validate_route_efforts(m: &ModelRoute) -> CoreResult<()> {
+    let mut seen = BTreeSet::new();
+    for e in &m.efforts {
+        if !crate::catalog::effort_token_ok(e) {
+            return Err(CoreError::Config(format!(
+                "model `{}` effort `{e}` must be 1-{} characters of a-z, 0-9, `_` or `-`",
+                m.model,
+                crate::catalog::MAX_EFFORT_LEN
+            )));
+        }
+        if !seen.insert(e.as_str()) {
+            return Err(CoreError::Config(format!(
+                "model `{}` lists effort `{e}` twice",
+                m.model
+            )));
+        }
+    }
+    if let Some(d) = &m.default_effort {
+        if !crate::catalog::effort_token_ok(d) {
+            return Err(CoreError::Config(format!(
+                "model `{}` default_effort `{d}` must be 1-{} characters of a-z, 0-9, `_` or `-`",
+                m.model,
+                crate::catalog::MAX_EFFORT_LEN
+            )));
+        }
+        if !m.efforts.is_empty() && !m.efforts.contains(d) {
+            return Err(CoreError::Config(format!(
+                "model `{}` default_effort `{d}` is not one of its efforts",
+                m.model
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Holds the live configuration and publishes atomic updates.
@@ -1025,6 +1268,44 @@ fn strip_nulls(v: &mut serde_json::Value) {
     }
 }
 
+/// `discovery.models_path` is joined onto the provider's `base_url`, and the
+/// provider's key goes with the request, so it must stay a plain relative
+/// path on that host: no scheme, no `//` authority, no `..`, no query or
+/// fragment, no `@` or `%`, no whitespace or control bytes. One leading `/`
+/// is allowed.
+fn validate_models_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("must not be empty");
+    }
+    if path.trim() != path {
+        return Err("must have no leading or trailing whitespace");
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("must not contain whitespace or control characters");
+    }
+    if path.contains("://") || path.starts_with("//") {
+        return Err("must be a path on the provider's host, not a URL");
+    }
+    if path.contains('\\') {
+        return Err("must not contain `\\`");
+    }
+    if path.contains("..") {
+        return Err("must not contain `..`");
+    }
+    if path.contains('?') || path.contains('#') {
+        return Err("must not contain `?` or `#`");
+    }
+    // `@` can turn the path into userinfo (`@evil.example/models` moves the
+    // host if joined as text) and `%` hides `..` or `/` as escapes.
+    if path.contains('@') || path.contains('%') {
+        return Err("must not contain `@` or `%`");
+    }
+    if path.len() > 256 {
+        return Err("is longer than 256 bytes");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1149,6 +1430,39 @@ mod tests {
                 .is_err()
         );
         assert!(store.current().pollers.anthropic_user_agent.is_none());
+    }
+
+    #[test]
+    fn validates_codex_client_version() {
+        let too_long = "9".repeat(MAX_CODEX_CLIENT_VERSION_LEN + 1);
+        let longest = "9".repeat(MAX_CODEX_CLIENT_VERSION_LEN);
+        for bad in [
+            "0.176.0\r\nx-evil: 1",
+            "0.176.0&limit=1",
+            "0.176 .0",
+            "0.176/0",
+            "v\u{e9}",
+            too_long.as_str(),
+        ] {
+            let mut cfg = sample();
+            cfg.pollers.codex_client_version = Some(bad.into());
+            assert!(cfg.validate().is_err(), "{bad:?} accepted");
+        }
+        for ok in [
+            "0.176.0",
+            " 0.177.0-alpha.1+build_7 ",
+            "   ",
+            "",
+            longest.as_str(),
+        ] {
+            let mut cfg = sample();
+            cfg.pollers.codex_client_version = Some(ok.into());
+            assert!(cfg.validate().is_ok(), "{ok:?} rejected");
+        }
+        let cfg = RouterConfig::parse("[pollers]\ncodex_client_version = \"0.180.0\"\n").unwrap();
+        assert_eq!(cfg.pollers.codex_client_version.as_deref(), Some("0.180.0"));
+        assert!(RouterConfig::parse("[pollers]\ncodex_client_version = \"0.1?x\"\n").is_err());
+        assert_eq!(PollerConfig::default().codex_client_version, None);
     }
 
     #[test]
@@ -1467,6 +1781,230 @@ mod tests {
         assert!(!partial.strip_thinking_fields);
     }
 
+    #[test]
+    fn catalog_and_discovery_default_off_the_wire_and_round_trip() {
+        // Defaults: catalog on, discovery off, neither written back out.
+        let cfg = sample();
+        assert_eq!(cfg.catalog, CatalogConfig::default());
+        assert!(cfg.catalog.enabled && cfg.catalog.wildcard_enabled);
+        assert_eq!(
+            (
+                cfg.catalog.poll_interval_secs,
+                cfg.catalog.stale_ttl_secs,
+                cfg.catalog.negative_cache_ttl_secs
+            ),
+            (900, 86_400, 300)
+        );
+        assert!(!cfg.api_providers[0].discovery.enabled);
+        let out = cfg.to_toml().unwrap();
+        assert!(
+            !out.contains("catalog") && !out.contains("discovery"),
+            "{out}"
+        );
+        let j = serde_json::to_value(&cfg).unwrap();
+        assert!(j.get("catalog").is_none());
+        assert!(j["api_providers"][0].get("discovery").is_none());
+
+        let text = r#"
+            [[accounts]]
+            id = "cx-1"
+            provider = "codex"
+
+            [[api_providers]]
+            id = "paid"
+            dialect = "openai_chat"
+            base_url = "https://example.invalid/v1"
+            [api_providers.discovery]
+            enabled = true
+            include = ["llama-*", "mistral-*"]
+            exclude = ["*-preview"]
+            models_path = "/models"
+
+            [catalog]
+            stale_ttl_secs = 3600
+            negative_cache_ttl_secs = 0
+            wildcard_enabled = false
+            [[catalog.wildcards]]
+            pattern = "gpt-*-mini"
+            [[catalog.wildcards.tiers]]
+            target = { kind = "subscription_pool", provider = "codex", accounts = ["cx-1"] }
+            [[catalog.wildcards.tiers]]
+            target = { kind = "api_provider_pool", providers = ["paid"] }
+        "#;
+        let cfg = RouterConfig::parse(text).unwrap();
+        let d = &cfg.api_providers[0].discovery;
+        assert!(d.enabled && d.accepts("llama-9") && !d.accepts("llama-9-preview"));
+        assert!(!d.accepts("gpt-7"));
+        assert_eq!(d.models_path.as_deref(), Some("/models"));
+        assert_eq!(cfg.catalog.stale_ttl_secs, 3600);
+        assert_eq!(cfg.catalog.poll_interval_secs, 900);
+        assert!(!cfg.catalog.wildcard_enabled);
+        assert_eq!(cfg.catalog.wildcards[0].tiers.len(), 2);
+        let again = RouterConfig::parse(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(again, cfg);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(RouterConfig::parse(&json).unwrap(), cfg);
+    }
+
+    #[test]
+    fn catalog_validation_rejects_bad_settings() {
+        let base = r#"
+            [[accounts]]
+            id = "cx-1"
+            provider = "codex"
+            [[api_providers]]
+            id = "paid"
+            dialect = "openai_chat"
+            base_url = "https://example.invalid/v1"
+        "#;
+        let wildcard = |pattern: &str, target: &str| {
+            format!(
+                "{base}\n[[catalog.wildcards]]\npattern = {pattern:?}\n[[catalog.wildcards.tiers]]\ntarget = {target}\n"
+            )
+        };
+        let sub = r#"{ kind = "subscription_pool", provider = "codex" }"#;
+        for bad in [
+            format!("{base}\n[catalog]\npoll_interval_secs = 0\n"),
+            format!("{base}\n[catalog]\nstale_ttl_secs = 0\n"),
+            wildcard("", sub),
+            wildcard("gpt-exact", sub),
+            wildcard("gpt- *", sub),
+            wildcard(&format!("{}*", "a".repeat(200)), sub),
+            wildcard(
+                "gpt-*",
+                r#"{ kind = "subscription_pool", provider = "codex", accounts = ["nope"] }"#,
+            ),
+            wildcard(
+                "gpt-*",
+                r#"{ kind = "subscription_pool", provider = "claude_code", accounts = ["cx-1"] }"#,
+            ),
+            wildcard(
+                "gpt-*",
+                r#"{ kind = "api_provider_pool", providers = ["nope"] }"#,
+            ),
+            wildcard("gpt-*", r#"{ kind = "api_provider_pool", providers = [] }"#),
+            format!("{base}\n[[catalog.wildcards]]\npattern = \"gpt-*\"\ntiers = []\n"),
+            format!("{base}\n[api_providers.discovery]\ninclude = [\"\"]\n"),
+            format!("{base}\n[api_providers.discovery]\nexclude = [\" x-*\"]\n"),
+            format!("{base}\n[api_providers.discovery]\ninclude = [\"x-* \"]\n"),
+        ] {
+            assert!(RouterConfig::parse(&bad).is_err(), "accepted:\n{bad}");
+        }
+        assert!(RouterConfig::parse(&wildcard("gpt-*", sub)).is_ok());
+        assert!(
+            RouterConfig::parse(&format!(
+                "{base}\n[catalog]\nnegative_cache_ttl_secs = 0\nenabled = false\n"
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn discovery_models_path_must_stay_on_the_provider_host() {
+        let with_path = |path: &str| {
+            format!(
+                r#"
+                [[api_providers]]
+                id = "paid"
+                dialect = "openai_chat"
+                base_url = "https://example.invalid/v1"
+                [api_providers.discovery]
+                enabled = true
+                models_path = {path:?}
+                "#
+            )
+        };
+        for ok in [
+            "models",
+            "/models",
+            "/v1/models",
+            "v1beta/models",
+            "api/v2/models.json",
+        ] {
+            assert!(
+                RouterConfig::parse(&with_path(ok)).is_ok(),
+                "rejected {ok:?}"
+            );
+        }
+        for bad in [
+            "",
+            " /models",
+            "/models ",
+            "/mod els",
+            "/models\t",
+            "https://evil.invalid/models",
+            "//evil.invalid/models",
+            "/../models",
+            "/v1/../../models",
+            "..",
+            "/models?key=x",
+            "/models#x",
+            "\\\\evil\\models",
+            "@evil.example/models",
+            "/v1@evil.example/models",
+            "/%2e%2e/models",
+            "%2F%2Fevil.example/models",
+        ] {
+            let err = RouterConfig::parse(&with_path(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("discovery.models_path"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn route_efforts_are_validated_and_round_trip() {
+        let with = |efforts: &str, default: &str| {
+            format!(
+                r#"
+                [[accounts]]
+                id = "cx"
+                provider = "codex"
+                [[models]]
+                model = "gpt-9"
+                {efforts}
+                {default}
+                [[models.tiers]]
+                target = {{ kind = "subscription_pool", provider = "codex" }}
+                "#
+            )
+        };
+        let ok = RouterConfig::parse(&with(
+            r#"efforts = ["low", "medium", "high"]"#,
+            r#"default_effort = "medium""#,
+        ))
+        .unwrap();
+        assert_eq!(ok.models[0].efforts, vec!["low", "medium", "high"]);
+        assert_eq!(ok.models[0].default_effort.as_deref(), Some("medium"));
+        let back = RouterConfig::parse(&ok.to_toml().unwrap()).unwrap();
+        assert_eq!(back.models[0], ok.models[0]);
+        // Omitted when unset.
+        let plain = RouterConfig::parse(&with("", "")).unwrap();
+        let text = plain.to_toml().unwrap();
+        assert!(
+            !text.contains("efforts") && !text.contains("default_effort"),
+            "{text}"
+        );
+        // A lone default is allowed (provider efforts fill the list).
+        RouterConfig::parse(&with("", r#"default_effort = "high""#)).unwrap();
+        for (efforts, default, want) in [
+            (r#"efforts = ["High"]"#, "", "effort `High`"),
+            (r#"efforts = [""]"#, "", "effort ``"),
+            (r#"efforts = ["low", "low"]"#, "", "twice"),
+            (
+                r#"efforts = ["low"]"#,
+                r#"default_effort = "high""#,
+                "not one of its efforts",
+            ),
+            ("", r#"default_effort = "Max!""#, "default_effort"),
+        ] {
+            let err = RouterConfig::parse(&with(efforts, default))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{efforts} {default}: {err}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn persisted_config_is_0600() {
@@ -1477,5 +2015,55 @@ mod tests {
         store.update(|_| Ok(())).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn api_auth_headers_let_custom_headers_replace_dialect_ones_without_duplicates() {
+        let provider = |dialect: &str, headers: &str| -> ApiProviderConfig {
+            toml::from_str(&format!(
+                "id = \"p\"\ndialect = \"{dialect}\"\nbase_url = \"https://h.example.invalid\"\n[headers]\n{headers}"
+            ))
+            .unwrap()
+        };
+        let names = |h: &[(String, String)]| -> Vec<String> {
+            h.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
+        };
+
+        let openai = provider("openai_chat", "");
+        let h = api_auth_headers(&openai, Some("k1"), None);
+        assert_eq!(h, vec![("authorization".into(), "Bearer k1".into())]);
+
+        // A custom `Authorization` wins over the key, case-insensitively.
+        let custom = provider(
+            "openai_chat",
+            "Authorization = \"Token t\"\nX-Extra = \"1\"",
+        );
+        let h = api_auth_headers(&custom, Some("k1"), None);
+        assert_eq!(names(&h), vec!["authorization", "x-extra"]);
+        assert!(h.contains(&("Authorization".into(), "Token t".into())));
+        // Keyless providers that authenticate with a custom header.
+        let h = api_auth_headers(&custom, None, None);
+        assert_eq!(names(&h), vec!["authorization", "x-extra"]);
+
+        let anthropic = provider("anthropic_messages", "Anthropic-Version = \"2099-01-01\"");
+        let h = api_auth_headers(&anthropic, Some("k2"), Some("b1"));
+        assert_eq!(
+            names(&h),
+            vec!["x-api-key", "anthropic-beta", "anthropic-version"]
+        );
+        assert!(h.contains(&("Anthropic-Version".into(), "2099-01-01".into())));
+        let plain = provider("anthropic_messages", "");
+        let h = api_auth_headers(&plain, Some("k2"), None);
+        assert_eq!(
+            h,
+            vec![
+                ("x-api-key".into(), "k2".into()),
+                ("anthropic-version".into(), ANTHROPIC_API_VERSION.into())
+            ]
+        );
+
+        let gemini = provider("gemini_native", "");
+        let h = api_auth_headers(&gemini, Some("k3"), None);
+        assert_eq!(h, vec![("x-goog-api-key".into(), "k3".into())]);
     }
 }

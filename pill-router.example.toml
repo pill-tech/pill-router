@@ -93,6 +93,26 @@ auto_consume_enabled = true
 # per_provider = { codex = "suggest_only" }
 # per_grant = { "some-grant-id" = "hold" }
 
+# Quota and model-list pollers. Codex lists only the models a Codex CLI of
+# this version may use: raise it when new Codex models do not show up.
+# [pollers]
+# codex_client_version = "0.176.0"
+
+# Dynamic model catalog (on by default). Explicit [[models]] always win;
+# models providers list come next (kept in the database, never written to
+# this file); unconfigured gpt-*, o1*/o3*/o4*, codex-*, claude-*, gemini-*
+# and muse-* models then route by name to that provider's enabled accounts.
+# [catalog]
+# enabled = true
+# poll_interval_secs = 900       # how often providers are asked for their model lists
+# stale_ttl_secs = 86400          # a model not listed again for this long stops routing
+# negative_cache_ttl_secs = 300   # how long an unknown wildcard model fails fast
+# wildcard_enabled = true         # the built-in provider rules
+# [[catalog.wildcards]]           # custom rules, matched before the built-in ones
+# pattern = "gpt-*-mini"
+# [[catalog.wildcards.tiers]]
+# target = { kind = "subscription_pool", provider = "codex" }
+
 [[accounts]]
 id = "claude-main"
 provider = "claude_code"
@@ -111,6 +131,11 @@ dialect = "anthropic_messages"
 base_url = "https://api.anthropic.com"
 # api_keys = ["..."]   # imported into the encrypted vault at startup; never written back
 monthly_cap_usd = 100.0
+# Opt in to routing the models this provider lists (off by default).
+# [api_providers.discovery]
+# enabled = true
+# include = ["claude-*"]
+# exclude = ["*-preview"]
 [api_providers.pricing]
 input_per_mtok = 5.0
 output_per_mtok = 25.0
@@ -120,6 +145,9 @@ cache_write_per_mtok = 6.25
 [[models]]
 model = "claude-opus-5-5"
 aliases = ["opus"]
+# Reasoning efforts shown in /v1/capabilities (default: what providers report).
+# efforts = ["low", "medium", "high", "max"]
+# default_effort = "high"
 
 [[models.tiers]]
 strategy = "soonest_7d_reset"

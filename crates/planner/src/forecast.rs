@@ -578,6 +578,21 @@ pub fn build_detailed_forecast(
     let lane_group =
         |ai: usize, li: usize| -> Option<String> { world.accounts[ai].lanes[li].scope.clone() };
 
+    // Weekly windows each account rolled in each hour, with what they held
+    // just before: a 5h refill in the same hour is scored against the week
+    // as it was, so a week-bound 5h adds 0 and the pair never tops 100%.
+    let mut week_refills: BTreeMap<(usize, usize), Vec<(usize, f64)>> = BTreeMap::new();
+    for r in best
+        .natural_resets
+        .iter()
+        .filter(|r| r.sel == WindowSel::Week)
+    {
+        week_refills
+            .entry((r.hour, r.account))
+            .or_default()
+            .push((r.lane, r.used_usd));
+    }
+
     // Natural resets.
     let mut waste_risks = Vec::new();
     for r in &best.natural_resets {
@@ -610,13 +625,27 @@ pub fn build_detailed_forecast(
             let (_, s, w) = lane_read(a, r.lane);
             s.unwrap_or(100.0).min(w.unwrap_or(100.0))
         };
-        let mut pre = post.clone();
+        // A weekly refill is scored against the hour as it ended; a 5h
+        // refill against it with any same-hour weekly roll put back (the
+        // weekly event already carries that gain).
+        let mut base = post.clone();
+        if !weekly {
+            for &(lane, used) in week_refills
+                .get(&(r.hour, r.account))
+                .map_or(&[][..], Vec::as_slice)
+            {
+                if let Some(w) = base.lanes.get_mut(lane).and_then(|l| l.week.as_mut()) {
+                    w.used_usd = used;
+                }
+            }
+        }
+        let mut pre = base.clone();
         let l = &mut pre.lanes[r.lane];
         let refilled = if weekly { &mut l.week } else { &mut l.five };
         if let Some(w) = refilled {
             w.used_usd = r.used_usd;
         }
-        let adds_pct = (usable(post) - usable(&pre)).max(0.0) / n;
+        let adds_pct = (usable(&base) - usable(&pre)).max(0.0) / n;
         let m = &meta[r.account];
         if weekly && unused_pct / n > WASTE_RISK_PCT {
             waste_risks.push(WasteRisk {

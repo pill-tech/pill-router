@@ -65,6 +65,7 @@ async fn lifecycle_initialize_list_ping() {
         "reset_spend",
         "reset_policy_set",
         "models_list",
+        "models_catalog_refresh",
         "model_route_get",
         "model_route_set",
         "model_route_delete",
@@ -79,7 +80,7 @@ async fn lifecycle_initialize_list_ping() {
     ] {
         assert!(names.iter().any(|n| n == want), "missing tool {want}");
     }
-    assert_eq!(names.len(), 24);
+    assert_eq!(names.len(), 25);
     for t in list.body["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
@@ -290,6 +291,57 @@ async fn every_control_tool_works_and_never_leaks_secrets() {
     assert_eq!(v["tiers"].as_array().unwrap().len(), 2);
     assert!(h.services.config.current().route("f").is_some());
 
+    // Effort overrides survive a save that leaves their keys out (the
+    // portal's route editor sends only tiers, aliases and image flag);
+    // explicit `null` / `[]` clears them.
+    let tiers = json!([
+        {"strategy": "soonest_7d_reset", "target": {"kind": "subscription_pool", "provider": "claude_code"}}
+    ]);
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers,
+               "efforts": ["low", "high"], "default_effort": "high"}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert_eq!(v["efforts"], json!(["low", "high"]));
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers, "image_generation": false}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert_eq!(v["efforts"], json!(["low", "high"]), "{v}");
+    assert_eq!(v["default_effort"], "high", "{v}");
+    let kept = h.services.config.current().route("fast").unwrap().clone();
+    assert_eq!(kept.efforts, vec!["low", "high"]);
+    assert_eq!(kept.default_effort.as_deref(), Some("high"));
+    // A new effort list without the old default drops the default.
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers, "efforts": ["low"]}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert_eq!(v["efforts"], json!(["low"]));
+    assert!(v.get("default_effort").is_none(), "{v}");
+    // Explicit null / [] clear.
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers,
+               "efforts": [], "default_effort": null}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert!(v.get("efforts").is_none(), "{v}");
+    assert!(v.get("default_effort").is_none(), "{v}");
+    let cleared = h.services.config.current().route("fast").unwrap().clone();
+    assert!(cleared.efforts.is_empty() && cleared.default_effort.is_none());
+
     let (t, (err, v)) = call(
         "api_provider_upsert",
         json!({"id": "second", "dialect": "anthropic_messages", "base_url": "https://example.invalid",
@@ -405,7 +457,7 @@ async fn read_only_vs_admin_scopes() {
 
     // admin: full catalog and admin tools work
     let list = mcp(&h.app, "tools/list", json!({}), Some(admin.expose())).await;
-    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 25);
     let toggled = mcp(
         &h.app,
         "tools/call",

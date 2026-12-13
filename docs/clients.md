@@ -32,8 +32,20 @@ clients (like Claude Code) take the bare origin `http://127.0.0.1:8317` and appe
 some integrations (such as `@ai-sdk/anthropic` and t3code's Anthropic text generator) take `/v1`
 instead.
 
-pill-router resolves a request's model by exact route name or alias and answers `404` for any
-other ID, so configure a route or alias for every model ID your client sends.
+pill-router resolves a request's model in this order:
+
+1. a configured route, by exact name or alias;
+2. a model one of your providers has listed (discovered models);
+3. a wildcard rule. Built in, IDs starting with `gpt-`, `o1`, `o3`, `o4` or `codex-` go to Codex
+   accounts, `claude-` to Claude Code, `gemini-` to Antigravity (image models excluded) and `muse-`
+   to Muse, each only when you have an enabled account of that provider. Prefixes match exactly,
+   case included. Add your own rules under `[[catalog.wildcards]]`, or turn the built-in ones off
+   with `catalog.wildcard_enabled = false`.
+
+Any other ID gets `404`. A model ID routed by a wildcard that every account rejects also gets
+`404`, and further requests for it get `404` straight away for `catalog.negative_cache_ttl_secs`
+(5 minutes by default). Wildcard IDs may only use letters, digits and `. _ : @ + -`. `/v1/models`
+lists configured and discovered models, never wildcards.
 
 **Tools over HTTP.** Subscription accounts serve through their official ACP harness by default,
 and the harness runs its own tools. A `/v1/*` request that carries client-side `tools` (coding
@@ -97,7 +109,9 @@ export ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-sonnet-4-6     # for background and 
 ```
 
 Claude Code sends its own model IDs, Haiku for background work included. Set both variables to
-routed models, or add routes or aliases matching the IDs it sends; any other ID gets `404`.
+routed models, or add routes or aliases matching the IDs it sends. With a Claude Code account
+enabled, other `claude-` IDs go to it through the built-in wildcard rule; any ID nothing routes
+gets `404`.
 
 To keep it for every session, put the same variables in `~/.claude/settings.json`. Its `env`
 block wins over shell `export`s, so change values there once it is set:
@@ -522,6 +536,8 @@ while every account is cooling down.
 `grant_brokers.antigravity.available` only says that signed-in Antigravity accounts are set up, so it
 stays true through a cooldown. `wires` lists the HTTP APIs that accept client-side tools for that
 model, plus `antigravity_grant` when you can lease an Antigravity token for it.
+When the router knows them, `efforts` lists the reasoning efforts a model accepts (lowest first)
+and `default_effort` the provider's default; both are left out otherwise.
 
 ```bash
 curl http://127.0.0.1:8317/v1/capabilities -H 'Authorization: Bearer <api-key>'

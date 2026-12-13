@@ -52,6 +52,7 @@ use pill_router_acp::pollers::{
     GRANT_PROJECT_DEADLINE, ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
 };
 use pill_router_acp::{AcpError, AcpResult, HarnessManager, account_home};
+use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::quota::{AccountQuota, Eligibility};
 use pill_router_core::routing::{
@@ -372,6 +373,28 @@ fn admit_caller(
     caller: &CallerIdentity,
     model: Option<&str>,
 ) -> Result<(), Response> {
+    admit_allowlist(caller, model)?;
+    let Some(m) = model.filter(|_| !caller.allowed_models.is_empty()) else {
+        return Ok(());
+    };
+    if antigravity_route(cfg, Some(m)).is_none() {
+        if cfg.route(m).is_some_and(|r| r.image_generation) {
+            return Err(model_not_allowed(&format!(
+                "model `{m}` is an image model; Antigravity grants are for chat models"
+            )));
+        }
+        return Err(model_not_allowed(&format!(
+            "model `{m}` is not served by Antigravity accounts"
+        )));
+    }
+    Ok(())
+}
+
+/// The allowlist half of [`admit_caller`], on the requested name alone and
+/// before any route resolution: a model-restricted key must name a model it
+/// allows. Runs first on both routes, so a refused key never resolves a
+/// route or copies the config.
+fn admit_allowlist(caller: &CallerIdentity, model: Option<&str>) -> Result<(), Response> {
     if caller.allowed_models.is_empty() {
         return Ok(());
     }
@@ -385,17 +408,43 @@ fn admit_caller(
             "model `{m}` is not allowed for this API key"
         )));
     }
-    if antigravity_route(cfg, Some(m)).is_none() {
-        if cfg.route(m).is_some_and(|r| r.image_generation) {
-            return Err(model_not_allowed(&format!(
-                "model `{m}` is an image model; Antigravity grants are for chat models"
-            )));
-        }
-        return Err(model_not_allowed(&format!(
-            "model `{m}` is not served by Antigravity accounts"
-        )));
-    }
     Ok(())
+}
+
+/// `cfg` with the catalog's routes folded into `models`, so grant
+/// admission, account scoping and verdicts see discovered models, and a
+/// wildcard route for `model` when nothing else (its own route or an effort
+/// sibling) serves it on Antigravity. Only for this request: the live config
+/// is never changed. Unchanged (no copy) when the catalog adds nothing.
+fn catalog_view(
+    pool: &ModelPoolRouter,
+    cfg: Arc<RouterConfig>,
+    model: Option<&str>,
+) -> Arc<RouterConfig> {
+    let extra: Vec<pill_router_core::routing::ModelRoute> = pool
+        .effective_models(&cfg)
+        .into_iter()
+        .filter(|r| r.source != RouteSource::Explicit)
+        .map(|r| r.route)
+        .collect();
+    let mut view = if extra.is_empty() {
+        cfg
+    } else {
+        let mut v = (*cfg).clone();
+        v.models.extend(extra);
+        Arc::new(v)
+    };
+    if let Some(m) = model {
+        if antigravity_route(&view, Some(m)).is_none() {
+            if let Some(w) = pool
+                .resolve_route(&view, m)
+                .filter(|r| r.source.is_wildcard())
+            {
+                Arc::make_mut(&mut view).models.push(w.route);
+            }
+        }
+    }
+    view
 }
 
 /// Effort suffixes a client may append to a model name (`<base>-<effort>`).
@@ -1047,7 +1096,10 @@ async fn grant(
             Err(r) => return r,
         }
     }
-    let cfg = s.config.current();
+    if let Err(r) = admit_allowlist(&caller, model.as_deref()) {
+        return r;
+    }
+    let cfg = catalog_view(&s.pool, s.config.current(), model.as_deref());
     if let Err(r) = admit_caller(&cfg, &caller, model.as_deref()) {
         return r;
     }
@@ -1381,7 +1433,10 @@ async fn feedback(
             "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `ok`",
         );
     }
-    let cfg = s.config.current();
+    if let Err(r) = admit_allowlist(&caller, model.as_deref()) {
+        return r;
+    }
+    let cfg = catalog_view(&s.pool, s.config.current(), model.as_deref());
     if let Err(r) = admit_caller(&cfg, &caller, model.as_deref()) {
         return r;
     }
@@ -1565,6 +1620,23 @@ mod tests {
         let mut q = AccountQuota::new("ag", AG, Utc::now());
         q.buckets = buckets;
         q
+    }
+
+    #[test]
+    fn allowlist_admission_needs_no_route() {
+        let open = CallerIdentity::default();
+        let narrow = CallerIdentity {
+            api_key_id: Some("k".into()),
+            allowed_models: vec!["gemini-allowed".into()],
+            private: false,
+        };
+        assert!(admit_allowlist(&open, None).is_ok());
+        assert!(admit_allowlist(&open, Some("gemini-anything")).is_ok());
+        assert!(admit_allowlist(&narrow, Some("gemini-allowed")).is_ok());
+        for refused in [None, Some("gemini-other"), Some("Gemini-Allowed")] {
+            let r = admit_allowlist(&narrow, refused).unwrap_err();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{refused:?}");
+        }
     }
 
     #[test]

@@ -162,7 +162,7 @@ const GRANTS: GrantSeed[] = [
   {
     accountId: "cc-max-5",
     provider: "claude_code",
-    grant: { id: "g-cc5-fable", label: "Fable reset", scope: { type: "scoped", value: "fable" }, clears: ["scoped_weekly"], restarts_week: false, requires_limit: false, expires_at: at(57.5), usable_now: true, resets_left: 1, expiring_soon: false, effective_mode: "hold" },
+    grant: { id: "g-cc5-fable", label: "Fable reset", scope: { type: "scoped", value: "fable" }, clears: ["scoped_weekly"], restarts_week: false, gives_back_weekly: true, requires_limit: false, expires_at: at(57.5), usable_now: true, resets_left: 1, expiring_soon: false, effective_mode: "hold" },
     rec: {
       action: { type: "harvest" },
       scheduled_at: at(54),

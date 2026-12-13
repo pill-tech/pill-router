@@ -2023,3 +2023,223 @@ fn build_world_keeps_a_live_reading_that_revisits_a_pre_drop_value() {
     let c = weekly(&plan(&i), "claude_code:pro");
     assert_eq!(c.source, CalibrationSource::Measured);
 }
+
+/// A Claude Max 20x account ($2400 / 7d nominal) at `seven_day = 100%`
+/// with its Fable lane (half the weekly allowance) at `fable_pct`, both
+/// resetting in `reset_h` hours, and its Fable launch reset: scoped, keeps
+/// the week's clock and hands the Fable share back to the weekly limit.
+fn exhausted_fable(
+    id: &str,
+    fable_pct: f64,
+    reset_h: i64,
+) -> (AccountConfig, AccountQuota, BankedGrant) {
+    let p = SubscriptionProvider::ClaudeCode;
+    let mut acct = account(id, p);
+    acct.plan_tier = "max_20x".into();
+    let mut q = quota(id, p, (0.0, 3), (100.0, reset_h));
+    let mut fable = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+        fable_pct,
+        Some(now() + Duration::hours(reset_h)),
+    );
+    fable.allowance_of_weekly = Some(0.5);
+    q.upsert_bucket(fable);
+    let mut g = grant(&format!("{id}:launch-fable"), id, p);
+    g.label = "New model launch: one Fable reset".into();
+    g.scope = GrantScope::Scoped("fable".into());
+    g.clears = vec![GrantClears::FiveHour, GrantClears::ScopedWeekly];
+    g.gives_back_weekly = true;
+    g.restarts_week = false;
+    (acct, q, g)
+}
+
+/// General Claude and Fable demand on `target`, in USD per hour.
+fn claude_and_fable_usage(target: &str, general: f64, fable: f64) -> Vec<UsageRollup> {
+    let mut u = flat_usage(target, "claude-opus-5-5", general);
+    u.extend(flat_usage(target, "claude-fable-5-2", fable));
+    u
+}
+
+/// Exhausted Fable accounts `(id, fable %, reset in hours)`, each with
+/// `general` + `fable` USD/h of its own recorded use: recorded use explains
+/// each drained week, so no unmetered burn is added on top and forecast
+/// demand is exactly the sum.
+fn fable_fleet(accounts: &[(&str, f64, i64)], general: f64, fable: f64) -> PlannerInput {
+    let mut i = input(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (id, pct, reset_h) in accounts {
+        let (a, q, g) = exhausted_fable(id, *pct, *reset_h);
+        i.accounts.push(a);
+        i.quotas.push(q);
+        i.grants.push(g);
+        i.usage.extend(claude_and_fable_usage(
+            &format!("acct:{id}"),
+            general,
+            fable,
+        ));
+    }
+    i
+}
+
+fn scheduled(p: &ResetPlan) -> Vec<&str> {
+    let mut ids: Vec<&str> = p
+        .recommendations
+        .iter()
+        .filter(|r| r.scheduled_at.is_some())
+        .map(|r| r.account_id.as_str())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn drained_week_with_a_full_fable_lane_spends_the_fable_reset_now() {
+    for api in [true, false] {
+        let mut i = fable_fleet(&[("a", 98.0, 120)], 6.0, 4.0);
+        i.api_fallback_available = api;
+        let plan = plan(&i);
+        let r = rec(&plan, "a:launch-fable");
+        assert_eq!(
+            r.action,
+            RecommendationAction::SpendNow,
+            "api {api}: {}",
+            r.reason
+        );
+        assert!(
+            r.reason.contains("runs out of weekly capacity"),
+            "{}",
+            r.reason
+        );
+        assert!(
+            r.reason
+                .contains("clears Fable usage and restores ~49% of the weekly limit"),
+            "{}",
+            r.reason
+        );
+        assert!(r.net_value_usd > 0.0, "api {api}: {r:?}");
+        let rw = &plan.runway[0];
+        assert!(rw.days_runway < 0.1, "{rw:?}");
+        assert!(rw.days_runway_with_resets > rw.days_runway, "{rw:?}");
+        if !api {
+            assert_eq!(
+                r.api_usd_saved, 0.0,
+                "no paid fallback, no API savings: {r:?}"
+            );
+            assert!(r.hours_gained > 0.0, "{r:?}");
+        }
+        // The planned redemption restores 49% of the week, counted once.
+        let (world, _) = build_world(&i);
+        let s = world.simulate(&vec![Some(0)], false);
+        let e = &s.events[0];
+        assert!(
+            (e.weekly_giveback_usd - 0.49 * 2400.0).abs() < 1e-6,
+            "{e:?}"
+        );
+        assert!((e.recovered_usd - 0.49 * 2400.0).abs() < 1e-6, "{e:?}");
+        assert!(e.usable_usd <= e.recovered_usd + 1e-9, "{e:?}");
+    }
+}
+
+#[test]
+fn the_fullest_fable_lane_is_spent_first() {
+    // $10.05/h needs ~$603 before the natural reset in 60h: the 98% ($1176)
+    // or the 60% ($720) reset covers it alone, the 41% ($492) does not.
+    let one = fable_fleet(
+        &[("c41", 41.0, 60), ("a98", 98.0, 60), ("b60", 60.0, 60)],
+        2.5,
+        0.85,
+    );
+    let plan = plan(&one);
+    assert_eq!(scheduled(&plan), vec!["a98"], "{:?}", plan.recommendations);
+    assert_eq!(
+        rec(&plan, "a98:launch-fable").action,
+        RecommendationAction::SpendNow
+    );
+    // $15.6/h needs $1872 before the reset in 120h: 98% ($1176) + 60%
+    // ($720) covers it, 98% + 41% ($1668) does not.
+    let two = fable_fleet(
+        &[("c41", 41.0, 120), ("a98", 98.0, 120), ("b60", 60.0, 120)],
+        4.0,
+        1.2,
+    );
+    let plan = pill_router_planner::plan(&two);
+    assert_eq!(
+        scheduled(&plan),
+        vec!["a98", "b60"],
+        "{:?}",
+        plan.recommendations
+    );
+    assert_eq!(
+        rec(&plan, "a98:launch-fable").action,
+        RecommendationAction::SpendNow
+    );
+}
+
+#[test]
+fn a_grant_an_hour_before_its_natural_reset_is_not_wasted() {
+    // A (95% Fable) refills on its own in 1h; B (65% Fable) only in 5 days.
+    // $40/h of general demand drains A's fresh week by hour 61, before B's
+    // natural reset at hour 120: B's reset is the one worth spending.
+    let i = fable_fleet(&[("a", 95.0, 1), ("b", 65.0, 120)], 20.0, 0.0);
+    let plan = plan(&i);
+    assert_eq!(
+        rec(&plan, "a:launch-fable").action,
+        RecommendationAction::Wait,
+        "{:?}",
+        plan.recommendations
+    );
+    assert!(
+        rec(&plan, "b:launch-fable").scheduled_at.is_some(),
+        "{:?}",
+        plan.recommendations
+    );
+}
+
+#[test]
+fn a_nearly_empty_fable_lane_is_not_spent() {
+    let i = fable_fleet(&[("a", 1.0, 120)], 6.0, 4.0);
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
+    assert!(r.scheduled_at.is_none(), "{r:?}");
+    // The pool is out now: the reason says so plainly.
+    assert!(r.reason.starts_with("Capacity is out now"), "{}", r.reason);
+}
+
+#[test]
+fn a_full_fable_lane_waits_while_healthy_accounts_cover_demand() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let mut i = fable_fleet(&[("a", 98.0, 120)], 4.0, 2.0);
+    for id in ["b", "c"] {
+        let mut acct = account(id, p);
+        acct.plan_tier = "max_20x".into();
+        i.accounts.push(acct);
+        i.quotas.push(quota(id, p, (0.0, 3), (0.0, 120)));
+    }
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
+    assert!(r.scheduled_at.is_none(), "{r:?}");
+}
+
+#[test]
+fn fable_resets_chain_when_the_pool_runs_dry_again() {
+    // $16/h needs $1920 before the natural reset: 98% ($1176) lasts ~73h,
+    // then the 75% reset ($900) carries on when the pool runs dry again.
+    let i = fable_fleet(&[("a98", 98.0, 120), ("b75", 75.0, 120)], 6.0, 2.0);
+    let plan = plan(&i);
+    let first = rec(&plan, "a98:launch-fable");
+    assert_eq!(
+        first.action,
+        RecommendationAction::SpendNow,
+        "{}",
+        first.reason
+    );
+    let second = rec(&plan, "b75:launch-fable");
+    match second.action {
+        RecommendationAction::ScheduleAt(t) => {
+            assert!(t >= now() + Duration::hours(60), "{t}");
+            assert!(t <= now() + Duration::hours(100), "{t}");
+        }
+        ref other => panic!("{other:?}: {}", second.reason),
+    }
+}

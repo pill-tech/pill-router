@@ -590,15 +590,29 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
     };
     if fams.iter().all(|f| !week_room(f)) {
         e.state = AccountState::WeekSpent;
-        e.unlock_at = e.week_resets;
-        // Only the families whose week refills first come back then.
-        if let Some(first) = e.week_resets {
-            let back = fams
-                .iter()
-                .filter(|f| f.week_resets_at == Some(first))
-                .count();
-            e.unlock_adds = 100.0 * back as f64 / n;
-        }
+        // The first weekly refill of a family the provider still serves:
+        // a flagged family stays blocked after its week rolls over.
+        let first = fams
+            .iter()
+            .filter(|f| !flagged(f))
+            .filter_map(|f| f.week_resets_at)
+            .min();
+        e.unlock_at = first;
+        // Only the unflagged families whose week refills by then come back,
+        // each with what its 5h window holds at that moment.
+        e.unlock_adds = first.map_or(0.0, |t| {
+            fams.iter()
+                .filter(|f| !flagged(f) && f.week_resets_at.is_some_and(|r| r <= t))
+                .map(|f| {
+                    if f.short_resets_at.is_some_and(|r| r <= t) {
+                        100.0
+                    } else {
+                        f.short_left_pct.unwrap_or(100.0).clamp(0.0, 100.0)
+                    }
+                })
+                .sum::<f64>()
+                / n
+        });
     } else if fams.iter().all(|f| flagged(f) || !week_room(f))
         && fams.iter().any(|f| flagged(f) && week_room(f))
     {
@@ -1456,6 +1470,78 @@ mod tests {
         assert_eq!(a.state, AccountState::Waiting5h);
         assert_eq!(a.unlock_at, Some(t0() + Duration::hours(3)));
         assert_eq!(a.unlock_adds_pct, 20.0);
+    }
+
+    fn week_spent_family(name: &str, reset_in_h: i64, flag: Option<&str>) -> QuotaBucket {
+        let mut b = bucket(
+            BucketKind::FamilySevenDay,
+            Some(name),
+            100.0,
+            Some(reset_in_h),
+        );
+        if let Some(reason) = flag {
+            b.eligible = false;
+            b.ineligible_reason = Some(reason.into());
+        }
+        b
+    }
+
+    #[test]
+    fn antigravity_week_spent_unlock_skips_flagged_families() {
+        let ag = SubscriptionProvider::Antigravity;
+        // The flagged family's week refills first but it stays blocked.
+        let b = vec![
+            week_spent_family("claude_gpt", 50, Some("VALIDATION_REQUIRED")),
+            week_spent_family("gemini", 120, None),
+        ];
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        let snap = run(&i);
+        let a = snap.account("ag").unwrap();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(120)));
+        assert_eq!(a.unlock_adds_pct, 50.0);
+        let next = snap.provider(ag).unwrap().next_unlock.clone().unwrap();
+        assert_eq!(next.at, t0() + Duration::hours(120));
+        assert_eq!(next.adds_account_pct, 50.0);
+
+        // Every family flagged: nothing comes back on its own.
+        let b = vec![
+            week_spent_family("claude_gpt", 50, Some("VALIDATION_REQUIRED")),
+            week_spent_family("gemini", 120, Some("PLAN_BLOCKED")),
+        ];
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        let snap = run(&i);
+        let a = snap.account("ag").unwrap();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.unlock_at, None);
+        assert_eq!(a.unlock_adds_pct, 0.0);
+        assert!(snap.provider(ag).unwrap().next_unlock.is_none());
+    }
+
+    #[test]
+    fn antigravity_week_spent_unlock_bounded_by_5h_window() {
+        let ag = SubscriptionProvider::Antigravity;
+        // gemini's week refills at +50h but its 5h window stays 70% spent
+        // until +60h: it comes back with 30%, over two families.
+        let b = vec![
+            week_spent_family("claude_gpt", 120, None),
+            week_spent_family("gemini", 50, None),
+            bucket(BucketKind::FamilyFiveHour, Some("gemini"), 70.0, Some(60)),
+        ];
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(50)));
+        assert_eq!(a.unlock_adds_pct, 15.0);
+
+        // A 5h window refilling by the weekly reset does not bound it.
+        let b = vec![
+            week_spent_family("claude_gpt", 120, None),
+            week_spent_family("gemini", 50, None),
+            bucket(BucketKind::FamilyFiveHour, Some("gemini"), 70.0, Some(2)),
+        ];
+        let i = input(vec![acct("ag", ag, "")], vec![quota("ag", ag, b)]);
+        assert_eq!(run(&i).accounts[0].unlock_adds_pct, 50.0);
     }
 
     #[test]

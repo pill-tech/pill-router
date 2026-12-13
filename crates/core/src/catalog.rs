@@ -1,0 +1,2389 @@
+//! The dynamic model catalog: models discovered from providers, wildcard
+//! routes for models nobody configured yet, and the precedence between them.
+//!
+//! Resolution order for a requested model:
+//!
+//! 1. **Explicit** `[[models]]` (canonical name, then alias). Always wins.
+//! 2. **Discovered** models seen within `catalog.stale_ttl_secs`. A model a
+//!    subscription account discovered routes to subscription tiers only; a
+//!    paid API provider is never attached behind it. When a built-in
+//!    wildcard gives the name to a provider that did not list it (another
+//!    harness listing a foreign family's model), that owner stays the first
+//!    tier and the discovering providers follow. Otherwise opt-in API
+//!    providers (`discovery.enabled`, `include` / `exclude` applied live)
+//!    serve it.
+//! 3. **Wildcards**, at request time only (never listed): custom
+//!    `catalog.wildcards` in order, then the built-in provider rules. A model
+//!    an upstream definitively does not know is held in a bounded negative
+//!    cache so repeat requests fail fast without reaching the upstream.
+//!
+//! Discovered models live in storage (`discovered_models`) and in memory
+//! here; they are never written to the config file. Each row records how it
+//! was learned ([`DiscoveredOrigin`]): a poll replaces only the source's
+//! earlier poll rows, a passive capture only adds or refreshes passive
+//! rows, and where both exist for one source and model the poll's metadata
+//! wins.
+
+use chrono::{DateTime, Duration, Utc};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::config::{RouterConfig, WildcardRoute};
+use crate::error::CoreResult;
+use crate::provider::SubscriptionProvider;
+use crate::routing::{ModelRoute, RouteTier, RoutingStrategy, TierTarget};
+use crate::storage::Database;
+
+/// Most models the negative cache holds at once.
+pub const NEGATIVE_CACHE_CAPACITY: usize = 2048;
+
+/// Longest glob pattern accepted in the config.
+pub const MAX_PATTERN_LEN: usize = 128;
+
+/// Longest model name a wildcard route accepts. Longer names (and names
+/// outside [`wildcard_model_name_ok`]'s charset) never match a wildcard.
+pub const MAX_WILDCARD_MODEL_LEN: usize = 128;
+
+/// `*`-only glob match, ASCII case-insensitive. Iterative with a single
+/// backtrack point, so it runs in `O(pattern * text)` at worst and can never
+/// blow up on hostile input (no regex, no recursion).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    glob_match_with(pattern, text, false)
+}
+
+/// [`glob_match`], but bytes must match exactly (ASCII case-sensitive).
+pub fn glob_match_case_sensitive(pattern: &str, text: &str) -> bool {
+    glob_match_with(pattern, text, true)
+}
+
+fn glob_match_with(pattern: &str, text: &str, case_sensitive: bool) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let eq = |a: u8, b: u8| {
+        if case_sensitive {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(&b)
+        }
+    };
+    let (mut pi, mut ti) = (0usize, 0usize);
+    // Position after the last `*` seen, and where in `t` it started matching.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+            star = Some((pi, ti));
+        } else if pi < p.len() && eq(p[pi], t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((sp, st)) = star {
+            // Let the last `*` swallow one more byte and retry from there.
+            pi = sp;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
+}
+
+/// Who discovered a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveredSourceKind {
+    /// A subscription account (`source_id` is the account id).
+    Subscription,
+    /// A custom API provider (`source_id` is the provider id).
+    ApiProvider,
+}
+
+impl DiscoveredSourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Subscription => "subscription",
+            Self::ApiProvider => "api_provider",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "subscription" => Some(Self::Subscription),
+            "api_provider" => Some(Self::ApiProvider),
+            _ => None,
+        }
+    }
+}
+
+/// How a row was learned. A source can hold both kinds of row for one
+/// model; they never overwrite each other.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveredOrigin {
+    /// A full model list the router asked the source for (a poll). A new
+    /// poll replaces the source's earlier poll rows as a whole, and its
+    /// metadata wins over passive rows of the same model.
+    #[default]
+    Poll,
+    /// Models a harness offered in passing (ACP `session/new`). Only ever
+    /// added or refreshed, never removed by a poll; they age out with the
+    /// stale TTL.
+    Passive,
+}
+
+impl DiscoveredOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Poll => "poll",
+            Self::Passive => "passive",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "poll" => Some(Self::Poll),
+            "passive" => Some(Self::Passive),
+            _ => None,
+        }
+    }
+}
+
+/// One model one source listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub source_kind: DiscoveredSourceKind,
+    pub source_id: String,
+    /// How the row was learned (poll rows and passive rows are kept apart).
+    #[serde(default)]
+    pub origin: DiscoveredOrigin,
+    pub model_id: String,
+    pub display_name: Option<String>,
+    pub image_generation: bool,
+    /// Reasoning efforts the source advertises for this model, normalized
+    /// by [`normalize_efforts`] (empty: none advertised).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// The source's default effort; always one of `efforts` when both are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    pub first_seen_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+/// One model as a provider lists it, before it becomes a stored row.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiscoveredEntry {
+    pub model_id: String,
+    pub display_name: Option<String>,
+    pub image_generation: bool,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+impl DiscoveredEntry {
+    pub fn new(model_id: impl Into<String>) -> Self {
+        Self {
+            model_id: model_id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The stored (poll) row for `source_id`, with efforts normalized and
+    /// the display name cleaned by [`clean_display_name`].
+    pub fn into_row(
+        self,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+        now: DateTime<Utc>,
+    ) -> DiscoveredModel {
+        let (efforts, default_effort) =
+            normalize_effort_pair(self.efforts, self.default_effort.as_deref());
+        DiscoveredModel {
+            source_kind: kind,
+            source_id: source_id.to_string(),
+            origin: DiscoveredOrigin::Poll,
+            model_id: self.model_id,
+            display_name: clean_display_name(self.display_name),
+            image_generation: self.image_generation,
+            efforts,
+            default_effort,
+            first_seen_at: now,
+            last_seen_at: now,
+        }
+    }
+}
+
+/// Longest display name kept from a provider listing, in characters.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 128;
+
+/// A provider's display name made safe to store and show: control and
+/// invisible formatting characters (bidi overrides, zero-width marks)
+/// dropped, whitespace trimmed, at most [`MAX_DISPLAY_NAME_CHARS`]
+/// characters. Blank: `None`.
+pub fn clean_display_name(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let kept: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{00AD}'
+                        | '\u{061C}'
+                        | '\u{180E}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                        | '\u{E0000}'..='\u{E007F}'
+                )
+        })
+        .collect();
+    let capped: String = kept.trim().chars().take(MAX_DISPLAY_NAME_CHARS).collect();
+    let capped = capped.trim_end();
+    (!capped.is_empty()).then(|| capped.to_string())
+}
+
+/// Longest model id accepted from a provider listing.
+pub const MAX_DISCOVERED_MODEL_LEN: usize = 256;
+
+/// Most models one source may list per poll (the rest are dropped).
+pub const MAX_MODELS_PER_SOURCE: usize = 4096;
+
+/// A model id a provider listing may add: 1-256 bytes of printable ASCII
+/// with no whitespace, and no `..`. Ids reach upstream URL paths (escaped)
+/// and harness commands, so anything stranger is dropped.
+pub fn discovered_model_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_DISCOVERED_MODEL_LEN
+        && !id.contains("..")
+        && id.bytes().all(|b| b.is_ascii_graphic())
+        && !id
+            .bytes()
+            .any(|b| matches!(b, b'?' | b'#' | b'%' | b'\\' | b'"'))
+}
+
+/// Canonical effort order, lowest first. Other names a provider advertises
+/// follow in ASCII order.
+pub const CANONICAL_EFFORTS: [&str; 9] = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+/// Longest effort name accepted.
+pub const MAX_EFFORT_LEN: usize = 32;
+
+/// An effort name: 1-32 bytes of `[a-z0-9_-]`.
+pub fn effort_token_ok(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= MAX_EFFORT_LEN
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn effort_rank(t: &str) -> (usize, &str) {
+    let rank = CANONICAL_EFFORTS
+        .iter()
+        .position(|c| *c == t)
+        .unwrap_or(CANONICAL_EFFORTS.len());
+    (rank, t)
+}
+
+/// Lowercase and trim each name, drop invalid ones (see
+/// [`effort_token_ok`]) and duplicates, and sort: canonical names low to
+/// high, then any others in ASCII order.
+pub fn normalize_efforts(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .into_iter()
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| effort_token_ok(e))
+        .collect();
+    out.sort_by(|a, b| effort_rank(a).cmp(&effort_rank(b)));
+    out.dedup();
+    out
+}
+
+/// Normalized `(efforts, default_effort)`: the default is lowercased and
+/// trimmed, and dropped when it is invalid or (with `efforts` non-empty) not
+/// one of them, so a present default always names a listed effort.
+pub fn normalize_effort_pair(
+    efforts: impl IntoIterator<Item = String>,
+    default_effort: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let efforts = normalize_efforts(efforts);
+    let default_effort = default_effort
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| effort_token_ok(d))
+        .filter(|d| efforts.is_empty() || efforts.contains(d));
+    (efforts, default_effort)
+}
+
+/// `text` (ASCII-lowercased) with every non-empty name in `ids` replaced,
+/// case-insensitively, by a neutral marker. Longer names go first, so a
+/// name holding a shorter one is masked whole.
+///
+/// Model names a client picks (a wildcard-routed `claude-quota`, the
+/// harness or upstream model derived from it) may contain limit phrases; an
+/// error that merely echoes such a name must not read as a limit.
+pub fn mask_model_ids(text: &str, ids: &[&str]) -> String {
+    let mut t = text.to_ascii_lowercase();
+    let mut ids: Vec<String> = ids
+        .iter()
+        .filter(|i| !i.is_empty())
+        .map(|i| i.to_ascii_lowercase())
+        .collect();
+    ids.sort_by_key(|i| std::cmp::Reverse(i.len()));
+    for id in ids {
+        t = t.replace(&id, "<model>");
+    }
+    t
+}
+
+/// Where a resolved route came from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum RouteSource {
+    /// A `[[models]]` entry.
+    #[default]
+    Explicit,
+    /// Synthesized from discovered models. `sources` are account ids
+    /// (`subscription`) or API provider ids (`api_provider`). Operator
+    /// surfaces only: never part of a data-plane response.
+    Discovered {
+        source_kind: DiscoveredSourceKind,
+        sources: Vec<String>,
+    },
+    /// Matched a wildcard route at request time.
+    Wildcard { pattern: String, builtin: bool },
+}
+
+impl RouteSource {
+    /// `explicit`, `discovered` or `wildcard`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Discovered { .. } => "discovered",
+            Self::Wildcard { .. } => "wildcard",
+        }
+    }
+
+    pub fn is_wildcard(&self) -> bool {
+        matches!(self, Self::Wildcard { .. })
+    }
+}
+
+/// A route and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedRoute {
+    pub route: ModelRoute,
+    pub source: RouteSource,
+}
+
+/// A built-in wildcard rule: unconfigured models matching `pattern` go to
+/// `provider`'s accounts (when it has an enabled one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinWildcard {
+    pub pattern: &'static str,
+    pub provider: SubscriptionProvider,
+}
+
+pub const BUILTIN_WILDCARDS: &[BuiltinWildcard] = &[
+    BuiltinWildcard {
+        pattern: "gpt-*",
+        provider: SubscriptionProvider::Codex,
+    },
+    BuiltinWildcard {
+        pattern: "o1*",
+        provider: SubscriptionProvider::Codex,
+    },
+    BuiltinWildcard {
+        pattern: "o3*",
+        provider: SubscriptionProvider::Codex,
+    },
+    BuiltinWildcard {
+        pattern: "o4*",
+        provider: SubscriptionProvider::Codex,
+    },
+    BuiltinWildcard {
+        pattern: "codex-*",
+        provider: SubscriptionProvider::Codex,
+    },
+    BuiltinWildcard {
+        pattern: "claude-*",
+        provider: SubscriptionProvider::ClaudeCode,
+    },
+    BuiltinWildcard {
+        pattern: "gemini-*",
+        provider: SubscriptionProvider::Antigravity,
+    },
+    BuiltinWildcard {
+        pattern: "muse-*",
+        provider: SubscriptionProvider::Muse,
+    },
+];
+
+impl BuiltinWildcard {
+    /// Whether this rule routes `model` (pattern match minus exclusions:
+    /// Gemini image models never go to Antigravity chat accounts).
+    ///
+    /// The prefix match is case-sensitive: `Claude-Opus-5-5` must not slip
+    /// past an explicit `claude-opus-5-5` route onto a wildcard. The image
+    /// exclusions stay case-insensitive.
+    pub fn matches(&self, model: &str) -> bool {
+        if !glob_match_case_sensitive(self.pattern, model) {
+            return false;
+        }
+        if self.provider == SubscriptionProvider::Antigravity {
+            let m = model.to_ascii_lowercase();
+            if ["imagen", "banana", "-image"].iter().any(|x| m.contains(x)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A wildcard rule currently in force (for operator listings).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActiveWildcard {
+    pub pattern: String,
+    pub builtin: bool,
+    /// The provider of a built-in rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<SubscriptionProvider>,
+    pub image_generation: bool,
+}
+
+/// Models an upstream definitively does not know, each until it expires.
+/// Bounded: at capacity, expired entries go first, then the one expiring
+/// soonest.
+#[derive(Debug)]
+pub struct NegativeModelCache {
+    cap: usize,
+    entries: HashMap<String, DateTime<Utc>>,
+}
+
+impl NegativeModelCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Whether `model` is refused at `now` (an expired entry is dropped).
+    pub fn contains(&mut self, model: &str, now: DateTime<Utc>) -> bool {
+        match self.entries.get(model) {
+            Some(until) if *until > now => true,
+            Some(_) => {
+                self.entries.remove(model);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn insert(&mut self, model: &str, until: DateTime<Utc>, now: DateTime<Utc>) {
+        if until <= now {
+            return;
+        }
+        if !self.entries.contains_key(model) && self.entries.len() >= self.cap {
+            self.entries.retain(|_, u| *u > now);
+            if self.entries.len() >= self.cap {
+                if let Some(k) = self
+                    .entries
+                    .iter()
+                    .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+        self.entries.insert(model.to_string(), until);
+    }
+
+    pub fn remove(&mut self, model: &str) -> bool {
+        self.entries.remove(model).is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// `(source kind, source id, origin)`: in this order, a source's poll row
+/// sorts right before its passive row.
+type SourceKey = (DiscoveredSourceKind, String, DiscoveredOrigin);
+
+/// The in-memory catalog shared by every request (see the module docs).
+#[derive(Debug)]
+pub struct ModelCatalog {
+    /// `model_id -> (source kind, source id, origin) -> row`.
+    discovered: RwLock<BTreeMap<String, BTreeMap<SourceKey, DiscoveredModel>>>,
+    negative: Mutex<NegativeModelCache>,
+    /// Held across each storage write and the matching in-memory update, so
+    /// concurrent writers (a poll, a passive capture, a prune, a removed
+    /// source) apply in the same order to both and never leave them apart.
+    store: Mutex<()>,
+}
+
+impl Default for ModelCatalog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModelCatalog {
+    pub fn new() -> Self {
+        Self::with_negative_capacity(NEGATIVE_CACHE_CAPACITY)
+    }
+
+    pub fn with_negative_capacity(cap: usize) -> Self {
+        Self {
+            discovered: RwLock::new(BTreeMap::new()),
+            negative: Mutex::new(NegativeModelCache::new(cap)),
+            store: Mutex::new(()),
+        }
+    }
+
+    // ------------------------------------------------------------ discovered models
+
+    /// Insert or refresh rows (an existing row keeps its `first_seen_at`).
+    /// A newly discovered model leaves the negative cache.
+    pub fn upsert_models(&self, models: impl IntoIterator<Item = DiscoveredModel>) {
+        let mut ids = BTreeSet::new();
+        {
+            let mut g = self.discovered.write();
+            for mut m in models {
+                if m.model_id.is_empty() || m.source_id.is_empty() {
+                    continue;
+                }
+                let key = (m.source_kind, m.source_id.clone(), m.origin);
+                let rows = g.entry(m.model_id.clone()).or_default();
+                if let Some(old) = rows.get(&key) {
+                    m.first_seen_at = m.first_seen_at.min(old.first_seen_at);
+                }
+                ids.insert(m.model_id.clone());
+                rows.insert(key, m);
+            }
+        }
+        let mut neg = self.negative.lock();
+        for id in &ids {
+            neg.remove(id);
+        }
+    }
+
+    /// Replace everything one source's polls listed with `models` (poll
+    /// rows only: the source's passive rows stay).
+    pub fn replace_source(
+        &self,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+        models: impl IntoIterator<Item = DiscoveredModel>,
+    ) {
+        let models: Vec<DiscoveredModel> = models
+            .into_iter()
+            .filter(|m| {
+                m.source_kind == kind
+                    && m.source_id == source_id
+                    && m.origin == DiscoveredOrigin::Poll
+            })
+            .collect();
+        {
+            let keep: BTreeSet<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
+            let key = (kind, source_id.to_string(), DiscoveredOrigin::Poll);
+            let mut g = self.discovered.write();
+            for (id, rows) in g.iter_mut() {
+                if !keep.contains(id.as_str()) {
+                    rows.remove(&key);
+                }
+            }
+            g.retain(|_, rows| !rows.is_empty());
+        }
+        self.upsert_models(models);
+    }
+
+    /// Forget one source's models (poll and passive rows). Returns how
+    /// many rows went.
+    pub fn remove_source(&self, kind: DiscoveredSourceKind, source_id: &str) -> usize {
+        let mut g = self.discovered.write();
+        let mut n = 0;
+        for rows in g.values_mut() {
+            let before = rows.len();
+            rows.retain(|(k, id, _), _| !(*k == kind && id == source_id));
+            n += before - rows.len();
+        }
+        g.retain(|_, rows| !rows.is_empty());
+        n
+    }
+
+    /// Forget rows last seen before `cutoff`. Returns how many went.
+    pub fn prune(&self, cutoff: DateTime<Utc>) -> usize {
+        let mut g = self.discovered.write();
+        let mut n = 0;
+        for rows in g.values_mut() {
+            let before = rows.len();
+            rows.retain(|_, m| m.last_seen_at >= cutoff);
+            n += before - rows.len();
+        }
+        g.retain(|_, rows| !rows.is_empty());
+        n
+    }
+
+    /// Every row, by model then source.
+    pub fn discovered(&self) -> Vec<DiscoveredModel> {
+        self.discovered
+            .read()
+            .values()
+            .flat_map(|rows| rows.values().cloned())
+            .collect()
+    }
+
+    // ------------------------------------------------------------ negative cache
+
+    /// Whether `model` is in the negative cache at `now`.
+    pub fn is_negative(&self, model: &str, now: DateTime<Utc>) -> bool {
+        self.negative.lock().contains(model, now)
+    }
+
+    /// Refuse `model` for `ttl_secs` (`0`: not at all).
+    pub fn record_negative(&self, model: &str, now: DateTime<Utc>, ttl_secs: u64) {
+        if ttl_secs == 0 || model.is_empty() {
+            return;
+        }
+        let ttl = Duration::seconds(
+            i64::try_from(ttl_secs)
+                .unwrap_or(i64::MAX)
+                .min(86_400 * 365),
+        );
+        self.negative.lock().insert(model, now + ttl, now);
+    }
+
+    /// Drop `model` from the negative cache.
+    pub fn evict_negative(&self, model: &str) -> bool {
+        self.negative.lock().remove(model)
+    }
+
+    pub fn negative_len(&self) -> usize {
+        self.negative.lock().len()
+    }
+
+    // ------------------------------------------------------------ resolution
+
+    /// Resolve `model` by the catalog precedence (see the module docs).
+    pub fn resolve(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ResolvedRoute> {
+        self.resolve_listed(cfg, model, now)
+            .or_else(|| self.resolve_wildcard(cfg, model, now))
+    }
+
+    /// Resolve `model` to an explicit or discovered route only (the routes
+    /// model listings may show). Never a wildcard.
+    pub fn resolve_listed(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ResolvedRoute> {
+        if let Some(r) = cfg.route(model) {
+            return Some(ResolvedRoute {
+                route: r.clone(),
+                source: RouteSource::Explicit,
+            });
+        }
+        let g = self.discovered.read();
+        discovered_route(cfg, model, g.get(model)?, now)
+    }
+
+    /// Explicit routes in config order, then active discovered routes that
+    /// no explicit name or alias shadows, by model id. Never wildcards.
+    pub fn effective_models(&self, cfg: &RouterConfig, now: DateTime<Utc>) -> Vec<ResolvedRoute> {
+        let mut out: Vec<ResolvedRoute> = cfg
+            .models
+            .iter()
+            .map(|m| ResolvedRoute {
+                route: m.clone(),
+                source: RouteSource::Explicit,
+            })
+            .collect();
+        if !cfg.catalog.enabled {
+            return out;
+        }
+        let g = self.discovered.read();
+        for (id, rows) in g.iter() {
+            if cfg.route(id).is_some() {
+                continue;
+            }
+            if let Some(r) = discovered_route(cfg, id, rows, now) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// The wildcard route for `model`, if one applies and the model is not
+    /// in the negative cache.
+    pub fn resolve_wildcard(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ResolvedRoute> {
+        if !cfg.catalog.enabled || !wildcard_model_name_ok(model) {
+            return None;
+        }
+        if self.is_negative(model, now) {
+            return None;
+        }
+        if let Some(w) = cfg
+            .catalog
+            .wildcards
+            .iter()
+            .find(|w| glob_match(&w.pattern, model))
+        {
+            return Some(custom_wildcard_route(w, model));
+        }
+        if !cfg.catalog.wildcard_enabled {
+            return None;
+        }
+        let b = BUILTIN_WILDCARDS
+            .iter()
+            .find(|b| b.matches(model) && has_enabled_account(cfg, b.provider))?;
+        Some(ResolvedRoute {
+            route: ModelRoute {
+                model: model.to_string(),
+                aliases: Vec::new(),
+                image_generation: false,
+                efforts: Vec::new(),
+                default_effort: None,
+                tiers: vec![subscription_tier(b.provider, model)],
+            },
+            source: RouteSource::Wildcard {
+                pattern: b.pattern.to_string(),
+                builtin: true,
+            },
+        })
+    }
+
+    /// Wildcard rules currently in force: custom ones, then the built-in
+    /// rules whose provider has an enabled account.
+    pub fn active_wildcards(&self, cfg: &RouterConfig) -> Vec<ActiveWildcard> {
+        if !cfg.catalog.enabled {
+            return Vec::new();
+        }
+        let mut out: Vec<ActiveWildcard> = cfg
+            .catalog
+            .wildcards
+            .iter()
+            .map(|w| ActiveWildcard {
+                pattern: w.pattern.clone(),
+                builtin: false,
+                provider: None,
+                image_generation: w.image_generation,
+            })
+            .collect();
+        if cfg.catalog.wildcard_enabled {
+            out.extend(
+                BUILTIN_WILDCARDS
+                    .iter()
+                    .filter(|b| has_enabled_account(cfg, b.provider))
+                    .map(|b| ActiveWildcard {
+                        pattern: b.pattern.to_string(),
+                        builtin: true,
+                        provider: Some(b.provider),
+                        image_generation: false,
+                    }),
+            );
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ storage
+
+    /// Record what `source_id` lists now: persisted first (so a failed write
+    /// changes nothing), then served. Rows it no longer lists keep routing
+    /// until they go stale.
+    pub fn record_discovery(
+        &self,
+        db: &Database,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+        models: &[(String, Option<String>, bool)],
+        now: DateTime<Utc>,
+    ) -> CoreResult<usize> {
+        let rows: Vec<DiscoveredModel> = models
+            .iter()
+            .filter(|(id, _, _)| !id.is_empty())
+            .map(|(id, name, image)| {
+                DiscoveredEntry {
+                    model_id: id.clone(),
+                    display_name: name.clone(),
+                    image_generation: *image,
+                    ..DiscoveredEntry::default()
+                }
+                .into_row(kind, source_id, now)
+            })
+            .collect();
+        let _store = self.store.lock();
+        db.upsert_discovered_models(&rows)?;
+        let n = rows.len();
+        self.upsert_models(rows);
+        Ok(n)
+    }
+
+    /// Replace the poll rows of `source_id` with `entries` (a full, fresh
+    /// listing from a poll): persisted first in one transaction (so a failed
+    /// write changes nothing), then served. Poll rows the source no longer
+    /// lists go at once; its passive rows stay. Newly listed models leave
+    /// the negative cache. Invalid and duplicate ids are dropped first (the
+    /// first entry of an id wins); a listing left with no usable id changes
+    /// nothing and returns `0`, so a garbled answer never wipes a source.
+    pub fn replace_discovery(
+        &self,
+        db: &Database,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+        entries: Vec<DiscoveredEntry>,
+        now: DateTime<Utc>,
+    ) -> CoreResult<usize> {
+        let rows = entry_rows(kind, source_id, DiscoveredOrigin::Poll, entries, now);
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let _store = self.store.lock();
+        db.replace_discovered_source(kind, source_id, &rows)?;
+        let n = rows.len();
+        self.replace_source(kind, source_id, rows);
+        Ok(n)
+    }
+
+    /// Add or refresh the passive rows of `source_id` (models a harness
+    /// offered in `session/new`): persisted first, then served. Never
+    /// touches the source's poll rows, and rows it did not list keep
+    /// routing until stale.
+    pub fn upsert_discovery(
+        &self,
+        db: &Database,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+        entries: Vec<DiscoveredEntry>,
+        now: DateTime<Utc>,
+    ) -> CoreResult<usize> {
+        let rows = entry_rows(kind, source_id, DiscoveredOrigin::Passive, entries, now);
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let _store = self.store.lock();
+        db.upsert_discovered_models(&rows)?;
+        let n = rows.len();
+        self.upsert_models(rows);
+        Ok(n)
+    }
+
+    /// Delete rows last seen before `cutoff` from storage and memory.
+    /// Returns how many stored rows went.
+    pub fn prune_stored(&self, db: &Database, cutoff: DateTime<Utc>) -> CoreResult<usize> {
+        let _store = self.store.lock();
+        let n = db.prune_discovered_models(cutoff)?;
+        self.prune(cutoff);
+        Ok(n)
+    }
+
+    /// Forget everything one source listed (poll and passive rows), in
+    /// storage and memory. Returns how many stored rows went.
+    pub fn forget_source(
+        &self,
+        db: &Database,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+    ) -> CoreResult<usize> {
+        let _store = self.store.lock();
+        let n = db.delete_discovered_source(kind, source_id)?;
+        self.remove_source(kind, source_id);
+        Ok(n)
+    }
+
+    /// Effort metadata for a model listed under any of `ids` (its own id,
+    /// plus the harness or upstream ids its route selects), from fresh rows
+    /// of enabled sources. Subscription rows win over API provider rows,
+    /// like routing does: API rows only count when no subscription row
+    /// advertises efforts. Returns the union of efforts (normalized) and the
+    /// first default (in `ids` order, then source order) that is in it.
+    pub fn discovered_efforts(
+        &self,
+        cfg: &RouterConfig,
+        ids: &[&str],
+        now: DateTime<Utc>,
+    ) -> (Vec<String>, Option<String>) {
+        if !cfg.catalog.enabled {
+            return (Vec::new(), None);
+        }
+        let cutoff = stale_cutoff(cfg, now);
+        let g = self.discovered.read();
+        let mut sub: Vec<DiscoveredModel> = Vec::new();
+        let mut api: Vec<DiscoveredModel> = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        for id in ids {
+            if id.is_empty() || !seen_ids.insert(*id) {
+                continue;
+            }
+            let Some(rows) = g.get(*id) else { continue };
+            for r in merged_rows(rows, cutoff) {
+                match r.source_kind {
+                    DiscoveredSourceKind::Subscription if subscription_row_serves(cfg, &r) => {
+                        sub.push(r)
+                    }
+                    DiscoveredSourceKind::ApiProvider
+                        if cfg.api_provider(&r.source_id).is_some_and(|p| {
+                            p.enabled && p.discovery.enabled && p.discovery.accepts(&r.model_id)
+                        }) =>
+                    {
+                        api.push(r)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let pick = if sub.iter().any(|r| !r.efforts.is_empty()) {
+            sub
+        } else {
+            api
+        };
+        let efforts = normalize_efforts(pick.iter().flat_map(|r| r.efforts.iter().cloned()));
+        if efforts.is_empty() {
+            return (efforts, None);
+        }
+        let default_effort = pick
+            .iter()
+            .filter_map(|r| r.default_effort.as_ref())
+            .find(|d| efforts.contains(d))
+            .cloned();
+        (efforts, default_effort)
+    }
+
+    /// How many distinct models are discovered (any freshness).
+    pub fn discovered_model_count(&self) -> usize {
+        self.discovered.read().len()
+    }
+}
+
+/// Rows for a listing: ids failing [`discovered_model_id_ok`] and repeats
+/// (the first entry of an id wins) dropped, at most
+/// [`MAX_MODELS_PER_SOURCE`].
+fn entry_rows(
+    kind: DiscoveredSourceKind,
+    source_id: &str,
+    origin: DiscoveredOrigin,
+    entries: Vec<DiscoveredEntry>,
+    now: DateTime<Utc>,
+) -> Vec<DiscoveredModel> {
+    let mut seen = BTreeSet::new();
+    entries
+        .into_iter()
+        .filter(|e| discovered_model_id_ok(&e.model_id) && seen.insert(e.model_id.clone()))
+        .take(MAX_MODELS_PER_SOURCE)
+        .map(|e| DiscoveredModel {
+            origin,
+            ..e.into_row(kind, source_id, now)
+        })
+        .collect()
+}
+
+/// One model's fresh rows, one per source. Where a source has both a poll
+/// row and a passive row, the poll row wins: the passive row only fills
+/// what the poll left empty (efforts with their default, a display name),
+/// and keeps the source fresh while the poll row has gone stale.
+fn merged_rows(
+    rows: &BTreeMap<SourceKey, DiscoveredModel>,
+    cutoff: DateTime<Utc>,
+) -> Vec<DiscoveredModel> {
+    let mut out: Vec<DiscoveredModel> = Vec::new();
+    // Keys sort by (kind, source, origin), so a source's poll row comes
+    // right before its passive row.
+    for r in rows.values().filter(|r| r.last_seen_at >= cutoff) {
+        match out.last_mut() {
+            Some(m) if m.source_kind == r.source_kind && m.source_id == r.source_id => {
+                if m.efforts.is_empty() && !r.efforts.is_empty() {
+                    m.efforts = r.efforts.clone();
+                    m.default_effort = r.default_effort.clone();
+                }
+                if m.display_name.is_none() {
+                    m.display_name = r.display_name.clone();
+                }
+                m.first_seen_at = m.first_seen_at.min(r.first_seen_at);
+                m.last_seen_at = m.last_seen_at.max(r.last_seen_at);
+            }
+            _ => out.push(r.clone()),
+        }
+    }
+    out
+}
+
+/// Whether a subscription row may serve: its account is configured and its
+/// provider has at least one enabled account. The discovering account
+/// itself may since have been disabled: the model is still a subscription
+/// model, so subscription wins over a paid API (M6).
+fn subscription_row_serves(cfg: &RouterConfig, r: &DiscoveredModel) -> bool {
+    cfg.account(&r.source_id)
+        .is_some_and(|a| has_enabled_account(cfg, a.provider))
+}
+
+/// Prune stale rows from storage and load the rest into `catalog`. Returns
+/// how many rows were loaded.
+pub fn restore_catalog(
+    cfg: &RouterConfig,
+    db: &Database,
+    catalog: &ModelCatalog,
+    now: DateTime<Utc>,
+) -> CoreResult<usize> {
+    let cutoff = stale_cutoff(cfg, now);
+    db.prune_discovered_models(cutoff)?;
+    let rows = db.list_discovered_models()?;
+    let n = rows.len();
+    catalog.upsert_models(rows);
+    catalog.prune(cutoff);
+    Ok(n)
+}
+
+/// Rows last seen before this are stale.
+pub fn stale_cutoff(cfg: &RouterConfig, now: DateTime<Utc>) -> DateTime<Utc> {
+    let secs = i64::try_from(cfg.catalog.stale_ttl_secs)
+        .unwrap_or(i64::MAX)
+        .min(86_400 * 3650);
+    now - Duration::seconds(secs)
+}
+
+/// A name a wildcard may route: 1-128 bytes of `[A-Za-z0-9._:@+-]` and no
+/// `..`. The name is client-chosen and reaches upstream URL paths and
+/// harness commands, so nothing that could alter a path, query or fragment
+/// (`/ ? # % \`, whitespace, control bytes) is allowed.
+pub fn wildcard_model_name_ok(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= MAX_WILDCARD_MODEL_LEN
+        && !model.contains("..")
+        && model.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'+' | b'-')
+        })
+}
+
+/// The subscription provider a built-in wildcard would route `model` to
+/// right now, if any: the same rule [`ModelCatalog::resolve_wildcard`]
+/// applies (catalog and built-in wildcards on, a safe name, no custom
+/// wildcard claiming it, the provider has an enabled account).
+fn builtin_owner(cfg: &RouterConfig, model: &str) -> Option<SubscriptionProvider> {
+    if !cfg.catalog.enabled || !cfg.catalog.wildcard_enabled || !wildcard_model_name_ok(model) {
+        return None;
+    }
+    if cfg
+        .catalog
+        .wildcards
+        .iter()
+        .any(|w| glob_match(&w.pattern, model))
+    {
+        return None;
+    }
+    BUILTIN_WILDCARDS
+        .iter()
+        .find(|b| b.matches(model) && has_enabled_account(cfg, b.provider))
+        .map(|b| b.provider)
+}
+
+fn has_enabled_account(cfg: &RouterConfig, provider: SubscriptionProvider) -> bool {
+    cfg.accounts
+        .iter()
+        .any(|a| a.enabled && a.provider == provider)
+}
+
+fn subscription_tier(provider: SubscriptionProvider, model: &str) -> RouteTier {
+    RouteTier {
+        name: None,
+        strategy: RoutingStrategy::OptimalDefault,
+        target: TierTarget::SubscriptionPool {
+            provider,
+            accounts: Vec::new(),
+            harness_model: Some(model.to_string()),
+        },
+    }
+}
+
+fn custom_wildcard_route(w: &WildcardRoute, model: &str) -> ResolvedRoute {
+    let mut tiers = w.tiers.clone();
+    for t in &mut tiers {
+        if let TierTarget::SubscriptionPool { harness_model, .. } = &mut t.target {
+            if harness_model.is_none() {
+                *harness_model = Some(model.to_string());
+            }
+        }
+    }
+    ResolvedRoute {
+        route: ModelRoute {
+            model: model.to_string(),
+            aliases: Vec::new(),
+            image_generation: w.image_generation,
+            efforts: Vec::new(),
+            default_effort: None,
+            tiers,
+        },
+        source: RouteSource::Wildcard {
+            pattern: w.pattern.clone(),
+            builtin: false,
+        },
+    }
+}
+
+/// The route discovered rows synthesize for `model`, or `None` when no
+/// active row from an enabled source may serve it.
+fn discovered_route(
+    cfg: &RouterConfig,
+    model: &str,
+    rows: &BTreeMap<SourceKey, DiscoveredModel>,
+    now: DateTime<Utc>,
+) -> Option<ResolvedRoute> {
+    if !cfg.catalog.enabled {
+        return None;
+    }
+    let cutoff = stale_cutoff(cfg, now);
+    let active = merged_rows(rows, cutoff);
+
+    // Subscription accounts first: their discovery wins outright.
+    let mut by_provider: BTreeMap<SubscriptionProvider, Vec<String>> = BTreeMap::new();
+    let mut sub_image = false;
+    for r in active
+        .iter()
+        .filter(|r| r.source_kind == DiscoveredSourceKind::Subscription)
+    {
+        // The discovering account may since have been disabled: the model
+        // still belongs to the provider, so while that provider has any
+        // enabled account, subscription wins over a paid API (M6).
+        if let Some(a) = cfg
+            .account(&r.source_id)
+            .filter(|a| has_enabled_account(cfg, a.provider))
+        {
+            by_provider
+                .entry(a.provider)
+                .or_default()
+                .push(a.id.clone());
+            sub_image |= r.image_generation;
+        }
+    }
+    if !by_provider.is_empty() {
+        // The provider a built-in wildcard gives this name to keeps it
+        // first: another provider listing a foreign family's model (an
+        // Antigravity list naming `claude-*`) must not take it from its
+        // owner. The owner stays first whether or not it listed the name;
+        // the other discovering providers follow as fallbacks.
+        let owner = builtin_owner(cfg, model);
+        let tiers = owner
+            .into_iter()
+            .chain(
+                SubscriptionProvider::ALL
+                    .iter()
+                    .copied()
+                    .filter(|p| Some(*p) != owner && by_provider.contains_key(p)),
+            )
+            .map(|p| subscription_tier(p, model))
+            .collect();
+        let mut sources: Vec<String> = by_provider.into_values().flatten().collect();
+        sources.sort();
+        sources.dedup();
+        return Some(ResolvedRoute {
+            route: ModelRoute {
+                model: model.to_string(),
+                aliases: Vec::new(),
+                image_generation: sub_image,
+                efforts: Vec::new(),
+                default_effort: None,
+                tiers,
+            },
+            source: RouteSource::Discovered {
+                source_kind: DiscoveredSourceKind::Subscription,
+                sources,
+            },
+        });
+    }
+
+    // Opt-in API providers, by (priority, config order).
+    let mut api: Vec<(i32, usize, String, bool)> = Vec::new();
+    for (idx, p) in cfg.api_providers.iter().enumerate() {
+        if !(p.enabled && p.discovery.enabled && p.discovery.accepts(model)) {
+            continue;
+        }
+        let row = active
+            .iter()
+            .find(|r| r.source_kind == DiscoveredSourceKind::ApiProvider && r.source_id == p.id);
+        if let Some(r) = row {
+            api.push((p.priority, idx, p.id.clone(), r.image_generation));
+        }
+    }
+    if api.is_empty() {
+        return None;
+    }
+    api.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let image_generation = api.iter().any(|a| a.3);
+    let providers: Vec<String> = api.into_iter().map(|a| a.2).collect();
+    Some(ResolvedRoute {
+        route: ModelRoute {
+            model: model.to_string(),
+            aliases: Vec::new(),
+            image_generation,
+            efforts: Vec::new(),
+            default_effort: None,
+            tiers: vec![RouteTier {
+                name: None,
+                strategy: RoutingStrategy::OptimalDefault,
+                target: TierTarget::ApiProviderPool {
+                    providers: providers.clone(),
+                },
+            }],
+        },
+        source: RouteSource::Discovered {
+            source_kind: DiscoveredSourceKind::ApiProvider,
+            sources: providers,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn cfg() -> RouterConfig {
+        RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "cc-1"
+            provider = "claude_code"
+            [[accounts]]
+            id = "cx-1"
+            provider = "codex"
+            [[accounts]]
+            id = "ag-1"
+            provider = "antigravity"
+            [[accounts]]
+            id = "mu-off"
+            provider = "muse"
+            enabled = false
+
+            [[api_providers]]
+            id = "paid-b"
+            dialect = "openai_chat"
+            base_url = "https://b.example.invalid/v1"
+            priority = 5
+            [api_providers.discovery]
+            enabled = true
+
+            [[api_providers]]
+            id = "paid-a"
+            dialect = "openai_chat"
+            base_url = "https://a.example.invalid/v1"
+            priority = 1
+            [api_providers.discovery]
+            enabled = true
+            exclude = ["*-preview"]
+
+            [[api_providers]]
+            id = "paid-off"
+            dialect = "openai_chat"
+            base_url = "https://c.example.invalid/v1"
+
+            [[models]]
+            model = "claude-opus-5-5"
+            aliases = ["opus"]
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code" }
+            "#,
+        )
+        .unwrap()
+    }
+
+    fn row(
+        kind: DiscoveredSourceKind,
+        src: &str,
+        model: &str,
+        at: DateTime<Utc>,
+    ) -> DiscoveredModel {
+        DiscoveredModel {
+            source_kind: kind,
+            source_id: src.into(),
+            origin: Default::default(),
+            model_id: model.into(),
+            display_name: None,
+            image_generation: false,
+            efforts: Vec::new(),
+            default_effort: None,
+            first_seen_at: at,
+            last_seen_at: at,
+        }
+    }
+
+    use DiscoveredSourceKind::{ApiProvider as Api, Subscription as Sub};
+
+    #[test]
+    fn glob_matches_stars_case_insensitively_and_stays_linear() {
+        for (p, t) in [
+            ("gpt-*", "gpt-6"),
+            ("gpt-*", "GPT-6.1-codex"),
+            ("*", ""),
+            ("*", "anything"),
+            ("a*b*c", "aXXbYYc"),
+            ("*-preview", "model-preview"),
+            ("o1*", "o1"),
+            ("exact", "EXACT"),
+            ("**a", "a"),
+        ] {
+            assert!(glob_match(p, t), "{p} !~ {t}");
+        }
+        for (p, t) in [
+            ("gpt-*", "gpt"),
+            ("gpt-*", "xgpt-6"),
+            ("a*b*c", "aXXbYY"),
+            ("exact", "exact2"),
+            ("", "x"),
+            ("o1*", "o"),
+        ] {
+            assert!(!glob_match(p, t), "{p} ~ {t}");
+        }
+        // Pathological input that is exponential for naive backtracking.
+        let pat = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        let text = "a".repeat(5000);
+        let start = std::time::Instant::now();
+        assert!(!glob_match(pat, &text));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn explicit_routes_win_over_discovery_and_wildcards() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        cat.upsert_models([
+            row(Api, "paid-a", "claude-opus-5-5", t0()),
+            row(Api, "paid-a", "opus", t0()),
+        ]);
+        for name in ["claude-opus-5-5", "opus"] {
+            let r = cat.resolve(&c, name, t0()).unwrap();
+            assert_eq!(r.source, RouteSource::Explicit, "{name}");
+            assert_eq!(r.route.model, "claude-opus-5-5");
+        }
+        let names: Vec<_> = cat
+            .effective_models(&c, t0())
+            .into_iter()
+            .map(|r| r.route.model)
+            .collect();
+        assert_eq!(names, vec!["claude-opus-5-5"]);
+    }
+
+    #[test]
+    fn subscription_discovery_wins_and_never_attaches_paid_api() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        cat.upsert_models([
+            row(Api, "paid-a", "gpt-7", t0()),
+            row(Sub, "cx-1", "gpt-7", t0()),
+        ]);
+        let r = cat.resolve(&c, "gpt-7", t0()).unwrap();
+        assert_eq!(
+            r.source,
+            RouteSource::Discovered {
+                source_kind: Sub,
+                sources: vec!["cx-1".into()]
+            }
+        );
+        assert_eq!(r.route.tiers.len(), 1);
+        assert!(matches!(
+            &r.route.tiers[0].target,
+            TierTarget::SubscriptionPool { provider: SubscriptionProvider::Codex, accounts, harness_model: Some(h) }
+                if accounts.is_empty() && h == "gpt-7"
+        ));
+        assert!(
+            !r.route
+                .tiers
+                .iter()
+                .any(|t| matches!(t.target, TierTarget::ApiProviderPool { .. }))
+        );
+    }
+
+    #[test]
+    fn subscription_tiers_follow_provider_priority_and_skip_disabled_accounts() {
+        let mut c = cfg();
+        let cat = ModelCatalog::new();
+        cat.upsert_models([
+            row(Sub, "ag-1", "shared", t0()),
+            row(Sub, "cc-1", "shared", t0()),
+            row(Sub, "mu-off", "muse-only", t0()),
+            row(Sub, "gone", "ghost", t0()),
+        ]);
+        let r = cat.resolve(&c, "shared", t0()).unwrap();
+        let providers: Vec<_> = r
+            .route
+            .tiers
+            .iter()
+            .map(|t| match &t.target {
+                TierTarget::SubscriptionPool { provider, .. } => *provider,
+                _ => panic!("api tier"),
+            })
+            .collect();
+        assert_eq!(
+            providers,
+            vec![
+                SubscriptionProvider::ClaudeCode,
+                SubscriptionProvider::Antigravity
+            ]
+        );
+        // A disabled or unknown account's discovery routes nothing.
+        assert!(cat.resolve(&c, "ghost", t0()).is_none());
+        assert!(cat.resolve_listed(&c, "muse-only", t0()).is_none());
+        // Disabling the account takes the model away live.
+        c.accounts.iter_mut().for_each(|a| a.enabled = false);
+        assert!(cat.resolve_listed(&c, "shared", t0()).is_none());
+    }
+
+    #[test]
+    fn api_discovery_is_opt_in_ordered_and_filtered_live() {
+        let mut c = cfg();
+        let cat = ModelCatalog::new();
+        cat.upsert_models([
+            row(Api, "paid-b", "llama-9", t0()),
+            row(Api, "paid-a", "llama-9", t0()),
+            row(Api, "paid-off", "llama-9", t0()),
+            row(Api, "paid-off", "only-off", t0()),
+            row(Api, "paid-a", "x-preview", t0()),
+        ]);
+        let r = cat.resolve(&c, "llama-9", t0()).unwrap();
+        assert_eq!(
+            r.route.tiers[0].target,
+            TierTarget::ApiProviderPool {
+                providers: vec!["paid-a".into(), "paid-b".into()]
+            }
+        );
+        // `discovery.enabled = false` (the default) never routes.
+        assert!(cat.resolve(&c, "only-off", t0()).is_none());
+        // `exclude` applies.
+        assert!(cat.resolve(&c, "x-preview", t0()).is_none());
+        // Include / exclude and enabled apply live on the next config.
+        c.api_providers[1].discovery.include = vec!["mistral-*".into()];
+        let r = cat.resolve(&c, "llama-9", t0()).unwrap();
+        assert_eq!(
+            r.route.tiers[0].target,
+            TierTarget::ApiProviderPool {
+                providers: vec!["paid-b".into()]
+            }
+        );
+        c.api_providers[0].discovery.enabled = false;
+        assert!(cat.resolve_listed(&c, "llama-9", t0()).is_none());
+        c.api_providers[0].discovery.enabled = true;
+        c.api_providers[0].enabled = false;
+        assert!(cat.resolve_listed(&c, "llama-9", t0()).is_none());
+    }
+
+    #[test]
+    fn stale_models_age_out_and_catalog_switch_turns_everything_off() {
+        let mut c = cfg();
+        c.catalog.stale_ttl_secs = 3600;
+        let cat = ModelCatalog::new();
+        cat.upsert_models([row(Api, "paid-a", "llama-9", t0())]);
+        assert!(
+            cat.resolve(&c, "llama-9", t0() + Duration::minutes(59))
+                .is_some()
+        );
+        assert!(
+            cat.resolve(&c, "llama-9", t0() + Duration::minutes(61))
+                .is_none()
+        );
+        assert_eq!(cat.effective_models(&c, t0() + Duration::hours(2)).len(), 1);
+        assert_eq!(cat.prune(t0() + Duration::seconds(1)), 1);
+        assert!(cat.discovered().is_empty());
+
+        cat.upsert_models([row(Api, "paid-a", "llama-9", t0())]);
+        c.catalog.enabled = false;
+        assert!(cat.resolve(&c, "llama-9", t0()).is_none());
+        assert!(cat.resolve(&c, "gpt-9", t0()).is_none());
+        assert_eq!(cat.effective_models(&c, t0()).len(), 1);
+        assert!(cat.active_wildcards(&c).is_empty());
+    }
+
+    #[test]
+    fn builtin_wildcards_need_an_enabled_account_and_skip_image_models() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        for (model, provider) in [
+            ("gpt-7", SubscriptionProvider::Codex),
+            ("o3-pro", SubscriptionProvider::Codex),
+            ("o4-mini", SubscriptionProvider::Codex),
+            ("o1", SubscriptionProvider::Codex),
+            ("codex-max", SubscriptionProvider::Codex),
+            ("claude-fable-6", SubscriptionProvider::ClaudeCode),
+            ("gemini-5-pro", SubscriptionProvider::Antigravity),
+        ] {
+            let r = cat.resolve(&c, model, t0()).unwrap();
+            assert!(r.source.is_wildcard(), "{model}");
+            assert_eq!(r.route.model, model);
+            assert_eq!(
+                r.route.tiers[0].target,
+                TierTarget::SubscriptionPool {
+                    provider,
+                    accounts: Vec::new(),
+                    harness_model: Some(model.into()),
+                },
+                "{model}"
+            );
+        }
+        // Muse has only a disabled account.
+        assert!(cat.resolve(&c, "muse-2", t0()).is_none());
+        for img in [
+            "gemini-imagen-4",
+            "gemini-nano-banana-3",
+            "gemini-4-flash-image",
+        ] {
+            assert!(cat.resolve(&c, img, t0()).is_none(), "{img}");
+        }
+        for bad in ["", "gpt- 7", "gpt-\n", &format!("gpt-{}", "x".repeat(200))] {
+            assert!(cat.resolve(&c, bad, t0()).is_none(), "{bad:?}");
+        }
+        assert!(cat.resolve(&c, "llama-9", t0()).is_none());
+        let mut off = cfg();
+        off.catalog.wildcard_enabled = false;
+        assert!(cat.resolve(&off, "gpt-7", t0()).is_none());
+        // Wildcards are never part of a listing.
+        assert!(
+            cat.effective_models(&c, t0())
+                .iter()
+                .all(|r| !r.source.is_wildcard())
+        );
+        assert!(cat.resolve_listed(&c, "gpt-7", t0()).is_none());
+    }
+
+    #[test]
+    fn wildcard_names_are_restricted_to_a_safe_charset() {
+        let mut c = cfg();
+        c.catalog.wildcards = vec![WildcardRoute {
+            pattern: "x-*".into(),
+            image_generation: false,
+            tiers: vec![RouteTier {
+                name: None,
+                strategy: RoutingStrategy::OptimalDefault,
+                target: TierTarget::ApiProviderPool {
+                    providers: vec!["paid-a".into()],
+                },
+            }],
+        }];
+        c.validate().unwrap();
+        let cat = ModelCatalog::new();
+        for ok in [
+            "gemini-5-pro",
+            "gpt-7.1",
+            "claude-opus-5@20261201",
+            "gpt-7:ft+org_1",
+            "x-a.b_c:d@e+f-g",
+        ] {
+            assert!(wildcard_model_name_ok(ok), "{ok}");
+            assert!(cat.resolve(&c, ok, t0()).is_some(), "{ok}");
+        }
+        for bad in [
+            "gemini-x/../../v1beta/cachedContents?",
+            "gemini-x/y",
+            "gemini-x?alt=sse",
+            "gemini-x#frag",
+            "gemini-x%2F..",
+            "gemini-x\\y",
+            "gemini-x..y",
+            "x-..",
+            "x-a/b",
+            "x-a?b",
+            "x-a#b",
+            "x-a%41",
+            "x-a b",
+            "x-a\u{7f}",
+            "x-\u{e9}",
+        ] {
+            assert!(!wildcard_model_name_ok(bad), "{bad:?}");
+            assert!(cat.resolve(&c, bad, t0()).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn builtin_wildcard_prefixes_are_case_sensitive() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        for odd in [
+            "Claude-Opus-5-5",
+            "CLAUDE-x",
+            "GPT-7",
+            "Gpt-7",
+            "O3-pro",
+            "Gemini-5-pro",
+            "Codex-max",
+        ] {
+            assert!(cat.resolve(&c, odd, t0()).is_none(), "{odd}");
+        }
+        // Image exclusions stay case-insensitive.
+        assert!(cat.resolve(&c, "gemini-IMAGEN-4", t0()).is_none());
+        assert!(cat.resolve(&c, "gemini-4-flash-Image", t0()).is_none());
+        // Custom wildcards and discovery globs keep matching case-insensitively.
+        assert!(glob_match("GPT-*", "gpt-7"));
+        assert!(!glob_match_case_sensitive("GPT-*", "gpt-7"));
+        assert!(glob_match_case_sensitive("gpt-*", "gpt-7"));
+    }
+
+    #[test]
+    fn custom_wildcards_beat_builtins_and_fill_harness_model() {
+        let mut c = cfg();
+        c.catalog.wildcards = vec![WildcardRoute {
+            pattern: "gpt-*-mini".into(),
+            image_generation: false,
+            tiers: vec![
+                RouteTier {
+                    name: None,
+                    strategy: RoutingStrategy::StrictPriority,
+                    target: TierTarget::SubscriptionPool {
+                        provider: SubscriptionProvider::Codex,
+                        accounts: vec!["cx-1".into()],
+                        harness_model: None,
+                    },
+                },
+                RouteTier {
+                    name: None,
+                    strategy: RoutingStrategy::OptimalDefault,
+                    target: TierTarget::ApiProviderPool {
+                        providers: vec!["paid-a".into()],
+                    },
+                },
+            ],
+        }];
+        c.validate().unwrap();
+        let cat = ModelCatalog::new();
+        let r = cat.resolve(&c, "gpt-7-mini", t0()).unwrap();
+        assert_eq!(
+            r.source,
+            RouteSource::Wildcard {
+                pattern: "gpt-*-mini".into(),
+                builtin: false
+            }
+        );
+        assert_eq!(r.route.tiers.len(), 2);
+        assert!(matches!(
+            &r.route.tiers[0].target,
+            TierTarget::SubscriptionPool { harness_model: Some(h), .. } if h == "gpt-7-mini"
+        ));
+        let r = cat.resolve(&c, "gpt-7", t0()).unwrap();
+        assert_eq!(
+            r.source,
+            RouteSource::Wildcard {
+                pattern: "gpt-*".into(),
+                builtin: true
+            }
+        );
+        let active = cat.active_wildcards(&c);
+        assert_eq!(active[0].pattern, "gpt-*-mini");
+        assert!(!active[0].builtin);
+        assert!(active.iter().all(|w| w.pattern != "muse-*"));
+    }
+
+    #[test]
+    fn negative_cache_blocks_wildcards_only_and_discovery_evicts() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        cat.record_negative("gpt-nope", t0(), 300);
+        assert!(cat.resolve(&c, "gpt-nope", t0()).is_none());
+        assert!(
+            cat.resolve(&c, "gpt-nope", t0() + Duration::seconds(301))
+                .is_some()
+        );
+        // TTL 0 records nothing.
+        cat.record_negative("gpt-zero", t0(), 0);
+        assert!(!cat.is_negative("gpt-zero", t0()));
+        // Explicit routes ignore the negative cache.
+        cat.record_negative("opus", t0(), 300);
+        assert!(cat.resolve(&c, "opus", t0()).is_some());
+        // Discovery evicts.
+        cat.record_negative("gpt-new", t0(), 300);
+        assert!(cat.is_negative("gpt-new", t0()));
+        cat.replace_source(Sub, "cx-1", [row(Sub, "cx-1", "gpt-new", t0())]);
+        assert!(!cat.is_negative("gpt-new", t0()));
+        assert!(matches!(
+            cat.resolve(&c, "gpt-new", t0()).unwrap().source,
+            RouteSource::Discovered { .. }
+        ));
+        assert!(cat.evict_negative("opus"));
+        assert!(!cat.evict_negative("opus"));
+    }
+
+    #[test]
+    fn negative_cache_is_bounded() {
+        let mut n = NegativeModelCache::new(3);
+        n.insert("a", t0() + Duration::seconds(10), t0());
+        n.insert("b", t0() + Duration::seconds(30), t0());
+        n.insert("c", t0() + Duration::seconds(20), t0());
+        n.insert("d", t0() + Duration::seconds(40), t0());
+        assert_eq!(n.len(), 3);
+        // The soonest-expiring entry went.
+        assert!(!n.contains("a", t0()));
+        assert!(n.contains("d", t0()));
+        // Expired entries go first.
+        n.insert(
+            "e",
+            t0() + Duration::seconds(100),
+            t0() + Duration::seconds(25),
+        );
+        assert_eq!(n.len(), 3);
+        assert!(!n.contains("c", t0() + Duration::seconds(25)));
+        let cat = ModelCatalog::new();
+        for i in 0..(NEGATIVE_CACHE_CAPACITY + 50) {
+            cat.record_negative(&format!("gpt-{i}"), t0(), 300);
+        }
+        assert_eq!(cat.negative_len(), NEGATIVE_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn replace_source_drops_unlisted_rows_and_keeps_first_seen() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        cat.replace_source(
+            Api,
+            "paid-a",
+            [
+                row(Api, "paid-a", "m1", t0()),
+                row(Api, "paid-a", "m2", t0()),
+            ],
+        );
+        cat.upsert_models([row(Api, "paid-b", "m2", t0())]);
+        let later = t0() + Duration::minutes(5);
+        cat.replace_source(Api, "paid-a", [row(Api, "paid-a", "m2", later)]);
+        let rows = cat.discovered();
+        assert_eq!(rows.len(), 2);
+        let a = rows.iter().find(|r| r.source_id == "paid-a").unwrap();
+        assert_eq!((a.first_seen_at, a.last_seen_at), (t0(), later));
+        assert!(cat.resolve_listed(&c, "m1", later).is_none());
+        assert_eq!(cat.remove_source(Api, "paid-b"), 1);
+        assert_eq!(cat.discovered().len(), 1);
+    }
+
+    #[test]
+    fn route_source_serializes_with_a_kind_tag() {
+        let v = serde_json::to_value(RouteSource::Wildcard {
+            pattern: "gpt-*".into(),
+            builtin: true,
+        })
+        .unwrap();
+        assert_eq!(v["kind"], "wildcard");
+        let back: RouteSource = serde_json::from_value(v).unwrap();
+        assert!(back.is_wildcard());
+        assert_eq!(
+            serde_json::to_value(RouteSource::Explicit).unwrap()["kind"],
+            "explicit"
+        );
+    }
+
+    #[test]
+    fn restore_prunes_stale_rows_and_never_touches_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let c = cfg();
+        std::fs::write(&path, c.to_toml().unwrap()).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let cat = ModelCatalog::new();
+        cat.record_discovery(
+            &db,
+            Api,
+            "paid-a",
+            &[("llama-9".into(), Some("Llama 9".into()), false)],
+            t0(),
+        )
+        .unwrap();
+        cat.record_discovery(
+            &db,
+            Api,
+            "paid-a",
+            &[("old".into(), None, false)],
+            t0() - Duration::days(3),
+        )
+        .unwrap();
+        let fresh = ModelCatalog::new();
+        let n = restore_catalog(&c, &db, &fresh, t0()).unwrap();
+        assert_eq!(n, 1);
+        let rows = fresh.discovered();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].display_name.as_deref(), Some("Llama 9"));
+        assert!(fresh.resolve(&c, "llama-9", t0()).is_some());
+        assert_eq!(db.list_discovered_models().unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn efforts_normalize_to_canonical_order_then_ascii() {
+        let raw = [
+            " High ",
+            "low",
+            "zeta",
+            "MAX",
+            "medium",
+            "low",
+            "alpha",
+            "",
+            "bad effort",
+            "x".repeat(33).as_str(),
+            "persistent",
+            "none",
+            "xhigh",
+            "minimal",
+            "ultra",
+        ]
+        .map(String::from);
+        assert_eq!(
+            normalize_efforts(raw),
+            vec![
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+                "alpha",
+                "zeta"
+            ]
+        );
+        assert_eq!(
+            normalize_effort_pair([String::from("low"), String::from("high")], Some(" HIGH ")),
+            (
+                vec!["low".to_string(), "high".to_string()],
+                Some("high".to_string())
+            )
+        );
+        assert_eq!(
+            normalize_effort_pair([String::from("low")], Some("max")).1,
+            None,
+            "a default outside the efforts is dropped"
+        );
+        assert_eq!(
+            normalize_effort_pair(Vec::<String>::new(), Some("max"))
+                .1
+                .as_deref(),
+            Some("max"),
+            "a lone default is kept"
+        );
+        assert!(effort_token_ok("x_1-y"));
+        assert!(!effort_token_ok("X"));
+        assert!(!effort_token_ok(""));
+    }
+
+    #[test]
+    fn disabled_discovering_account_still_wins_while_its_provider_has_another() {
+        // M6: the account that listed the model was disabled later, but its
+        // provider still has an enabled account: subscription wins over the
+        // paid API that lists the same model.
+        let c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "cx-off"
+            provider = "codex"
+            enabled = false
+            [[accounts]]
+            id = "cx-on"
+            provider = "codex"
+
+            [[api_providers]]
+            id = "paid"
+            dialect = "openai_chat"
+            base_url = "https://p.example.invalid/v1"
+            [api_providers.discovery]
+            enabled = true
+            "#,
+        )
+        .unwrap();
+        let cat = ModelCatalog::new();
+        cat.upsert_models([
+            row(Sub, "cx-off", "gpt-9", t0()),
+            row(Api, "paid", "gpt-9", t0()),
+        ]);
+        let r = cat.resolve(&c, "gpt-9", t0()).unwrap();
+        assert!(
+            matches!(
+                &r.source,
+                RouteSource::Discovered {
+                    source_kind: DiscoveredSourceKind::Subscription,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        assert!(r.route.tiers.iter().all(|t| matches!(
+            t.target,
+            TierTarget::SubscriptionPool {
+                provider: SubscriptionProvider::Codex,
+                ..
+            }
+        )));
+        // With no enabled Codex account left, the paid API serves it.
+        let mut off = c.clone();
+        off.accounts.iter_mut().for_each(|a| a.enabled = false);
+        let r = cat.resolve(&off, "gpt-9", t0()).unwrap();
+        assert!(matches!(
+            &r.source,
+            RouteSource::Discovered {
+                source_kind: DiscoveredSourceKind::ApiProvider,
+                ..
+            }
+        ));
+    }
+
+    fn effort_row(
+        kind: DiscoveredSourceKind,
+        src: &str,
+        model: &str,
+        efforts: &[&str],
+        def: Option<&str>,
+    ) -> DiscoveredModel {
+        DiscoveredModel {
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default_effort: def.map(str::to_string),
+            ..row(kind, src, model, t0())
+        }
+    }
+
+    #[test]
+    fn discovered_efforts_prefer_subscriptions_and_union_their_lists() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        cat.upsert_models([
+            effort_row(Sub, "cx-1", "gpt-9", &["low", "high"], Some("high")),
+            effort_row(Sub, "cc-1", "gpt-9", &["medium", "xhigh"], Some("medium")),
+            effort_row(Api, "paid-a", "gpt-9", &["minimal", "max"], Some("max")),
+            effort_row(Api, "paid-a", "llama-9", &["low", "medium"], Some("medium")),
+            effort_row(Sub, "mu-off", "muse-9", &["high"], Some("high")),
+            effort_row(Api, "paid-off", "off-9", &["low"], None),
+        ]);
+        let (e, d) = cat.discovered_efforts(&c, &["gpt-9"], t0());
+        assert_eq!(e, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            d.as_deref(),
+            Some("medium"),
+            "first default by source order (cc-1)"
+        );
+        // API rows count when no subscription row advertises efforts.
+        let (e, d) = cat.discovered_efforts(&c, &["llama-9"], t0());
+        assert_eq!(e, vec!["low", "medium"]);
+        assert_eq!(d.as_deref(), Some("medium"));
+        // Alternate ids (harness / upstream) are searched too, once each.
+        let (e, _) = cat.discovered_efforts(&c, &["nope", "llama-9", "llama-9"], t0());
+        assert_eq!(e, vec!["low", "medium"]);
+        // Sources that may not serve (a Muse provider with no enabled account,
+        // a provider without discovery) and stale rows are ignored.
+        assert!(cat.discovered_efforts(&c, &["muse-9"], t0()).0.is_empty());
+        assert!(cat.discovered_efforts(&c, &["off-9"], t0()).0.is_empty());
+        let late = t0() + Duration::days(30);
+        assert!(cat.discovered_efforts(&c, &["gpt-9"], late).0.is_empty());
+        let mut off = c.clone();
+        off.catalog.enabled = false;
+        assert!(cat.discovered_efforts(&off, &["gpt-9"], t0()).0.is_empty());
+    }
+
+    #[test]
+    fn replace_discovery_persists_drops_unlisted_and_evicts_negatives() {
+        let c = cfg();
+        let db = Database::open_in_memory().unwrap();
+        let cat = ModelCatalog::new();
+        let entry = |id: &str| DiscoveredEntry::new(id);
+        cat.replace_discovery(&db, Sub, "cx-1", vec![entry("gpt-a"), entry("gpt-b")], t0())
+            .unwrap();
+        cat.record_negative("gpt-c", t0(), 300);
+        assert!(cat.is_negative("gpt-c", t0()));
+        let n = cat
+            .replace_discovery(
+                &db,
+                Sub,
+                "cx-1",
+                vec![
+                    DiscoveredEntry {
+                        efforts: vec!["HIGH".into(), "low".into()],
+                        default_effort: Some("Low".into()),
+                        ..entry("gpt-a")
+                    },
+                    entry("gpt-c"),
+                    entry("gpt-c"),
+                    entry(""),
+                    entry("bad id"),
+                    entry("../x"),
+                ],
+                t0(),
+            )
+            .unwrap();
+        assert_eq!(n, 2, "empty, repeated and disallowed ids are dropped");
+        assert!(
+            !cat.is_negative("gpt-c", t0()),
+            "a listed model leaves the negative cache"
+        );
+        let mem: Vec<_> = cat.discovered().into_iter().map(|r| r.model_id).collect();
+        assert_eq!(mem, vec!["gpt-a", "gpt-c"]);
+        let stored = db.list_discovered_models().unwrap();
+        assert_eq!(stored.len(), 2);
+        let a = stored.iter().find(|r| r.model_id == "gpt-a").unwrap();
+        assert_eq!(a.efforts, vec!["low", "high"]);
+        assert_eq!(a.default_effort.as_deref(), Some("low"));
+        assert!(cat.resolve(&c, "gpt-c", t0()).is_some());
+        assert!(cat.resolve_listed(&c, "gpt-b", t0()).is_none());
+        // Passive upserts add without removing.
+        cat.upsert_discovery(&db, Sub, "cx-1", vec![entry("gpt-d")], t0())
+            .unwrap();
+        assert_eq!(db.list_discovered_models().unwrap().len(), 3);
+        assert_eq!(cat.discovered_model_count(), 3);
+    }
+
+    #[test]
+    fn discovered_ids_are_bounded_to_a_safe_charset() {
+        for ok in ["gpt-9", "openai/gpt-9", "models/gemini-9:latest", "a@b+c"] {
+            assert!(discovered_model_id_ok(ok), "{ok}");
+        }
+        let long = "m".repeat(MAX_DISCOVERED_MODEL_LEN + 1);
+        for bad in [
+            "",
+            "a b",
+            "a\tb",
+            "a?b",
+            "a#b",
+            "a%2fb",
+            "../x",
+            "a\\b",
+            "\"q\"",
+            long.as_str(),
+            "modèle",
+        ] {
+            assert!(!discovered_model_id_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn shared_mask_hides_names_longest_first() {
+        assert_eq!(
+            mask_model_ids(
+                "Model GPT-Quota-Max not found; gpt-quota",
+                &["gpt-quota", "gpt-quota-max"]
+            ),
+            "model <model> not found; <model>"
+        );
+        assert_eq!(mask_model_ids("x", &[""]), "x");
+    }
+
+    fn passive(row: DiscoveredModel) -> DiscoveredModel {
+        DiscoveredModel {
+            origin: DiscoveredOrigin::Passive,
+            ..row
+        }
+    }
+
+    fn tier_providers(r: &ResolvedRoute) -> Vec<SubscriptionProvider> {
+        r.route
+            .tiers
+            .iter()
+            .map(|t| match &t.target {
+                TierTarget::SubscriptionPool { provider, .. } => *provider,
+                _ => panic!("api tier"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn poll_metadata_wins_over_passive_capture_and_polls_keep_passive_rows() {
+        let c = cfg();
+        let db = Database::open_in_memory().unwrap();
+        let cat = ModelCatalog::new();
+        let poll = |cat: &ModelCatalog| {
+            cat.replace_discovery(
+                &db,
+                Sub,
+                "cx-1",
+                vec![DiscoveredEntry {
+                    model_id: "gpt-9-codex".into(),
+                    display_name: Some("GPT-9 Codex".into()),
+                    efforts: ["low", "medium", "high", "xhigh"].map(String::from).into(),
+                    default_effort: Some("medium".into()),
+                    ..DiscoveredEntry::default()
+                }],
+                t0(),
+            )
+            .unwrap()
+        };
+        assert_eq!(poll(&cat), 1);
+        // The next session/new offers a subset of efforts, no default, no
+        // name, plus an id the poll never lists.
+        let offered = vec![
+            DiscoveredEntry {
+                model_id: "gpt-9-codex".into(),
+                efforts: ["low", "medium", "high"].map(String::from).into(),
+                ..DiscoveredEntry::default()
+            },
+            DiscoveredEntry {
+                model_id: "gpt-9-codex-alias".into(),
+                efforts: vec!["high".into()],
+                ..DiscoveredEntry::default()
+            },
+        ];
+        assert_eq!(
+            cat.upsert_discovery(&db, Sub, "cx-1", offered, t0())
+                .unwrap(),
+            2
+        );
+        let want = (
+            ["low", "medium", "high", "xhigh"]
+                .map(String::from)
+                .to_vec(),
+            Some("medium".to_string()),
+        );
+        assert_eq!(cat.discovered_efforts(&c, &["gpt-9-codex"], t0()), want);
+        // Passive-only metadata still counts where the poll has none.
+        assert_eq!(
+            cat.discovered_efforts(&c, &["gpt-9-codex-alias"], t0()),
+            (vec!["high".to_string()], None)
+        );
+        // A later poll that does not list the alias keeps it routing.
+        assert_eq!(poll(&cat), 1);
+        assert!(cat.resolve_listed(&c, "gpt-9-codex-alias", t0()).is_some());
+        assert_eq!(cat.discovered_efforts(&c, &["gpt-9-codex"], t0()), want);
+        // One route per model, one source per account (not per origin).
+        let r = cat.resolve_listed(&c, "gpt-9-codex", t0()).unwrap();
+        assert_eq!(
+            r.source,
+            RouteSource::Discovered {
+                source_kind: Sub,
+                sources: vec!["cx-1".into()]
+            }
+        );
+        assert_eq!(r.route.tiers.len(), 1);
+        // Storage holds the same rows; a restart restores both origins.
+        let stored = db.list_discovered_models().unwrap();
+        assert_eq!(stored.len(), 3, "{stored:?}");
+        let restored = ModelCatalog::new();
+        restore_catalog(&c, &db, &restored, t0()).unwrap();
+        assert_eq!(restored.discovered().len(), 3);
+        assert_eq!(
+            restored.discovered_efforts(&c, &["gpt-9-codex"], t0()),
+            want
+        );
+        // Forgetting the source drops both origins everywhere.
+        assert_eq!(cat.forget_source(&db, Sub, "cx-1").unwrap(), 3);
+        assert!(cat.discovered().is_empty());
+        assert!(db.list_discovered_models().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stale_poll_row_yields_to_a_fresh_passive_one() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        let old = t0() - Duration::seconds(c.catalog.stale_ttl_secs as i64 + 60);
+        cat.upsert_models([
+            effort_row(Sub, "cx-1", "gpt-9", &["low", "high"], Some("high")),
+            passive(row(Sub, "cx-1", "gpt-9", t0())),
+        ]);
+        // Make the poll row stale.
+        cat.upsert_models([DiscoveredModel {
+            first_seen_at: old,
+            last_seen_at: old,
+            ..effort_row(Sub, "cx-1", "gpt-9", &["low", "high"], Some("high"))
+        }]);
+        assert!(cat.resolve_listed(&c, "gpt-9", t0()).is_some());
+        assert_eq!(
+            cat.discovered_efforts(&c, &["gpt-9"], t0()),
+            (Vec::new(), None),
+            "stale poll metadata is not served"
+        );
+    }
+
+    #[test]
+    fn listings_with_no_usable_id_change_nothing() {
+        let db = Database::open_in_memory().unwrap();
+        let cat = ModelCatalog::new();
+        cat.replace_discovery(
+            &db,
+            Api,
+            "paid-a",
+            vec![DiscoveredEntry::new("llama-9")],
+            t0(),
+        )
+        .unwrap();
+        for garbage in [
+            vec![],
+            vec![DiscoveredEntry::new("bad id"), DiscoveredEntry::new("../x")],
+        ] {
+            assert_eq!(
+                cat.replace_discovery(&db, Api, "paid-a", garbage.clone(), t0())
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                cat.upsert_discovery(&db, Api, "paid-a", garbage, t0())
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(cat.discovered().len(), 1);
+        assert_eq!(db.list_discovered_models().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn builtin_wildcard_owner_stays_first_when_another_harness_lists_its_family() {
+        let mut c = cfg();
+        let cat = ModelCatalog::new();
+        // Antigravity's list names an undated Claude id and a GPT id that
+        // Claude Code's and Codex's own lists do not.
+        cat.upsert_models([
+            row(Sub, "ag-1", "claude-opus-9", t0()),
+            row(Sub, "ag-1", "gpt-9-sol", t0()),
+            row(Sub, "ag-1", "gemini-9-pro", t0()),
+            row(Sub, "ag-1", "claude-both", t0()),
+            row(Sub, "cc-1", "claude-both", t0()),
+        ]);
+        let claude = cat.resolve(&c, "claude-opus-9", t0()).unwrap();
+        assert_eq!(
+            tier_providers(&claude),
+            vec![
+                SubscriptionProvider::ClaudeCode,
+                SubscriptionProvider::Antigravity
+            ]
+        );
+        assert!(claude.route.tiers.iter().all(|t| matches!(
+            &t.target,
+            TierTarget::SubscriptionPool { harness_model: Some(h), .. } if h == "claude-opus-9"
+        )));
+        assert_eq!(
+            claude.source,
+            RouteSource::Discovered {
+                source_kind: Sub,
+                sources: vec!["ag-1".into()]
+            }
+        );
+        assert_eq!(
+            tier_providers(&cat.resolve(&c, "gpt-9-sol", t0()).unwrap()),
+            vec![
+                SubscriptionProvider::Codex,
+                SubscriptionProvider::Antigravity
+            ]
+        );
+        // Its own family, or the owner listing it too: unchanged.
+        assert_eq!(
+            tier_providers(&cat.resolve(&c, "gemini-9-pro", t0()).unwrap()),
+            vec![SubscriptionProvider::Antigravity]
+        );
+        assert_eq!(
+            tier_providers(&cat.resolve(&c, "claude-both", t0()).unwrap()),
+            vec![
+                SubscriptionProvider::ClaudeCode,
+                SubscriptionProvider::Antigravity
+            ]
+        );
+        // A custom wildcard claiming the name, built-in wildcards off, or
+        // no enabled owner account: the discovering provider alone.
+        let mut custom = c.clone();
+        custom.catalog.wildcards.push(
+            toml::from_str(
+                "pattern = \"claude-opus-*\"\n[[tiers]]\ntarget = { kind = \"subscription_pool\", provider = \"antigravity\" }",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            tier_providers(&cat.resolve(&custom, "claude-opus-9", t0()).unwrap()),
+            vec![SubscriptionProvider::Antigravity]
+        );
+        c.catalog.wildcard_enabled = false;
+        assert_eq!(
+            tier_providers(&cat.resolve(&c, "claude-opus-9", t0()).unwrap()),
+            vec![SubscriptionProvider::Antigravity]
+        );
+        c.catalog.wildcard_enabled = true;
+        for a in c.accounts.iter_mut().filter(|a| a.id == "cc-1") {
+            a.enabled = false;
+        }
+        assert_eq!(
+            tier_providers(&cat.resolve(&c, "claude-opus-9", t0()).unwrap()),
+            vec![SubscriptionProvider::Antigravity]
+        );
+    }
+
+    #[test]
+    fn builtin_owner_is_first_even_when_it_lists_the_model_too() {
+        let mut c = cfg();
+        for a in c.accounts.iter_mut().filter(|a| a.id == "mu-off") {
+            a.enabled = true;
+        }
+        let cat = ModelCatalog::new();
+        // `ALL` order would put Codex before Antigravity and Antigravity
+        // before Muse; the built-in owner of the family leads instead.
+        cat.upsert_models([
+            row(Sub, "cx-1", "gemini-9-pro", t0()),
+            row(Sub, "ag-1", "gemini-9-pro", t0()),
+            row(Sub, "ag-1", "muse-9", t0()),
+            row(Sub, "mu-off", "muse-9", t0()),
+        ]);
+        assert_eq!(
+            tier_providers(&cat.resolve(&c, "gemini-9-pro", t0()).unwrap()),
+            vec![
+                SubscriptionProvider::Antigravity,
+                SubscriptionProvider::Codex
+            ]
+        );
+        assert_eq!(
+            tier_providers(&cat.resolve(&c, "muse-9", t0()).unwrap()),
+            vec![
+                SubscriptionProvider::Muse,
+                SubscriptionProvider::Antigravity
+            ]
+        );
+    }
+
+    #[test]
+    fn display_names_are_trimmed_stripped_and_capped() {
+        assert_eq!(clean_display_name(None), None);
+        assert_eq!(clean_display_name(Some("  \t ".into())), None);
+        assert_eq!(
+            clean_display_name(Some(" GPT\u{0}-9\n Codex \u{202E}\u{200B}".into())).as_deref(),
+            Some("GPT-9 Codex")
+        );
+        assert_eq!(
+            clean_display_name(Some(
+                "Gem\u{00AD}ini\u{061C} 9\u{180E}\u{2028}\u{2029} Pro\u{E0001}\u{E0041}\u{E007F}"
+                    .into()
+            ))
+            .as_deref(),
+            Some("Gemini 9 Pro")
+        );
+        let long = "é".repeat(MAX_DISPLAY_NAME_CHARS + 50);
+        let capped = clean_display_name(Some(long)).unwrap();
+        assert_eq!(capped.chars().count(), MAX_DISPLAY_NAME_CHARS);
+        let row = DiscoveredEntry {
+            model_id: "m".into(),
+            display_name: Some("\u{1b}[31mRed\u{1b}[0m".into()),
+            ..DiscoveredEntry::default()
+        }
+        .into_row(Api, "paid-a", t0());
+        assert_eq!(row.display_name.as_deref(), Some("[31mRed[0m"));
+        assert_eq!(row.origin, DiscoveredOrigin::Poll);
+    }
+}

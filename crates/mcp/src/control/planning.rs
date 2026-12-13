@@ -27,8 +27,11 @@ impl ControlPlane {
         if let Some(d) = horizon_days {
             input.config.horizon_days = d.clamp(1, 30);
         }
-        input.api_fallback_available = cfg.models.iter().any(|m| {
-            m.tiers.iter().any(|t| {
+        // Explicit and discovered routes (M8). A discovered subscription
+        // route never carries an API tier (subscription wins), so a model a
+        // subscription discovered never counts as API fallback here.
+        input.api_fallback_available = self.router.effective_models(&cfg).iter().any(|r| {
+            r.route.tiers.iter().any(|t| {
                 matches!(
                     t.target,
                     pill_router_core::routing::TierTarget::ApiProviderPool { .. }
@@ -66,7 +69,8 @@ impl ControlPlane {
 
         // Pooled remaining capacity per canonical model across its subscription candidates.
         let mut models = Vec::new();
-        for m in &cfg.models {
+        for resolved in self.router.effective_models(&cfg) {
+            let m = &resolved.route;
             let mut remaining = Vec::new();
             let mut api_tiers = 0usize;
             if let Ok(plan) = self.router.plan_readonly(&cfg, &m.model, None) {
@@ -84,6 +88,7 @@ impl ControlPlane {
             let truthful = self.model_capacity(&cfg, &m.model, &capacity);
             models.push(json!({
                 "model": m.model,
+                "source": resolved.source.label(),
                 "subscription_accounts_available": remaining.len(),
                 "pooled_remaining_pct": truthful["pooled_remaining_pct"],
                 "api_fallback_providers": api_tiers,

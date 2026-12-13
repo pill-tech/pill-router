@@ -3,7 +3,7 @@ import { del, patch, post } from "../api/client"
 import type { Account, AccountCapacity, QuotaBucket, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
 import { isStale, shortFill, weekFill, type BarFill } from "../lib/capacity"
 import { ago, bucketLabel, clamp, compact, compareBuckets, httpOauthAllowed, pct, plural, ratioPct, scopeName, skipReason, until, when } from "../lib/format"
-import { spendReset } from "../lib/resets"
+import { resetEffect, spendReset } from "../lib/resets"
 import { invalidate, useResource } from "../lib/resource"
 import { CapBar, StateMark, planName } from "./Capacity"
 import { Button, Confirm, SwitchRow, notifyOk, run } from "./ui"
@@ -210,7 +210,7 @@ export function AccountDrawer({
                         trigger="Use reset"
                         triggerLabel={`Use reset: ${g.label} on ${name}`}
                         title={`Use ${g.label} on ${name}?`}
-                        description={g.restarts_week ? "Clears the limit now and restarts this account's week; its next natural refill is lost." : "Clears the limit now. The account keeps its reset date."}
+                        description={resetEffect(g)}
                         confirmLabel="Use reset"
                         agentNote={`Redeems banked reset ${g.label} on ${name}`}
                         disabled={blocked}

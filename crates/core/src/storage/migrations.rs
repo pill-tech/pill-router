@@ -202,9 +202,64 @@ CREATE TABLE session_affinity (
 CREATE INDEX idx_session_affinity_last_used ON session_affinity(last_used_at);
 "#,
     ),
+    (
+        4,
+        r#"
+-- Models providers listed (the dynamic model catalog). Never written to the
+-- config file. Timestamps are fixed-width RFC 3339 UTC so they sort as text.
+CREATE TABLE discovered_models (
+    source_kind TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    display_name TEXT,
+    image_generation INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (source_kind, source_id, model_id)
+);
+CREATE INDEX idx_discovered_models_model ON discovered_models(model_id);
+CREATE INDEX idx_discovered_models_last_seen ON discovered_models(last_seen_at);
+"#,
+    ),
+    (
+        5,
+        r#"
+-- How a row was learned (`poll`: a model list the router asked for,
+-- replaced as a whole; `passive`: models a harness offered in passing,
+-- only added or refreshed), part of the key so the two never overwrite
+-- each other. Reasoning efforts a source advertises for a model (JSON
+-- array of names) and its default effort; NULL: none advertised. Existing
+-- rows came from polls.
+CREATE TABLE discovered_models_v5 (
+    source_kind TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'poll',
+    model_id TEXT NOT NULL,
+    display_name TEXT,
+    image_generation INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    efforts_json TEXT,
+    default_effort TEXT,
+    PRIMARY KEY (source_kind, source_id, origin, model_id)
+);
+INSERT INTO discovered_models_v5(source_kind, source_id, origin, model_id, display_name, image_generation, first_seen_at, last_seen_at)
+    SELECT source_kind, source_id, 'poll', model_id, display_name, image_generation, first_seen_at, last_seen_at
+    FROM discovered_models;
+DROP TABLE discovered_models;
+ALTER TABLE discovered_models_v5 RENAME TO discovered_models;
+CREATE INDEX idx_discovered_models_model ON discovered_models(model_id);
+CREATE INDEX idx_discovered_models_last_seen ON discovered_models(last_seen_at);
+"#,
+    ),
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    migrate_to(conn, i64::MAX)
+}
+
+/// Apply pending migrations up to and including `target`.
+pub(crate) fn migrate_to(conn: &Connection, target: i64) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
     )?;
@@ -214,7 +269,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         |r| r.get(0),
     )?;
     for (version, sql) in MIGRATIONS {
-        if *version > current {
+        if *version > current && *version <= target {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let applied = conn.execute_batch(sql).and_then(|_| {
                 conn.execute(
