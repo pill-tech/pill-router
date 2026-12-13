@@ -1390,7 +1390,8 @@ async fn terse_oauth_429_with_client_tools_skips_acp_and_fails_over() {
     assert_eq!(api_rec.count(), 1);
     // The harness cannot run client tools: it is never tried.
     assert!(backend.calls().is_empty());
-    assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
+    // A refusal of the request's shape, not of the account: never locked.
+    assert_eq!(lock_kind(&h, "acct:cc"), None);
 }
 
 #[tokio::test]
@@ -1800,4 +1801,351 @@ async fn terse_429_harness_rate_limit_after_text_fails_over_without_the_memo() {
         errors.iter().all(|e| !e.message.contains("None")),
         "{errors:?}"
     );
+}
+
+// ------------------- terse 429 on a request the harness cannot take over
+
+/// Bearer token of pool account `id`.
+fn pool_token(id: &str) -> String {
+    format!("at-pool-{id}")
+}
+
+/// A mock Anthropic `/v1/messages` for a pool of HTTP OAuth accounts: each
+/// call is answered by `reply(account, body, nth call overall)` and its
+/// account recorded, in order.
+async fn anthropic_pool_mock<F>(reply: F) -> (String, Arc<Mutex<Vec<String>>>)
+where
+    F: Fn(&str, &serde_json::Value, usize) -> Response + Send + Sync + 'static,
+{
+    let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+    let reply = Arc::new(reply);
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let hits = hits.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let hits = hits.clone();
+                let reply = reply.clone();
+                async move {
+                    let token = h["authorization"]
+                        .to_str()
+                        .unwrap()
+                        .trim_start_matches("Bearer ")
+                        .to_string();
+                    let acct = token.trim_start_matches("at-pool-").to_string();
+                    let body: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                    let n = {
+                        let mut hits = hits.lock().unwrap();
+                        hits.push(acct.clone());
+                        hits.len() - 1
+                    };
+                    reply(&acct, &body, n)
+                }
+            }
+        }),
+    );
+    (spawn(app).await, hits)
+}
+
+/// A terse 429 for requests carrying client tools, a normal reply otherwise.
+fn refuse_tools(_: &str, body: &serde_json::Value, _: usize) -> Response {
+    if body.get("tools").is_some() {
+        json_resp(429, terse_429_body())
+    } else {
+        json_resp(200, oauth_ok_body())
+    }
+}
+
+/// An Anthropic Messages API provider that answers every call with `status`.
+async fn anthropic_api_status_mock(status: u16) -> (String, Recorder) {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(
+                        status,
+                        json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
+                    )
+                }
+            }
+        }),
+    );
+    (spawn(app).await, rec)
+}
+
+/// `claude-haiku-5-5` on the HTTP OAuth Claude Code accounts `ids` (in that
+/// priority order, each with its own token), then optionally an Anthropic
+/// API provider tier `an`. The ACP harness is configured, as in production.
+fn claude_oauth_pool_harness(
+    anthropic_base: &str,
+    ids: &[&str],
+    api_base: Option<&str>,
+) -> Harness {
+    let mut toml = format!(
+        r#"
+        [pollers]
+        anthropic_base_url = "{anthropic_base}"
+        "#
+    );
+    for id in ids {
+        toml.push_str(&format!(
+            r#"
+        [[accounts]]
+        id = "{id}"
+        provider = "claude_code"
+        http_oauth_enabled = true
+        "#
+        ));
+    }
+    if let Some(api) = api_base {
+        toml.push_str(&format!(
+            r#"
+        [[api_providers]]
+        id = "an"
+        dialect = "anthropic_messages"
+        base_url = "{api}"
+        "#
+        ));
+    }
+    toml.push_str(
+        r#"
+        [[models]]
+        model = "claude-haiku-5-5"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = { kind = "subscription_pool", provider = "claude_code" }
+        "#,
+    );
+    if api_base.is_some() {
+        toml.push_str(
+            r#"
+        [[models.tiers]]
+        target = { kind = "api_provider_pool", providers = ["an"] }
+        "#,
+        );
+    }
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            backend: Some(Arc::new(AcpBackend::new(AcpReply::Text)) as Arc<dyn SubscriptionBackend>),
+            clock: None,
+        },
+    );
+    for id in ids {
+        h.db.upsert_account(id, SubscriptionProvider::ClaudeCode, "", "active")
+            .unwrap();
+        let cred = OAuthCredential {
+            access_token: pool_token(id).into(),
+            ..Default::default()
+        };
+        h.db.set_account_credential(&h.vault, id, &cred.to_secret(), None)
+            .unwrap();
+    }
+    h
+}
+
+fn bound_account(h: &Harness, session: &str) -> Option<String> {
+    h.router.affinity().peek(
+        "claude-haiku-5-5",
+        session,
+        h.router.now(),
+        Duration::hours(1),
+    )
+}
+
+fn transient_streak(h: &Harness, key: &str) -> u32 {
+    h.router.locks().transient_streak(key)
+}
+
+#[tokio::test]
+async fn terse_oauth_429_with_client_tools_does_not_lock_or_fanout_and_returns_400() {
+    let (anthropic, hits) = anthropic_pool_mock(refuse_tools).await;
+    let h = claude_oauth_pool_harness(&anthropic, &["cc1", "cc2", "cc3"], None);
+
+    // A warm Claude Code session on `cc1`.
+    let (status, _, body) = h
+        .post_with(
+            "/v1/messages",
+            haiku_request(false),
+            &[("x-claude-code-session-id", "warm")],
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(bound_account(&h, "warm").as_deref(), Some("acct:cc1"));
+    assert_eq!(*hits.lock().unwrap(), ["cc1"]);
+
+    for n in 1..=5 {
+        let (status, hd, body) = h
+            .post_with(
+                "/v1/messages",
+                with_tools(haiku_request(false)),
+                &[("x-claude-code-session-id", "tools-client")],
+            )
+            .await;
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(status, 400, "{text}");
+        assert_eq!(hd["x-pill-router-error"], "oauth_terse_429_unsupported");
+        assert_eq!(hd["x-should-retry"], "false");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{text}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("`claude-haiku-5-5`"), "{msg}");
+        assert!(msg.contains("client-side tools"), "{msg}");
+        for id in ["cc1", "cc2", "cc3"] {
+            assert!(!text.contains(id), "{text}");
+        }
+
+        // One HTTP OAuth call per request: no fanout to `cc2` or `cc3`.
+        assert_eq!(hits.lock().unwrap().len(), 1 + n);
+        assert!(hits.lock().unwrap()[1..].iter().all(|a| a == "cc1"));
+        // No account locked, and no transient strike toward escalation.
+        for key in ["acct:cc1", "acct:cc2", "acct:cc3"] {
+            assert_eq!(lock_kind(&h, key), None, "{key} after {n}");
+            assert_eq!(transient_streak(&h, key), 0, "{key} after {n}");
+        }
+        // One visible refusal per request, nothing else.
+        let errs = errors(&h);
+        assert_eq!(errs.len(), n, "{errs:?}");
+        for e in &errs {
+            assert_eq!(e.kind, "oauth_terse_429_unfallbackable", "{e:?}");
+            assert_eq!(e.status, Some(429), "{e:?}");
+            assert_eq!(e.provenance, ErrorProvenance::Upstream, "{e:?}");
+            assert_eq!(e.target.as_deref(), Some("acct:cc1"), "{e:?}");
+            assert_eq!(e.model.as_deref(), Some("claude-haiku-5-5"), "{e:?}");
+        }
+        assert_eq!(errors_of_kind(&h, "transient"), 0);
+        assert_eq!(errors_of_kind(&h, "all_targets_failed"), 0);
+    }
+
+    // The warm session keeps its account and its next turn is served there.
+    assert_eq!(bound_account(&h, "warm").as_deref(), Some("acct:cc1"));
+    let (status, _, _) = h
+        .post_with(
+            "/v1/messages",
+            haiku_request(false),
+            &[("x-claude-code-session-id", "warm")],
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(hits.lock().unwrap().last().map(String::as_str), Some("cc1"));
+    assert_eq!(bound_account(&h, "warm").as_deref(), Some("acct:cc1"));
+}
+
+#[tokio::test]
+async fn terse_oauth_429_with_client_tools_fails_over_to_api_provider_without_locking_oauth() {
+    let (anthropic, hits) = anthropic_pool_mock(refuse_tools).await;
+    let (api, api_rec) = anthropic_api_mock().await;
+    let h = claude_oauth_pool_harness(&anthropic, &["cc1", "cc2"], Some(&api));
+    assert_eq!(
+        reply_text(&h, with_tools(haiku_request(false))).await,
+        "via api"
+    );
+    // `cc2` is skipped without a request.
+    assert_eq!(*hits.lock().unwrap(), ["cc1"]);
+    assert_eq!(api_rec.count(), 1);
+    assert_eq!(lock_kind(&h, "acct:cc1"), None);
+    assert_eq!(lock_kind(&h, "acct:cc2"), None);
+    let errs = errors(&h);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].kind, "oauth_terse_429_unfallbackable");
+}
+
+#[tokio::test]
+async fn terse_oauth_429_with_client_tools_and_failing_api_provider_returns_503() {
+    let (anthropic, hits) = anthropic_pool_mock(refuse_tools).await;
+    let (api, api_rec) = anthropic_api_status_mock(503).await;
+    let h = claude_oauth_pool_harness(&anthropic, &["cc1"], Some(&api));
+    let (status, hd, body) = h
+        .post("/v1/messages", with_tools(haiku_request(false)))
+        .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    // The API provider may serve a retry: retryable, never the 400.
+    assert_eq!(status, 503, "{text}");
+    assert!(hd.get("x-pill-router-error").is_none(), "{hd:?}");
+    assert_eq!(*hits.lock().unwrap(), ["cc1"]);
+    assert!(api_rec.count() >= 1);
+    assert_eq!(lock_kind(&h, "acct:cc1"), None);
+    assert_eq!(errors_of_kind(&h, "oauth_terse_429_unfallbackable"), 1);
+}
+
+#[tokio::test]
+async fn terse_oauth_429_with_client_tools_and_skipped_api_provider_returns_503() {
+    let (anthropic, hits) = anthropic_pool_mock(refuse_tools).await;
+    let (api, api_rec) = anthropic_api_mock().await;
+    let h = claude_oauth_pool_harness(&anthropic, &["cc1"], Some(&api));
+    // The API provider is out for now: the plan skips it.
+    let now = h.router.now();
+    h.router.locks().observe_rejection(
+        "api:an",
+        LockKind::Transient,
+        now,
+        now + Duration::minutes(10),
+        "overloaded",
+    );
+    let (status, hd, body) = h
+        .post("/v1/messages", with_tools(haiku_request(false)))
+        .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 503, "{text}");
+    assert!(hd.get("x-pill-router-error").is_none(), "{hd:?}");
+    assert_eq!(*hits.lock().unwrap(), ["cc1"]);
+    assert_eq!(api_rec.count(), 0);
+    assert_eq!(lock_kind(&h, "acct:cc1"), None);
+    assert_eq!(errors_of_kind(&h, "oauth_terse_429_unfallbackable"), 1);
+}
+
+#[tokio::test]
+async fn real_rate_limit_429_with_client_tools_still_locks_and_fails_over() {
+    let descriptive = || {
+        json_resp(
+            429,
+            json!({"type": "error", "error": {
+                "type": "rate_limit_error",
+                "message": "This request would exceed your account's rate limit. Please try again later."
+            }}),
+        )
+    };
+    let rejected = || {
+        let mut r = json_resp(429, terse_429_body());
+        let reset = (Utc::now() + Duration::hours(3)).timestamp().to_string();
+        r.headers_mut().insert(
+            "anthropic-ratelimit-unified-status",
+            "rejected".parse().unwrap(),
+        );
+        r.headers_mut()
+            .insert("anthropic-ratelimit-unified-reset", reset.parse().unwrap());
+        r
+    };
+    for (name, limited) in [
+        ("descriptive", descriptive as fn() -> Response),
+        ("rejected", rejected),
+    ] {
+        let (anthropic, hits) = anthropic_pool_mock(move |acct, _, _| {
+            if acct == "cc1" {
+                limited()
+            } else {
+                json_resp(200, oauth_ok_body())
+            }
+        })
+        .await;
+        let h = claude_oauth_pool_harness(&anthropic, &["cc1", "cc2"], None);
+        assert_eq!(
+            reply_text(&h, with_tools(haiku_request(false))).await,
+            "via oauth",
+            "{name}"
+        );
+        assert_eq!(*hits.lock().unwrap(), ["cc1", "cc2"], "{name}");
+        assert!(lock_kind(&h, "acct:cc1").is_some(), "{name}");
+        assert_eq!(lock_kind(&h, "acct:cc2"), None, "{name}");
+        assert_eq!(
+            errors_of_kind(&h, "oauth_terse_429_unfallbackable"),
+            0,
+            "{name}"
+        );
+    }
 }
