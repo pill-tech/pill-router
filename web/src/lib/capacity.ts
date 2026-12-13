@@ -1,0 +1,562 @@
+import type {
+  Account,
+  AccountCapacity,
+  AccountState,
+  FamilyCapacity,
+  OverviewResponse,
+  PoolCapacitySnapshot,
+  PreviewTarget,
+  Provider,
+  ProviderCapacity,
+  QuotaBucket,
+  RoutePreview,
+  Runway,
+  ScopedCapCapacity,
+  StateCounts,
+} from "../api/types"
+import { PROVIDERS, clamp, clock, pct, providerShort, scopeName, when } from "./format"
+import { runwayLabel, runwayState } from "./runway"
+
+/** A snapshot older than this reads as stale. */
+export const STALE_MS = 15 * 60_000
+/** Above this many accounts a provider opens in Wall mode. */
+export const WALL_AT = 12
+/** Mirrors `LOW_USABLE_PCT` in the planner. */
+export const LOW_USABLE_PCT = 5
+
+const round1 = (n: number) => Math.round(n * 10) / 10
+/** True when `pct()` would print 0%, so a "0% usable" reading never sits beside a nonzero runway. */
+export const showsZero = (n: number) => Math.round(n) <= 0
+
+// ------------------------------------------------------------------ state words
+
+export type Glyph = "●" | "◐" | "○" | "⊘"
+export type StateTone = "ready" | "waiting" | "spent" | "blocked"
+
+export const STATE_TONE: Record<AccountState, StateTone> = {
+  ready: "ready",
+  waiting_5h: "waiting",
+  week_spent: "spent",
+  group_spent: "spent",
+  needs_signin: "blocked",
+  locked: "blocked",
+  disabled: "blocked",
+}
+
+export const TONE_GLYPH: Record<StateTone, Glyph> = { ready: "●", waiting: "◐", spent: "○", blocked: "⊘" }
+
+export const STATE_WORD: Record<AccountState, string> = {
+  ready: "Ready",
+  waiting_5h: "Waiting on 5h",
+  week_spent: "Week spent",
+  group_spent: "Group spent",
+  needs_signin: "Needs sign-in",
+  locked: "Locked",
+  disabled: "Disabled",
+}
+
+export const glyphOf = (s: AccountState): Glyph => TONE_GLYPH[STATE_TONE[s]]
+
+/** True when the account's last poll is older than 15 minutes. */
+export function isStale(updatedAt: string | null | undefined, now: number): boolean {
+  if (!updatedAt) return false
+  return now - Date.parse(updatedAt) > STALE_MS
+}
+
+/**
+ * `Opus spent · Sonnet ready`: only when some model group is out on this account. A group whose week is gone is
+ * "spent"; one only behind a full 5h window or flagged by the provider is "unavailable" (its week may be intact).
+ */
+export function scopeDivergence(a: AccountCapacity): string | null {
+  if (a.exhausted_scopes.length === 0) return null
+  const exhausted = new Set(a.exhausted_scopes)
+  const weekGone = (scope: string) =>
+    a.scoped_caps.some((c) => c.scope === scope && c.left_pct <= 0) || a.families.some((f) => f.family === scope && f.week_left_pct != null && f.week_left_pct <= 0)
+  const spentNames = [...new Set(a.exhausted_scopes.filter(weekGone).map(scopeName))]
+  const outNames = [...new Set(a.exhausted_scopes.filter((s) => !weekGone(s)).map(scopeName))].filter((n) => !spentNames.includes(n))
+  const open = [
+    ...a.scoped_caps.filter((c) => !exhausted.has(c.scope) && c.eligible).map((c) => c.scope),
+    ...a.families.filter((f) => !exhausted.has(f.family) && f.eligible && (f.week_left_pct ?? 100) > 0).map((f) => f.family),
+  ].map(scopeName)
+  const head = [spentNames.length ? `${spentNames.join(", ")} spent` : null, outNames.length ? `${outNames.join(", ")} unavailable` : null].filter(Boolean).join(" · ")
+  const rest = [...new Set(open)]
+  // Every group out is no divergence: the state already says so.
+  if (a.state !== "ready") return rest.length ? head : null
+  return rest.length ? `${head} · ${rest.join(", ")} ready` : `${head} · others ready`
+}
+
+/** When the account comes back, as a short time: `14:20` today, `Tue 09:00` later. */
+export function backAt(iso: string | null | undefined, now: number): string | null {
+  if (!iso) return null
+  const t = Date.parse(iso)
+  if (t <= now) return null
+  const sameDay = new Date(t).toDateString() === new Date(now).toDateString()
+  return sameDay ? clock(iso) : when(iso, now)
+}
+
+// ------------------------------------------------------------------ capacity grammar
+
+/** Solid (spendable now) and hatched (there, but out of reach now) shares of one bar, 0..100. */
+export interface BarFill {
+  solid: number
+  hatched: number
+}
+
+const NO_FILL: BarFill = { solid: 0, hatched: 0 }
+
+/** The 5h bar: what the 5h window holds, solid only where it can be spent now. Null for weekly-only accounts. */
+export function shortFill(a: AccountCapacity): BarFill | null {
+  if (a.short_left_pct == null) return null
+  if (!a.quota_known) return NO_FILL
+  const left = clamp(a.short_left_pct)
+  const solid = Math.min(left, clamp(a.usable_now_pct))
+  return { solid, hatched: Math.max(0, left - solid) }
+}
+
+/**
+ * The week bar: solid is spendable now, hatched is weekly room a full 5h window or a gate traps. An account
+ * never polled draws no ink: the router reports it as fully usable, but nothing is known yet.
+ */
+export function weekFill(a: AccountCapacity): BarFill {
+  if (!a.quota_known) return NO_FILL
+  const solid = clamp(a.usable_now_pct)
+  const week = a.week_left_pct == null ? solid + a.trapped_week_pct : a.week_left_pct
+  return { solid, hatched: Math.max(0, Math.min(clamp(a.trapped_week_pct), clamp(week) - solid)) }
+}
+
+export interface Segment {
+  account: AccountCapacity
+  /** Share of the strip, 0..1, from `tier_weight / total_weight`. */
+  share: number
+  now: BarFill
+  week: BarFill
+}
+
+/** Segments of a provider's pool strips: every enabled account, sized by plan weight, in the same order for both strips. */
+export function poolSegments(accounts: AccountCapacity[]): Segment[] {
+  const on = accounts.filter((a) => a.enabled)
+  const total = on.reduce((s, a) => s + a.tier_weight, 0)
+  if (total <= 0) return []
+  return on.map((a) => ({
+    account: a,
+    share: a.tier_weight / total,
+    now: shortFill(a) ?? (a.quota_known ? { solid: clamp(a.usable_now_pct), hatched: 0 } : NO_FILL),
+    week: weekFill(a),
+  }))
+}
+
+// ------------------------------------------------------------------ client-side capacity (older routers, demo)
+
+const future = (iso: string | null | undefined, now: number) => (iso && Date.parse(iso) > now ? iso : null)
+
+function readBucket(b: QuotaBucket | undefined, now: number): { left: number | null; resets: string | null } {
+  if (!b) return { left: null, resets: null }
+  const resets = b.resets_at
+  if (resets && Date.parse(resets) <= now) return { left: 100, resets: null }
+  return { left: clamp(100 - b.used_pct), resets }
+}
+
+/** Mirrors the planner's `nominal_tier_weight`. */
+export function tierWeight(tier: string): number {
+  const t = tier.trim().toLowerCase().replace(/-/g, "_")
+  const known: Record<string, number> = {
+    free: 0.2,
+    "": 1,
+    pro: 1,
+    plus: 1,
+    standard: 1,
+    individual: 1,
+    team: 1.5,
+    business: 2,
+    enterprise: 2,
+    max_5x: 5,
+    max5x: 5,
+    max: 5,
+    max_20x: 20,
+    max20x: 20,
+    ultra: 10,
+  }
+  if (t in known) return known[t]!
+  const n = Number(t.replace(/x$/, "").split("_").pop())
+  return Number.isFinite(n) && n > 0 ? n : 1
+}
+
+/**
+ * Truthful capacity of one account from its buckets, like the router's snapshot: usable now is bounded by
+ * every window (never an average), and weekly room behind a full 5h window counts as trapped.
+ */
+export function deriveAccountCapacity(a: Account, now: number, routeRank: number | null = null): AccountCapacity {
+  const general = (kind: string) => a.buckets.find((b) => b.key === kind)
+  const fams = new Map<string, { five?: QuotaBucket; week?: QuotaBucket }>()
+  for (const b of a.buckets) {
+    const [kind, scope = ""] = b.key.split(":")
+    if (kind === "family_five_hour" || kind === "family_seven_day") {
+      const f = fams.get(scope) ?? {}
+      if (kind === "family_five_hour") f.five = b
+      else f.week = b
+      fams.set(scope, f)
+    }
+  }
+  const families: FamilyCapacity[] = [...fams.entries()].map(([family, f]) => {
+    const s = readBucket(f.five, now)
+    const w = readBucket(f.week, now)
+    const usable = Math.min(s.left ?? 100, w.left ?? 100)
+    const flagged = [f.five, f.week].find((b) => b && b.eligible === false)
+    return {
+      family,
+      short_left_pct: s.left,
+      short_resets_at: s.resets,
+      week_left_pct: w.left,
+      week_resets_at: w.resets,
+      usable_now_pct: round1(usable),
+      trapped_week_pct: round1(w.left == null ? 0 : Math.max(0, w.left - usable)),
+      eligible: !flagged,
+      ineligible_reason: flagged ? (flagged.ineligible_reason ?? "INELIGIBLE") : null,
+    }
+  })
+  const scoped_caps: ScopedCapCapacity[] = a.buckets
+    .filter((b) => b.key.startsWith("scoped_weekly:"))
+    .map((b) => {
+      const r = readBucket(b, now)
+      const exhausted = (r.left ?? 100) <= 0
+      return {
+        scope: b.key.slice("scoped_weekly:".length),
+        left_pct: round1(r.left ?? 100),
+        resets_at: r.resets,
+        independent: !!b.independent,
+        eligible: b.eligible !== false && !exhausted,
+        ineligible_reason: b.eligible === false ? (b.ineligible_reason ?? "INELIGIBLE") : exhausted ? "EXHAUSTED" : null,
+      }
+    })
+  const exhausted_scopes = [
+    ...scoped_caps.filter((c) => !c.eligible).map((c) => c.scope),
+    ...families.filter((f) => !f.eligible || (f.week_left_pct ?? 100) <= 0).map((f) => f.family),
+  ]
+
+  let shortLeft: number | null
+  let shortResets: string | null
+  let weekLeft: number | null
+  let weekResets: string | null
+  let usable: number
+  let state: AccountState = "ready"
+  let unlockAt: string | null = null
+  let unlockAdds = 0
+  let binding: string | null = null
+  if (families.length > 0) {
+    const mean = (xs: Array<number | null>) => {
+      const v = xs.filter((x): x is number => x != null)
+      return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null
+    }
+    const soonest = (xs: Array<string | null>) => xs.filter((x): x is string => !!x).sort()[0] ?? null
+    shortLeft = mean(families.map((f) => f.short_left_pct))
+    weekLeft = mean(families.map((f) => f.week_left_pct))
+    shortResets = soonest(families.map((f) => f.short_resets_at))
+    weekResets = soonest(families.map((f) => f.week_resets_at))
+    usable = families.reduce((s, f) => s + (f.eligible ? f.usable_now_pct : 0), 0) / families.length
+    const room = (f: FamilyCapacity) => (f.week_left_pct ?? 100) > 0
+    if (families.every((f) => !room(f))) {
+      state = "week_spent"
+      unlockAt = weekResets
+      unlockAdds = (100 * families.filter((f) => f.week_resets_at === weekResets).length) / families.length
+    } else if (families.every((f) => !f.eligible || !room(f)) && families.some((f) => !f.eligible && room(f))) {
+      state = "group_spent"
+    } else if (families.every((f) => f.usable_now_pct <= 0 || !f.eligible)) {
+      state = "waiting_5h"
+      const next = families.filter((f) => f.eligible && room(f) && f.short_resets_at).sort((x, y) => Date.parse(x.short_resets_at!) - Date.parse(y.short_resets_at!))[0]
+      if (next) {
+        unlockAt = next.short_resets_at
+        unlockAdds = (next.week_left_pct ?? 100) / families.length
+      }
+    }
+  } else {
+    const s = readBucket(general("five_hour"), now)
+    const w = readBucket(general("seven_day"), now)
+    const sp = readBucket(general("spend_cap"), now)
+    shortLeft = s.left
+    shortResets = s.resets
+    weekLeft = w.left
+    weekResets = w.resets
+    usable = Math.min(s.left ?? 100, w.left ?? 100, sp.left ?? 100)
+    binding = s.left == null && w.left == null ? null : s.left != null && (w.left == null || s.left < w.left) ? "five_hour" : "seven_day"
+    if (sp.left != null && sp.left < Math.min(s.left ?? 100, w.left ?? 100)) binding = "spend_cap"
+    if ((w.left ?? 100) <= 0 || (sp.left ?? 100) <= 0) {
+      state = "week_spent"
+      unlockAt = (w.left ?? 100) <= 0 ? w.resets : sp.resets
+      unlockAdds = 100
+    } else if ((s.left ?? 100) <= 0) {
+      state = "waiting_5h"
+      unlockAt = s.resets
+      unlockAdds = Math.min(100, w.left ?? 100, sp.left ?? 100)
+    }
+  }
+  let trapped = weekLeft == null ? 0 : Math.max(0, weekLeft - usable)
+
+  const lockUntil = a.lock && Date.parse(a.lock.until) > now ? a.lock.until : null
+  const gate: AccountState | null = !a.enabled ? "disabled" : a.needs_signin || a.validation_required ? "needs_signin" : lockUntil ? "locked" : null
+  if (gate) {
+    if (gate === "locked") {
+      binding = "lock"
+      unlockAt = lockUntil
+      unlockAdds = usable
+    } else {
+      binding = null
+      unlockAt = null
+      unlockAdds = 0
+    }
+    state = gate
+    trapped = a.enabled ? (weekLeft ?? 0) : 0
+    usable = 0
+  }
+  const quotaKnown = a.buckets.length > 0
+  if (!quotaKnown && !gate) {
+    usable = 0
+    trapped = 0
+  }
+  const u = round1(clamp(usable))
+  const unlock = future(unlockAt, now)
+  return {
+    account_id: a.id,
+    label: a.label.trim() || a.id,
+    provider: a.provider,
+    plan_tier: a.plan_tier.trim(),
+    enabled: a.enabled,
+    tier_weight: tierWeight(a.plan_tier),
+    calibrated: false,
+    calibration_source: "nominal",
+    quota_known: quotaKnown,
+    state,
+    low: state === "ready" && quotaKnown && u > 0 && u <= LOW_USABLE_PCT,
+    binding,
+    short_left_pct: shortLeft == null ? null : round1(shortLeft),
+    short_resets_at: shortResets,
+    week_left_pct: weekLeft == null ? null : round1(weekLeft),
+    week_resets_at: weekResets,
+    usable_now_pct: u,
+    trapped_week_pct: round1(clamp(trapped)),
+    unlock_at: unlock,
+    unlock_adds_pct: unlock ? round1(clamp(unlockAdds)) : 0,
+    route_rank: routeRank,
+    scoped_caps,
+    families,
+    exhausted_scopes,
+    updated_at: a.last_checked_at,
+  }
+}
+
+export function stateCounts(accounts: AccountCapacity[]): StateCounts {
+  const c: StateCounts = { total: 0, enabled: 0, ready: 0, low: 0, waiting_5h: 0, week_spent: 0, group_spent: 0, locked: 0, needs_signin: 0, disabled: 0 }
+  for (const a of accounts) {
+    c.total++
+    if (a.enabled) c.enabled++
+    c[a.state]++
+    if (a.low) c.low++
+  }
+  return c
+}
+
+/** Tier-weighted pool of one provider, as the router computes it. */
+export function deriveProviderCapacity(provider: Provider, accounts: AccountCapacity[], runway?: Runway): ProviderCapacity {
+  const mine = accounts.filter((a) => a.provider === provider)
+  const on = mine.filter((a) => a.enabled)
+  const total = on.reduce((s, a) => s + a.tier_weight, 0)
+  const usable = total > 0 ? on.reduce((s, a) => s + a.tier_weight * a.usable_now_pct, 0) / total : 0
+  const week = total > 0 ? on.reduce((s, a) => s + a.tier_weight * (a.week_left_pct ?? a.usable_now_pct), 0) / total : 0
+  const next = on
+    .filter((a) => a.unlock_at && a.unlock_adds_pct > 0)
+    .sort((x, y) => Date.parse(x.unlock_at!) - Date.parse(y.unlock_at!))[0]
+  return {
+    provider,
+    total_weight: total,
+    usable_now_pct: round1(usable),
+    week_left_pct: round1(week),
+    trapped_week_pct: round1(Math.max(0, week - usable)),
+    counts: stateCounts(mine),
+    next_unlock: next
+      ? {
+          at: next.unlock_at!,
+          account_id: next.account_id,
+          account_label: next.label,
+          kind: next.state,
+          adds_account_pct: next.unlock_adds_pct,
+          adds_pool_pct: total > 0 ? round1((next.unlock_adds_pct * next.tier_weight) / total) : 0,
+        }
+      : null,
+    calibrated: on.length > 0 && on.every((a) => a.calibrated),
+    calibration_source: on.every((a) => a.calibration_source === "measured") && on.length > 0 ? "measured" : "nominal",
+    dry_at: runway?.runs_dry_at ?? null,
+    dry_at_with_resets: runway?.runs_dry_at_with_resets ?? null,
+    days_runway: runway ? runway.days_runway : null,
+    days_runway_with_resets: runway ? runway.days_runway_with_resets : null,
+    has_demand: runway?.has_demand ?? false,
+    model_groups: [],
+  }
+}
+
+export function deriveSnapshot(accounts: Account[], runway: Runway[], now: number): PoolCapacitySnapshot {
+  const caps = accounts.map((a) => deriveAccountCapacity(a, now))
+  const providers = providerOrder(caps.map((a) => a.provider)).map((p) =>
+    deriveProviderCapacity(
+      p,
+      caps,
+      runway.find((r) => r.provider === p),
+    ),
+  )
+  return { generated_at: new Date(now).toISOString(), providers, accounts: caps }
+}
+
+/** Known providers in their usual order, then any others. */
+export function providerOrder(list: Provider[]): Provider[] {
+  const known = PROVIDERS.filter((p) => list.includes(p))
+  return [...known, ...[...new Set(list)].filter((p) => !PROVIDERS.includes(p))]
+}
+
+/** The router's snapshot when it sends one, else the same numbers worked out here from the accounts. */
+export function snapshotOf(ov: OverviewResponse, now: number): PoolCapacitySnapshot {
+  if (ov.capacity && Array.isArray(ov.capacity.accounts)) return ov.capacity
+  return deriveSnapshot(ov.accounts, ov.summary.runway, now)
+}
+
+/** The gate an account's own flags put it behind, if any. */
+function gateOf(a: Account): AccountState | null {
+  if (!a.enabled) return "disabled"
+  if (a.needs_signin || a.validation_required) return "needs_signin"
+  return null
+}
+
+/**
+ * Capacity of each account: the snapshot's entry while it agrees with the account's own flags (a sign-in or
+ * a switch can land before the next snapshot), otherwise one worked out from the account.
+ */
+export function capacityFor(accounts: Account[], snapshot: PoolCapacitySnapshot | null | undefined, now: number): Map<string, AccountCapacity> {
+  const out = new Map<string, AccountCapacity>()
+  for (const a of accounts) {
+    const c = snapshot?.accounts.find((x) => x.account_id === a.id)
+    const gate = gateOf(a)
+    const agrees = c && c.enabled === a.enabled && (gate === null ? c.state !== "disabled" && c.state !== "needs_signin" : c.state === gate)
+    out.set(a.id, agrees ? c : deriveAccountCapacity(a, now))
+  }
+  return out
+}
+
+// ------------------------------------------------------------------ wall mode
+
+export type WallKey = "ready" | "waiting" | "spent" | "blocked"
+
+export interface WallSection {
+  key: WallKey
+  title: string
+  accounts: AccountCapacity[]
+  /** Soonest time an account in this section comes back. */
+  soonest: string | null
+  /** Ready and blocked sections start open; waiting and spent start collapsed. */
+  open: boolean
+}
+
+const WALL_TITLE: Record<WallKey, string> = { ready: "Ready", waiting: "Waiting", spent: "Week spent", blocked: "Needs sign-in or locked" }
+
+export function wallSections(accounts: AccountCapacity[], now: number): WallSection[] {
+  const keyOf = (a: AccountCapacity): WallKey => STATE_TONE[a.state]
+  return (["ready", "waiting", "spent", "blocked"] as WallKey[])
+    .map((key) => {
+      const list = accounts.filter((a) => keyOf(a) === key)
+      const soon = list
+        .map((a) => a.unlock_at)
+        .filter((t): t is string => !!t && Date.parse(t) > now)
+        .sort()[0]
+      return { key, title: WALL_TITLE[key], accounts: list, soonest: soon ?? null, open: key === "ready" || key === "blocked" }
+    })
+    .filter((s) => s.accounts.length > 0)
+}
+
+// ------------------------------------------------------------------ headline
+
+export interface Lead {
+  /** The provider the headline is about. */
+  provider: ProviderCapacity
+  /** The figure in Signal. */
+  hit: string
+  rest: string
+  /** Secondary per-provider figures under the headline. */
+  others: Array<{ provider: Provider; text: string }>
+}
+
+function runwayTail(r: Runway | undefined): string {
+  if (!r) return ""
+  switch (runwayState(r)) {
+    case "depletes":
+      return `, ${runwayLabel(r)} left`
+    case "covers":
+      return `, covers ${runwayLabel(r)}`
+    case "idle":
+      return ", no recent usage"
+  }
+}
+
+function providerFigure(p: ProviderCapacity, runway: Runway | undefined, now: number): string {
+  if (showsZero(p.usable_now_pct)) {
+    const back = p.next_unlock ? backAt(p.next_unlock.at, now) : null
+    return back ? `0% until ${back}` : "0% usable"
+  }
+  const r = runway ? runwayLabel(runway) : null
+  return r ? `${pct(p.usable_now_pct)} · ${r}` : pct(p.usable_now_pct)
+}
+
+/**
+ * The overview's one-line answer. A provider with nothing spendable leads with `0% Claude usable until 14:20`
+ * (never an average); otherwise the provider that runs dry first leads with what is usable now and its runway.
+ */
+export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], now: number): Lead | null {
+  const live = snapshot.providers.filter((p) => p.counts.enabled > 0)
+  if (live.length === 0) return null
+  const zero = live.filter((p) => showsZero(p.usable_now_pct))
+  const rw = (p: Provider) => runway.find((r) => r.provider === p)
+  let lead: ProviderCapacity
+  let hit: string
+  let rest: string
+  if (zero.length > 0) {
+    // The biggest pool with nothing spendable leads.
+    lead = [...zero].sort((a, b) => b.total_weight - a.total_weight)[0]!
+    hit = "0%"
+    const back = lead.next_unlock ? backAt(lead.next_unlock.at, now) : null
+    rest = back ? `${providerShort[lead.provider] ?? lead.provider} usable until ${back}` : `${providerShort[lead.provider] ?? lead.provider} usable, nothing unlocks soon`
+  } else {
+    const order = (p: ProviderCapacity) => {
+      const r = rw(p.provider)
+      if (!r) return [2, 0] as const
+      const s = runwayState(r)
+      return [s === "depletes" ? 0 : s === "covers" ? 1 : 2, r.days_runway] as const
+    }
+    lead = [...live].sort((a, b) => {
+      const [sa, da] = order(a)
+      const [sb, db] = order(b)
+      return sa - sb || da - db || a.usable_now_pct - b.usable_now_pct
+    })[0]!
+    hit = pct(lead.usable_now_pct)
+    rest = `of ${providerShort[lead.provider] ?? lead.provider} usable now${runwayTail(rw(lead.provider))}`
+  }
+  const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, text: providerFigure(p, rw(p.provider), now) }))
+  return { provider: lead, hit, rest, others }
+}
+
+export function soonestUnlock(snapshot: PoolCapacitySnapshot, now: number) {
+  return (
+    snapshot.providers
+      .flatMap((p) => (p.next_unlock && Date.parse(p.next_unlock.at) > now ? [{ ...p.next_unlock, provider: p.provider }] : []))
+      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0] ?? null
+  )
+}
+
+// ------------------------------------------------------------------ next up
+
+export function targetLabel(t: PreviewTarget): string {
+  return t.label || t.target
+}
+
+/** `skipped jo@ (5h window full, back 14:20)` parts of a preview, at most `max`. */
+export function skipNotes(p: RoutePreview, now: number, max = 2): { shown: string[]; more: number } {
+  const notes = p.skipped.map((s) => {
+    const back = backAt(s.resets_at, now)
+    return `${s.label} (${s.plain_reason.toLowerCase()}${back ? `, back ${back}` : ""})`
+  })
+  return { shown: notes.slice(0, max), more: Math.max(0, notes.length - max) }
+}

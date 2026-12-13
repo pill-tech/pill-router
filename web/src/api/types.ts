@@ -112,8 +112,27 @@ export type Attention =
 export interface ModelPool {
   model: string
   subscription_accounts_available: number
+  /** Tier-weighted share the model can draw now, 0..100 (skipped accounts count as 0). */
   pooled_remaining_pct: number
   api_fallback_providers: number
+  ready_accounts?: number
+  waiting_accounts?: number
+  next_account_id?: string | null
+  next_account_label?: string | null
+}
+
+/** Last-24h totals in `summary.usage_24h`. Token fields are missing on routers that only send the money totals. */
+export interface Usage24h {
+  requests: number
+  input_tokens?: number
+  output_tokens?: number
+  reasoning_tokens?: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+  api_equiv_usd: number
+  actual_api_usd: number
+  saved_vs_api_usd: number
+  cache_hit_rate: number
 }
 
 export interface QuotasSummary {
@@ -124,11 +143,172 @@ export interface QuotasSummary {
   attention: Attention[]
   auto_consume_enabled: boolean
   planner_summary: string
+  /** Missing on routers older than the capacity snapshot. */
+  usage_24h?: Usage24h
+}
+
+// ------------------------------------------------------------------ capacity (all percentages are 0..100)
+
+export type AccountState = "disabled" | "needs_signin" | "locked" | "week_spent" | "group_spent" | "waiting_5h" | "ready"
+export type CalibrationSource = "measured" | "borrowed" | "nominal"
+
+export interface ScopedCapCapacity {
+  scope: string
+  left_pct: number
+  resets_at: Iso | null
+  independent: boolean
+  eligible: boolean
+  ineligible_reason: string | null
+}
+
+export interface FamilyCapacity {
+  family: string
+  short_left_pct: number | null
+  short_resets_at: Iso | null
+  week_left_pct: number | null
+  week_resets_at: Iso | null
+  usable_now_pct: number
+  trapped_week_pct: number
+  eligible: boolean
+  ineligible_reason: string | null
+}
+
+export interface AccountCapacity {
+  account_id: string
+  label: string
+  provider: Provider
+  plan_tier: string
+  enabled: boolean
+  tier_weight: number
+  calibrated: boolean
+  calibration_source: CalibrationSource
+  quota_known: boolean
+  state: AccountState
+  low: boolean
+  /** Window bounding `usable_now_pct`: `five_hour`, `seven_day`, `spend_cap`, `lock`, or null. */
+  binding: string | null
+  short_left_pct: number | null
+  short_resets_at: Iso | null
+  week_left_pct: number | null
+  week_resets_at: Iso | null
+  /** Spendable now: bounded by every window. */
+  usable_now_pct: number
+  /** Weekly share left that a full 5h window (or a gate) keeps out of reach now. */
+  trapped_week_pct: number
+  unlock_at: Iso | null
+  unlock_adds_pct: number
+  /** 0-based place in the router's serving order: 0 is the next account to serve; null when not serving. */
+  route_rank: number | null
+  scoped_caps: ScopedCapCapacity[]
+  families: FamilyCapacity[]
+  exhausted_scopes: string[]
+  updated_at: Iso | null
+}
+
+export interface StateCounts {
+  total: number
+  enabled: number
+  ready: number
+  low: number
+  waiting_5h: number
+  week_spent: number
+  group_spent: number
+  locked: number
+  needs_signin: number
+  disabled: number
+}
+
+export interface NextUnlock {
+  at: Iso
+  account_id: string
+  account_label: string
+  kind: AccountState
+  adds_account_pct: number
+  adds_pool_pct: number
+}
+
+export interface ModelGroupCapacity {
+  provider: Provider
+  group: string
+  accounts: number
+  ready_accounts: number
+  exhausted_accounts: number
+  usable_now_pct: number
+  week_left_pct: number
+  next_reset_at: Iso | null
+}
+
+export interface ProviderCapacity {
+  provider: Provider
+  total_weight: number
+  usable_now_pct: number
+  week_left_pct: number
+  trapped_week_pct: number
+  counts: StateCounts
+  next_unlock: NextUnlock | null
+  calibrated: boolean
+  calibration_source: CalibrationSource
+  dry_at: Iso | null
+  dry_at_with_resets: Iso | null
+  days_runway: number | null
+  days_runway_with_resets: number | null
+  has_demand: boolean
+  model_groups: ModelGroupCapacity[]
+}
+
+export interface PoolCapacitySnapshot {
+  generated_at: Iso
+  providers: ProviderCapacity[]
+  accounts: AccountCapacity[]
+}
+
+/** One target of a route preview: a subscription account or a paid API. */
+export type PreviewTarget =
+  | {
+      target: string
+      kind: "subscription"
+      account_id: string
+      label: string
+      provider: Provider | null
+      state: AccountState | null
+      usable_now_pct: number | null
+      week_left_pct: number | null
+      low: boolean
+    }
+  | { target: string; kind: "api" | "other"; provider_id: string; label: string }
+
+export interface PreviewSkip {
+  target: string
+  kind: "subscription" | "api" | "other"
+  id: string
+  label: string
+  /** Router skip code, e.g. `EXHAUSTED:five_hour`. */
+  reason: string
+  plain_reason: string
+  resets_at: Iso | null
+}
+
+/** `GET /api/route/preview?model=&session=`; also each entry of `next_up`. */
+export interface RoutePreview {
+  model: string
+  resolved: string
+  session: string | null
+  ok: boolean
+  error: string | null
+  next: PreviewTarget | null
+  alternates: PreviewTarget[]
+  fallback_count: number
+  skipped: PreviewSkip[]
+  /** Only on `next_up` entries. */
+  requests_24h?: number
 }
 
 export interface OverviewResponse {
   summary: QuotasSummary
   accounts: Account[]
+  /** Missing (or null) on routers older than the capacity snapshot. */
+  capacity?: PoolCapacitySnapshot | null
+  next_up?: RoutePreview[] | null
 }
 
 export interface ForecastPoint {
@@ -153,6 +333,132 @@ export interface ForecastResponse {
   runway: Runway[]
   series: Partial<Record<Provider, ForecastPoint[]>>
   value: ValueBreakdown
+}
+
+export type HourOutcome = "covered" | "tight" | "paid_api" | "outage" | "idle"
+
+/** One simulated hour. Keeps the legacy `ForecastPoint` fields. */
+export interface HourPoint extends ForecastPoint {
+  usable_pct_without: number
+  usable_pct_with: number
+  demand_usd: number
+  served_usd_without: number
+  served_usd_with: number
+  unmet_usd_without: number
+  unmet_usd_with: number
+  outcome_without: HourOutcome
+  outcome_with: HourOutcome
+  ready_count_without: number
+  ready_count_with: number
+  waiting_5h_count_without: number
+  waiting_5h_count_with: number
+  spent_count_without: number
+  spent_count_with: number
+}
+
+export type LaneState = "ready" | "waiting_5h" | "week_spent" | "inactive"
+export type ForecastEventKind = "reset_5h" | "reset_7d" | "grant_redeem" | "grant_expire" | "exhaust_5h" | "exhaust_7d"
+
+export interface SwimlaneSegment {
+  start_t: Iso
+  end_t: Iso
+  state: LaneState
+  start_usable_pct: number
+  end_usable_pct: number
+  week_left_pct: number
+}
+
+export interface SwimlaneEvent {
+  at: Iso
+  kind: ForecastEventKind
+  group: string | null
+  adds_pct: number
+  wasted_pct: number
+  wasted_usd: number
+  calibrated: boolean
+}
+
+export interface AccountSwimlane {
+  account_id: string
+  account_label: string
+  provider: Provider
+  tier_weight: number
+  calibrated: boolean
+  segments: SwimlaneSegment[]
+  events: SwimlaneEvent[]
+}
+
+export interface ForecastUnlock {
+  at: Iso
+  provider: Provider
+  account_id: string
+  account_label: string
+  kind: ForecastEventKind
+  group: string | null
+  adds_account_pct: number
+  adds_pool_pct: number
+  wasted_pct: number
+  wasted_usd: number
+  calibrated: boolean
+}
+
+export interface WasteRisk {
+  account_id: string
+  account_label: string
+  provider: Provider
+  group: string | null
+  resets_at: Iso
+  predicted_unused_pct: number
+  predicted_unused_usd: number
+  calibrated: boolean
+}
+
+export interface ApiProviderSpend {
+  id: string
+  name: string
+  daily_cap_usd: number | null
+  monthly_cap_usd: number | null
+  spent_24h_usd: number
+  spent_30d_usd: number
+  /** Since UTC midnight: the window the daily cap is enforced on. */
+  spent_today_usd: number
+  /** Since the 1st of the UTC month: the window the monthly cap is enforced on. */
+  spent_month_usd: number
+}
+
+export interface PaidApiForecast {
+  api_fallback_available: boolean
+  first_spill_at_without: Iso | null
+  first_spill_at_with: Iso | null
+  total_spill_usd_without: number
+  total_spill_usd_with: number
+  saved_usd: number
+  providers: ApiProviderSpend[]
+}
+
+export interface TierCalibration {
+  tier_key: string
+  kind: "five_hour" | "seven_day"
+  usd_per_window: number
+  source: CalibrationSource
+  accounts: number
+}
+
+/** `GET /api/forecast?horizon_hours=&provider=&group=`. */
+export interface DetailedForecast {
+  generated_at: Iso
+  horizon_hours: number
+  provider: Provider | null
+  group: string | null
+  runway: Runway[]
+  value: ValueBreakdown
+  series: Partial<Record<Provider, HourPoint[]>>
+  swimlanes: AccountSwimlane[]
+  unlocks: ForecastUnlock[]
+  waste_risks: WasteRisk[]
+  paid_api: PaidApiForecast
+  model_groups: ModelGroupCapacity[]
+  calibration: TierCalibration[]
 }
 
 export type RecommendationAction =
@@ -417,6 +723,33 @@ export interface UsageResponse {
   overall: { requests: number; cache_hit_rate: number; subscription_value_usd: number; paid_api_usd: number }
   by_model: Record<string, UsageTotals>
   by_target: Record<string, UsageTotals>
+}
+
+export type UsageGroup = "target" | "model" | "provider"
+
+export interface SeriesMoney {
+  requests: number
+  api_equiv_usd: number
+  actual_api_usd: number
+}
+
+export interface UsageSeriesPoint extends SeriesMoney {
+  t: Iso
+  cache_hit_rate: number
+  /** Per series key (`series_keys[*].key`). */
+  values: Record<string, SeriesMoney>
+}
+
+/** `GET /api/usage/series?hours=&group=`: zero-filled hourly (up to 7 days) or daily buckets. */
+export interface UsageSeries {
+  hours: number
+  bucket_kind: "hour" | "day"
+  group: UsageGroup
+  start_at: Iso
+  end_at: Iso
+  totals: Usage24h
+  series_keys: Array<SeriesMoney & { key: string; label: string }>
+  points: UsageSeriesPoint[]
 }
 
 export interface ErrorEvent {

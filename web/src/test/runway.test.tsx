@@ -1,7 +1,8 @@
 import { act, render, screen, within } from "@testing-library/react"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
-import type { OverviewResponse, ResetsResponse, Runway } from "../api/types"
+import type { OverviewResponse, Provider, ProviderCapacity, ResetsResponse, Runway } from "../api/types"
+import { leadSentence } from "../lib/capacity"
 import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
 import { Overview } from "../views/Overview"
 import { Resets } from "../views/Resets"
@@ -69,36 +70,57 @@ describe("runway wording", () => {
   })
 })
 
-describe("Overview runway", () => {
-  test("leads with the provider that runs dry and labels the rest honestly", async () => {
+describe("Overview lead", () => {
+  test("a provider with nothing usable leads with 0% until it unlocks, never an average", async () => {
     await withRunway([idle, covering, depleting])
     render(<Overview />)
-    const lead = await screen.findByRole("heading", { level: 2, name: /3\.8 days/ })
-    expect(lead).toHaveTextContent("3.8 days of Codex left")
+    const lead = await screen.findByRole("heading", { level: 2, name: /^0% Codex usable until/ })
+    expect(lead.querySelector(".hit")).toHaveTextContent("0%")
     const also = lead.parentElement!.querySelector<HTMLElement>(".also")!
-    const others = within(also).getAllByText(/./, { selector: "span" }).map((s) => s.textContent)
-    expect(others).toEqual(["Claude 14+ days", "Antigravity —"])
+    expect(within(also).getByText(/^Claude/)).toBeInTheDocument()
     expect(screen.queryByText(/14\.0 days/)).toBeNull()
     await act(async () => {})
   })
 
-  test("a horizon-covered lead has no countdown", async () => {
-    await withRunway([covering, idle])
-    render(<Overview />)
-    const lead = await screen.findByRole("heading", { level: 2, name: /14\+ days/ })
-    expect(lead).toHaveTextContent("14+ days of Claude")
-    expect(lead).not.toHaveTextContent("left")
-    await act(async () => {})
+  test("with everything usable, the provider that runs dry first leads with its runway", () => {
+    const snap = {
+      generated_at: "2030-01-01T00:00:00Z",
+      accounts: [],
+      providers: [cap("claude_code", 62), cap("codex", 40)],
+    }
+    const lead = leadSentence(snap, [covering, depleting], Date.parse("2030-01-01T00:00:00Z"))!
+    expect(lead.hit).toBe("40%")
+    expect(lead.rest).toBe("of Codex usable now, 3.8 days left")
+    expect(lead.others).toEqual([{ provider: "claude_code", text: "62% · 14+ days" }])
   })
 
-  test("no usage anywhere says so instead of 14.0 days", async () => {
-    await withRunway([idle, rw({ provider: "codex", has_demand: false })])
-    render(<Overview />)
-    expect(await screen.findByRole("heading", { level: 2, name: "No usage yet" })).toBeInTheDocument()
-    expect(screen.queryByText(/14\.0 days/)).toBeNull()
-    await act(async () => {})
+  test("no usage anywhere never reads as a 14.0 day countdown", () => {
+    const snap = { generated_at: "2030-01-01T00:00:00Z", accounts: [], providers: [cap("claude_code", 80)] }
+    const lead = leadSentence(snap, [idle, rw({ provider: "claude_code", has_demand: false })], 0)!
+    expect(lead.rest).toBe("of Claude usable now, no recent usage")
+    expect(`${lead.hit} ${lead.rest}`).not.toMatch(/14\.0/)
   })
 })
+
+function cap(provider: Provider, usable: number): ProviderCapacity {
+  return {
+    provider,
+    total_weight: 1,
+    usable_now_pct: usable,
+    week_left_pct: usable,
+    trapped_week_pct: 0,
+    counts: { total: 1, enabled: 1, ready: 1, low: 0, waiting_5h: 0, week_spent: 0, group_spent: 0, locked: 0, needs_signin: 0, disabled: 0 },
+    next_unlock: null,
+    calibrated: true,
+    calibration_source: "measured",
+    dry_at: null,
+    dry_at_with_resets: null,
+    days_runway: null,
+    days_runway_with_resets: null,
+    has_demand: true,
+    model_groups: [],
+  }
+}
 
 describe("Resets runway", () => {
   test("leads with the depleting provider", async () => {

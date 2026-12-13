@@ -1,137 +1,15 @@
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
-import type { Account, AccountAttention, ApiProvider, Attention, ModelRoute, OverviewResponse, Provider, UsageResponse } from "../api/types"
+import { useState } from "react"
+import type { Account, AccountCapacity, ApiProvider, ModelRoute, OverviewResponse, PoolCapacitySnapshot, ResetsResponse, RoutePreview } from "../api/types"
 import { isDemo } from "../api/client"
-import { Icon } from "../components/Icon"
-import { Bar, BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
-import {
-  PROVIDERS,
-  bucketLabel,
-  compareBuckets,
-  clamp,
-  isLive,
-  pct,
-  providerName,
-  providerShort,
-  ratioPct,
-  statusLabel,
-  until,
-} from "../lib/format"
+import { AccountDrawer } from "../components/AccountDrawer"
+import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
+import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
-import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
+import { backAt, leadSentence, skipNotes, snapshotOf, soonestUnlock, targetLabel } from "../lib/capacity"
+import { accountName, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
+import { focusRecommendation, scheduledAt } from "../lib/resets"
 import { useNow, useResource } from "../lib/resource"
-import { Link } from "../lib/router"
-import { useRoutes } from "../lib/routes"
-
-interface Pooled {
-  key: string
-  remaining: number
-  resetsAt: string | null
-}
-
-export function pooledBuckets(accounts: Account[]): Pooled[] {
-  const live = accounts.filter(isLive)
-  const keys = [...new Set(live.flatMap((a) => a.buckets.map((b) => b.key)))].sort(compareBuckets)
-  return keys.map((key) => {
-    const bs = live.flatMap((a) => a.buckets.filter((b) => b.key === key))
-    const used = bs.reduce((s, b) => s + b.used_pct, 0) / bs.length
-    const resets = bs.map((b) => b.resets_at).filter((x): x is string => !!x).sort()
-    return { key, remaining: clamp(100 - used), resetsAt: resets[0] ?? null }
-  })
-}
-
-function burnShare(provider: Provider, routes: Record<string, ModelRoute>, usage: UsageResponse | undefined) {
-  if (!usage) return []
-  const models = Object.values(routes)
-    .filter((r) => r.tiers.some((t) => t.target.kind === "subscription_pool" && t.target.provider === provider))
-    .map((r) => r.model)
-  const rows = models.map((m) => ({ model: m, v: usage.by_model[m]?.api_equiv_usd ?? 0 })).filter((r) => r.v > 0)
-  const total = rows.reduce((s, r) => s + r.v, 0)
-  return rows.sort((a, b) => b.v - a.v).map((r) => ({ model: r.model, share: r.v / total }))
-}
-
-function ProviderGroup({
-  provider,
-  accounts,
-  routes,
-  usage,
-  now,
-}: {
-  provider: Provider
-  accounts: Account[]
-  routes: Record<string, ModelRoute>
-  usage: UsageResponse | undefined
-  now: number
-}) {
-  const live = accounts.filter(isLive)
-  const pooled = pooledBuckets(accounts)
-  const burn = burnShare(provider, routes, usage)
-  return (
-    <section className="group" aria-labelledby={`g-${provider}`}>
-      <div className="group-h">
-        <h3 id={`g-${provider}`}>{providerName[provider]}</h3>
-        <span className="mu num">
-          {live.length} of {accounts.length}
-        </span>
-      </div>
-      {pooled.length === 0 ? (
-        <div className="lrow">
-          <span className="n mu">No live quota</span>
-          <span className="v mu">—</span>
-        </div>
-      ) : (
-        pooled.map((b) => (
-          <div className="lrow" key={b.key}>
-            <span className="n">
-              {bucketLabel(b.key, provider)}
-              <span>resets in {until(b.resetsAt, now)}</span>
-            </span>
-            <span className="v">{pct(b.remaining)} left</span>
-            <Bar value={b.remaining} low={b.remaining < 20} />
-          </div>
-        ))
-      )}
-      {burn.length > 0 ? (
-        <div className="burn">
-          <span>Burn</span>
-          {burn.map((r) => (
-            <span key={r.model}>
-              <span className="mono" translate="no">{r.model}</span> <b>{ratioPct(r.share)}</b>
-            </span>
-          ))}
-        </div>
-      ) : null}
-      <Collapsible>
-        <CollapsibleTrigger aria-label={`${providerName[provider]} accounts`}>
-          Accounts
-          <Icon name="down" size="sm" />
-        </CollapsibleTrigger>
-        <CollapsiblePanel className="acct-rows">
-          {accounts.map((a) => {
-            const off = !isLive(a)
-            return (
-              <div className={off ? "arow off" : "arow"} key={a.id}>
-                <span>{a.label}</span>
-                {off ? (
-                  <span>{statusLabel(a)}</span>
-                ) : (
-                  <span className="figs">
-                    {[...a.buckets]
-                      .sort((x, y) => compareBuckets(x.key, y.key))
-                      .map((b) => (
-                        <span key={b.key}>
-                          {bucketLabel(b.key, provider)} <b>{pct(clamp(100 - b.used_pct))}</b>
-                        </span>
-                      ))}
-                  </span>
-                )}
-              </div>
-            )
-          })}
-        </CollapsiblePanel>
-      </Collapsible>
-    </section>
-  )
-}
+import { Link, navigate } from "../lib/router"
 
 /** Plain-English banner line for an API provider's credit warning. */
 export function creditBanner(p: ApiProvider): string | null {
@@ -151,26 +29,118 @@ export function isProviderUp(p: ApiProvider, routes: ModelRoute[]): boolean {
   return served.length === 0 || served.some((r) => !modelBreakerOpen(p, r.model))
 }
 
+export interface Alert {
+  key: string
+  rank: number
+  text: string
+  detail?: string
+  mono?: boolean
+  to: string
+  action: string
+  primary?: boolean
+}
+
+/**
+ * At most `max` alerts, most urgent first: out-of-credit APIs, accounts that need a sign-in, accounts to
+ * verify, low credit, then locked accounts. Several accounts in the same state share one alert.
+ */
+export function overviewAlerts(ov: OverviewResponse, snapshot: PoolCapacitySnapshot, apis: ApiProvider[], max = 3): { shown: Alert[]; more: number } {
+  const out: Alert[] = []
+  const name = (id: string) => accountName(id, ov.accounts)
+  for (const p of apis) {
+    const w = p.health?.credit_warning
+    if (!w) continue
+    out.push({ key: `credit-${p.id}`, rank: w.kind === "exhausted" ? 0 : 3, text: creditBanner(p)!, detail: w.model, mono: true, to: "/accounts", action: "Open accounts" })
+  }
+  const flags = ov.summary.attention
+  const signin = flags.filter((a) => a.kind === "needs_signin").map((a) => (a as { account_id: string }).account_id)
+  const verify = flags.filter((a) => a.kind === "validation_required").map((a) => (a as { account_id: string }).account_id)
+  if (signin.length === 1) out.push({ key: "signin", rank: 1, text: `${name(signin[0]!)} needs sign-in`, to: `/accounts?signin=${encodeURIComponent(signin[0]!)}`, action: "Sign in", primary: true })
+  else if (signin.length > 1) out.push({ key: "signin", rank: 1, text: `${signin.length} accounts need sign-in`, to: "/accounts", action: "Open accounts" })
+  if (verify.length === 1) out.push({ key: "verify", rank: 2, text: `${name(verify[0]!)} needs verification`, to: "/accounts", action: "Open accounts" })
+  else if (verify.length > 1) out.push({ key: "verify", rank: 2, text: `${verify.length} accounts need verification`, to: "/accounts", action: "Open accounts" })
+  const locked = snapshot.accounts.filter((a) => a.state === "locked")
+  if (locked.length === 1) out.push({ key: "locked", rank: 4, text: `${locked[0]!.label} is locked`, to: "/accounts", action: "Open accounts" })
+  else if (locked.length > 1) out.push({ key: "locked", rank: 4, text: `${locked.length} accounts are locked`, to: "/accounts", action: "Open accounts" })
+  out.sort((a, b) => a.rank - b.rank)
+  return { shown: out.slice(0, max), more: Math.max(0, out.length - max) }
+}
+
+function NextUp({ list, now }: { list: RoutePreview[]; now: number }) {
+  if (list.length === 0) return null
+  return (
+    <section className="sec nextup" aria-labelledby="next-h">
+      <div className="sec-h">
+        <h2 id="next-h">Next up</h2>
+      </div>
+      <div className="rows">
+        {list.map((p) => {
+          const skips = skipNotes(p, now)
+          return (
+            <div className="row nu-row" key={p.model}>
+              <span className="mono nu-model" translate="no">
+                {p.model}
+              </span>
+              <span className="nu-path">
+                {p.ok && p.next ? (
+                  <>
+                    <span className="nu-arrow" aria-hidden="true">
+                      →
+                    </span>
+                    <b>{targetLabel(p.next)}</b>
+                    {p.next.kind !== "subscription" ? <span className="mu"> paid API</span> : null}
+                  </>
+                ) : (
+                  <span className="mu">Nothing can serve it now</span>
+                )}
+                {skips.shown.length > 0 ? (
+                  <span className="mu nu-skip">
+                    {" "}
+                    · skipped {skips.shown.join(", ")}
+                    {skips.more ? ` +${skips.more} more` : ""}
+                  </span>
+                ) : null}
+              </span>
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+/** The one action for an account row: sign in, use a ready reset, or open its details. */
+export function rowAction(cap: AccountCapacity, account: Account | undefined, onOpen: (id: string) => void): RowAction {
+  const name = cap.label || cap.account_id
+  if (cap.state === "needs_signin")
+    return { label: "Sign in", aria: `Sign in ${name}`, primary: true, onClick: () => navigate(`/accounts?signin=${encodeURIComponent(cap.account_id)}`) }
+  const ready = account?.grants.some((g) => g.usable_now && g.effective_mode !== "hold")
+  if (ready && (cap.state === "waiting_5h" || cap.state === "week_spent" || cap.state === "group_spent" || cap.low))
+    return { label: "Use reset", aria: `Use reset on ${name}`, onClick: () => navigate("/forecast") }
+  return { label: "Details", aria: `Details for ${name}`, onClick: () => onOpen(cap.account_id) }
+}
+
 export function Overview() {
   const now = useNow()
   const ov = useResource<OverviewResponse>("/api/overview")
-  const usage = useResource<UsageResponse>("/api/usage?hours=24")
   const providers = useResource<{ providers: ApiProvider[] }>("/api/providers")
-  const { routes } = useRoutes()
+  const resets = useResource<ResetsResponse>("/api/resets")
+  const [openId, setOpenId] = useState<string | null>(null)
 
   const data = ov.data
   const accounts = data?.accounts ?? []
-  const runway = sortRunway(data?.summary.runway ?? [])
-  const lead = runway[0]
-  const others = runway.slice(1)
-  const flagged = (data?.summary.attention ?? []).filter(
-    (a: Attention): a is AccountAttention => a.kind === "needs_signin" || a.kind === "validation_required",
-  )
-  const groups = PROVIDERS.filter((p) => accounts.some((a) => a.provider === p))
+  const snapshot = data ? snapshotOf(data, now) : null
+  const lead = snapshot && data ? leadSentence(snapshot, data.summary.runway, now) : null
   const apis = providers.data?.providers ?? []
-  const routeList = Object.values(routes)
-  const apisUp = apis.filter((p) => isProviderUp(p, routeList)).length
-  const credit = apis.filter((p) => p.health?.credit_warning)
+  const alerts = data && snapshot ? overviewAlerts(data, snapshot, apis) : { shown: [], more: 0 }
+  // Plan weights are not comparable across vendors, so the stat follows the headline's provider, never an average.
+  const leadCap = lead?.provider ?? null
+  const unlock = snapshot ? soonestUnlock(snapshot, now) : null
+  const u24 = data?.summary.usage_24h
+  const cacheRate = u24?.cache_hit_rate ?? data?.summary.cache_hit_rate_24h ?? 0
+  const focus = focusRecommendation(resets.data?.plan.recommendations ?? [])
+  const byId = new Map(accounts.map((a) => [a.id, a]))
+  const opened = openId ? (byId.get(openId) ?? null) : null
 
   return (
     <>
@@ -180,11 +150,11 @@ export function Overview() {
         <Stamp at={ov.updatedAt} loading={ov.loading && !!data} />
       </div>
 
-      <ReloadNotice resources={[ov, usage, providers]} />
+      <ReloadNotice resources={[ov, providers, resets]} />
 
       {ov.error && !data ? (
         <BlockError error={ov.error} what="the overview" onRetry={ov.reload} />
-      ) : !data ? (
+      ) : !data || !snapshot ? (
         <div className="answer" role="status" aria-label="Loading overview">
           <Skel w="min(420px, 80%)" h={40} />
           <Skel w={240} h={24} />
@@ -193,25 +163,19 @@ export function Overview() {
         <>
           <div className="answer">
             <h2 className="lead">
-              {lead && runwayState(lead) === "idle" ? (
-                <span className="rest">No usage yet</span>
-              ) : lead ? (
+              {lead ? (
                 <>
-                  <span className="hit">{runwayLabel(lead)}</span>{" "}
-                  <span className="rest">
-                    of {providerShort[lead.provider]}
-                    {runwayState(lead) === "depletes" ? " left" : ""}
-                  </span>
+                  <span className="hit">{lead.hit}</span> <span className="rest">{lead.rest}</span>
                 </>
               ) : (
                 <span className="rest">No subscription accounts yet</span>
               )}
             </h2>
-            {others.length > 0 ? (
+            {lead && lead.others.length > 0 ? (
               <p className="also">
-                {others.map((r) => (
-                  <span key={r.provider}>
-                    {providerShort[r.provider]} <b>{runwayLabel(r) ?? "—"}</b>
+                {lead.others.map((o) => (
+                  <span key={o.provider}>
+                    {providerShort[o.provider] ?? o.provider} <b>{o.text}</b>
                   </span>
                 ))}
               </p>
@@ -220,63 +184,75 @@ export function Overview() {
 
           <div className="strip">
             <div>
+              <span className="lbl">{leadCap ? `${providerShort[leadCap.provider] ?? leadCap.provider} usable now` : "Usable now"}</span>
+              <span className="v">{leadCap ? pct(leadCap.usable_now_pct) : "—"}</span>
+              {leadCap && leadCap.trapped_week_pct > 0 ? <span className="sub">{pct(leadCap.trapped_week_pct)} trapped this week</span> : null}
+            </div>
+            <div>
+              <span className="lbl">Next unlock</span>
+              <span className="v">{unlock ? backAt(unlock.at, now) : "None soon"}</span>
+              {unlock ? (
+                <span className="sub">
+                  {unlock.account_label}
+                  {unlock.adds_pool_pct > 0 ? ` · +${pct(unlock.adds_pool_pct)} pool` : ""}
+                </span>
+              ) : null}
+            </div>
+            <div>
+              <span className="lbl">Paid API, 24h</span>
+              <span className="v">{usd(u24?.actual_api_usd ?? 0)}</span>
+              {u24 && u24.saved_vs_api_usd > 0 ? <span className="sub">{usd(u24.saved_vs_api_usd)} saved</span> : null}
+            </div>
+            <div>
               <span className="lbl">Cache hit, 24h</span>
-              <span className="v">{usage.data && usage.data.overall.requests === 0 ? "—" : ratioPct(data.summary.cache_hit_rate_24h)}</span>
-            </div>
-            <div>
-              <span className="lbl">Accounts live</span>
-              <span className="v">
-                {accounts.filter(isLive).length} of {accounts.length}
-              </span>
-            </div>
-            <div>
-              <span className="lbl">Custom APIs up</span>
-              <span className="v">{providers.data ? `${apisUp} of ${apis.length}` : "—"}</span>
-            </div>
-            <div>
-              <span className="lbl">Auto-consume</span>
-              <span className="v">{data.summary.auto_consume_enabled ? "On" : "Off"}</span>
+              <span className="v">{u24 && u24.requests === 0 ? "—" : ratioPct(cacheRate)}</span>
+              {u24 && u24.requests > 0 ? <span className="sub">{plural(u24.requests, "request")}</span> : null}
             </div>
           </div>
 
-          {flagged.map((f) => {
-            const acct = accounts.find((a) => a.id === f.account_id)
-            const name = acct?.label || f.account_id
-            return (
-              <div className="attn" key={`${f.kind}-${f.account_id}`} role="alert">
-                <span className="msg">
-                  <span className="dot dot-sig" />
-                  {f.kind === "needs_signin" ? `${name} needs sign-in` : `${name} needs verification`}
-                </span>
-                {f.kind === "needs_signin" ? (
-                  <Link className="btn btn-inv btn-sm" to={`/accounts?signin=${encodeURIComponent(f.account_id)}`}>
-                    Sign in
-                  </Link>
-                ) : (
-                  <Link className="btn btn-sm" to="/accounts">
-                    Open accounts
-                  </Link>
-                )}
-              </div>
-            )
-          })}
-
-          {credit.map((p) => (
-            <div className="attn" key={`credit-${p.id}`} role="alert">
+          {alerts.shown.map((a) => (
+            <div className="attn" key={a.key} role="alert">
               <span className="msg">
                 <span className="dot dot-sig" />
-                {creditBanner(p)}
-                <span className="mu mono" translate="no">
-                  {p.health?.credit_warning?.model}
-                </span>
+                {a.text}
+                {a.detail ? (
+                  <span className={a.mono ? "mu mono" : "mu"} translate={a.mono ? "no" : undefined}>
+                    {a.detail}
+                  </span>
+                ) : null}
               </span>
-              <Link className="btn btn-sm" to="/accounts">
-                Open accounts
+              <Link className={a.primary ? "btn btn-inv btn-sm" : "btn btn-sm"} to={a.to}>
+                {a.action}
               </Link>
             </div>
           ))}
+          {alerts.more > 0 ? (
+            <p className="attn-more mu">
+              <Link to="/accounts">{plural(alerts.more, "more alert")} on Accounts</Link>
+            </p>
+          ) : null}
 
-          {groups.length === 0 ? (
+          {focus ? (
+            <section className="advisor" aria-label="Reset advice">
+              <div className="adv-t">
+                <span className="lbl">Reset advice</span>
+                <b>
+                  {focus.action.type === "spend_now" ? "Use" : "Plan to use"} {focus.label} on {accountName(focus.account_id, accounts)}
+                  {focus.action.type === "spend_now" ? " now" : scheduledAt(focus) ? ` ${when(scheduledAt(focus), now)}` : ""}
+                </b>
+                <span className="sub">
+                  {[focus.reason, focus.hours_gained > 0 ? `+${hours(focus.hours_gained)} of ${providerShort[focus.provider] ?? focus.provider}` : null].filter(Boolean).join(" · ")}
+                </span>
+              </div>
+              <Link className="btn btn-sm" to="/forecast">
+                Open forecast
+              </Link>
+            </section>
+          ) : null}
+
+          <NextUp list={data.next_up ?? []} now={now} />
+
+          {snapshot.providers.length === 0 ? (
             <Empty
               action={
                 <Link className="btn btn-inv btn-sm" to="/accounts?add=1">
@@ -285,21 +261,40 @@ export function Overview() {
               }
             />
           ) : (
-            <div className="ledger">
-              {groups.map((p) => (
-                <ProviderGroup
-                  key={p}
-                  provider={p}
-                  accounts={accounts.filter((a) => a.provider === p)}
-                  routes={routes}
-                  usage={usage.data}
-                  now={now}
-                />
-              ))}
+            <div className="pblocks">
+              {snapshot.providers.map((p) => {
+                const caps = snapshot.accounts.filter((a) => a.provider === p.provider)
+                if (caps.length === 0) return null
+                const next = (data.next_up ?? []).find((n) => n.next?.kind === "subscription" && n.next.provider === p.provider)
+                const nextId = next?.next?.kind === "subscription" ? next.next.account_id : null
+                return (
+                  <section className="pblock" key={p.provider} aria-labelledby={`prov-${p.provider}`}>
+                    <ProviderHead cap={p} accounts={caps} />
+                    <AccountList
+                      provider={p.provider}
+                      caps={caps}
+                      accounts={byId}
+                      now={now}
+                      nextId={nextId}
+                      onOpen={setOpenId}
+                      actionFor={(c) => rowAction(c, byId.get(c.account_id), setOpenId)}
+                    />
+                  </section>
+                )
+              })}
             </div>
           )}
         </>
       )}
+
+      <AccountDrawer
+        account={opened}
+        cap={opened ? snapshot?.accounts.find((c) => c.account_id === opened.id) : undefined}
+        now={now}
+        onClose={() => setOpenId(null)}
+        onSignin={(a) => navigate(`/accounts?signin=${encodeURIComponent(a.id)}`)}
+        onRename={(a) => navigate(`/accounts?rename=${encodeURIComponent(a.id)}`)}
+      />
     </>
   )
 }

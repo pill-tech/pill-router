@@ -1,0 +1,300 @@
+import { useState, type ReactNode } from "react"
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
+import type { Account, AccountCapacity, AccountState, Provider, ProviderCapacity } from "../api/types"
+import {
+  STATE_TONE,
+  STATE_WORD,
+  WALL_AT,
+  backAt,
+  glyphOf,
+  isStale,
+  poolSegments,
+  scopeDivergence,
+  shortFill,
+  wallSections,
+  weekFill,
+  type BarFill,
+} from "../lib/capacity"
+import { ago, pct, plural, providerName } from "../lib/format"
+import { Icon } from "./Icon"
+import { Button, Seg } from "./ui"
+
+// ------------------------------------------------------------------ bars
+
+/**
+ * One capacity bar. Solid ink is spendable now, the hatched outline is quota that exists but is out of reach,
+ * the track is spent. With nothing spendable there is no solid element at all.
+ */
+export function CapBar({ fill, size, label }: { fill: BarFill; size: "now" | "week"; label?: string }) {
+  const solid = Math.max(0, Math.min(100, fill.solid))
+  const hatched = Math.max(0, Math.min(100 - solid, fill.hatched))
+  return (
+    <span className={`cap cap-${size}`} role={label ? "img" : undefined} aria-label={label} aria-hidden={label ? undefined : true}>
+      {solid > 0 ? <i className="cap-s" style={{ width: `${solid}%` }} /> : null}
+      {hatched > 0 ? <i className="cap-h" style={{ left: `${solid}%`, width: `${hatched}%` }} /> : null}
+    </span>
+  )
+}
+
+function fillLabel(what: string, f: BarFill): string {
+  const parts = [`${pct(f.solid)} usable`]
+  if (f.hatched >= 0.5) parts.push(`${pct(f.hatched)} trapped`)
+  return `${what}: ${parts.join(", ")}`
+}
+
+/** Both pool strips of a provider: one segment per enabled account, sized by plan weight, so account N lines up across both. */
+export function PoolStrips({ accounts, provider }: { accounts: AccountCapacity[]; provider: Provider }) {
+  const segs = poolSegments(accounts)
+  if (segs.length === 0) return null
+  const weeklyOnly = segs.every((s) => s.account.short_left_pct == null)
+  const strip = (kind: "now" | "week") => (
+    <div className={`strip-seg strip-${kind}`} aria-hidden="true">
+      {segs.map((s) => (
+        <span key={s.account.account_id} className="seg" style={{ flexGrow: s.share }} data-account={s.account.account_id}>
+          <CapBar fill={kind === "now" ? s.now : s.week} size={kind} />
+        </span>
+      ))}
+    </div>
+  )
+  return (
+    <div className="pool" role="group" aria-label={`${providerName[provider] ?? provider} pool by account`}>
+      {weeklyOnly ? null : (
+        <div className="pool-row">
+          <span className="pool-k">Now</span>
+          {strip("now")}
+        </div>
+      )}
+      <div className="pool-row">
+        <span className="pool-k">Week</span>
+        {strip("week")}
+      </div>
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ state
+
+export function StateMark({ state, low }: { state: AccountState; low?: boolean }) {
+  const tone = STATE_TONE[state]
+  return (
+    <span className={state === "needs_signin" ? `st st-${tone} st-crit` : `st st-${tone}`}>
+      <span className="st-g" aria-hidden="true">
+        {glyphOf(state)}
+      </span>
+      {STATE_WORD[state]}
+      {low && state === "ready" ? <span className="st-q">Low</span> : null}
+    </span>
+  )
+}
+
+// ------------------------------------------------------------------ account rows
+
+export interface RowAction {
+  label: string
+  /** Accessible name when rows share the same visible text. */
+  aria?: string
+  onClick: () => void
+  primary?: boolean
+}
+
+export interface AccountRowProps {
+  cap: AccountCapacity
+  account?: Account
+  now: number
+  isNext?: boolean
+  onOpen: (id: string) => void
+  action?: RowAction | null
+}
+
+/** One account as a flat 4-column ledger row: who, twin bars, state, one action. */
+export function AccountRow({ cap, account, now, isNext, onOpen, action }: AccountRowProps) {
+  const name = account ? account.label || account.id : cap.label || cap.account_id
+  const short = shortFill(cap)
+  const week = weekFill(cap)
+  const stale = isStale(cap.updated_at, now)
+  const back = backAt(cap.unlock_at, now)
+  const split = scopeDivergence(cap)
+  const tone = STATE_TONE[cap.state]
+  const plan = cap.plan_tier || account?.plan_tier
+  return (
+    <div className={stale ? "arow2 is-stale" : "arow2"} data-account={cap.account_id}>
+      <div className="a-id">
+        <button type="button" className="a-open" onClick={() => onOpen(cap.account_id)} aria-label={`${name} details`}>
+          <b>{name}</b>
+        </button>
+        <span className="a-tags">
+          {plan ? <span className="a-plan">{planName(plan)}</span> : null}
+          {isNext ? <span className="tag tag-line a-next">Next</span> : null}
+        </span>
+      </div>
+      <div className="a-bars">
+        {short ? (
+          <span className="a-bar">
+            <span className="a-k">5h</span>
+            <CapBar fill={short} size="now" label={fillLabel(`${name} 5 hour`, short)} />
+            <span className="a-v num">{cap.short_left_pct == null ? "—" : pct(cap.short_left_pct)}</span>
+          </span>
+        ) : null}
+        <span className="a-bar">
+          <span className="a-k">Week</span>
+          <CapBar fill={week} size="week" label={cap.quota_known ? fillLabel(`${name} week`, week) : `${name} week: not checked yet`} />
+          <span className="a-v num">{!cap.quota_known ? "—" : cap.week_left_pct == null ? pct(cap.usable_now_pct) : pct(cap.week_left_pct)}</span>
+        </span>
+      </div>
+      <div className="a-st">
+        <StateMark state={cap.state} low={cap.low} />
+        {back && tone !== "ready" ? <span className="a-sub num">back {back}</span> : null}
+        {split ? <span className="a-sub">{split}</span> : null}
+        {!cap.quota_known && tone !== "blocked" ? <span className="a-sub">Not checked yet</span> : null}
+        {stale ? <span className="a-sub a-stale">Checked {ago(cap.updated_at, now)}</span> : null}
+      </div>
+      <div className="a-act">
+        {action ? (
+          <Button className={action.primary ? "btn btn-sm btn-inv" : "btn btn-sm"} aria-label={action.aria} onClick={action.onClick}>
+            {action.label}
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+/** `max_20x` -> `Max 20x`. */
+export function planName(tier: string): string {
+  const t = tier.trim()
+  if (!t) return ""
+  return t
+    .replace(/[_-]+/g, " ")
+    .replace(/\b(\d+)\s*x\b/gi, "$1x")
+    .replace(/^\w/, (c) => c.toUpperCase())
+}
+
+export interface AccountListProps {
+  provider: Provider
+  caps: AccountCapacity[]
+  accounts?: Map<string, Account>
+  now: number
+  nextId?: string | null
+  onOpen: (id: string) => void
+  actionFor: (cap: AccountCapacity) => RowAction | null
+}
+
+/** A provider's accounts: flat rows, or grouped by state (Wall) above 12 accounts. */
+export function AccountList({ provider, caps, accounts, now, nextId, onOpen, actionFor }: AccountListProps) {
+  const big = caps.length > WALL_AT
+  const [mode, setMode] = useState<"wall" | "list">(big ? "wall" : "list")
+  const row = (c: AccountCapacity) => (
+    <AccountRow
+      key={c.account_id}
+      cap={c}
+      account={accounts?.get(c.account_id)}
+      now={now}
+      isNext={nextId ? c.account_id === nextId : c.route_rank === 0}
+      onOpen={onOpen}
+      action={actionFor(c)}
+    />
+  )
+  const name = providerName[provider] ?? provider
+  return (
+    <div className="alist">
+      {big ? (
+        <div className="alist-ctl">
+          <Seg
+            label={`${name} layout`}
+            size="sm"
+            value={mode}
+            onChange={setMode}
+            items={[
+              { value: "wall", label: "Wall" },
+              { value: "list", label: "List" },
+            ]}
+          />
+        </div>
+      ) : null}
+      {big && mode === "wall" ? (
+        <div className="wall">
+          {wallSections(caps, now).map((s) => (
+            <WallGroup key={s.key} title={s.title} count={s.accounts.length} soonest={s.soonest ? backAt(s.soonest, now) : null} defaultOpen={s.open} label={`${name} ${s.title}`}>
+              {s.accounts.map(row)}
+            </WallGroup>
+          ))}
+        </div>
+      ) : (
+        <div className="arows">{caps.map(row)}</div>
+      )}
+    </div>
+  )
+}
+
+function WallGroup({
+  title,
+  count,
+  soonest,
+  defaultOpen,
+  label,
+  children,
+}: {
+  title: string
+  count: number
+  soonest: string | null
+  defaultOpen: boolean
+  label: string
+  children: ReactNode
+}) {
+  return (
+    <Collapsible className="wgroup" defaultOpen={defaultOpen}>
+      <h4 className="wgroup-h">
+        <CollapsibleTrigger className="disc" aria-label={`${label}, ${plural(count, "account")}`}>
+          <Icon name="down" size="sm" />
+          <span className="nm">{title}</span>
+          <span className="mu num">{count}</span>
+          {soonest ? <span className="mu num wgroup-soon">first back {soonest}</span> : null}
+        </CollapsibleTrigger>
+      </h4>
+      <CollapsiblePanel className="arows">{children}</CollapsiblePanel>
+    </Collapsible>
+  )
+}
+
+// ------------------------------------------------------------------ provider block
+
+function countsLine(p: ProviderCapacity): string {
+  const c = p.counts
+  const parts = [`${c.ready} ready`]
+  if (c.waiting_5h) parts.push(`${c.waiting_5h} waiting`)
+  if (c.week_spent + c.group_spent) parts.push(`${c.week_spent + c.group_spent} spent`)
+  if (c.needs_signin + c.locked) parts.push(`${c.needs_signin + c.locked} blocked`)
+  return parts.join(" · ")
+}
+
+/** Provider header: truthful pool figures, state counts and both aligned pool strips. */
+export function ProviderHead({ cap, accounts, headingLevel = 3, end }: { cap: ProviderCapacity; accounts: AccountCapacity[]; headingLevel?: 2 | 3; end?: ReactNode }) {
+  const H = headingLevel === 2 ? "h2" : "h3"
+  const id = `prov-${cap.provider}`
+  return (
+    <div className="phead">
+      <div className="phead-t">
+        <H id={id}>{providerName[cap.provider] ?? cap.provider}</H>
+        <span className="mu num">{countsLine(cap)}</span>
+        {end ? <span className="phead-end">{end}</span> : null}
+      </div>
+      <dl className="phead-figs num">
+        <div>
+          <dt>Usable now</dt>
+          <dd>{pct(cap.usable_now_pct)}</dd>
+        </div>
+        <div>
+          <dt>Week left</dt>
+          <dd>{pct(cap.week_left_pct)}</dd>
+        </div>
+        {cap.trapped_week_pct > 0 ? (
+          <div>
+            <dt>Trapped</dt>
+            <dd>{pct(cap.trapped_week_pct)}</dd>
+          </div>
+        ) : null}
+      </dl>
+      <PoolStrips accounts={accounts} provider={cap.provider} />
+    </div>
+  )
+}
