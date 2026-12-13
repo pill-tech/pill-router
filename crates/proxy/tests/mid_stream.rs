@@ -149,6 +149,16 @@ fn transient_lock(h: &Harness, key: &str) -> bool {
         .is_some_and(|l| l.kind == LockKind::Transient)
 }
 
+/// Requests the usage ledger counted for `target`.
+fn requests_by(h: &Harness, target: &str) -> u64 {
+    h.db.usage_since(Utc::now() - Duration::hours(1))
+        .unwrap()
+        .iter()
+        .filter(|r| r.target == target)
+        .map(|r| r.requests)
+        .sum()
+}
+
 fn text(body: &[u8]) -> String {
     String::from_utf8_lossy(body).into_owned()
 }
@@ -751,8 +761,10 @@ async fn a_committed_probe_frees_its_slot_and_its_verdict_decides_the_breaker() 
     assert_eq!(h.state.pool.breaker_state("a", OPUS), BreakerState::Closed);
 }
 
+/// A non-streaming client never saw a byte of the truncated reply, so the
+/// request itself fails over to `b`, and `a` is penalized as before.
 #[tokio::test]
-async fn non_stream_truncation_penalizes_and_fails_over_next_turn() {
+async fn non_stream_truncation_penalizes_and_fails_over_at_once() {
     // Chat client (non-stream) <- Anthropic upstream: drained and assembled.
     let (ra, rb) = (Recorder::default(), Recorder::default());
     let a = scripted("/v1/messages", ra.clone(), anthropic_partial(), End::Eof).await;
@@ -773,19 +785,20 @@ async fn non_stream_truncation_penalizes_and_fails_over_next_turn() {
             &[("x-session-id", SESSION)],
         )
         .await;
-    assert_eq!(s, 502, "{}", text(&body));
-    assert!(text(&body).contains(TRUNCATED));
-    assert_eq!(ra.count(), 1);
-    assert_penalized_then_fails_over(
-        &h,
-        "/v1/chat/completions",
-        req,
-        OPUS,
-        OPUS,
-        "truncated_stream",
-        &rb,
-    )
-    .await;
+    assert_eq!(s, 200, "{}", text(&body));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "whole");
+    assert!(!text(&body).contains("half"), "{}", text(&body));
+    assert_eq!((ra.count(), rb.count()), (1, 1));
+    assert_eq!(bound(&h, OPUS).as_deref(), Some("api:b"));
+    let key = format!("api:a:{OPUS}");
+    assert!(has_error(&h, "api:a", "truncated_stream"));
+    assert!(transient_lock(&h, &key));
+    assert_eq!(h.router.locks().transient_streak(&key), 1);
+    // The failed attempt is no served request: its tokens are kept, but only
+    // `b` counts the request.
+    assert_eq!(requests_by(&h, "api:a"), 0);
+    assert_eq!(requests_by(&h, "api:b"), 1);
 }
 
 #[tokio::test]
@@ -934,9 +947,11 @@ async fn client_disconnect_mid_stream_is_no_verdict_on_the_target() {
 }
 
 /// Harness backend scripted per account: `acct-1` misbehaves as `mode` says,
-/// any other account answers cleanly.
+/// any other account answers cleanly (unless the mode says otherwise). Every
+/// call's account is logged in `calls`.
 struct Scripted {
     mode: Misbehave,
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -949,6 +964,12 @@ enum Misbehave {
     QuotaMidStream(chrono::DateTime<Utc>),
     /// One delta, then a typed rate limit lifting at this time.
     RateLimitMidStream(chrono::DateTime<Utc>),
+    /// One delta, then a typed rate limit with no known retry time.
+    RateLimitNoRetry,
+    /// Every account: one delta, then a typed rate limit with no retry time.
+    RateLimitEverywhere,
+    /// One delta, then an in-band invalid-request error.
+    InvalidMidStream,
 }
 
 #[async_trait]
@@ -959,6 +980,7 @@ impl SubscriptionBackend for Scripted {
         _req: &CanonicalRequest,
         _ctx: &ExecContext,
     ) -> Result<CanonicalStream, ExecError> {
+        self.calls.lock().unwrap().push(account.id.clone());
         let start = Ok(StreamEvent::MessageStart {
             id: None,
             model: None,
@@ -966,6 +988,19 @@ impl SubscriptionBackend for Scripted {
         let delta = |t: &str| Ok(StreamEvent::TextDelta { text: t.into() });
         let evs: Vec<Result<StreamEvent, ExecError>> = match (account.id.as_str(), self.mode) {
             ("acct-1", Misbehave::Truncate) => vec![start, delta("half")],
+            ("acct-1", Misbehave::RateLimitNoRetry) | (_, Misbehave::RateLimitEverywhere) => vec![
+                start,
+                delta("You've hit your limit"),
+                Err(ExecError::RateLimited { retry_at: None }),
+            ],
+            ("acct-1", Misbehave::InvalidMidStream) => vec![
+                start,
+                delta("half"),
+                Ok(StreamEvent::Error {
+                    kind: ErrorKind::Invalid,
+                    message: "prompt is too long".into(),
+                }),
+            ],
             ("acct-1", Misbehave::QuotaMidStream(at)) => vec![
                 start,
                 delta("half"),
@@ -1002,6 +1037,15 @@ impl SubscriptionBackend for Scripted {
 }
 
 fn harness_backend(mode: Misbehave, clock: Option<ManualClock>) -> Harness {
+    harness_backend_logged(mode, clock).0
+}
+
+/// [`harness_backend`], with the log of accounts the harness was called for.
+fn harness_backend_logged(
+    mode: Misbehave,
+    clock: Option<ManualClock>,
+) -> (Harness, Arc<std::sync::Mutex<Vec<String>>>) {
+    let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let toml = r#"
         [[accounts]]
         id = "acct-1"
@@ -1015,13 +1059,21 @@ fn harness_backend(mode: Misbehave, clock: Option<ManualClock>) -> Harness {
         strategy = "strict_priority"
         target = { kind = "subscription_pool", provider = "claude_code" }
     "#;
-    Harness::with(
+    let h = Harness::with(
         toml,
         HarnessOpts {
-            backend: Some(Arc::new(Scripted { mode })),
+            backend: Some(Arc::new(Scripted {
+                mode,
+                calls: calls.clone(),
+            })),
             clock: clock.map(|c| Arc::new(c) as pill_router_core::SharedClock),
         },
-    )
+    );
+    (h, calls)
+}
+
+fn calls_of(calls: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+    calls.lock().unwrap().clone()
 }
 
 fn chat_req(stream: bool) -> Value {
@@ -1048,7 +1100,7 @@ async fn harness_events_truncation_and_in_band_error_penalize_and_unbind() {
         let (kind, msg) = match mode {
             Misbehave::Truncate => ("truncated_stream", TRUNCATED),
             Misbehave::InBandError => ("mid_stream_error", "harness overloaded mid-stream"),
-            Misbehave::QuotaMidStream(_) | Misbehave::RateLimitMidStream(_) => unreachable!(),
+            _ => unreachable!(),
         };
         assert_eq!(last["error"]["message"], msg, "{body}");
         assert!(has_error(&h, "acct:acct-1", kind));
@@ -1069,13 +1121,110 @@ async fn harness_events_truncation_and_in_band_error_penalize_and_unbind() {
     }
 }
 
+/// The body of a non-streaming chat reply.
+fn chat_content(body: &[u8]) -> String {
+    let v: Value = serde_json::from_slice(body).unwrap_or_else(|_| panic!("{}", text(body)));
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
 #[tokio::test]
-async fn harness_events_truncation_non_stream_is_a_502() {
-    let h = harness_backend(Misbehave::Truncate, None);
-    let (s, _, body) = h.post("/v1/chat/completions", chat_req(false)).await;
-    assert_eq!(s, 502, "{}", text(&body));
-    assert!(text(&body).contains(TRUNCATED));
+async fn harness_events_truncation_non_stream_fails_over_at_once() {
+    let (h, calls) = harness_backend_logged(Misbehave::Truncate, None);
+    let (s, _, body) = h
+        .post_with(
+            "/v1/chat/completions",
+            chat_req(false),
+            &[("x-session-id", SESSION)],
+        )
+        .await;
+    assert_eq!(s, 200, "{}", text(&body));
+    assert_eq!(chat_content(&body), "whole");
+    assert_eq!(calls_of(&calls), ["acct-1", "acct-2"]);
     assert!(has_error(&h, "acct:acct-1", "truncated_stream"));
+    assert!(transient_lock(&h, "acct:acct-1"));
+    assert_eq!(bound(&h, OPUS).as_deref(), Some("acct:acct-2"));
+    assert_eq!(requests_by(&h, "acct:acct-1"), 0);
+    assert_eq!(requests_by(&h, "acct:acct-2"), 1);
+}
+
+/// The live failure: a harness that streamed some text, then failed its
+/// turn with a rate limit. A non-streaming client never saw that text, so
+/// the request moves to the next account instead of answering a 502.
+#[tokio::test]
+async fn harness_rate_limit_after_text_non_stream_fails_over_at_once() {
+    let (h, calls) = harness_backend_logged(Misbehave::RateLimitNoRetry, None);
+    let (s, _, body) = h
+        .post_with(
+            "/v1/chat/completions",
+            chat_req(false),
+            &[("x-session-id", SESSION)],
+        )
+        .await;
+    let out = text(&body);
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(chat_content(&body), "whole");
+    assert!(!out.contains("hit your limit"), "{out}");
+    assert_eq!(calls_of(&calls), ["acct-1", "acct-2"]);
+    assert!(has_error(&h, "acct:acct-1", "mid_stream_error"));
+    let errors = h.db.recent_errors(10).unwrap();
+    assert!(
+        errors.iter().all(|e| !e.message.contains("None")),
+        "{errors:?}"
+    );
+    assert!(transient_lock(&h, "acct:acct-1"));
+    assert_eq!(bound(&h, OPUS).as_deref(), Some("acct:acct-2"));
+}
+
+#[tokio::test]
+async fn harness_invalid_error_after_text_non_stream_is_answered_not_failed_over() {
+    let (h, calls) = harness_backend_logged(Misbehave::InvalidMidStream, None);
+    let (s, _, body) = h.post("/v1/chat/completions", chat_req(false)).await;
+    let out = text(&body);
+    assert_eq!(s, 400, "{out}");
+    assert!(out.contains("prompt is too long"), "{out}");
+    assert_eq!(calls_of(&calls), ["acct-1"]);
+    assert!(
+        h.router
+            .locks()
+            .get("acct:acct-1", h.router.now())
+            .is_none(),
+        "an invalid request is not the account's fault"
+    );
+}
+
+#[tokio::test]
+async fn harness_rate_limits_after_text_on_every_account_end_in_all_targets_failed() {
+    let (h, calls) = harness_backend_logged(Misbehave::RateLimitEverywhere, None);
+    let (s, _, body) = h.post("/v1/chat/completions", chat_req(false)).await;
+    let out = text(&body);
+    assert_eq!(s, 503, "{out}");
+    assert!(out.contains("every target failed"), "{out}");
+    assert!(out.contains("rate limited"), "{out}");
+    assert!(!out.contains("None"), "{out}");
+    assert!(!out.contains("hit your limit"), "{out}");
+    assert_eq!(calls_of(&calls), ["acct-1", "acct-2"]);
+    assert!(transient_lock(&h, "acct:acct-1"));
+    assert!(transient_lock(&h, "acct:acct-2"));
+}
+
+/// A streaming client already has the text: the rate limit ends its stream
+/// with an error frame, never a replay on another account.
+#[tokio::test]
+async fn harness_rate_limit_after_text_streaming_ends_with_an_error_frame() {
+    let (h, calls) = harness_backend_logged(Misbehave::RateLimitNoRetry, None);
+    let (s, _, body) = h.post("/v1/chat/completions", chat_req(true)).await;
+    assert_eq!(s, 200);
+    let body = text(&body);
+    assert!(body.contains("hit your limit"), "{body}");
+    assert!(!body.contains("whole"), "{body}");
+    assert_no_clean_stop(&body);
+    let (_, last) = frames(body.as_bytes()).pop().unwrap();
+    assert_eq!(last["error"]["message"], "rate limited", "{body}");
+    assert_eq!(calls_of(&calls), ["acct-1"]);
+    assert!(has_error(&h, "acct:acct-1", "mid_stream_error"));
     assert!(transient_lock(&h, "acct:acct-1"));
 }
 
@@ -1137,14 +1286,14 @@ async fn typed_harness_errors_mid_stream_lock_until_their_reset_and_unbind() {
                 let (_, last) = frames(body.as_bytes()).pop().unwrap();
                 assert!(last.get("error").is_some(), "{body}");
             } else {
-                let want = match mode {
-                    Misbehave::QuotaMidStream(_) => 429,
-                    _ => 502,
-                };
-                assert_eq!(s, want, "{body}");
+                // Nothing reached a non-streaming client: it fails over.
+                assert_eq!(s, 200, "{body}");
+                assert!(body.contains("whole"), "{body}");
+                assert!(!body.contains("half"), "{body}");
             }
             assert!(has_error(&h, "acct:acct-1", "mid_stream_error"));
-            assert_eq!(bound(&h, OPUS), None, "sticky binding dropped");
+            let want = (!stream).then_some("acct:acct-2");
+            assert_eq!(bound(&h, OPUS).as_deref(), want, "sticky binding dropped");
         }
     }
 }

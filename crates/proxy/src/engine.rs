@@ -726,6 +726,10 @@ struct Tracker {
     usage: Usage,
     images: u64,
     capture: SignatureCapture,
+    /// The attempt failed before any byte reached the client and the request
+    /// moved on to another target: it is no served request, so it records
+    /// only the usage it spent (and nothing when it spent none).
+    failed_over: bool,
     _session: Option<SessionGuard>,
     _provider: Option<InFlightGuard>,
     _request: Option<RequestGuard>,
@@ -747,6 +751,9 @@ impl Tracker {
 
 impl Drop for Tracker {
     fn drop(&mut self) {
+        if self.failed_over && self.usage == Usage::default() && self.images == 0 {
+            return;
+        }
         let actual = self
             .paid_pricing
             .as_ref()
@@ -764,7 +771,7 @@ impl Drop for Tracker {
             ts: self.state.clock.now(),
             model: self.model.clone(),
             target: self.target.clone(),
-            requests: 1,
+            requests: u64::from(!self.failed_over),
             input_tokens: self.usage.input_tokens,
             output_tokens: self.usage.output_tokens,
             reasoning_tokens: self.usage.reasoning_tokens,
@@ -1787,6 +1794,34 @@ fn drained_response(
     }
 }
 
+/// Whether a drained (never sent) reply's failure is the target's, so the
+/// request may fail over: a stream cut short, or an in-stream error a retry
+/// elsewhere can get past. Returns the kind, the error-event code and the
+/// message. An invalid request fails the same everywhere, an unknown failure
+/// is no verdict on the target, and a reply too large to buffer would be on
+/// any target: those are answered, never failed over.
+fn drained_failover(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
+    match d {
+        Drained::Truncated => Some((
+            ErrorKind::Transient,
+            "truncated_stream",
+            TRUNCATED_STREAM_MSG.to_string(),
+        )),
+        Drained::Done { assembled, .. } => match &assembled.error {
+            Some((
+                kind @ (ErrorKind::QuotaExhausted
+                | ErrorKind::Transient
+                | ErrorKind::Auth
+                | ErrorKind::CreditReservation
+                | ErrorKind::CreditExhausted),
+                msg,
+            )) => Some((*kind, "mid_stream_error", msg.clone())),
+            Some((ErrorKind::Invalid | ErrorKind::Other, _)) | None => None,
+        },
+        Drained::TooLarge => None,
+    }
+}
+
 /// The first typed error a harness stream yielded (lock kind, reset time),
 /// which its in-band [`StreamEvent::Error`] only carries as text.
 type TypedErrorSlot = std::sync::Arc<std::sync::Mutex<Option<ExecError>>>;
@@ -2146,13 +2181,7 @@ impl<'a> Engine<'a> {
         msg: &str,
     ) {
         self.record_rejection(t, kind, status, msg);
-        self.transient_failure
-            .store(kind == ErrorKind::Transient, Ordering::Relaxed);
-        if matches!(kind, ErrorKind::Transient | ErrorKind::QuotaExhausted) {
-            // A retry may get past this one, so a credit answer must not
-            // tell the client to stop retrying.
-            self.credit.lock().had_retryable_failure = true;
-        }
+        self.note_failed_attempt(kind, status);
         match kind {
             ErrorKind::QuotaExhausted => {
                 self.state
@@ -2195,16 +2224,44 @@ impl<'a> Engine<'a> {
                 }
             }
             // Subscription targets: no lock (a prepaid-credit error is not a
-            // quota window); the request fails over and the answer says why.
-            // API providers handle credit in `attempt_api` instead.
+            // quota window); the request fails over and the answer says why
+            // (noted by `note_failed_attempt`). API providers handle credit
+            // in `attempt_api` instead.
+            ErrorKind::CreditReservation | ErrorKind::CreditExhausted => {}
+            // The admission guard releases an undecided half-open probe.
+            ErrorKind::Invalid | ErrorKind::Other => {}
+        }
+    }
+
+    /// Request-level bookkeeping for an attempt that failed with `kind`,
+    /// before commit ([`Self::reject`]) or in a drained reply the client
+    /// never saw: the same-account blip retry, and the all-targets-failed
+    /// credit answer.
+    fn note_failed_attempt(&self, kind: ErrorKind, status: Option<StatusCode>) {
+        self.transient_failure
+            .store(kind == ErrorKind::Transient, Ordering::Relaxed);
+        if matches!(kind, ErrorKind::Transient | ErrorKind::QuotaExhausted) {
+            // A retry may get past this one, so a credit answer must not
+            // tell the client to stop retrying.
+            self.credit.lock().had_retryable_failure = true;
+        }
+        match kind {
             ErrorKind::CreditReservation => {
                 self.note_credit(CreditWarningKind::LowCredit, status, None);
             }
             ErrorKind::CreditExhausted => {
                 self.note_credit(CreditWarningKind::Exhausted, status, None);
             }
-            // The admission guard releases an undecided half-open probe.
-            ErrorKind::Invalid | ErrorKind::Other => {}
+            _ => {}
+        }
+    }
+
+    /// A target's reply is going to the client: record its latency and bind
+    /// the session to it.
+    fn note_committed(&self, t: &Target<'_>, ttft_ms: f64) {
+        self.state.router.record_latency(&t.key, ttft_ms);
+        if let Some(s) = &self.ctx.session {
+            self.state.router.bind(&self.plan.model, s, &t.key);
         }
     }
 
@@ -2212,6 +2269,13 @@ impl<'a> Engine<'a> {
     ///
     /// The target's latency and the session binding are recorded now; its
     /// success is only recorded once the stream completes (see [`Settle`]).
+    ///
+    /// A non-streaming translated reply is drained whole before the client
+    /// sees a byte, so a retryable upstream failure inside it (see
+    /// [`drained_failover`]) penalizes the target and answers
+    /// [`Outcome::Next`]: the request fails over like a rejection before
+    /// commit. Its latency and binding are then only recorded once the drain
+    /// gives an answer the client gets.
     #[allow(clippy::too_many_arguments)]
     async fn commit(
         &mut self,
@@ -2224,11 +2288,11 @@ impl<'a> Engine<'a> {
         provider_guard: Option<InFlightGuard>,
         admission: Option<Admission>,
         typed: Option<TypedErrorSlot>,
-    ) -> Response {
+    ) -> Outcome {
         let state = self.state.clone();
-        state.router.record_latency(&t.key, ttft_ms);
-        if let Some(s) = &self.ctx.session {
-            state.router.bind(&self.plan.model, s, &t.key);
+        let drains = matches!(mode, Mode::Translate) && !self.ctx.client_stream;
+        if !drains {
+            self.note_committed(t, ttft_ms);
         }
         // A half-open probe that made progress frees its slot now, so other
         // requests are not refused for a whole (possibly long) stream. The
@@ -2269,6 +2333,7 @@ impl<'a> Engine<'a> {
             usage: Usage::default(),
             images: 0,
             capture: SignatureCapture::new(producer),
+            failed_over: false,
             _session: Some(state.router.session_started(&t.key)),
             _provider: provider_guard,
             _request: self.request_guard.take(),
@@ -2380,7 +2445,7 @@ impl<'a> Engine<'a> {
                 let mut resp = Response::new(Body::from_stream(body));
                 resp.headers_mut()
                     .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                resp
+                Outcome::Done(resp)
             }
             Mode::Translate if self.ctx.client_stream => {
                 let mut writer = dialect::writer_for_producer(client, &model, producer);
@@ -2440,7 +2505,7 @@ impl<'a> Engine<'a> {
                 );
                 resp.headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-                resp
+                Outcome::Done(resp)
             }
             Mode::Translate => {
                 // Non-stream client: drain everything first so an upstream error
@@ -2463,21 +2528,42 @@ impl<'a> Engine<'a> {
                     MAX_NON_STREAM_ASSEMBLE_BYTES,
                 )
                 .await;
+                // Nothing reached the client yet: a retryable failure moves
+                // the request on to the next target instead of answering it.
+                if let Some((kind, code, msg)) = drained_failover(&drained) {
+                    settle.penalize(kind, code, &msg);
+                    self.note_failed_attempt(kind, None);
+                    // The request is still in flight on its next target.
+                    self.request_guard = tracker._request.take();
+                    tracker.failed_over = true;
+                    drop(tracker);
+                    tracing::warn!(
+                        target = %t.key,
+                        model = %self.plan.model,
+                        code,
+                        "non-streaming reply failed before reaching the client; failing over"
+                    );
+                    return Outcome::Next(msg);
+                }
+                self.note_committed(t, ttft_ms);
                 match &drained {
-                    Drained::Truncated => settle.penalize(
-                        ErrorKind::Transient,
-                        "truncated_stream",
-                        TRUNCATED_STREAM_MSG,
-                    ),
                     Drained::Done { assembled, .. } => match &assembled.error {
+                        // Not retryable elsewhere (see `drained_failover`):
+                        // recorded only, and answered to the client.
                         Some((ek, msg)) => settle.penalize(*ek, "mid_stream_error", msg),
                         None => settle.record_clean_success(),
                     },
                     // Too large to assemble is no verdict on the target.
                     Drained::TooLarge => {}
+                    // Always failed over above; settled the same way regardless.
+                    Drained::Truncated => settle.penalize(
+                        ErrorKind::Transient,
+                        "truncated_stream",
+                        TRUNCATED_STREAM_MSG,
+                    ),
                 }
                 drop(tracker);
-                drained_response(client, &model, keep, drained)
+                Outcome::Done(drained_response(client, &model, keep, drained))
             }
         }
     }
@@ -2614,8 +2700,8 @@ impl<'a> Engine<'a> {
                         let producer = committed_family(t, &buffered);
                         let mode =
                             self.mode_for(dialect, source.body_kind(), passthrough_body, producer);
-                        Ok(Outcome::Done(
-                            self.commit(
+                        Ok(self
+                            .commit(
                                 t,
                                 source,
                                 buffered,
@@ -2626,8 +2712,7 @@ impl<'a> Engine<'a> {
                                 admission.take(),
                                 None,
                             )
-                            .await,
-                        ))
+                            .await)
                     }
                     Peek::Failed { kind, message } => Err((kind, None, HeaderMap::new(), message)),
                     Peek::Empty(mut info) => {
@@ -3384,7 +3469,7 @@ impl<'a> Engine<'a> {
                 buffered,
                 ttft_ms,
                 budget_stop,
-            } => Outcome::Done({
+            } => {
                 if let Some(info) = &budget_stop {
                     self.log_budget_stop(&target, info, "harness");
                 }
@@ -3400,7 +3485,7 @@ impl<'a> Engine<'a> {
                     Some(first_err.clone()),
                 )
                 .await
-            }),
+            }
             Peek::Failed { kind, message } => {
                 let typed = first_err.lock().unwrap_or_else(|p| p.into_inner()).take();
                 if let Some(e) = typed {
@@ -3977,6 +4062,61 @@ fn empty_log_label(decoded: bool, from: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drained_with(error: Option<ErrorKind>) -> Drained {
+        let mut assembled = dialect::Assembled::default();
+        assembled.push(&StreamEvent::TextDelta {
+            text: "half".into(),
+        });
+        match error {
+            Some(kind) => assembled.push(&StreamEvent::Error {
+                kind,
+                message: "boom".into(),
+            }),
+            None => assembled.push(&StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        }
+        Drained::Done {
+            assembled: Box::new(assembled),
+            lossless: None,
+        }
+    }
+
+    #[test]
+    fn only_retryable_drained_failures_fail_over() {
+        let (kind, code, msg) = drained_failover(&Drained::Truncated).unwrap();
+        assert_eq!(
+            (kind, code, msg.as_str()),
+            (
+                ErrorKind::Transient,
+                "truncated_stream",
+                TRUNCATED_STREAM_MSG
+            )
+        );
+        for kind in [
+            ErrorKind::QuotaExhausted,
+            ErrorKind::Transient,
+            ErrorKind::Auth,
+            ErrorKind::CreditReservation,
+            ErrorKind::CreditExhausted,
+        ] {
+            assert_eq!(
+                drained_failover(&drained_with(Some(kind))),
+                Some((kind, "mid_stream_error", "boom".to_string())),
+                "{kind:?}"
+            );
+        }
+        for kind in [ErrorKind::Invalid, ErrorKind::Other] {
+            assert_eq!(
+                drained_failover(&drained_with(Some(kind))),
+                None,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(drained_failover(&drained_with(None)), None);
+        assert_eq!(drained_failover(&Drained::TooLarge), None);
+    }
 
     #[test]
     fn empty_log_label_names_non_api_bodies_only_for_upstream() {
