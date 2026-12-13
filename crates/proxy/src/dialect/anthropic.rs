@@ -629,13 +629,41 @@ pub(crate) fn parse_claude_model(upstream_model: &str) -> Option<ClaudeModel> {
 
 fn usage_from(u: &Value) -> Usage {
     let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let split = u.get("cache_creation").filter(|c| c.is_object());
+    let ttl = |k: &str| split.and_then(|c| c.get(k)).and_then(Value::as_u64);
+    let cache_write_5m_tokens = ttl("ephemeral_5m_input_tokens");
+    let cache_write_1h_tokens = ttl("ephemeral_1h_input_tokens");
+    let split_total = cache_write_5m_tokens
+        .unwrap_or(0)
+        .saturating_add(cache_write_1h_tokens.unwrap_or(0));
     Usage {
         input_tokens: g("input_tokens"),
         output_tokens: g("output_tokens"),
         reasoning_tokens: 0,
         cache_read_tokens: g("cache_read_input_tokens"),
-        cache_write_tokens: g("cache_creation_input_tokens"),
+        cache_write_tokens: g("cache_creation_input_tokens").max(split_total),
+        cache_write_5m_tokens,
+        cache_write_1h_tokens,
     }
+}
+
+/// The Messages API `usage` object for `u`. `cache_creation` (the cache
+/// write TTL split) is present only when the upstream reported one: it is
+/// never made up from a total.
+pub(crate) fn anthropic_usage_json(u: &Usage) -> Value {
+    let mut v = json!({
+        "input_tokens": u.input_tokens,
+        "output_tokens": u.output_tokens,
+        "cache_read_input_tokens": u.cache_read_tokens,
+        "cache_creation_input_tokens": u.cache_write_tokens.max(u.cache_write_split_total()),
+    });
+    if u.has_cache_write_split() {
+        v["cache_creation"] = json!({
+            "ephemeral_5m_input_tokens": u.cache_write_5m_tokens.unwrap_or(0),
+            "ephemeral_1h_input_tokens": u.cache_write_1h_tokens.unwrap_or(0),
+        });
+    }
+    v
 }
 
 fn error_event(v: &Value) -> StreamEvent {
@@ -890,6 +918,8 @@ enum Block {
 pub struct AnthropicWriter {
     model: String,
     started: bool,
+    /// The `message_start` id sent to the client.
+    id: Option<String>,
     open: Option<(Block, u64, Option<String>)>,
     next_index: u64,
     usage: Usage,
@@ -909,6 +939,7 @@ impl AnthropicWriter {
         Self {
             model: model.to_string(),
             started: false,
+            id: None,
             open: None,
             next_index: 0,
             usage: Usage::default(),
@@ -935,12 +966,13 @@ impl AnthropicWriter {
         let data = json!({
             "type": "message_start",
             "message": {
-                "id": id, "type": "message", "role": "assistant", "model": self.model,
+                "id": &id, "type": "message", "role": "assistant", "model": self.model,
                 "content": [], "stop_reason": null, "stop_sequence": null,
                 "usage": {"input_tokens": 0, "output_tokens": 0}
             }
         });
         out.push(frame(Some("message_start"), &data.to_string()));
+        self.id = Some(id);
     }
 
     fn close(&mut self, out: &mut Vec<Bytes>) {
@@ -1094,6 +1126,10 @@ impl Writer for AnthropicWriter {
         out
     }
 
+    fn emitted_message_id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
     fn finish(&mut self) -> Vec<Bytes> {
         let mut out = Vec::new();
         self.ensure_started(None, &mut out);
@@ -1110,12 +1146,7 @@ impl Writer for AnthropicWriter {
             &json!({
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_out(&stop), "stop_sequence": null},
-                "usage": {
-                    "input_tokens": self.usage.input_tokens,
-                    "output_tokens": self.usage.output_tokens,
-                    "cache_read_input_tokens": self.usage.cache_read_tokens,
-                    "cache_creation_input_tokens": self.usage.cache_write_tokens
-                }
+                "usage": anthropic_usage_json(&self.usage)
             })
             .to_string(),
         ));
@@ -1161,12 +1192,7 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
         "content": content,
         "stop_reason": stop_out(&stop),
         "stop_sequence": null,
-        "usage": {
-            "input_tokens": a.usage.input_tokens,
-            "output_tokens": a.usage.output_tokens,
-            "cache_read_input_tokens": a.usage.cache_read_tokens,
-            "cache_creation_input_tokens": a.usage.cache_write_tokens
-        }
+        "usage": anthropic_usage_json(&a.usage)
     })
 }
 
@@ -2198,5 +2224,157 @@ mod max_tokens_tests {
         assert_eq!(default_max_tokens("claude-opus-4-1"), 32_000);
         assert_eq!(default_max_tokens("claude-3-5-sonnet"), 8_192);
         assert_eq!(default_max_tokens("glm-5"), 8_192);
+    }
+}
+
+#[cfg(test)]
+mod cache_ttl_tests {
+    use super::*;
+    use pill_router_core::ModelFamily;
+
+    fn usage_events(evs: &[StreamEvent]) -> Usage {
+        let mut u = Usage::default();
+        for e in evs {
+            if let StreamEvent::Usage { usage } = e {
+                u.merge(usage);
+            }
+        }
+        u
+    }
+
+    #[test]
+    fn usage_keeps_the_cache_write_ttl_split() {
+        let u = usage_from(&json!({
+            "input_tokens": 5,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 300,
+            "cache_creation": {"ephemeral_5m_input_tokens": 120, "ephemeral_1h_input_tokens": 180}
+        }));
+        assert_eq!(u.cache_write_tokens, 300);
+        assert_eq!(u.cache_write_5m_tokens, Some(120));
+        assert_eq!(u.cache_write_1h_tokens, Some(180));
+        // A total below the split's sum is raised to it.
+        let u = usage_from(&json!({
+            "cache_creation_input_tokens": 10,
+            "cache_creation": {"ephemeral_5m_input_tokens": 40, "ephemeral_1h_input_tokens": 60}
+        }));
+        assert_eq!(u.cache_write_tokens, 100);
+        // No split upstream: none made up.
+        let u = usage_from(&json!({"cache_creation_input_tokens": 50}));
+        assert_eq!(u.cache_write_tokens, 50);
+        assert_eq!(u.cache_write_5m_tokens, None);
+        assert_eq!(u.cache_write_1h_tokens, None);
+        assert!(
+            !anthropic_usage_json(&u)
+                .as_object()
+                .unwrap()
+                .contains_key("cache_creation")
+        );
+    }
+
+    #[test]
+    fn a_json_reply_decodes_the_split_and_merge_keeps_it() {
+        let evs = decode_json(&json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+            "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 2,
+                      "cache_creation_input_tokens": 30,
+                      "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 30}}
+        }));
+        let mut u = usage_events(&evs);
+        assert_eq!(u.cache_write_1h_tokens, Some(30));
+        // A later partial report without the split keeps it.
+        u.merge(&Usage {
+            output_tokens: 9,
+            ..Default::default()
+        });
+        assert_eq!(u.cache_write_5m_tokens, Some(0));
+        assert_eq!(u.cache_write_1h_tokens, Some(30));
+        assert_eq!(u.cache_write_tokens, 30);
+        assert_eq!(u.output_tokens, 9);
+    }
+
+    fn split_usage() -> Usage {
+        Usage {
+            input_tokens: 4,
+            output_tokens: 6,
+            cache_read_tokens: 11,
+            cache_write_tokens: 25,
+            cache_write_5m_tokens: Some(5),
+            cache_write_1h_tokens: Some(20),
+            ..Default::default()
+        }
+    }
+
+    fn message_delta_usage(w: &mut AnthropicWriter, usage: Usage) -> Value {
+        let mut s = String::new();
+        for ev in [
+            StreamEvent::TextDelta { text: "x".into() },
+            StreamEvent::Usage { usage },
+            StreamEvent::Stop {
+                reason: "end_turn".into(),
+            },
+        ] {
+            for b in w.write(&ev) {
+                s.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        for b in w.finish() {
+            s.push_str(&String::from_utf8_lossy(&b));
+        }
+        s.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v["type"] == "message_delta")
+            .expect("message_delta")["usage"]
+            .clone()
+    }
+
+    #[test]
+    fn the_stream_writer_reports_the_split_only_when_known() {
+        let u = message_delta_usage(
+            &mut AnthropicWriter::for_producer("m", ModelFamily::Claude),
+            split_usage(),
+        );
+        assert_eq!(u["cache_creation_input_tokens"], 25);
+        assert_eq!(u["cache_read_input_tokens"], 11);
+        assert_eq!(u["cache_creation"]["ephemeral_5m_input_tokens"], 5);
+        assert_eq!(u["cache_creation"]["ephemeral_1h_input_tokens"], 20);
+        let u = message_delta_usage(
+            &mut AnthropicWriter::for_producer("m", ModelFamily::Claude),
+            Usage {
+                cache_write_tokens: 25,
+                ..Default::default()
+            },
+        );
+        assert_eq!(u["cache_creation_input_tokens"], 25);
+        assert!(u.get("cache_creation").is_none());
+    }
+
+    #[test]
+    fn the_assembled_reply_reports_the_split_only_when_known() {
+        let a = Assembled::from_events(&[
+            StreamEvent::TextDelta { text: "x".into() },
+            StreamEvent::Usage {
+                usage: split_usage(),
+            },
+        ]);
+        let v = assemble(&a, "m");
+        assert_eq!(v["usage"]["cache_creation_input_tokens"], 25);
+        assert_eq!(
+            v["usage"]["cache_creation"]["ephemeral_1h_input_tokens"],
+            20
+        );
+        let a = Assembled::from_events(&[StreamEvent::Usage {
+            usage: Usage {
+                cache_write_tokens: 7,
+                ..Default::default()
+            },
+        }]);
+        let v = assemble(&a, "m");
+        assert_eq!(v["usage"]["cache_creation_input_tokens"], 7);
+        assert!(v["usage"].get("cache_creation").is_none());
     }
 }

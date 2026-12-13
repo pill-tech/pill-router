@@ -78,10 +78,11 @@ async fn lifecycle_initialize_list_ping() {
         "usage_stats",
         "errors_recent",
         "events_recent",
+        "diagnostics_cache_recent",
     ] {
         assert!(names.iter().any(|n| n == want), "missing tool {want}");
     }
-    assert_eq!(names.len(), 26);
+    assert_eq!(names.len(), 27);
     for t in list.body["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
@@ -241,6 +242,7 @@ async fn every_control_tool_works_and_never_leaks_secrets() {
         ("usage_stats", json!({"hours": 24})),
         ("errors_recent", json!({"limit": 10})),
         ("events_recent", json!({"limit": 10})),
+        ("diagnostics_cache_recent", json!({"limit": 10})),
         ("route_preview", json!({"model": "claude-opus-5-5"})),
         ("usage_series", json!({"hours": 24, "group": "provider"})),
         ("quotas_forecast", json!({"horizon_hours": 48})),
@@ -425,6 +427,7 @@ async fn read_only_vs_admin_scopes() {
         .collect();
     assert!(names.contains(&"quotas_summary"));
     assert!(names.contains(&"events_recent"));
+    assert!(names.contains(&"diagnostics_cache_recent"));
     assert!(!names.contains(&"account_remove"));
     assert!(!names.contains(&"reset_spend"));
     let ok = mcp(
@@ -460,7 +463,7 @@ async fn read_only_vs_admin_scopes() {
 
     // admin: full catalog and admin tools work
     let list = mcp(&h.app, "tools/list", json!({}), Some(admin.expose())).await;
-    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 27);
     let toggled = mcp(
         &h.app,
         "tools/call",

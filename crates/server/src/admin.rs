@@ -96,6 +96,7 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
         .route("/api/usage/series", get(usage_series))
         .route("/api/errors", get(errors))
         .route("/api/events", get(events))
+        .route("/api/diagnostics/cache-recent", get(cache_recent))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/logout-all", post(logout_all))
         .route(
@@ -410,6 +411,36 @@ async fn events(State(s): State<AdminState>, Query(q): Query<EventsQ>) -> Respon
             }))
             .await,
     )
+}
+
+#[derive(Deserialize)]
+struct CacheRecentQ {
+    /// Comma-separated client-visible message ids.
+    message_ids: Option<String>,
+    since_ms: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// Recent cache diagnostics (see `ControlPlane::diagnostics_cache_recent`).
+/// Never cached: the ring changes with every reply.
+async fn cache_recent(State(s): State<AdminState>, Query(q): Query<CacheRecentQ>) -> Response {
+    let ids: Vec<&str> = q
+        .message_ids
+        .as_deref()
+        .map(|v| v.split(',').collect())
+        .unwrap_or_default();
+    let mut resp = respond(
+        s.control
+            .diagnostics_cache_recent(
+                json!({"message_ids": ids, "since_ms": q.since_ms, "limit": q.limit}),
+            )
+            .await,
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 // ---------------------------------------------------------------- auth

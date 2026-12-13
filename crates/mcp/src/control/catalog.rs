@@ -941,6 +941,20 @@ impl ControlPlane {
             "counts": {"upstream": upstream, "local": events.len() - upstream},
         }))
     }
+
+    /// Recent served replies' cache diagnostics from the in-memory ring,
+    /// newest first: by client-visible `message_ids` (at most 256), from
+    /// `since_ms` (inclusive) and/or up to `limit` (default 200, 1..=1000).
+    /// Digests, enums and counters only; private replies are never held.
+    pub async fn diagnostics_cache_recent(&self, args: Value) -> Result<Value, ControlError> {
+        let ids: Vec<String> = opt_arg(&args, "message_ids")?.unwrap_or_default();
+        let since_ms: Option<i64> = opt_arg(&args, "since_ms")?;
+        let limit: Option<usize> = opt_arg(&args, "limit")?;
+        let q = pill_router_proxy::CacheDiagQuery::new(&ids, since_ms, limit)
+            .map_err(ControlError::Invalid)?;
+        serde_json::to_value(self.proxy.cache_diag_ring.lookup(&q))
+            .map_err(|_| ControlError::Internal("cannot encode cache diagnostics".into()))
+    }
 }
 
 #[cfg(test)]

@@ -160,6 +160,7 @@ fn usage_from(u: &Value) -> Usage {
         reasoning_tokens: thoughts,
         cache_read_tokens: cached,
         cache_write_tokens: 0,
+        ..Default::default()
     }
 }
 

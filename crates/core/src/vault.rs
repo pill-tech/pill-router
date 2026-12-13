@@ -13,6 +13,8 @@
 use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
 use aes_gcm::{AeadCore, Aes256Gcm, Key, Nonce};
 use base64::Engine;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -23,6 +25,11 @@ use crate::secret::SecretString;
 pub const MASTER_KEY_ENV: &str = "PILL_ROUTER_MASTER_KEY";
 pub const KEYCHAIN_SERVICE: &str = "pill-router-master-key";
 const MAGIC: &[u8; 4] = b"PRV1";
+/// Label of the diagnostic subkey derived from the master key. The subkey
+/// only keys local diagnostic digests; it never seals or opens a secret.
+const DIAGNOSTIC_KEY_LABEL: &[u8] = b"pill-router:diagnostics:v1";
+
+type HmacSha256 = Hmac<Sha256>;
 const NONCE_LEN: usize = 12;
 
 /// What a sealed secret is. Part of the AAD.
@@ -356,6 +363,46 @@ const CANARY_TEXT: &str = "pill-router vault canary v1";
 pub struct Vault {
     cipher: Aes256Gcm,
     source: KeySource,
+    /// `HMAC-SHA256(master key, DIAGNOSTIC_KEY_LABEL)`: keys diagnostic
+    /// digests so they cannot be brute-forced or linked across installs.
+    diag_key: Zeroizing<[u8; 32]>,
+}
+
+/// Streaming keyed digest for diagnostics (see [`Vault::diagnostic_hasher`]).
+///
+/// Every part is framed by its big-endian `u64` length, so adjacent parts
+/// can never be re-split into a colliding sequence. `Clone` snapshots the
+/// running state, which lets one pass over a body read a digest after every
+/// part. The key never leaves this type.
+#[derive(Clone)]
+pub struct DiagnosticHasher {
+    mac: HmacSha256,
+}
+
+impl fmt::Debug for DiagnosticHasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DiagnosticHasher(..)")
+    }
+}
+
+impl DiagnosticHasher {
+    /// Absorb one length-framed part.
+    pub fn update_part(&mut self, bytes: &[u8]) {
+        self.mac.update(&(bytes.len() as u64).to_be_bytes());
+        self.mac.update(bytes);
+    }
+
+    /// Digest of everything absorbed so far; the hasher keeps running.
+    pub fn finalize_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&self.mac.clone().finalize().into_bytes());
+        out
+    }
+
+    /// Lowercase hex of the first `n_bytes` (at most 32) of [`Self::finalize_bytes`].
+    pub fn finalize_prefix_hex(&self, n_bytes: usize) -> String {
+        hex::encode(&self.finalize_bytes()[..n_bytes.min(32)])
+    }
 }
 
 impl fmt::Debug for Vault {
@@ -372,7 +419,29 @@ impl Vault {
         Self {
             cipher,
             source: key.source.clone(),
+            diag_key: derive_diagnostic_key(&key.bytes[..]),
         }
+    }
+
+    /// A streaming keyed digest for `domain` (see [`DiagnosticHasher`]).
+    /// The domain is absorbed first, NUL-terminated, so digests of
+    /// different domains never collide.
+    pub fn diagnostic_hasher(&self, domain: &str) -> DiagnosticHasher {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.diag_key[..])
+            .expect("HMAC accepts any key length");
+        mac.update(domain.as_bytes());
+        mac.update(&[0]);
+        DiagnosticHasher { mac }
+    }
+
+    /// Keyed, domain-separated digest of length-framed `parts`:
+    /// `HMAC(diag_key, domain || 0x00 || len(p1) || p1 || ...)`.
+    pub fn diagnostic_hmac(&self, domain: &str, parts: &[&[u8]]) -> [u8; 32] {
+        let mut h = self.diagnostic_hasher(domain);
+        for p in parts {
+            h.update_part(p);
+        }
+        h.finalize_bytes()
     }
 
     pub fn key_source(&self) -> &KeySource {
@@ -470,9 +539,90 @@ impl Vault {
     }
 }
 
+/// The diagnostic subkey: `HMAC-SHA256(master, DIAGNOSTIC_KEY_LABEL)`.
+fn derive_diagnostic_key(master: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(master).expect("HMAC accepts any key length");
+    mac.update(DIAGNOSTIC_KEY_LABEL);
+    let mut digest = mac.finalize().into_bytes();
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&digest);
+    zeroize::Zeroize::zeroize(digest.as_mut_slice());
+    key
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_hmac_is_keyed_domain_separated_and_framed() {
+        let k = MasterKey::generate();
+        let bytes = *k.bytes;
+        let a = Vault::new(k);
+        let a2 = Vault::new(MasterKey::from_bytes(bytes));
+        let parts: &[&[u8]] = &[b"http_oauth", b"acct:x"];
+        // Deterministic for the same master key.
+        assert_eq!(
+            a.diagnostic_hmac("cache_cohort:v1", parts),
+            a2.diagnostic_hmac("cache_cohort:v1", parts)
+        );
+        // Distinct across domains and master keys.
+        assert_ne!(
+            a.diagnostic_hmac("cache_cohort:v1", parts),
+            a.diagnostic_hmac("prefix:v1", parts)
+        );
+        let other = Vault::new(MasterKey::generate());
+        assert_ne!(
+            a.diagnostic_hmac("cache_cohort:v1", parts),
+            other.diagnostic_hmac("cache_cohort:v1", parts)
+        );
+        // Length framing: moving a byte across a part boundary changes it.
+        assert_ne!(
+            a.diagnostic_hmac("d", &[b"ab", b"c"]),
+            a.diagnostic_hmac("d", &[b"a", b"bc"])
+        );
+        assert_ne!(
+            a.diagnostic_hmac("d", &[b"abc"]),
+            a.diagnostic_hmac("d", &[b"ab", b"c"])
+        );
+        // The domain cannot bleed into the first part.
+        assert_ne!(
+            a.diagnostic_hmac("ab", &[b"c"]),
+            a.diagnostic_hmac("a", &[b"bc"])
+        );
+        // Not the raw master key's HMAC: the subkey is derived.
+        let raw = {
+            let mut m = <HmacSha256 as Mac>::new_from_slice(&bytes).unwrap();
+            m.update(b"d");
+            m.update(&[0]);
+            m.update(&1u64.to_be_bytes());
+            m.update(b"x");
+            m.finalize().into_bytes()
+        };
+        assert_ne!(&a.diagnostic_hmac("d", &[b"x"])[..], &raw[..]);
+    }
+
+    #[test]
+    fn diagnostic_hasher_snapshots_match_one_shot_digests() {
+        let v = Vault::new(MasterKey::generate());
+        let mut h = v.diagnostic_hasher("breakpoint:v1");
+        h.update_part(b"one");
+        let mid = h.clone();
+        h.update_part(b"two");
+        assert_eq!(
+            mid.finalize_bytes(),
+            v.diagnostic_hmac("breakpoint:v1", &[b"one"])
+        );
+        assert_eq!(
+            h.finalize_bytes(),
+            v.diagnostic_hmac("breakpoint:v1", &[b"one", b"two"])
+        );
+        // Finalizing does not consume or disturb the running state.
+        assert_eq!(h.finalize_bytes(), h.finalize_bytes());
+        assert_eq!(h.finalize_prefix_hex(6).len(), 12);
+        assert_eq!(h.finalize_prefix_hex(99).len(), 64);
+        assert_eq!(format!("{h:?}"), "DiagnosticHasher(..)");
+    }
 
     fn vault() -> Vault {
         Vault::new(MasterKey::generate())

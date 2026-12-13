@@ -290,17 +290,40 @@ pub struct Usage {
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub cache_read_tokens: u64,
+    /// All cache writes, whatever their TTL; never below the TTL split's sum.
     pub cache_write_tokens: u64,
+    /// Anthropic `cache_creation.ephemeral_5m_input_tokens`, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_5m_tokens: Option<u64>,
+    /// Anthropic `cache_creation.ephemeral_1h_input_tokens`, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<u64>,
 }
 
 impl Usage {
-    /// Merge a (possibly partial, cumulative) report: field-wise max.
+    /// Merge a (possibly partial, cumulative) report: field-wise max. A TTL
+    /// split reported by either side is kept (`None` orders below `Some`).
     pub fn merge(&mut self, other: &Usage) {
         self.input_tokens = self.input_tokens.max(other.input_tokens);
         self.output_tokens = self.output_tokens.max(other.output_tokens);
         self.reasoning_tokens = self.reasoning_tokens.max(other.reasoning_tokens);
         self.cache_read_tokens = self.cache_read_tokens.max(other.cache_read_tokens);
         self.cache_write_tokens = self.cache_write_tokens.max(other.cache_write_tokens);
+        self.cache_write_5m_tokens = self.cache_write_5m_tokens.max(other.cache_write_5m_tokens);
+        self.cache_write_1h_tokens = self.cache_write_1h_tokens.max(other.cache_write_1h_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.max(self.cache_write_split_total());
+    }
+
+    /// Whether the upstream reported a cache-write TTL split.
+    pub fn has_cache_write_split(&self) -> bool {
+        self.cache_write_5m_tokens.is_some() || self.cache_write_1h_tokens.is_some()
+    }
+
+    /// `5m + 1h` cache writes (0 when no split was reported).
+    pub fn cache_write_split_total(&self) -> u64 {
+        self.cache_write_5m_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cache_write_1h_tokens.unwrap_or(0))
     }
 }
 

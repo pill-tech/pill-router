@@ -390,6 +390,7 @@ pub(crate) fn usage_from(u: &Value) -> Usage {
         reasoning_tokens: reasoning,
         cache_read_tokens: cached,
         cache_write_tokens: 0,
+        ..Default::default()
     }
 }
 
@@ -803,6 +804,10 @@ impl Writer for ChatWriter {
             }
         }
         out
+    }
+
+    fn emitted_message_id(&self) -> Option<&str> {
+        self.started.then_some(self.id.as_str())
     }
 
     fn finish(&mut self) -> Vec<Bytes> {
