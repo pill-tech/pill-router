@@ -16,7 +16,7 @@ use pill_router_core::quota::{
 use pill_router_core::routing::{
     AffinityDecision, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind,
     MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey,
-    account_key, account_model_key, api_key, api_model_key, session_hash,
+    UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key, session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -199,41 +199,45 @@ fn model_unsupported_everywhere(
         .next()
 }
 
-/// Skip reason the planner gives a route's API provider id that is missing
-/// from the config (see `ModelPoolRouter::plan`).
-const UNKNOWN_TARGET: &str = "UNKNOWN";
-
 /// The plan-skipped targets (`(key, reason)`) that could run client-side
 /// `tools` but are only out of service for now: locked, exhausted or
 /// otherwise ineligible. A disabled or unknown target, an account whose plan
-/// refused this model, and an ACP-only account (no HTTP OAuth) never count.
+/// refused this model, and an ACP-only account (no HTTP OAuth) never count;
+/// nor does a skip of a target in `remaining` (the planned chain), such as a
+/// sticky account waiting out a short lock: it was tried (or tool-skipped)
+/// on this request, as in [`refusal_reasons`]. Each key appears once, at its
+/// first skip, even when it sits in several tiers.
 /// While any such target exists, a tools request the remaining candidates
 /// could not serve is a retryable `503`, not `client_tools_unsupported`.
 fn tool_capable_skips<'a>(
     cfg: &RouterConfig,
     skipped: &'a [(String, String)],
+    remaining: &[String],
 ) -> Vec<&'a (String, String)> {
+    let mut seen = std::collections::HashSet::new();
     skipped
         .iter()
         .filter(|(key, why)| {
-            if why == DISABLED || why.starts_with(MODEL_UNSUPPORTED) {
+            if remaining.contains(key) || why == DISABLED || why.starts_with(MODEL_UNSUPPORTED) {
                 return false;
             }
-            if let Some(id) = key.strip_prefix("acct:") {
+            let capable = if let Some(id) = key.strip_prefix("acct:") {
                 cfg.account(id)
                     .is_some_and(|a| crate::oauth::http_oauth_allowed(a).is_ok())
             } else if key.starts_with("api:") {
                 why != UNKNOWN_TARGET
             } else {
                 false
-            }
+            };
+            capable && seen.insert(key.as_str())
         })
         .collect()
 }
 
-/// The failure detail when every candidate was an ACP-only account skipped
-/// for client-side `tools` while tool-capable targets were skipped by the
-/// plan: names (a bounded number of) those targets and why they are out.
+/// The operator detail (error ledger only, never the client) when every
+/// candidate was an ACP-only account skipped for client-side `tools` while
+/// tool-capable targets were skipped by the plan: names (a bounded number
+/// of) those targets and why they are out.
 fn tool_capable_unavailable_message(skips: &[&(String, String)]) -> String {
     const SHOWN: usize = 3;
     let mut parts: Vec<String> = skips
@@ -4092,11 +4096,11 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         .iter()
         .flat_map(|t| t.skipped.iter().cloned())
         .collect();
-    if let Some(reason) = model_unsupported_everywhere(&skipped, &plan.chain(), &unsupported) {
+    let chain = plan.chain();
+    if let Some(reason) = model_unsupported_everywhere(&skipped, &chain, &unsupported) {
         // A wildcard name every harness rejected: no model anyone here
         // serves. Cache the miss so repeats answer 404 without a harness.
-        if plan.source.is_wildcard()
-            && harness_rejected_everywhere(&skipped, &plan.chain(), &unsupported)
+        if plan.source.is_wildcard() && harness_rejected_everywhere(&skipped, &chain, &unsupported)
         {
             state.router.catalog().record_negative(
                 &plan.model,
@@ -4116,15 +4120,35 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     }
     // Client-side tools only an ACP harness candidate was left to refuse:
     // a 400 only when no target that could run them is merely out of
-    // service for now (exhausted or locked, skipped by the plan). Then the
-    // request is retryable, so it gets the 503 below, with a detail naming
-    // those targets rather than "tools unsupported".
+    // service for now (exhausted or locked, skipped by the plan). Then
+    // nothing upstream was tried and the request is retryable: a 503 like
+    // the plan-time no-capacity answer. The ledger names those targets and
+    // why; the client text names only the model it asked for, never
+    // account ids or other requests' upstream errors.
     if tool_skips > 0 && tool_skips + tool_refusals == considered {
-        let tool_capable_out = tool_capable_skips(&cfg, &skipped);
+        let tool_capable_out = tool_capable_skips(&cfg, &skipped, &chain);
         if tool_capable_out.is_empty() {
             return client_tools_unsupported_response(state, client, &plan.model);
         }
-        last = tool_capable_unavailable_message(&tool_capable_out);
+        record_error(
+            state,
+            ErrorProvenance::Local,
+            &plan.model,
+            None,
+            Some(503),
+            "no_capacity",
+            &tool_capable_unavailable_message(&tool_capable_out),
+        );
+        return error_response(
+            client,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            &format!(
+                "no capacity for `{}` with client-side `tools`: every target that can run \
+                 them is exhausted or locked for now",
+                ctx.model
+            ),
+        );
     }
     record_error(
         state,
@@ -4217,6 +4241,70 @@ mod tests {
         }
         assert_eq!(drained_failover(&drained_with(None)), None);
         assert_eq!(drained_failover(&Drained::TooLarge), None);
+    }
+
+    #[test]
+    fn tool_capable_skips_filter_dedupe_and_the_detail_caps_the_list() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "o1"
+            provider = "claude_code"
+            http_oauth_enabled = true
+            [[accounts]]
+            id = "o2"
+            provider = "claude_code"
+            http_oauth_enabled = true
+            [[accounts]]
+            id = "o3"
+            provider = "claude_code"
+            http_oauth_enabled = true
+            [[accounts]]
+            id = "o4"
+            provider = "claude_code"
+            http_oauth_enabled = true
+            [[accounts]]
+            id = "o5"
+            provider = "claude_code"
+            http_oauth_enabled = true
+            [[accounts]]
+            id = "o6"
+            provider = "claude_code"
+            http_oauth_enabled = true
+            [[accounts]]
+            id = "acp"
+            provider = "claude_code"
+            "#,
+        )
+        .unwrap();
+        let s = |k: &str, w: &str| (k.to_string(), w.to_string());
+        let skipped = vec![
+            s("acct:o1", "LOCKED:Transient:429"),
+            // ACP-only: cannot run client tools, whatever its state.
+            s("acct:acp", "LOCKED:Hard:quota"),
+            s("acct:o2", DISABLED),
+            s("acct:o3", &format!("{MODEL_UNSUPPORTED}:not on plan")),
+            s("acct:o4", "EXHAUSTED:five_hour"),
+            // The same account skipped again in a later tier.
+            s("acct:o1", "LOCKED:Transient:429"),
+            // Planned anyway (a sticky account waiting out a short lock).
+            s("acct:o6", "LOCKED:Transient:529"),
+            s("acct:o5", "LOCKED:Hard:quota"),
+            s("api:an", "LOCKED:Transient:overloaded"),
+            s("api:ghost", UNKNOWN_TARGET),
+        ];
+        let chain = vec!["acct:o6".to_string(), "acct:acp".to_string()];
+        let out = tool_capable_skips(&cfg, &skipped, &chain);
+        let keys: Vec<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["acct:o1", "acct:o4", "acct:o5", "api:an"]);
+        assert_eq!(
+            tool_capable_unavailable_message(&out),
+            "every target that can run client-side `tools` is temporarily unavailable: \
+             acct:o1 (LOCKED:Transient:429), acct:o4 (EXHAUSTED:five_hour), \
+             acct:o5 (LOCKED:Hard:quota), 1 more"
+        );
+        // Exactly the cap: no "more" suffix.
+        assert!(!tool_capable_unavailable_message(&out[..3]).contains("more"));
     }
 
     #[test]

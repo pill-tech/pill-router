@@ -3,8 +3,9 @@
 //! terminal `400 client_tools_unsupported` is only for routes where no
 //! target that could run the tools can serve the model at all. While such a
 //! target is merely out of service for now (exhausted, locked, out of
-//! credit), the request is a retryable `503` whose detail names those
-//! targets, never "tools unsupported".
+//! credit), the request is a retryable `503`. The error ledger names those
+//! targets and why; the client text names only the requested model, never
+//! account ids or other requests' upstream errors.
 
 mod common;
 
@@ -14,13 +15,16 @@ use axum::http::HeaderMap;
 use axum::routing::post;
 use chrono::{Duration, Utc};
 use common::*;
+use pill_router_core::catalog::{DiscoveredModel, DiscoveredSourceKind};
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
-use pill_router_core::routing::{LockKind, account_model_key};
+use pill_router_core::routing::{
+    AffinityDecision, LockKind, SessionKey, SessionKeySource, account_model_key,
+};
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::CreditWarningKind;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 const MODEL: &str = "claude-haiku-5-5";
 /// The account that can run client tools (HTTP OAuth opted in).
@@ -28,32 +32,33 @@ const OAUTH: &str = "oauth-acct";
 /// The ACP-only account (no HTTP OAuth): it cannot run client tools.
 const ACP: &str = "acp-acct";
 /// The API provider of the optional API tier.
-const API: &str = "an";
+const API: &str = "tools-api";
+/// A lock reason no client may ever see: it stands for an earlier upstream
+/// error body, possibly from another caller's request.
+const PRIVATE_REASON: &str = "upstream-detail-7f3a-for-operators-only";
+/// The Claude Code session header.
+const SESSION_HEADER: &str = "x-claude-code-session-id";
 
-/// A mock Anthropic `/v1/messages`: a plan refusal (the model is not on the
-/// account's plan) while the returned flag is set, a normal reply otherwise.
-async fn anthropic_mock() -> (String, Recorder, Arc<AtomicBool>) {
+/// What the mock Anthropic upstream answers instead of success.
+type Failure = Arc<Mutex<Option<(u16, Value)>>>;
+
+/// A mock Anthropic `/v1/messages`: the set failure (status and body) when
+/// there is one, a normal reply otherwise.
+async fn anthropic_mock() -> (String, Recorder, Failure) {
     let rec = Recorder::default();
-    let refuse = Arc::new(AtomicBool::new(false));
+    let fail: Failure = Arc::default();
     let app = Router::new().route(
         "/v1/messages",
         post({
             let rec = rec.clone();
-            let refuse = refuse.clone();
+            let fail = fail.clone();
             move |h: HeaderMap, b: Bytes| {
                 let rec = rec.clone();
-                let refuse = refuse.load(Ordering::SeqCst);
+                let fail = fail.lock().unwrap().clone();
                 async move {
                     rec.record(&h, &b);
-                    if refuse {
-                        return json_resp(
-                            400,
-                            json!({"type": "error", "error": {
-                                "type": "invalid_request_error",
-                                "message": "model unavailable",
-                                "subreason": "model_not_in_accessible_catalog"
-                            }}),
-                        );
+                    if let Some((status, body)) = fail {
+                        return json_resp(status, body);
                     }
                     json_resp(
                         200,
@@ -71,7 +76,19 @@ async fn anthropic_mock() -> (String, Recorder, Arc<AtomicBool>) {
             }
         }),
     );
-    (spawn(app).await, rec, refuse)
+    (spawn(app).await, rec, fail)
+}
+
+/// The upstream's plan refusal: the model is not on the account's plan.
+fn plan_refusal() -> (u16, Value) {
+    (
+        400,
+        json!({"type": "error", "error": {
+            "type": "invalid_request_error",
+            "message": "model unavailable",
+            "subreason": "model_not_in_accessible_catalog"
+        }}),
+    )
 }
 
 /// Accounts [`OAUTH`] (enabled or not) and [`ACP`] in one Claude Code
@@ -120,12 +137,17 @@ fn harness(anthropic: &str, oauth_enabled: bool, api: Option<&str>) -> Harness {
     }
     let h = Harness::new(&toml);
     if api.is_some() {
-        h.add_key(API, "sk-test-an-000000001");
+        h.add_key(API, "sk-test-tools-api-000000001");
     }
     for id in [OAUTH, ACP] {
         h.db.upsert_account(id, SubscriptionProvider::ClaudeCode, "", "active")
             .unwrap();
     }
+    store_oauth_credential(&h);
+    h
+}
+
+fn store_oauth_credential(h: &Harness) {
     let cred = OAuthCredential {
         access_token: "at-client-tools-test".into(),
         account_ref: Some("org-test".into()),
@@ -133,12 +155,11 @@ fn harness(anthropic: &str, oauth_enabled: bool, api: Option<&str>) -> Harness {
     };
     h.db.set_account_credential(&h.vault, OAUTH, &cred.to_secret(), None)
         .unwrap();
-    h
 }
 
-fn tools_request() -> Value {
+fn tools_request(model: &str) -> Value {
     json!({
-        "model": MODEL,
+        "model": model,
         "max_tokens": 16,
         "messages": [{"role": "user", "content": "look it up"}],
         "tools": [{
@@ -149,17 +170,22 @@ fn tools_request() -> Value {
     })
 }
 
-async fn ask(h: &Harness) -> (u16, HeaderMap, String) {
-    let (st, hd, body) = h.post("/v1/messages", tools_request()).await;
+async fn ask_with(h: &Harness, model: &str, headers: &[(&str, &str)]) -> (u16, HeaderMap, String) {
+    let (st, hd, body) = h
+        .post_with("/v1/messages", tools_request(model), headers)
+        .await;
     (st.as_u16(), hd, String::from_utf8_lossy(&body).to_string())
 }
 
-fn errors_of_kind(h: &Harness, kind: &str) -> Vec<String> {
+async fn ask(h: &Harness) -> (u16, HeaderMap, String) {
+    ask_with(h, MODEL, &[]).await
+}
+
+fn errors_of_kind(h: &Harness, kind: &str) -> Vec<ErrorEvent> {
     h.db.recent_errors(100)
         .unwrap()
         .into_iter()
         .filter(|e| e.kind == kind)
-        .map(|e| e.message)
         .collect()
 }
 
@@ -182,18 +208,34 @@ fn exhaust_five_hour(h: &Harness, id: &str) {
     h.router.quotas().upsert(q);
 }
 
-/// A retryable 503 that never claims client tools are unsupported, and an
-/// error ledger to match.
-fn assert_retryable_503(h: &Harness, st: u16, body: &str, names: &str) {
+/// A retryable 503 for client tools while the tool-capable targets are out:
+/// the ledger records a local `no_capacity` naming `target` (and
+/// `ledger_reason`), while the client text names only the requested model,
+/// never the target, its id or why it is out.
+fn assert_retryable_503(h: &Harness, st: u16, body: &str, target: &str, ledger_reason: &str) {
     assert_eq!(st, 503, "{body}");
-    assert!(!body.contains("not supported"), "{body}");
-    assert!(!body.contains("unsupported"), "{body}");
-    assert!(body.contains(names), "{body}");
+    assert!(
+        body.contains(&format!(
+            "no capacity for `{MODEL}` with client-side `tools`: every target that can run \
+             them is exhausted or locked for now"
+        )),
+        "{body}"
+    );
+    assert!(body.contains("overloaded_error"), "{body}");
+    for private in [target, OAUTH, API, "acct:", "api:", ledger_reason] {
+        assert!(!body.contains(private), "leaked `{private}`: {body}");
+    }
+    assert!(!body.contains(PRIVATE_REASON), "{body}");
     assert!(errors_of_kind(h, "client_tools_unsupported").is_empty());
-    let failed = errors_of_kind(h, "all_targets_failed");
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert!(!failed[0].contains("unsupported"), "{failed:?}");
-    assert!(failed[0].contains(names), "{failed:?}");
+    assert!(errors_of_kind(h, "all_targets_failed").is_empty());
+    let ledger = errors_of_kind(h, "no_capacity");
+    assert_eq!(ledger.len(), 1, "{ledger:?}");
+    let ev = &ledger[0];
+    assert_eq!(ev.provenance, ErrorProvenance::Local, "{ev:?}");
+    assert_eq!(ev.status, Some(503), "{ev:?}");
+    assert!(!ev.message.contains("unsupported"), "{ev:?}");
+    assert!(ev.message.contains(target), "{ev:?}");
+    assert!(ev.message.contains(ledger_reason), "{ev:?}");
 }
 
 fn assert_client_tools_400(h: &Harness, st: u16, body: &str) {
@@ -204,6 +246,7 @@ fn assert_client_tools_400(h: &Harness, st: u16, body: &str) {
     );
     assert_eq!(errors_of_kind(h, "client_tools_unsupported").len(), 1);
     assert!(errors_of_kind(h, "all_targets_failed").is_empty());
+    assert!(errors_of_kind(h, "no_capacity").is_empty());
 }
 
 #[tokio::test]
@@ -212,8 +255,7 @@ async fn exhausted_oauth_account_beside_acp_only_one_is_503_not_400() {
     let h = harness(&anthropic, true, None);
     exhaust_five_hour(&h, OAUTH);
     let (st, _, body) = ask(&h).await;
-    assert_retryable_503(&h, st, &body, "acct:oauth-acct");
-    assert!(body.contains("temporarily unavailable"), "{body}");
+    assert_retryable_503(&h, st, &body, "acct:oauth-acct", "five_hour");
     assert_eq!(rec.count(), 0);
 }
 
@@ -222,10 +264,10 @@ async fn locked_oauth_account_beside_acp_only_one_is_503_not_400() {
     for kind in [LockKind::Transient, LockKind::Hard] {
         let (anthropic, rec, _) = anthropic_mock().await;
         let h = harness(&anthropic, true, None);
-        lock(&h, "acct:oauth-acct", kind, "rate limited");
+        lock(&h, "acct:oauth-acct", kind, PRIVATE_REASON);
         let (st, _, body) = ask(&h).await;
-        assert_retryable_503(&h, st, &body, "acct:oauth-acct");
-        assert!(body.contains("rate limited"), "{kind:?}: {body}");
+        // The lock reason reaches the ledger, never the client.
+        assert_retryable_503(&h, st, &body, "acct:oauth-acct", PRIVATE_REASON);
         assert_eq!(rec.count(), 0, "{kind:?}");
     }
 }
@@ -238,9 +280,9 @@ async fn locked_api_tier_beside_acp_only_account_is_503_not_400() {
         // The HTTP OAuth account is disabled: only the API tier could run
         // the tools, and it is locked for now.
         let h = harness(&anthropic, false, Some(&api));
-        lock(&h, "api:an", kind, "upstream overloaded");
+        lock(&h, "api:tools-api", kind, PRIVATE_REASON);
         let (st, _, body) = ask(&h).await;
-        assert_retryable_503(&h, st, &body, "api:an");
+        assert_retryable_503(&h, st, &body, "api:tools-api", PRIVATE_REASON);
         assert_eq!(rec.count(), 0, "{kind:?}");
         assert_eq!(api_rec.count(), 0, "{kind:?}");
     }
@@ -268,6 +310,36 @@ async fn out_of_credit_api_tier_beside_acp_only_account_is_the_credit_503() {
     assert_eq!(hd["x-pill-router-upstream-status"], "402");
     assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
     assert_eq!(api_rec.count(), 0);
+}
+
+#[tokio::test]
+async fn failed_oauth_attempt_then_acp_only_skip_reports_the_upstream_failure() {
+    // The HTTP OAuth account is tried and fails; the ACP-only account is
+    // then skipped for the tools. The 503 carries the real failure, never
+    // "tools unsupported".
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    let h = harness(&anthropic, true, None);
+    *fail.lock().unwrap() = Some((
+        500,
+        json!({"type": "error", "error": {
+            "type": "api_error",
+            "message": "upstream exploded on purpose"
+        }}),
+    ));
+    let (st, _, body) = ask(&h).await;
+    assert_eq!(st, 503, "{body}");
+    assert_eq!(rec.count(), 1);
+    assert!(body.contains("upstream exploded on purpose"), "{body}");
+    assert!(!body.contains("client-side tools"), "{body}");
+    assert!(!body.contains("client tools"), "{body}");
+    assert!(!body.contains("unsupported"), "{body}");
+    assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
+    let failed = errors_of_kind(&h, "all_targets_failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let msg = &failed[0].message;
+    assert!(msg.contains("upstream exploded on purpose"), "{msg}");
+    assert!(!msg.contains("client tools"), "{msg}");
+    assert!(!msg.contains("unsupported"), "{msg}");
 }
 
 #[tokio::test]
@@ -309,8 +381,8 @@ async fn oauth_account_refusing_the_model_by_plan_stays_400() {
 #[tokio::test]
 async fn oauth_account_refusing_the_model_during_the_request_is_400() {
     // Found out on this request: the upstream refuses the model by plan.
-    let (anthropic, rec, refuse) = anthropic_mock().await;
-    refuse.store(true, Ordering::SeqCst);
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    *fail.lock().unwrap() = Some(plan_refusal());
     let h = harness(&anthropic, true, None);
     let (st, _, body) = ask(&h).await;
     assert_client_tools_400(&h, st, &body);
@@ -324,6 +396,142 @@ async fn oauth_account_refusing_the_model_during_the_request_is_400() {
         .map(|l| l.kind);
     assert_eq!(pair, Some(LockKind::Hard));
     assert!(h.router.locks().get("acct:oauth-acct", now).is_none());
+}
+
+#[tokio::test]
+async fn sticky_oauth_account_waited_on_then_refusing_the_model_is_400() {
+    // A session pinned to the HTTP OAuth account, which has a short
+    // transient lock: the plan waits it out (keeping the account's
+    // `LOCKED:Transient` skip in its tier), then the account refuses the
+    // model. That stale skip is no target "out for now": the answer is the
+    // same 400 as when the refusal is known before planning.
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    let h = harness(&anthropic, true, None);
+    let session = [(SESSION_HEADER, "pinned-session")];
+    let (st, _, body) = ask_with(&h, MODEL, &session).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(rec.count(), 1);
+
+    h.router.observe_rejection(
+        "acct:oauth-acct",
+        LockKind::Transient,
+        Some(Duration::seconds(1)),
+        None,
+        PRIVATE_REASON,
+    );
+    let key = SessionKey {
+        value: "pinned-session".into(),
+        source: SessionKeySource::Header,
+        field: SESSION_HEADER.into(),
+    };
+    let plan = h
+        .router
+        .plan_readonly(&h.state.config.current(), MODEL, Some(&key))
+        .unwrap();
+    assert!(
+        matches!(&plan.affinity, AffinityDecision::WaitThenUse { target, .. } if target == "acct:oauth-acct"),
+        "{:?}",
+        plan.affinity
+    );
+    // The shape this guards: planned (in the chain) and skipped at once.
+    assert!(plan.chain().contains(&"acct:oauth-acct".to_string()));
+    assert!(
+        plan.tiers
+            .iter()
+            .flat_map(|t| t.skipped.iter())
+            .any(|(k, _)| k == "acct:oauth-acct"),
+        "{:?}",
+        plan.tiers
+    );
+
+    *fail.lock().unwrap() = Some(plan_refusal());
+    let (st, _, body) = ask_with(&h, MODEL, &session).await;
+    assert_client_tools_400(&h, st, &body);
+    assert_eq!(rec.count(), 2);
+    assert!(!body.contains(PRIVATE_REASON), "{body}");
+}
+
+/// A discovered `claude-*` model: the Claude Code owner account (HTTP OAuth)
+/// does not list it, the ACP-only Antigravity account does.
+const DISCOVERED: &str = "claude-opus-9-thinking";
+const AG: &str = "ag-acct";
+
+fn discovered_harness(anthropic: &str) -> Harness {
+    let toml = format!(
+        r#"
+        [pollers]
+        anthropic_base_url = "{anthropic}"
+        [[accounts]]
+        id = "{OAUTH}"
+        provider = "claude_code"
+        http_oauth_enabled = true
+        [[accounts]]
+        id = "{AG}"
+        provider = "antigravity"
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.db.upsert_account(OAUTH, SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    h.db.upsert_account(AG, SubscriptionProvider::Antigravity, "", "active")
+        .unwrap();
+    store_oauth_credential(&h);
+    h.router.catalog().upsert_models([DiscoveredModel {
+        source_kind: DiscoveredSourceKind::Subscription,
+        source_id: AG.into(),
+        origin: Default::default(),
+        model_id: DISCOVERED.into(),
+        display_name: None,
+        image_generation: false,
+        efforts: Vec::new(),
+        default_effort: None,
+        first_seen_at: Utc::now(),
+        last_seen_at: Utc::now(),
+    }]);
+    h
+}
+
+#[tokio::test]
+async fn discovered_owner_not_found_with_only_an_acp_lister_is_400() {
+    // The owner is tried, does not know the model (404), and only an
+    // ACP-only provider listed it: no target here can run client tools for
+    // this model, on the first request and its repeat alike.
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    *fail.lock().unwrap() = Some((
+        404,
+        json!({"type": "error", "error": {
+            "type": "not_found_error",
+            "message": format!("model: {DISCOVERED}")
+        }}),
+    ));
+    let h = discovered_harness(&anthropic);
+    let plan = h
+        .router
+        .plan_readonly(&h.state.config.current(), DISCOVERED, None)
+        .unwrap();
+    assert_eq!(plan.source.label(), "discovered");
+
+    let (st, _, body) = ask_with(&h, DISCOVERED, &[]).await;
+    assert_client_tools_400(&h, st, &body);
+    assert_eq!(rec.count(), 1);
+    let now = h.router.now();
+    assert_eq!(
+        h.router
+            .locks()
+            .get(&account_model_key(OAUTH, DISCOVERED), now)
+            .map(|l| l.kind),
+        Some(LockKind::Hard)
+    );
+
+    // The repeat plans the owner as refusing the model: the same 400,
+    // without another round trip.
+    let (st, _, body) = ask_with(&h, DISCOVERED, &[]).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(
+        body.contains("client-side `tools` are not supported"),
+        "{body}"
+    );
+    assert_eq!(rec.count(), 1);
 }
 
 #[tokio::test]

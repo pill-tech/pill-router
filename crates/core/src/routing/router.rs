@@ -125,6 +125,10 @@ const LOCKED_TRANSIENT: &str = "LOCKED:Transient";
 /// serve the model at all" (a 400) from "out of capacity for now" (a 503).
 pub const MODEL_UNSUPPORTED: &str = "MODEL_UNSUPPORTED";
 
+/// Skip reason for a route's API provider id that is missing from the
+/// config: nothing could serve through it, now or later.
+pub const UNKNOWN_TARGET: &str = "UNKNOWN";
+
 /// Lock reason for an account whose harness rejected the model it was asked
 /// to select (`session/set_model` or the model option). Locked on
 /// [`account_model_key`] only, for [`HARNESS_MODEL_REJECT_LOCK_SECS`]: a
@@ -578,7 +582,7 @@ impl ModelPoolRouter {
                                     ok.push(id.clone());
                                 }
                             }
-                            None => skipped.push((key, "UNKNOWN".into())),
+                            None => skipped.push((key, UNKNOWN_TARGET.into())),
                         }
                     }
                     tiers.push(PlannedTier {
