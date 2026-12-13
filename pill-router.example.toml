@@ -99,7 +99,7 @@ auto_consume_enabled = true
 # and muse-* models then route by name to that provider's enabled accounts.
 # [catalog]
 # enabled = true
-# poll_interval_secs = 900
+# poll_interval_secs = 900       # how often providers are asked for their model lists
 # stale_ttl_secs = 86400          # a model not listed again for this long stops routing
 # negative_cache_ttl_secs = 300   # how long an unknown wildcard model fails fast
 # wildcard_enabled = true         # the built-in provider rules
@@ -140,6 +140,9 @@ cache_write_per_mtok = 6.25
 [[models]]
 model = "claude-opus-5-5"
 aliases = ["opus"]
+# Reasoning efforts shown in /v1/capabilities (default: what providers report).
+# efforts = ["low", "medium", "high", "max"]
+# default_effort = "high"
 
 [[models.tiers]]
 strategy = "soonest_7d_reset"

@@ -65,6 +65,7 @@ async fn lifecycle_initialize_list_ping() {
         "reset_spend",
         "reset_policy_set",
         "models_list",
+        "models_catalog_refresh",
         "model_route_get",
         "model_route_set",
         "model_route_delete",
@@ -79,7 +80,7 @@ async fn lifecycle_initialize_list_ping() {
     ] {
         assert!(names.iter().any(|n| n == want), "missing tool {want}");
     }
-    assert_eq!(names.len(), 24);
+    assert_eq!(names.len(), 25);
     for t in list.body["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
@@ -405,7 +406,7 @@ async fn read_only_vs_admin_scopes() {
 
     // admin: full catalog and admin tools work
     let list = mcp(&h.app, "tools/list", json!({}), Some(admin.expose())).await;
-    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 25);
     let toggled = mcp(
         &h.app,
         "tools/call",

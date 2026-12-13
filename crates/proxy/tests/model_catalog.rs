@@ -159,6 +159,8 @@ fn discovered(kind: DiscoveredSourceKind, source: &str, model: &str) -> Discover
         model_id: model.into(),
         display_name: None,
         image_generation: false,
+        efforts: Vec::new(),
+        default_effort: None,
         first_seen_at: Utc::now(),
         last_seen_at: Utc::now(),
     }
@@ -547,4 +549,102 @@ async fn route_test_reports_the_route_source() {
     assert_eq!(serde_json::to_value(&r.source).unwrap()["kind"], "explicit");
     let r = pill_router_proxy::route_test(&h.state, "nope-model", None).await;
     assert!(!r.ok && r.source.is_none());
+}
+
+/// One API provider behind a custom `gpt-*` wildcard, answering every
+/// request with `reply`.
+async fn wildcard_api_harness(reply: fn() -> Response) -> (Harness, Recorder) {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    reply()
+                }
+            }
+        }),
+    );
+    let api = spawn(app).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "wild-api"
+        dialect = "openai_responses"
+        base_url = "{api}/v1"
+
+        [catalog]
+        [[catalog.wildcards]]
+        pattern = "gpt-*"
+        [[catalog.wildcards.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["wild-api"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("wild-api", "sk-sentinel-000000003");
+    (h, rec)
+}
+
+fn assert_no_hard_lock(h: &Harness, what: &str) {
+    let locks = h.router.locks().snapshot(Utc::now());
+    for (key, lock) in &locks {
+        assert!(
+            !(key.starts_with("api:") || key.starts_with("acct:"))
+                || lock.kind != pill_router_core::routing::LockKind::Hard,
+            "{what}: hard lock on {key}: {lock:?}"
+        );
+    }
+}
+
+/// m-b: an API target reached through a `gpt-*` wildcard echoes the
+/// client-chosen `gpt-quota` in an in-stream error and in a 429 body. Read
+/// unmasked, both say "quota" and would hard-lock the provider for an hour;
+/// masked, neither does.
+#[tokio::test]
+async fn echoed_wildcard_name_in_stream_errors_and_429s_never_hard_locks() {
+    // In-stream error (HTTP 200, then an `error` event).
+    let (h, rec) = wildcard_api_harness(|| {
+        sse(
+            "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"upstream could not serve gpt-quota\"}\n\n",
+        )
+    })
+    .await;
+    let (st, body) = ask(&h, "gpt-quota").await;
+    assert_ne!(st, 200, "{body}");
+    assert_eq!(rec.count(), 1, "the wildcard reached the API provider");
+    assert_no_hard_lock(&h, "in-stream error");
+
+    // 429 whose body echoes the name.
+    let (h, rec) = wildcard_api_harness(|| {
+        json_resp(
+            429,
+            json!({"error": {"message": "Too many requests for gpt-quota, slow down", "type": "requests"}}),
+        )
+    })
+    .await;
+    let (st, body) = ask(&h, "gpt-quota").await;
+    assert_ne!(st, 200, "{body}");
+    assert!(rec.count() >= 1);
+    assert_no_hard_lock(&h, "429 body");
+
+    // Control: a genuine quota error is still a hard lock.
+    let (h, _) = wildcard_api_harness(|| {
+        json_resp(
+            429,
+            json!({"error": {"message": "You exceeded your current quota", "type": "insufficient_quota", "code": "insufficient_quota"}}),
+        )
+    })
+    .await;
+    let _ = ask(&h, "gpt-quota").await;
+    let locks = h.router.locks().snapshot(Utc::now());
+    assert!(
+        locks
+            .iter()
+            .any(|(k, l)| k.starts_with("api:")
+                && l.kind == pill_router_core::routing::LockKind::Hard),
+        "a real quota error still locks: {locks:?}"
+    );
 }

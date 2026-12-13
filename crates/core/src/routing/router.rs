@@ -2087,6 +2087,8 @@ mod tests {
             model_id: "claude-fable-9".into(),
             display_name: None,
             image_generation: false,
+            efforts: Vec::new(),
+            default_effort: None,
             first_seen_at: r.now(),
             last_seen_at: r.now(),
         }]);

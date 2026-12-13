@@ -323,7 +323,47 @@ impl ControlPlane {
         // Wildcards route at request time only; they are listed here for
         // operators, never on `/v1/models`.
         let wildcards = self.router.catalog().active_wildcards(&cfg);
-        Ok(json!({ "models": models, "wildcards": wildcards }))
+        let catalog = json!({
+            "enabled": cfg.catalog.enabled,
+            "wildcard_enabled": cfg.catalog.wildcard_enabled,
+            "poll_interval_secs": cfg.catalog.poll_interval_secs,
+            "stale_ttl_secs": cfg.catalog.stale_ttl_secs,
+            "last_refresh_at": self.catalog_sync.last_refresh_at(),
+            "discovered_count": self.router.catalog().discovered_model_count(),
+        });
+        Ok(json!({ "models": models, "wildcards": wildcards, "catalog": catalog }))
+    }
+
+    /// `models_catalog_refresh`: ask providers for their model lists now
+    /// (every source, one kind, or one source) and report what was
+    /// refreshed. Ids, counts and plain error words only, never secrets.
+    pub async fn models_catalog_refresh(&self, args: Value) -> Result<Value, ControlError> {
+        let source_kind = match opt_arg::<String>(&args, "source_kind")? {
+            None => None,
+            Some(k) => Some(DiscoveredSourceKind::parse(&k).ok_or_else(|| {
+                ControlError::Invalid(format!(
+                    "argument `source_kind`: expected `subscription` or `api_provider`, got `{k}`"
+                ))
+            })?),
+        };
+        let source_id: Option<String> = opt_arg(&args, "source_id")?;
+        let scope = pill_router_acp::RefreshScope {
+            source_kind,
+            source_id,
+        };
+        let summary = self
+            .catalog_sync
+            .refresh(&scope)
+            .await
+            .map_err(|e| match e {
+                pill_router_acp::RefreshScopeError::UnknownSource(_) => {
+                    ControlError::NotFound(e.to_string())
+                }
+                pill_router_acp::RefreshScopeError::DiscoveryDisabled(_) => {
+                    ControlError::Invalid(e.to_string())
+                }
+            })?;
+        Ok(serde_json::to_value(summary)?)
     }
 
     pub async fn model_route_get(&self, args: Value) -> Result<Value, ControlError> {
@@ -343,10 +383,14 @@ impl ControlPlane {
         let tiers: Vec<RouteTier> = arg(&args, "tiers")?;
         let aliases: Vec<String> = opt_arg(&args, "aliases")?.unwrap_or_default();
         let image_generation: bool = opt_arg(&args, "image_generation")?.unwrap_or(false);
+        let efforts: Vec<String> = opt_arg(&args, "efforts")?.unwrap_or_default();
+        let default_effort: Option<String> = opt_arg(&args, "default_effort")?;
         let route = ModelRoute {
             model: model.clone(),
             aliases,
             image_generation,
+            efforts,
+            default_effort,
             tiers,
         };
         let r2 = route.clone();

@@ -11,8 +11,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use pill_router_acp::{
-    AcpRouter, AnthropicRedeemer, HarnessManager, OAuthRefresher, OpenAiRedeemer, PollerLoop,
-    PostPollHook, SigninManager, SigninSettingsSource, backfill_plan_tiers_from_vault, http_router,
+    AcpRouter, AnthropicRedeemer, CatalogSync, HarnessManager, OAuthRefresher, OpenAiRedeemer,
+    PollerLoop, PostPollHook, SigninManager, SigninSettingsSource, backfill_plan_tiers_from_vault,
+    http_router,
 };
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
 use pill_router_core::quota::AccountQuota;
@@ -46,6 +47,8 @@ pub struct Services {
     pub harness: Arc<HarnessManager>,
     pub acp: Arc<AcpRouter>,
     pub poller: Arc<PollerLoop>,
+    /// Live model discovery (background passes and manual refresh).
+    pub catalog_sync: Arc<CatalogSync>,
     pub signin: Arc<SigninManager>,
     pub control: Arc<ControlPlane>,
     pub scheduler: Arc<AutoConsumeScheduler>,
@@ -292,6 +295,15 @@ pub fn bootstrap(
             ),
     );
 
+    let catalog_sync = Arc::new(CatalogSync::new(
+        config.clone(),
+        db.clone(),
+        pool.clone(),
+        vault.clone(),
+        http.clone(),
+        poller.clone(),
+    ));
+
     let calibration = SharedCalibration::new(32);
     let control = Arc::new(ControlPlane {
         config: config.clone(),
@@ -304,6 +316,7 @@ pub fn bootstrap(
         executor: executor.clone(),
         signin: signin.clone(),
         poller: poller.clone(),
+        catalog_sync: catalog_sync.clone(),
         harness: harness.clone(),
         data_dir,
         calibration: calibration.clone(),
@@ -339,6 +352,7 @@ pub fn bootstrap(
         harness,
         acp,
         poller,
+        catalog_sync,
         signin,
         control,
         scheduler,
@@ -489,6 +503,10 @@ pub async fn serve(
     if cfg.pollers.enabled {
         services.poller.clone().spawn(stop_rx.clone());
     }
+    // Model discovery: a first pass right away (in the background, never
+    // delaying startup), then every `catalog.poll_interval_secs`. Each pass
+    // checks `catalog.enabled`, so the switch applies without a restart.
+    services.catalog_sync.clone().spawn(stop_rx.clone());
     services
         .scheduler
         .clone()

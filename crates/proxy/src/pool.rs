@@ -45,6 +45,16 @@ pub const CREDIT_WARNING_TTL_SECS: i64 = 6 * 3600;
 /// Longest credit warning message kept, in characters.
 pub const CREDIT_WARNING_MAX_CHARS: usize = 240;
 
+/// Most breakers one provider keeps for models only a wildcard pattern
+/// routes to it (client-chosen names). Over this, closed idle breakers go
+/// first (oldest first), then the oldest open ones; a probe in flight is
+/// never dropped.
+pub const MAX_WILDCARD_BREAKERS: usize = 512;
+
+/// Hard cap on breakers per provider, whatever routes them, enforced when a
+/// failure creates one (same eviction order as [`MAX_WILDCARD_BREAKERS`]).
+pub const MAX_BREAKERS_PER_PROVIDER: usize = 4096;
+
 /// What an upstream said about its prepaid credit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,6 +180,8 @@ struct ModelBreaker {
     /// Consecutive out-of-credit trips, counted apart from `failures` so
     /// transient strikes never lengthen the first credit cooldown.
     credit_failures: u32,
+    /// Last failure recorded (for eviction order when over a cap).
+    touched_at: Option<DateTime<Utc>>,
 }
 
 impl Default for ModelBreaker {
@@ -181,8 +193,46 @@ impl Default for ModelBreaker {
             probe_in_flight: false,
             probe_gen: 0,
             credit_failures: 0,
+            touched_at: None,
         }
     }
+}
+
+/// Drop breakers among those `evictable` until at most `cap` of them are
+/// left: closed ones first, then open / half-open ones, oldest touched first
+/// within each. A breaker whose probe is in flight is never dropped.
+/// Returns how many went.
+fn evict_breakers(
+    breakers: &mut HashMap<String, ModelBreaker>,
+    evictable: impl Fn(&str) -> bool,
+    cap: usize,
+) -> usize {
+    let mut candidates: Vec<(u8, Option<DateTime<Utc>>, String)> = breakers
+        .iter()
+        .filter(|(m, _)| evictable(m.as_str()))
+        .map(|(m, b)| {
+            let class = match (b.probe_in_flight, b.state) {
+                (true, _) => 2,
+                (false, BreakerState::Closed) => 0,
+                (false, _) => 1,
+            };
+            (class, b.touched_at, m.clone())
+        })
+        .collect();
+    if candidates.len() <= cap {
+        return 0;
+    }
+    let excess = candidates.len() - cap;
+    candidates.sort();
+    let mut n = 0;
+    for (class, _, m) in candidates.into_iter().take(excess) {
+        if class == 2 {
+            break;
+        }
+        breakers.remove(&m);
+        n += 1;
+    }
+    n
 }
 
 #[derive(Debug, Default)]
@@ -611,8 +661,12 @@ impl ApiProviderPool {
         let now = self.now();
         let mut g = self.rt.lock();
         let rt = g.entry(p.id.clone()).or_default();
+        if !rt.breakers.contains_key(model) {
+            evict_breakers(&mut rt.breakers, |_| true, MAX_BREAKERS_PER_PROVIDER - 1);
+        }
         let b = rt.breakers.entry(model.to_string()).or_default();
         b.failures = b.failures.saturating_add(1);
+        b.touched_at = Some(now);
         let threshold = p.breaker.failure_threshold.max(1);
         if b.state == BreakerState::HalfOpen || b.failures >= threshold {
             b.state = BreakerState::Open;
@@ -636,8 +690,12 @@ impl ApiProviderPool {
         let now = self.now();
         let mut g = self.rt.lock();
         let rt = g.entry(p.id.clone()).or_default();
+        if !rt.breakers.contains_key(model) {
+            evict_breakers(&mut rt.breakers, |_| true, MAX_BREAKERS_PER_PROVIDER - 1);
+        }
         let b = rt.breakers.entry(model.to_string()).or_default();
         b.failures = b.failures.saturating_add(1);
+        b.touched_at = Some(now);
         b.credit_failures = b.credit_failures.saturating_add(1);
         let secs = match retry_hint {
             Some(d) => d.num_seconds().clamp(
@@ -951,6 +1009,13 @@ impl ApiProviderPool {
                             // it, unless its probe is still out.
                             rt.breakers
                                 .retain(|m, b| routed_or_wild(m.as_str()) || b.probe_in_flight);
+                            // Names only a wildcard routes are client-chosen:
+                            // bound how many breakers they may hold (M7).
+                            evict_breakers(
+                                &mut rt.breakers,
+                                |m| !routed.contains(m),
+                                MAX_WILDCARD_BREAKERS,
+                            );
                             let mut mb: Vec<ModelBreakerHealth> = rt
                                 .breakers
                                 .iter()
@@ -1283,6 +1348,116 @@ mod tests {
         let v = serde_json::to_value(&w).unwrap();
         assert_eq!(v["kind"], "low_credit");
         assert_eq!(v["upstream_status"], 402);
+    }
+
+    #[test]
+    fn wildcard_breakers_are_capped_keeping_open_and_probing_ones() {
+        // M7: names only a wildcard routes are client-chosen; their breakers
+        // are bounded, closed idle ones going first (oldest first).
+        let (pool, _clock, _) = pool();
+        let cfg = RouterConfig::parse(&format!(
+            r#"
+            [[api_providers]]
+            id = "{ID}"
+            dialect = "openai_chat"
+            base_url = "http://127.0.0.1:9/v1"
+
+            [[models]]
+            model = "routed-model"
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["{ID}"] }}
+
+            [catalog]
+            [[catalog.wildcards]]
+            pattern = "*"
+            [[catalog.wildcards.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["{ID}"] }}
+            "#
+        ))
+        .unwrap();
+        let t0 = pool.now();
+        {
+            let mut g = pool.rt.lock();
+            let rt = g.entry(ID.to_string()).or_default();
+            let mut put = |name: String, state: BreakerState, probe: bool, age: i64| {
+                rt.breakers.insert(
+                    name,
+                    ModelBreaker {
+                        state,
+                        failures: 1,
+                        open_until: (state == BreakerState::Open)
+                            .then(|| t0 + Duration::seconds(600)),
+                        probe_in_flight: probe,
+                        touched_at: Some(t0 - Duration::seconds(age)),
+                        ..ModelBreaker::default()
+                    },
+                );
+            };
+            for i in 0..600 {
+                put(
+                    format!("wild-closed-{i:03}"),
+                    BreakerState::Closed,
+                    false,
+                    10_000 - i,
+                );
+            }
+            for i in 0..20 {
+                put(
+                    format!("wild-open-{i:02}"),
+                    BreakerState::Open,
+                    false,
+                    50_000,
+                );
+            }
+            put("wild-probe".into(), BreakerState::HalfOpen, true, 90_000);
+            put("routed-model".into(), BreakerState::Closed, false, 99_000);
+        }
+        let _ = pool.status_with(&cfg, &[]);
+        let g = pool.rt.lock();
+        let b = &g.get(ID).unwrap().breakers;
+        let wild = b.keys().filter(|k| k.as_str() != "routed-model").count();
+        assert_eq!(wild, MAX_WILDCARD_BREAKERS);
+        assert!(
+            b.contains_key("routed-model"),
+            "routed breakers are never evicted"
+        );
+        assert!(
+            b.contains_key("wild-probe"),
+            "a probe in flight is never dropped"
+        );
+        assert!((0..20).all(|i| b.contains_key(&format!("wild-open-{i:02}"))));
+        // 600 closed - (621 - 512) evicted = 491 kept: the newest ones.
+        assert!(
+            !b.contains_key("wild-closed-000"),
+            "oldest closed goes first"
+        );
+        assert!(!b.contains_key("wild-closed-108"));
+        assert!(b.contains_key("wild-closed-109"));
+        assert!(b.contains_key("wild-closed-599"));
+    }
+
+    #[test]
+    fn failures_never_grow_a_provider_past_the_hard_breaker_cap() {
+        let (pool, _, p) = pool();
+        let p = ApiProviderConfig {
+            breaker: pill_router_core::config::BreakerConfig {
+                failure_threshold: 100,
+                cooldown_secs: 30,
+            },
+            ..p
+        };
+        for i in 0..(MAX_BREAKERS_PER_PROVIDER + 50) {
+            pool.record_failure(&p, &format!("name-{i}"));
+        }
+        let g = pool.rt.lock();
+        let n = g.get(ID).unwrap().breakers.len();
+        assert_eq!(n, MAX_BREAKERS_PER_PROVIDER);
+        assert!(
+            g.get(ID)
+                .unwrap()
+                .breakers
+                .contains_key(&format!("name-{}", MAX_BREAKERS_PER_PROVIDER + 49))
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub use antigravity::{
     AntigravityPoller, GRANT_PROJECT_DEADLINE, OnboardPacing, POLL_PROJECT_DEADLINE,
     ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
     antigravity_cloud_code_endpoints, discover_antigravity_project, merge_antigravity_buckets,
-    merge_antigravity_buckets_at, parse_antigravity_quota,
+    merge_antigravity_buckets_at, parse_antigravity_models, parse_antigravity_quota,
 };
 pub use muse::{MusePoller, parse_muse_usage_json, parse_muse_usage_text};
 pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
@@ -127,6 +127,11 @@ pub struct PollResult {
     /// `needs_signin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Models the provider listed while answering this poll (Antigravity's
+    /// `fetchAvailableModels` payload), recorded in the model catalog for
+    /// this account. `None`: the poll saw no model list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<pill_router_core::catalog::DiscoveredEntry>>,
 }
 
 /// Account meta key holding the provider organization / workspace id.

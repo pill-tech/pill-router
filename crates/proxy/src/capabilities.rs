@@ -61,6 +61,63 @@ pub struct ModelCapabilities {
     pub http_tools_supported: bool,
     pub wires: Vec<&'static str>,
     pub recommended_harnesses: Vec<&'static str>,
+    /// Reasoning efforts this model accepts, lowest first (omitted when
+    /// unknown).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// The effort used when a request names none (omitted when unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+/// Effort metadata for a listed route: explicit `[[models]]` `efforts` /
+/// `default_effort` when configured, else synthesized from fresh discovered
+/// rows for the model id or the harness / upstream ids its tiers select
+/// (subscription rows win over API provider rows).
+pub fn route_efforts(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+) -> (Vec<String>, Option<String>) {
+    let (efforts, mut default_effort) = if !m.efforts.is_empty() {
+        (
+            pill_router_core::catalog::normalize_efforts(m.efforts.iter().cloned()),
+            None,
+        )
+    } else {
+        let mut ids: Vec<&str> = vec![m.model.as_str()];
+        for t in &m.tiers {
+            match &t.target {
+                TierTarget::SubscriptionPool {
+                    harness_model: Some(h),
+                    ..
+                } => ids.push(h.as_str()),
+                TierTarget::SubscriptionPool { .. } => {}
+                TierTarget::ApiProviderPool { providers } => {
+                    ids.extend(
+                        providers
+                            .iter()
+                            .filter_map(|id| cfg.api_provider(id))
+                            .map(|p| p.upstream_model(&m.model)),
+                    );
+                }
+            }
+        }
+        state
+            .router
+            .catalog()
+            .discovered_efforts(cfg, &ids, state.router.now())
+    };
+    if let Some(d) = &m.default_effort {
+        default_effort = Some(d.clone());
+    }
+    // A default always names a listed effort when both are present.
+    if let Some(d) = &default_effort {
+        if !efforts.is_empty() && !efforts.contains(d) {
+            default_effort = None;
+        }
+    }
+    (efforts, default_effort)
 }
 
 /// Whether `caller` is limited to specific models.
@@ -294,6 +351,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
         }
         let report = route_test_summary(state, &cfg, &m.model);
         let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts);
+        let (efforts, default_effort) = route_efforts(state, &cfg, m);
         models.push(ModelCapabilities {
             id,
             aliases,
@@ -302,6 +360,8 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             http_tools_supported,
             wires,
             recommended_harnesses,
+            efforts,
+            default_effort,
         });
     }
 
@@ -477,6 +537,131 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
             allowed_models: models.iter().map(|s| s.to_string()).collect(),
             private: false,
         }
+    }
+
+    #[test]
+    fn efforts_come_from_explicit_routes_then_fresh_subscription_discovery() {
+        use pill_router_core::catalog::{DiscoveredModel, DiscoveredSourceKind};
+        let toml = r#"
+[[accounts]]
+id = "cx"
+provider = "codex"
+
+[[api_providers]]
+id = "paid"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+model_aliases = { "llama-cfg" = "llama-up" }
+[api_providers.discovery]
+enabled = true
+
+[[models]]
+model = "gpt-pinned"
+efforts = ["high", "low"]
+default_effort = "low"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex" }
+
+[[models]]
+model = "gpt-alias"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", harness_model = "gpt-9-codex" }
+
+[[models]]
+model = "llama-cfg"
+default_effort = "max"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["paid"] }
+
+[[models]]
+model = "plain"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["paid"] }
+"#;
+        let s = state(toml);
+        let now = s.router.now();
+        let row =
+            |kind, src: &str, id: &str, efforts: &[&str], def: Option<&str>| DiscoveredModel {
+                source_kind: kind,
+                source_id: src.into(),
+                model_id: id.into(),
+                display_name: None,
+                image_generation: false,
+                efforts: efforts.iter().map(|e| e.to_string()).collect(),
+                default_effort: def.map(str::to_string),
+                first_seen_at: now,
+                last_seen_at: now,
+            };
+        s.router.catalog().upsert_models([
+            // Explicit efforts win over anything discovered.
+            row(
+                DiscoveredSourceKind::Subscription,
+                "cx",
+                "gpt-pinned",
+                &["max"],
+                Some("max"),
+            ),
+            // Found through the harness model the route selects.
+            row(
+                DiscoveredSourceKind::Subscription,
+                "cx",
+                "gpt-9-codex",
+                &["medium", "low", "xhigh"],
+                Some("medium"),
+            ),
+            // Found through the provider's upstream id; the explicit default
+            // is not one of them, so it is dropped.
+            row(
+                DiscoveredSourceKind::ApiProvider,
+                "paid",
+                "llama-up",
+                &["low", "high"],
+                Some("high"),
+            ),
+            // Discovered only: subscription beats the API provider.
+            row(
+                DiscoveredSourceKind::Subscription,
+                "cx",
+                "gpt-new",
+                &["low"],
+                Some("low"),
+            ),
+            row(
+                DiscoveredSourceKind::ApiProvider,
+                "paid",
+                "gpt-new",
+                &["max"],
+                Some("max"),
+            ),
+        ]);
+        let c = capabilities(&s, None);
+        let m = |id: &str| model(&c, id).clone();
+        assert_eq!(m("gpt-pinned").efforts, vec!["low", "high"]);
+        assert_eq!(m("gpt-pinned").default_effort.as_deref(), Some("low"));
+        assert_eq!(m("gpt-alias").efforts, vec!["low", "medium", "xhigh"]);
+        assert_eq!(m("gpt-alias").default_effort.as_deref(), Some("medium"));
+        assert_eq!(m("llama-cfg").efforts, vec!["low", "high"]);
+        assert_eq!(m("llama-cfg").default_effort, None);
+        assert_eq!(m("gpt-new").efforts, vec!["low"]);
+        assert_eq!(m("gpt-new").default_effort.as_deref(), Some("low"));
+        // Unknown efforts are omitted from the JSON entirely.
+        assert!(m("plain").efforts.is_empty());
+        let v = serde_json::to_value(&c).unwrap();
+        let plain = v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "plain")
+            .unwrap();
+        assert!(plain.get("efforts").is_none() && plain.get("default_effort").is_none());
+        let pinned = v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "gpt-pinned")
+            .unwrap();
+        assert_eq!(pinned["efforts"], serde_json::json!(["low", "high"]));
+        assert_eq!(pinned["default_effort"], "low");
     }
 
     #[test]

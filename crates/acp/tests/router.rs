@@ -2335,6 +2335,8 @@ fn discovered_on(account: &str, model: &str) -> pill_router_core::catalog::Disco
         model_id: model.into(),
         display_name: None,
         image_generation: false,
+        efforts: Vec::new(),
+        default_effort: None,
         first_seen_at: chrono::Utc::now(),
         last_seen_at: chrono::Utc::now(),
     }

@@ -7,8 +7,10 @@
 //! - [`harness::HarnessManager`] runs official harness binaries per account.
 //! - [`signin::SigninManager`] runs PKCE and device sign-in for headless servers.
 //! - [`pollers`] keeps quota buckets and banked grants fresh and redeems grants.
+//! - [`catalog_sync::CatalogSync`] asks providers which models they serve.
 
 pub mod antigravity_project;
+pub mod catalog_sync;
 pub mod credentials;
 pub mod error;
 pub mod harness;
@@ -20,6 +22,7 @@ pub mod signin;
 pub mod transport;
 pub mod util;
 
+pub use catalog_sync::{CatalogSync, RefreshScope, RefreshScopeError, RefreshSummary};
 pub use credentials::{
     OAuthRefresher, reconcile_home_credential, reconcile_home_credential_with,
     store_vault_credential,

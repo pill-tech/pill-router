@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
-use pill_router_acp::{HarnessManager, PollerLoop, SigninManager, account_home};
+use pill_router_acp::{CatalogSync, HarnessManager, PollerLoop, SigninManager, account_home};
 use pill_router_core::config::validate_resource_id;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::usage::UsageLedger;
@@ -40,6 +40,8 @@ pub struct ControlPlane {
     pub executor: Arc<RedemptionExecutor>,
     pub signin: Arc<SigninManager>,
     pub poller: Arc<PollerLoop>,
+    /// Live model discovery (`models_catalog_refresh`, catalog status).
+    pub catalog_sync: Arc<CatalogSync>,
     pub harness: Arc<HarnessManager>,
     pub data_dir: PathBuf,
     /// Calibration state shared with the auto-consume scheduler, so
@@ -108,6 +110,7 @@ impl ControlPlane {
             "reset_spend" => self.reset_spend(args).await,
             "reset_policy_set" => self.reset_policy_set(args).await,
             "models_list" => self.models_list().await,
+            "models_catalog_refresh" => self.models_catalog_refresh(args).await,
             "model_route_get" => self.model_route_get(args).await,
             "model_route_set" => self.model_route_set(args).await,
             "model_route_delete" => self.model_route_delete(args).await,

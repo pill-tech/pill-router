@@ -3,7 +3,8 @@
 
 mod common;
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use chrono::{Datelike, Duration, Utc};
 use serde_json::{Value, json};
 
@@ -497,4 +498,152 @@ async fn new_tools_are_read_only_and_routes_protected() {
         let r = send(&h.app, get(path, &[])).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
     }
+}
+
+fn discover(h: &Harness, account: &str, model: &str) {
+    let now = h.services.pool.now();
+    h.services
+        .pool
+        .catalog()
+        .upsert_models([pill_router_core::catalog::DiscoveredModel {
+            source_kind: pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+            source_id: account.into(),
+            model_id: model.into(),
+            display_name: None,
+            image_generation: false,
+            efforts: Vec::new(),
+            default_effort: None,
+            first_seen_at: now,
+            last_seen_at: now,
+        }]);
+}
+
+/// M14: the dashboard resolves models through the catalog (discovered and
+/// wildcard routes), not only `[[models]]`.
+#[tokio::test]
+async fn dashboard_previews_discovered_and_wildcard_models() {
+    let h = harness().await;
+    set_cc_quota(&h, 10.0, 30.0);
+    discover(&h, "cc-1", "claude-fable-9");
+
+    // Discovered model: previewed and listed in quotas_summary.
+    let r = send(&h.app, get("/api/route/preview?model=claude-fable-9", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["resolved"], "claude-fable-9");
+    assert_eq!(r.body["next"]["target"], "acct:cc-1");
+    let (err, v, t) = tool(&h, "quotas_summary", json!({})).await;
+    assert!(!err, "{t}");
+    let fable = find(&v["models"], "model", "claude-fable-9");
+    assert_eq!(fable["source"], "discovered");
+    assert_eq!(fable["ready_accounts"], 1);
+    assert_eq!(fable["next_account_id"], "cc-1");
+
+    // Wildcard model (built-in `claude-*`, cc-1 enabled): previewed too.
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-wild-9"})).await;
+    assert!(!err, "{t}");
+    assert_eq!(v["resolved"], "claude-wild-9");
+    assert_eq!(v["next"]["target"], "acct:cc-1");
+
+    // Traffic on a wildcard name puts it first in next_up.
+    h.services
+        .control
+        .ledger
+        .record(&UsageRecord {
+            ts: Utc::now(),
+            model: "claude-wild-9".into(),
+            target: "acct:cc-1".into(),
+            requests: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    let r = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["next_up"][0]["model"], "claude-wild-9", "{}", r.text);
+    assert_eq!(r.body["next_up"][0]["requests_24h"], 5);
+    assert_eq!(r.body["next_up"][0]["next"]["target"], "acct:cc-1");
+
+    // Names nothing routes still 404.
+    let unknown = send(&h.app, get("/api/route/preview?model=nope-9", &[])).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn models_refresh_reports_sources_without_secrets() {
+    let h = harness().await;
+    // models_list carries catalog status.
+    let r = send(&h.app, get("/api/models", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let cat = &r.body["catalog"];
+    assert_eq!(cat["enabled"], true);
+    assert_eq!(cat["wildcard_enabled"], true);
+    assert_eq!(cat["poll_interval_secs"], 900);
+    assert_eq!(cat["stale_ttl_secs"], 86400);
+    assert!(cat["last_refresh_at"].is_null());
+    assert_eq!(cat["discovered_count"], 0);
+
+    // Every source: the Claude Code account is asked (its mock base URL
+    // refuses connections, so it errors and keeps its rows), Antigravity
+    // is passive, and the API provider without discovery is never asked.
+    discover(&h, "cc-1", "claude-kept-9");
+    for req in [
+        json_req("POST", "/api/models/refresh", json!({}), &[]),
+        // An empty body (no JSON) needs the CSRF header instead.
+        Request::builder()
+            .method("POST")
+            .uri("/api/models/refresh")
+            .header("x-pill-router-csrf", "1")
+            .body(Body::empty())
+            .unwrap(),
+    ] {
+        let r = send(&h.app, req).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        assert_no_secrets(&r.text);
+        assert_eq!(r.body["enabled"], true);
+        assert!(r.body["refreshed_sources"].as_array().unwrap().is_empty());
+        let e = find(&r.body["errors"], "source_id", "cc-1");
+        assert_eq!(e["source_kind"], "subscription");
+        assert!(e["message"].is_string());
+        assert!(!r.text.contains("127.0.0.1"), "{}", r.text);
+        let p = find(&r.body["passive_sources"], "source_id", "ag-1");
+        assert_eq!(p["provider"], "antigravity");
+        assert!(r.body["last_refresh_at"].is_string());
+        assert!(
+            !r.body["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["source_id"] == "mock")
+        );
+    }
+    // A failed refresh never wipes what the source listed before.
+    let r = send(&h.app, get("/api/route/preview?model=claude-kept-9", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = send(&h.app, get("/api/models", &[])).await;
+    assert!(r.body["catalog"]["last_refresh_at"].is_string());
+
+    // Scoped: unknown source 404, provider without discovery 400, bad kind 400.
+    for (body, want) in [
+        (json!({"source_id": "nope"}), StatusCode::NOT_FOUND),
+        (json!({"source_id": "mock"}), StatusCode::BAD_REQUEST),
+        (json!({"source_kind": "weird"}), StatusCode::BAD_REQUEST),
+        (json!(["not", "an", "object"]), StatusCode::BAD_REQUEST),
+    ] {
+        let r = send(
+            &h.app,
+            json_req("POST", "/api/models/refresh", body.clone(), &[]),
+        )
+        .await;
+        assert_eq!(r.status, want, "{body}: {}", r.text);
+    }
+
+    // Same over MCP.
+    let (err, v, t) = tool(
+        &h,
+        "models_catalog_refresh",
+        json!({"source_kind": "subscription", "source_id": "ag-1"}),
+    )
+    .await;
+    assert!(!err, "{t}");
+    assert!(v["errors"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(v["passive_sources"][0]["source_id"], "ag-1");
 }

@@ -1017,10 +1017,49 @@ impl RouterConfig {
                 )));
             }
             self.validate_tiers(&format!("model `{}`", m.model), &m.tiers)?;
+            validate_route_efforts(m)?;
         }
         self.validate_catalog()?;
         Ok(())
     }
+}
+
+/// A route's explicit `efforts` / `default_effort`: each a 1-32 byte
+/// `[a-z0-9_-]` name, no duplicates, and a default that is one of `efforts`
+/// when both are set.
+fn validate_route_efforts(m: &ModelRoute) -> CoreResult<()> {
+    let mut seen = BTreeSet::new();
+    for e in &m.efforts {
+        if !crate::catalog::effort_token_ok(e) {
+            return Err(CoreError::Config(format!(
+                "model `{}` effort `{e}` must be 1-{} characters of a-z, 0-9, `_` or `-`",
+                m.model,
+                crate::catalog::MAX_EFFORT_LEN
+            )));
+        }
+        if !seen.insert(e.as_str()) {
+            return Err(CoreError::Config(format!(
+                "model `{}` lists effort `{e}` twice",
+                m.model
+            )));
+        }
+    }
+    if let Some(d) = &m.default_effort {
+        if !crate::catalog::effort_token_ok(d) {
+            return Err(CoreError::Config(format!(
+                "model `{}` default_effort `{d}` must be 1-{} characters of a-z, 0-9, `_` or `-`",
+                m.model,
+                crate::catalog::MAX_EFFORT_LEN
+            )));
+        }
+        if !m.efforts.is_empty() && !m.efforts.contains(d) {
+            return Err(CoreError::Config(format!(
+                "model `{}` default_effort `{d}` is not one of its efforts",
+                m.model
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Holds the live configuration and publishes atomic updates.
@@ -1812,6 +1851,59 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("discovery.models_path"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn route_efforts_are_validated_and_round_trip() {
+        let with = |efforts: &str, default: &str| {
+            format!(
+                r#"
+                [[accounts]]
+                id = "cx"
+                provider = "codex"
+                [[models]]
+                model = "gpt-9"
+                {efforts}
+                {default}
+                [[models.tiers]]
+                target = {{ kind = "subscription_pool", provider = "codex" }}
+                "#
+            )
+        };
+        let ok = RouterConfig::parse(&with(
+            r#"efforts = ["low", "medium", "high"]"#,
+            r#"default_effort = "medium""#,
+        ))
+        .unwrap();
+        assert_eq!(ok.models[0].efforts, vec!["low", "medium", "high"]);
+        assert_eq!(ok.models[0].default_effort.as_deref(), Some("medium"));
+        let back = RouterConfig::parse(&ok.to_toml().unwrap()).unwrap();
+        assert_eq!(back.models[0], ok.models[0]);
+        // Omitted when unset.
+        let plain = RouterConfig::parse(&with("", "")).unwrap();
+        let text = plain.to_toml().unwrap();
+        assert!(
+            !text.contains("efforts") && !text.contains("default_effort"),
+            "{text}"
+        );
+        // A lone default is allowed (provider efforts fill the list).
+        RouterConfig::parse(&with("", r#"default_effort = "high""#)).unwrap();
+        for (efforts, default, want) in [
+            (r#"efforts = ["High"]"#, "", "effort `High`"),
+            (r#"efforts = [""]"#, "", "effort ``"),
+            (r#"efforts = ["low", "low"]"#, "", "twice"),
+            (
+                r#"efforts = ["low"]"#,
+                r#"default_effort = "high""#,
+                "not one of its efforts",
+            ),
+            ("", r#"default_effort = "Max!""#, "default_effort"),
+        ] {
+            let err = RouterConfig::parse(&with(efforts, default))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{efforts} {default}: {err}");
         }
     }
 

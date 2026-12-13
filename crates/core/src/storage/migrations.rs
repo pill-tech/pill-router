@@ -221,6 +221,15 @@ CREATE INDEX idx_discovered_models_model ON discovered_models(model_id);
 CREATE INDEX idx_discovered_models_last_seen ON discovered_models(last_seen_at);
 "#,
     ),
+    (
+        5,
+        r#"
+-- Reasoning efforts a source advertises for a model (JSON array of names)
+-- and its default effort. NULL: none advertised.
+ALTER TABLE discovered_models ADD COLUMN efforts_json TEXT;
+ALTER TABLE discovered_models ADD COLUMN default_effort TEXT;
+"#,
+    ),
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

@@ -100,6 +100,14 @@ pub struct ModelRoute {
     /// The model produces images (served by `/v1/images/generations`).
     #[serde(default)]
     pub image_generation: bool,
+    /// Reasoning efforts clients may pick, overriding what providers
+    /// advertise (`/v1/capabilities`). Empty: use discovered metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// The default effort, overriding what providers advertise. Must be one
+    /// of `efforts` when both are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     pub tiers: Vec<RouteTier>,
 }
 

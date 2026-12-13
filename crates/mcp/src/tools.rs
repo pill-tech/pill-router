@@ -174,6 +174,17 @@ pub const TOOLS: &[ToolDef] = &[
         schema: empty,
     },
     ToolDef {
+        name: "models_catalog_refresh",
+        description: "Ask providers for their model lists now (every enabled subscription account and every API provider with discovery on, or one source). Returns what was refreshed and per-source errors; secrets are never included.",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "properties": {
+                "source_kind": {"type": "string", "enum": ["subscription", "api_provider"]},
+                "source_id": {"type": "string"}
+            }})
+        },
+    },
+    ToolDef {
         name: "model_route_get",
         description: "Inspect the ordered tiers and strategies of one canonical model.",
         admin: false,
@@ -188,6 +199,8 @@ pub const TOOLS: &[ToolDef] = &[
                 "model": {"type": "string"},
                 "aliases": {"type": "array", "items": {"type": "string"}},
                 "image_generation": {"type": "boolean"},
+                "efforts": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9_-]{1,32}$"}},
+                "default_effort": {"type": ["string", "null"], "pattern": "^[a-z0-9_-]{1,32}$"},
                 "tiers": {"type": "array", "minItems": 1, "items": tier_schema()}
             }})
         },

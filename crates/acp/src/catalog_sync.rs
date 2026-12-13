@@ -1,0 +1,1064 @@
+//! Live model discovery: asks providers which models they serve and records
+//! the answers in the model catalog (`pill_router_core::catalog`).
+//!
+//! Sources, each polled with its own bounded timeout, at most
+//! [`SYNC_CONCURRENCY`] at a time:
+//!
+//! - **Codex** accounts: `GET {pollers.openai_base_url}/backend-api/codex/models`
+//!   with the account's OAuth token (efforts from `supported_reasoning_levels`
+//!   and `default_reasoning_level`; entries with `visibility: "hide"` skipped).
+//! - **Claude Code** accounts: `GET {pollers.anthropic_base_url}/v1/models`
+//!   with the account's OAuth token.
+//! - **API providers** with `discovery.enabled = true` only: the provider's
+//!   model list (dialect default path, or `discovery.models_path`) with its
+//!   own key. The list URL must keep the scheme, host and port of
+//!   `base_url`, checked before any key is attached.
+//! - **Antigravity** and **Muse** are never asked over HTTP (ACP-only): their
+//!   models arrive passively, from the quota poll's `fetchAvailableModels`
+//!   payload and from the models a harness offers in `session/new`. A
+//!   refresh reports them under `passive_sources`.
+//!
+//! A source that fails (transport error, timeout, HTTP error, bad JSON, no
+//! credential, an empty list) keeps every row it listed before; the error is
+//! logged and returned without secrets. A good answer replaces the source's
+//! rows (persisted first). Every pass prunes rows older than
+//! `catalog.stale_ttl_secs`. Discovered models never reach the config file.
+
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use parking_lot::Mutex;
+use pill_router_core::catalog::{
+    DiscoveredEntry, DiscoveredSourceKind, normalize_effort_pair, stale_cutoff,
+};
+use pill_router_core::config::{AccountConfig, ApiProviderConfig};
+use pill_router_core::routing::ModelPoolRouter;
+use pill_router_core::{
+    ApiDialect, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider, Vault,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use url::Url;
+
+use crate::pollers::{ANTHROPIC_OAUTH_BETA, PollerLoop, anthropic_user_agent};
+use crate::util::first;
+
+/// Sources polled at once.
+pub const SYNC_CONCURRENCY: usize = 4;
+/// Budget of one source's request (credential refresh included).
+pub const SYNC_SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Largest model-list body read.
+pub const MAX_LIST_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// `client_version` sent to the Codex model list.
+pub const CODEX_CLIENT_VERSION: &str = "0.1.0";
+/// Least wait between background passes, whatever the config says.
+pub const MIN_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// What a refresh covers: every source (`None`s), one kind, or one source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefreshScope {
+    pub source_kind: Option<DiscoveredSourceKind>,
+    pub source_id: Option<String>,
+}
+
+impl RefreshScope {
+    fn wants(&self, kind: DiscoveredSourceKind, id: &str) -> bool {
+        self.source_kind.is_none_or(|k| k == kind)
+            && self.source_id.as_deref().is_none_or(|s| s == id)
+    }
+}
+
+/// One source a refresh listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefreshedSource {
+    pub source_kind: DiscoveredSourceKind,
+    pub source_id: String,
+    pub models: usize,
+}
+
+/// One source a refresh could not list (no secrets in `message`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefreshError {
+    pub source_kind: DiscoveredSourceKind,
+    pub source_id: String,
+    pub message: String,
+}
+
+/// A source whose models only arrive passively (ACP-only providers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PassiveSource {
+    pub source_kind: DiscoveredSourceKind,
+    pub source_id: String,
+    pub provider: SubscriptionProvider,
+}
+
+/// Result of a refresh pass (redacted: ids and counts only).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RefreshSummary {
+    pub enabled: bool,
+    pub refreshed_sources: Vec<RefreshedSource>,
+    /// Model rows recorded by this pass.
+    pub discovered_models: usize,
+    /// Stale rows pruned by this pass.
+    pub pruned: usize,
+    pub last_refresh_at: Option<DateTime<Utc>>,
+    pub errors: Vec<RefreshError>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passive_sources: Vec<PassiveSource>,
+}
+
+/// A refresh named a source that does not exist or never lists models.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RefreshScopeError {
+    #[error("unknown model source `{0}`")]
+    UnknownSource(String),
+    #[error("api provider `{0}` does not have discovery enabled")]
+    DiscoveryDisabled(String),
+}
+
+/// A source to poll in one pass.
+#[derive(Debug, Clone)]
+enum Source {
+    Account(AccountConfig),
+    Api(Box<ApiProviderConfig>),
+}
+
+impl Source {
+    fn kind(&self) -> DiscoveredSourceKind {
+        match self {
+            Source::Account(_) => DiscoveredSourceKind::Subscription,
+            Source::Api(_) => DiscoveredSourceKind::ApiProvider,
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Source::Account(a) => &a.id,
+            Source::Api(p) => &p.id,
+        }
+    }
+}
+
+/// The catalog sync service (see the module docs).
+pub struct CatalogSync {
+    config: ConfigStore,
+    db: Database,
+    pool: Arc<ModelPoolRouter>,
+    vault: Arc<Vault>,
+    http: reqwest::Client,
+    poller: Arc<PollerLoop>,
+    last_refresh: Mutex<Option<DateTime<Utc>>>,
+    /// One pass at a time (background and manual alike).
+    pass: tokio::sync::Mutex<()>,
+    source_timeout: Mutex<Duration>,
+}
+
+impl CatalogSync {
+    pub fn new(
+        config: ConfigStore,
+        db: Database,
+        pool: Arc<ModelPoolRouter>,
+        vault: Arc<Vault>,
+        http: reqwest::Client,
+        poller: Arc<PollerLoop>,
+    ) -> Self {
+        Self {
+            config,
+            db,
+            pool,
+            vault,
+            http,
+            poller,
+            last_refresh: Mutex::new(None),
+            pass: tokio::sync::Mutex::new(()),
+            source_timeout: Mutex::new(SYNC_SOURCE_TIMEOUT),
+        }
+    }
+
+    /// Per-source budget (tests shorten it).
+    pub fn set_source_timeout(&self, t: Duration) {
+        *self.source_timeout.lock() = t;
+    }
+
+    /// When the last pass finished.
+    pub fn last_refresh_at(&self) -> Option<DateTime<Utc>> {
+        *self.last_refresh.lock()
+    }
+
+    /// Check a scope names a real source before running it.
+    fn check_scope(cfg: &RouterConfig, scope: &RefreshScope) -> Result<(), RefreshScopeError> {
+        let Some(id) = scope.source_id.as_deref() else {
+            return Ok(());
+        };
+        let account = cfg.account(id).filter(|_| {
+            scope
+                .source_kind
+                .is_none_or(|k| k == DiscoveredSourceKind::Subscription)
+        });
+        let provider = cfg.api_provider(id).filter(|_| {
+            scope
+                .source_kind
+                .is_none_or(|k| k == DiscoveredSourceKind::ApiProvider)
+        });
+        match (account, provider) {
+            (None, None) => Err(RefreshScopeError::UnknownSource(id.to_string())),
+            (None, Some(p)) if !p.discovery.enabled => {
+                Err(RefreshScopeError::DiscoveryDisabled(id.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Ask every source in `scope` for its models now and record the
+    /// answers. Waits for a pass already running to finish first.
+    pub async fn refresh(&self, scope: &RefreshScope) -> Result<RefreshSummary, RefreshScopeError> {
+        let cfg = self.config.current();
+        Self::check_scope(&cfg, scope)?;
+        let _pass = self.pass.lock().await;
+        Ok(self.run_pass(&cfg, scope).await)
+    }
+
+    async fn run_pass(&self, cfg: &RouterConfig, scope: &RefreshScope) -> RefreshSummary {
+        let mut summary = RefreshSummary {
+            enabled: cfg.catalog.enabled,
+            refreshed_sources: Vec::new(),
+            discovered_models: 0,
+            pruned: 0,
+            last_refresh_at: self.last_refresh_at(),
+            errors: Vec::new(),
+            passive_sources: Vec::new(),
+        };
+        if !cfg.catalog.enabled {
+            return summary;
+        }
+        let mut sources = Vec::new();
+        for a in cfg.accounts.iter().filter(|a| a.enabled) {
+            if !scope.wants(DiscoveredSourceKind::Subscription, &a.id) {
+                continue;
+            }
+            match a.provider {
+                SubscriptionProvider::Codex | SubscriptionProvider::ClaudeCode => {
+                    sources.push(Source::Account(a.clone()))
+                }
+                SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
+                    summary.passive_sources.push(PassiveSource {
+                        source_kind: DiscoveredSourceKind::Subscription,
+                        source_id: a.id.clone(),
+                        provider: a.provider,
+                    })
+                }
+            }
+        }
+        for p in cfg
+            .api_providers
+            .iter()
+            .filter(|p| p.enabled && p.discovery.enabled)
+        {
+            if scope.wants(DiscoveredSourceKind::ApiProvider, &p.id) {
+                sources.push(Source::Api(Box::new(p.clone())));
+            }
+        }
+
+        let timeout = *self.source_timeout.lock();
+        let results: Vec<(Source, Result<Vec<DiscoveredEntry>, String>)> =
+            futures::stream::iter(sources)
+                .map(|src| async move {
+                    let listed = match tokio::time::timeout(timeout, self.list(cfg, &src)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
+                    };
+                    (src, listed)
+                })
+                .buffer_unordered(SYNC_CONCURRENCY)
+                .collect()
+                .await;
+
+        let now = self.pool.now();
+        for (src, listed) in results {
+            let outcome = listed.and_then(|models| {
+                if models.is_empty() {
+                    return Err("listed no models".to_string());
+                }
+                self.pool
+                    .catalog()
+                    .replace_discovery(&self.db, src.kind(), src.id(), models, now)
+                    .map_err(|e| {
+                        tracing::warn!(source = %src.id(), error = %e, "could not store discovered models");
+                        "could not store the model list".to_string()
+                    })
+            });
+            match outcome {
+                Ok(n) => {
+                    summary.discovered_models += n;
+                    summary.refreshed_sources.push(RefreshedSource {
+                        source_kind: src.kind(),
+                        source_id: src.id().to_string(),
+                        models: n,
+                    });
+                }
+                Err(message) => {
+                    tracing::info!(
+                        source_kind = src.kind().as_str(),
+                        source = %src.id(),
+                        error = %message,
+                        "model list refresh failed; keeping earlier rows"
+                    );
+                    summary.errors.push(RefreshError {
+                        source_kind: src.kind(),
+                        source_id: src.id().to_string(),
+                        message,
+                    });
+                }
+            }
+        }
+        summary
+            .refreshed_sources
+            .sort_by(|a, b| (a.source_kind, &a.source_id).cmp(&(b.source_kind, &b.source_id)));
+        summary
+            .errors
+            .sort_by(|a, b| (a.source_kind, &a.source_id).cmp(&(b.source_kind, &b.source_id)));
+
+        let cutoff = stale_cutoff(cfg, now);
+        match self.db.prune_discovered_models(cutoff) {
+            Ok(n) => summary.pruned = n,
+            Err(e) => tracing::warn!(error = %e, "could not prune stale discovered models"),
+        }
+        self.pool.catalog().prune(cutoff);
+
+        *self.last_refresh.lock() = Some(now);
+        summary.last_refresh_at = Some(now);
+        summary
+    }
+
+    /// One source's model list.
+    async fn list(&self, cfg: &RouterConfig, src: &Source) -> Result<Vec<DiscoveredEntry>, String> {
+        match src {
+            Source::Account(a) => self.list_account(cfg, a).await,
+            Source::Api(p) => self.list_api(p).await,
+        }
+    }
+
+    async fn list_account(
+        &self,
+        cfg: &RouterConfig,
+        a: &AccountConfig,
+    ) -> Result<Vec<DiscoveredEntry>, String> {
+        let cred = self
+            .poller
+            .account_credential(a)
+            .await
+            .map_err(|_| "could not read the account credential".to_string())?
+            .ok_or_else(|| "account needs to sign in".to_string())?;
+        let first_try = self.fetch_account(cfg, a, &cred).await;
+        let v = match first_try {
+            Err(FetchError::Unauthorized) => {
+                let fresh = self
+                    .poller
+                    .refresh_rejected_credential(a, &cred)
+                    .await
+                    .ok_or_else(|| "account credential was rejected".to_string())?;
+                self.fetch_account(cfg, a, &fresh)
+                    .await
+                    .map_err(FetchError::into_message)?
+            }
+            other => other.map_err(FetchError::into_message)?,
+        };
+        Ok(match a.provider {
+            SubscriptionProvider::Codex => parse_codex_models(&v),
+            _ => parse_anthropic_models(&v),
+        })
+    }
+
+    async fn fetch_account(
+        &self,
+        cfg: &RouterConfig,
+        a: &AccountConfig,
+        cred: &OAuthCredential,
+    ) -> Result<Value, FetchError> {
+        let rb = match a.provider {
+            SubscriptionProvider::Codex => {
+                let base = cfg.pollers.openai_base_url.trim_end_matches('/');
+                let mut rb = self
+                    .http
+                    .get(format!("{base}/backend-api/codex/models"))
+                    .query(&[("client_version", CODEX_CLIENT_VERSION)])
+                    .bearer_auth(cred.access_token.expose())
+                    .header(
+                        "user-agent",
+                        concat!("pill-router/", env!("CARGO_PKG_VERSION")),
+                    );
+                if let Some(acct) = &cred.account_ref {
+                    rb = rb.header("chatgpt-account-id", acct);
+                }
+                rb
+            }
+            _ => {
+                let base = cfg.pollers.anthropic_base_url.trim_end_matches('/');
+                self.http
+                    .get(format!("{base}/v1/models"))
+                    .query(&[("limit", "1000")])
+                    .bearer_auth(cred.access_token.expose())
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
+                    .header("user-agent", anthropic_user_agent(&cfg.pollers))
+            }
+        };
+        send_json(rb).await
+    }
+
+    async fn list_api(&self, p: &ApiProviderConfig) -> Result<Vec<DiscoveredEntry>, String> {
+        let target = discovery_url(p)?;
+        let keys = self
+            .db
+            .api_provider_key_secrets(&self.vault, &p.id)
+            .map_err(|_| "could not read the provider key".to_string())?;
+        let Some((_, key)) = keys.first() else {
+            return Err("provider has no API key".to_string());
+        };
+        // `target` passed the host lock in `discovery_url`; only now does
+        // the key go anywhere.
+        let mut rb = self.http.get(target.clone());
+        for (k, v) in &p.headers {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+        rb = match p.dialect {
+            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => rb.bearer_auth(key.expose()),
+            ApiDialect::AnthropicMessages => rb
+                .header("x-api-key", key.expose())
+                .header("anthropic-version", ANTHROPIC_VERSION),
+            ApiDialect::GeminiNative => rb
+                .header("x-goog-api-key", key.expose())
+                .query(&[("pageSize", "1000")]),
+        };
+        let v = send_json(rb).await.map_err(FetchError::into_message)?;
+        Ok(match p.dialect {
+            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => parse_openai_models(&v),
+            ApiDialect::AnthropicMessages => parse_anthropic_models(&v),
+            ApiDialect::GeminiNative => parse_gemini_models(&v),
+        })
+    }
+
+    /// Sync at startup (without blocking it) and then every
+    /// `catalog.poll_interval_secs`, until `shutdown` flips to `true`.
+    /// A pass runs only while `catalog.enabled`.
+    pub fn spawn(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let cfg = self.config.current();
+                if cfg.catalog.enabled {
+                    let _ = self.refresh(&RefreshScope::default()).await;
+                }
+                let wait =
+                    Duration::from_secs(cfg.catalog.poll_interval_secs).max(MIN_POLL_INTERVAL);
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// `anthropic-version` sent to model lists.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+enum FetchError {
+    Unauthorized,
+    Other(String),
+}
+
+impl FetchError {
+    fn into_message(self) -> String {
+        match self {
+            FetchError::Unauthorized => "credential was rejected".to_string(),
+            FetchError::Other(m) => m,
+        }
+    }
+}
+
+/// Send `rb` and read a JSON body of at most [`MAX_LIST_BODY_BYTES`].
+/// Errors carry the status only, never the body (which may echo a key).
+async fn send_json(rb: reqwest::RequestBuilder) -> Result<Value, FetchError> {
+    let mut resp = rb
+        .send()
+        .await
+        .map_err(|e| FetchError::Other(transport_message(&e)))?;
+    let status = resp.status();
+    if matches!(status.as_u16(), 401 | 403) {
+        return Err(FetchError::Unauthorized);
+    }
+    if !status.is_success() {
+        return Err(FetchError::Other(format!(
+            "upstream returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| FetchError::Other(transport_message(&e)))?
+    {
+        if body.len() + chunk.len() > MAX_LIST_BODY_BYTES {
+            return Err(FetchError::Other("model list is too large".to_string()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| FetchError::Other("model list is not valid JSON".into()))
+}
+
+/// A transport failure in words, without the URL (which is configured and
+/// may be private) or anything else from the request.
+fn transport_message(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "request timed out".into()
+    } else if e.is_connect() {
+        "could not connect".into()
+    } else if e.is_body() || e.is_decode() {
+        "could not read the response".into()
+    } else {
+        "request failed".into()
+    }
+}
+
+/// Whether the last path segment of `path` is an API version (`v1`,
+/// `v1beta`, `v2alpha1`).
+fn ends_with_version(path: &str) -> bool {
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let Some(rest) = last.strip_prefix('v') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && rest[digits..].bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The default model-list path of a dialect, relative to `base_url`'s path.
+pub fn default_models_path(dialect: ApiDialect, base_path: &str) -> &'static str {
+    let versioned = ends_with_version(base_path);
+    match (dialect, versioned) {
+        (_, true) => "/models",
+        (ApiDialect::GeminiNative, false) => "/v1beta/models",
+        (_, false) => "/v1/models",
+    }
+}
+
+/// The URL of `p`'s model list: `base_url` with `discovery.models_path` (or
+/// the dialect default) appended to its path, no query or fragment.
+///
+/// **Host lock:** the result must keep `base_url`'s scheme, host and port,
+/// because the provider's key goes with the request. Anything else is
+/// refused before a key is read.
+pub fn discovery_url(p: &ApiProviderConfig) -> Result<Url, String> {
+    let base =
+        Url::parse(p.base_url.trim()).map_err(|_| "base_url is not a valid URL".to_string())?;
+    if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
+        return Err("base_url must be an http(s) URL with a host".to_string());
+    }
+    let rel = match p.discovery.models_path.as_deref().map(str::trim) {
+        Some(path) if !path.is_empty() => path.to_string(),
+        _ => default_models_path(p.dialect, base.path()).to_string(),
+    };
+    if rel.contains("://")
+        || rel.starts_with("//")
+        || rel.contains(['\\', '?', '#', '@', '%'])
+        || rel.split('/').any(|seg| seg == ".." || seg == ".")
+        || rel.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("discovery.models_path must be a plain path on the provider's host".into());
+    }
+    let mut target = base.clone();
+    target.set_query(None);
+    target.set_fragment(None);
+    let joined = format!(
+        "{}/{}",
+        base.path().trim_end_matches('/'),
+        rel.trim_start_matches('/')
+    );
+    target.set_path(&joined);
+    if target.scheme() != base.scheme()
+        || target.host_str() != base.host_str()
+        || target.port_or_known_default() != base.port_or_known_default()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return Err("model list URL must stay on the provider's host".to_string());
+    }
+    Ok(target)
+}
+
+/// Items of a model list: `key[]` (each of `keys` tried in order), else a
+/// top-level array.
+fn items<'a>(v: &'a Value, keys: &[&str]) -> Vec<&'a Value> {
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_array))
+        .or_else(|| v.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default()
+}
+
+fn str_of(v: &Value, keys: &[&str]) -> Option<String> {
+    first(v, keys)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Effort names from a list of strings or `{effort | level | value | id}`
+/// objects.
+fn efforts_of(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| match e {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(_) => str_of(e, &["effort", "level", "value", "id", "name"]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a model id names an image model (`imagen`, `banana`, `-image`).
+pub fn looks_like_image_model(id: &str) -> bool {
+    let l = id.to_ascii_lowercase();
+    ["imagen", "banana", "-image"].iter().any(|x| l.contains(x))
+}
+
+fn entry(
+    id: String,
+    display_name: Option<String>,
+    image_generation: bool,
+    efforts: Vec<String>,
+    default_effort: Option<String>,
+) -> DiscoveredEntry {
+    let (efforts, default_effort) = normalize_effort_pair(efforts, default_effort.as_deref());
+    DiscoveredEntry {
+        model_id: id,
+        display_name,
+        image_generation,
+        efforts,
+        default_effort,
+    }
+}
+
+/// Parse the Codex model list (`models[]` or `data[]`): `slug` / `id`,
+/// `display_name`, `supported_reasoning_levels` -> efforts,
+/// `default_reasoning_level` -> default effort. Entries marked
+/// `visibility: "hide"` are not selectable and are skipped.
+pub fn parse_codex_models(v: &Value) -> Vec<DiscoveredEntry> {
+    items(v, &["models", "data"])
+        .into_iter()
+        .filter(|m| {
+            first(m, &["visibility"])
+                .and_then(Value::as_str)
+                .is_none_or(|vis| !vis.eq_ignore_ascii_case("hide"))
+        })
+        .filter_map(|m| {
+            let id = str_of(m, &["slug", "id", "model"])?;
+            Some(entry(
+                id,
+                str_of(m, &["display_name", "displayName", "name"]),
+                false,
+                efforts_of(first(
+                    m,
+                    &[
+                        "supported_reasoning_levels",
+                        "supported_reasoning_efforts",
+                        "reasoning_efforts",
+                    ],
+                )),
+                str_of(m, &["default_reasoning_level", "default_reasoning_effort"]),
+            ))
+        })
+        .collect()
+}
+
+/// Parse an Anthropic model list (`data[]`: `id`, `display_name`).
+pub fn parse_anthropic_models(v: &Value) -> Vec<DiscoveredEntry> {
+    items(v, &["data", "models"])
+        .into_iter()
+        .filter_map(|m| {
+            let id = str_of(m, &["id"])?;
+            Some(entry(
+                id,
+                str_of(m, &["display_name", "displayName", "name"]),
+                false,
+                Vec::new(),
+                None,
+            ))
+        })
+        .collect()
+}
+
+/// Parse an OpenAI-style model list (`data[]` or a top-level array): `id`,
+/// `name` / `display_name`, optional `supported_reasoning_levels` /
+/// `reasoning_efforts` and default.
+pub fn parse_openai_models(v: &Value) -> Vec<DiscoveredEntry> {
+    items(v, &["data", "models"])
+        .into_iter()
+        .filter_map(|m| {
+            let id = match m {
+                Value::String(s) => s.trim().to_string(),
+                _ => str_of(m, &["id"])?,
+            };
+            if id.is_empty() {
+                return None;
+            }
+            let image = looks_like_image_model(&id);
+            Some(entry(
+                id,
+                str_of(m, &["name", "display_name", "displayName"]),
+                image,
+                efforts_of(first(
+                    m,
+                    &[
+                        "supported_reasoning_levels",
+                        "reasoning_efforts",
+                        "supported_reasoning_efforts",
+                    ],
+                )),
+                str_of(m, &["default_reasoning_level", "default_reasoning_effort"]),
+            ))
+        })
+        .collect()
+}
+
+/// Parse a Gemini model list (`models[]`): `name` without its `models/`
+/// prefix, `displayName`. Models that neither generate content nor images
+/// (embeddings, for one) are skipped; image models are marked from
+/// `supportedGenerationMethods` or the name.
+pub fn parse_gemini_models(v: &Value) -> Vec<DiscoveredEntry> {
+    items(v, &["models"])
+        .into_iter()
+        .filter_map(|m| {
+            let name = str_of(m, &["name", "id"])?;
+            let id = name.strip_prefix("models/").unwrap_or(&name).to_string();
+            let methods: Vec<&str> = m
+                .get("supportedGenerationMethods")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let image_method = methods
+                .iter()
+                .any(|x| matches!(*x, "predict" | "generateImages"));
+            let generates = methods.is_empty()
+                || image_method
+                || methods
+                    .iter()
+                    .any(|x| matches!(*x, "generateContent" | "streamGenerateContent"));
+            if !generates {
+                return None;
+            }
+            let image = image_method || looks_like_image_model(&id);
+            Some(entry(
+                id,
+                str_of(m, &["displayName", "display_name"]),
+                image,
+                Vec::new(),
+                None,
+            ))
+        })
+        .collect()
+}
+
+/// Models a harness offered in an ACP `session/new` result: the ids of
+/// `models.availableModels[]` (`modelId`, `name`) and of the values of a
+/// `configOptions` entry with `category == "model"` (or `id == "model"`).
+/// An id of the form `<model>/<effort>` (one entry per effort) folds into
+/// `<model>` with that effort. The placeholder id `default` is skipped.
+pub fn parse_session_models(created: &Value) -> Vec<DiscoveredEntry> {
+    let mut raw: Vec<(String, Option<String>)> = Vec::new();
+    for m in created
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(id) = str_of(m, &["modelId", "id"]) {
+            raw.push((id, str_of(m, &["name", "displayName"])));
+        }
+    }
+    let opts = created
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for o in opts.filter(|o| {
+        o.get("category").and_then(Value::as_str) == Some("model")
+            || (o.get("category").is_none() && o.get("id").and_then(Value::as_str) == Some("model"))
+    }) {
+        for opt in o
+            .get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let nested = opt.get("options").and_then(Value::as_array);
+            for v in nested.into_iter().flatten().chain(std::iter::once(opt)) {
+                if let Some(id) = str_of(v, &["value"]) {
+                    raw.push((id, str_of(v, &["name"])));
+                }
+            }
+        }
+    }
+    let mut out: Vec<DiscoveredEntry> = Vec::new();
+    for (id, name) in raw {
+        let (model, effort) = match id.rsplit_once('/') {
+            Some((m, e))
+                if !m.is_empty()
+                    && pill_router_core::catalog::CANONICAL_EFFORTS
+                        .contains(&e.to_ascii_lowercase().as_str()) =>
+            {
+                (m.to_string(), Some(e.to_ascii_lowercase()))
+            }
+            _ => (id, None),
+        };
+        if model.eq_ignore_ascii_case("default") {
+            continue;
+        }
+        match out.iter_mut().find(|e| e.model_id == model) {
+            Some(e) => {
+                if let Some(eff) = effort {
+                    if !e.efforts.contains(&eff) {
+                        e.efforts.push(eff);
+                    }
+                }
+            }
+            None => out.push(DiscoveredEntry {
+                display_name: if effort.is_none() { name } else { None },
+                image_generation: looks_like_image_model(&model),
+                efforts: effort.into_iter().collect(),
+                model_id: model,
+                default_effort: None,
+            }),
+        }
+    }
+    for e in &mut out {
+        let (efforts, default_effort) = normalize_effort_pair(std::mem::take(&mut e.efforts), None);
+        e.efforts = efforts;
+        e.default_effort = default_effort;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn provider(dialect: &str, base: &str, path: Option<&str>) -> ApiProviderConfig {
+        let text = format!(
+            "id = \"p\"\ndialect = \"{dialect}\"\nbase_url = \"{base}\"\n[discovery]\nenabled = true\n{}",
+            path.map(|p| format!("models_path = \"{p}\"\n"))
+                .unwrap_or_default()
+        );
+        toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn discovery_urls_follow_the_dialect_defaults() {
+        for (dialect, base, want) in [
+            (
+                "openai_chat",
+                "https://api.example.invalid/v1",
+                "https://api.example.invalid/v1/models",
+            ),
+            (
+                "openai_chat",
+                "https://api.example.invalid/v1/",
+                "https://api.example.invalid/v1/models",
+            ),
+            (
+                "openai_chat",
+                "https://api.example.invalid",
+                "https://api.example.invalid/v1/models",
+            ),
+            (
+                "openai_responses",
+                "https://x.example.invalid/api/v4",
+                "https://x.example.invalid/api/v4/models",
+            ),
+            (
+                "openai_chat",
+                "https://x.example.invalid/openai",
+                "https://x.example.invalid/openai/v1/models",
+            ),
+            (
+                "anthropic_messages",
+                "https://a.example.invalid",
+                "https://a.example.invalid/v1/models",
+            ),
+            (
+                "anthropic_messages",
+                "https://a.example.invalid/v1",
+                "https://a.example.invalid/v1/models",
+            ),
+            (
+                "gemini_native",
+                "https://g.example.invalid",
+                "https://g.example.invalid/v1beta/models",
+            ),
+            (
+                "gemini_native",
+                "https://g.example.invalid/v1beta",
+                "https://g.example.invalid/v1beta/models",
+            ),
+            (
+                "openai_chat",
+                "http://127.0.0.1:8080/v1?x=1",
+                "http://127.0.0.1:8080/v1/models",
+            ),
+        ] {
+            let u = discovery_url(&provider(dialect, base, None)).unwrap();
+            assert_eq!(u.as_str(), want, "{dialect} {base}");
+        }
+        let u = discovery_url(&provider(
+            "openai_chat",
+            "https://h.example.invalid/v1",
+            Some("/catalog/list"),
+        ))
+        .unwrap();
+        assert_eq!(u.as_str(), "https://h.example.invalid/v1/catalog/list");
+        let u = discovery_url(&provider(
+            "openai_chat",
+            "https://h.example.invalid/v1",
+            Some("models"),
+        ))
+        .unwrap();
+        assert_eq!(u.as_str(), "https://h.example.invalid/v1/models");
+    }
+
+    #[test]
+    fn discovery_urls_never_leave_the_provider_host() {
+        for bad in [
+            "//evil.example.invalid/models",
+            "https://evil.example.invalid/models",
+            "/../../models",
+            "/a/../../b",
+            "/models?x=1",
+            "/models#frag",
+            "/@evil.example.invalid",
+            "/%2e%2e/models",
+            "/a\\b",
+            "/a b",
+        ] {
+            let p = provider("openai_chat", "https://h.example.invalid/v1", Some(bad));
+            assert!(discovery_url(&p).is_err(), "{bad:?} must be refused");
+        }
+        let creds = provider("openai_chat", "https://u:pw@h.example.invalid/v1", None);
+        assert!(discovery_url(&creds).is_err(), "userinfo never rides along");
+        let ftp = provider("openai_chat", "ftp://h.example.invalid/v1", None);
+        assert!(discovery_url(&ftp).is_err());
+    }
+
+    #[test]
+    fn codex_models_parse_efforts_and_skip_hidden_entries() {
+        let v = json!({"models": [
+            {"slug": "gpt-9-codex", "display_name": "GPT-9 Codex",
+             "supported_reasoning_levels": [{"effort": "High"}, {"effort": "low"}, {"effort": "medium"}, {"effort": "xhigh"}],
+             "default_reasoning_level": "Medium", "visibility": "list"},
+            {"slug": "gpt-9-mini", "supported_reasoning_levels": ["minimal", "low", "low", "bad effort!"],
+             "default_reasoning_level": "ultra"},
+            {"slug": "internal-thing", "visibility": "hide"},
+            {"display_name": "no id"}
+        ]});
+        let m = parse_codex_models(&v);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].model_id, "gpt-9-codex");
+        assert_eq!(m[0].display_name.as_deref(), Some("GPT-9 Codex"));
+        assert_eq!(m[0].efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(m[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(m[1].efforts, vec!["minimal", "low"]);
+        assert_eq!(
+            m[1].default_effort, None,
+            "a default outside the efforts is dropped"
+        );
+        // `data[]` works too.
+        let d = parse_codex_models(&json!({"data": [{"id": "o9"}]}));
+        assert_eq!(d[0].model_id, "o9");
+    }
+
+    #[test]
+    fn anthropic_openai_and_gemini_lists_parse() {
+        let a = parse_anthropic_models(&json!({"data": [
+            {"id": "claude-fable-9", "display_name": "Claude Fable 9", "type": "model"}
+        ], "has_more": false}));
+        assert_eq!(a[0].model_id, "claude-fable-9");
+        assert_eq!(a[0].display_name.as_deref(), Some("Claude Fable 9"));
+
+        let o = parse_openai_models(&json!({"object": "list", "data": [
+            {"id": "llama-9", "object": "model"},
+            {"id": "reasoner-2", "reasoning_efforts": ["high", "low"], "default_reasoning_effort": "low"},
+            {"id": "flux-image-1"}
+        ]}));
+        assert_eq!(o.len(), 3);
+        assert_eq!(o[1].efforts, vec!["low", "high"]);
+        assert_eq!(o[1].default_effort.as_deref(), Some("low"));
+        assert!(o[2].image_generation);
+        let bare = parse_openai_models(&json!([{"id": "m1"}, "m2"]));
+        assert_eq!(bare.len(), 2);
+
+        let g = parse_gemini_models(&json!({"models": [
+            {"name": "models/gemini-9-pro", "displayName": "Gemini 9 Pro",
+             "supportedGenerationMethods": ["generateContent", "countTokens"]},
+            {"name": "models/text-embedding-9", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/imagen-9", "supportedGenerationMethods": ["predict"]}
+        ]}));
+        assert_eq!(g.len(), 2, "embedding-only models are skipped");
+        assert_eq!(g[0].model_id, "gemini-9-pro");
+        assert_eq!(g[0].display_name.as_deref(), Some("Gemini 9 Pro"));
+        assert!(!g[0].image_generation);
+        assert_eq!(g[1].model_id, "imagen-9");
+        assert!(g[1].image_generation);
+    }
+
+    #[test]
+    fn session_new_models_fold_effort_suffixes_and_skip_default() {
+        let created = json!({
+            "sessionId": "s",
+            "models": {"currentModelId": "default", "availableModels": [
+                {"modelId": "default", "name": "Default"},
+                {"modelId": "muse-9", "name": "Muse 9"},
+                {"modelId": "gpt-9-codex/low"},
+                {"modelId": "gpt-9-codex/high"}
+            ]},
+            "configOptions": [
+                {"id": "model", "category": "model", "currentValue": "muse-9", "options": [
+                    {"value": "muse-9", "name": "Muse 9"},
+                    {"group": "more", "options": [{"value": "muse-9-mini", "name": "Muse 9 Mini"}]}
+                ]},
+                {"id": "mode", "category": "mode", "options": [{"value": "plan"}]}
+            ]
+        });
+        let m = parse_session_models(&created);
+        let ids: Vec<_> = m.iter().map(|e| e.model_id.as_str()).collect();
+        assert_eq!(ids, vec!["muse-9", "gpt-9-codex", "muse-9-mini"]);
+        assert_eq!(m[0].display_name.as_deref(), Some("Muse 9"));
+        assert_eq!(m[1].efforts, vec!["low", "high"]);
+        assert!(m[2].efforts.is_empty());
+        assert!(parse_session_models(&json!({"sessionId": "s"})).is_empty());
+    }
+
+    #[test]
+    fn scope_matching() {
+        let all = RefreshScope::default();
+        assert!(all.wants(DiscoveredSourceKind::Subscription, "a"));
+        let one = RefreshScope {
+            source_kind: Some(DiscoveredSourceKind::ApiProvider),
+            source_id: Some("p".into()),
+        };
+        assert!(one.wants(DiscoveredSourceKind::ApiProvider, "p"));
+        assert!(!one.wants(DiscoveredSourceKind::ApiProvider, "q"));
+        assert!(!one.wants(DiscoveredSourceKind::Subscription, "p"));
+    }
+}

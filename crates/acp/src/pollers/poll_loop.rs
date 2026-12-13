@@ -585,6 +585,50 @@ impl PollerLoop {
         Ok(secret.and_then(|s| OAuthCredential::from_secret(&s).ok()))
     }
 
+    /// A usable credential for `account` (refreshed first when expiring, for
+    /// HTTP OAuth providers), as the quota poll uses it. `Ok(None)`: the
+    /// account has none or needs to sign in again.
+    pub async fn account_credential(
+        &self,
+        account: &AccountConfig,
+    ) -> Result<Option<OAuthCredential>, PollError> {
+        self.credential(account).await
+    }
+
+    /// A fresh credential after the provider rejected `rejected` (401/403),
+    /// or `None` when it cannot be refreshed.
+    pub async fn refresh_rejected_credential(
+        &self,
+        account: &AccountConfig,
+        rejected: &OAuthCredential,
+    ) -> Option<OAuthCredential> {
+        let refresher = self.refresher.lock().clone()?;
+        refresher
+            .refresh_after_unauthorized(&account.id, rejected.access_token.expose())
+            .await
+            .ok()
+    }
+
+    /// Record the models a poll listed (Antigravity's `fetchAvailableModels`)
+    /// in the catalog for `account`. A poll that listed none changes nothing.
+    fn record_polled_models(&self, account: &AccountConfig, r: &PollResult) {
+        let Some(models) = r.models.as_ref().filter(|m| !m.is_empty()) else {
+            return;
+        };
+        if !self.config.current().catalog.enabled {
+            return;
+        }
+        if let Err(e) = self.pool.catalog().replace_discovery(
+            &self.db,
+            pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+            &account.id,
+            models.clone(),
+            self.pool.now(),
+        ) {
+            tracing::warn!(account = %account.id, error = %e, "could not record polled models");
+        }
+    }
+
     /// Run the provider poller, refreshing and retrying once on a rejected token.
     async fn run_poller(
         &self,
@@ -676,6 +720,9 @@ impl PollerLoop {
         let account = &with_current_label(&self.config, account);
         match result {
             Ok(r) => {
+                if !r.needs_signin {
+                    self.record_polled_models(account, &r);
+                }
                 match apply_poll_result_at(&self.pool, &self.db, account, &r, Some(poll_started_at))
                 {
                     Ok(status) => {

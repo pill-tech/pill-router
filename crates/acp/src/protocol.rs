@@ -229,26 +229,9 @@ pub fn classify_limit_text(text: &str) -> Option<LockKind> {
         .then_some(LockKind::Hard)
 }
 
-/// `text` (ASCII-lowercased) with every non-empty name in `ids` replaced,
-/// case-insensitively, by a neutral marker. Longer names go first, so a
-/// name holding a shorter one is masked whole.
-///
-/// Model names a client picks (a wildcard-routed `claude-quota`, the
-/// harness model derived from it) may contain limit phrases; a harness or
-/// upstream error that merely echoes such a name must not read as a limit.
-pub fn mask_model_ids(text: &str, ids: &[&str]) -> String {
-    let mut t = text.to_ascii_lowercase();
-    let mut ids: Vec<String> = ids
-        .iter()
-        .filter(|i| !i.is_empty())
-        .map(|i| i.to_ascii_lowercase())
-        .collect();
-    ids.sort_by_key(|i| std::cmp::Reverse(i.len()));
-    for id in ids {
-        t = t.replace(&id, "<model>");
-    }
-    t
-}
+/// Shared with the HTTP data plane (see
+/// [`pill_router_core::catalog::mask_model_ids`]).
+pub use pill_router_core::catalog::mask_model_ids;
 
 /// [`classify_limit_text`] after [`mask_model_ids`].
 pub fn classify_limit_text_masking(text: &str, ids: &[&str]) -> Option<LockKind> {

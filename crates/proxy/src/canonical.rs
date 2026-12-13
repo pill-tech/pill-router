@@ -1,6 +1,7 @@
 //! Protocol-neutral request and stream model used for dialect translation.
 
 use pill_router_core::ApiDialect;
+use pill_router_core::catalog::mask_model_ids;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -988,31 +989,31 @@ pub fn harness_model_unknown(message: &str, ids: &[&str]) -> bool {
     PHRASES.iter().any(|p| m.contains(p)) && ids.iter().any(|id| mentions_model_id(message, id))
 }
 
-/// `text` with every non-empty name in `ids` replaced (ASCII
-/// case-insensitively, longest first) by a neutral marker.
-fn mask_model_ids(text: &str, ids: &[&str]) -> String {
-    let mut ids: Vec<String> = ids
-        .iter()
-        .filter(|i| !i.is_empty())
-        .map(|i| i.to_ascii_lowercase())
-        .collect();
-    ids.sort_by_key(|i| std::cmp::Reverse(i.len()));
-    let mut t = text.to_ascii_lowercase();
-    for id in ids {
-        t = t.replace(&id, "<model>");
-    }
-    t
-}
-
 /// [`classify_error_text`] with the client-controlled model names in `ids`
-/// (requested, canonical, upstream) masked out first: an error that merely
-/// echoes a wildcard-routed name such as `claude-quota` or `gpt-tpm` is not
-/// a limit, so it never locks an account.
+/// (requested, canonical, upstream) masked out of the limit checks: an error
+/// that merely echoes a wildcard-routed name such as `claude-quota` or
+/// `gpt-tpm` is not a limit, so it never locks an account.
+///
+/// The credit and validation guards read the **unmasked** text first: a
+/// client-chosen name (say `value`, behind a catch-all `*` wildcard) must
+/// not mask the validation wording (`invalid value`) away and let the rest
+/// of the message read as a quota. Credit sentences and validation phrases
+/// hold spaces, which no routable model name does, so masking never has to
+/// apply to them.
 pub fn classify_error_text_masking(kind_hint: &str, message: &str, ids: &[&str]) -> ErrorKind {
-    classify_error_text(
-        &mask_model_ids(kind_hint, ids),
-        &mask_model_ids(message, ids),
-    )
+    let raw = format!("{kind_hint} {message}").to_ascii_lowercase();
+    let masked = format!(
+        "{} {}",
+        mask_model_ids(kind_hint, ids),
+        mask_model_ids(message, ids)
+    );
+    if is_explicit_credit_error(kind_hint, message) {
+        return classify_credit_body(&masked);
+    }
+    if is_validation_error(kind_hint, &raw) {
+        return ErrorKind::Invalid;
+    }
+    classify_unguarded(&masked)
 }
 
 /// Re-read an in-stream error's kind with `ids` masked (see
@@ -1046,10 +1047,16 @@ pub fn classify_error_text(kind_hint: &str, message: &str) -> ErrorKind {
     if is_validation_error(kind_hint, &s) {
         return ErrorKind::Invalid;
     }
-    if is_explicit_quota_exhaustion(&s) {
+    classify_unguarded(&s)
+}
+
+/// The limit / transient / auth reading of lowercased `s`, once the credit
+/// and validation guards have passed.
+fn classify_unguarded(s: &str) -> ErrorKind {
+    if is_explicit_quota_exhaustion(s) {
         return ErrorKind::QuotaExhausted;
     }
-    if is_short_window_rate_limit(&s) {
+    if is_short_window_rate_limit(s) {
         return ErrorKind::Transient;
     }
     if s.contains("quota") || s.contains("limit reached") {
@@ -1839,6 +1846,62 @@ mod tests {
         // An error naming none of the ids keeps its kind.
         assert_eq!(
             reclassify_stream_error(ErrorKind::QuotaExhausted, "error: quota", &ids),
+            ErrorKind::QuotaExhausted
+        );
+    }
+
+    #[test]
+    fn validation_and_credit_guards_read_the_unmasked_text() {
+        // m-a: a catch-all `*` wildcard lets a client pick `value`. Masking
+        // first would turn "invalid value" into "invalid <model>", drop the
+        // validation guard and let the quota wording below lock an account.
+        let ids = ["value"];
+        let msg = "Invalid value for 'model': value exceeds your quota";
+        assert_eq!(
+            classify_error_text_masking("error", msg, &ids),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            reclassify_stream_error(
+                classify_error_text("error", msg),
+                &format!("error: {msg}"),
+                &ids
+            ),
+            ErrorKind::Invalid
+        );
+        // The same for every validation phrase a name could mask.
+        for (name, msg) in [
+            ("parameter", "invalid parameter: quota"),
+            ("field", "unknown field model, quota exceeded"),
+            ("match", "pattern does not match; rate_limit"),
+            (
+                "inputs",
+                "Extra inputs are not permitted: usage limit reached",
+            ),
+        ] {
+            assert_eq!(
+                classify_error_text_masking("error", msg, &[name]),
+                ErrorKind::Invalid,
+                "{name}: {msg}"
+            );
+        }
+        // A validation code in the hint wins even when the name equals it.
+        assert_eq!(
+            classify_error_text_masking("invalid_value", "quota", &["invalid_value"]),
+            ErrorKind::Invalid
+        );
+        // An explicit credit error still reads as credit with names masked.
+        assert_eq!(
+            classify_error_text_masking(
+                "error",
+                "Your credit balance is too low to access gpt-credit",
+                &["gpt-credit"]
+            ),
+            ErrorKind::CreditExhausted
+        );
+        // A real limit with no validation wording still counts.
+        assert_eq!(
+            classify_error_text_masking("", "insufficient_quota on value", &ids),
             ErrorKind::QuotaExhausted
         );
     }

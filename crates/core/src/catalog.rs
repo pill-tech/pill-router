@@ -117,8 +117,158 @@ pub struct DiscoveredModel {
     pub model_id: String,
     pub display_name: Option<String>,
     pub image_generation: bool,
+    /// Reasoning efforts the source advertises for this model, normalized
+    /// by [`normalize_efforts`] (empty: none advertised).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// The source's default effort; always one of `efforts` when both are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
+}
+
+/// One model as a provider lists it, before it becomes a stored row.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiscoveredEntry {
+    pub model_id: String,
+    pub display_name: Option<String>,
+    pub image_generation: bool,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+impl DiscoveredEntry {
+    pub fn new(model_id: impl Into<String>) -> Self {
+        Self {
+            model_id: model_id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The stored row for `source_id`, with efforts normalized.
+    pub fn into_row(
+        self,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+        now: DateTime<Utc>,
+    ) -> DiscoveredModel {
+        let (efforts, default_effort) =
+            normalize_effort_pair(self.efforts, self.default_effort.as_deref());
+        DiscoveredModel {
+            source_kind: kind,
+            source_id: source_id.to_string(),
+            model_id: self.model_id,
+            display_name: self.display_name.filter(|n| !n.trim().is_empty()),
+            image_generation: self.image_generation,
+            efforts,
+            default_effort,
+            first_seen_at: now,
+            last_seen_at: now,
+        }
+    }
+}
+
+/// Longest model id accepted from a provider listing.
+pub const MAX_DISCOVERED_MODEL_LEN: usize = 256;
+
+/// Most models one source may list per poll (the rest are dropped).
+pub const MAX_MODELS_PER_SOURCE: usize = 4096;
+
+/// A model id a provider listing may add: 1-256 bytes of printable ASCII
+/// with no whitespace, and no `..`. Ids reach upstream URL paths (escaped)
+/// and harness commands, so anything stranger is dropped.
+pub fn discovered_model_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_DISCOVERED_MODEL_LEN
+        && !id.contains("..")
+        && id.bytes().all(|b| b.is_ascii_graphic())
+        && !id
+            .bytes()
+            .any(|b| matches!(b, b'?' | b'#' | b'%' | b'\\' | b'"'))
+}
+
+/// Canonical effort order, lowest first. Other names a provider advertises
+/// follow in ASCII order.
+pub const CANONICAL_EFFORTS: [&str; 9] = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+/// Longest effort name accepted.
+pub const MAX_EFFORT_LEN: usize = 32;
+
+/// An effort name: 1-32 bytes of `[a-z0-9_-]`.
+pub fn effort_token_ok(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= MAX_EFFORT_LEN
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn effort_rank(t: &str) -> (usize, &str) {
+    let rank = CANONICAL_EFFORTS
+        .iter()
+        .position(|c| *c == t)
+        .unwrap_or(CANONICAL_EFFORTS.len());
+    (rank, t)
+}
+
+/// Lowercase and trim each name, drop invalid ones (see
+/// [`effort_token_ok`]) and duplicates, and sort: canonical names low to
+/// high, then any others in ASCII order.
+pub fn normalize_efforts(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .into_iter()
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| effort_token_ok(e))
+        .collect();
+    out.sort_by(|a, b| effort_rank(a).cmp(&effort_rank(b)));
+    out.dedup();
+    out
+}
+
+/// Normalized `(efforts, default_effort)`: the default is lowercased and
+/// trimmed, and dropped when it is invalid or (with `efforts` non-empty) not
+/// one of them, so a present default always names a listed effort.
+pub fn normalize_effort_pair(
+    efforts: impl IntoIterator<Item = String>,
+    default_effort: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let efforts = normalize_efforts(efforts);
+    let default_effort = default_effort
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| effort_token_ok(d))
+        .filter(|d| efforts.is_empty() || efforts.contains(d));
+    (efforts, default_effort)
+}
+
+/// `text` (ASCII-lowercased) with every non-empty name in `ids` replaced,
+/// case-insensitively, by a neutral marker. Longer names go first, so a
+/// name holding a shorter one is masked whole.
+///
+/// Model names a client picks (a wildcard-routed `claude-quota`, the
+/// harness or upstream model derived from it) may contain limit phrases; an
+/// error that merely echoes such a name must not read as a limit.
+pub fn mask_model_ids(text: &str, ids: &[&str]) -> String {
+    let mut t = text.to_ascii_lowercase();
+    let mut ids: Vec<String> = ids
+        .iter()
+        .filter(|i| !i.is_empty())
+        .map(|i| i.to_ascii_lowercase())
+        .collect();
+    ids.sort_by_key(|i| std::cmp::Reverse(i.len()));
+    for id in ids {
+        t = t.replace(&id, "<model>");
+    }
+    t
 }
 
 /// Where a resolved route came from.
@@ -531,6 +681,8 @@ impl ModelCatalog {
                 model: model.to_string(),
                 aliases: Vec::new(),
                 image_generation: false,
+                efforts: Vec::new(),
+                default_effort: None,
                 tiers: vec![subscription_tier(b.provider, model)],
             },
             source: RouteSource::Wildcard {
@@ -589,14 +741,14 @@ impl ModelCatalog {
         let rows: Vec<DiscoveredModel> = models
             .iter()
             .filter(|(id, _, _)| !id.is_empty())
-            .map(|(id, name, image)| DiscoveredModel {
-                source_kind: kind,
-                source_id: source_id.to_string(),
-                model_id: id.clone(),
-                display_name: name.clone(),
-                image_generation: *image,
-                first_seen_at: now,
-                last_seen_at: now,
+            .map(|(id, name, image)| {
+                DiscoveredEntry {
+                    model_id: id.clone(),
+                    display_name: name.clone(),
+                    image_generation: *image,
+                    ..DiscoveredEntry::default()
+                }
+                .into_row(kind, source_id, now)
             })
             .collect();
         db.upsert_discovered_models(&rows)?;
@@ -604,6 +756,134 @@ impl ModelCatalog {
         self.upsert_models(rows);
         Ok(n)
     }
+
+    /// Replace everything `source_id` listed with `entries` (a full, fresh
+    /// listing from a poll): persisted first in one transaction (so a failed
+    /// write changes nothing), then served. Rows the source no longer lists
+    /// go at once; newly listed models leave the negative cache. Empty and
+    /// duplicate ids are dropped (the first entry of an id wins).
+    pub fn replace_discovery(
+        &self,
+        db: &Database,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+        entries: Vec<DiscoveredEntry>,
+        now: DateTime<Utc>,
+    ) -> CoreResult<usize> {
+        let rows = entry_rows(kind, source_id, entries, now);
+        db.replace_discovered_source(kind, source_id, &rows)?;
+        let n = rows.len();
+        self.replace_source(kind, source_id, rows);
+        Ok(n)
+    }
+
+    /// Add or refresh what `source_id` listed (a partial or passive listing,
+    /// such as the models a harness offered in `session/new`): persisted
+    /// first, then served. Rows it did not list keep routing until stale.
+    pub fn upsert_discovery(
+        &self,
+        db: &Database,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+        entries: Vec<DiscoveredEntry>,
+        now: DateTime<Utc>,
+    ) -> CoreResult<usize> {
+        let rows = entry_rows(kind, source_id, entries, now);
+        db.upsert_discovered_models(&rows)?;
+        let n = rows.len();
+        self.upsert_models(rows);
+        Ok(n)
+    }
+
+    /// Effort metadata for a model listed under any of `ids` (its own id,
+    /// plus the harness or upstream ids its route selects), from fresh rows
+    /// of enabled sources. Subscription rows win over API provider rows,
+    /// like routing does: API rows only count when no subscription row
+    /// advertises efforts. Returns the union of efforts (normalized) and the
+    /// first default (in `ids` order, then source order) that is in it.
+    pub fn discovered_efforts(
+        &self,
+        cfg: &RouterConfig,
+        ids: &[&str],
+        now: DateTime<Utc>,
+    ) -> (Vec<String>, Option<String>) {
+        if !cfg.catalog.enabled {
+            return (Vec::new(), None);
+        }
+        let cutoff = stale_cutoff(cfg, now);
+        let g = self.discovered.read();
+        let mut sub: Vec<&DiscoveredModel> = Vec::new();
+        let mut api: Vec<&DiscoveredModel> = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        for id in ids {
+            if id.is_empty() || !seen_ids.insert(*id) {
+                continue;
+            }
+            let Some(rows) = g.get(*id) else { continue };
+            for r in rows.values().filter(|r| r.last_seen_at >= cutoff) {
+                match r.source_kind {
+                    DiscoveredSourceKind::Subscription if subscription_row_serves(cfg, r) => {
+                        sub.push(r)
+                    }
+                    DiscoveredSourceKind::ApiProvider
+                        if cfg.api_provider(&r.source_id).is_some_and(|p| {
+                            p.enabled && p.discovery.enabled && p.discovery.accepts(&r.model_id)
+                        }) =>
+                    {
+                        api.push(r)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let pick = if sub.iter().any(|r| !r.efforts.is_empty()) {
+            sub
+        } else {
+            api
+        };
+        let efforts = normalize_efforts(pick.iter().flat_map(|r| r.efforts.iter().cloned()));
+        if efforts.is_empty() {
+            return (efforts, None);
+        }
+        let default_effort = pick
+            .iter()
+            .filter_map(|r| r.default_effort.as_ref())
+            .find(|d| efforts.contains(d))
+            .cloned();
+        (efforts, default_effort)
+    }
+
+    /// How many distinct models are discovered (any freshness).
+    pub fn discovered_model_count(&self) -> usize {
+        self.discovered.read().len()
+    }
+}
+
+/// Rows for a listing: ids failing [`discovered_model_id_ok`] and repeats
+/// (the first entry of an id wins) dropped, at most
+/// [`MAX_MODELS_PER_SOURCE`].
+fn entry_rows(
+    kind: DiscoveredSourceKind,
+    source_id: &str,
+    entries: Vec<DiscoveredEntry>,
+    now: DateTime<Utc>,
+) -> Vec<DiscoveredModel> {
+    let mut seen = BTreeSet::new();
+    entries
+        .into_iter()
+        .filter(|e| discovered_model_id_ok(&e.model_id) && seen.insert(e.model_id.clone()))
+        .take(MAX_MODELS_PER_SOURCE)
+        .map(|e| e.into_row(kind, source_id, now))
+        .collect()
+}
+
+/// Whether a subscription row may serve: its account is configured and its
+/// provider has at least one enabled account. The discovering account
+/// itself may since have been disabled: the model is still a subscription
+/// model, so subscription wins over a paid API (M6).
+fn subscription_row_serves(cfg: &RouterConfig, r: &DiscoveredModel) -> bool {
+    cfg.account(&r.source_id)
+        .is_some_and(|a| has_enabled_account(cfg, a.provider))
 }
 
 /// Prune stale rows from storage and load the rest into `catalog`. Returns
@@ -676,6 +956,8 @@ fn custom_wildcard_route(w: &WildcardRoute, model: &str) -> ResolvedRoute {
             model: model.to_string(),
             aliases: Vec::new(),
             image_generation: w.image_generation,
+            efforts: Vec::new(),
+            default_effort: None,
             tiers,
         },
         source: RouteSource::Wildcard {
@@ -703,7 +985,13 @@ fn discovered_route(
     let mut by_provider: BTreeMap<SubscriptionProvider, Vec<String>> = BTreeMap::new();
     let mut sub_image = false;
     for r in active().filter(|r| r.source_kind == DiscoveredSourceKind::Subscription) {
-        if let Some(a) = cfg.account(&r.source_id).filter(|a| a.enabled) {
+        // The discovering account may since have been disabled: the model
+        // still belongs to the provider, so while that provider has any
+        // enabled account, subscription wins over a paid API (M6).
+        if let Some(a) = cfg
+            .account(&r.source_id)
+            .filter(|a| has_enabled_account(cfg, a.provider))
+        {
             by_provider
                 .entry(a.provider)
                 .or_default()
@@ -725,6 +1013,8 @@ fn discovered_route(
                 model: model.to_string(),
                 aliases: Vec::new(),
                 image_generation: sub_image,
+                efforts: Vec::new(),
+                default_effort: None,
                 tiers,
             },
             source: RouteSource::Discovered {
@@ -757,6 +1047,8 @@ fn discovered_route(
             model: model.to_string(),
             aliases: Vec::new(),
             image_generation,
+            efforts: Vec::new(),
+            default_effort: None,
             tiers: vec![RouteTier {
                 name: None,
                 strategy: RoutingStrategy::OptimalDefault,
@@ -843,6 +1135,8 @@ mod tests {
             model_id: model.into(),
             display_name: None,
             image_generation: false,
+            efforts: Vec::new(),
+            default_effort: None,
             first_seen_at: at,
             last_seen_at: at,
         }
@@ -1339,5 +1633,262 @@ mod tests {
         assert!(fresh.resolve(&c, "llama-9", t0()).is_some());
         assert_eq!(db.list_discovered_models().unwrap().len(), 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn efforts_normalize_to_canonical_order_then_ascii() {
+        let raw = [
+            " High ",
+            "low",
+            "zeta",
+            "MAX",
+            "medium",
+            "low",
+            "alpha",
+            "",
+            "bad effort",
+            "x".repeat(33).as_str(),
+            "persistent",
+            "none",
+            "xhigh",
+            "minimal",
+            "ultra",
+        ]
+        .map(String::from);
+        assert_eq!(
+            normalize_efforts(raw),
+            vec![
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+                "alpha",
+                "zeta"
+            ]
+        );
+        assert_eq!(
+            normalize_effort_pair([String::from("low"), String::from("high")], Some(" HIGH ")),
+            (
+                vec!["low".to_string(), "high".to_string()],
+                Some("high".to_string())
+            )
+        );
+        assert_eq!(
+            normalize_effort_pair([String::from("low")], Some("max")).1,
+            None,
+            "a default outside the efforts is dropped"
+        );
+        assert_eq!(
+            normalize_effort_pair(Vec::<String>::new(), Some("max"))
+                .1
+                .as_deref(),
+            Some("max"),
+            "a lone default is kept"
+        );
+        assert!(effort_token_ok("x_1-y"));
+        assert!(!effort_token_ok("X"));
+        assert!(!effort_token_ok(""));
+    }
+
+    #[test]
+    fn disabled_discovering_account_still_wins_while_its_provider_has_another() {
+        // M6: the account that listed the model was disabled later, but its
+        // provider still has an enabled account: subscription wins over the
+        // paid API that lists the same model.
+        let c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "cx-off"
+            provider = "codex"
+            enabled = false
+            [[accounts]]
+            id = "cx-on"
+            provider = "codex"
+
+            [[api_providers]]
+            id = "paid"
+            dialect = "openai_chat"
+            base_url = "https://p.example.invalid/v1"
+            [api_providers.discovery]
+            enabled = true
+            "#,
+        )
+        .unwrap();
+        let cat = ModelCatalog::new();
+        cat.upsert_models([
+            row(Sub, "cx-off", "gpt-9", t0()),
+            row(Api, "paid", "gpt-9", t0()),
+        ]);
+        let r = cat.resolve(&c, "gpt-9", t0()).unwrap();
+        assert!(
+            matches!(
+                &r.source,
+                RouteSource::Discovered {
+                    source_kind: DiscoveredSourceKind::Subscription,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        assert!(r.route.tiers.iter().all(|t| matches!(
+            t.target,
+            TierTarget::SubscriptionPool {
+                provider: SubscriptionProvider::Codex,
+                ..
+            }
+        )));
+        // With no enabled Codex account left, the paid API serves it.
+        let mut off = c.clone();
+        off.accounts.iter_mut().for_each(|a| a.enabled = false);
+        let r = cat.resolve(&off, "gpt-9", t0()).unwrap();
+        assert!(matches!(
+            &r.source,
+            RouteSource::Discovered {
+                source_kind: DiscoveredSourceKind::ApiProvider,
+                ..
+            }
+        ));
+    }
+
+    fn effort_row(
+        kind: DiscoveredSourceKind,
+        src: &str,
+        model: &str,
+        efforts: &[&str],
+        def: Option<&str>,
+    ) -> DiscoveredModel {
+        DiscoveredModel {
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default_effort: def.map(str::to_string),
+            ..row(kind, src, model, t0())
+        }
+    }
+
+    #[test]
+    fn discovered_efforts_prefer_subscriptions_and_union_their_lists() {
+        let c = cfg();
+        let cat = ModelCatalog::new();
+        cat.upsert_models([
+            effort_row(Sub, "cx-1", "gpt-9", &["low", "high"], Some("high")),
+            effort_row(Sub, "cc-1", "gpt-9", &["medium", "xhigh"], Some("medium")),
+            effort_row(Api, "paid-a", "gpt-9", &["minimal", "max"], Some("max")),
+            effort_row(Api, "paid-a", "llama-9", &["low", "medium"], Some("medium")),
+            effort_row(Sub, "mu-off", "muse-9", &["high"], Some("high")),
+            effort_row(Api, "paid-off", "off-9", &["low"], None),
+        ]);
+        let (e, d) = cat.discovered_efforts(&c, &["gpt-9"], t0());
+        assert_eq!(e, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            d.as_deref(),
+            Some("medium"),
+            "first default by source order (cc-1)"
+        );
+        // API rows count when no subscription row advertises efforts.
+        let (e, d) = cat.discovered_efforts(&c, &["llama-9"], t0());
+        assert_eq!(e, vec!["low", "medium"]);
+        assert_eq!(d.as_deref(), Some("medium"));
+        // Alternate ids (harness / upstream) are searched too, once each.
+        let (e, _) = cat.discovered_efforts(&c, &["nope", "llama-9", "llama-9"], t0());
+        assert_eq!(e, vec!["low", "medium"]);
+        // Sources that may not serve (a Muse provider with no enabled account,
+        // a provider without discovery) and stale rows are ignored.
+        assert!(cat.discovered_efforts(&c, &["muse-9"], t0()).0.is_empty());
+        assert!(cat.discovered_efforts(&c, &["off-9"], t0()).0.is_empty());
+        let late = t0() + Duration::days(30);
+        assert!(cat.discovered_efforts(&c, &["gpt-9"], late).0.is_empty());
+        let mut off = c.clone();
+        off.catalog.enabled = false;
+        assert!(cat.discovered_efforts(&off, &["gpt-9"], t0()).0.is_empty());
+    }
+
+    #[test]
+    fn replace_discovery_persists_drops_unlisted_and_evicts_negatives() {
+        let c = cfg();
+        let db = Database::open_in_memory().unwrap();
+        let cat = ModelCatalog::new();
+        let entry = |id: &str| DiscoveredEntry::new(id);
+        cat.replace_discovery(&db, Sub, "cx-1", vec![entry("gpt-a"), entry("gpt-b")], t0())
+            .unwrap();
+        cat.record_negative("gpt-c", t0(), 300);
+        assert!(cat.is_negative("gpt-c", t0()));
+        let n = cat
+            .replace_discovery(
+                &db,
+                Sub,
+                "cx-1",
+                vec![
+                    DiscoveredEntry {
+                        efforts: vec!["HIGH".into(), "low".into()],
+                        default_effort: Some("Low".into()),
+                        ..entry("gpt-a")
+                    },
+                    entry("gpt-c"),
+                    entry("gpt-c"),
+                    entry(""),
+                    entry("bad id"),
+                    entry("../x"),
+                ],
+                t0(),
+            )
+            .unwrap();
+        assert_eq!(n, 2, "empty, repeated and disallowed ids are dropped");
+        assert!(
+            !cat.is_negative("gpt-c", t0()),
+            "a listed model leaves the negative cache"
+        );
+        let mem: Vec<_> = cat.discovered().into_iter().map(|r| r.model_id).collect();
+        assert_eq!(mem, vec!["gpt-a", "gpt-c"]);
+        let stored = db.list_discovered_models().unwrap();
+        assert_eq!(stored.len(), 2);
+        let a = stored.iter().find(|r| r.model_id == "gpt-a").unwrap();
+        assert_eq!(a.efforts, vec!["low", "high"]);
+        assert_eq!(a.default_effort.as_deref(), Some("low"));
+        assert!(cat.resolve(&c, "gpt-c", t0()).is_some());
+        assert!(cat.resolve_listed(&c, "gpt-b", t0()).is_none());
+        // Passive upserts add without removing.
+        cat.upsert_discovery(&db, Sub, "cx-1", vec![entry("gpt-d")], t0())
+            .unwrap();
+        assert_eq!(db.list_discovered_models().unwrap().len(), 3);
+        assert_eq!(cat.discovered_model_count(), 3);
+    }
+
+    #[test]
+    fn discovered_ids_are_bounded_to_a_safe_charset() {
+        for ok in ["gpt-9", "openai/gpt-9", "models/gemini-9:latest", "a@b+c"] {
+            assert!(discovered_model_id_ok(ok), "{ok}");
+        }
+        let long = "m".repeat(MAX_DISCOVERED_MODEL_LEN + 1);
+        for bad in [
+            "",
+            "a b",
+            "a\tb",
+            "a?b",
+            "a#b",
+            "a%2fb",
+            "../x",
+            "a\\b",
+            "\"q\"",
+            long.as_str(),
+            "modèle",
+        ] {
+            assert!(!discovered_model_id_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn shared_mask_hides_names_longest_first() {
+        assert_eq!(
+            mask_model_ids(
+                "Model GPT-Quota-Max not found; gpt-quota",
+                &["gpt-quota", "gpt-quota-max"]
+            ),
+            "model <model> not found; <model>"
+        );
+        assert_eq!(mask_model_ids("x", &[""]), "x");
     }
 }

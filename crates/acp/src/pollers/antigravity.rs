@@ -62,6 +62,7 @@
 //! (unknown for now), never healthy.
 
 use async_trait::async_trait;
+use pill_router_core::catalog::DiscoveredEntry;
 use pill_router_core::config::{AccountConfig, find_on_path};
 use pill_router_core::provider::antigravity_family;
 use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED};
@@ -495,9 +496,42 @@ struct Agg {
     resets: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// The agent models a `{"models": {"<model>": {...}}}` payload lists
+/// (`fetchAvailableModels`), for the model catalog: internal completion
+/// models (`tab_*`, unrecommended models of no known family) are skipped,
+/// `displayName` is kept, and Gemini image models (`imagen`, `banana`,
+/// `-image`) are marked as image generation. `None` without such a map.
+pub fn parse_antigravity_models(v: &Value) -> Option<Vec<DiscoveredEntry>> {
+    let Value::Object(models) = v.get("models")? else {
+        return None;
+    };
+    let mut out = Vec::new();
+    for (model, m) in models {
+        let explicit = first(m, &["family", "quota_family"]).and_then(Value::as_str);
+        if internal_model(model, m, explicit) {
+            continue;
+        }
+        let lower = model.to_ascii_lowercase();
+        out.push(DiscoveredEntry {
+            model_id: model.clone(),
+            display_name: first(m, &["displayName", "display_name"])
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            image_generation: ["imagen", "banana", "-image"]
+                .iter()
+                .any(|x| lower.contains(x)),
+            ..DiscoveredEntry::default()
+        });
+    }
+    Some(out)
+}
+
 /// Parse an Antigravity quota payload.
 pub fn parse_antigravity_quota(v: &Value) -> PollResult {
-    let mut r = PollResult::default();
+    let mut r = PollResult {
+        models: parse_antigravity_models(v),
+        ..PollResult::default()
+    };
     let mut blocked: BTreeMap<String, bool> = BTreeMap::new();
     let push = |r: &mut PollResult, kind: BucketKind, fam: &str, used: f64, resets| {
         let key = BucketKey::scoped(kind, fam);
@@ -2522,6 +2556,10 @@ impl AntigravityPoller {
                     p.buckets,
                     chrono::Utc::now(),
                 );
+                // The probe's model list feeds the catalog too.
+                if r.models.is_none() {
+                    r.models = p.models;
+                }
             }
             Ok(_) => {}
             Err(e) => {

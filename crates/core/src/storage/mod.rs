@@ -196,12 +196,47 @@ mod tests {
             assert_eq!(v, 3);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
         assert!(db.list_discovered_models().unwrap().is_empty());
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
             .unwrap();
         assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn v4_rows_survive_v5_and_read_without_efforts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrations::migrate_to(&conn, 4).unwrap();
+            conn.execute(
+                "INSERT INTO discovered_models(source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at)
+                 VALUES ('subscription','cx-1','gpt-9',NULL,0,'2026-12-01T00:00:00.000000Z','2026-12-01T00:00:00.000000Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 5);
+        let rows = db.list_discovered_models().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model_id, "gpt-9");
+        assert!(rows[0].efforts.is_empty());
+        assert_eq!(rows[0].default_effort, None);
+        // Malformed effort JSON degrades to none instead of hiding the row.
+        db.with(|c| {
+            c.execute(
+                "UPDATE discovered_models SET efforts_json='not json', default_effort='High'",
+                [],
+            )
+        })
+        .unwrap();
+        let rows = db.list_discovered_models().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].efforts.is_empty());
+        assert_eq!(rows[0].default_effort.as_deref(), Some("high"));
     }
 
     #[test]

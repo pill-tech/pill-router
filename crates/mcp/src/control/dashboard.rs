@@ -180,11 +180,12 @@ impl ControlPlane {
                 wanted.push(a.provider);
             }
         }
+        let effective = self.router.effective_models(cfg);
         let mut seen: HashSet<&str> = HashSet::new();
         let models = lead
             .iter()
             .map(String::as_str)
-            .chain(cfg.models.iter().map(|m| m.model.as_str()))
+            .chain(effective.iter().map(|r| r.route.model.as_str()))
             .filter(|m| seen.insert(*m));
         for model in models {
             if wanted.iter().all(|p| done.contains(p)) {
@@ -238,32 +239,48 @@ impl ControlPlane {
         Ok(snap)
     }
 
+    /// The canonical name `model` routes under now (explicit, discovered or
+    /// wildcard), if it routes at all.
+    fn canonical_model(&self, cfg: &RouterConfig, model: &str) -> Option<String> {
+        self.router.resolve_route(cfg, model).map(|r| r.route.model)
+    }
+
     /// Canonical models in dashboard order: most requested in the last 24h,
-    /// then config order.
+    /// then effective order (explicit in config order, then discovered).
+    /// Wildcard-routed models requested in the last 24h follow the listed
+    /// ones they tie with.
     pub(crate) fn lead_models(&self, usage_24h: &[UsageRollup]) -> Vec<String> {
         let cfg = self.config.current();
         let mut requests: HashMap<String, u64> = HashMap::new();
         for r in usage_24h {
-            let canonical = cfg
-                .route(&r.model)
-                .map(|m| m.model.clone())
+            let canonical = self
+                .canonical_model(&cfg, &r.model)
                 .unwrap_or_else(|| r.model.clone());
             *requests.entry(canonical).or_default() += r.requests;
         }
-        let mut models: Vec<(usize, &str, u64)> = cfg
-            .models
-            .iter()
+        let mut names: Vec<String> = self
+            .router
+            .effective_models(&cfg)
+            .into_iter()
+            .map(|r| r.route.model)
+            .collect();
+        // Wildcard (or since-dropped) names still routing, by name.
+        let mut extra: Vec<&String> = requests
+            .keys()
+            .filter(|m| !names.contains(m) && self.router.resolve_route(&cfg, m).is_some())
+            .collect();
+        extra.sort();
+        names.extend(extra.into_iter().cloned());
+        let mut models: Vec<(usize, String, u64)> = names
+            .into_iter()
             .enumerate()
             .map(|(i, m)| {
-                (
-                    i,
-                    m.model.as_str(),
-                    requests.get(&m.model).copied().unwrap_or(0),
-                )
+                let n = requests.get(&m).copied().unwrap_or(0);
+                (i, m, n)
             })
             .collect();
         models.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-        models.into_iter().map(|(_, m, _)| m.to_string()).collect()
+        models.into_iter().map(|(_, m, _)| m).collect()
     }
 
     /// One target of a route preview.
@@ -382,7 +399,7 @@ impl ControlPlane {
         let model: String = arg(&args, "model")?;
         let session: Option<String> = opt_arg(&args, "session")?;
         let cfg = self.config.current();
-        if cfg.route(&model).is_none() {
+        if self.router.resolve_route(&cfg, &model).is_none() {
             return Err(ControlError::NotFound(format!("model `{model}`")));
         }
         // Calibration only: the preview needs no runway, so no beam search.
@@ -406,10 +423,10 @@ impl ControlPlane {
         usage_24h: &[UsageRollup],
     ) -> Vec<Value> {
         let cfg = self.config.current();
-        let mut requests: HashMap<&str, u64> = HashMap::new();
+        let mut requests: HashMap<String, u64> = HashMap::new();
         for r in usage_24h {
-            if let Some(m) = cfg.route(&r.model) {
-                *requests.entry(m.model.as_str()).or_default() += r.requests;
+            if let Some(m) = self.canonical_model(&cfg, &r.model) {
+                *requests.entry(m).or_default() += r.requests;
             }
         }
         lead.iter()
@@ -417,7 +434,7 @@ impl ControlPlane {
             .map(|model| {
                 let report = pill_router_proxy::route_test_summary(&self.proxy, &cfg, model);
                 let mut v = self.preview_value(&cfg, model, None, capacity, report);
-                v["requests_24h"] = json!(requests.get(model.as_str()).copied().unwrap_or(0));
+                v["requests_24h"] = json!(requests.get(model).copied().unwrap_or(0));
                 v
             })
             .collect()
@@ -432,9 +449,9 @@ impl ControlPlane {
         model: &str,
         capacity: &PoolCapacitySnapshot,
     ) -> Value {
-        let route = cfg.route(model);
+        let route = self.router.resolve_route(cfg, model).map(|r| r.route);
         let mut members: Vec<&AccountCapacity> = Vec::new();
-        if let Some(r) = route {
+        if let Some(r) = &route {
             for t in &r.tiers {
                 if let TierTarget::SubscriptionPool {
                     provider, accounts, ..

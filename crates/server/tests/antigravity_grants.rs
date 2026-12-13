@@ -1030,6 +1030,8 @@ async fn image_only_keys_get_no_grant() {
                 model: IMAGE_MODEL.into(),
                 aliases: vec![],
                 image_generation: true,
+                efforts: Vec::new(),
+                default_effort: None,
                 tiers: vec![RouteTier {
                     name: None,
                     strategy: RoutingStrategy::default(),
@@ -2397,6 +2399,8 @@ fn discovered_on(account: &str, model: &str) -> pill_router_core::catalog::Disco
         model_id: model.into(),
         display_name: None,
         image_generation: false,
+        efforts: Vec::new(),
+        default_effort: None,
         first_seen_at: Utc::now(),
         last_seen_at: Utc::now(),
     }

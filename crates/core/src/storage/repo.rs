@@ -10,6 +10,7 @@ use rand::RngCore;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 use super::Database;
 use crate::catalog::{DiscoveredModel, DiscoveredSourceKind};
@@ -42,6 +43,43 @@ fn parse_opt(s: Option<String>) -> Option<DateTime<Utc>> {
 }
 
 /// SHA-256 hex of a high-entropy token.
+/// Upsert discovered rows inside `tx` (an existing row keeps its
+/// `first_seen_at`).
+fn upsert_discovered_rows(
+    tx: &rusqlite::Transaction<'_>,
+    rows: &[DiscoveredModel],
+) -> rusqlite::Result<()> {
+    for m in rows {
+        let efforts_json = if m.efforts.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&m.efforts).ok()
+        };
+        tx.execute(
+            "INSERT INTO discovered_models(source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(source_kind, source_id, model_id) DO UPDATE SET
+                display_name=excluded.display_name,
+                image_generation=excluded.image_generation,
+                last_seen_at=excluded.last_seen_at,
+                efforts_json=excluded.efforts_json,
+                default_effort=excluded.default_effort",
+            params![
+                m.source_kind.as_str(),
+                m.source_id,
+                m.model_id,
+                m.display_name,
+                m.image_generation,
+                ts_sortable(m.first_seen_at),
+                ts_sortable(m.last_seen_at),
+                efforts_json,
+                m.default_effort,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn hash_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
@@ -1005,73 +1043,108 @@ impl Database {
     // ------------------------------------------------------------ discovered models
 
     /// Insert or refresh discovered rows in one transaction. An existing row
-    /// keeps its `first_seen_at`; `display_name`, `image_generation` and
-    /// `last_seen_at` take the new values.
+    /// keeps its `first_seen_at`; every other column takes the new values.
     pub fn upsert_discovered_models(&self, rows: &[DiscoveredModel]) -> CoreResult<()> {
         if rows.is_empty() {
             return Ok(());
         }
+        self.tx(|tx| upsert_discovered_rows(tx, rows))
+    }
+
+    /// Replace everything one source listed with `rows`, in one transaction:
+    /// `rows` are upserted (keeping `first_seen_at`) and the source's other
+    /// rows deleted. Rows of other sources are untouched.
+    pub fn replace_discovered_source(
+        &self,
+        kind: DiscoveredSourceKind,
+        source_id: &str,
+        rows: &[DiscoveredModel],
+    ) -> CoreResult<()> {
         self.tx(|tx| {
-            for m in rows {
+            let keep: BTreeSet<&str> = rows
+                .iter()
+                .filter(|m| m.source_kind == kind && m.source_id == source_id)
+                .map(|m| m.model_id.as_str())
+                .collect();
+            let existing: Vec<String> = {
+                let mut st = tx.prepare(
+                    "SELECT model_id FROM discovered_models WHERE source_kind=?1 AND source_id=?2",
+                )?;
+                let ids = st.query_map(params![kind.as_str(), source_id], |r| r.get(0))?;
+                ids.collect::<rusqlite::Result<_>>()?
+            };
+            for id in existing.iter().filter(|id| !keep.contains(id.as_str())) {
                 tx.execute(
-                    "INSERT INTO discovered_models(source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)
-                     ON CONFLICT(source_kind, source_id, model_id) DO UPDATE SET
-                        display_name=excluded.display_name,
-                        image_generation=excluded.image_generation,
-                        last_seen_at=excluded.last_seen_at",
-                    params![
-                        m.source_kind.as_str(),
-                        m.source_id,
-                        m.model_id,
-                        m.display_name,
-                        m.image_generation,
-                        ts_sortable(m.first_seen_at),
-                        ts_sortable(m.last_seen_at),
-                    ],
+                    "DELETE FROM discovered_models WHERE source_kind=?1 AND source_id=?2 AND model_id=?3",
+                    params![kind.as_str(), source_id, id],
                 )?;
             }
-            Ok(())
+            let own: Vec<DiscoveredModel> = rows
+                .iter()
+                .filter(|m| m.source_kind == kind && m.source_id == source_id)
+                .cloned()
+                .collect();
+            upsert_discovered_rows(tx, &own)
         })
     }
 
     /// Every discovered row, by model then source. Rows with an unknown
-    /// source kind or an unreadable timestamp are skipped.
+    /// source kind or an unreadable timestamp are skipped; missing or
+    /// unreadable effort data reads as none.
     pub fn list_discovered_models(&self) -> CoreResult<Vec<DiscoveredModel>> {
-        type Row = (String, String, String, Option<String>, bool, String, String);
+        struct Row {
+            kind: String,
+            source_id: String,
+            model_id: String,
+            display_name: Option<String>,
+            image: bool,
+            first: String,
+            last: String,
+            efforts_json: Option<String>,
+            default_effort: Option<String>,
+        }
         let rows: Vec<Row> = self.with(|c| {
             let mut st = c.prepare(
-                "SELECT source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at
+                "SELECT source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort
                  FROM discovered_models ORDER BY model_id, source_kind, source_id",
             )?;
             let rows = st.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
+                Ok(Row {
+                    kind: r.get(0)?,
+                    source_id: r.get(1)?,
+                    model_id: r.get(2)?,
+                    display_name: r.get(3)?,
+                    image: r.get(4)?,
+                    first: r.get(5)?,
+                    last: r.get(6)?,
+                    efforts_json: r.get(7)?,
+                    default_effort: r.get(8)?,
+                })
             })?;
             rows.collect()
         })?;
         Ok(rows
             .into_iter()
-            .filter_map(
-                |(kind, source_id, model_id, display_name, image, first, last)| {
-                    Some(DiscoveredModel {
-                        source_kind: DiscoveredSourceKind::parse(&kind)?,
-                        source_id,
-                        model_id,
-                        display_name,
-                        image_generation: image,
-                        first_seen_at: parse_ts(&first)?,
-                        last_seen_at: parse_ts(&last)?,
-                    })
-                },
-            )
+            .filter_map(|r| {
+                let raw: Vec<String> = r
+                    .efforts_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str(j).ok())
+                    .unwrap_or_default();
+                let (efforts, default_effort) =
+                    crate::catalog::normalize_effort_pair(raw, r.default_effort.as_deref());
+                Some(DiscoveredModel {
+                    source_kind: DiscoveredSourceKind::parse(&r.kind)?,
+                    source_id: r.source_id,
+                    model_id: r.model_id,
+                    display_name: r.display_name,
+                    image_generation: r.image,
+                    efforts,
+                    default_effort,
+                    first_seen_at: parse_ts(&r.first)?,
+                    last_seen_at: parse_ts(&r.last)?,
+                })
+            })
             .collect())
     }
 
@@ -2018,6 +2091,79 @@ mod tests {
     }
 
     #[test]
+    fn discovered_replace_keeps_first_seen_drops_unlisted_and_round_trips_efforts() {
+        use DiscoveredSourceKind::{ApiProvider, Subscription};
+        let db = Database::open_in_memory().unwrap();
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+        let t1 = Utc::now();
+        let row = |kind, src: &str, model: &str, at, efforts: &[&str], def: Option<&str>| {
+            DiscoveredModel {
+                source_kind: kind,
+                source_id: src.into(),
+                model_id: model.into(),
+                display_name: None,
+                image_generation: false,
+                efforts: efforts.iter().map(|e| e.to_string()).collect(),
+                default_effort: def.map(str::to_string),
+                first_seen_at: at,
+                last_seen_at: at,
+            }
+        };
+        db.upsert_discovered_models(&[
+            row(Subscription, "cx", "keep", t0, &[], None),
+            row(Subscription, "cx", "gone", t0, &[], None),
+            row(ApiProvider, "cx", "other-kind", t0, &[], None),
+            row(Subscription, "cc", "other-source", t0, &[], None),
+        ])
+        .unwrap();
+        db.replace_discovered_source(
+            Subscription,
+            "cx",
+            &[
+                row(
+                    Subscription,
+                    "cx",
+                    "keep",
+                    t1,
+                    &["low", "high"],
+                    Some("high"),
+                ),
+                row(Subscription, "cx", "new", t1, &[], None),
+                // Another source's row in the batch is ignored.
+                row(Subscription, "zz", "stray", t1, &[], None),
+            ],
+        )
+        .unwrap();
+        let rows = db.list_discovered_models().unwrap();
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|r| format!("{}:{}:{}", r.source_kind.as_str(), r.source_id, r.model_id))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "subscription:cx:keep",
+                "subscription:cx:new",
+                "api_provider:cx:other-kind",
+                "subscription:cc:other-source",
+            ]
+        );
+        let keep = rows.iter().find(|r| r.model_id == "keep").unwrap();
+        assert_eq!(keep.efforts, vec!["low", "high"]);
+        assert_eq!(keep.default_effort.as_deref(), Some("high"));
+        assert_eq!(
+            keep.first_seen_at.timestamp(),
+            t0.timestamp(),
+            "first_seen kept"
+        );
+        assert_eq!(keep.last_seen_at.timestamp(), t1.timestamp());
+        // An empty listing empties the source.
+        db.replace_discovered_source(Subscription, "cx", &[])
+            .unwrap();
+        assert_eq!(db.list_discovered_models().unwrap().len(), 2);
+    }
+
+    #[test]
     fn discovered_models_upsert_keeps_first_seen_prunes_and_deletes_by_source() {
         let db = Database::open_in_memory().unwrap();
         let t0 = Utc::now();
@@ -2027,6 +2173,8 @@ mod tests {
             model_id: model.into(),
             display_name: Some(format!("{model} name")),
             image_generation: false,
+            efforts: Vec::new(),
+            default_effort: None,
             first_seen_at: at,
             last_seen_at: at,
         };

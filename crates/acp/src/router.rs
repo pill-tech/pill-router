@@ -73,6 +73,9 @@ const FULL_POLL: Duration = Duration::from_millis(250);
 const TAIL_SEND_GRACE: Duration = Duration::from_secs(5);
 /// Events of a one-shot prompt buffered for a caller that reads slowly.
 const STREAM_CAPACITY: usize = 256;
+/// Least time between two passive model captures of one account that list
+/// the same models (a changed list is recorded at once).
+const MODEL_CAPTURE_EVERY: Duration = Duration::from_secs(600);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// ACP session modes preferred for headless (HTTP bridge) sessions, in order:
 /// the read-only planning mode where advertised, else a read-only mode
@@ -747,6 +750,9 @@ pub struct AcpRouter {
     /// How long a harness may take to select a model
     /// ([`SESSION_NEW_TIMEOUT`]).
     model_select_timeout: Mutex<Duration>,
+    /// Last passive model capture per account: when, and a digest of the
+    /// list (see [`MODEL_CAPTURE_EVERY`]).
+    model_captures: Mutex<HashMap<String, (Instant, u64)>>,
 }
 
 impl AcpRouter {
@@ -769,7 +775,49 @@ impl AcpRouter {
             tail_grace: Mutex::new(TAIL_SEND_GRACE),
             stream_capacity: AtomicUsize::new(STREAM_CAPACITY),
             model_select_timeout: Mutex::new(SESSION_NEW_TIMEOUT),
+            model_captures: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Record the models a harness offered in `session/new` for `account`
+    /// (passive discovery: no extra RPC). Skipped while the catalog is off,
+    /// and when the same list was recorded for the account within
+    /// [`MODEL_CAPTURE_EVERY`]. Rows are added or refreshed, never removed
+    /// (a session may offer only part of what the account can use).
+    pub fn capture_session_models(&self, account: &AccountConfig, created: &Value) {
+        use std::hash::{Hash, Hasher};
+        if !self.config.current().catalog.enabled {
+            return;
+        }
+        let models = crate::catalog_sync::parse_session_models(created);
+        if models.is_empty() {
+            return;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for m in &models {
+            m.model_id.hash(&mut h);
+            m.efforts.hash(&mut h);
+        }
+        let digest = h.finish();
+        let now = Instant::now();
+        {
+            let mut seen = self.model_captures.lock();
+            if seen.get(&account.id).is_some_and(|(at, d)| {
+                *d == digest && now.duration_since(*at) < MODEL_CAPTURE_EVERY
+            }) {
+                return;
+            }
+            seen.insert(account.id.clone(), (now, digest));
+        }
+        if let Err(e) = self.pool.catalog().upsert_discovery(
+            &self.db,
+            pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+            &account.id,
+            models,
+            self.pool.now(),
+        ) {
+            tracing::warn!(account = %account.id, error = %e, "could not record the models a harness offered");
+        }
     }
 
     /// Test hook: how long each event left after a one-shot prompt ends may
@@ -1856,6 +1904,7 @@ impl AcpRouter {
                 Ok(v) => match v.get("sessionId").and_then(Value::as_str) {
                     Some(s) => {
                         lease.child_sid = Some(s.to_string());
+                        self.capture_session_models(&account, &v);
                         (s.to_string(), v.clone())
                     }
                     None => {
