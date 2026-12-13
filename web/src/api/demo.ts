@@ -246,7 +246,7 @@ interface DiscoveredSeed {
 
 const DISCOVERED: DiscoveredSeed[] = [
   {
-    route: { model: "gpt-6.3-astra", aliases: [], image_generation: false, efforts: ["low", "medium", "high", "xhigh"], default_effort: "medium", tiers: [
+    route: { model: "gpt-6.3-astra", aliases: [], image_generation: false, efforts: [], default_effort: null, tiers: [
       { name: null, strategy: "optimal_default", target: sub("codex") },
     ] },
     source_kind: "subscription",

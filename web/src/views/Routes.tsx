@@ -328,6 +328,20 @@ export function sourceText(source: RouteSource, accounts: Account[], providers: 
   return `Wildcard · ${source.pattern} · ${source.builtin ? "built-in" : "custom"}`
 }
 
+/** The Source row: the wildcard pattern is config, so it reads in mono. */
+function SourceValue({ source, accounts, providers }: { source: RouteSource; accounts: Account[]; providers: ApiProvider[] }) {
+  if (source.kind !== "wildcard") return <>{sourceText(source, accounts, providers)}</>
+  return (
+    <>
+      Wildcard ·{" "}
+      <span className="mono" translate="no">
+        {source.pattern}
+      </span>{" "}
+      · {source.builtin ? "built-in" : "custom"}
+    </>
+  )
+}
+
 function TestRoute({ model, accounts, providers }: { model: string | null; accounts: Account[]; providers: ApiProvider[] }) {
   const [target, setTarget] = useState(model ?? "")
   const [session, setSession] = useState("")
@@ -410,7 +424,9 @@ function TestRoute({ model, accounts, providers }: { model: string | null; accou
             {report.source ? (
               <>
                 <dt>Source</dt>
-                <dd>{sourceText(report.source, accounts, providers)}</dd>
+                <dd>
+                  <SourceValue source={report.source} accounts={accounts} providers={providers} />
+                </dd>
               </>
             ) : null}
             <dt>Fallback</dt>
@@ -462,16 +478,26 @@ type SourceFilter = "all" | "explicit" | "discovered"
 
 const SOURCE_FILTERS: Array<{ value: SourceFilter; label: string }> = [
   { value: "all", label: "All" },
-  { value: "explicit", label: "Explicit" },
+  { value: "explicit", label: "Custom" },
   { value: "discovered", label: "Discovered" },
 ]
 
 /** Older routers send no `source`: every route they list is explicit. */
 const entrySource = (m: ModelListEntry): "explicit" | "discovered" => (m.source === "discovered" ? "discovered" : "explicit")
 
-/** Quiet facts under the picker: where a discovered route came from, or a custom route's aliases and efforts. */
+/** Quiet facts under the picker: where a discovered or wildcard route came from, or a custom route's aliases and efforts. */
 function RouteMeta({ route, accounts, providers }: { route: ModelRoute; accounts: Account[]; providers: ApiProvider[] }) {
   const src = route.source
+  if (src?.kind === "wildcard") {
+    return (
+      <div className="route-meta">
+        <span className="tag tag-mu">Wildcard</span>
+        <span className="mono" translate="no">
+          {src.pattern}
+        </span>
+      </div>
+    )
+  }
   if (src?.kind === "discovered") {
     const from = sourceLabels(src.source_kind, src.sources, accounts, providers)
     return (
@@ -577,8 +603,8 @@ function Wildcards({ wildcards, catalog }: { wildcards: ActiveWildcard[]; catalo
         <Empty>{off ? "Wildcard fallbacks are off" : "No wildcard fallbacks in force"}</Empty>
       ) : (
         <div className="rows" role="list" aria-label="Wildcard fallbacks">
-          {wildcards.map((w) => (
-            <div className="row wild" role="listitem" key={`${w.builtin ? "b" : "c"}:${w.pattern}`}>
+          {wildcards.map((w, i) => (
+            <div className="row wild" role="listitem" key={`${w.builtin ? "b" : "c"}:${w.pattern}:${i}`}>
               <span className="mono" translate="no">
                 {w.pattern}
               </span>
@@ -621,7 +647,8 @@ export function Routes() {
   const provs = providers.data?.providers ?? []
   const tiers = draft ?? route?.tiers ?? []
   const editing = draft !== null
-  const discovered = route?.source?.kind === "discovered"
+  // Discovered and wildcard routes are not in the config yet: they can be pinned, not deleted.
+  const unpinned = route?.source?.kind === "discovered" || route?.source?.kind === "wildcard"
   const options = useMemo(() => visible.map((m) => ({ value: m.model, label: m.model })), [visible])
 
   const stopEditing = () => {
@@ -640,6 +667,11 @@ export function Routes() {
   const pick = (v: string) => {
     setSelected(v)
     navigate(`/routes?model=${encodeURIComponent(v)}`, { replace: true })
+  }
+  // A pinned or new route is custom: show every source so a Discovered filter can't hide it.
+  const keepInView = (v: string) => {
+    setFilter("all")
+    pick(v)
   }
 
   return (
@@ -678,10 +710,10 @@ export function Routes() {
             {visible.length > 0 ? <Pick label="Model" mono value={model} items={options} onChange={pick} /> : null}
             {route && !editing ? (
               <Button className="btn" onClick={() => setDraft(structuredClone(route.tiers))}>
-                {discovered ? "Pin route" : "Edit"}
+                {unpinned ? "Pin route" : "Edit"}
               </Button>
             ) : null}
-            <NewRoute existing={models.filter((m) => entrySource(m) === "explicit").map((m) => m.model)} onCreated={pick} />
+            <NewRoute existing={models.filter((m) => entrySource(m) === "explicit").map((m) => m.model)} onCreated={keepInView} />
           </div>
 
           {route ? <RouteMeta route={route} accounts={accts} providers={provs} /> : null}
@@ -689,7 +721,7 @@ export function Routes() {
           {models.length === 0 ? (
             <Empty>No routes yet. Create one to give clients a model name.</Empty>
           ) : picked.error && !route ? (
-            <BlockError error={picked.error} what="this route" onRetry={picked.reload} />
+            <BlockError error={picked.error} what="this route" onRetry={invalidate} />
           ) : !route ? (
             <Loading label="Loading route" />
           ) : (
@@ -756,11 +788,10 @@ export function Routes() {
                               ...(defaultText !== null ? { default_effort: defaultText.trim() || null } : {}),
                             })
                             stopEditing()
-                            // A pinned route is explicit now: keep it in view under any filter.
-                            if (discovered) setFilter("all")
+                            if (unpinned) keepInView(route.model)
                             invalidate()
                           },
-                          discovered ? "Route pinned" : "Route saved"
+                          unpinned ? "Route pinned" : "Route saved"
                         )
                       }
                     >
@@ -769,7 +800,7 @@ export function Routes() {
                     <Button className="btn btn-ghost" onClick={stopEditing}>
                       Cancel
                     </Button>
-                    {discovered ? null : (
+                    {unpinned ? null : (
                       <Confirm
                         trigger="Delete route"
                         triggerClass="btn btn-danger"

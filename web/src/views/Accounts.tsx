@@ -537,7 +537,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
               </div>
               <Field>
                 <FieldLabel>Models path</FieldLabel>
-                <Input className="mono" value={modelsPath} onValueChange={(v) => setModelsPath(v)} placeholder="/v1/models" autoComplete="off" spellCheck={false} />
+                <Input className="mono" value={modelsPath} onValueChange={(v) => setModelsPath(v)} placeholder="Default" autoComplete="off" spellCheck={false} />
               </Field>
             </>
           ) : null}

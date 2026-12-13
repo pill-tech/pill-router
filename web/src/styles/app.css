@@ -1658,7 +1658,8 @@ textarea.input {
   grid-template-columns: minmax(0, 1fr) 128px 132px auto;
 }
 .prov {
-  grid-template-columns: minmax(0, 1fr) 150px minmax(120px, 200px) 132px;
+  /* Wide enough for Edit, Delete and Refresh on one line; at 900px and under the actions take the full row. */
+  grid-template-columns: minmax(0, 1fr) 150px minmax(120px, 200px) 200px;
 }
 /* Breaker tag with the degraded model names under it. */
 .prov .c3 {
