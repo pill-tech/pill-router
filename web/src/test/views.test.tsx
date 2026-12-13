@@ -137,6 +137,27 @@ describe("Resets", () => {
     expect(screen.queryByText("Week restart · OpenAI Pro #1")).toBeNull()
   })
 
+  test("a scoped reset that refunds the weekly limit says so", async () => {
+    const user = userEvent.setup()
+    const list = structuredClone((await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")).accounts)
+    const owner = list.find((a) => a.grants.some((g) => g.id === "g-cc5-fable"))!
+    const fable = owner.grants.find((g) => g.id === "g-cc5-fable")!
+    fable.effective_mode = "auto"
+    const kept = { ...fable, id: "g-cc5-fable-kept", label: "Fable-only reset", gives_back_weekly: false }
+    owner.grants.push(kept)
+    calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: list } })
+    render(<Resets />)
+    await user.click(await screen.findByRole("button", { name: /^Claude Code/ }))
+    expect(await screen.findByText("Fable + weekly refund")).toBeInTheDocument()
+    expect(screen.getByText("Fable only")).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: "Spend now: Fable reset on Claude Max #5" }))
+    const dlg = await screen.findByRole("alertdialog")
+    expect(dlg).toHaveTextContent(
+      "Clears Fable usage and restores its share of your 5-hour and weekly limits. The account keeps its reset date."
+    )
+    expect(calls.some((c) => c.url.includes("/spend"))).toBe(false)
+  })
+
   test("banked resets of a provider the portal does not know yet come after the known ones", async () => {
     const user = userEvent.setup()
     const list = structuredClone((await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")).accounts)

@@ -838,3 +838,34 @@ fn same_hour_refill_pairs_never_top_the_whole_account() {
         assert!(sum <= 100.0, "{id} at {at}: {sum}");
     }
 }
+
+#[test]
+fn fable_give_back_redemption_adds_its_weekly_share_once() {
+    // Claude Max at `seven_day = 100%` with its Fable lane (half the weekly
+    // allowance) at 98%: the Fable reset restores 49% of the weekly limit,
+    // not 98%, and busy demand uses all of it before the natural reset.
+    let mut q = quota("a", CC, (0.0, 3), (100.0, 120));
+    let mut fable = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+        98.0,
+        Some(now() + Duration::hours(120)),
+    );
+    fable.allowance_of_weekly = Some(0.5);
+    q.upsert_bucket(fable);
+    let mut g = grant("g", "a");
+    g.scope = GrantScope::Scoped("fable".into());
+    g.clears = vec![GrantClears::FiveHour, GrantClears::ScopedWeekly];
+    g.gives_back_weekly = true;
+    let mut usage = flat_usage("acct:a", "claude-opus-5-5", 10.0);
+    usage.extend(flat_usage("acct:a", "claude-fable-5-2", 5.0));
+    let i = input(vec![account("a", CC, "max_20x")], vec![q], vec![g], usage);
+    let f = detailed(&i);
+    let redeem = f.swimlanes[0]
+        .events
+        .iter()
+        .find(|e| e.kind == ForecastEventKind::GrantRedeem)
+        .expect("grant redemption event");
+    assert_eq!(redeem.at, now());
+    assert!((redeem.adds_pct - 49.0).abs() < 0.11, "{redeem:?}");
+    assert!(redeem.wasted_pct < 0.11, "{redeem:?}");
+}

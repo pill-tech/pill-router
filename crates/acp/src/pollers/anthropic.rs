@@ -265,7 +265,18 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
             if grant.cooldown_until.is_none() {
                 grant.cooldown_until = cooldown;
             }
+            let was_all_models = grant.scope == GrantScope::AllModels;
             infer_grant_scope(account_id, &mut grant, &scopes);
+            // A grant read as one model's only now gets that model's default:
+            // a scoped reset that keeps the week's clock hands its use back to
+            // the weekly limit. An explicit flag always wins.
+            let explicit = g
+                .get("gives_back_weekly")
+                .and_then(Value::as_bool)
+                .is_some();
+            if was_all_models && grant.scope != GrantScope::AllModels && !explicit {
+                grant.gives_back_weekly = !grant.restarts_week;
+            }
             r.grants.push(grant);
         }
     }
@@ -707,6 +718,35 @@ mod tests {
         assert!(g.starts_at.is_some());
         assert_eq!(g.unavailable_reason, None);
         assert_eq!(g.resets_left, 1);
+    }
+
+    #[test]
+    fn inferred_scope_gives_back_weekly_unless_the_payload_says_otherwise() {
+        let parse = |flag: Option<bool>| {
+            let mut v = live_payload();
+            let g = &mut v["cedar_ember"]["grants"][0];
+            let obj = g.as_object_mut().unwrap();
+            match flag {
+                Some(b) => {
+                    obj.insert("gives_back_weekly".into(), json!(b));
+                }
+                None => {
+                    obj.remove("gives_back_weekly");
+                }
+            }
+            parse_anthropic_usage("cc-1", &v).grants.remove(0)
+        };
+        // Omitted: the grant names no scope, but it is inferred as Fable's,
+        // and a Fable reset that keeps the week's clock gives its share back.
+        let g = parse(None);
+        assert_eq!(g.scope, GrantScope::Scoped("fable".into()));
+        assert!(!g.restarts_week);
+        assert!(g.gives_back_weekly);
+        // An explicit `false` is kept.
+        let g = parse(Some(false));
+        assert_eq!(g.scope, GrantScope::Scoped("fable".into()));
+        assert!(!g.gives_back_weekly);
+        assert!(parse(Some(true)).gives_back_weekly);
     }
 
     #[test]

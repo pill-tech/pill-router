@@ -310,28 +310,22 @@ fn window(acct: &SimAccount, lane: usize, sel: WindowSel) -> Option<&Window> {
 
 /// USD a redemption would clear right now, and whether `requires_limit` is met.
 pub fn recoverable(acct: &SimAccount, grant: &BankedGrant) -> (f64, bool) {
-    recoverable_for_targets(acct, grant, &clear_targets(acct, grant))
+    recoverable_for_targets(acct, &clear_targets(acct, grant))
 }
 
 /// `recoverable` for the windows `targets` (`clear_targets(acct, grant)`,
 /// which only depends on the account's lane names and shapes, so a caller
 /// can work it out once and reuse it across hours).
 ///
-/// Counts exactly what `apply_redemption` would recover: each window's used
-/// capacity, plus, for a `gives_back_weekly` grant, each cleared scoped week
-/// that draws on the base week handed back to it, never more in total than
-/// the base week still has used (nothing once the grant clears the base week
-/// itself, and a give-back shared across two lanes covering one model is
-/// counted once).
+/// Counts exactly what `apply_redemption` recovers: each cleared window's
+/// used capacity. A `gives_back_weekly` grant also hands its cleared scoped
+/// use back to the base week (and 5h) window, but that is the same capacity
+/// seen from the other lane (one scoped request draws on both), so it is
+/// never counted a second time: see [`giveback_weekly_usd`].
 pub(crate) fn recoverable_for_targets(
     acct: &SimAccount,
-    grant: &BankedGrant,
     targets: &[(usize, WindowSel)],
 ) -> (f64, bool) {
-    let base = acct.base_lane();
-    let mut base_used = base
-        .and_then(|b| acct.lanes[b].week.as_ref())
-        .map_or(0.0, |w| w.used_usd);
     let mut usd = 0.0;
     let mut at_limit = false;
     for &(lane, sel) in targets {
@@ -339,21 +333,63 @@ pub(crate) fn recoverable_for_targets(
             continue;
         };
         at_limit |= w.used_frac() >= LIMIT_FRAC;
-        if sel == WindowSel::Week && Some(lane) == base {
-            usd += base_used.min(w.cap_usd);
-            base_used = 0.0;
-            continue;
-        }
-        let cleared = w.used_usd.min(w.cap_usd);
-        usd += cleared;
-        if sel == WindowSel::Week && grant.gives_back_weekly && acct.lanes[lane].draws_base {
-            // scoped consumption handed back to the base weekly window
-            let back = cleared.min(base_used);
-            base_used -= back;
-            usd += back;
-        }
+        usd += w.used_usd.min(w.cap_usd).max(0.0);
     }
     (usd, at_limit)
+}
+
+/// Scoped weekly use a `gives_back_weekly` grant clears from lanes that draw
+/// on the base lane: what it hands back to the base lane's windows.
+fn giveback_scoped_week_usd(
+    acct: &SimAccount,
+    grant: &BankedGrant,
+    targets: &[(usize, WindowSel)],
+    base_sel: WindowSel,
+) -> f64 {
+    if !grant.gives_back_weekly {
+        return 0.0;
+    }
+    let Some(base) = acct.base_lane() else {
+        return 0.0;
+    };
+    // A grant that clears the base week (or the base window itself) hands
+    // nothing back to it.
+    if targets.contains(&(base, WindowSel::Week)) || targets.contains(&(base, base_sel)) {
+        return 0.0;
+    }
+    let Some(base_used) = window(acct, base, base_sel).map(|w| w.used_usd.max(0.0)) else {
+        return 0.0;
+    };
+    let cleared: f64 = targets
+        .iter()
+        .filter(|(l, s)| *s == WindowSel::Week && *l != base && acct.lanes[*l].draws_base)
+        .filter_map(|(l, _)| acct.lanes[*l].week.as_ref())
+        .map(|w| w.used_usd.min(w.cap_usd).max(0.0))
+        .sum();
+    cleared.min(base_used)
+}
+
+/// Base weekly capacity a `gives_back_weekly` grant hands back by clearing
+/// scoped weeks that draw on it (capped at the base week's use). Zero when
+/// the grant clears the base week itself.
+pub fn giveback_weekly_usd(
+    acct: &SimAccount,
+    grant: &BankedGrant,
+    targets: &[(usize, WindowSel)],
+) -> f64 {
+    giveback_scoped_week_usd(acct, grant, targets, WindowSel::Week)
+}
+
+/// Shared 5h capacity a `gives_back_weekly` grant claws back from the base
+/// lane's 5h window by clearing scoped weeks that draw on it (capped at the
+/// 5h window's use). Zero when the grant clears that 5h window or the base
+/// week itself.
+pub fn giveback_five_usd(
+    acct: &SimAccount,
+    grant: &BankedGrant,
+    targets: &[(usize, WindowSel)],
+) -> f64 {
+    giveback_scoped_week_usd(acct, grant, targets, WindowSel::Five)
 }
 
 /// Outcome of applying one redemption.
@@ -370,9 +406,34 @@ pub struct RedemptionEvent {
     /// free at the natural reset is not counted.
     #[serde(default)]
     pub usable_usd: f64,
+    /// Base weekly capacity handed back by a `gives_back_weekly` grant (the
+    /// cleared scoped use, seen from the base week). Already part of
+    /// `recovered_usd`, never on top of it.
+    #[serde(default)]
+    pub weekly_giveback_usd: f64,
     /// OpenAI semantics: share of the upcoming natural weekly refill pushed out.
     pub forfeited_usd: f64,
     pub note: String,
+}
+
+/// What applying one redemption did to an account.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RedemptionOutcome {
+    pub applied: bool,
+    pub recovered_usd: f64,
+    pub forfeited_usd: f64,
+    /// See [`RedemptionEvent::weekly_giveback_usd`].
+    pub weekly_giveback_usd: f64,
+    pub note: String,
+}
+
+impl RedemptionOutcome {
+    fn refused(note: &str) -> Self {
+        Self {
+            note: note.into(),
+            ..Self::default()
+        }
+    }
 }
 
 /// A window cleared by a redemption, followed until it next refills.
@@ -387,6 +448,9 @@ struct ClearedWindow {
     headroom: f64,
     /// Capacity the redemption cleared.
     cleared: f64,
+    /// Give-back group this window belongs to, and whether it is the base
+    /// week (else a scoped week that draws on it).
+    group: Option<(usize, bool)>,
 }
 
 impl ClearedWindow {
@@ -394,6 +458,43 @@ impl ClearedWindow {
     /// when it refills, is cleared again, or the horizon ends.
     fn usable(&self, used_now: f64) -> f64 {
         ((used_now - self.used_after) - self.headroom).clamp(0.0, self.cleared)
+    }
+}
+
+/// The base week a `gives_back_weekly` redemption handed back to and the
+/// scoped weeks it cleared that draw on it. One scoped request draws on both,
+/// so their use is the same capacity seen twice: the group credits the larger
+/// of the two sides, capped at the scoped capacity cleared.
+struct GiveBackGroup {
+    event: usize,
+    base_usable: f64,
+    scoped_usable: f64,
+    cap: f64,
+    credited: f64,
+}
+
+/// Record the use `c` saw (its window now at `used_now`) on its event.
+fn close_cleared(
+    c: &ClearedWindow,
+    used_now: f64,
+    events: &mut [RedemptionEvent],
+    groups: &mut [GiveBackGroup],
+) {
+    let usable = c.usable(used_now);
+    match c.group {
+        None => events[c.event].usable_usd += usable,
+        Some((gi, is_base)) => {
+            let g = &mut groups[gi];
+            if is_base {
+                g.base_usable += usable;
+            } else {
+                g.scoped_usable += usable;
+            }
+            let total = g.base_usable.max(g.scoped_usable).min(g.cap);
+            let add = (total - g.credited).max(0.0);
+            g.credited += add;
+            events[g.event].usable_usd += add;
+        }
     }
 }
 
@@ -411,55 +512,76 @@ fn window_usage(acct: &SimAccount) -> Vec<(usize, WindowSel, f64)> {
     out
 }
 
-/// Apply `grant` to `acct` at `t`. Returns the event (not applied when the
-/// provider would refuse: not redeemable or `requires_limit` unmet).
+/// Apply `grant` to `acct` at `t` (not applied when the provider would
+/// refuse: not redeemable or `requires_limit` unmet).
+///
+/// A `gives_back_weekly` grant that clears a scoped week drawing on the base
+/// lane also takes that use off the base week and, unless it clears the
+/// shared 5h window itself, off the base 5h window: the provider refunds the
+/// scoped model's share of both. That refund is the cleared scoped capacity
+/// seen from the base lane, so `recovered_usd` counts it once.
 pub fn apply_redemption(
     acct: &mut SimAccount,
     grant: &BankedGrant,
     t: DateTime<Utc>,
     first_hour: bool,
-) -> (bool, f64, f64, String) {
+) -> RedemptionOutcome {
     if !acct.active {
-        return (false, 0.0, 0.0, "account inactive".into());
+        return RedemptionOutcome::refused("account inactive");
     }
     if !grant.redeemable_at(t) || (first_hour && !grant.usable_now) {
-        return (false, 0.0, 0.0, "grant not redeemable at this time".into());
+        return RedemptionOutcome::refused("grant not redeemable at this time");
     }
     let targets = clear_targets(acct, grant);
-    let (_, at_limit) = recoverable_for_targets(acct, grant, &targets);
+    let (_, at_limit) = recoverable_for_targets(acct, &targets);
     if grant.requires_limit && !at_limit {
-        return (false, 0.0, 0.0, "account not at limit yet".into());
+        return RedemptionOutcome::refused("account not at limit yet");
     }
     let base = acct.base_lane();
-    let mut recovered = 0.0;
-    let mut forfeited = 0.0;
-    for (lane, sel) in targets {
+    let give_back_week =
+        grant.gives_back_weekly && base.is_some_and(|b| !targets.contains(&(b, WindowSel::Week)));
+    let give_back_five =
+        give_back_week && base.is_some_and(|b| !targets.contains(&(b, WindowSel::Five)));
+    let mut out = RedemptionOutcome {
+        applied: true,
+        ..RedemptionOutcome::default()
+    };
+    for &(lane, sel) in &targets {
         let draws_base = acct.lanes[lane].draws_base;
         let w = match sel {
             WindowSel::Five => acct.lanes[lane].five.as_mut(),
             WindowSel::Week => acct.lanes[lane].week.as_mut(),
         };
         let Some(w) = w else { continue };
-        let cleared = w.used_usd.min(w.cap_usd);
-        recovered += cleared;
+        let cleared = w.used_usd.min(w.cap_usd).max(0.0);
+        out.recovered_usd += cleared;
         w.used_usd = 0.0;
         if sel == WindowSel::Week && grant.restarts_week {
             let week = Duration::hours(w.period_hours.max(1));
             let ahead = (w.resets_at - t).num_minutes().max(0) as f64 / week.num_minutes() as f64;
-            forfeited += w.cap_usd * (1.0 - ahead.clamp(0.0, 1.0));
+            out.forfeited_usd += w.cap_usd * (1.0 - ahead.clamp(0.0, 1.0));
             w.resets_at = t + week;
         }
-        if sel == WindowSel::Week && grant.gives_back_weekly && draws_base {
-            if let Some(b) = base.filter(|b| *b != lane) {
-                if let Some(bw) = acct.lanes[b].week.as_mut() {
-                    let back = cleared.min(bw.used_usd);
-                    bw.used_usd -= back;
-                    recovered += back;
-                }
+        if sel != WindowSel::Week || !draws_base {
+            continue;
+        }
+        let Some(b) = base.filter(|b| *b != lane) else {
+            continue;
+        };
+        if give_back_week {
+            if let Some(bw) = acct.lanes[b].week.as_mut() {
+                let back = cleared.min(bw.used_usd.max(0.0));
+                bw.used_usd -= back;
+                out.weekly_giveback_usd += back;
+            }
+        }
+        if give_back_five {
+            if let Some(bf) = acct.lanes[b].five.as_mut() {
+                bf.used_usd -= cleared.min(bf.used_usd.max(0.0));
             }
         }
     }
-    (true, recovered, forfeited, String::new())
+    out
 }
 
 /// Per-provider hourly series.
@@ -572,10 +694,21 @@ impl World {
         &self,
         providers: &BTreeMap<SubscriptionProvider, ProviderSeries>,
     ) -> usize {
+        self.counted_dry_flags(providers)
+            .into_iter()
+            .filter(|d| *d)
+            .count()
+    }
+
+    /// Per hour, whether it is one of [`Self::counted_dry_hours`].
+    pub(crate) fn counted_dry_flags(
+        &self,
+        providers: &BTreeMap<SubscriptionProvider, ProviderSeries>,
+    ) -> Vec<bool> {
         (0..self.hours)
-            .filter(|h| {
+            .map(|h| {
                 providers.values().any(|s| {
-                    if !s.dry.get(*h).copied().unwrap_or(false) {
+                    if !s.dry.get(h).copied().unwrap_or(false) {
                         return false;
                     }
                     if !self.api_fallback_available {
@@ -586,7 +719,7 @@ impl World {
                     day_spill > self.dry_spill_threshold_usd
                 })
             })
-            .count()
+            .collect()
     }
 
     pub fn simulate(&self, schedule: &Schedule, trace: bool) -> SimResult {
@@ -617,6 +750,7 @@ impl World {
             natural_resets: Vec::new(),
         };
         let mut cleared: Vec<ClearedWindow> = Vec::new();
+        let mut groups: Vec<GiveBackGroup> = Vec::new();
         // Lane names never change during a simulation (redemptions, use and
         // rolls only move window numbers), so each stream's lane on each
         // account is worked out once, not every hour, and only on accounts
@@ -641,7 +775,7 @@ impl World {
             // A cleared window that refills now has had all the use it gets.
             cleared.retain(|c| match window(&accounts[c.account], c.lane, c.sel) {
                 Some(w) if w.period_hours > 0 && t >= w.resets_at => {
-                    res.events[c.event].usable_usd += c.usable(w.used_usd);
+                    close_cleared(c, w.used_usd, &mut res.events, &mut groups);
                     false
                 }
                 _ => true,
@@ -680,19 +814,40 @@ impl World {
                     let g = &self.grants[*gi];
                     let ai = g.account_index;
                     let before = window_usage(&accounts[ai]);
-                    let (applied, rec, forf, note) =
-                        apply_redemption(&mut accounts[ai], &g.grant, t, h == 0);
+                    let targets = clear_targets(&accounts[ai], &g.grant);
+                    let base = accounts[ai].base_lane();
+                    let out = apply_redemption(&mut accounts[ai], &g.grant, t, h == 0);
                     let event = res.events.len();
                     res.events.push(RedemptionEvent {
                         grant_index: *gi,
                         hour: h,
                         at: t,
-                        applied,
-                        recovered_usd: rec,
+                        applied: out.applied,
+                        recovered_usd: out.recovered_usd,
                         usable_usd: 0.0,
-                        forfeited_usd: forf,
-                        note,
+                        weekly_giveback_usd: out.weekly_giveback_usd,
+                        forfeited_usd: out.forfeited_usd,
+                        note: out.note,
                     });
+                    // A give-back pairs the base week with the scoped weeks
+                    // it was handed back from; a base 5h window it clawed
+                    // back without clearing is the same capacity again and
+                    // is not followed.
+                    let give_back = (out.weekly_giveback_usd > 1e-12).then(|| {
+                        groups.push(GiveBackGroup {
+                            event,
+                            base_usable: 0.0,
+                            scoped_usable: 0.0,
+                            cap: 0.0,
+                            credited: 0.0,
+                        });
+                        groups.len() - 1
+                    });
+                    let clawed_five = g.grant.gives_back_weekly
+                        && base.is_some_and(|b| {
+                            !targets.contains(&(b, WindowSel::Five))
+                                && !targets.contains(&(b, WindowSel::Week))
+                        });
                     for (lane, sel, used_before) in before {
                         let Some(w) = window(&accounts[ai], lane, sel) else {
                             continue;
@@ -701,15 +856,34 @@ impl World {
                         if freed <= 1e-12 {
                             continue;
                         }
+                        let is_base = Some(lane) == base;
+                        let group = give_back.and_then(|gid| {
+                            if sel != WindowSel::Week {
+                                return None;
+                            }
+                            if is_base {
+                                Some((gid, true))
+                            } else if accounts[ai].lanes[lane].draws_base
+                                && targets.contains(&(lane, sel))
+                            {
+                                groups[gid].cap += freed;
+                                Some((gid, false))
+                            } else {
+                                None
+                            }
+                        });
                         // Cleared again before it refilled: close the earlier tracking.
                         cleared.retain(|c| {
                             if c.account == ai && c.lane == lane && c.sel == sel {
-                                res.events[c.event].usable_usd += c.usable(used_before);
+                                close_cleared(c, used_before, &mut res.events, &mut groups);
                                 false
                             } else {
                                 true
                             }
                         });
+                        if clawed_five && is_base && sel == WindowSel::Five {
+                            continue;
+                        }
                         cleared.push(ClearedWindow {
                             event,
                             account: ai,
@@ -718,6 +892,7 @@ impl World {
                             used_after: w.used_usd,
                             headroom: (w.cap_usd - used_before).max(0.0),
                             cleared: freed,
+                            group,
                         });
                     }
                 }
@@ -753,9 +928,9 @@ impl World {
             }
         }
         // The horizon ends: only use seen inside it counts.
-        for c in cleared {
+        for c in &cleared {
             if let Some(w) = window(&accounts[c.account], c.lane, c.sel) {
-                res.events[c.event].usable_usd += c.usable(w.used_usd);
+                close_cleared(c, w.used_usd, &mut res.events, &mut groups);
             }
         }
         res.dry_hours = self.counted_dry_hours(&providers);
@@ -1076,17 +1251,17 @@ pub(crate) mod tests {
         };
         let now = t0();
         let mut acct = account("a", SubscriptionProvider::ClaudeCode, 100.0, 100.0, 24);
-        let (ok, rec, forf, _) = apply_redemption(&mut acct, &mk(false), now, true);
-        assert!(ok && rec == 100.0 && forf == 0.0);
+        let out = apply_redemption(&mut acct, &mk(false), now, true);
+        assert!(out.applied && out.recovered_usd == 100.0 && out.forfeited_usd == 0.0);
         assert_eq!(
             acct.lanes[0].week.as_ref().unwrap().resets_at,
             now + Duration::hours(24)
         );
 
         let mut acct = account("a", SubscriptionProvider::Codex, 100.0, 100.0, 24);
-        let (ok, rec, forf, _) = apply_redemption(&mut acct, &mk(true), now, true);
-        assert!(ok && rec == 100.0);
-        assert!((forf - 100.0 * (1.0 - 24.0 / 168.0)).abs() < 1e-6);
+        let out = apply_redemption(&mut acct, &mk(true), now, true);
+        assert!(out.applied && out.recovered_usd == 100.0);
+        assert!((out.forfeited_usd - 100.0 * (1.0 - 24.0 / 168.0)).abs() < 1e-6);
         assert_eq!(
             acct.lanes[0].week.as_ref().unwrap().resets_at,
             now + Duration::hours(168)
@@ -1180,16 +1355,18 @@ pub(crate) mod tests {
         };
         let (rec, at_limit) = recoverable(&acct, &g);
         assert!(at_limit);
-        assert_eq!(rec, 60.0);
-        let (ok, rec, _, _) = apply_redemption(&mut acct, &g, t0(), true);
-        assert!(ok);
-        assert_eq!(rec, 60.0);
+        // The 30 of fable use, handed back to the base week, is one 30 of
+        // capacity: a fable request drew on both lanes at once.
+        assert_eq!(rec, 30.0);
+        let out = apply_redemption(&mut acct, &g, t0(), true);
+        assert!(out.applied);
+        assert_eq!(out.recovered_usd, 30.0);
+        assert_eq!(out.weekly_giveback_usd, 30.0);
         assert_eq!(acct.lanes[1].week.as_ref().unwrap().used_usd, 0.0);
         assert_eq!(acct.lanes[0].week.as_ref().unwrap().used_usd, 20.0);
         // now not at limit: a second requires_limit redemption is refused
         g.id = "s2".into();
-        let (ok, ..) = apply_redemption(&mut acct, &g, t0(), true);
-        assert!(!ok);
+        assert!(!apply_redemption(&mut acct, &g, t0(), true).applied);
     }
 
     #[test]
@@ -1234,8 +1411,22 @@ pub(crate) mod tests {
             clear_targets(&acct, &g),
             vec![(0, WindowSel::Five), (2, WindowSel::Week)]
         );
-        // 5h (10) + fable week (20) + fable share handed back to the base week (20).
-        assert_eq!(recoverable(&acct, &g).0, 50.0);
+        // 5h (10) + fable week (20); the fable share handed back to the base
+        // week is that same 20, never counted on top.
+        assert_eq!(recoverable(&acct, &g).0, 30.0);
+        let mut a = acct.clone();
+        let out = apply_redemption(&mut a, &g, t0(), true);
+        assert!(out.applied, "{}", out.note);
+        assert_eq!(out.recovered_usd, 30.0);
+        assert_eq!(out.weekly_giveback_usd, 20.0);
+        assert_eq!(a.lanes[0].week.as_ref().unwrap().used_usd, 30.0);
+        assert_eq!(a.lanes[0].five.as_ref().unwrap().used_usd, 0.0);
+        assert_eq!(a.lanes[2].week.as_ref().unwrap().used_usd, 0.0);
+        assert_eq!(
+            a.lanes[1].week.as_ref().unwrap().used_usd,
+            20.0,
+            "opus kept"
+        );
 
         // Antigravity families keep their own 5h windows: no shared lane.
         let mut ag = acct.clone();
@@ -1480,12 +1671,13 @@ pub(crate) mod tests {
             let mut g = grant_of(p, scoped(s), vec![GrantClears::ScopedWeekly]);
             g.gives_back_weekly = true;
             // The full omelette week is the limit it lifts; its 30 are also
-            // handed back to the base week.
-            assert_eq!(recoverable(&acct, &g), (60.0, true), "{s:?}");
+            // handed back to the base week (the same 30, counted once).
+            assert_eq!(recoverable(&acct, &g), (30.0, true), "{s:?}");
             let mut a = acct.clone();
-            let (ok, rec, _, note) = apply_redemption(&mut a, &g, t0(), true);
-            assert!(ok, "{s:?}: {note}");
-            assert_eq!(rec, 60.0, "{s:?}");
+            let out = apply_redemption(&mut a, &g, t0(), true);
+            assert!(out.applied, "{s:?}: {}", out.note);
+            assert_eq!(out.recovered_usd, 30.0, "{s:?}");
+            assert_eq!(out.weekly_giveback_usd, 30.0, "{s:?}");
             assert_eq!(a.lanes[1].week.as_ref().unwrap().used_usd, 0.0, "{s:?}");
             assert_eq!(a.lanes[0].week.as_ref().unwrap().used_usd, 20.0, "{s:?}");
 
@@ -1512,7 +1704,7 @@ pub(crate) mod tests {
                 );
                 let r = world.simulate(&vec![Some(0)], false);
                 assert!(r.events[0].applied, "{s:?}/{demand_scope:?}: {r:?}");
-                assert_eq!(r.events[0].recovered_usd, 60.0, "{s:?}/{demand_scope:?}");
+                assert_eq!(r.events[0].recovered_usd, 30.0, "{s:?}/{demand_scope:?}");
                 assert_eq!(r.api_fallback_usd, 0.0, "{s:?}/{demand_scope:?}: {r:?}");
                 assert!(
                     r.events[0].usable_usd > 0.0,
@@ -1594,12 +1786,18 @@ pub(crate) mod tests {
             clear_targets(&acct, &g),
             vec![(1, WindowSel::Week), (2, WindowSel::Week)]
         );
-        // 20 + 20 cleared, but only 25 can be handed back to the base week.
-        assert_eq!(recoverable(&acct, &g).0, 65.0);
+        // 20 + 20 cleared; only 25 of it can be handed back to the base week,
+        // and that hand-back is never counted on top.
+        assert_eq!(recoverable(&acct, &g).0, 40.0);
+        assert_eq!(
+            giveback_weekly_usd(&acct, &g, &clear_targets(&acct, &g)),
+            25.0
+        );
         let mut a = acct.clone();
-        let (ok, rec, _, note) = apply_redemption(&mut a, &g, t0(), true);
-        assert!(ok, "{note}");
-        assert_eq!(rec, 65.0);
+        let out = apply_redemption(&mut a, &g, t0(), true);
+        assert!(out.applied, "{}", out.note);
+        assert_eq!(out.recovered_usd, 40.0);
+        assert_eq!(out.weekly_giveback_usd, 25.0);
         assert_eq!(a.lanes[0].week.as_ref().unwrap().used_usd, 0.0);
 
         // A grant that also clears the base week hands nothing back on top.
@@ -1616,17 +1814,137 @@ pub(crate) mod tests {
         full.requires_limit = false;
         // 5h 10 + base week 25 + two scoped weeks of 20.
         assert_eq!(recoverable(&acct, &full).0, 75.0);
+        assert_eq!(
+            giveback_weekly_usd(&acct, &full, &clear_targets(&acct, &full)),
+            0.0
+        );
         let mut a = acct.clone();
-        let (ok, rec, _, note) = apply_redemption(&mut a, &full, t0(), true);
-        assert!(ok, "{note}");
-        assert_eq!(rec, 75.0);
+        let out = apply_redemption(&mut a, &full, t0(), true);
+        assert!(out.applied, "{}", out.note);
+        assert_eq!(out.recovered_usd, 75.0);
+        assert_eq!(out.weekly_giveback_usd, 0.0);
 
         // One covering lane with plenty of base-week use: the full give-back.
         let mut one = claude_account_with_lanes(&["omelette"]);
         one.lanes[0].week.as_mut().unwrap().used_usd = 50.0;
-        assert_eq!(recoverable(&one, &g).0, 40.0);
-        let (_, rec, _, _) = apply_redemption(&mut one, &g, t0(), true);
-        assert_eq!(rec, 40.0);
+        assert_eq!(recoverable(&one, &g).0, 20.0);
+        let out = apply_redemption(&mut one, &g, t0(), true);
+        assert_eq!(out.recovered_usd, 20.0);
+        assert_eq!(out.weekly_giveback_usd, 20.0);
+        assert_eq!(one.lanes[0].week.as_ref().unwrap().used_usd, 30.0);
+        // Without the 5h window in `clears`, the fable share comes off the
+        // shared 5h window too.
+        assert_eq!(one.lanes[0].five.as_ref().unwrap().used_usd, 0.0);
+    }
+
+    /// The live case: a Claude Max account at `seven_day = 100%` whose
+    /// `fable` lane (half the weekly allowance) is at 98%, with 40 of the
+    /// shared 5h window used. Every window resets in 100h.
+    fn exhausted_fable_account() -> (SimAccount, BankedGrant) {
+        let p = SubscriptionProvider::ClaudeCode;
+        let mut acct = account("a", p, 1000.0, 1000.0, 100);
+        acct.lanes[0].five = Some(Window {
+            cap_usd: 100.0,
+            used_usd: 40.0,
+            resets_at: t0() + Duration::hours(3),
+            period_hours: 5,
+            eligible: true,
+        });
+        acct.lanes.push(Lane {
+            scope: Some("fable".into()),
+            five: None,
+            week: Some(Window {
+                cap_usd: 500.0,
+                used_usd: 490.0,
+                resets_at: t0() + Duration::hours(100),
+                period_hours: 168,
+                eligible: true,
+            }),
+            draws_base: true,
+        });
+        let mut g = grant_of(p, scoped("fable"), vec![GrantClears::ScopedWeekly]);
+        g.gives_back_weekly = true;
+        g.requires_limit = false;
+        (acct, g)
+    }
+
+    #[test]
+    fn fable_give_back_restores_its_weekly_share_once_and_claws_back_five_hour() {
+        let (acct, g) = exhausted_fable_account();
+        let targets = clear_targets(&acct, &g);
+        assert_eq!(targets, vec![(1, WindowSel::Week)]);
+        assert_eq!(recoverable(&acct, &g), (490.0, true));
+        assert_eq!(giveback_weekly_usd(&acct, &g, &targets), 490.0);
+        assert_eq!(giveback_five_usd(&acct, &g, &targets), 40.0);
+
+        let mut a = acct.clone();
+        let out = apply_redemption(&mut a, &g, t0(), true);
+        assert!(out.applied, "{}", out.note);
+        // 49% of the weekly limit, counted once.
+        assert_eq!(out.recovered_usd, 490.0);
+        assert_eq!(out.weekly_giveback_usd, 490.0);
+        assert_eq!(a.lanes[0].week.as_ref().unwrap().used_usd, 510.0);
+        assert_eq!(a.lanes[1].week.as_ref().unwrap().used_usd, 0.0);
+        // `clears` leaves the 5h window out, yet the fable share of it is
+        // refunded as well.
+        assert_eq!(a.lanes[0].five.as_ref().unwrap().used_usd, 0.0);
+
+        // A grant that clears the shared 5h window itself counts that window
+        // as recovered capacity, and still hands the fable week back once.
+        let mut g5 = g.clone();
+        g5.clears = vec![GrantClears::FiveHour, GrantClears::ScopedWeekly];
+        let t5 = clear_targets(&acct, &g5);
+        assert_eq!(t5, vec![(0, WindowSel::Five), (1, WindowSel::Week)]);
+        assert_eq!(giveback_five_usd(&acct, &g5, &t5), 0.0);
+        assert_eq!(recoverable(&acct, &g5).0, 530.0);
+        let mut a = acct.clone();
+        let out = apply_redemption(&mut a, &g5, t0(), true);
+        assert_eq!(out.recovered_usd, 530.0);
+        assert_eq!(out.weekly_giveback_usd, 490.0);
+        assert_eq!(a.lanes[0].week.as_ref().unwrap().used_usd, 510.0);
+        assert_eq!(a.lanes[0].five.as_ref().unwrap().used_usd, 0.0);
+
+        // A grant that says it gives nothing back leaves the base lane alone.
+        let mut keep = g.clone();
+        keep.gives_back_weekly = false;
+        assert_eq!(giveback_weekly_usd(&acct, &keep, &targets), 0.0);
+        let mut a = acct.clone();
+        let out = apply_redemption(&mut a, &keep, t0(), true);
+        assert_eq!(out.recovered_usd, 490.0);
+        assert_eq!(out.weekly_giveback_usd, 0.0);
+        assert_eq!(a.lanes[0].week.as_ref().unwrap().used_usd, 1000.0);
+        assert_eq!(a.lanes[0].five.as_ref().unwrap().used_usd, 40.0);
+    }
+
+    #[test]
+    fn give_back_usable_counts_shared_fable_use_once() {
+        let (acct, g) = exhausted_fable_account();
+        let p = SubscriptionProvider::ClaudeCode;
+        let fable = StreamKey {
+            provider: p,
+            scope: Some("fable".into()),
+        };
+        let world = World {
+            start: t0(),
+            hours: 120,
+            accounts: vec![acct.clone()],
+            grants: attach_grants(std::slice::from_ref(&acct), &[g]),
+            demand: flat_demand(&[(StreamKey::base(p), 2.0), (fable, 3.0)], 120),
+            api_fallback_available: false,
+            dry_spill_threshold_usd: 0.0,
+        };
+        let idle = world.simulate(&world.empty_schedule(), false);
+        let r = world.simulate(&vec![Some(0)], false);
+        let e = &r.events[0];
+        assert!(e.applied, "{e:?}");
+        assert_eq!(e.recovered_usd, 490.0);
+        assert_eq!(e.weekly_giveback_usd, 490.0);
+        // 98h of $5/h (2 general + 3 fable) fill the 490 handed back before
+        // the reset at hour 100. The 294 of fable use also shows on the fable
+        // lane, but it is the same capacity: counted once.
+        assert!((e.usable_usd - 490.0).abs() < 1e-6, "{e:?}");
+        assert!(e.usable_usd <= e.recovered_usd + 1e-9, "{e:?}");
+        assert!((idle.unmet_usd - r.unmet_usd - 490.0).abs() < 1e-6);
     }
 
     #[test]

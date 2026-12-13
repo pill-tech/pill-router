@@ -41,6 +41,15 @@ function whenNote(r: Recommendation | undefined, provider: Provider): string {
   return ""
 }
 
+/**
+ * A scoped reset that keeps the reset date also refunds that model's share of
+ * the shared limits, unless the provider says it does not.
+ */
+export function givesBackWeekly(g: AccountGrant): boolean {
+  if (g.scope.type !== "scoped" || g.restarts_week) return false
+  return g.gives_back_weekly ?? (g.clears.includes("scoped_weekly") && !g.clears.includes("seven_day"))
+}
+
 function scheduledAt(r: Recommendation | undefined): string | null {
   return r?.scheduled_at ?? (r?.action.type === "schedule_at" ? r.action.at : null)
 }
@@ -143,7 +152,11 @@ function PlanRow({
   const scheduled = scheduledAt(rec)
   const expSoon = !!g.expires_at && Date.parse(g.expires_at) - now < 48 * 3_600_000
   const mode = g.effective_mode
-  const scope = g.scope.type === "all_models" ? "All models" : `${scopeName(g.scope.value)} only`
+  const givesBack = givesBackWeekly(g)
+  const scope =
+    g.scope.type === "all_models"
+      ? "All models"
+      : `${scopeName(g.scope.value)}${givesBack ? " + weekly refund" : " only"}`
   const source = policy ? policyScope(policy, a.provider, g.id) : null
   const sourceName = source === "provider" ? (providerShort[a.provider] ?? a.provider) : source === "global" ? "default" : null
   const pinned = policy ? (policy.per_grant[g.id] ?? "inherit") : null
@@ -183,7 +196,9 @@ function PlanRow({
           description={
             g.restarts_week
               ? "Clears the limit now and restarts this account's week; its upcoming natural refill is forfeited."
-              : "Clears the limit now. The account keeps its reset date."
+              : givesBack && g.scope.type === "scoped"
+                ? `Clears ${scopeName(g.scope.value)} usage and restores its share of your 5-hour and weekly limits. The account keeps its reset date.`
+                : "Clears the limit now. The account keeps its reset date."
           }
           confirmLabel="Spend now"
           agentNote={`Redeems banked reset ${g.label} on ${a.label}`}

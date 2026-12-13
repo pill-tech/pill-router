@@ -123,6 +123,7 @@ impl ControlPlane {
                 json!({
                     "id": g.id, "label": g.label, "scope": g.scope, "clears": g.clears,
                     "restarts_week": g.restarts_week, "requires_limit": g.requires_limit,
+                    "gives_back_weekly": g.gives_back_weekly,
                     "expires_at": g.expires_at, "usable_now": g.redeemable_at(now),
                     "resets_left": g.resets_left, "expiring_soon": expiring_soon,
                     "effective_mode": cfg.reset_policy.effective(g.provider, &g.id),
