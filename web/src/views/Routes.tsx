@@ -4,12 +4,26 @@ import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
 import { Toggle } from "@ui-sdk/react/toggle"
 import { ApiError, del, errorMessage, isDemo, post, put } from "../api/client"
-import type { Account, ApiProvider, ModelRoute, Provider, RouteTestReport, RouteTier, Strategy } from "../api/types"
+import type {
+  Account,
+  ActiveWildcard,
+  ApiProvider,
+  CatalogStatus,
+  ModelListEntry,
+  ModelRoute,
+  Provider,
+  RouteSource,
+  RouteTestReport,
+  RouteTier,
+  Strategy,
+} from "../api/types"
 import { Icon } from "../components/Icon"
 import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, notifyOk, run } from "../components/ui"
+import { refreshCatalog, sourceLabels, splitList } from "../lib/catalog"
 import {
   PROVIDERS,
   STRATEGIES,
+  ago,
   clamp,
   isLive,
   pct,
@@ -21,9 +35,9 @@ import {
   usd,
 } from "../lib/format"
 import { modelBreakerOpen } from "../lib/breakers"
-import { invalidate, useResource } from "../lib/resource"
+import { invalidate, useNow, useResource } from "../lib/resource"
 import { navigate, useQuery } from "../lib/router"
-import { useRoutes } from "../lib/routes"
+import { useRoute, useRoutes } from "../lib/routes"
 
 type TierKind = Provider | "api"
 
@@ -304,15 +318,28 @@ function NewRoute({ existing, onCreated }: { existing: string[]; onCreated: (nam
   )
 }
 
-function TestRoute({ model, accounts, providers }: { model: string; accounts: Account[]; providers: ApiProvider[] }) {
+/** Where a route came from, in plain words: a custom route, discovered models or a wildcard. */
+export function sourceText(source: RouteSource, accounts: Account[], providers: ApiProvider[]): string {
+  if (source.kind === "explicit") return "Custom route"
+  if (source.kind === "discovered") {
+    const from = sourceLabels(source.source_kind, source.sources, accounts, providers)
+    return from.length ? `Discovered · ${from.join(", ")}` : "Discovered"
+  }
+  return `Wildcard · ${source.pattern} · ${source.builtin ? "built-in" : "custom"}`
+}
+
+function TestRoute({ model, accounts, providers }: { model: string | null; accounts: Account[]; providers: ApiProvider[] }) {
+  const [target, setTarget] = useState(model ?? "")
   const [session, setSession] = useState("")
   const [report, setReport] = useState<RouteTestReport | null>(null)
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
+    setTarget(model ?? "")
     setReport(null)
     setError(null)
   }, [model])
   const name = (k: string) => targetName(k, accounts, providers)
+  const asked = target.trim()
   const aff = report?.affinity
   return (
     <section className="sec" aria-labelledby="test-h">
@@ -326,16 +353,34 @@ function TestRoute({ model, accounts, providers }: { model: string; accounts: Ac
         }}
       >
         <Field>
+          <FieldLabel className="sr-only">Model</FieldLabel>
+          <Input
+            className="mono"
+            value={target}
+            onValueChange={(v) => {
+              setTarget(v)
+              setReport(null)
+            }}
+            placeholder="Model name…"
+            aria-label="Model"
+            autoComplete="off"
+            spellCheck={false}
+            translate="no"
+            style={{ width: 260 }}
+          />
+        </Field>
+        <Field>
           <FieldLabel className="sr-only">Session key</FieldLabel>
           <Input className="mono" value={session} onValueChange={(v) => setSession(v)} placeholder="Session key…" aria-label="Session key" autoComplete="off" spellCheck={false} style={{ width: 260 }} />
         </Field>
         <Button
           type="submit"
           className="btn btn-inv"
+          disabled={!asked}
           onClick={async () => {
             setError(null)
             try {
-              setReport(await post<RouteTestReport>("/api/route/test", { model, session: session.trim() || null }))
+              setReport(await post<RouteTestReport>("/api/route/test", { model: asked, session: session.trim() || null }))
             } catch (e) {
               setError(errorMessage(e))
             }
@@ -362,6 +407,12 @@ function TestRoute({ model, accounts, providers }: { model: string; accounts: Ac
             )}
           </p>
           <dl className="kv">
+            {report.source ? (
+              <>
+                <dt>Source</dt>
+                <dd>{sourceText(report.source, accounts, providers)}</dd>
+              </>
+            ) : null}
             <dt>Fallback</dt>
             <dd>
               {report.chain.length > 1 ? (
@@ -407,24 +458,178 @@ function TestRoute({ model, accounts, providers }: { model: string; accounts: Ac
   )
 }
 
+type SourceFilter = "all" | "explicit" | "discovered"
+
+const SOURCE_FILTERS: Array<{ value: SourceFilter; label: string }> = [
+  { value: "all", label: "All" },
+  { value: "explicit", label: "Explicit" },
+  { value: "discovered", label: "Discovered" },
+]
+
+/** Older routers send no `source`: every route they list is explicit. */
+const entrySource = (m: ModelListEntry): "explicit" | "discovered" => (m.source === "discovered" ? "discovered" : "explicit")
+
+/** Quiet facts under the picker: where a discovered route came from, or a custom route's aliases and efforts. */
+function RouteMeta({ route, accounts, providers }: { route: ModelRoute; accounts: Account[]; providers: ApiProvider[] }) {
+  const src = route.source
+  if (src?.kind === "discovered") {
+    const from = sourceLabels(src.source_kind, src.sources, accounts, providers)
+    return (
+      <div className="route-meta">
+        <span className="tag tag-mu">Discovered</span>
+        {from.length ? <span>From {from.join(", ")}</span> : null}
+      </div>
+    )
+  }
+  const efforts = route.efforts ?? []
+  if (route.aliases.length === 0 && efforts.length === 0 && !route.default_effort) return null
+  return (
+    <div className="route-meta">
+      {route.aliases.length ? (
+        <span>
+          Aliases{" "}
+          <span className="mono" translate="no">
+            {route.aliases.join(", ")}
+          </span>
+        </span>
+      ) : null}
+      {efforts.length ? (
+        <span>
+          Efforts{" "}
+          <span className="mono" translate="no">
+            {efforts.join(", ")}
+          </span>
+        </span>
+      ) : null}
+      {route.default_effort ? (
+        <span>
+          Default{" "}
+          <span className="mono" translate="no">
+            {route.default_effort}
+          </span>
+        </span>
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * Efforts for a route being edited. `null` text means untouched: the save leaves that key out so the
+ * router keeps what it has; an emptied field clears it.
+ */
+function EffortsEditor({
+  route,
+  efforts,
+  defaultEffort,
+  onEfforts,
+  onDefault,
+}: {
+  route: ModelRoute
+  efforts: string | null
+  defaultEffort: string | null
+  onEfforts: (v: string) => void
+  onDefault: (v: string) => void
+}) {
+  return (
+    <div className="form-row route-efforts">
+      <Field>
+        <FieldLabel>Reasoning efforts</FieldLabel>
+        <Input
+          className="mono"
+          value={efforts ?? (route.efforts ?? []).join(", ")}
+          onValueChange={(v) => onEfforts(v)}
+          placeholder="low, medium, high…"
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <FieldDescription>Comma separated</FieldDescription>
+      </Field>
+      <Field>
+        <FieldLabel>Default effort</FieldLabel>
+        <Input
+          className="mono"
+          value={defaultEffort ?? route.default_effort ?? ""}
+          onValueChange={(v) => onDefault(v)}
+          placeholder="None"
+          autoComplete="off"
+          spellCheck={false}
+        />
+      </Field>
+    </div>
+  )
+}
+
+function Wildcards({ wildcards, catalog }: { wildcards: ActiveWildcard[]; catalog: CatalogStatus | undefined }) {
+  const now = useNow()
+  const meta = !catalog
+    ? null
+    : catalog.enabled
+      ? `Auto-discovery on · ${catalog.last_refresh_at ? `Refreshed ${ago(catalog.last_refresh_at, now)}` : "Not refreshed yet"}`
+      : "Auto-discovery off"
+  const off = !!catalog && (!catalog.enabled || !catalog.wildcard_enabled)
+  return (
+    <section className="sec" aria-labelledby="wild-h">
+      <div className="sec-h">
+        <h2 id="wild-h">Wildcard fallbacks</h2>
+        {meta ? <span className="mu">{meta}</span> : null}
+      </div>
+      {wildcards.length === 0 ? (
+        <Empty>{off ? "Wildcard fallbacks are off" : "No wildcard fallbacks in force"}</Empty>
+      ) : (
+        <div className="rows" role="list" aria-label="Wildcard fallbacks">
+          {wildcards.map((w) => (
+            <div className="row wild" role="listitem" key={`${w.builtin ? "b" : "c"}:${w.pattern}`}>
+              <span className="mono" translate="no">
+                {w.pattern}
+              </span>
+              <span>{w.provider ? providerName[w.provider] : "Custom tiers"}</span>
+              <span className="tags">
+                <span className="tag tag-mu">{w.builtin ? "Built-in" : "Custom"}</span>
+                {w.image_generation ? <span className="tag tag-mu">Image</span> : null}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
 export function Routes() {
   const q = useQuery()
-  const { list, routes, error } = useRoutes()
+  const list = useRoutes()
   const accounts = useResource<{ accounts: Account[] }>("/api/accounts")
   const providers = useResource<{ providers: ApiProvider[] }>("/api/providers")
-  const models = list.data?.models ?? []
+  const models = useMemo(() => list.data?.models ?? [], [list.data])
+  const [filter, setFilter] = useState<SourceFilter>("all")
+  const filtering = models.some((m) => entrySource(m) === "explicit") && models.some((m) => entrySource(m) === "discovered")
+  const visible = useMemo(
+    () => (filtering && filter !== "all" ? models.filter((m) => entrySource(m) === filter) : models),
+    [models, filtering, filter]
+  )
   const [selected, setSelected] = useState<string | null>(q.get("model"))
-  const model = selected && models.some((m) => m.model === selected) ? selected : (models[0]?.model ?? null)
-  const route: ModelRoute | undefined = model ? routes[model] : undefined
+  // A filter that hides the selected model falls back to the first one it shows.
+  const model = selected && visible.some((m) => m.model === selected) ? selected : (visible[0]?.model ?? null)
+  const picked = useRoute(model, list.updatedAt)
+  const route: ModelRoute | undefined = picked.route
   const [draft, setDraft] = useState<RouteTier[] | null>(null)
+  const [effortsText, setEffortsText] = useState<string | null>(null)
+  const [defaultText, setDefaultText] = useState<string | null>(null)
   const [addKind, setAddKind] = useState<string>("api")
+  const [refreshing, setRefreshing] = useState(false)
   const accts = accounts.data?.accounts ?? []
   const provs = providers.data?.providers ?? []
   const tiers = draft ?? route?.tiers ?? []
   const editing = draft !== null
-  const options = useMemo(() => models.map((m) => ({ value: m.model, label: m.model })), [models])
+  const discovered = route?.source?.kind === "discovered"
+  const options = useMemo(() => visible.map((m) => ({ value: m.model, label: m.model })), [visible])
 
-  useEffect(() => setDraft(null), [model])
+  const stopEditing = () => {
+    setDraft(null)
+    setEffortsText(null)
+    setDefaultText(null)
+  }
+  useEffect(stopEditing, [model])
   useEffect(() => {
     if (!editing) return
     const warn = (e: BeforeUnloadEvent) => e.preventDefault()
@@ -432,51 +637,59 @@ export function Routes() {
     return () => window.removeEventListener("beforeunload", warn)
   }, [editing])
 
+  const pick = (v: string) => {
+    setSelected(v)
+    navigate(`/routes?model=${encodeURIComponent(v)}`, { replace: true })
+  }
+
   return (
     <>
       <div className="tbar">
         <h1>Routes</h1>
         {isDemo ? <span className="demo-flag">Demo</span> : null}
         <Stamp at={list.updatedAt} />
+        <Button
+          className="btn btn-line"
+          disabled={refreshing}
+          onClick={async () => {
+            setRefreshing(true)
+            try {
+              await refreshCatalog({})
+            } finally {
+              setRefreshing(false)
+            }
+          }}
+        >
+          <Icon name="refresh" size="sm" />
+          Refresh catalog
+        </Button>
       </div>
 
       <ReloadNotice resources={[list, accounts, providers]} />
 
-      {error && !list.data ? (
-        <BlockError error={error} what="routes" onRetry={list.reload} />
+      {list.error && !list.data ? (
+        <BlockError error={list.error} what="routes" onRetry={list.reload} />
       ) : !list.data ? (
         <Loading label="Loading routes" />
       ) : (
         <>
           <div className="ctrl-row">
-            {models.length > 0 ? (
-              <Pick
-                label="Model"
-                mono
-                value={model}
-                items={options}
-                onChange={(v) => {
-                  setSelected(v)
-                  navigate(`/routes?model=${encodeURIComponent(v)}`, { replace: true })
-                }}
-              />
-            ) : null}
+            {filtering ? <Seg label="Route source" value={filter} items={SOURCE_FILTERS} onChange={setFilter} /> : null}
+            {visible.length > 0 ? <Pick label="Model" mono value={model} items={options} onChange={pick} /> : null}
             {route && !editing ? (
               <Button className="btn" onClick={() => setDraft(structuredClone(route.tiers))}>
-                Edit
+                {discovered ? "Pin route" : "Edit"}
               </Button>
             ) : null}
-            <NewRoute
-              existing={models.map((m) => m.model)}
-              onCreated={(n) => {
-                setSelected(n)
-                navigate(`/routes?model=${encodeURIComponent(n)}`, { replace: true })
-              }}
-            />
+            <NewRoute existing={models.filter((m) => entrySource(m) === "explicit").map((m) => m.model)} onCreated={pick} />
           </div>
+
+          {route ? <RouteMeta route={route} accounts={accts} providers={provs} /> : null}
 
           {models.length === 0 ? (
             <Empty>No routes yet. Create one to give clients a model name.</Empty>
+          ) : picked.error && !route ? (
+            <BlockError error={picked.error} what="this route" onRetry={picked.reload} />
           ) : !route ? (
             <Loading label="Loading route" />
           ) : (
@@ -513,53 +726,76 @@ export function Routes() {
               {tiers.length === 0 ? <Empty>No tiers. Add one so this model can be served.</Empty> : null}
 
               {editing ? (
-                <div className="ctrl-row" style={{ marginTop: 8 }}>
-                  <Pick label="Tier to add" value={addKind} items={TIER_KINDS} onChange={setAddKind} />
-                  <Button className="btn" onClick={() => setDraft([...tiers, newTier(addKind as TierKind)])}>
-                    <Icon name="plus" size="sm" />
-                    Add tier
-                  </Button>
-                  <span style={{ flex: "1 1 auto" }} />
-                  <Button
-                    className="btn btn-inv"
-                    disabled={tiers.length === 0}
-                    onClick={() =>
-                      run(async () => {
-                        await put(`/api/models/${encodeURIComponent(route.model)}`, {
-                          tiers,
-                          aliases: route.aliases,
-                          image_generation: route.image_generation,
-                        })
-                        setDraft(null)
-                        invalidate()
-                      }, "Route saved")
-                    }
-                  >
-                    Save
-                  </Button>
-                  <Button className="btn btn-ghost" onClick={() => setDraft(null)}>
-                    Cancel
-                  </Button>
-                  <Confirm
-                    trigger="Delete route"
-                    triggerClass="btn btn-danger"
-                    title={`Delete ${route.model}?`}
-                    description="Clients calling this name start getting errors."
-                    confirmLabel="Delete route"
-                    onConfirm={async () => {
-                      const gone = await deleteRoute(route.model)
-                      setDraft(null)
-                      setSelected(null)
-                      invalidate()
-                      notifyOk(gone ? "Route was already deleted" : "Route deleted")
-                    }}
+                <>
+                  <EffortsEditor
+                    route={route}
+                    efforts={effortsText}
+                    defaultEffort={defaultText}
+                    onEfforts={setEffortsText}
+                    onDefault={setDefaultText}
                   />
-                </div>
+                  <div className="ctrl-row" style={{ marginTop: 8 }}>
+                    <Pick label="Tier to add" value={addKind} items={TIER_KINDS} onChange={setAddKind} />
+                    <Button className="btn" onClick={() => setDraft([...tiers, newTier(addKind as TierKind)])}>
+                      <Icon name="plus" size="sm" />
+                      Add tier
+                    </Button>
+                    <span style={{ flex: "1 1 auto" }} />
+                    <Button
+                      className="btn btn-inv"
+                      disabled={tiers.length === 0}
+                      onClick={() =>
+                        run(
+                          async () => {
+                            // Untouched efforts are left out so the router keeps them; emptied ones clear.
+                            await put(`/api/models/${encodeURIComponent(route.model)}`, {
+                              tiers,
+                              aliases: route.aliases,
+                              image_generation: route.image_generation,
+                              ...(effortsText !== null ? { efforts: splitList(effortsText) } : {}),
+                              ...(defaultText !== null ? { default_effort: defaultText.trim() || null } : {}),
+                            })
+                            stopEditing()
+                            // A pinned route is explicit now: keep it in view under any filter.
+                            if (discovered) setFilter("all")
+                            invalidate()
+                          },
+                          discovered ? "Route pinned" : "Route saved"
+                        )
+                      }
+                    >
+                      Save
+                    </Button>
+                    <Button className="btn btn-ghost" onClick={stopEditing}>
+                      Cancel
+                    </Button>
+                    {discovered ? null : (
+                      <Confirm
+                        trigger="Delete route"
+                        triggerClass="btn btn-danger"
+                        title={`Delete ${route.model}?`}
+                        description="Removes this custom route. Clients calling the name may start getting errors."
+                        confirmLabel="Delete route"
+                        onConfirm={async () => {
+                          const gone = await deleteRoute(route.model)
+                          stopEditing()
+                          setSelected(null)
+                          invalidate()
+                          notifyOk(gone ? "Route was already deleted" : "Route deleted")
+                        }}
+                      />
+                    )}
+                  </div>
+                </>
               ) : null}
-
-              {model ? <TestRoute model={model} accounts={accts} providers={provs} /> : null}
             </>
           )}
+
+          <TestRoute model={model} accounts={accts} providers={provs} />
+
+          {list.data.wildcards !== undefined || list.data.catalog !== undefined ? (
+            <Wildcards wildcards={list.data.wildcards ?? []} catalog={list.data.catalog} />
+          ) : null}
         </>
       )}
     </>

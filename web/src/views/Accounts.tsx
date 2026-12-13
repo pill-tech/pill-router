@@ -24,8 +24,9 @@ import type {
 import { AccountDrawer } from "../components/AccountDrawer"
 import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
 import { Icon } from "../components/Icon"
-import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, notifyOk } from "../components/ui"
+import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
 import { capacityFor, deriveProviderCapacity } from "../lib/capacity"
+import { refreshCatalog, splitList } from "../lib/catalog"
 import { PROVIDERS, dialectName, plural, providerName, skipReason, statusLabel, usd } from "../lib/format"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { navigate, useQuery } from "../lib/router"
@@ -411,6 +412,10 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
   const [aliases, setAliases] = useState("")
   const [daily, setDaily] = useState<number | null>(null)
   const [monthly, setMonthly] = useState<number | null>(null)
+  const [discover, setDiscover] = useState(false)
+  const [include, setInclude] = useState("")
+  const [exclude, setExclude] = useState("")
+  const [modelsPath, setModelsPath] = useState("")
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -427,6 +432,10 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
     )
     setDaily(editing?.daily_cap_usd ?? null)
     setMonthly(editing?.monthly_cap_usd ?? null)
+    setDiscover(editing?.discovery?.enabled ?? false)
+    setInclude((editing?.discovery?.include ?? []).join(", "))
+    setExclude((editing?.discovery?.exclude ?? []).join(", "))
+    setModelsPath(editing?.discovery?.models_path ?? "")
     setError(null)
   }, [open, editing])
 
@@ -512,6 +521,26 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
               </NumberInput>
             </Field>
           </div>
+          <SwitchRow label="Discover models automatically" checked={discover} onChange={setDiscover} />
+          {discover ? (
+            <>
+              <div className="form-row">
+                <Field>
+                  <FieldLabel>Include patterns</FieldLabel>
+                  <Input className="mono" value={include} onValueChange={(v) => setInclude(v)} placeholder="All models" autoComplete="off" spellCheck={false} />
+                  <FieldDescription>Comma separated, like gpt-*</FieldDescription>
+                </Field>
+                <Field>
+                  <FieldLabel>Exclude patterns</FieldLabel>
+                  <Input className="mono" value={exclude} onValueChange={(v) => setExclude(v)} placeholder="None" autoComplete="off" spellCheck={false} />
+                </Field>
+              </div>
+              <Field>
+                <FieldLabel>Models path</FieldLabel>
+                <Input className="mono" value={modelsPath} onValueChange={(v) => setModelsPath(v)} placeholder="/v1/models" autoComplete="off" spellCheck={false} />
+              </Field>
+            </>
+          ) : null}
           {error ? (
             <p className="inline-err" role="alert">
               {error}
@@ -534,6 +563,8 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
                   model_aliases: parseAliases(aliases),
                   daily_cap_usd: daily ?? null,
                   monthly_cap_usd: monthly ?? null,
+                  // Always sent, so turning discovery off is saved too.
+                  discovery: { enabled: discover, include: splitList(include), exclude: splitList(exclude), models_path: modelsPath.trim() || null },
                 }
                 try {
                   if (editing) await put(`/api/providers/${encodeURIComponent(editing.id)}`, body)
@@ -610,9 +641,19 @@ function DegradedModels({ models, providerName }: { models: string[]; providerNa
   )
 }
 
+/** Hover text for the Discovery tag: the include and exclude patterns, when set. */
+export function discoveryTitle(p: ApiProvider): string | undefined {
+  const inc = p.discovery?.include ?? []
+  const exc = p.discovery?.exclude ?? []
+  const parts = [inc.length ? `Includes ${inc.join(", ")}` : "", exc.length ? `Excludes ${exc.join(", ")}` : ""].filter(Boolean)
+  return parts.length ? parts.join("; ") : undefined
+}
+
 export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
   const b = breakerLabel(p)
   const h = p.health
+  const name = p.name || p.id
+  const [refreshing, setRefreshing] = useState(false)
   return (
     <div className="row prov">
       <div className="t">
@@ -635,6 +676,11 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
             {h.credit_warning.kind === "exhausted" ? "Out of credit" : "Low credit"}
           </span>
         ) : null}
+        {p.discovery?.enabled ? (
+          <span className="tag tag-mu" title={discoveryTitle(p)}>
+            Discovery
+          </span>
+        ) : null}
       </div>
       <div className="acts">
         <Button className="btn btn-sm" aria-label={`Edit ${p.name || p.id}`} onClick={() => onEdit(p)}>
@@ -652,6 +698,24 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
             notifyOk(`${p.name || p.id} deleted`)
           }}
         />
+        {/* Last, so Edit and Delete keep their place when the actions wrap. */}
+        {p.enabled && p.discovery?.enabled ? (
+          <Button
+            className="btn btn-sm btn-ghost"
+            aria-label={`Refresh models for ${name}`}
+            disabled={refreshing}
+            onClick={async () => {
+              setRefreshing(true)
+              try {
+                await refreshCatalog({ source_kind: "api_provider", source_id: p.id })
+              } finally {
+                setRefreshing(false)
+              }
+            }}
+          >
+            Refresh
+          </Button>
+        ) : null}
       </div>
     </div>
   )

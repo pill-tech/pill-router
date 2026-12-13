@@ -542,11 +542,24 @@ export interface RouteTier {
   target: TierTarget
 }
 
+/** Where discovered models came from: subscription accounts or API providers. */
+export type DiscoveredSourceKind = "subscription" | "api_provider"
+
+/** Where a resolved route came from. `sources` are account ids or API provider ids. */
+export type RouteSource =
+  | { kind: "explicit" }
+  | { kind: "discovered"; source_kind: DiscoveredSourceKind; sources: string[] }
+  | { kind: "wildcard"; pattern: string; builtin: boolean }
+
 export interface ModelRoute {
   model: string
   aliases: string[]
   image_generation: boolean
   tiers: RouteTier[]
+  /** Missing on routers older than model discovery. */
+  efforts?: string[]
+  default_effort?: string | null
+  source?: RouteSource
 }
 
 export interface ModelListEntry {
@@ -555,6 +568,52 @@ export interface ModelListEntry {
   image_generation: boolean
   tiers: number
   health: { available: boolean; targets: number; first?: string | null; reason?: string }
+  /** Missing on routers older than model discovery (every route is then explicit). */
+  source?: "explicit" | "discovered" | "wildcard"
+  discovered_from?: { kind: DiscoveredSourceKind; sources: string[] }
+}
+
+/** A wildcard rule in force. Wildcards route at request time and are never listed as models. */
+export interface ActiveWildcard {
+  pattern: string
+  builtin: boolean
+  /** The provider of a built-in rule. */
+  provider?: Provider | null
+  image_generation: boolean
+}
+
+export interface CatalogStatus {
+  enabled: boolean
+  wildcard_enabled: boolean
+  poll_interval_secs: number
+  stale_ttl_secs: number
+  last_refresh_at: Iso | null
+  discovered_count: number
+}
+
+/** `GET /api/models`. `wildcards` and `catalog` are missing on routers older than model discovery. */
+export interface ModelsListResponse {
+  models: ModelListEntry[]
+  wildcards?: ActiveWildcard[]
+  catalog?: CatalogStatus
+}
+
+/** `POST /api/models/refresh`: ids, counts and plain error words only. */
+export interface CatalogRefreshSummary {
+  enabled: boolean
+  refreshed_sources: Array<{ source_kind: DiscoveredSourceKind; source_id: string; models: number }>
+  discovered_models: number
+  pruned: number
+  last_refresh_at: Iso | null
+  errors: Array<{ source_kind: DiscoveredSourceKind; source_id: string; message: string }>
+  /** Sources whose models only arrive on their own (never asked over the network). */
+  passive_sources?: Array<{ source_kind: DiscoveredSourceKind; source_id: string; provider: Provider }>
+}
+
+/** Body of `POST /api/models/refresh`: empty refreshes every source. */
+export interface CatalogRefreshBody {
+  source_kind?: DiscoveredSourceKind
+  source_id?: string
 }
 
 export type BreakerState = "closed" | "open" | "half_open"
@@ -619,6 +678,16 @@ export interface ProviderBody {
   model_aliases: Record<string, string>
   daily_cap_usd?: number | null
   monthly_cap_usd?: number | null
+  /** Left out, the saved discovery settings stay. */
+  discovery?: ApiProviderDiscovery
+}
+
+/** Opt-in model discovery for one API provider. Empty `include` lets every model through. */
+export interface ApiProviderDiscovery {
+  enabled: boolean
+  include?: string[]
+  exclude?: string[]
+  models_path?: string | null
 }
 
 export interface ApiProvider {
@@ -635,6 +704,8 @@ export interface ApiProvider {
   priority: number
   keys: Array<{ id: string; hint: string }>
   health?: ProviderHealth
+  /** Missing on routers older than model discovery. */
+  discovery?: ApiProviderDiscovery
 }
 
 export type AffinityDecision =
@@ -659,6 +730,8 @@ export interface RouteTestReport {
   session: string | null
   ok: boolean
   error: string | null
+  /** Where the route came from. Missing on routers older than model discovery. */
+  source?: RouteSource | null
   affinity: AffinityDecision | null
   chain: string[]
   selected: string | null

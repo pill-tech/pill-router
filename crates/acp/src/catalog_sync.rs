@@ -548,8 +548,6 @@ async fn send_json(rb: reqwest::RequestBuilder) -> Result<Value, FetchError> {
         .map_err(|_| FetchError::Other("model list is not valid JSON".into()))
 }
 
-/// A transport failure in words, without the URL (which is configured and
-/// may be private) or anything else from the request.
 /// The Codex CLI version reported to the Codex model list:
 /// `pollers.codex_client_version` (trimmed) when set and not blank, else
 /// [`CODEX_CLIENT_VERSION`]. The config validates it as query- and
@@ -563,6 +561,8 @@ pub fn codex_client_version(cfg: &PollerConfig) -> String {
         .to_string()
 }
 
+/// A transport failure in words, without the URL (which is configured and
+/// may be private) or anything else from the request.
 fn transport_message(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "request timed out".into()

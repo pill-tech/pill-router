@@ -1616,6 +1616,42 @@ textarea.input {
   overflow-wrap: anywhere;
 }
 
+/* Quiet facts under the model picker: start-aligned with it, wrapping on phones. */
+.route-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  margin: -8px 0 20px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--mu);
+  overflow-wrap: anywhere;
+}
+.route-meta .mono {
+  color: var(--tx);
+}
+.route-efforts {
+  max-width: 560px;
+  margin-top: 16px;
+}
+
+/* Wildcard fallbacks: pattern, who serves it, and its kind. */
+.wild {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  min-height: 44px;
+  font-size: 13px;
+}
+.wild .mono {
+  overflow-wrap: anywhere;
+}
+.wild .tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 /* ------------------------------------------------------------------ accounts */
 
 .acct {
@@ -3435,6 +3471,10 @@ pre.snippet {
     content: "";
     position: absolute;
     inset: -6px -2px;
+  }
+  /* Wrapped provider actions (Refresh drops under Edit and Delete): 8px + 8px of hit box meet in the gap. */
+  .prov .acts {
+    row-gap: 16px;
   }
 }
 

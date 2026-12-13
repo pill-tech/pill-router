@@ -7,9 +7,13 @@ import type {
   AccountCapacity,
   AccountGrant,
   AccountSwimlane,
+  ActiveWildcard,
   ApiKeyRecord,
   ApiProvider,
+  ApiProviderDiscovery,
   AuthSettings,
+  CatalogRefreshSummary,
+  CatalogStatus,
   ConsumeMode,
   DetailedForecast,
   ErrorEvent,
@@ -18,7 +22,9 @@ import type {
   HourPoint,
   LaneState,
   McpTokenRecord,
+  DiscoveredSourceKind,
   ModelGroupCapacity,
+  ModelListEntry,
   ModelRoute,
   PoolCapacitySnapshot,
   PreviewSkip,
@@ -29,6 +35,7 @@ import type {
   Redemption,
   ResetPolicy,
   RoutePreview,
+  RouteSource,
   RouteTestReport,
   Runway,
   SeriesMoney,
@@ -191,13 +198,14 @@ interface ProviderSeed {
   ttft: number
   aliases: Record<string, string>
   hint: string
+  discovery?: ApiProviderDiscovery
 }
 
 const PROVIDER_SEEDS: ProviderSeed[] = [
   { id: "anthropic-api", name: "Anthropic API", dialect: "anthropic_messages", base_url: "https://api.anthropic.com", daily: 40, monthly: 600, today: 15.4, month: 182.6, ttft: 640, aliases: {}, hint: "sk-…7Q2a" },
   { id: "aws-bedrock", name: "AWS Bedrock", dialect: "anthropic_messages", base_url: "https://bedrock-runtime.us-east-1.amazonaws.com", daily: 25, monthly: 300, today: 0, month: 4.1, ttft: 910, aliases: { "claude-opus-5-5": "anthropic.claude-opus-5-5-v1" }, hint: "AKIA…X3PD" },
   { id: "google-vertex", name: "Google Vertex", dialect: "anthropic_messages", base_url: "https://us-east5-aiplatform.googleapis.com", daily: 25, monthly: 300, today: 0, month: 0, ttft: 880, aliases: {}, hint: "ya29…f81c" },
-  { id: "openrouter", name: "OpenRouter", dialect: "openai_chat", base_url: "https://openrouter.ai/api/v1", daily: null, monthly: null, today: 0, month: 2.3, ttft: 720, aliases: { "claude-opus-5-5": "anthropic/claude-opus-5.5" }, hint: "sk-or…91be" },
+  { id: "openrouter", name: "OpenRouter", dialect: "openai_chat", base_url: "https://openrouter.ai/api/v1", daily: null, monthly: null, today: 0, month: 2.3, ttft: 720, aliases: { "claude-opus-5-5": "anthropic/claude-opus-5.5" }, hint: "sk-or…91be", discovery: { enabled: true, include: ["deepseek-*", "qwen-*"] } },
   { id: "openai-api", name: "OpenAI API", dialect: "openai_responses", base_url: "https://api.openai.com/v1", daily: 30, monthly: 400, today: 8.75, month: 96.2, ttft: 530, aliases: {}, hint: "sk-…m4Lw" },
   { id: "azure-openai", name: "Azure OpenAI", dialect: "openai_chat", base_url: "https://router-east.openai.azure.com", daily: 20, monthly: 200, today: 1.2, month: 18.9, openModels: ["gpt-6-astra-prod"], failures: 5, ttft: 1210, aliases: { "gpt-6-astra": "gpt-6-astra-prod" }, hint: "8f2c…d09e" },
   { id: "gemini-api", name: "Gemini API", dialect: "gemini_native", base_url: "https://generativelanguage.googleapis.com", daily: 20, monthly: 150, today: 0, month: 0, ttft: 470, aliases: {}, hint: "AIza…Qe7k" },
@@ -216,7 +224,7 @@ const ROUTES: ModelRoute[] = [
     { name: null, strategy: "soonest_7d_reset", target: sub("claude_code") },
     { name: null, strategy: "strict_priority", target: apis("anthropic-api", "aws-bedrock") },
   ] },
-  { model: "gpt-6-astra", aliases: [], image_generation: false, tiers: [
+  { model: "gpt-6-astra", aliases: [], image_generation: false, efforts: ["low", "medium", "high"], default_effort: "medium", tiers: [
     { name: null, strategy: "soonest_7d_reset", target: sub("codex") },
     { name: null, strategy: "lowest_cost", target: apis("openai-api", "azure-openai") },
   ] },
@@ -228,6 +236,53 @@ const ROUTES: ModelRoute[] = [
     { name: null, strategy: "strict_priority", target: apis("gemini-api") },
   ] },
 ]
+
+/** A model a source listed on its own: never in the config, shadowed by an explicit route of the same name. */
+interface DiscoveredSeed {
+  route: ModelRoute
+  source_kind: DiscoveredSourceKind
+  sources: string[]
+}
+
+const DISCOVERED: DiscoveredSeed[] = [
+  {
+    route: { model: "gpt-6.3-astra", aliases: [], image_generation: false, efforts: ["low", "medium", "high", "xhigh"], default_effort: "medium", tiers: [
+      { name: null, strategy: "optimal_default", target: sub("codex") },
+    ] },
+    source_kind: "subscription",
+    sources: ["codex-pro-1", "codex-pro-2"],
+  },
+  {
+    route: { model: "deepseek-v4", aliases: [], image_generation: false, efforts: [], default_effort: null, tiers: [
+      { name: null, strategy: "strict_priority", target: apis("openrouter") },
+    ] },
+    source_kind: "api_provider",
+    sources: ["openrouter"],
+  },
+]
+
+/** A custom `[[catalog.wildcards]]` rule with its own tiers. */
+interface CustomWildcard {
+  pattern: string
+  image_generation: boolean
+  tiers: ModelRoute["tiers"]
+}
+
+const CUSTOM_WILDCARDS: CustomWildcard[] = [{ pattern: "qwen-*", image_generation: false, tiers: [{ name: null, strategy: "strict_priority", target: apis("openrouter") }] }]
+
+const BUILTIN_WILDCARDS: Array<{ pattern: string; provider: Provider }> = [
+  { pattern: "gpt-*", provider: "codex" },
+  { pattern: "o1*", provider: "codex" },
+  { pattern: "o3*", provider: "codex" },
+  { pattern: "o4*", provider: "codex" },
+  { pattern: "codex-*", provider: "codex" },
+  { pattern: "claude-*", provider: "claude_code" },
+  { pattern: "gemini-*", provider: "antigravity" },
+  { pattern: "muse-*", provider: "muse" },
+]
+
+/** Models each subscription source lists on a refresh (its whole list, explicit routes included). */
+const LISTED: Partial<Record<Provider, number>> = { codex: 6, claude_code: 5 }
 
 interface ModelUsageSeed {
   model: string
@@ -252,6 +307,9 @@ const state = {
   accounts: SEEDS.map(seedAccount),
   providers: PROVIDER_SEEDS.map(seedProvider),
   routes: structuredClone(ROUTES),
+  discovered: structuredClone(DISCOVERED),
+  customWildcards: structuredClone(CUSTOM_WILDCARDS),
+  catalog: { enabled: true, wildcard_enabled: true, poll_interval_secs: 900, stale_ttl_secs: 604_800, last_refresh_at: at(-0.4) as string | null },
   autoConsume: true,
   perProvider: {} as Partial<Record<Provider, ConsumeMode>>,
   perGrant: { "g-cc5-fable": "hold" } as Record<string, ConsumeMode>,
@@ -320,6 +378,7 @@ function seedProvider(p: ProviderSeed): ApiProvider {
     weight: 1,
     priority: 0,
     keys: [{ id: `${p.id}-k1`, hint: p.hint }],
+    discovery: p.discovery ?? { enabled: false },
     health: {
       id: p.id,
       name: p.name,
@@ -1195,13 +1254,123 @@ const ERRORS: ErrorEvent[] = [
   { ts: at(-9.8), provenance: "local", model: "claude-sonnet-5-5", target: null, status: 400, kind: "invalid_request", message: "Unknown model alias `sonet`" },
 ]
 
+// ---------------------------------------------------------------- model catalog
+
+/** Case-sensitive glob with `*` only, like the router's wildcard and discovery patterns. */
+function glob(pattern: string, name: string): boolean {
+  const re = pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")
+  return new RegExp(`^${re}$`).test(name)
+}
+
+function acceptsModel(d: ApiProviderDiscovery | undefined, model: string): boolean {
+  if (!d?.enabled) return false
+  const inc = d.include ?? []
+  const exc = d.exclude ?? []
+  return (inc.length === 0 || inc.some((g) => glob(g, model))) && !exc.some((g) => glob(g, model))
+}
+
+function explicitRoute(name: string): ModelRoute | undefined {
+  return state.routes.find((r) => r.model === name) ?? state.routes.find((r) => r.aliases.includes(name))
+}
+
+/** Discovered models that route now: not shadowed by an explicit route, API rows filtered live by their provider's settings. */
+function liveDiscovered(): DiscoveredSeed[] {
+  if (!state.catalog.enabled) return []
+  return state.discovered.filter((d) => {
+    if (explicitRoute(d.route.model)) return false
+    if (d.source_kind === "subscription") return true
+    return d.sources.some((id) => {
+      const p = state.providers.find((x) => x.id === id)
+      return !!p && p.enabled && acceptsModel(p.discovery, d.route.model)
+    })
+  })
+}
+
+function activeWildcards(): ActiveWildcard[] {
+  if (!state.catalog.enabled) return []
+  const out: ActiveWildcard[] = state.customWildcards.map((w) => ({ pattern: w.pattern, builtin: false, image_generation: w.image_generation }))
+  if (state.catalog.wildcard_enabled) {
+    for (const b of BUILTIN_WILDCARDS) {
+      if (state.accounts.some((a) => a.provider === b.provider && a.enabled)) out.push({ pattern: b.pattern, builtin: true, provider: b.provider, image_generation: false })
+    }
+  }
+  return out
+}
+
+function catalogStatus(): CatalogStatus {
+  return { ...state.catalog, discovered_count: state.discovered.length }
+}
+
+const WILDCARD_NAME = /^[A-Za-z0-9._:@+-]+$/
+
+/** Explicit (name, then alias) > discovered > wildcard, as the router resolves a name. */
+function resolveRoute(name: string): { route: ModelRoute; source: RouteSource } | null {
+  const e = explicitRoute(name)
+  if (e) return { route: e, source: { kind: "explicit" } }
+  const d = liveDiscovered().find((x) => x.route.model === name)
+  if (d) return { route: d.route, source: { kind: "discovered", source_kind: d.source_kind, sources: d.sources } }
+  if (!WILDCARD_NAME.test(name) || name.includes("..")) return null
+  const w = activeWildcards().find((x) => glob(x.pattern, name))
+  if (!w) return null
+  const tiers = w.builtin
+    ? [{ name: null, strategy: "optimal_default" as const, target: sub(w.provider!) }]
+    : structuredClone(state.customWildcards.find((c) => c.pattern === w.pattern)!.tiers)
+  return { route: { model: name, aliases: [], image_generation: w.image_generation, efforts: [], default_effort: null, tiers }, source: { kind: "wildcard", pattern: w.pattern, builtin: w.builtin } }
+}
+
+function modelsList(): ModelListEntry[] {
+  const entry = (r: ModelRoute, source: "explicit" | "discovered"): ModelListEntry => {
+    const t = routeTest(r.model)
+    return { model: r.model, aliases: r.aliases, image_generation: r.image_generation, tiers: r.tiers.length, source, health: { available: t.ok, targets: t.chain.length, first: t.chain[0] ?? null } }
+  }
+  return [
+    ...state.routes.map((r) => entry(r, "explicit")),
+    ...liveDiscovered().map((d) => ({ ...entry(d.route, "discovered"), discovered_from: { kind: d.source_kind, sources: d.sources } })),
+  ]
+}
+
+function refreshCatalog(b: Record<string, unknown>): CatalogRefreshSummary {
+  const kind = b.source_kind as DiscoveredSourceKind | undefined
+  const id = b.source_id as string | undefined
+  if (kind !== undefined && kind !== "subscription" && kind !== "api_provider") {
+    throw invalid(`argument \`source_kind\`: expected \`subscription\` or \`api_provider\`, got \`${String(kind)}\``)
+  }
+  if (id !== undefined) {
+    const acct = kind !== "api_provider" ? state.accounts.find((a) => a.id === id) : undefined
+    const prov = kind !== "subscription" ? state.providers.find((p) => p.id === id) : undefined
+    if (!acct && !prov) throw new ApiError(404, "not_found", `unknown model source \`${id}\``)
+    if (!acct && prov && !prov.discovery?.enabled) throw invalid(`api provider \`${id}\` does not have discovery enabled`)
+  }
+  const summary: CatalogRefreshSummary = { enabled: state.catalog.enabled, refreshed_sources: [], discovered_models: 0, pruned: 0, last_refresh_at: state.catalog.last_refresh_at, errors: [] }
+  if (!state.catalog.enabled) return summary
+  const wants = (k: DiscoveredSourceKind, sid: string) => (!kind || kind === k) && (!id || id === sid)
+  const passive: NonNullable<CatalogRefreshSummary["passive_sources"]> = []
+  for (const a of state.accounts.filter((x) => x.enabled && wants("subscription", x.id))) {
+    const listed = LISTED[a.provider]
+    if (listed === undefined) passive.push({ source_kind: "subscription", source_id: a.id, provider: a.provider })
+    else summary.refreshed_sources.push({ source_kind: "subscription", source_id: a.id, models: listed })
+  }
+  for (const p of state.providers.filter((x) => x.enabled && x.discovery?.enabled && wants("api_provider", x.id))) {
+    const models = state.discovered.filter((d) => d.source_kind === "api_provider" && d.sources.includes(p.id) && acceptsModel(p.discovery, d.route.model)).length
+    summary.refreshed_sources.push({ source_kind: "api_provider", source_id: p.id, models })
+  }
+  summary.discovered_models = summary.refreshed_sources.reduce((n, r) => n + r.models, 0)
+  state.catalog.last_refresh_at = new Date().toISOString()
+  summary.last_refresh_at = state.catalog.last_refresh_at
+  if (passive.length) summary.passive_sources = passive
+  return summary
+}
+
+const EFFORT = /^[a-z0-9_-]{1,32}$/
+
 // ---------------------------------------------------------------- route test
 
 function routeTest(model: string, session?: string): RouteTestReport {
-  const route = state.routes.find((r) => r.model === model || r.aliases.includes(model))
+  const resolved = resolveRoute(model)
+  const route = resolved?.route
   const accounts = accountsView()
   if (!route) {
-    return { model, session: session ?? null, ok: false, error: `model \`${model}\` not found`, affinity: null, chain: [], selected: null, plan: null, api_tiers: [], skipped: [] }
+    return { model, session: session ?? null, ok: false, error: `model \`${model}\` not found`, source: null, affinity: null, chain: [], selected: null, plan: null, api_tiers: [], skipped: [] }
   }
   const chain: string[] = []
   const skipped: Array<[string, string]> = []
@@ -1254,6 +1423,7 @@ function routeTest(model: string, session?: string): RouteTestReport {
     session: session ?? null,
     ok: chain.length > 0,
     error: chain.length ? null : "no capacity on any tier",
+    source: resolved.source,
     affinity: session ? { decision: "new_binding" } : { decision: "none" },
     chain,
     selected: chain[0] ?? null,
@@ -1383,24 +1553,36 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     return { redemption: rec }
   }
   if (path === "/api/models" && method === "GET") {
-    return {
-      models: state.routes.map((m) => {
-        const r = routeTest(m.model)
-        return { model: m.model, aliases: m.aliases, image_generation: m.image_generation, tiers: m.tiers.length, health: { available: r.ok, targets: r.chain.length, first: r.chain[0] ?? null } }
-      }),
-    }
+    return { models: modelsList(), wildcards: activeWildcards(), catalog: catalogStatus() }
+  }
+  if (path === "/api/models/refresh") {
+    if (method !== "POST") throw new ApiError(405, "unsupported", "method not allowed")
+    return refreshCatalog(b)
   }
   if (seg[1] === "models" && seg[2]) {
     const name = decodeURIComponent(seg[2])
     if (method === "GET") {
-      const r = state.routes.find((m) => m.model === name)
+      const r = resolveRoute(name)
       if (!r) throw notFound(`model \`${name}\``)
-      return r
+      return { ...r.route, source: r.source }
     }
     if (method === "PUT") {
       const tiers = b.tiers as ModelRoute["tiers"] | undefined
       if (!Array.isArray(tiers)) throw invalid("missing argument `tiers`")
-      const route: ModelRoute = { model: name, aliases: (b.aliases as string[]) ?? [], image_generation: !!b.image_generation, tiers }
+      // Like the router: a left-out effort key keeps the explicit route's value (a promoted
+      // discovered route has none yet); `null` or `[]` clears it.
+      const existing = state.routes.find((m) => m.model === name)
+      const effortsGiven = "efforts" in b
+      const efforts = effortsGiven ? ((b.efforts as string[] | null) ?? []) : (existing?.efforts ?? [])
+      // A kept default stays only while it still fits the efforts.
+      const kept = existing?.default_effort ?? null
+      const keptFits = kept !== null && (effortsGiven ? efforts.includes(kept) : efforts.length === 0 || efforts.includes(kept))
+      const default_effort = "default_effort" in b ? ((b.default_effort as string | null) ?? null) : keptFits ? kept : null
+      const bad = efforts.find((e) => !EFFORT.test(e))
+      if (bad !== undefined) throw invalid(`effort \`${bad}\` must be 1-32 characters of a-z, 0-9, _ and -`)
+      if (new Set(efforts).size !== efforts.length) throw invalid("efforts must not repeat")
+      if (default_effort !== null && efforts.length > 0 && !efforts.includes(default_effort)) throw invalid(`default effort \`${default_effort}\` is not one of the efforts`)
+      const route: ModelRoute = { model: name, aliases: (b.aliases as string[]) ?? [], image_generation: !!b.image_generation, efforts, default_effort, tiers }
       const i = state.routes.findIndex((m) => m.model === name)
       if (i >= 0) state.routes[i] = route
       else state.routes.push(route)
@@ -1529,6 +1711,16 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     p.dialect = b.dialect as ApiProvider["dialect"]
     p.base_url = String(b.base_url)
     if (b.model_aliases) p.model_aliases = b.model_aliases as Record<string, string>
+    if (b.discovery && typeof b.discovery === "object") {
+      // Stored like the router: empty lists and a blank path are left out.
+      const d = b.discovery as ApiProviderDiscovery
+      p.discovery = {
+        enabled: !!d.enabled,
+        ...(d.include?.length ? { include: [...d.include] } : {}),
+        ...(d.exclude?.length ? { exclude: [...d.exclude] } : {}),
+        ...(d.models_path ? { models_path: d.models_path } : {}),
+      }
+    }
     if ("daily_cap_usd" in b) p.daily_cap_usd = b.daily_cap_usd as number | null
     if ("monthly_cap_usd" in b) p.monthly_cap_usd = b.monthly_cap_usd as number | null
     for (const k of (b.api_keys as string[] | undefined) ?? []) {
