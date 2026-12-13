@@ -156,6 +156,7 @@ fn discovered(kind: DiscoveredSourceKind, source: &str, model: &str) -> Discover
     DiscoveredModel {
         source_kind: kind,
         source_id: source.into(),
+        origin: Default::default(),
         model_id: model.into(),
         display_name: None,
         image_generation: false,

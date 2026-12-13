@@ -595,20 +595,6 @@ impl PollerLoop {
         self.credential(account).await
     }
 
-    /// A fresh credential after the provider rejected `rejected` (401/403),
-    /// or `None` when it cannot be refreshed.
-    pub async fn refresh_rejected_credential(
-        &self,
-        account: &AccountConfig,
-        rejected: &OAuthCredential,
-    ) -> Option<OAuthCredential> {
-        let refresher = self.refresher.lock().clone()?;
-        refresher
-            .refresh_after_unauthorized(&account.id, rejected.access_token.expose())
-            .await
-            .ok()
-    }
-
     /// Record the models a poll listed (Antigravity's `fetchAvailableModels`)
     /// in the catalog for `account`. A poll that listed none changes nothing.
     fn record_polled_models(&self, account: &AccountConfig, r: &PollResult) {

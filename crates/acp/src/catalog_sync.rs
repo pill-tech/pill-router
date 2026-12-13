@@ -10,18 +10,27 @@
 //! - **Claude Code** accounts: `GET {pollers.anthropic_base_url}/v1/models`
 //!   with the account's OAuth token.
 //! - **API providers** with `discovery.enabled = true` only: the provider's
-//!   model list (dialect default path, or `discovery.models_path`) with its
-//!   own key. The list URL must keep the scheme, host and port of
-//!   `base_url`, checked before any key is attached.
+//!   model list (dialect default path, or `discovery.models_path`) with the
+//!   same headers its completions use (dialect auth from its first stored
+//!   key, if any, then its custom `headers`). The list URL must keep the
+//!   scheme, host and port of `base_url`, checked before any key is
+//!   attached.
 //! - **Antigravity** and **Muse** are never asked over HTTP (ACP-only): their
 //!   models arrive passively, from the quota poll's `fetchAvailableModels`
 //!   payload and from the models a harness offers in `session/new`. A
 //!   refresh reports them under `passive_sources`.
 //!
-//! A source that fails (transport error, timeout, HTTP error, bad JSON, no
-//! credential, an empty list) keeps every row it listed before; the error is
-//! logged and returned without secrets. A good answer replaces the source's
-//! rows (persisted first). Every pass prunes rows older than
+//! Requests go out on this service's own client, which never follows a
+//! redirect and ignores proxy environment variables, so a credential only
+//! ever reaches the host it was meant for.
+//!
+//! A source that fails (transport error, timeout, HTTP error, a rejected
+//! credential, bad JSON, no credential, a list with no usable id) keeps
+//! every row it listed before; the error is logged and returned without
+//! secrets. A model list that rejects a credential (401/403) never triggers
+//! a token refresh: the quota poller owns the refresh rules. A good answer
+//! replaces the source's poll rows (persisted first); rows a harness
+//! offered passively stay. Every pass prunes rows older than
 //! `catalog.stale_ttl_secs`. Discovered models never reach the config file.
 
 use chrono::{DateTime, Utc};
@@ -30,7 +39,9 @@ use parking_lot::Mutex;
 use pill_router_core::catalog::{
     DiscoveredEntry, DiscoveredSourceKind, normalize_effort_pair, stale_cutoff,
 };
-use pill_router_core::config::{AccountConfig, ApiProviderConfig};
+use pill_router_core::config::{
+    ANTHROPIC_API_VERSION, AccountConfig, ApiProviderConfig, api_auth_headers,
+};
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{
     ApiDialect, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider, Vault,
@@ -56,6 +67,20 @@ pub const MAX_LIST_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const CODEX_CLIENT_VERSION: &str = "0.1.0";
 /// Least wait between background passes, whatever the config says.
 pub const MIN_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Connect timeout of the discovery client.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The discovery HTTP client: never follows redirects (a list endpoint
+/// cannot bounce the request, with its credential, to another host) and
+/// ignores ambient proxy environment variables.
+fn discovery_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("discovery http client")
+}
 
 /// What a refresh covers: every source (`None`s), one kind, or one source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -157,12 +182,13 @@ pub struct CatalogSync {
 }
 
 impl CatalogSync {
+    /// The service, with its own no-redirect, no-proxy client (see the
+    /// module docs): callers cannot hand it a laxer one.
     pub fn new(
         config: ConfigStore,
         db: Database,
         pool: Arc<ModelPoolRouter>,
         vault: Arc<Vault>,
-        http: reqwest::Client,
         poller: Arc<PollerLoop>,
     ) -> Self {
         Self {
@@ -170,7 +196,7 @@ impl CatalogSync {
             db,
             pool,
             vault,
-            http,
+            http: discovery_client(),
             poller,
             last_refresh: Mutex::new(None),
             pass: tokio::sync::Mutex::new(()),
@@ -278,17 +304,21 @@ impl CatalogSync {
 
         let now = self.pool.now();
         for (src, listed) in results {
+            // Invalid ids are dropped before anything is replaced: a list
+            // with no usable id (empty, or all garbage) keeps every row.
             let outcome = listed.and_then(|models| {
-                if models.is_empty() {
-                    return Err("listed no models".to_string());
-                }
-                self.pool
+                match self
+                    .pool
                     .catalog()
                     .replace_discovery(&self.db, src.kind(), src.id(), models, now)
-                    .map_err(|e| {
+                {
+                    Ok(0) => Err("listed no usable models".to_string()),
+                    Ok(n) => Ok(n),
+                    Err(e) => {
                         tracing::warn!(source = %src.id(), error = %e, "could not store discovered models");
-                        "could not store the model list".to_string()
-                    })
+                        Err("could not store the model list".to_string())
+                    }
+                }
             });
             match outcome {
                 Ok(n) => {
@@ -322,11 +352,10 @@ impl CatalogSync {
             .sort_by(|a, b| (a.source_kind, &a.source_id).cmp(&(b.source_kind, &b.source_id)));
 
         let cutoff = stale_cutoff(cfg, now);
-        match self.db.prune_discovered_models(cutoff) {
+        match self.pool.catalog().prune_stored(&self.db, cutoff) {
             Ok(n) => summary.pruned = n,
             Err(e) => tracing::warn!(error = %e, "could not prune stale discovered models"),
         }
-        self.pool.catalog().prune(cutoff);
 
         *self.last_refresh.lock() = Some(now);
         summary.last_refresh_at = Some(now);
@@ -341,35 +370,35 @@ impl CatalogSync {
         }
     }
 
+    /// One account's model list. A 401/403 is a plain error: refreshing
+    /// (rotating) the OAuth token here could race a live harness and sign
+    /// the account out, so token refresh stays with the quota poller's
+    /// rules (`account_credential` refreshes only a token near expiry).
     async fn list_account(
         &self,
         cfg: &RouterConfig,
         a: &AccountConfig,
     ) -> Result<Vec<DiscoveredEntry>, String> {
+        // ACP-only providers never get an HTTP model list (checked before
+        // any credential is read).
+        let parse: fn(&Value) -> Vec<DiscoveredEntry> = match a.provider {
+            SubscriptionProvider::Codex => parse_codex_models,
+            SubscriptionProvider::ClaudeCode => parse_anthropic_models,
+            SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
+                return Err("models arrive passively for this provider".to_string());
+            }
+        };
         let cred = self
             .poller
             .account_credential(a)
             .await
             .map_err(|_| "could not read the account credential".to_string())?
             .ok_or_else(|| "account needs to sign in".to_string())?;
-        let first_try = self.fetch_account(cfg, a, &cred).await;
-        let v = match first_try {
-            Err(FetchError::Unauthorized) => {
-                let fresh = self
-                    .poller
-                    .refresh_rejected_credential(a, &cred)
-                    .await
-                    .ok_or_else(|| "account credential was rejected".to_string())?;
-                self.fetch_account(cfg, a, &fresh)
-                    .await
-                    .map_err(FetchError::into_message)?
-            }
-            other => other.map_err(FetchError::into_message)?,
-        };
-        Ok(match a.provider {
-            SubscriptionProvider::Codex => parse_codex_models(&v),
-            _ => parse_anthropic_models(&v),
-        })
+        let v = self
+            .fetch_account(cfg, a, &cred)
+            .await
+            .map_err(FetchError::into_message)?;
+        Ok(parse(&v))
     }
 
     async fn fetch_account(
@@ -395,44 +424,46 @@ impl CatalogSync {
                 }
                 rb
             }
-            _ => {
+            SubscriptionProvider::ClaudeCode => {
                 let base = cfg.pollers.anthropic_base_url.trim_end_matches('/');
                 self.http
                     .get(format!("{base}/v1/models"))
                     .query(&[("limit", "1000")])
                     .bearer_auth(cred.access_token.expose())
-                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .header("anthropic-version", ANTHROPIC_API_VERSION)
                     .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
                     .header("user-agent", anthropic_user_agent(&cfg.pollers))
+            }
+            // ACP-only: never sent anywhere over HTTP.
+            SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
+                return Err(FetchError::Other(
+                    "models arrive passively for this provider".to_string(),
+                ));
             }
         };
         send_json(rb).await
     }
 
+    /// One API provider's model list, sent with exactly the headers its
+    /// completions use ([`api_auth_headers`]): dialect auth from the first
+    /// stored key when there is one (a provider may authenticate with a
+    /// custom header instead), custom headers replacing same-named ones.
     async fn list_api(&self, p: &ApiProviderConfig) -> Result<Vec<DiscoveredEntry>, String> {
         let target = discovery_url(p)?;
+        // `target` passed the host lock in `discovery_url`; only now is a
+        // key read.
         let keys = self
             .db
             .api_provider_key_secrets(&self.vault, &p.id)
             .map_err(|_| "could not read the provider key".to_string())?;
-        let Some((_, key)) = keys.first() else {
-            return Err("provider has no API key".to_string());
-        };
-        // `target` passed the host lock in `discovery_url`; only now does
-        // the key go anywhere.
-        let mut rb = self.http.get(target.clone());
-        for (k, v) in &p.headers {
-            rb = rb.header(k.as_str(), v.as_str());
+        let key = keys.first().map(|(_, k)| k.expose());
+        let mut rb = self.http.get(target);
+        for (k, v) in api_auth_headers(p, key, None) {
+            rb = rb.header(k, v);
         }
-        rb = match p.dialect {
-            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => rb.bearer_auth(key.expose()),
-            ApiDialect::AnthropicMessages => rb
-                .header("x-api-key", key.expose())
-                .header("anthropic-version", ANTHROPIC_VERSION),
-            ApiDialect::GeminiNative => rb
-                .header("x-goog-api-key", key.expose())
-                .query(&[("pageSize", "1000")]),
-        };
+        if p.dialect == ApiDialect::GeminiNative {
+            rb = rb.query(&[("pageSize", "1000")]);
+        }
         let v = send_json(rb).await.map_err(FetchError::into_message)?;
         Ok(match p.dialect {
             ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => parse_openai_models(&v),
@@ -465,9 +496,6 @@ impl CatalogSync {
         })
     }
 }
-
-/// `anthropic-version` sent to model lists.
-pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 enum FetchError {
     Unauthorized,

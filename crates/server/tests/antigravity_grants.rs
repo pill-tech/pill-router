@@ -2396,6 +2396,7 @@ fn discovered_on(account: &str, model: &str) -> pill_router_core::catalog::Disco
     pill_router_core::catalog::DiscoveredModel {
         source_kind: pill_router_core::catalog::DiscoveredSourceKind::Subscription,
         source_id: account.into(),
+        origin: Default::default(),
         model_id: model.into(),
         display_name: None,
         image_generation: false,

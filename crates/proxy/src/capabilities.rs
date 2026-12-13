@@ -584,6 +584,7 @@ target = { kind = "api_provider_pool", providers = ["paid"] }
             |kind, src: &str, id: &str, efforts: &[&str], def: Option<&str>| DiscoveredModel {
                 source_kind: kind,
                 source_id: src.into(),
+                origin: Default::default(),
                 model_id: id.into(),
                 display_name: None,
                 image_generation: false,

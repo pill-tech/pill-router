@@ -537,7 +537,7 @@ while every account is cooling down.
 stays true through a cooldown. `wires` lists the HTTP APIs that accept client-side tools for that
 model, plus `antigravity_grant` when you can lease an Antigravity token for it.
 When the router knows them, `efforts` lists the reasoning efforts a model accepts (lowest first)
-and `default_effort` the one used when a request names none; both are left out otherwise.
+and `default_effort` the provider's default; both are left out otherwise.
 
 ```bash
 curl http://127.0.0.1:8317/v1/capabilities -H 'Authorization: Bearer <api-key>'

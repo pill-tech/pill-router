@@ -192,14 +192,14 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "model_route_set",
-        description: "Create or replace a canonical model route (ordered tiers and per-tier strategy).",
+        description: "Create or replace a canonical model route (ordered tiers and per-tier strategy). Omitted `efforts` / `default_effort` keep the route's current values; `null` or `[]` clears them.",
         admin: true,
         schema: || {
             json!({"type": "object", "required": ["model", "tiers"], "properties": {
                 "model": {"type": "string"},
                 "aliases": {"type": "array", "items": {"type": "string"}},
                 "image_generation": {"type": "boolean"},
-                "efforts": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9_-]{1,32}$"}},
+                "efforts": {"type": ["array", "null"], "items": {"type": "string", "pattern": "^[a-z0-9_-]{1,32}$"}},
                 "default_effort": {"type": ["string", "null"], "pattern": "^[a-z0-9_-]{1,32}$"},
                 "tiers": {"type": "array", "minItems": 1, "items": tier_schema()}
             }})

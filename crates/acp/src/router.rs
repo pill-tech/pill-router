@@ -782,8 +782,10 @@ impl AcpRouter {
     /// Record the models a harness offered in `session/new` for `account`
     /// (passive discovery: no extra RPC). Skipped while the catalog is off,
     /// and when the same list was recorded for the account within
-    /// [`MODEL_CAPTURE_EVERY`]. Rows are added or refreshed, never removed
-    /// (a session may offer only part of what the account can use).
+    /// [`MODEL_CAPTURE_EVERY`]. They are stored as the account's *passive*
+    /// rows: added or refreshed, never removed (a session may offer only
+    /// part of what the account can use), and kept apart from the rows a
+    /// poll lists, whose metadata wins (see `pill_router_core::catalog`).
     pub fn capture_session_models(&self, account: &AccountConfig, created: &Value) {
         use std::hash::{Hash, Hasher};
         if !self.config.current().catalog.enabled {

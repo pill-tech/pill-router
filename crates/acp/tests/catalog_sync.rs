@@ -58,6 +58,9 @@ async fn subscription_mock(seen: Arc<Seen>) -> String {
                     s.headers
                         .lock()
                         .push(("codex-account".into(), h(&hm, "chatgpt-account-id")));
+                    s.headers
+                        .lock()
+                        .push(("codex-auth".into(), h(&hm, "authorization")));
                     if h(&hm, "authorization") != format!("Bearer {CODEX_TOKEN}")
                         || q.get("client_version").map(String::as_str) != Some("0.1.0")
                     {
@@ -154,10 +157,23 @@ struct Env {
     pool: Arc<ModelPoolRouter>,
     sync: Arc<CatalogSync>,
     cfg: ConfigStore,
+    vault: Arc<Vault>,
 }
 
 fn env(sub: &str, api: &str) -> Env {
-    let toml = format!(
+    env_with(sub, api, "", &[], &[])
+}
+
+/// [`env`] plus `extra` config, API keys for `keyed` providers and OAuth
+/// credentials for `creds` accounts.
+fn env_with(
+    sub: &str,
+    api: &str,
+    extra: &str,
+    keyed: &[&str],
+    creds: &[(&str, SubscriptionProvider, &str)],
+) -> Env {
+    let mut toml = format!(
         r#"
         [pollers]
         enabled = false
@@ -220,15 +236,19 @@ fn env(sub: &str, api: &str) -> Env {
         base_url = "{api}/quiet/v1"
         "#
     );
+    toml.push_str(extra);
     let cfg = RouterConfig::parse(&toml).unwrap();
     let config = ConfigStore::new(cfg, None).unwrap();
     let db = Database::open_in_memory().unwrap();
     let vault = Arc::new(Vault::new(MasterKey::generate()));
     let pool = Arc::new(ModelPoolRouter::new(system_clock()));
-    for (id, provider, token) in [
+    for &(id, provider, token) in [
         ("cx-1", SubscriptionProvider::Codex, CODEX_TOKEN),
         ("cc-1", SubscriptionProvider::ClaudeCode, CLAUDE_TOKEN),
-    ] {
+    ]
+    .iter()
+    .chain(creds)
+    {
         db.upsert_account(id, provider, id, "active").unwrap();
         let cred = OAuthCredential {
             access_token: token.into(),
@@ -238,7 +258,7 @@ fn env(sub: &str, api: &str) -> Env {
         db.set_account_credential(&vault, id, &cred.to_secret(), None)
             .unwrap();
     }
-    for p in ["good", "broken", "empty", "quiet"] {
+    for p in ["good", "broken", "empty", "quiet"].iter().chain(keyed) {
         db.add_api_provider_key(&vault, p, &API_KEY.into()).unwrap();
     }
     let poller = Arc::new(PollerLoop::new(
@@ -252,8 +272,7 @@ fn env(sub: &str, api: &str) -> Env {
         config.clone(),
         db.clone(),
         pool.clone(),
-        vault,
-        reqwest::Client::new(),
+        vault.clone(),
         poller,
     ));
     Env {
@@ -261,6 +280,7 @@ fn env(sub: &str, api: &str) -> Env {
         pool,
         sync,
         cfg: config,
+        vault,
     }
 }
 
@@ -346,10 +366,15 @@ async fn refresh_lists_every_source_and_never_wipes_on_failure() {
             .unwrap()
             .contains("HTTP 500")
     );
-    assert_eq!(err_for(&v, "empty").unwrap()["message"], "listed no models");
+    assert_eq!(
+        err_for(&v, "empty").unwrap()["message"],
+        "listed no usable models"
+    );
+    // No stored key: asked with its custom headers only, and the mock
+    // refuses it.
     assert_eq!(
         err_for(&v, "nokey").unwrap()["message"],
-        "provider has no API key"
+        "credential was rejected"
     );
     assert_eq!(
         err_for(&v, "cx-nocred").unwrap()["message"],
@@ -499,4 +524,319 @@ async fn a_hanging_source_times_out_without_blocking_the_rest() {
     assert_eq!(msgs.len(), 2, "{s:?}");
     assert!(msgs.iter().all(|m| m.contains("timed out")), "{msgs:?}");
     assert!(s.refreshed_sources.iter().any(|r| r.source_id == "good"));
+}
+
+/// Header pins, redirects and garbage lists: `/gem/v1beta/models`
+/// (Gemini), `/anth/v1/models` (Anthropic), `/custom/v1/models` (custom
+/// `Authorization` only), `/redirect/v1/models` (302 to `catch`),
+/// `/garbage/v1/models` (only invalid ids).
+async fn header_mock(seen: Arc<Seen>, catch: String) -> String {
+    fn all(hm: &HeaderMap, k: &str) -> String {
+        hm.get_all(k)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+    let app = axum::Router::new()
+        .route(
+            "/gem/v1beta/models",
+            get(
+                |State(s): State<Arc<Seen>>,
+                 axum::extract::RawQuery(q): axum::extract::RawQuery,
+                 hm: HeaderMap| async move {
+                    let mut seen = s.headers.lock();
+                    seen.push(("gem-key".into(), all(&hm, "x-goog-api-key")));
+                    seen.push(("gem-auth".into(), all(&hm, "authorization")));
+                    seen.push(("gem-query".into(), q.unwrap_or_default()));
+                    Json(json!({"models": [
+                        {"name": "models/gemini-9-pro", "displayName": "Gemini 9 Pro",
+                         "supportedGenerationMethods": ["generateContent"]}
+                    ]}))
+                },
+            ),
+        )
+        .route(
+            "/anth/v1/models",
+            get(|State(s): State<Arc<Seen>>, hm: HeaderMap| async move {
+                let mut seen = s.headers.lock();
+                seen.push(("anth-key".into(), all(&hm, "x-api-key")));
+                seen.push(("anth-version".into(), all(&hm, "anthropic-version")));
+                seen.push(("anth-auth".into(), all(&hm, "authorization")));
+                Json(json!({"data": [{"id": "claude-api-9", "display_name": "Claude API 9"}]}))
+            }),
+        )
+        .route(
+            "/custom/v1/models",
+            get(|State(s): State<Arc<Seen>>, hm: HeaderMap| async move {
+                let auth = all(&hm, "authorization");
+                s.headers.lock().push(("custom-auth".into(), auth.clone()));
+                if auth != "Token custom-sentinel" {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                (StatusCode::OK, Json(json!({"data": [{"id": "custom-9"}]})))
+            }),
+        )
+        .route(
+            "/redirect/v1/models",
+            get(move || {
+                let to = format!("{catch}/catch/v1/models");
+                async move { (StatusCode::FOUND, [(axum::http::header::LOCATION, to)]) }
+            }),
+        )
+        .route(
+            "/garbage/v1/models",
+            get(|| async {
+                Json(json!({"data": [{"id": "bad id"}, {"id": "../etc"}, {"id": ""}]}))
+            }),
+        )
+        .with_state(seen);
+    spawn(app).await
+}
+
+/// Where the redirect points: must never be reached.
+async fn catch_mock(seen: Arc<Seen>) -> String {
+    let app = axum::Router::new()
+        .route(
+            "/catch/v1/models",
+            get(|State(s): State<Arc<Seen>>| async move {
+                s.hits.lock().push("catch".into());
+                Json(json!({"data": [{"id": "stolen"}]}))
+            }),
+        )
+        .with_state(seen);
+    spawn(app).await
+}
+
+#[tokio::test]
+async fn api_lists_use_the_data_plane_headers_and_never_follow_redirects() {
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let catch = catch_mock(seen.clone()).await;
+    let hdr = header_mock(seen.clone(), catch).await;
+    let extra = format!(
+        r#"
+        [[api_providers]]
+        id = "gem"
+        dialect = "gemini_native"
+        base_url = "{hdr}/gem"
+        [api_providers.discovery]
+        enabled = true
+
+        [[api_providers]]
+        id = "anth"
+        dialect = "anthropic_messages"
+        base_url = "{hdr}/anth"
+        headers = {{ "Anthropic-Version" = "2099-01-01" }}
+        [api_providers.discovery]
+        enabled = true
+
+        [[api_providers]]
+        id = "custom"
+        dialect = "openai_chat"
+        base_url = "{hdr}/custom/v1"
+        headers = {{ "Authorization" = "Token custom-sentinel" }}
+        [api_providers.discovery]
+        enabled = true
+
+        [[api_providers]]
+        id = "custom-keyed"
+        dialect = "openai_chat"
+        base_url = "{hdr}/custom/v1"
+        headers = {{ "authorization" = "Token custom-sentinel" }}
+        [api_providers.discovery]
+        enabled = true
+
+        [[api_providers]]
+        id = "redirect"
+        dialect = "openai_chat"
+        base_url = "{hdr}/redirect/v1"
+        [api_providers.discovery]
+        enabled = true
+
+        [[api_providers]]
+        id = "garbage"
+        dialect = "openai_chat"
+        base_url = "{hdr}/garbage/v1"
+        [api_providers.discovery]
+        enabled = true
+        "#
+    );
+    let e = env_with(
+        &sub,
+        &api,
+        &extra,
+        &["gem", "anth", "custom-keyed", "redirect", "garbage"],
+        &[],
+    );
+    let cat = e.pool.catalog();
+    // `garbage` listed a real model before; an all-invalid answer keeps it.
+    cat.replace_discovery(
+        &e.db,
+        Kind::ApiProvider,
+        "garbage",
+        vec![DiscoveredEntry::new("keep-9")],
+        e.pool.now(),
+    )
+    .unwrap();
+
+    let s = e.sync.refresh(&RefreshScope::default()).await.unwrap();
+    let v = serde_json::to_value(&s).unwrap();
+    for id in ["gem", "anth", "custom", "custom-keyed"] {
+        assert!(
+            s.refreshed_sources.iter().any(|r| r.source_id == id),
+            "{id}: {v}"
+        );
+    }
+    let headers = seen.headers.lock().clone();
+    let got = |k: &str| -> Vec<String> {
+        headers
+            .iter()
+            .filter(|(hk, _)| hk == k)
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
+    // Gemini: the key only in `x-goog-api-key`, never in the query.
+    assert_eq!(got("gem-key"), vec![API_KEY.to_string()]);
+    assert_eq!(got("gem-auth"), vec![String::new()]);
+    let q = &got("gem-query")[0];
+    assert!(
+        q.contains("pageSize=1000") && !q.contains(API_KEY) && !q.contains("key="),
+        "{q}"
+    );
+    // Anthropic: `x-api-key`, and a pinned `anthropic-version` replaces the
+    // default instead of riding along with it.
+    assert_eq!(got("anth-key"), vec![API_KEY.to_string()]);
+    assert_eq!(got("anth-version"), vec!["2099-01-01".to_string()]);
+    assert_eq!(got("anth-auth"), vec![String::new()]);
+    // A custom Authorization works with no stored key, and replaces the
+    // key's bearer when there is one: exactly one header both times.
+    assert_eq!(
+        got("custom-auth"),
+        vec!["Token custom-sentinel".to_string(); 2]
+    );
+    // A redirect is an error; its target is never asked.
+    assert_eq!(
+        err_for(&v, "redirect").unwrap()["message"],
+        "upstream returned HTTP 302"
+    );
+    assert!(!seen.hits.lock().iter().any(|h| h == "catch"));
+    // An all-invalid list is not a listing: earlier rows stay.
+    assert_eq!(
+        err_for(&v, "garbage").unwrap()["message"],
+        "listed no usable models"
+    );
+    let rows = e.db.list_discovered_models().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r.source_id == "garbage" && r.model_id == "keep-9")
+    );
+    assert!(!rows.iter().any(|r| r.model_id == "stolen"));
+    assert!(!v.to_string().contains(API_KEY));
+}
+
+#[tokio::test]
+async fn a_rejected_oauth_token_is_a_plain_error_and_never_refreshed() {
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let extra = r#"
+        [[accounts]]
+        id = "cx-bad"
+        provider = "codex"
+        "#;
+    let e = env_with(
+        &sub,
+        &api,
+        extra,
+        &[],
+        &[(
+            "cx-bad",
+            SubscriptionProvider::Codex,
+            "codex-wrong-sentinel",
+        )],
+    );
+    let before =
+        e.db.account_credential_secret(&e.vault, "cx-bad")
+            .unwrap()
+            .unwrap();
+    let scope = RefreshScope {
+        source_kind: Some(Kind::Subscription),
+        source_id: Some("cx-bad".into()),
+    };
+    let s = e.sync.refresh(&scope).await.unwrap();
+    assert_eq!(s.errors.len(), 1, "{s:?}");
+    assert_eq!(s.errors[0].message, "credential was rejected");
+    // Asked once, with no retry on a refreshed token.
+    let asked = seen
+        .headers
+        .lock()
+        .iter()
+        .filter(|(k, _)| k == "codex-auth")
+        .count();
+    assert_eq!(asked, 1);
+    let after =
+        e.db.account_credential_secret(&e.vault, "cx-bad")
+            .unwrap()
+            .unwrap();
+    assert_eq!(before.expose(), after.expose(), "credential untouched");
+}
+
+#[tokio::test]
+async fn passive_capture_never_erases_polled_efforts_and_polls_keep_passive_ids() {
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let e = env(&sub, &api);
+    let cat = e.pool.catalog();
+    let codex = RefreshScope {
+        source_kind: Some(Kind::Subscription),
+        source_id: Some("cx-1".into()),
+    };
+    e.sync.refresh(&codex).await.unwrap();
+    let want = (
+        vec!["low".to_string(), "medium".into(), "high".into()],
+        Some("medium".to_string()),
+    );
+    let cfg = e.cfg.current();
+    assert_eq!(
+        cat.discovered_efforts(&cfg, &["gpt-9-codex"], e.pool.now()),
+        want
+    );
+    // The harness offers the model as `<model>/<effort>` ids (no default,
+    // no name) plus an id the poll never lists.
+    let offered = pill_router_acp::catalog_sync::parse_session_models(&json!({
+        "sessionId": "s",
+        "models": {"availableModels": [
+            {"modelId": "gpt-9-codex/low"},
+            {"modelId": "gpt-9-codex/high"},
+            {"modelId": "gpt-9-codex-harness-only", "name": "Harness Only"}
+        ]}
+    }));
+    cat.upsert_discovery(&e.db, Kind::Subscription, "cx-1", offered, e.pool.now())
+        .unwrap();
+    assert_eq!(
+        cat.discovered_efforts(&cfg, &["gpt-9-codex"], e.pool.now()),
+        want,
+        "capture erased the polled default"
+    );
+    // The next poll does not list the harness-only id; it keeps routing.
+    e.sync.refresh(&codex).await.unwrap();
+    assert!(
+        e.pool
+            .resolve_listed_route(&cfg, "gpt-9-codex-harness-only")
+            .is_some()
+    );
+    let polled =
+        e.db.list_discovered_models()
+            .unwrap()
+            .into_iter()
+            .find(|r| {
+                r.model_id == "gpt-9-codex"
+                    && r.origin == pill_router_core::catalog::DiscoveredOrigin::Poll
+            })
+            .unwrap();
+    assert_eq!(polled.display_name.as_deref(), Some("GPT-9 Codex"));
+    assert_eq!(polled.default_effort.as_deref(), Some("medium"));
 }

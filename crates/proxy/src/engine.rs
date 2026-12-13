@@ -1470,35 +1470,8 @@ fn api_url(
     })
 }
 
-/// Upstream headers for an API provider: dialect auth, then custom headers
-/// overriding any same-named header case-insensitively (no duplicates).
-pub(crate) fn auth_headers(
-    p: &ApiProviderConfig,
-    key: Option<&str>,
-    beta: Option<&str>,
-) -> Vec<(String, String)> {
-    let mut h: Vec<(String, String)> = Vec::new();
-    if let Some(k) = key {
-        match p.dialect {
-            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => {
-                h.push(("authorization".into(), format!("Bearer {k}")))
-            }
-            ApiDialect::AnthropicMessages => h.push(("x-api-key".into(), k.to_string())),
-            ApiDialect::GeminiNative => h.push(("x-goog-api-key".into(), k.to_string())),
-        }
-    }
-    if p.dialect == ApiDialect::AnthropicMessages {
-        h.push(("anthropic-version".into(), "2023-06-01".into()));
-        if let Some(b) = beta.filter(|b| !b.is_empty()) {
-            h.push(("anthropic-beta".into(), b.to_string()));
-        }
-    }
-    for (k, v) in &p.headers {
-        h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
-        h.push((k.clone(), v.clone()));
-    }
-    h
-}
+/// Upstream headers for an API provider (shared with model discovery).
+pub(crate) use pill_router_core::config::api_auth_headers as auth_headers;
 
 /// Make a streaming OpenAI chat request report usage. Returns `true` when the
 /// router added it (the client did not ask), so the usage-only final chunk

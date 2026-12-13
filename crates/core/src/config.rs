@@ -718,6 +718,42 @@ impl ApiProviderConfig {
     }
 }
 
+/// `anthropic-version` sent to Anthropic-dialect providers.
+pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+
+/// Upstream headers for an API provider (completions and model lists
+/// alike): dialect auth (when a key is given), then custom `headers`
+/// replacing any same-named header case-insensitively, so there are never
+/// duplicates and a provider may authenticate with a custom header and no
+/// stored key at all.
+pub fn api_auth_headers(
+    p: &ApiProviderConfig,
+    key: Option<&str>,
+    beta: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut h: Vec<(String, String)> = Vec::new();
+    if let Some(k) = key {
+        match p.dialect {
+            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => {
+                h.push(("authorization".into(), format!("Bearer {k}")))
+            }
+            ApiDialect::AnthropicMessages => h.push(("x-api-key".into(), k.to_string())),
+            ApiDialect::GeminiNative => h.push(("x-goog-api-key".into(), k.to_string())),
+        }
+    }
+    if p.dialect == ApiDialect::AnthropicMessages {
+        h.push(("anthropic-version".into(), ANTHROPIC_API_VERSION.into()));
+        if let Some(b) = beta.filter(|b| !b.is_empty()) {
+            h.push(("anthropic-beta".into(), b.to_string()));
+        }
+    }
+    for (k, v) in &p.headers {
+        h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
+        h.push((k.clone(), v.clone()));
+    }
+    h
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1917,5 +1953,55 @@ mod tests {
         store.update(|_| Ok(())).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn api_auth_headers_let_custom_headers_replace_dialect_ones_without_duplicates() {
+        let provider = |dialect: &str, headers: &str| -> ApiProviderConfig {
+            toml::from_str(&format!(
+                "id = \"p\"\ndialect = \"{dialect}\"\nbase_url = \"https://h.example.invalid\"\n[headers]\n{headers}"
+            ))
+            .unwrap()
+        };
+        let names = |h: &[(String, String)]| -> Vec<String> {
+            h.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
+        };
+
+        let openai = provider("openai_chat", "");
+        let h = api_auth_headers(&openai, Some("k1"), None);
+        assert_eq!(h, vec![("authorization".into(), "Bearer k1".into())]);
+
+        // A custom `Authorization` wins over the key, case-insensitively.
+        let custom = provider(
+            "openai_chat",
+            "Authorization = \"Token t\"\nX-Extra = \"1\"",
+        );
+        let h = api_auth_headers(&custom, Some("k1"), None);
+        assert_eq!(names(&h), vec!["authorization", "x-extra"]);
+        assert!(h.contains(&("Authorization".into(), "Token t".into())));
+        // Keyless providers that authenticate with a custom header.
+        let h = api_auth_headers(&custom, None, None);
+        assert_eq!(names(&h), vec!["authorization", "x-extra"]);
+
+        let anthropic = provider("anthropic_messages", "Anthropic-Version = \"2099-01-01\"");
+        let h = api_auth_headers(&anthropic, Some("k2"), Some("b1"));
+        assert_eq!(
+            names(&h),
+            vec!["x-api-key", "anthropic-beta", "anthropic-version"]
+        );
+        assert!(h.contains(&("Anthropic-Version".into(), "2099-01-01".into())));
+        let plain = provider("anthropic_messages", "");
+        let h = api_auth_headers(&plain, Some("k2"), None);
+        assert_eq!(
+            h,
+            vec![
+                ("x-api-key".into(), "k2".into()),
+                ("anthropic-version".into(), ANTHROPIC_API_VERSION.into())
+            ]
+        );
+
+        let gemini = provider("gemini_native", "");
+        let h = api_auth_headers(&gemini, Some("k3"), None);
+        assert_eq!(h, vec![("x-goog-api-key".into(), "k3".into())]);
     }
 }

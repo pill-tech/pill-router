@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn v4_rows_survive_v5_and_read_without_efforts() {
+    fn v4_rows_survive_v5_as_poll_rows_and_read_without_efforts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v4.db");
         {
@@ -223,6 +223,11 @@ mod tests {
         let rows = db.list_discovered_models().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "gpt-9");
+        assert_eq!(
+            rows[0].origin,
+            crate::catalog::DiscoveredOrigin::Poll,
+            "rows from before v5 came from polls"
+        );
         assert!(rows[0].efforts.is_empty());
         assert_eq!(rows[0].default_effort, None);
         // Malformed effort JSON degrades to none instead of hiding the row.

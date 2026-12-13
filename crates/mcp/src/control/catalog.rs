@@ -273,11 +273,9 @@ impl ControlPlane {
         let wiped = self.db.delete_account(&id)?;
         // What it discovered goes too: an account re-added under this id
         // must not inherit discoveries it never made.
-        self.db
-            .delete_discovered_source(DiscoveredSourceKind::Subscription, &id)?;
         self.router
             .catalog()
-            .remove_source(DiscoveredSourceKind::Subscription, &id);
+            .forget_source(&self.db, DiscoveredSourceKind::Subscription, &id)?;
         self.router.quotas().remove(&id);
         self.router.locks().clear(&account_key(&id));
         // Its per-model locks too, so a later account with this id starts clean.
@@ -380,27 +378,61 @@ impl ControlPlane {
 
     pub async fn model_route_set(&self, args: Value) -> Result<Value, ControlError> {
         let model: String = arg(&args, "model")?;
+        let model_name = model.clone();
         let tiers: Vec<RouteTier> = arg(&args, "tiers")?;
         let aliases: Vec<String> = opt_arg(&args, "aliases")?.unwrap_or_default();
         let image_generation: bool = opt_arg(&args, "image_generation")?.unwrap_or(false);
-        let efforts: Vec<String> = opt_arg(&args, "efforts")?.unwrap_or_default();
-        let default_effort: Option<String> = opt_arg(&args, "default_effort")?;
-        let route = ModelRoute {
-            model: model.clone(),
-            aliases,
-            image_generation,
-            efforts,
-            default_effort,
-            tiers,
+        // Effort overrides: an absent key keeps the route's current value
+        // (callers that only edit tiers, like the portal, must not wipe
+        // them); `null` or `[]` clears it.
+        let efforts: Option<Vec<String>> = match args.get("efforts") {
+            None => None,
+            Some(Value::Null) => Some(Vec::new()),
+            Some(_) => opt_arg(&args, "efforts")?,
         };
-        let r2 = route.clone();
-        self.config.update(move |c| {
-            match c.models.iter_mut().find(|m| m.model == r2.model) {
-                Some(m) => *m = r2,
-                None => c.models.push(r2),
+        let default_effort: Option<Option<String>> = match args.get("default_effort") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(_) => Some(opt_arg(&args, "default_effort")?),
+        };
+        let next = self.config.update(move |c| {
+            let existing = c.models.iter().find(|m| m.model == model);
+            let efforts_given = efforts.is_some();
+            let efforts = efforts
+                .or_else(|| existing.map(|m| m.efforts.clone()))
+                .unwrap_or_default();
+            let default_effort = match default_effort {
+                Some(d) => d,
+                // Kept only while it still fits the efforts: a new effort
+                // list without it drops the old default.
+                None => existing.and_then(|m| m.default_effort.clone()).filter(|d| {
+                    if efforts_given {
+                        efforts.contains(d)
+                    } else {
+                        efforts.is_empty() || efforts.contains(d)
+                    }
+                }),
+            };
+            let route = ModelRoute {
+                model: model.clone(),
+                aliases,
+                image_generation,
+                efforts,
+                default_effort,
+                tiers,
+            };
+            match c.models.iter_mut().find(|m| m.model == route.model) {
+                Some(m) => *m = route,
+                None => c.models.push(route),
             }
             Ok(())
         })?;
+        let route = next
+            .models
+            .iter()
+            .find(|m| m.model == model_name)
+            .cloned()
+            .ok_or_else(|| ControlError::NotFound(format!("model `{model_name}`")))?;
         // The names now route explicitly: forget any earlier "no such model".
         let catalog = self.router.catalog();
         for name in std::iter::once(&route.model).chain(&route.aliases) {
@@ -666,11 +698,9 @@ impl ControlPlane {
         self.db.delete_api_provider(&id)?;
         // Its discoveries go too: a provider re-created under this id must
         // not inherit models it never listed.
-        self.db
-            .delete_discovered_source(DiscoveredSourceKind::ApiProvider, &id)?;
         self.router
             .catalog()
-            .remove_source(DiscoveredSourceKind::ApiProvider, &id);
+            .forget_source(&self.db, DiscoveredSourceKind::ApiProvider, &id)?;
         // A provider re-created under this id starts without old verdicts.
         self.proxy.pool.clear_credit_state(&id);
         Ok(json!({

@@ -300,7 +300,6 @@ pub fn bootstrap(
         db.clone(),
         pool.clone(),
         vault.clone(),
-        http.clone(),
         poller.clone(),
     ));
 
@@ -506,7 +505,11 @@ pub async fn serve(
     // Model discovery: a first pass right away (in the background, never
     // delaying startup), then every `catalog.poll_interval_secs`. Each pass
     // checks `catalog.enabled`, so the switch applies without a restart.
-    services.catalog_sync.clone().spawn(stop_rx.clone());
+    // Like quota polling, it never runs in the background while
+    // `pollers.enabled = false` (a manual refresh still works).
+    if cfg.pollers.enabled {
+        services.catalog_sync.clone().spawn(stop_rx.clone());
+    }
     services
         .scheduler
         .clone()

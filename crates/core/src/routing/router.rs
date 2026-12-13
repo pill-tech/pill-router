@@ -2084,6 +2084,7 @@ mod tests {
         r.catalog().upsert_models([DiscoveredModel {
             source_kind: DiscoveredSourceKind::Subscription,
             source_id: "a".into(),
+            origin: Default::default(),
             model_id: "claude-fable-9".into(),
             display_name: None,
             image_generation: false,
