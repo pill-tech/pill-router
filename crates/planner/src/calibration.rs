@@ -207,9 +207,10 @@ pub fn nominal_tier_weight(tier: &str) -> f64 {
         "" | "pro" | "plus" | "standard" | "individual" => 1.0,
         "team" => 1.5,
         "business" | "enterprise" => 2.0,
-        "max_5x" | "max5x" | "max" => 5.0,
+        "max_5x" | "max5x" | "max" | "promax" | "pro_max" => 5.0,
         "max_20x" | "max20x" => 20.0,
-        "ultra" => 10.0,
+        // Google AI Ultra, as Antigravity reports it (`g1-ultra-tier`).
+        "ultra" | "g1_ultra_tier" | "g1_ultra" | "ai_ultra" => 10.0,
         other => {
             // `<n>x` style tiers, e.g. "10x".
             other
@@ -872,6 +873,16 @@ mod tests {
     fn tier_weights() {
         assert_eq!(nominal_tier_weight("max_20x"), 20.0);
         assert_eq!(nominal_tier_weight("Max-5x"), 5.0);
+        assert_eq!(nominal_tier_weight("promax"), 5.0);
+        assert_eq!(nominal_tier_weight("Pro-Max"), 5.0);
+        assert_eq!(nominal_tier_weight("pro_max"), 5.0);
+        assert_eq!(nominal_tier_weight("ultra"), 10.0);
+        assert_eq!(nominal_tier_weight("g1-ultra-tier"), 10.0);
+        assert_eq!(nominal_tier_weight("g1_ultra_tier"), 10.0);
+        assert_eq!(nominal_tier_weight("g1-ultra"), 10.0);
+        assert_eq!(nominal_tier_weight("AI-Ultra"), 10.0);
+        // Unknown named tiers stay at the base weight.
+        assert_eq!(nominal_tier_weight("g1-pro-tier"), 1.0);
         assert_eq!(nominal_tier_weight("10x"), 10.0);
         assert_eq!(nominal_tier_weight("mystery"), 1.0);
         // Non-finite numbers never become weights.
