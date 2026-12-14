@@ -36,7 +36,7 @@ import {
 } from "../lib/capacity"
 import { skipReason } from "../lib/format"
 import { invalidate } from "../lib/resource"
-import { Forecast, coveredDelta, coveredHeadline, firstShort, forecastPath, paidDelta, previewHeadline, resetDryRunSupport, span, whatIfActive } from "../views/Forecast"
+import { Forecast, coveredDelta, coveredHeadline, firstShort, forecastPath, paidDelta, previewHeadline, span, whatIfActive } from "../views/Forecast"
 import { Overview } from "../views/Overview"
 import { openGroups, stubFetchWithDemo, type Call } from "./fetch-demo"
 
@@ -57,7 +57,6 @@ beforeEach(() => {
   calls = stubFetchWithDemo()
   window.history.replaceState(null, "", "/")
   vi.clearAllMocks()
-  resetDryRunSupport()
 })
 afterEach(() => vi.unstubAllGlobals())
 
@@ -295,7 +294,7 @@ describe("routing priority and resting", () => {
     expect(priorityToast("X", "save_for_last")).toBe("X is saved for last")
   })
 
-  test("arrow keys only move focus between priorities: nothing is sent until a click, Space or Enter", async () => {
+  test("arrow keys never change the priority: nothing is sent until a click, Space or Enter", async () => {
     const user = userEvent.setup()
     render(<Overview />)
     await user.click(await screen.findByRole("button", { name: "Claude Max #1 details" }))
@@ -702,14 +701,15 @@ describe("preview reset", () => {
     const spends = () => calls.filter((c) => c.method === "POST" && c.url.includes("/spend"))
     expect(probes()).toHaveLength(1)
     expect(spends()).toHaveLength(0)
-    // The answer is kept for the session: another try asks nothing and still posts nothing.
+    // Nothing is remembered: every try checks again, and still posts nothing.
     await user.click(within(row).getByRole("button", { name: "Hide preview: Weekly reset on Claude Max #1" }))
     await user.click(within(row).getByRole("button", { name: "Preview reset: Weekly reset on Claude Max #1" }))
     expect(await within(row).findByText("Previewing a reset needs a newer router.")).toBeInTheDocument()
+    expect(probes()).toHaveLength(2)
     const other = (await screen.findByText("Week restart · OpenAI Pro #1")).closest(".row") as HTMLElement
     await user.click(within(other).getByRole("button", { name: "Preview reset: Week restart on OpenAI Pro #1" }))
     expect(await within(other).findByText("Previewing a reset needs a newer router.")).toBeInTheDocument()
-    expect(calls.filter((c) => c.url.startsWith("/api/forecast?horizon_hours=1&"))).toHaveLength(1)
+    expect(calls.filter((c) => c.url.startsWith("/api/forecast?horizon_hours=1&"))).toHaveLength(3)
     expect(spends()).toHaveLength(0)
     expect(toastMock.error).not.toHaveBeenCalled()
   })
@@ -729,7 +729,7 @@ describe("preview reset", () => {
     expect(row).not.toHaveTextContent(/Same, not within|No change/)
   })
 
-  test("a what-if already answered in this session is proof enough: no extra check", async () => {
+  test("a what-if already answered is no proof: every preview checks first", async () => {
     const user = userEvent.setup()
     render(<Forecast />)
     await screen.findByRole("slider")
@@ -738,10 +738,81 @@ describe("preview reset", () => {
     await waitFor(() => expect(within(panel).getByText("Covered hours")).toBeInTheDocument())
     await openGroups()
     const row = (await screen.findByText("Weekly reset · Claude Max #1")).closest(".row") as HTMLElement
-    await user.click(within(row).getByRole("button", { name: "Preview reset: Weekly reset on Claude Max #1" }))
-    await within(row).findByRole("region", { name: "Preview: Weekly reset on Claude Max #1" })
-    expect(calls.some((c) => c.url.startsWith("/api/forecast?horizon_hours=1&"))).toBe(false)
-    expect(calls.some((c) => c.method === "POST" && c.url === "/api/resets/g-cc1-weekly/spend?dry_run=1")).toBe(true)
+    const probeUrl = "/api/forecast?horizon_hours=1&preview_grant_id=g-cc1-weekly"
+    const postUrl = "/api/resets/g-cc1-weekly/spend?dry_run=1"
+    for (let n = 1; n <= 2; n++) {
+      await user.click(within(row).getByRole("button", { name: "Preview reset: Weekly reset on Claude Max #1" }))
+      await within(row).findByRole("region", { name: "Preview: Weekly reset on Claude Max #1" })
+      const probes = calls.flatMap((c, k) => (c.method === "GET" && c.url === probeUrl ? [k] : []))
+      const posts = calls.flatMap((c, k) => (c.method === "POST" && c.url === postUrl ? [k] : []))
+      expect(probes).toHaveLength(n)
+      expect(posts).toHaveLength(n)
+      expect(probes[n - 1]!).toBeLessThan(posts[n - 1]!)
+      await user.click(within(row).getByRole("button", { name: "Hide preview: Weekly reset on Claude Max #1" }))
+    }
+  })
+
+  test("a rollback under an open tab: once forecasts lose the what-if, a preview posts nothing", async () => {
+    const user = userEvent.setup()
+    render(<Forecast />)
+    await openGroups()
+    const row = (await screen.findByText("Weekly reset · Claude Max #1")).closest(".row") as HTMLElement
+    const open = () => user.click(within(row).getByRole("button", { name: "Preview reset: Weekly reset on Claude Max #1" }))
+    await open()
+    const out = await within(row).findByRole("region", { name: "Preview: Weekly reset on Claude Max #1" })
+    expect(within(out).getByText("Covered hours")).toBeInTheDocument()
+    const first = calls.find((c) => c.method === "POST" && c.url === "/api/resets/g-cc1-weekly/spend?dry_run=1")
+    expect(first).toBeDefined()
+    await user.click(within(row).getByRole("button", { name: "Hide preview: Weekly reset on Claude Max #1" }))
+    // The router is rolled back: forecasts answer with no what-if, and a spend would really spend.
+    const live = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=168")
+    expect(live.what_if).toBeUndefined()
+    const after = stubFetchWithDemo({ "GET /api/forecast": live })
+    await open()
+    expect(await within(row).findByText("Previewing a reset needs a newer router.")).toBeInTheDocument()
+    expect(after.filter((c) => c.method === "GET" && c.url === "/api/forecast?horizon_hours=1&preview_grant_id=g-cc1-weekly")).toHaveLength(1)
+    expect(after.filter((c) => c.method === "POST" && c.url.includes("/spend"))).toHaveLength(0)
+    expect(within(row).queryByText("Covered hours")).toBeNull()
+    expect(toastMock.error).not.toHaveBeenCalled()
+  })
+
+  test("a preview reply that lands after a policy change is dropped", async () => {
+    const inner = globalThis.fetch
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let held = false
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/spend?dry_run=1")) {
+        held = true
+        await gate
+      }
+      return inner(input, init)
+    })
+    const user = userEvent.setup()
+    render(<Forecast />)
+    await openGroups()
+    const row = (await screen.findByText("Weekly reset · Claude Max #1")).closest(".row") as HTMLElement
+    const button = () => within(row).getByRole("button", { name: /^(Preview reset|Hide preview): Weekly reset on Claude Max #1$/ })
+    await user.click(button())
+    await waitFor(() => expect(held).toBe(true))
+    expect(button()).toBeDisabled()
+    const policy = within(row).getByRole("radiogroup", { name: "Policy for Weekly reset on Claude Max #1" })
+    await user.click(within(policy).getByRole("radio", { name: "Hold" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url === "/api/resets/policy")).toBe(true))
+    expect(button()).toBeEnabled()
+    release()
+    await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url === "/api/resets/g-cc1-weekly/spend?dry_run=1")).toBe(true))
+    // Let the late reply settle: it must not open a preview read under the old policy.
+    await new Promise((r) => setTimeout(r, 50))
+    expect(within(row).queryByRole("region")).toBeNull()
+    expect(button()).toHaveAccessibleName("Preview reset: Weekly reset on Claude Max #1")
+    expect(button()).toHaveAttribute("aria-expanded", "false")
+    expect(button()).toBeEnabled()
+    expect(toastMock.error).not.toHaveBeenCalled()
+    // Back to the default, so later tests see the seed.
+    await waitFor(() => expect(within(policy).getByRole("radio", { name: "Hold" })).toBeChecked())
+    await user.click(within(policy).getByRole("radio", { name: "Default" }))
+    await waitFor(() => expect(within(policy).getByRole("radio", { name: "Default" })).toBeChecked())
   })
 
   test("the preview is labelled with the planner's horizon, not the chart's", async () => {
@@ -805,6 +876,14 @@ describe("preview reset", () => {
     expect(p.summary.endsWith(HOLD_NOTE)).toBe(true)
     const ok = await demoFetch<ResetPreview>("POST", "/api/resets/g-codex1-restart/spend?dry_run=1")
     expect(ok).toMatchObject({ on_hold: false, redeemable_now: true })
+    // A turned-off account gets the router's own sentence.
+    await demoFetch("PATCH", "/api/accounts/codex-pro-1", { enabled: false })
+    try {
+      const off = await demoFetch<ResetPreview>("POST", "/api/resets/g-codex1-restart/spend?dry_run=1")
+      expect(off.summary).toBe("This account is turned off or needs sign-in: using this reset refills it, but nothing draws on it until it is active again.")
+    } finally {
+      await demoFetch("PATCH", "/api/accounts/codex-pro-1", { enabled: true })
+    }
     const accts = await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
     expect(accts.accounts.flatMap((a) => a.grants.map((g) => g.id))).toEqual(expect.arrayContaining(["g-cc5-fable", "g-codex1-restart"]))
   })

@@ -305,9 +305,9 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   is hollow and hatched (trapped). It never carries Next, and in Wall mode it sits in its own
   collapsed Resting group, never under Ready. The provider summary counts it ("2 resting").
 - **Routing priority:** set in the account drawer with four wrap-safe pills (Use first · Normal ·
-  Save for last · Rest; a pill group, not a radio group, so arrow keys only move focus and a change
-  commits on a click, Space or Enter) and one muted line on how it applies: new sessions follow it,
-  running sessions stay put until they end or fail over, and Rest moves them at once. Rows carry a
+  Save for last · Rest; a pill group, not a radio group, so arrow keys never change it; a click,
+  Space or Enter does) and one muted line on how it applies: new sessions follow it, running
+  sessions stay put until they end or fail over, and Rest moves them at once. Rows carry a
   quiet `tag-mu` pill for Use first or Save for last (12px, never Signal); Normal and Rest carry
   none (Rest reads in the state column).
 - **Next:** the badge marks the router's `route_rank` 0 (0-based: 0 is the next account served).

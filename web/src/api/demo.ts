@@ -1009,15 +1009,21 @@ function resetPreview(id: string): ResetPreview {
   const after = simulate(acct.provider, horizon, false, caps, { preview: id })
   const d = deltaOf([before], [after], [apiFallback(acct.provider)])
   const onHold = effectiveMode({ id }, acct.provider) === "hold"
-  const resting = (acct.routing_priority ?? "normal") === "rest"
+  // Like the router: an account that is off or signed out says so before rest does.
+  const off = !acct.enabled || acct.needs_signin
+  const resting = !off && (acct.routing_priority ?? "normal") === "rest"
   const usd = USD_WEEK[acct.provider] * tierWeight(acct.plan_tier)
   const week = acct.buckets.find((b) => b.key === "seven_day")
   const recovered = r2(((week?.used_pct ?? 50) / 100) * usd)
-  // Worded like the router: "Using it now: …" with the hold note and no closing stop; a resting account's own
+  // Worded like the router: "Using it now: …" with the hold note and no closing stop; an inactive account's own
   // sentence ends with one.
-  let summary = resting ? "This account is set to rest: using this reset refills it, but nothing draws on it until it is back in rotation" : `Using it now: ${d.summary}`
+  let summary = off
+    ? "This account is turned off or needs sign-in: using this reset refills it, but nothing draws on it until it is active again"
+    : resting
+      ? "This account is set to rest: using this reset refills it, but nothing draws on it until it is back in rotation"
+      : `Using it now: ${d.summary}`
   if (onHold) summary += ". It is on hold, so it will not be used until its policy changes"
-  if (resting) summary += "."
+  if (off || resting) summary += "."
   // A grant that can't be used now gets the router's own sentence, with no hold note.
   if (!g.usable_now)
     summary = g.requires_limit ? "This reset only works once the account reaches its limit, and it has not yet." : "This reset cannot be used right now (paused, expired, cooling down or used up)."

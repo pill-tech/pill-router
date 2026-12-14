@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import { Toggle } from "@ui-sdk/react/toggle"
@@ -218,27 +218,13 @@ export function previewHeadline(pv: ResetPreview): string {
 
 /**
  * Whether this router previews a reset without spending it. Older routers ignore `dry_run` and spend the grant,
- * so it is proven with a read-only forecast first: what-if and the dry run shipped together, and an older router
- * answers a what-if with no `what_if`. Null until known; kept for the session.
+ * so every preview is preceded by a read-only forecast: what-if and the dry run shipped together, and an older
+ * router answers a what-if with no `what_if`. Never remembered: an open tab outlives an upgrade or a rollback.
  */
-let dryRunSupport: boolean | null = null
-
-/** Forgets what the session learned about dry runs (tests start clean). */
-export function resetDryRunSupport(): void {
-  dryRunSupport = null
-}
-
-/** A forecast that answered a what-if proves the router knows dry runs. */
-export function noteForecast(fc: Pick<DetailedForecast, "what_if"> | undefined): void {
-  if (fc?.what_if != null) dryRunSupport = true
-}
-
 async function canDryRun(grantId: string): Promise<boolean> {
-  if (dryRunSupport !== null) return dryRunSupport
   const q = new URLSearchParams({ horizon_hours: "1", preview_grant_id: grantId })
   const fc = await get<DetailedForecast>(`/api/forecast?${q.toString()}`)
-  dryRunSupport = fc?.what_if != null
-  return dryRunSupport
+  return fc?.what_if != null
 }
 
 /** The router can't preview a reset without spending it. */
@@ -250,8 +236,8 @@ export class PreviewUnsupported extends Error {
 }
 
 /**
- * `POST /api/resets/{id}/spend?dry_run=1`: read-only, nothing is spent. Never sent before a read-only forecast
- * has shown the router knows dry runs; a reply that isn't a dry run is an error, never a preview.
+ * `POST /api/resets/{id}/spend?dry_run=1`: read-only, nothing is spent. Never sent unless a read-only forecast
+ * just showed the router knows dry runs; a reply that isn't a dry run is an error, never a preview.
  */
 export async function previewReset(grantId: string): Promise<ResetPreview> {
   if (!(await canDryRun(grantId))) throw new PreviewUnsupported()
@@ -334,21 +320,31 @@ function PlanRow({
   const [pv, setPv] = useState<ResetPreview | null>(null)
   const [unsupported, setUnsupported] = useState(false)
   const [busy, setBusy] = useState(false)
+  // Bumped on every open and close: a reply that lands after the preview was closed (a policy change) is dropped.
+  const gen = useRef(0)
   const closePreview = () => {
+    gen.current++
     setPv(null)
     setUnsupported(false)
+    setBusy(false)
     if (onChart) setOnChart(false)
   }
   const togglePreview = async () => {
     if (pv || unsupported) return closePreview()
+    const mine = ++gen.current
     setBusy(true)
     try {
-      setPv(await previewReset(g.id))
+      const res = await previewReset(g.id)
+      if (gen.current === mine) setPv(res)
     } catch (e) {
-      if (e instanceof PreviewUnsupported) setUnsupported(true)
-      else notifyError(e, "Couldn't preview this reset")
+      if (e instanceof PreviewUnsupported) {
+        if (gen.current === mine) setUnsupported(true)
+      } else {
+        // Still said when stale: a reply that isn't a preview may mean the reset was used.
+        notifyError(e, "Couldn't preview this reset")
+      }
     } finally {
-      setBusy(false)
+      if (gen.current === mine) setBusy(false)
     }
   }
   const open = !!pv || unsupported
@@ -627,7 +623,6 @@ export function Forecast() {
   const fc = forecast.data
   useEffect(() => {
     if (fc) setCatalog((prev) => mergeCatalog(prev, fc))
-    noteForecast(fc)
   }, [fc])
   const accts = accounts.data?.accounts ?? []
   // A group stays picked only while the new provider still reports it; offline accounts only on that provider.
@@ -799,7 +794,7 @@ export function Forecast() {
               ) : wi ? (
                 <>
                   <span className="wi-sum num">{coveredHeadline(wi.delta)}</span>
-                  <span className="wi-basis mu">{whatIf.preview && (whatIf.demand !== "1" || whatIf.offline.length > 0) ? "Compared with the same what-if without this reset" : "Compared with the live forecast"}</span>
+                  <span className="wi-basis mu">{wi.preview_grant_id != null && (wi.demand_multiplier !== 1 || wi.offline_accounts.length > 0) ? "Compared with the same what-if without this reset" : "Compared with the live forecast"}</span>
                   <DeltaFigures d={wi.delta} horizonLabel={hLabel} />
                 </>
               ) : fc && !forecast.loading ? (

@@ -214,8 +214,8 @@ export function AccountDrawer({
             {a.routing_priority !== undefined ? (
               <section className="drw-sec drw-prio" aria-labelledby="drw-prio-h">
                 <h3 id="drw-prio-h">Routing priority</h3>
-                {/* Pills, not a radio group: arrow keys only move focus, so no key press reroutes traffic
-                    (or sends running sessions away with Rest) by accident. They wrap on a narrow phone. */}
+                {/* Pills, not a radio group: arrow keys never change it; a click, Space or Enter does, so no
+                    stray key reroutes traffic (or sends running sessions away with Rest). They wrap on a narrow phone. */}
                 <div className="chips" role="group" aria-label={`Routing priority for ${name}`}>
                   {PRIORITIES.map((p) => (
                     <Toggle
