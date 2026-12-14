@@ -1,7 +1,7 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { readFileSync } from "node:fs"
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type {
   Account,
@@ -12,6 +12,7 @@ import type {
   PoolCapacitySnapshot,
   ProviderCapacity,
   QuotaBucket,
+  ResetPolicy,
   ResetPreview,
   ResetsResponse,
   RoutePreview,
@@ -615,6 +616,30 @@ describe("forecast what-if", () => {
 
 describe("preview reset", () => {
   const resetsBefore = async () => (await demoFetch<ResetsResponse>("GET", "/api/resets")).recent_redemptions.length
+  const readPolicy = async () => (await demoFetch<ResetsResponse>("GET", "/api/resets")).policy!
+
+  // Several tests change the shared demo policy. Put the starting policy back after every test, pass or fail, so a
+  // failed assertion never leaks a hold or a turned-off Auto-consume into the next test.
+  let startPolicy: ResetPolicy
+  beforeAll(async () => {
+    startPolicy = await readPolicy()
+  })
+  afterEach(async () => {
+    // Unmount first so nothing on screen posts again. The read below lands after any policy post already sent.
+    cleanup()
+    const now = await readPolicy()
+    const set = (body: Record<string, unknown>) => demoFetch("POST", "/api/resets/policy", body)
+    if (now.auto_consume_enabled !== startPolicy.auto_consume_enabled) await set({ auto_consume_enabled: startPolicy.auto_consume_enabled })
+    for (const provider of new Set([...Object.keys(now.per_provider), ...Object.keys(startPolicy.per_provider)]) as Set<keyof ResetPolicy["per_provider"]>) {
+      const want = startPolicy.per_provider[provider] ?? "inherit"
+      if ((now.per_provider[provider] ?? "inherit") !== want) await set({ provider, mode: want })
+    }
+    for (const grant_id of new Set([...Object.keys(now.per_grant), ...Object.keys(startPolicy.per_grant)])) {
+      const want = startPolicy.per_grant[grant_id] ?? "inherit"
+      if ((now.per_grant[grant_id] ?? "inherit") !== want) await set({ grant_id, mode: want })
+    }
+    expect(await readPolicy()).toEqual(startPolicy)
+  })
 
   test("previews read-only, shows the figures, and charts the reset on request", async () => {
     const user = userEvent.setup()
@@ -809,10 +834,7 @@ describe("preview reset", () => {
     expect(button()).toHaveAttribute("aria-expanded", "false")
     expect(button()).toBeEnabled()
     expect(toastMock.error).not.toHaveBeenCalled()
-    // Back to the default, so later tests see the seed.
     await waitFor(() => expect(within(policy).getByRole("radio", { name: "Hold" })).toBeChecked())
-    await user.click(within(policy).getByRole("radio", { name: "Default" }))
-    await waitFor(() => expect(within(policy).getByRole("radio", { name: "Default" })).toBeChecked())
   })
 
   test("the preview is labelled with the planner's horizon, not the chart's", async () => {
@@ -844,13 +866,11 @@ describe("preview reset", () => {
     await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url === "/api/resets/policy")).toBe(true))
     expect(within(row).queryByRole("region")).toBeNull()
     expect(within(row).getByRole("button", { name: "Preview reset: Weekly reset on Claude Max #1" })).toHaveAttribute("aria-expanded", "false")
-    // Back to the default, so later tests see the seed.
     await waitFor(() => expect(within(policy).getByRole("radio", { name: "Hold" })).toBeChecked())
-    await user.click(within(policy).getByRole("radio", { name: "Default" }))
-    await waitFor(() => expect(within(policy).getByRole("radio", { name: "Default" })).toBeChecked())
   })
 
-  // Step 5c: a policy changed anywhere (global, provider) or a reload changing the grant makes an open preview stale.
+  // A preview is read under one policy and one grant state. Changing the policy anywhere (Auto-consume, the provider),
+  // using a reset, or a reload that changes the previewed grant makes an open preview stale, so it closes.
   const NAME = "Weekly reset on Claude Max #1"
   const forecastGets = (from: number) => calls.slice(from).filter((c) => c.method === "GET" && c.url.startsWith("/api/forecast?horizon_hours=168"))
   const autoConsume = () => screen.getByRole("switch", { name: "Auto-consume" })
@@ -902,9 +922,6 @@ describe("preview reset", () => {
     await user.click(autoConsume())
     await expectClosedKeepingWhatIf(row, from)
     await waitFor(() => expect(autoConsume()).not.toBeChecked())
-    // Back on, so later tests see the seed.
-    await user.click(autoConsume())
-    await waitFor(() => expect(autoConsume()).toBeChecked())
   })
 
   test("a provider policy change closes an open preview and takes it off the chart, keeping the what-if", async () => {
@@ -915,31 +932,48 @@ describe("preview reset", () => {
     await user.click(within(providerPolicy()).getByRole("radio", { name: "Hold" }))
     await expectClosedKeepingWhatIf(row, from)
     await waitFor(() => expect(within(providerPolicy()).getByRole("radio", { name: "Hold" })).toBeChecked())
-    // Back to the default, so later tests see the seed.
-    await user.click(within(providerPolicy()).getByRole("radio", { name: "Default" }))
-    await waitFor(() => expect(within(providerPolicy()).getByRole("radio", { name: "Default" })).toBeChecked())
+  })
+
+  test("confirming Use reset closes an open preview and takes it off the chart, keeping the what-if", async () => {
+    // Answer the real spend here so the shared demo keeps its grant for later tests. Previews still reach the demo.
+    const inner = globalThis.fetch
+    const spends: string[] = []
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if ((init?.method ?? "GET").toUpperCase() === "POST" && url === "/api/resets/g-cc1-weekly/spend") {
+        spends.push(url)
+        const redemption = { request_id: "r-use", grant_id: "g-cc1-weekly", account_id: "cc-max-1", status: "redeemed", detail: "Weekly limit cleared", attempts: 1, trigger: "manual", created_at: inH(0), updated_at: inH(0) }
+        return new Response(JSON.stringify({ redemption }), { status: 200, headers: { "Content-Type": "application/json" } })
+      }
+      return inner(input, init)
+    })
+    const user = userEvent.setup()
+    const row = await previewOnChart(user)
+    await user.click(within(row).getByRole("button", { name: `Use reset: ${NAME}` }))
+    const dlg = await screen.findByRole("alertdialog")
+    // Opening the confirmation alone changes nothing.
+    expect(within(row).getByRole("region", { name: `Preview: ${NAME}`, hidden: true })).toBeInTheDocument()
+    const from = calls.length
+    await user.click(within(dlg).getByRole("button", { name: "Use reset" }))
+    await waitFor(() => expect(spends).toHaveLength(1))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+    await expectClosedKeepingWhatIf(row, from)
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Reset spent", { description: "Weekly limit cleared" }))
+    expect(calls.some((c) => c.url === "/api/resets/policy")).toBe(false)
   })
 
   test.each([
     {
       what: "Auto-consume is turned off",
       change: async (user: ReturnType<typeof userEvent.setup>) => user.click(autoConsume()),
-      restore: async (user: ReturnType<typeof userEvent.setup>) => {
-        await waitFor(() => expect(autoConsume()).not.toBeChecked())
-        await user.click(autoConsume())
-        await waitFor(() => expect(autoConsume()).toBeChecked())
-      },
+      applied: () => expect(autoConsume()).not.toBeChecked(),
     },
     {
       what: "the provider's policy changes",
       change: async (user: ReturnType<typeof userEvent.setup>) => user.click(within(providerPolicy()).getByRole("radio", { name: "Hold" })),
-      restore: async (user: ReturnType<typeof userEvent.setup>) => {
-        await waitFor(() => expect(within(providerPolicy()).getByRole("radio", { name: "Hold" })).toBeChecked())
-        await user.click(within(providerPolicy()).getByRole("radio", { name: "Default" }))
-        await waitFor(() => expect(within(providerPolicy()).getByRole("radio", { name: "Default" })).toBeChecked())
-      },
+      applied: () => expect(within(providerPolicy()).getByRole("radio", { name: "Hold" })).toBeChecked(),
     },
-  ])("a preview reply that lands after $what is dropped", async ({ change, restore }) => {
+  ])("a preview reply that lands after $what is dropped", async ({ change, applied }) => {
     const inner = globalThis.fetch
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))
@@ -975,7 +1009,7 @@ describe("preview reset", () => {
     expect(button()).toHaveAttribute("aria-expanded", "false")
     expect(button()).toBeEnabled()
     expect(toastMock.error).not.toHaveBeenCalled()
-    await restore(user)
+    await waitFor(applied)
   })
 
   test.each([

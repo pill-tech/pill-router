@@ -141,7 +141,7 @@ describe("every client, every auth state", () => {
         } else {
           expect(mcp, `${g.id} MCP stays open`).not.toMatch(/mcp-token|PILL_ROUTER_MCP_TOKEN|Authorization/)
         }
-        const models = g.id === "other" ? code(g, "HTTP") + code(g, "ACP") : code(g, "Models")
+        const models = g.id === "other" ? code(g, "HTTP") + code(g, "Editor agents") : code(g, "Models")
         if (g.id === "antigravity") {
           expect(group(g, "Models")!.snippets).toHaveLength(0)
           expect(group(g, "Models")!.note).toBeTruthy()
@@ -352,8 +352,14 @@ describe("pill", () => {
 })
 
 describe("Other", () => {
-  test("lists the HTTP endpoints, ACP and the generic MCP configs", () => {
+  test("lists the HTTP endpoints, the editor agent bridge and the generic MCP configs", () => {
     const g = buildGuide("other", ctx({ api: "api_keys" }))
+    expect(g.groups.map((x) => x.title)).toEqual(["HTTP", "Editor agents", "MCP"])
+    expect(group(g, "Editor agents")!.snippets.map((x) => x.label)).toEqual(["Editor agent command"])
+    for (const x of g.groups) {
+      expect(x.title, "group heading stays plain English").not.toMatch(/\b(ACP|SSE|SQLite|TOML|PKCE|mutex)\b/)
+      for (const sn of x.snippets) expect(sn.label, `${sn.id} label stays plain English`).not.toMatch(/\b(ACP|SSE|SQLite|TOML|PKCE|mutex)\b/)
+    }
     const http = snippet(g, "other-http")
     for (const p of ["/v1/responses", "/v1/chat/completions", "/v1/messages"]) expect(http).toContain(`${ORIGIN}${p}`)
     expect(http).toContain("Authorization: Bearer <api-key>")
