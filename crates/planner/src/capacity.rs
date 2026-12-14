@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pill_router_core::config::AccountConfig;
 use pill_router_core::provider::SubscriptionProvider;
-use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
+use pill_router_core::quota::{
+    ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON, AccountQuota, BucketKind, QuotaBucket,
+};
 use pill_router_core::routing::RoutingPriority;
 
 use crate::calibration::{
@@ -866,6 +868,26 @@ fn demand_read(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> Option<(f
     (w > 0.0).then(|| (usable / w, week / w))
 }
 
+/// `shares` as the reported families draw them: flagship Gemini demand
+/// (`gemini_argon`) lands on `gemini` when no account reports a
+/// `gemini_argon` window, as the router and simulator serve it.
+pub(crate) fn fold_family_shares(
+    shares: &BTreeMap<String, f64>,
+    reports_argon: bool,
+) -> BTreeMap<String, f64> {
+    let mut out: BTreeMap<String, f64> = BTreeMap::new();
+    for (k, v) in shares {
+        let k = k.to_ascii_lowercase();
+        let k = if !reports_argon && k == ANTIGRAVITY_GEMINI_ARGON {
+            ANTIGRAVITY_GEMINI.to_string()
+        } else {
+            k
+        };
+        *out.entry(k).or_default() += v;
+    }
+    out
+}
+
 fn share_of(shares: &BTreeMap<String, f64>, family: &str) -> f64 {
     shares
         .get(&family.to_ascii_lowercase())
@@ -964,7 +986,13 @@ fn provider_capacity(
         counts.add(a);
     }
     // Family demand counts only on a provider whose accounts report families.
-    let shares = family_demand.filter(|s| {
+    let reports_argon = enabled.iter().any(|a| {
+        a.families
+            .iter()
+            .any(|f| f.family.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI_ARGON))
+    });
+    let folded = family_demand.map(|s| fold_family_shares(s, reports_argon));
+    let shares = folded.as_ref().filter(|s| {
         s.values().any(|v| v.is_finite() && *v > 0.0)
             && enabled.iter().any(|a| !a.families.is_empty())
     });
@@ -2149,5 +2177,29 @@ mod tests {
         assert_eq!(u.adds_pool_pct, 30.0);
         // Equal weights would call half of it usable now.
         assert_eq!(run(&i).providers[0].usable_now_pct, 50.0);
+    }
+
+    #[test]
+    fn flagship_gemini_demand_folds_onto_the_reported_gemini_family() {
+        let ag = SubscriptionProvider::Antigravity;
+        let i = gemini_heavy_pool();
+        let one = |k: &str| FamilyShares::from([(ag, BTreeMap::from([(k.to_string(), 1.0)]))]);
+        // The accounts report no `gemini_argon` window: its demand is gemini's.
+        let argon = run_with_demand(&i, &one("gemini_argon"));
+        assert_eq!(argon, run_with_demand(&i, &one("gemini")));
+        assert_eq!(argon.providers[0].active_group.as_deref(), Some("gemini"));
+        assert_eq!(argon.providers[0].usable_now_pct, 3.7);
+        assert_eq!(
+            fold_family_shares(
+                &BTreeMap::from([("gemini_argon".into(), 0.5), ("gemini".into(), 0.5)]),
+                false
+            ),
+            BTreeMap::from([("gemini".to_string(), 1.0)])
+        );
+        // An account with its own flagship window keeps the demand apart.
+        assert_eq!(
+            fold_family_shares(&BTreeMap::from([("gemini_argon".into(), 1.0)]), true),
+            BTreeMap::from([("gemini_argon".to_string(), 1.0)])
+        );
     }
 }

@@ -6,7 +6,7 @@ import { demoFetch } from "../api/demo"
 import type { Account, Provider, Recommendation } from "../api/types"
 import { Accounts, criticalBadge } from "../views/Accounts"
 import { Resets, plannedAt } from "../views/Resets"
-import { openGroups, reply, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openGroups, openWallGroups, reply, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 let calls: Call[]
 beforeEach(() => {
@@ -18,6 +18,9 @@ afterEach(() => vi.unstubAllGlobals())
 /** Opens an account's detail drawer from its row and returns the drawer. */
 async function openDrawer(name: string) {
   const user = userEvent.setup()
+  // Rows in a collapsed Wall group are not on screen until it opens.
+  await screen.findAllByRole("button", { name: / details$/ })
+  await openWallGroups()
   await user.click(await screen.findByRole("button", { name: `${name} details` }))
   return await screen.findByRole("dialog", { name })
 }

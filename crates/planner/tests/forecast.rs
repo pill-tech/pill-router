@@ -439,8 +439,10 @@ fn provider_and_group_filters() {
     assert!(only_ag.swimlanes.iter().all(|s| s.provider == ag));
     assert!(only_ag.runway.iter().all(|r| r.provider == ag));
     assert!(only_ag.model_groups.iter().all(|g| g.provider == ag));
-    // Both families averaged: (10 + 90) / 2 usable.
-    assert_eq!(only_ag.series[&ag][0].usable_pct_without, 50.0);
+    // The account burned 90% of claude_gpt and 10% of gemini without a
+    // recorded row: that observed burn is its demand, so claude_gpt (10%
+    // left) weighs 0.9 and gemini (90% left) 0.1: 0.9 * 10 + 0.1 * 90.
+    assert_eq!(only_ag.series[&ag][0].usable_pct_without, 18.0);
 
     let gemini = build_detailed_forecast(
         &i,
@@ -1462,8 +1464,10 @@ fn a_gemini_outage_reads_as_nothing_usable_on_the_forecast_and_the_overview() {
 
     // The overview's snapshot, from the same planner run, reads hour 0.
     let (world, calibration) = build_world(&i);
+    // Flagship Gemini demand (`gemini_argon`) draws on the `gemini` window
+    // these accounts report: the snapshot folds it there, as the forecast does.
     let shares = world.demand.family_shares();
-    assert!((shares[&AG]["gemini"] - 1.0).abs() < 1e-12);
+    assert!((shares[&AG]["gemini_argon"] - 1.0).abs() < 1e-12);
     let snap = compute_capacity_with_demand(
         &i,
         &calibration,

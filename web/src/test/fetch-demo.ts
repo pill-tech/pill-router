@@ -58,3 +58,12 @@ export async function openGroups() {
     if (b.getAttribute("aria-expanded") === "false") await user.click(b)
   }
 }
+
+/** Open every collapsed Wall group (a provider over 12 accounts): they all start closed. */
+export async function openWallGroups() {
+  const user = userEvent.setup()
+  const triggers = screen.queryAllByRole("heading", { level: 4 }).flatMap((h) => within(h).queryAllByRole("button"))
+  for (const b of triggers) {
+    if (b.getAttribute("aria-expanded") === "false") await user.click(b)
+  }
+}

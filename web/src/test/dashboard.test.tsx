@@ -435,6 +435,8 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
   test("locks and last errors read in plain words", async () => {
     const user = userEvent.setup()
     render(<Accounts />)
+    // Wall groups start collapsed: open the one holding the account first.
+    await user.click(await screen.findByRole("button", { name: /^Antigravity Needs sign-in or locked/ }))
     await user.click(await screen.findByRole("button", { name: "Antigravity Ultra #2 details" }))
     const drawer = await screen.findByRole("dialog", { name: "Antigravity Ultra #2" })
     expect(within(drawer).getByText("Needs verification with the provider")).toBeInTheDocument()

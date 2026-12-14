@@ -14,7 +14,7 @@ use pill_router_core::routing::RoutingPriority;
 use crate::calibration::{
     Calibration, CalibrationSource, TierCalibration, WindowKind, nominal_tier_weight, tier_key,
 };
-use crate::capacity::{ModelGroupCapacity, compute_capacity_with_priorities};
+use crate::capacity::{ModelGroupCapacity, compute_capacity_with_priorities, fold_family_shares};
 use crate::demand::{FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER};
 use crate::optimizer::{
     Objective, build_world, enabled_and_signed_in, plan_run, runway, runway_summary,
@@ -24,6 +24,7 @@ use crate::simulator::{
     ProviderSeries, SimAccount, SimResult, Window, WindowSel, World, recoverable,
 };
 use crate::types::{PlannerInput, RunwaySummary, ValueBreakdown};
+use pill_router_core::quota::{ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON};
 
 /// Demand at or below this (USD per hour) counts as idle.
 const EPS_USD: f64 = 1e-6;
@@ -876,20 +877,29 @@ impl HourTally {
 }
 
 /// `p`'s hourly demand, spill and dry hours in `r`, from the streams of
-/// group `g` alone (a traced run).
-fn group_series(r: &SimResult, p: SubscriptionProvider, g: &str, hours: usize) -> ProviderSeries {
+/// group `g` alone (a traced run). Without a `gemini_argon` lane on any of
+/// `p`'s accounts (`reports_argon`), flagship Gemini demand counts under
+/// `gemini`, the window it draws on.
+fn group_series(
+    r: &SimResult,
+    p: SubscriptionProvider,
+    g: &str,
+    reports_argon: bool,
+    hours: usize,
+) -> ProviderSeries {
+    let in_group = |scope: &str| {
+        scope.eq_ignore_ascii_case(g)
+            || (!reports_argon
+                && g.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI)
+                && scope.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI_ARGON))
+    };
     let mut out = ProviderSeries {
         demand_usd: vec![0.0; hours],
         spill_usd: vec![0.0; hours],
         ..ProviderSeries::default()
     };
     for (key, s) in &r.stream_series {
-        if key.provider != p
-            || !key
-                .scope
-                .as_deref()
-                .is_some_and(|x| x.eq_ignore_ascii_case(g))
-        {
+        if key.provider != p || !key.scope.as_deref().is_some_and(in_group) {
             continue;
         }
         for h in 0..hours {
@@ -958,8 +968,25 @@ pub fn build_detailed_forecast(
     let empty: Vec<Vec<SimAccount>> = Vec::new();
     let base_trace = baseline.trace.as_ref().unwrap_or(&empty);
     let best_trace = best.trace.as_ref().unwrap_or(&empty);
-    // Without a group, a multi-family provider's figures follow its demand.
-    let family_demand: FamilyShares = world.demand.family_shares();
+    // Whether any of a provider's accounts has its own flagship Gemini lane.
+    let reports_argon = |p: SubscriptionProvider| {
+        world.accounts.iter().any(|a| {
+            a.provider == p
+                && a.lanes.iter().any(|l| {
+                    l.scope
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI_ARGON))
+                })
+        })
+    };
+    // Without a group, a multi-family provider's figures follow its demand,
+    // folded onto the families its accounts draw it from.
+    let family_demand: FamilyShares = world
+        .demand
+        .family_shares()
+        .into_iter()
+        .map(|(p, s)| (p, fold_family_shares(&s, reports_argon(p))))
+        .collect();
     let shares = |p: SubscriptionProvider| family_demand.get(&p);
     // With a group, demand, spill and runway are that group's streams alone.
     let scoped: BTreeMap<SubscriptionProvider, (ProviderSeries, ProviderSeries)> = match group {
@@ -971,8 +998,8 @@ pub fn build_detailed_forecast(
                 (
                     *p,
                     (
-                        group_series(baseline, *p, g, world.hours),
-                        group_series(best, *p, g, world.hours),
+                        group_series(baseline, *p, g, reports_argon(*p), world.hours),
+                        group_series(best, *p, g, reports_argon(*p), world.hours),
                     ),
                 )
             })
