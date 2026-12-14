@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import { Toggle } from "@ui-sdk/react/toggle"
@@ -297,6 +297,9 @@ function PlanRow({
   onChart,
   setOnChart,
   horizonLabel,
+  invalidation,
+  invalidationRef,
+  onSpend,
 }: {
   row: GrantRow
   now: number
@@ -307,6 +310,11 @@ function PlanRow({
   onChart: boolean
   setOnChart: (on: boolean) => void
   horizonLabel: string
+  /** Bumped by the view on every policy change and every reset spent: any open or loading preview is stale. */
+  invalidation: number
+  /** The same count, bumped at once, before React renders: a reply in flight checks it the moment it lands. */
+  invalidationRef: { readonly current: number }
+  onSpend: (grantId: string) => Promise<unknown>
 }) {
   const { grant: g, account: a, rec } = row
   const scheduled = scheduledAt(rec)
@@ -329,22 +337,36 @@ function PlanRow({
     setBusy(false)
     if (onChart) setOnChart(false)
   }
+  // A preview is read under one policy and one grant state. When the view invalidates previews (any policy change
+  // or a reset spent) or a reload changes this grant's mode or readiness, close it. Layout effect: it runs in the
+  // same commit as the change, and never on mount.
+  const seen = useRef({ invalidation, mode: g.effective_mode, usable: g.usable_now })
+  useLayoutEffect(() => {
+    const s = seen.current
+    if (s.invalidation === invalidation && s.mode === g.effective_mode && s.usable === g.usable_now) return
+    seen.current = { invalidation, mode: g.effective_mode, usable: g.usable_now }
+    closePreview()
+    // Not a dependency: closePreview is new each render and only reads onChart, which the view clears itself.
+  }, [invalidation, g.effective_mode, g.usable_now])
   const togglePreview = async () => {
     if (pv || unsupported) return closePreview()
     const mine = ++gen.current
+    const asOf = invalidationRef.current
+    // Both counts are refs, so a reply landing before the next render is already dropped.
+    const current = () => gen.current === mine && invalidationRef.current === asOf
     setBusy(true)
     try {
       const res = await previewReset(g.id)
-      if (gen.current === mine) setPv(res)
+      if (current()) setPv(res)
     } catch (e) {
       if (e instanceof PreviewUnsupported) {
-        if (gen.current === mine) setUnsupported(true)
+        if (current()) setUnsupported(true)
       } else {
         // Still said when stale: a reply that isn't a preview may mean the reset was used.
         notifyError(e, "Couldn't preview this reset")
       }
     } finally {
-      if (gen.current === mine) setBusy(false)
+      if (current()) setBusy(false)
     }
   }
   const open = !!pv || unsupported
@@ -387,7 +409,7 @@ function PlanRow({
           agentNote={`Redeems banked reset ${g.label} on ${a.label}`}
           disabled={blocked}
           triggerLabel={`Use reset: ${g.label} on ${a.label}`}
-          onConfirm={() => spendReset(g.id)}
+          onConfirm={() => onSpend(g.id)}
         />
         <Seg
           label={`Policy for ${g.label} on ${a.label}`}
@@ -612,12 +634,27 @@ export function Forecast() {
   // Newer routers return the stored overrides with the plan; otherwise use what the last change returned.
   const [lastPolicy, setLastPolicy] = useState<ResetPolicy | null>(null)
   const policy = resets.data?.policy ?? lastPolicy
-  const setPolicy = (body: ResetPolicyBody, ok?: string) =>
+  // Every reset preview was read under the current policy and banked resets. Any change to either (global
+  // Auto-consume, a provider's or a grant's policy, a reset spent) makes them stale: rows close their previews and
+  // drop replies still in flight, and the chart stops showing one. Demand and offline accounts stay.
+  const [invalidation, setInvalidation] = useState(0)
+  const invalidationRef = useRef(0)
+  const invalidatePreviews = () => {
+    setInvalidation(++invalidationRef.current)
+    setWhatIf((w) => (w.preview ? { ...w, preview: null } : w))
+  }
+  const spend = (grantId: string) => {
+    invalidatePreviews()
+    return spendReset(grantId)
+  }
+  const setPolicy = (body: ResetPolicyBody, ok?: string) => {
+    invalidatePreviews()
     void run(async () => {
       const r = await post<{ policy: ResetPolicy }>("/api/resets/policy", body)
       if (r?.policy) setLastPolicy(r.policy)
       invalidate()
     }, ok)
+  }
 
   const plan = resets.data?.plan
   const fc = forecast.data
@@ -886,6 +923,9 @@ export function Forecast() {
                         onChart={whatIf.preview === r.grant.id}
                         setOnChart={(on) => chartGrant(r, on)}
                         horizonLabel={plan ? horizonLabel(plan.horizon_hours) : hLabel}
+                        invalidation={invalidation}
+                        invalidationRef={invalidationRef}
+                        onSpend={spend}
                       />
                     ))}
                   </CollapsiblePanel>

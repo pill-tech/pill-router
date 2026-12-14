@@ -850,6 +850,155 @@ describe("preview reset", () => {
     await waitFor(() => expect(within(policy).getByRole("radio", { name: "Default" })).toBeChecked())
   })
 
+  // Step 5c: a policy changed anywhere (global, provider) or a reload changing the grant makes an open preview stale.
+  const NAME = "Weekly reset on Claude Max #1"
+  const forecastGets = (from: number) => calls.slice(from).filter((c) => c.method === "GET" && c.url.startsWith("/api/forecast?horizon_hours=168"))
+  const autoConsume = () => screen.getByRole("switch", { name: "Auto-consume" })
+  const providerPolicy = () => screen.getByRole("radiogroup", { name: "Policy for Claude Code" })
+
+  /** A 2× what-if with Claude Max #2 offline, and Weekly reset on Claude Max #1 previewed and on the chart. */
+  async function previewOnChart(user: ReturnType<typeof userEvent.setup>) {
+    render(<Forecast />)
+    await screen.findByRole("slider")
+    await user.click(screen.getByRole("radio", { name: "2×" }))
+    await openGroups()
+    const row = (await screen.findByText("Weekly reset · Claude Max #1")).closest(".row") as HTMLElement
+    await user.click(within(row).getByRole("button", { name: `Preview reset: ${NAME}` }))
+    const out = await within(row).findByRole("region", { name: `Preview: ${NAME}` })
+    await user.click(within(out).getByRole("button", { name: `Show on chart: ${NAME}` }))
+    await user.click(screen.getByRole("button", { name: /Take accounts offline/ }))
+    await user.click(within(screen.getByRole("group", { name: "Accounts to take offline" })).getByRole("button", { name: "Claude Max #2" }))
+    await waitFor(() => expect(forecastGets(0).some((c) => c.url.includes("demand_multiplier=2") && c.url.includes("offline_accounts=cc-max-2") && c.url.includes("preview_grant_id=g-cc1-weekly"))).toBe(true))
+    return row
+  }
+
+  /**
+   * The preview is closed, off the chart, and the rest of the what-if is still on. With `from`, no forecast asked
+   * for the preview after it (a policy change clears it before anything reloads).
+   */
+  async function expectClosedKeepingWhatIf(row: HTMLElement, from?: number) {
+    expect(within(row).queryByRole("region")).toBeNull()
+    const button = within(row).getByRole("button", { name: `Preview reset: ${NAME}` })
+    expect(button).toHaveAttribute("aria-expanded", "false")
+    expect(button).toBeEnabled()
+    await waitFor(() => {
+      const last = forecastGets(0).at(-1)!.url
+      expect(last).toContain("demand_multiplier=2")
+      expect(last).toContain("offline_accounts=cc-max-2")
+      expect(last).not.toContain("preview_grant_id=")
+    })
+    if (from !== undefined) expect(forecastGets(from).some((c) => c.url.includes("preview_grant_id="))).toBe(false)
+    await waitFor(() => expect(document.querySelector(".legend")).not.toHaveTextContent("with this reset"))
+    expect(screen.getByRole("radio", { name: "2×" })).toBeChecked()
+    expect(screen.getByRole("button", { name: /Take accounts offline/ })).toHaveTextContent("1 off")
+    expect(screen.getByRole("region", { name: "What-if result" })).toBeInTheDocument()
+  }
+
+  test("turning Auto-consume off closes an open preview and takes it off the chart, keeping the what-if", async () => {
+    const user = userEvent.setup()
+    const row = await previewOnChart(user)
+    expect(autoConsume()).toBeChecked()
+    const from = calls.length
+    await user.click(autoConsume())
+    await expectClosedKeepingWhatIf(row, from)
+    await waitFor(() => expect(autoConsume()).not.toBeChecked())
+    // Back on, so later tests see the seed.
+    await user.click(autoConsume())
+    await waitFor(() => expect(autoConsume()).toBeChecked())
+  })
+
+  test("a provider policy change closes an open preview and takes it off the chart, keeping the what-if", async () => {
+    const user = userEvent.setup()
+    const row = await previewOnChart(user)
+    expect(within(providerPolicy()).getByRole("radio", { name: "Default" })).toBeChecked()
+    const from = calls.length
+    await user.click(within(providerPolicy()).getByRole("radio", { name: "Hold" }))
+    await expectClosedKeepingWhatIf(row, from)
+    await waitFor(() => expect(within(providerPolicy()).getByRole("radio", { name: "Hold" })).toBeChecked())
+    // Back to the default, so later tests see the seed.
+    await user.click(within(providerPolicy()).getByRole("radio", { name: "Default" }))
+    await waitFor(() => expect(within(providerPolicy()).getByRole("radio", { name: "Default" })).toBeChecked())
+  })
+
+  test.each([
+    {
+      what: "Auto-consume is turned off",
+      change: async (user: ReturnType<typeof userEvent.setup>) => user.click(autoConsume()),
+      restore: async (user: ReturnType<typeof userEvent.setup>) => {
+        await waitFor(() => expect(autoConsume()).not.toBeChecked())
+        await user.click(autoConsume())
+        await waitFor(() => expect(autoConsume()).toBeChecked())
+      },
+    },
+    {
+      what: "the provider's policy changes",
+      change: async (user: ReturnType<typeof userEvent.setup>) => user.click(within(providerPolicy()).getByRole("radio", { name: "Hold" })),
+      restore: async (user: ReturnType<typeof userEvent.setup>) => {
+        await waitFor(() => expect(within(providerPolicy()).getByRole("radio", { name: "Hold" })).toBeChecked())
+        await user.click(within(providerPolicy()).getByRole("radio", { name: "Default" }))
+        await waitFor(() => expect(within(providerPolicy()).getByRole("radio", { name: "Default" })).toBeChecked())
+      },
+    },
+  ])("a preview reply that lands after $what is dropped", async ({ change, restore }) => {
+    const inner = globalThis.fetch
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let held = false
+    let answered = false
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/spend?dry_run=1")) {
+        held = true
+        await gate
+        const res = await inner(input, init)
+        answered = true
+        return res
+      }
+      return inner(input, init)
+    })
+    const user = userEvent.setup()
+    render(<Forecast />)
+    await openGroups()
+    const row = (await screen.findByText("Weekly reset · Claude Max #1")).closest(".row") as HTMLElement
+    const button = () => within(row).getByRole("button", { name: new RegExp(`^(Preview reset|Hide preview): ${NAME}$`) })
+    await user.click(button())
+    await waitFor(() => expect(held).toBe(true))
+    expect(button()).toBeDisabled()
+    await change(user)
+    await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url === "/api/resets/policy")).toBe(true))
+    expect(button()).toBeEnabled()
+    release()
+    await waitFor(() => expect(answered).toBe(true))
+    // Let the late reply settle: it must not open a preview read under the old policy.
+    await new Promise((r) => setTimeout(r, 50))
+    expect(within(row).queryByRole("region")).toBeNull()
+    expect(button()).toHaveAccessibleName(`Preview reset: ${NAME}`)
+    expect(button()).toHaveAttribute("aria-expanded", "false")
+    expect(button()).toBeEnabled()
+    expect(toastMock.error).not.toHaveBeenCalled()
+    await restore(user)
+  })
+
+  test.each([
+    { what: "stops being usable now", patch: { usable_now: false } },
+    { what: "is put on hold", patch: { effective_mode: "hold" as const } },
+  ])("a reload where the previewed grant $what closes the preview and takes it off the chart", async ({ patch }) => {
+    const user = userEvent.setup()
+    const row = await previewOnChart(user)
+    // A reload that changes nothing leaves the preview open.
+    await act(async () => invalidate())
+    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.url === "/api/accounts").length).toBeGreaterThan(1))
+    expect(within(row).getByRole("region", { name: `Preview: ${NAME}` })).toBeInTheDocument()
+    // The same grant, changed outside this view (the planner, another tab): only the reload says so.
+    const live = await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
+    const changed = { accounts: live.accounts.map((a) => ({ ...a, grants: a.grants.map((g) => (g.id === "g-cc1-weekly" ? { ...g, ...patch } : g)) })) }
+    calls = stubFetchWithDemo({ "GET /api/accounts": changed })
+    await act(async () => invalidate())
+    await waitFor(() => expect(within(row).queryByRole("region")).toBeNull())
+    await expectClosedKeepingWhatIf(row)
+    // No policy was posted: the reload alone closed it.
+    expect(calls.some((c) => c.url === "/api/resets/policy")).toBe(false)
+  })
+
   test("a previewed reset on top of another what-if says what it is compared with", async () => {
     const user = userEvent.setup()
     render(<Forecast />)
