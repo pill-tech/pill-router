@@ -1620,8 +1620,10 @@ fn a_mixed_fleet_reads_each_accounts_own_flagship_window() {
     let mut n = AccountQuota::new("n", AG, now());
     fam(&mut n, "claude_gpt", 0.0, 0.0);
     fam(&mut n, "gemini", 0.0, 70.0);
-    let mut usage = flat_usage("acct:m", "gemini-4-neon", 1.0);
-    usage.extend(flat_usage("acct:n", "gemini-4-neon", 1.0));
+    // Enough recorded flagship use to explain both windows ($680 against
+    // $600 and $840 of used share): no observed burn on `gemini` itself.
+    let mut usage = flat_usage("acct:m", "gemini-4-neon", 10.0);
+    usage.extend(flat_usage("acct:n", "gemini-4-neon", 10.0));
     let mut i = input(
         vec![account("m", AG, "ultra"), account("n", AG, "ultra")],
         vec![m, n],
@@ -1631,6 +1633,11 @@ fn a_mixed_fleet_reads_each_accounts_own_flagship_window() {
     i.horizon_hours = Some(24);
     let f = ag_only(&i, None);
     let p0 = &f.series[&AG][0];
+    let (world, _) = build_world(&i);
+    assert_eq!(
+        world.demand.family_shares()[&AG].keys().collect::<Vec<_>>(),
+        vec!["gemini_argon"]
+    );
     // m reads gemini_argon (0 usable, 50 left), n reads gemini (30 / 30).
     assert_eq!(p0.usable_pct_without, 15.0, "{p0:?}");
     assert_eq!(p0.without_resets, 40.0);
