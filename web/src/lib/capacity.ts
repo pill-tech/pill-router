@@ -5,11 +5,9 @@ import type {
   FamilyCapacity,
   OverviewResponse,
   PoolCapacitySnapshot,
-  PreviewTarget,
   Provider,
   ProviderCapacity,
   QuotaBucket,
-  RoutePreview,
   RoutingPriority,
   Runway,
   ScopedCapCapacity,
@@ -517,7 +515,7 @@ export interface WallSection {
   accounts: AccountCapacity[]
   /** Soonest time an account in this section comes back. */
   soonest: string | null
-  /** Ready and blocked sections start open; waiting, spent and resting start collapsed. */
+  /** Every section starts collapsed, showing only its title, count and soonest return. */
   open: boolean
 }
 
@@ -533,7 +531,7 @@ export function wallSections(accounts: AccountCapacity[], now: number): WallSect
         .map((a) => a.unlock_at)
         .filter((t): t is string => !!t && Date.parse(t) > now)
         .sort()[0]
-      return { key, title: WALL_TITLE[key], accounts: list, soonest: soon ?? null, open: key === "ready" || key === "blocked" }
+      return { key, title: WALL_TITLE[key], accounts: list, soonest: soon ?? null, open: false }
     })
     .filter((s) => s.accounts.length > 0)
 }
@@ -625,19 +623,4 @@ export function stripUnlock(snapshot: PoolCapacitySnapshot, lead: ProviderCapaci
   const own = lead?.next_unlock && Date.parse(lead.next_unlock.at) > now ? { ...lead.next_unlock, provider: lead.provider } : null
   const u = lead && showsZero(lead.usable_now_pct) && own ? own : soonestUnlock(snapshot, now)
   return u ? { ...u, other: !!lead && u.provider !== lead.provider } : null
-}
-
-// ------------------------------------------------------------------ next up
-
-export function targetLabel(t: PreviewTarget): string {
-  return t.label || t.target
-}
-
-/** `skipped jo@ (5h window full, back 14:20)` parts of a preview, at most `max`. */
-export function skipNotes(p: RoutePreview, now: number, max = 2): { shown: string[]; more: number } {
-  const notes = p.skipped.map((s) => {
-    const back = backAt(s.resets_at, now)
-    return `${s.label} (${s.plain_reason.toLowerCase()}${back ? `, back ${back}` : ""})`
-  })
-  return { shown: notes.slice(0, max), more: Math.max(0, notes.length - max) }
 }

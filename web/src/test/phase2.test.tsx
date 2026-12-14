@@ -242,9 +242,9 @@ describe("routing priority and resting", () => {
       { account_id: "b", state: "needs_signin", unlock_at: null, binding: null, routing_priority: "rest" },
     ] as AccountCapacity[]
     expect(wallSections(caps, NOW).map((x) => [x.key, x.title, x.accounts.map((a) => a.account_id), x.open])).toEqual([
-      ["ready", "Ready", ["r"], true],
+      ["ready", "Ready", ["r"], false],
       ["resting", "Resting", ["z", "z2"], false],
-      ["blocked", "Needs sign-in or locked", ["b"], true],
+      ["blocked", "Needs sign-in or locked", ["b"], false],
     ])
   })
 
