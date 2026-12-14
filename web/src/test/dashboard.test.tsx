@@ -382,20 +382,23 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     const ag = await screen.findByRole("region", { name: "Antigravity" })
     const layout = within(ag).getByRole("radiogroup", { name: "Antigravity layout" })
     expect(within(layout).getByRole("radio", { name: "Wall" })).toBeChecked()
+    // Every section starts collapsed, showing its title, count and soonest return.
     const ready = within(ag).getByRole("button", { name: /^Antigravity Ready, \d+ accounts/ })
-    expect(ready).toHaveAttribute("aria-expanded", "true")
-    expect(within(ag).getByRole("button", { name: /^Antigravity Needs sign-in or locked/ })).toHaveAttribute("aria-expanded", "true")
+    expect(ready).toHaveAttribute("aria-expanded", "false")
+    expect(within(ag).getByRole("button", { name: /^Antigravity Needs sign-in or locked/ })).toHaveAttribute("aria-expanded", "false")
     const waiting = within(ag).getByRole("button", { name: /^Antigravity Waiting/ })
     expect(waiting).toHaveAttribute("aria-expanded", "false")
     expect(waiting).toHaveTextContent(/first back/)
     expect(within(ag).getByRole("button", { name: /^Antigravity Week spent/ })).toHaveAttribute("aria-expanded", "false")
+    await user.click(ready)
+    expect(ready).toHaveAttribute("aria-expanded", "true")
     await user.click(within(layout).getByRole("radio", { name: "List" }))
     expect(ag.querySelectorAll(".arow2")).toHaveLength(16)
     // Small providers stay as plain lists.
     expect(within(screen.getByRole("region", { name: "Claude Code" })).queryByRole("radiogroup")).toBeNull()
   })
 
-  test("wall sections follow the four states", () => {
+  test("wall sections follow the four states and all start collapsed", () => {
     const caps = [
       { account_id: "r", state: "ready", unlock_at: null },
       { account_id: "w", state: "waiting_5h", unlock_at: inH(2) },
@@ -406,10 +409,10 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     ] as AccountCapacity[]
     const s = wallSections(caps, NOW)
     expect(s.map((x) => [x.key, x.accounts.length, x.open])).toEqual([
-      ["ready", 1, true],
+      ["ready", 1, false],
       ["waiting", 2, false],
       ["spent", 1, false],
-      ["blocked", 2, true],
+      ["blocked", 2, false],
     ])
     expect(s[1]!.soonest).toBe(inH(1))
   })
@@ -432,6 +435,8 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
   test("locks and last errors read in plain words", async () => {
     const user = userEvent.setup()
     render(<Accounts />)
+    // Wall groups start collapsed: open the one holding the account first.
+    await user.click(await screen.findByRole("button", { name: /^Antigravity Needs sign-in or locked/ }))
     await user.click(await screen.findByRole("button", { name: "Antigravity Ultra #2 details" }))
     const drawer = await screen.findByRole("dialog", { name: "Antigravity Ultra #2" })
     expect(within(drawer).getByText("Needs verification with the provider")).toBeInTheDocument()
@@ -765,16 +770,17 @@ describe("AC-5: usage over time", () => {
 })
 
 describe("Overview alerts", () => {
-  test("at most three, sign-ins grouped, with the reset advice and next-up strip", async () => {
+  test("at most three, sign-ins grouped, with the reset advice and no Next up section", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
     const alerts = overviewAlerts(ov, ov.capacity!, [])
     expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "2 accounts are locked"])
     render(<Overview />)
     const advice = await screen.findByRole("region", { name: "Reset advice" })
     expect(advice).toHaveTextContent("Use Week restart on OpenAI Pro #1 now")
-    const next = screen.getByRole("region", { name: "Next up" })
-    expect(next).toHaveTextContent(/gpt-6-astra→OpenAI API/)
-    expect(next).toHaveTextContent(/skipped OpenAI Pro #2 \(weekly cap spent, back /)
+    // The Next up section is gone; the account rows keep their quiet Next badge.
+    expect(screen.queryByRole("region", { name: "Next up" })).toBeNull()
+    expect(screen.queryByRole("heading", { name: "Next up" })).toBeNull()
+    await waitFor(() => expect(document.querySelector(".a-next")).not.toBeNull())
     expect(screen.getByText("Paid API, 24h").nextElementSibling).toHaveTextContent("$25.35")
   })
 })

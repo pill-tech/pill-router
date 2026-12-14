@@ -5,11 +5,9 @@ import type {
   FamilyCapacity,
   OverviewResponse,
   PoolCapacitySnapshot,
-  PreviewTarget,
   Provider,
   ProviderCapacity,
   QuotaBucket,
-  RoutePreview,
   RoutingPriority,
   Runway,
   ScopedCapCapacity,
@@ -187,9 +185,33 @@ export interface Segment {
   week: BarFill
 }
 
-/** Segments of a provider's pool strips: every enabled account, sized by plan weight, in the same order for both strips. */
-export function poolSegments(accounts: AccountCapacity[]): Segment[] {
-  const on = accounts.filter((a) => a.enabled)
+/**
+ * An account read for one model group (Antigravity family): that family's windows and usable share, as the
+ * provider figures read it when the group carries the demand. A disabled, signed-out, locked or resting account
+ * keeps nothing usable. An account that does not report the group stays as it is.
+ */
+export function groupView(a: AccountCapacity, group: string): AccountCapacity {
+  const f = a.families.find((x) => x.family.toLowerCase() === group.toLowerCase())
+  if (!f) return a
+  const gated = isResting(a) || a.state === "disabled" || a.state === "needs_signin" || a.state === "locked"
+  const usable = gated ? 0 : clamp(f.usable_now_pct)
+  return {
+    ...a,
+    short_left_pct: f.short_left_pct,
+    short_resets_at: f.short_resets_at,
+    week_left_pct: f.week_left_pct,
+    week_resets_at: f.week_resets_at,
+    usable_now_pct: usable,
+    trapped_week_pct: gated ? clamp(f.week_left_pct ?? f.trapped_week_pct) : clamp(f.trapped_week_pct),
+  }
+}
+
+/**
+ * Segments of a provider's pool strips: every enabled account, sized by plan weight, in the same order for both
+ * strips. With an active group, each account is read for that group ({@link groupView}).
+ */
+export function poolSegments(accounts: AccountCapacity[], activeGroup?: string | null): Segment[] {
+  const on = accounts.filter((a) => a.enabled).map((a) => (activeGroup ? groupView(a, activeGroup) : a))
   const total = on.reduce((s, a) => s + a.tier_weight, 0)
   if (total <= 0) return []
   return on.map((a) => ({
@@ -517,7 +539,7 @@ export interface WallSection {
   accounts: AccountCapacity[]
   /** Soonest time an account in this section comes back. */
   soonest: string | null
-  /** Ready and blocked sections start open; waiting, spent and resting start collapsed. */
+  /** Every section starts collapsed, showing only its title, count and soonest return. */
   open: boolean
 }
 
@@ -533,7 +555,7 @@ export function wallSections(accounts: AccountCapacity[], now: number): WallSect
         .map((a) => a.unlock_at)
         .filter((t): t is string => !!t && Date.parse(t) > now)
         .sort()[0]
-      return { key, title: WALL_TITLE[key], accounts: list, soonest: soon ?? null, open: key === "ready" || key === "blocked" }
+      return { key, title: WALL_TITLE[key], accounts: list, soonest: soon ?? null, open: false }
     })
     .filter((s) => s.accounts.length > 0)
 }
@@ -546,8 +568,14 @@ export interface Lead {
   /** The figure in Signal. */
   hit: string
   rest: string
-  /** Secondary per-provider figures under the headline. */
-  others: Array<{ provider: Provider; text: string }>
+  /** Secondary per-provider figures under the headline, each with its display label. */
+  others: Array<{ provider: Provider; label: string; text: string }>
+}
+
+/** "Claude", or "Antigravity (Gemini)" when one model group carries the provider's demand. */
+export function providerLabel(p: Pick<ProviderCapacity, "provider" | "active_group">): string {
+  const name = providerShort[p.provider] ?? p.provider
+  return p.active_group ? `${name} (${scopeName(p.active_group)})` : name
 }
 
 function runwayTail(r: Runway | undefined): string {
@@ -588,7 +616,7 @@ export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], n
     lead = [...zero].sort((a, b) => b.total_weight - a.total_weight)[0]!
     hit = "0%"
     const back = lead.next_unlock ? backAt(lead.next_unlock.at, now) : null
-    rest = back ? `${providerShort[lead.provider] ?? lead.provider} usable until ${back}` : `${providerShort[lead.provider] ?? lead.provider} usable, nothing unlocks soon`
+    rest = back ? `${providerLabel(lead)} usable until ${back}` : `${providerLabel(lead)} usable, nothing unlocks soon`
   } else {
     const order = (p: ProviderCapacity) => {
       const r = rw(p.provider)
@@ -602,9 +630,9 @@ export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], n
       return sa - sb || da - db || a.usable_now_pct - b.usable_now_pct
     })[0]!
     hit = pct(lead.usable_now_pct)
-    rest = `of ${providerShort[lead.provider] ?? lead.provider} usable now${runwayTail(rw(lead.provider))}`
+    rest = `of ${providerLabel(lead)} usable now${runwayTail(rw(lead.provider))}`
   }
-  const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, text: providerFigure(p, rw(p.provider), now) }))
+  const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, label: providerLabel(p), text: providerFigure(p, rw(p.provider), now) }))
   return { provider: lead, hit, rest, others }
 }
 
@@ -625,19 +653,4 @@ export function stripUnlock(snapshot: PoolCapacitySnapshot, lead: ProviderCapaci
   const own = lead?.next_unlock && Date.parse(lead.next_unlock.at) > now ? { ...lead.next_unlock, provider: lead.provider } : null
   const u = lead && showsZero(lead.usable_now_pct) && own ? own : soonestUnlock(snapshot, now)
   return u ? { ...u, other: !!lead && u.provider !== lead.provider } : null
-}
-
-// ------------------------------------------------------------------ next up
-
-export function targetLabel(t: PreviewTarget): string {
-  return t.label || t.target
-}
-
-/** `skipped jo@ (5h window full, back 14:20)` parts of a preview, at most `max`. */
-export function skipNotes(p: RoutePreview, now: number, max = 2): { shown: string[]; more: number } {
-  const notes = p.skipped.map((s) => {
-    const back = backAt(s.resets_at, now)
-    return `${s.label} (${s.plain_reason.toLowerCase()}${back ? `, back ${back}` : ""})`
-  })
-  return { shown: notes.slice(0, max), more: Math.max(0, notes.length - max) }
 }

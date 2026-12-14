@@ -2989,25 +2989,6 @@ pre.snippet {
   font-size: 13px;
   color: var(--mu);
 }
-.nu-row {
-  grid-template-columns: minmax(140px, 220px) minmax(0, 1fr);
-  min-height: 44px;
-}
-.nu-model {
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
-.nu-arrow {
-  margin-inline-end: 8px;
-  color: var(--mu);
-}
-.nu-path b {
-  font-weight: 600;
-}
-.nu-skip {
-  font-size: 13px;
-}
-
 /* Account detail drawer: a 400px slide-over, a full sheet on phones. */
 .acct-drawer[data-slot="drawer-content"] {
   width: 400px;
@@ -3460,10 +3441,6 @@ pre.snippet {
   }
   .show-phone {
     display: block;
-  }
-  .nu-row {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 2px;
   }
   .unl-row {
     grid-template-columns: minmax(0, 1fr) auto;

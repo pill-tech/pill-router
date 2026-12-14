@@ -312,8 +312,12 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   none (Rest reads in the state column).
 - **Next:** the badge marks the router's `route_rank` 0 (0-based: 0 is the next account served).
 - **Account rows:** one flat four-column row per account (who, 5h and week bars, state, one
-  action); above 12 accounts a provider opens as a Wall grouped by state, with a Wall | List
-  toggle. Details open in a 400px side drawer (a full-width sheet on phones).
+  action); above 12 accounts a provider opens as a Wall grouped by state, every group collapsed
+  to its title, count and first return, with a Wall | List toggle. Details open in a 400px side
+  drawer (a full-width sheet on phones).
+- **Runway and provider names:** a runway under a day reads in hours (`< 1h`, `5h`, `22h`), from a
+  day on in days (`3.8 days`). A provider whose demand sits on one model group is named with it,
+  e.g. "Antigravity (Gemini)", in the headline, the secondary figures and the strip.
 - **Activity log:** newest first, one ledger row per event: a 6px dot, the router's plain-English
   summary and a relative time (the exact time on hover). The dot is muted for information, ink for
   a warning, and Signal only for an error or a sign-in alert. Raw details, codes and payloads are

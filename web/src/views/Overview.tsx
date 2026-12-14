@@ -1,12 +1,12 @@
 import { useState } from "react"
-import type { Account, AccountCapacity, ApiProvider, ModelRoute, OverviewResponse, PoolCapacitySnapshot, ResetsResponse, RoutePreview } from "../api/types"
+import type { Account, AccountCapacity, ApiProvider, ModelRoute, OverviewResponse, PoolCapacitySnapshot, ResetsResponse } from "../api/types"
 import { isDemo } from "../api/client"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { ActivityLog } from "../components/ActivityLog"
 import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
 import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
-import { backAt, isResting, leadSentence, skipNotes, snapshotOf, stripUnlock, targetLabel } from "../lib/capacity"
+import { backAt, isResting, leadSentence, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
 import { accountName, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
 import { focusRecommendation, scheduledAt } from "../lib/resets"
 import { useNow, useResource } from "../lib/resource"
@@ -65,49 +65,6 @@ export function overviewAlerts(ov: OverviewResponse, snapshot: PoolCapacitySnaps
   else if (locked.length > 1) out.push({ key: "locked", rank: 4, text: `${locked.length} accounts are locked`, to: "/accounts", action: "Open accounts" })
   out.sort((a, b) => a.rank - b.rank)
   return { shown: out.slice(0, max), more: Math.max(0, out.length - max) }
-}
-
-function NextUp({ list, now }: { list: RoutePreview[]; now: number }) {
-  if (list.length === 0) return null
-  return (
-    <section className="sec nextup" aria-labelledby="next-h">
-      <div className="sec-h">
-        <h2 id="next-h">Next up</h2>
-      </div>
-      <div className="rows">
-        {list.map((p) => {
-          const skips = skipNotes(p, now)
-          return (
-            <div className="row nu-row" key={p.model}>
-              <span className="mono nu-model" translate="no">
-                {p.model}
-              </span>
-              <span className="nu-path">
-                {p.ok && p.next ? (
-                  <>
-                    <span className="nu-arrow" aria-hidden="true">
-                      →
-                    </span>
-                    <b>{targetLabel(p.next)}</b>
-                    {p.next.kind !== "subscription" ? <span className="mu"> paid API</span> : null}
-                  </>
-                ) : (
-                  <span className="mu">Nothing can serve it now</span>
-                )}
-                {skips.shown.length > 0 ? (
-                  <span className="mu nu-skip">
-                    {" "}
-                    · skipped {skips.shown.join(", ")}
-                    {skips.more ? ` +${skips.more} more` : ""}
-                  </span>
-                ) : null}
-              </span>
-            </div>
-          )
-        })}
-      </div>
-    </section>
-  )
 }
 
 /** The one action for an account row: sign in, use a ready reset, or open its details. */
@@ -178,7 +135,7 @@ export function Overview() {
               <p className="also">
                 {lead.others.map((o) => (
                   <span key={o.provider}>
-                    {providerShort[o.provider] ?? o.provider} <b>{o.text}</b>
+                    {o.label} <b>{o.text}</b>
                   </span>
                 ))}
               </p>
@@ -187,16 +144,16 @@ export function Overview() {
 
           <div className="strip">
             <div>
-              <span className="lbl">{leadCap ? `${providerShort[leadCap.provider] ?? leadCap.provider} usable now` : "Usable now"}</span>
+              <span className="lbl">{leadCap ? `${providerLabel(leadCap)} usable now` : "Usable now"}</span>
               <span className="v">{leadCap ? pct(leadCap.usable_now_pct) : "—"}</span>
               {leadCap && leadCap.trapped_week_pct > 0 ? <span className="sub">{pct(leadCap.trapped_week_pct)} trapped this week</span> : null}
             </div>
             <div>
-              <span className="lbl">{unlock && leadCap && !unlock.other ? `${providerShort[leadCap.provider] ?? leadCap.provider} next unlock` : "Next unlock"}</span>
+              <span className="lbl">{unlock && leadCap && !unlock.other ? `${providerLabel(leadCap)} next unlock` : "Next unlock"}</span>
               <span className="v">{unlock ? backAt(unlock.at, now) : "None soon"}</span>
               {unlock ? (
                 <span className="sub">
-                  {unlock.other ? `${providerShort[unlock.provider] ?? unlock.provider} · ` : ""}
+                  {unlock.other ? `${providerLabel(snapshot.providers.find((p) => p.provider === unlock.provider) ?? { provider: unlock.provider })} · ` : ""}
                   {unlock.account_label}
                   {unlock.adds_pool_pct > 0 ? ` · +${pct(unlock.adds_pool_pct)} pool` : ""}
                 </span>
@@ -253,8 +210,6 @@ export function Overview() {
               </Link>
             </section>
           ) : null}
-
-          <NextUp list={data.next_up ?? []} now={now} />
 
           {snapshot.providers.length === 0 ? (
             <Empty

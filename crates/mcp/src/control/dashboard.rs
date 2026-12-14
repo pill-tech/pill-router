@@ -15,9 +15,9 @@ use pill_router_core::quota::{AccountQuota, BucketKey};
 use pill_router_core::routing::{LockKind, PlannedTierKind, TierTarget, account_key};
 use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
 use pill_router_planner::{
-    AccountCapacity, AccountState, ApiProviderSpend, Calibration, ForecastOptions, PlannerInput,
-    PoolCapacitySnapshot, RunwaySummary, build_detailed_forecast, compute_capacity_with_priorities,
-    provider_name,
+    AccountCapacity, AccountState, ApiProviderSpend, Calibration, FamilyShares, ForecastOptions,
+    PlannerInput, PoolCapacitySnapshot, RunwaySummary, build_detailed_forecast,
+    compute_capacity_with_demand, provider_name,
 };
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
@@ -233,23 +233,25 @@ impl ControlPlane {
         ranks
     }
 
-    /// Truthful capacity snapshot for `input` (as planned: `calibration` and
-    /// `runway` come from the same planner run).
+    /// Truthful capacity snapshot for `input` (as planned: `calibration`,
+    /// `runway` and `family_demand` come from the same planner run).
     pub(crate) fn capacity_snapshot(
         &self,
         input: &PlannerInput,
         calibration: &Calibration,
         runway: &[RunwaySummary],
+        family_demand: &FamilyShares,
         lead: &[String],
     ) -> Result<PoolCapacitySnapshot, ControlError> {
         let cfg = self.config.current();
-        let mut snap = compute_capacity_with_priorities(
+        let mut snap = compute_capacity_with_demand(
             &self.capacity_input(input)?,
             calibration,
             runway,
             &self.active_account_locks(),
             &self.route_ranks(&cfg, lead),
             &self.router.priorities().snapshot(),
+            family_demand,
         );
         // A quota folded in only for its sign-in flags was never polled.
         for a in &mut snap.accounts {
@@ -425,12 +427,18 @@ impl ControlPlane {
         }
         // Calibration only: the preview needs no runway, so no beam search.
         let input = self.calibrated_input(None)?;
-        let (_, calibration) = pill_router_planner::build_world(&input);
+        let (world, calibration) = pill_router_planner::build_world(&input);
         let usage = self
             .db
             .usage_since(self.clock.now() - Duration::hours(24))?;
         let lead = self.lead_models(&usage);
-        let capacity = self.capacity_snapshot(&input, &calibration, &[], &lead)?;
+        let capacity = self.capacity_snapshot(
+            &input,
+            &calibration,
+            &[],
+            &world.demand.family_shares(),
+            &lead,
+        )?;
         let report = pill_router_proxy::route_test(&self.proxy, &model, session.as_deref()).await;
         Ok(self.preview_value(&cfg, &model, session.as_deref(), &capacity, report))
     }

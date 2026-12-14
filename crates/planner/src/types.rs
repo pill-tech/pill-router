@@ -169,6 +169,21 @@ pub enum RunwayState {
     NoDemand,
 }
 
+/// A depleting runway in plain words: `"< 1h"` / `"5h"` / `"22h"` under a
+/// day, `"3.8 days"` from one day on. A sub-day runway that rounds to 24
+/// hours reads `"1.0 days"`.
+pub fn runway_days_label(days: f64) -> String {
+    if days >= 1.0 {
+        return format!("{days:.1} days");
+    }
+    let hours = (days.max(0.0) * 24.0).round() as i64;
+    match hours {
+        0 => "< 1h".to_string(),
+        1..=23 => format!("{hours}h"),
+        _ => "1.0 days".to_string(),
+    }
+}
+
 impl RunwaySummary {
     pub fn state(&self, with_resets: bool) -> RunwayState {
         let dry = if with_resets {
@@ -183,8 +198,8 @@ impl RunwaySummary {
         }
     }
 
-    /// `"3.8 days"` when it runs dry, `"14+ days"` when it covers the horizon,
-    /// `None` without demand.
+    /// `"5h"` / `"3.8 days"` when it runs dry (see [`runway_days_label`]),
+    /// `"14+ days"` when it covers the horizon, `None` without demand.
     pub fn runway_label(&self, with_resets: bool) -> Option<String> {
         let days = if with_resets {
             self.days_runway_with_resets
@@ -192,7 +207,7 @@ impl RunwaySummary {
             self.days_runway
         };
         match self.state(with_resets) {
-            RunwayState::Depletes => Some(format!("{days:.1} days")),
+            RunwayState::Depletes => Some(runway_days_label(days)),
             RunwayState::CoversHorizon => Some(format!("{:.0}+ days", self.horizon_days)),
             RunwayState::NoDemand => None,
         }
@@ -247,4 +262,48 @@ pub struct ResetPlan {
     pub value: ValueBreakdown,
     pub calibration: Vec<TierCalibration>,
     pub summary: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn depleting(days: f64) -> RunwaySummary {
+        RunwaySummary {
+            provider: SubscriptionProvider::Antigravity,
+            days_runway: days,
+            runs_dry_at: Some(Utc::now()),
+            days_runway_with_resets: days,
+            runs_dry_at_with_resets: Some(Utc::now()),
+            hours_gained: 0.0,
+            api_usd_saved: 0.0,
+            reason: String::new(),
+            has_demand: true,
+            horizon_days: 14.0,
+        }
+    }
+
+    #[test]
+    fn sub_day_runways_read_in_hours() {
+        assert_eq!(runway_days_label(0.0), "< 1h");
+        assert_eq!(runway_days_label(-0.5), "< 1h");
+        assert_eq!(runway_days_label(0.01), "< 1h");
+        assert_eq!(runway_days_label(3.0 / 24.0), "3h");
+        assert_eq!(runway_days_label(5.0 / 24.0), "5h");
+        assert_eq!(runway_days_label(22.0 / 24.0), "22h");
+        // Rounds up to a whole day: reads as days, never "24h".
+        assert_eq!(runway_days_label(23.8 / 24.0), "1.0 days");
+        assert_eq!(runway_days_label(1.0), "1.0 days");
+        assert_eq!(runway_days_label(3.8), "3.8 days");
+    }
+
+    #[test]
+    fn runway_label_uses_hours_under_a_day() {
+        assert_eq!(depleting(0.125).runway_label(false).as_deref(), Some("3h"));
+        assert_eq!(depleting(0.0).runway_label(true).as_deref(), Some("< 1h"));
+        assert_eq!(
+            depleting(3.8).runway_label(false).as_deref(),
+            Some("3.8 days")
+        );
+    }
 }

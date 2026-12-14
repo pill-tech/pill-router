@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest"
 import { demoFetch } from "../api/demo"
+import { runwayLabel } from "../lib/runway"
 import type { DetailedForecast, OverviewResponse, ResetsResponse, UsageResponse, UsageSeries } from "../api/types"
 
 describe("demo data adds up", () => {
@@ -43,7 +44,7 @@ describe("demo data adds up", () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
     const claude = ov.summary.runway.find((r) => r.provider === "claude_code")!
     expect(claude.has_demand).toBe(true)
-    expect(ov.summary.headline).toContain(`${claude.days_runway.toFixed(1)} days Claude Code`)
+    expect(ov.summary.headline).toContain(`${runwayLabel(claude)} Claude Code`)
     expect(Math.round(ov.summary.cache_hit_rate_24h * 100)).toBe(87)
     expect(ov.summary.headline).toContain("14+ days Antigravity")
     expect(ov.summary.headline).toContain("No recent usage: Muse")

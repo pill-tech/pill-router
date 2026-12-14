@@ -263,6 +263,8 @@ export interface ProviderCapacity {
   days_runway_with_resets: number | null
   has_demand: boolean
   model_groups: ModelGroupCapacity[]
+  /** The one model group carrying (nearly) all of a multi-family provider's demand; its figures follow that group. */
+  active_group?: string | null
 }
 
 export interface PoolCapacitySnapshot {
