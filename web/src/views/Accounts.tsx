@@ -702,7 +702,7 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
         {p.enabled ? (
           <Button
             className="btn btn-sm btn-ghost"
-            aria-label={`Add a model from ${name}`}
+            aria-label={`Add model from ${name}`}
             onClick={() => navigate(`/routes?new=1&provider=${encodeURIComponent(p.id)}`)}
           >
             Add model

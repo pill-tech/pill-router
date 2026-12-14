@@ -61,15 +61,22 @@ function strategyItems(t: RouteTier) {
 
 /** The model `p` is asked for under `model`, when it differs from the name. */
 export function upstreamOf(p: ApiProvider | undefined, model: string): string | null {
-  const up = p?.model_aliases?.[model]?.trim()
+  const map = p?.model_aliases
+  // Own keys only: a route named `constructor` or `__proto__` must not read the prototype.
+  const raw = map && Object.hasOwn(map, model) ? map[model] : undefined
+  const up = typeof raw === "string" ? raw.trim() : ""
   return up && up !== model ? up : null
 }
 
+/** A typed upstream value for `id`, ignoring prototype keys. */
+const typedUpstream = (values: Record<string, string>, id: string): string | undefined =>
+  Object.hasOwn(values, id) && typeof values[id] === "string" ? values[id] : undefined
+
 /** Each picked custom API's upstream model, trimmed; blank sends the route's name as it is. */
 export function upstreamBody(ids: string[], upstream: Record<string, string>): Record<string, string | null> | undefined {
-  const touched = ids.filter((id) => id in upstream)
+  const touched = ids.filter((id) => typedUpstream(upstream, id) !== undefined)
   if (touched.length === 0) return undefined
-  return Object.fromEntries(touched.map((id) => [id, upstream[id]!.trim() || null]))
+  return Object.fromEntries(touched.map((id) => [id, typedUpstream(upstream, id)!.trim() || null]))
 }
 
 /** A Custom APIs tier with no API picked: the router refuses it. */
@@ -294,7 +301,7 @@ function UpstreamFields({
           <FieldLabel>{labelFor(p, picked.length)}</FieldLabel>
           <Input
             className="mono"
-            value={values[p.id] ?? upstreamOf(p, model) ?? ""}
+            value={typedUpstream(values, p.id) ?? upstreamOf(p, model) ?? ""}
             onValueChange={(v) => onChange(p.id, v)}
             placeholder={model.trim() || "Same as model name"}
             autoComplete="off"
@@ -446,19 +453,6 @@ function NewRoute({
               </div>
             )
           ) : null}
-          {api && selected.length > 0 ? (
-            <ModelPicker
-              providers={selected}
-              picked={picked?.id ?? null}
-              taken={taken}
-              onPick={(p, m) => {
-                setName(m.id)
-                setUpstream((u) => ({ ...u, [p.id]: m.id }))
-                setPicked(m)
-                setError(null)
-              }}
-            />
-          ) : null}
           <Field invalid={!!error}>
             <FieldLabel>Model name</FieldLabel>
             <Input
@@ -482,6 +476,19 @@ function NewRoute({
               values={upstream}
               labelFor={(p, count) => (count > 1 ? `Upstream model · ${p.name || p.id}` : "Upstream model")}
               onChange={(id, v) => setUpstream((u) => ({ ...u, [id]: v }))}
+            />
+          ) : null}
+          {api && selected.length > 0 ? (
+            <ModelPicker
+              providers={selected}
+              picked={picked?.id ?? null}
+              taken={taken}
+              onPick={(p, m) => {
+                setName(m.id)
+                setUpstream((u) => ({ ...u, [p.id]: m.id }))
+                setPicked(m)
+                setError(null)
+              }}
             />
           ) : null}
           <Field>
@@ -508,7 +515,7 @@ function NewRoute({
                 const tier = newTier(first as TierKind)
                 if (tier.target.kind === "api_provider_pool") tier.target.providers = selected.map((p) => p.id)
                 // The picked model's extras apply while the route still asks for it somewhere.
-                const usesPick = !!picked && (clean === picked.id || selected.some((p) => (upstream[p.id] ?? "").trim() === picked.id))
+                const usesPick = !!picked && (clean === picked.id || selected.some((p) => (typedUpstream(upstream, p.id) ?? "").trim() === picked.id))
                 const body: ModelRouteSetBody = {
                   tiers: [tier],
                   aliases: splitList(aliases),

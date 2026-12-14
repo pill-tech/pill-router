@@ -1310,6 +1310,37 @@ mod tests {
     }
 
     #[test]
+    fn preview_models_cap_at_the_limit_and_say_so() {
+        let many = |n: usize| -> Vec<DiscoveredEntry> {
+            (0..n)
+                .map(|i| entry(format!("m-{i:05}"), None, false, Vec::new(), None))
+                .collect()
+        };
+        let (models, truncated) = preview_models(many(PREVIEW_MAX_MODELS));
+        assert_eq!(models.len(), PREVIEW_MAX_MODELS);
+        assert!(!truncated, "exactly the limit is not truncated");
+
+        let mut listed = many(PREVIEW_MAX_MODELS + 1);
+        listed.reverse();
+        let (models, truncated) = preview_models(listed);
+        assert_eq!(models.len(), PREVIEW_MAX_MODELS);
+        assert!(truncated);
+        assert_eq!(models[0].id, "m-00000", "sorted before the cut");
+        assert_eq!(
+            models.last().unwrap().id,
+            format!("m-{:05}", PREVIEW_MAX_MODELS - 1)
+        );
+
+        // Repeats and blank ids never count toward the limit.
+        let mut padded = many(PREVIEW_MAX_MODELS);
+        padded.extend(many(10));
+        padded.push(entry("  ".into(), None, false, Vec::new(), None));
+        let (models, truncated) = preview_models(padded);
+        assert_eq!(models.len(), PREVIEW_MAX_MODELS);
+        assert!(!truncated);
+    }
+
+    #[test]
     fn scope_matching() {
         let all = RefreshScope::default();
         assert!(all.wants(DiscoveredSourceKind::Subscription, "a"));

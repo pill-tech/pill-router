@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import { ApiError } from "../api/errors"
 import type { ApiProvider, ModelRoute, ProviderModel, ProviderModelsResponse } from "../api/types"
-import { PICKER_LIMIT, filterModels } from "../components/ModelPicker"
+import { PICKER_LIMIT, failureWords, filterModels } from "../components/ModelPicker"
 import { ProviderRow } from "../views/Accounts"
 import { Routes, upstreamBody, upstreamOf } from "../views/Routes"
 import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
@@ -63,6 +63,32 @@ describe("model search", () => {
   })
 })
 
+describe("prototype keys", () => {
+  test("a route or API named like an Object method never reads the prototype", () => {
+    const p = { model_aliases: { real: "up/real" } } as unknown as ApiProvider
+    for (const k of ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
+      expect(upstreamOf(p, k)).toBeNull()
+      expect(upstreamBody([k], {})).toBeUndefined()
+    }
+    expect(upstreamOf(p, "real")).toBe("up/real")
+    // An own key with such a name still works.
+    const own = JSON.parse('{"__proto__": "x/y", "constructor": "a/b"}') as Record<string, string>
+    expect(JSON.stringify(upstreamBody(["__proto__", "constructor"], own))).toBe('{"__proto__":"x/y","constructor":"a/b"}')
+  })
+})
+
+describe("failure words", () => {
+  test("the router's plain reason becomes a short sentence", () => {
+    const e = (msg: string, status = 502) => new ApiError(status, "upstream_error", msg)
+    expect(failureWords(e("could not list the models of `or`: credential was rejected"))).toBe("Its key was rejected.")
+    expect(failureWords(e("could not list the models of `or`: timed out after 15s"))).toBe("Timed out loading models.")
+    expect(failureWords(e("could not list the models of `or`: could not connect"))).toBe("Couldn't reach the API.")
+    expect(failureWords(e("could not list the models of `or`: upstream returned HTTP 404"))).toBe("Couldn't load its models.")
+    expect(failureWords(new ApiError(0, "network", "Can't reach the router"))).toBe("Can't reach the router.")
+    expect(failureWords("weird")).toBe("Couldn't load its models.")
+  })
+})
+
 describe("demo model lists", () => {
   test("lists, caches, refreshes and refuses like the router", async () => {
     const first = await demoFetch<ProviderModelsResponse>("GET", "/api/providers/openrouter/models?refresh=1")
@@ -103,13 +129,13 @@ describe("Accounts: Add model", () => {
     const p = (await providersNow()).find((x) => x.id === "openrouter")!
     const user = userEvent.setup()
     const on = render(<ProviderRow p={p} onEdit={() => {}} />)
-    await user.click(screen.getByRole("button", { name: "Add a model from OpenRouter" }))
+    await user.click(screen.getByRole("button", { name: "Add model from OpenRouter" }))
     expect(window.location.pathname).toBe("/routes")
     expect(new URLSearchParams(window.location.search).get("new")).toBe("1")
     expect(new URLSearchParams(window.location.search).get("provider")).toBe("openrouter")
     on.unmount()
     render(<ProviderRow p={{ ...p, enabled: false }} onEdit={() => {}} />)
-    expect(screen.queryByRole("button", { name: /^Add a model/ })).toBeNull()
+    expect(screen.queryByRole("button", { name: /^Add model/ })).toBeNull()
   })
 })
 
@@ -225,7 +251,7 @@ describe("New route with custom APIs", () => {
       "GET /api/providers/openrouter/models": reply(502, { error: { type: "upstream_error", message: "could not list the models of `openrouter`: credential was rejected" } }),
     })
     const dlg = await openFromAccounts()
-    expect(await within(dlg).findByText("Couldn't load its models. Type the model name above, or refresh.", undefined, { timeout: 5000 })).toBeInTheDocument()
+    expect(await within(dlg).findByText("Its key was rejected. Type the model name above, or refresh.", undefined, { timeout: 5000 })).toBeInTheDocument()
     expect(dlg.textContent).not.toMatch(JARGON)
     await user.click(within(dlg).getByRole("button", { name: "Refresh models from OpenRouter" }))
     await waitFor(() => expect(modelLists().map((c) => c.url)).toContain("/api/providers/openrouter/models?refresh=1"))
@@ -250,6 +276,82 @@ describe("New route with custom APIs", () => {
     expect(within(none).getByRole("link", { name: "Add one in Accounts" })).toHaveAttribute("href", "/accounts")
     await user.type(within(none).getByLabelText("Model name"), "nowhere")
     expect(within(none).getByRole("button", { name: "Create" })).toBeDisabled()
+  })
+})
+
+describe("picker keyboard and layout", () => {
+  test("Model name and Upstream model come before the list, so the notes point the right way", async () => {
+    stubFetchWithDemo()
+    const dlg = await openFromAccounts()
+    const search = await within(dlg).findByLabelText("Search OpenRouter models", undefined, { timeout: 5000 })
+    const before = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+    expect(before(within(dlg).getByLabelText("Model name"), search)).toBe(true)
+    expect(before(within(dlg).getByLabelText("Upstream model"), search)).toBe(true)
+    expect(before(search, within(dlg).getByLabelText("Aliases"))).toBe(true)
+  })
+
+  test("Enter in the search never creates the route", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openFromAccounts()
+    const list = await within(dlg).findByRole("list", { name: "OpenRouter models" }, { timeout: 5000 })
+    await user.click(within(list).getByRole("button", { name: /deepseek\/deepseek-v4\.1-flash-1214/ }))
+    expect(within(dlg).getByRole("button", { name: "Create" })).toBeEnabled()
+    await user.type(within(dlg).getByLabelText("Search OpenRouter models"), "pro{Enter}")
+    await new Promise((r) => setTimeout(r, 300))
+    expect(puts()).toHaveLength(0)
+    expect(toastMock).not.toHaveBeenCalled()
+    expect(screen.getByRole("dialog")).toBe(dlg)
+  })
+
+  test("the list is one tab stop; arrows, Home and End move inside it", async () => {
+    stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openFromAccounts()
+    const list = await within(dlg).findByRole("list", { name: "OpenRouter models" }, { timeout: 5000 })
+    const rows = () => within(list).getAllByRole("button")
+    expect(rows().filter((b) => b.tabIndex === 0)).toHaveLength(1)
+    await user.click(within(dlg).getByLabelText("Search OpenRouter models"))
+    await user.tab()
+    expect(document.activeElement).toBe(within(dlg).getByRole("button", { name: "Refresh models from OpenRouter" }))
+    await user.tab()
+    expect(document.activeElement).toBe(rows()[0])
+    await user.keyboard("{ArrowDown}{ArrowDown}")
+    expect(document.activeElement).toBe(rows()[2])
+    await user.keyboard("{ArrowUp}")
+    expect(document.activeElement).toBe(rows()[1])
+    await user.keyboard("{End}")
+    expect(document.activeElement).toBe(rows()[PICKER_LIMIT - 1])
+    await user.keyboard("{Home}")
+    expect(document.activeElement).toBe(rows()[0])
+    await user.keyboard("{ArrowUp}")
+    expect(document.activeElement).toBe(rows()[0])
+    // One Tab leaves the list for the next field.
+    await user.keyboard("{ArrowDown}")
+    await user.tab()
+    expect(document.activeElement).toBe(within(dlg).getByLabelText("Aliases"))
+    await user.tab({ shift: true })
+    expect(document.activeElement).toBe(rows()[1])
+  })
+
+  test("Refresh applies once, to the API it was pressed on", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openFromAccounts()
+    await within(dlg).findByRole("list", { name: "OpenRouter models" }, { timeout: 5000 })
+    await user.click(within(dlg).getByRole("button", { name: "Anthropic API" }))
+    await user.click(within(dlg).getByRole("button", { name: "Refresh models from OpenRouter" }))
+    await waitFor(() => expect(modelLists().map((c) => c.url)).toContain("/api/providers/openrouter/models?refresh=1"))
+    await within(dlg).findByRole("list", { name: "OpenRouter models" }, { timeout: 5000 })
+    // Unpicking OpenRouter browses the next API, from its cache as usual.
+    await user.click(within(dlg).getByRole("button", { name: "OpenRouter" }))
+    await within(dlg).findByRole("list", { name: "Anthropic API models" }, { timeout: 5000 })
+    expect(modelLists().map((c) => c.url).filter((u) => u.startsWith("/api/providers/anthropic-api/"))).toEqual(["/api/providers/anthropic-api/models"])
+    // Back on OpenRouter: no second forced refresh.
+    await user.click(within(dlg).getByRole("button", { name: "OpenRouter" }))
+    await user.click(within(dlg).getByRole("button", { name: "Anthropic API" }))
+    await within(dlg).findByRole("list", { name: "OpenRouter models" }, { timeout: 5000 })
+    expect(modelLists().filter((c) => c.url.includes("refresh=1"))).toHaveLength(1)
   })
 })
 

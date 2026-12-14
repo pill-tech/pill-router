@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { Input } from "@ui-sdk/react/input"
 import { ApiError, get } from "../api/client"
 import type { ApiProvider, ProviderModel, ProviderModelsResponse } from "../api/types"
@@ -39,6 +39,19 @@ export async function loadProviderModels(id: string, refresh: boolean, signal?: 
 }
 
 /**
+ * Why a list failed, in plain words. The router's reason arrives already redacted, e.g.
+ * "could not list the models of `x`: credential was rejected".
+ */
+export function failureWords(e: unknown): string {
+  if (e instanceof ApiError && e.status === 0) return "Can't reach the router."
+  const m = e instanceof Error ? e.message.toLowerCase() : ""
+  if (m.includes("credential was rejected")) return "Its key was rejected."
+  if (m.includes("timed out")) return "Timed out loading models."
+  if (m.includes("could not connect")) return "Couldn't reach the API."
+  return "Couldn't load its models."
+}
+
+/**
  * Browse one custom API's models: search, refresh and click to use one. Typing a model name by hand
  * never depends on it, so every failure is a quiet note.
  */
@@ -60,30 +73,56 @@ export function ModelPicker({
   const browse = providers.find((p) => p.id === browseId) ?? providers[0]
   const [load, setLoad] = useState<Load>({ state: "loading" })
   const [query, setQuery] = useState("")
-  const [tick, setTick] = useState<{ n: number; refresh: boolean }>({ n: 0, refresh: false })
+  // Refresh asks again once, and only for the API it was pressed on, however the browsed API changes later.
+  const [tick, setTick] = useState(0)
+  const refreshFor = useRef<string | null>(null)
   const id = browse?.id
+  // The list is one tab stop: arrow keys, Home and End move within it.
+  const [active, setActive] = useState(0)
+  const listRef = useRef<HTMLUListElement>(null)
 
   useEffect(() => {
     if (!id) return
+    const refresh = refreshFor.current === id
     const ctl = new AbortController()
+    // Spent once its answer lands; a cancelled ask keeps it for the next one.
+    const settle = () => {
+      if (refresh && refreshFor.current === id) refreshFor.current = null
+    }
     setLoad({ state: "loading" })
-    loadProviderModels(id, tick.refresh, ctl.signal).then(
+    loadProviderModels(id, refresh, ctl.signal).then(
       (l) => {
-        if (!ctl.signal.aborted) setLoad(l)
+        if (ctl.signal.aborted) return
+        settle()
+        setLoad(l)
       },
       (e: unknown) => {
         if (ctl.signal.aborted) return
-        const words = e instanceof ApiError && e.status === 0 ? "Can't reach the router." : "Couldn't load its models."
-        setLoad({ state: "failed", message: words })
+        settle()
+        setLoad({ state: "failed", message: failureWords(e) })
       }
     )
     return () => ctl.abort()
   }, [id, tick])
 
   const matches = useMemo(() => (load.state === "ready" ? filterModels(load.models, query) : []), [load, query])
+  useEffect(() => setActive(0), [matches])
   if (!browse) return null
   const name = browse.name || browse.id
   const shown = matches.slice(0, PICKER_LIMIT)
+  const current = Math.min(active, Math.max(shown.length - 1, 0))
+  const moveTo = (i: number) => {
+    const next = Math.max(0, Math.min(i, shown.length - 1))
+    setActive(next)
+    listRef.current?.querySelectorAll<HTMLButtonElement>(".mp-item")[next]?.focus()
+  }
+  const onListKey = (e: KeyboardEvent<HTMLUListElement>) => {
+    const keys: Record<string, number> = { ArrowDown: current + 1, ArrowUp: current - 1, Home: 0, End: shown.length - 1 }
+    const to = keys[e.key]
+    if (to === undefined) return
+    e.preventDefault()
+    moveTo(to)
+  }
   const total = load.state === "ready" ? load.models.length : 0
   const count =
     load.state !== "ready"
@@ -110,7 +149,6 @@ export function ModelPicker({
             onChange={(v) => {
               setBrowseId(v)
               setQuery("")
-              setTick({ n: 0, refresh: false })
             }}
           />
         ) : null}
@@ -119,6 +157,10 @@ export function ModelPicker({
           type="search"
           value={query}
           onValueChange={(v) => setQuery(v)}
+          // Enter in the search must never submit the dialog's form.
+          onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+            if (e.key === "Enter") e.preventDefault()
+          }}
           placeholder={`Search ${name} models…`}
           aria-label={`Search ${name} models`}
           autoComplete="off"
@@ -129,7 +171,10 @@ export function ModelPicker({
           className="btn btn-sm btn-ghost"
           aria-label={`Refresh models from ${name}`}
           disabled={load.state === "loading"}
-          onClick={() => setTick((t) => ({ n: t.n + 1, refresh: true }))}
+          onClick={() => {
+            refreshFor.current = browse.id
+            setTick((t) => t + 1)
+          }}
         >
           <Icon name="refresh" size="sm" />
           Refresh
@@ -147,16 +192,17 @@ export function ModelPicker({
                 : count}
       </p>
       {shown.length > 0 ? (
-        <ul className="mp-list" aria-label={`${name} models`}>
-          {shown.map((m) => {
+        <ul className="mp-list" aria-label={`${name} models`} ref={listRef} onKeyDown={onListKey}>
+          {shown.map((m, i) => {
             const added = taken(browse, m.id)
-            const current = picked === m.id
             return (
               <li key={m.id}>
                 <button
                   type="button"
                   className="mp-item"
-                  aria-pressed={current}
+                  aria-pressed={picked === m.id}
+                  tabIndex={i === current ? 0 : -1}
+                  onFocus={() => setActive(i)}
                   onClick={() => onPick(browse, m)}
                 >
                   <span className="mono" translate="no">

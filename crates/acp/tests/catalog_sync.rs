@@ -979,6 +979,21 @@ async fn preview_mock(seen: Arc<Seen>) -> String {
             }),
         )
         .route(
+            "/many/v1/models",
+            get(|State(s): State<Arc<Seen>>| async move {
+                s.hits.lock().push("many".into());
+                Json(json!({"data": [{"id": "only-model"}]}))
+            }),
+        )
+        .route(
+            "/gated/v1/models",
+            get(|State(s): State<Arc<Seen>>| async move {
+                s.hits.lock().push("gated".into());
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                Json(json!({"data": [{"id": "gated-model"}]}))
+            }),
+        )
+        .route(
             "/slow/v1/models",
             get(|State(s): State<Arc<Seen>>| async move {
                 s.hits.lock().push("slow".into());
@@ -1192,4 +1207,89 @@ async fn preview_never_waits_for_a_running_pass() {
     assert_eq!(p.models.len(), 2);
     assert!(!pass.is_finished(), "the pass is still running");
     pass.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn preview_cache_keeps_at_most_its_limit_and_drops_the_oldest() {
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let preview = preview_mock(seen.clone()).await;
+    let n = pill_router_acp::catalog_sync::PREVIEW_CACHE_MAX + 1;
+    let extra: String = (0..n)
+        .map(|i| {
+            format!(
+                "\n[[api_providers]]\nid = \"many-{i:03}\"\ndialect = \"openai_chat\"\nbase_url = \"{preview}/many/v1\"\n"
+            )
+        })
+        .collect();
+    let e = env_with(&sub, &api, &extra, &[], &[]);
+    for i in 0..n {
+        let p = e
+            .sync
+            .preview_api_models(&format!("many-{i:03}"), false)
+            .await
+            .unwrap();
+        assert!(!p.cached);
+    }
+    assert_eq!(hits_of(&seen, "many"), n);
+    // The newest is still kept; the oldest made room for it.
+    let last = format!("many-{:03}", n - 1);
+    assert!(
+        e.sync
+            .preview_api_models(&last, false)
+            .await
+            .unwrap()
+            .cached
+    );
+    assert_eq!(hits_of(&seen, "many"), n);
+    assert!(
+        !e.sync
+            .preview_api_models("many-000", false)
+            .await
+            .unwrap()
+            .cached
+    );
+    assert_eq!(hits_of(&seen, "many"), n + 1);
+}
+
+#[tokio::test]
+async fn a_list_asked_before_an_invalidation_is_never_stored() {
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let preview = preview_mock(seen.clone()).await;
+    let extra = format!(
+        "\n[[api_providers]]\nid = \"gated\"\ndialect = \"openai_chat\"\nbase_url = \"{preview}/gated/v1\"\n"
+    );
+    let e = env_with(&sub, &api, &extra, &[], &[]);
+    let sync = e.sync.clone();
+    let asked = tokio::spawn(async move { sync.preview_api_models("gated", false).await });
+    // The provider changes while its list is on the way.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(hits_of(&seen, "gated"), 1);
+    e.sync.invalidate_api_preview("gated");
+    let first = asked.await.unwrap().unwrap();
+    assert!(!first.cached);
+    assert_eq!(
+        first.models[0].id, "gated-model",
+        "the caller still gets its answer"
+    );
+    // ...but it was not kept: the next ask goes upstream again, and that one is kept.
+    assert!(
+        !e.sync
+            .preview_api_models("gated", false)
+            .await
+            .unwrap()
+            .cached
+    );
+    assert_eq!(hits_of(&seen, "gated"), 2);
+    assert!(
+        e.sync
+            .preview_api_models("gated", false)
+            .await
+            .unwrap()
+            .cached
+    );
+    assert_eq!(hits_of(&seen, "gated"), 2);
 }

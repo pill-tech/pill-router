@@ -254,7 +254,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "api_provider_models",
-        description: "List the models one API provider offers right now (from its model list, with the provider's own key), for picking a model to route. Works whether or not the provider's discovery is on and never adds the models to the catalog. Answers are reused for 5 minutes unless `refresh` is true. Returns `{provider_id, models: [{id, display_name?, image_generation, efforts?, default_effort?}], cached, fetched_at}`; secrets are never included.",
+        description: "List the models one API provider offers right now (from its model list, with the provider's own key), for picking a model to route. Works whether or not the provider's discovery is on and never adds the models to the catalog. Answers are reused for 5 minutes unless `refresh` is true. Returns `{provider_id, models: [{id, display_name?, image_generation, efforts?, default_effort?}], cached, fetched_at, truncated?}` (`truncated` is set when the list held more than 5000 models); secrets are never included.",
         admin: true,
         schema: || {
             json!({"type": "object", "required": ["id"], "properties": {

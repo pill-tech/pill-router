@@ -3789,7 +3789,8 @@ pre.snippet {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.mp-item .tag:first-of-type {
+/* The first tag after the id and name takes the slack, so tags sit at the row's end. */
+.mp-item > :not(.tag) + .tag {
   margin-inline-start: auto;
 }
 .mp-item:focus-visible {
