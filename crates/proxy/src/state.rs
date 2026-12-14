@@ -208,6 +208,150 @@ fn hard_lock_news(
     news && !quiet
 }
 
+/// How long a learned reasoning-effort clamp is applied before the upstream
+/// is probed with the requested effort again.
+pub const EFFORT_CLAMP_MEMO_TTL_SECS: i64 = 900;
+/// Most `(provider, model, effort)` clamps remembered at once.
+pub const EFFORT_CLAMP_MEMO_MAX: usize = 1024;
+
+type EffortClampKey = (String, String, String);
+
+#[derive(Default)]
+struct EffortClampState {
+    /// The [`ConfigStore::revision`] the entries were learned under.
+    config_rev: u64,
+    /// `(provider, upstream model, requested effort)` to `(clamped, expires)`.
+    entries: HashMap<EffortClampKey, (&'static str, DateTime<Utc>)>,
+}
+
+impl EffortClampState {
+    /// Move forward to `config_rev`, forgetting everything learned under an
+    /// older configuration. Returns `false` for a stale (lower) revision:
+    /// the caller then neither reads nor writes, and the newer entries and
+    /// revision are kept as they are.
+    fn sync(&mut self, config_rev: u64) -> bool {
+        if config_rev > self.config_rev {
+            self.entries.clear();
+            self.config_rev = config_rev;
+        }
+        config_rev == self.config_rev
+    }
+}
+
+fn effort_clamp_key(provider: &str, model: &str, requested: &str) -> EffortClampKey {
+    (
+        provider.to_string(),
+        model.to_string(),
+        requested.to_ascii_lowercase(),
+    )
+}
+
+/// Short in-memory memory of reasoning efforts an API provider's model just
+/// rejected, and the supported effort a retry then succeeded with. While an
+/// entry is live, requests for that effort are sent at the clamped effort
+/// straight away instead of repeating the rejected round trip. Entries
+/// expire after [`EFFORT_CLAMP_MEMO_TTL_SECS`] and are never refreshed by a
+/// hit, so the requested effort is probed again at least that often; any
+/// configuration change clears them all.
+#[derive(Default)]
+pub struct EffortClampMemo {
+    state: parking_lot::Mutex<EffortClampState>,
+}
+
+impl EffortClampMemo {
+    /// The clamped effort for `requested` (any case) on `(provider, model)`
+    /// at `now`, if a live entry holds one; an expired one is dropped. A
+    /// `config_rev` older than the memo's never matches.
+    pub fn get(
+        &self,
+        provider: &str,
+        model: &str,
+        requested: &str,
+        now: DateTime<Utc>,
+        config_rev: u64,
+    ) -> Option<&'static str> {
+        let mut g = self.state.lock();
+        if !g.sync(config_rev) || g.entries.is_empty() {
+            return None;
+        }
+        let key = effort_clamp_key(provider, model, requested);
+        match g.entries.get(&key) {
+            Some((clamped, exp)) if *exp > now => Some(*clamped),
+            Some(_) => {
+                g.entries.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Remember that `requested` on `(provider, model)` is served at
+    /// `clamped`, until `now` + the TTL. Returns whether this is newly
+    /// learned: `false` when a live entry already holds the same clamp,
+    /// which is then kept as is (its expiry included), and when
+    /// `config_rev` is older than the memo's, which stores nothing.
+    pub fn record(
+        &self,
+        provider: &str,
+        model: &str,
+        requested: &str,
+        clamped: &'static str,
+        now: DateTime<Utc>,
+        config_rev: u64,
+    ) -> bool {
+        let mut g = self.state.lock();
+        if !g.sync(config_rev) {
+            return false;
+        }
+        let key = effort_clamp_key(provider, model, requested);
+        match g.entries.get(&key) {
+            Some((held, exp)) if *held == clamped && *exp > now => return false,
+            Some(_) => {}
+            None if g.entries.len() >= EFFORT_CLAMP_MEMO_MAX => {
+                g.entries.retain(|_, (_, exp)| *exp > now);
+                if g.entries.len() >= EFFORT_CLAMP_MEMO_MAX {
+                    let oldest = g
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, (_, exp))| *exp)
+                        .map(|(k, _)| k.clone());
+                    if let Some(k) = oldest {
+                        g.entries.remove(&k);
+                    }
+                }
+            }
+            None => {}
+        }
+        g.entries.insert(
+            key,
+            (
+                clamped,
+                now + ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS),
+            ),
+        );
+        true
+    }
+
+    /// Forget the clamp for `requested` (any case) on `(provider, model)`.
+    pub fn evict(&self, provider: &str, model: &str, requested: &str) {
+        let mut g = self.state.lock();
+        if g.entries.is_empty() {
+            return;
+        }
+        g.entries
+            .remove(&effort_clamp_key(provider, model, requested));
+    }
+
+    /// Entries held, live or not yet pruned.
+    pub fn len(&self) -> usize {
+        self.state.lock().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Everything the data plane needs. Construct with [`ProxyDeps`].
 pub struct ProxyInner {
     pub config: ConfigStore,
@@ -225,6 +369,9 @@ pub struct ProxyInner {
     pub clock: SharedClock,
     /// Pairs whose HTTP OAuth was just refused with a terse 429 (see [`TerseOAuthMemo`]).
     pub terse_oauth_memo: TerseOAuthMemo,
+    /// Reasoning efforts an upstream rejected and the effort it then
+    /// served (see [`EffortClampMemo`]).
+    pub effort_clamp_memo: EffortClampMemo,
     /// Each session's last committed cacheable prefix (digests only).
     pub cache_prefixes: crate::diagnostics::CachePrefixTracker,
     /// Recent served replies' cache diagnostics, for message id lookups.
@@ -328,6 +475,7 @@ impl ProxyState {
             inflight: InFlight::default(),
             clock: d.clock,
             terse_oauth_memo: TerseOAuthMemo::default(),
+            effort_clamp_memo: EffortClampMemo::default(),
             cache_prefixes: Default::default(),
             cache_diag_ring: Default::default(),
             lock_reports: parking_lot::Mutex::new(HashMap::new()),
@@ -632,5 +780,122 @@ mod tests {
         m.record("fresh", "m", far);
         assert_eq!(m.len(), 1);
         assert!(m.is_active("fresh", "m", far));
+    }
+
+    #[test]
+    fn effort_memo_expires_after_its_ttl_without_refresh_and_evicts() {
+        let m = EffortClampMemo::default();
+        assert_eq!(m.get("up", "m", "medium", t0(), 0), None);
+        assert!(m.record("up", "m", "MEDIUM", "high", t0(), 0));
+        // Lookups ignore case and are scoped per provider, model and effort.
+        assert_eq!(m.get("up", "m", "medium", t0(), 0), Some("high"));
+        assert_eq!(m.get("up", "m", "Medium", t0(), 0), Some("high"));
+        assert_eq!(m.get("up2", "m", "medium", t0(), 0), None);
+        assert_eq!(m.get("up", "m2", "medium", t0(), 0), None);
+        assert_eq!(m.get("up", "m", "low", t0(), 0), None);
+        // A hit never pushes the expiry out.
+        let ttl = ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS);
+        let last = t0() + ttl - ChronoDuration::seconds(1);
+        assert_eq!(m.get("up", "m", "medium", last, 0), Some("high"));
+        assert_eq!(m.get("up", "m", "medium", t0() + ttl, 0), None);
+        assert!(m.is_empty());
+        m.record("up", "m", "medium", "high", t0(), 0);
+        m.evict("up", "m", "MEDIUM");
+        assert_eq!(m.get("up", "m", "medium", t0(), 0), None);
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn effort_memo_record_reports_only_new_learning() {
+        let m = EffortClampMemo::default();
+        let ttl = ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS);
+        assert!(m.record("up", "m", "medium", "high", t0(), 0));
+        // The same clamp while live: not new, and its expiry is kept.
+        let later = t0() + ChronoDuration::seconds(60);
+        assert!(!m.record("up", "m", "MEDIUM", "high", later, 0));
+        assert_eq!(m.get("up", "m", "medium", t0() + ttl, 0), None);
+        // After expiry it is learned again.
+        assert!(m.record("up", "m", "medium", "high", t0() + ttl, 0));
+        // A different clamp replaces the old one.
+        assert!(m.record("up", "m", "medium", "low", t0() + ttl, 0));
+        assert_eq!(m.get("up", "m", "medium", t0() + ttl, 0), Some("low"));
+        // After an eviction.
+        m.evict("up", "m", "medium");
+        assert!(m.record("up", "m", "medium", "low", t0() + ttl, 0));
+        // After a configuration change.
+        assert!(m.record("up", "m", "medium", "low", t0() + ttl, 1));
+        assert_eq!(m.len(), 1);
+    }
+
+    #[test]
+    fn effort_memo_is_cleared_by_a_config_change() {
+        let m = EffortClampMemo::default();
+        m.record("up", "m", "medium", "high", t0(), 3);
+        m.record("up", "m", "xhigh", "high", t0(), 3);
+        assert_eq!(m.get("up", "m", "medium", t0(), 3), Some("high"));
+        assert_eq!(m.get("up", "m", "medium", t0(), 4), None);
+        assert!(m.is_empty());
+        // `record` clears too, keeping only what it learns.
+        m.record("up", "m", "medium", "high", t0(), 4);
+        m.record("up", "m", "xhigh", "high", t0(), 4);
+        assert_eq!(m.len(), 2);
+        m.record("up", "m", "minimal", "low", t0(), 5);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("up", "m", "medium", t0(), 5), None);
+        assert_eq!(m.get("up", "m", "minimal", t0(), 5), Some("low"));
+    }
+
+    #[test]
+    fn effort_memo_ignores_a_stale_config_rev_and_keeps_newer_entries() {
+        let m = EffortClampMemo::default();
+        assert!(m.record("up", "m", "medium", "high", t0(), 7));
+        // An older revision (a request that started before an edit) neither
+        // reads nor writes, and never rolls the memo back.
+        assert_eq!(m.get("up", "m", "medium", t0(), 6), None);
+        assert!(!m.record("up", "m", "xhigh", "high", t0(), 6));
+        assert!(!m.record("up", "m", "medium", "low", t0(), 0));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("up", "m", "medium", t0(), 7), Some("high"));
+        assert_eq!(m.get("up", "m", "xhigh", t0(), 7), None);
+        // A newer revision still clears and moves forward.
+        assert_eq!(m.get("up", "m", "medium", t0(), 8), None);
+        assert!(m.is_empty());
+        assert!(!m.record("up", "m", "medium", "high", t0(), 7));
+        assert!(m.is_empty());
+        assert!(m.record("up", "m", "medium", "high", t0(), 8));
+        assert_eq!(m.get("up", "m", "medium", t0(), 8), Some("high"));
+    }
+
+    #[test]
+    fn effort_memo_is_bounded_pruning_expired_then_oldest() {
+        let m = EffortClampMemo::default();
+        for i in 0..EFFORT_CLAMP_MEMO_MAX {
+            m.record(
+                &format!("p{i}"),
+                "m",
+                "medium",
+                "high",
+                t0() + ChronoDuration::milliseconds(i as i64),
+                0,
+            );
+        }
+        assert_eq!(m.len(), EFFORT_CLAMP_MEMO_MAX);
+        // Full, nothing expired: the oldest entry makes room.
+        let later = t0() + ChronoDuration::milliseconds(EFFORT_CLAMP_MEMO_MAX as i64);
+        assert!(m.record("new", "m", "medium", "high", later, 0));
+        assert_eq!(m.len(), EFFORT_CLAMP_MEMO_MAX);
+        assert_eq!(m.get("p0", "m", "medium", later, 0), None);
+        assert_eq!(m.get("p1", "m", "medium", later, 0), Some("high"));
+        assert_eq!(m.get("new", "m", "medium", later, 0), Some("high"));
+        // Re-recording a held key never evicts another, even with a new clamp.
+        assert!(!m.record("p1", "m", "medium", "high", later, 0));
+        assert!(m.record("p2", "m", "medium", "low", later, 0));
+        assert_eq!(m.len(), EFFORT_CLAMP_MEMO_MAX);
+        assert_eq!(m.get("p3", "m", "medium", later, 0), Some("high"));
+        // Full with expired entries: they are pruned first.
+        let far = later + ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS * 2);
+        assert!(m.record("fresh", "m", "medium", "high", far, 0));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("fresh", "m", "medium", far, 0), Some("high"));
     }
 }
