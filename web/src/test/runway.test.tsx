@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type { OverviewResponse, Provider, ProviderCapacity, ResetsResponse, Runway } from "../api/types"
 import { leadSentence } from "../lib/capacity"
-import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
+import { runwayDaysLabel, runwayLabel, runwayState, sortRunway } from "../lib/runway"
 import { Overview } from "../views/Overview"
 import { Resets } from "../views/Resets"
 import { stubFetchWithDemo } from "./fetch-demo"
@@ -49,6 +49,19 @@ describe("runway wording", () => {
     expect(runwayLabel(covering)).toBe("14+ days")
     expect(runwayState(idle)).toBe("idle")
     expect(runwayLabel(idle)).toBeNull()
+  })
+
+  test("a runway under a day reads in hours, like the router", () => {
+    expect(runwayDaysLabel(0)).toBe("< 1h")
+    expect(runwayDaysLabel(0.01)).toBe("< 1h")
+    expect(runwayDaysLabel(3 / 24)).toBe("3h")
+    expect(runwayDaysLabel(5 / 24)).toBe("5h")
+    expect(runwayDaysLabel(22 / 24)).toBe("22h")
+    expect(runwayDaysLabel(23.8 / 24)).toBe("1.0 days")
+    expect(runwayDaysLabel(1)).toBe("1.0 days")
+    expect(runwayDaysLabel(3.8)).toBe("3.8 days")
+    expect(runwayLabel(rw({ days_runway: 0.1, runs_dry_at: DRY }))).toBe("2h")
+    expect(runwayLabel(rw({ days_runway: 0.2, runs_dry_at: DRY }))).toBe("5h")
   })
 
   test("resets can turn a dry runway into a covered one", () => {

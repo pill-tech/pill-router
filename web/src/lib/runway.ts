@@ -19,11 +19,19 @@ export function runwayState(r: Runway, withResets = false): RunwayState {
   return dryAt(r, withResets) ? "depletes" : "covers"
 }
 
-/** "3.8 days" when it runs dry, "14+ days" when it covers the horizon, null with no usage. */
+/** A depleting runway: "< 1h" / "5h" / "22h" under a day, "3.8 days" from one day on (as the router words it). */
+export function runwayDaysLabel(days: number): string {
+  if (days >= 1) return `${days.toFixed(1)} days`
+  const h = Math.round(Math.max(0, days) * 24)
+  if (h === 0) return "< 1h"
+  return h >= 24 ? "1.0 days" : `${h}h`
+}
+
+/** "5h" or "3.8 days" when it runs dry, "14+ days" when it covers the horizon, null with no usage. */
 export function runwayLabel(r: Runway, withResets = false): string | null {
   switch (runwayState(r, withResets)) {
     case "depletes":
-      return `${daysOf(r, withResets).toFixed(1)} days`
+      return runwayDaysLabel(daysOf(r, withResets))
     case "covers":
       return `${Math.round(r.horizon_days || daysOf(r, withResets))}+ days`
     case "idle":

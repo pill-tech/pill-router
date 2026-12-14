@@ -1341,19 +1341,19 @@ pub(crate) fn runway(world: &World, baseline: &SimResult, best: &SimResult) -> V
                     "{name} covers forecast demand for the full {horizon_days:.0}-day horizon."
                 ),
                 (Some(bh), Some(wh)) if wh > bh => format!(
-                    "{name} runs dry in {:.1} days ({}); smart resets push that to {:.1} days.",
-                    bh as f64 / 24.0,
+                    "{name} runs dry in {} ({}); smart resets push that to {}.",
+                    runway_days_label(bh as f64 / 24.0),
                     fmt_t(world.t(bh)),
-                    wh as f64 / 24.0
+                    runway_days_label(wh as f64 / 24.0)
                 ),
                 (Some(bh), None) => format!(
-                    "{name} runs dry in {:.1} days ({}); smart resets cover the full {horizon_days:.0}-day horizon.",
-                    bh as f64 / 24.0,
+                    "{name} runs dry in {} ({}); smart resets cover the full {horizon_days:.0}-day horizon.",
+                    runway_days_label(bh as f64 / 24.0),
                     fmt_t(world.t(bh))
                 ),
                 (Some(bh), _) => format!(
-                    "{name} runs dry in {:.1} days ({}).",
-                    bh as f64 / 24.0,
+                    "{name} runs dry in {} ({}).",
+                    runway_days_label(bh as f64 / 24.0),
                     fmt_t(world.t(bh))
                 ),
             }

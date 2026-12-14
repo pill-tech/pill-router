@@ -1155,7 +1155,7 @@ fn runway_reports_depleting_covered_and_no_demand_honestly() {
     assert_eq!(dry.state(false), RunwayState::Depletes);
     assert_eq!(
         dry.runway_label(false),
-        Some(format!("{:.1} days", dry.days_runway))
+        Some(pill_router_planner::runway_days_label(dry.days_runway))
     );
 
     let covered = get(cx);
