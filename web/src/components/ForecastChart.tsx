@@ -34,7 +34,7 @@ export const LANE_WORD: Record<LaneState, string> = {
   ready: "Ready",
   waiting_5h: "Waiting on 5h",
   week_spent: "Week spent",
-  inactive: "Needs sign-in",
+  inactive: "Not in use",
   locked: "Locked",
 }
 
@@ -51,12 +51,21 @@ export const EVENT_WORD: Record<ForecastEventKind, string> = {
   exhaust_7d: "Week runs out",
 }
 
+/**
+ * What the dashed line compares against. `resets`: the live plan with and without its planned resets. `preview`:
+ * a what-if with a previewed reset, against the same what-if without it. `none`: a what-if with no reset to
+ * compare, which draws one line only.
+ */
+export type ChartCompare = "resets" | "preview" | "none"
+
+const WITHOUT_WORD: Record<Exclude<ChartCompare, "none">, string> = { resets: "without resets", preview: "without this reset" }
+
 /** One-line readout of an hour: time, usable share, demand, outcome and account counts. */
-export function hourReadout(p: HourPoint, now: number): string {
+export function hourReadout(p: HourPoint, now: number, compare: ChartCompare = "resets"): string {
   return [
     when(p.t, now),
     `${pct(p.usable_pct_with)} usable`,
-    p.usable_pct_without !== p.usable_pct_with ? `${pct(p.usable_pct_without)} without resets` : null,
+    compare !== "none" && p.usable_pct_without !== p.usable_pct_with ? `${pct(p.usable_pct_without)} ${WITHOUT_WORD[compare]}` : null,
     `${usd(p.demand_usd)} demand`,
     OUTCOME_WORD[p.outcome_with],
     `${p.ready_count_with} ready · ${p.waiting_5h_count_with} waiting · ${p.spent_count_with} spent`,
@@ -129,12 +138,14 @@ export function ForecastChart({
   marks,
   title,
   now,
+  compare = "resets",
 }: {
   points: HourPoint[]
   horizonHours: number
   marks: ChartMark[]
   title: string
   now: number
+  compare?: ChartCompare
 }) {
   const [ref, measured] = useWidth<HTMLDivElement>(900)
   const [idx, setIdx] = useState<number | null>(null)
@@ -147,7 +158,8 @@ export function ForecastChart({
   const y = (v: number) => M.t + (1 - Math.max(0, Math.min(100, v)) / 100) * PH
   const cx = (p: HourPoint) => axis.x(Date.parse(p.t) + HOUR / 2)
   const line = (get: (p: HourPoint) => number) => points.map((p, i) => `${i ? "L" : "M"}${cx(p).toFixed(1)},${y(get(p)).toFixed(1)}`).join("")
-  const differ = resetsDiffer(points)
+  // A what-if with no reset to compare draws one line: there is no "with resets" in it.
+  const differ = compare !== "none" && resetsDiffer(points)
   const maxDemand = Math.max(...points.map((p) => p.demand_usd), 0)
   const stripY = M.t + PH + STRIP_GAP
   const cell = axis.IW / points.length
@@ -192,7 +204,7 @@ export function ForecastChart({
   return (
     <div className="chart fchart" ref={ref}>
       <div className="readout num" aria-hidden="true">
-        {cur ? hourReadout(cur, now) : "Move across the chart for any hour"}
+        {cur ? hourReadout(cur, now, compare) : "Move across the chart for any hour"}
       </div>
       <div
         className="scrubber"
@@ -202,7 +214,7 @@ export function ForecastChart({
         aria-valuemin={0}
         aria-valuemax={points.length - 1}
         aria-valuenow={idx ?? 0}
-        aria-valuetext={cur ? hourReadout(cur, now) : hourReadout(points[0]!, now)}
+        aria-valuetext={cur ? hourReadout(cur, now, compare) : hourReadout(points[0]!, now, compare)}
         onKeyDown={onKey}
         onBlur={() => setIdx(null)}
       >
@@ -271,12 +283,12 @@ export function ForecastChart({
       <div className="legend">
         <span>
           <i />
-          Usable, with resets
+          {compare === "none" ? "Usable" : compare === "preview" ? "Usable, with this reset" : "Usable, with resets"}
         </span>
         {differ ? (
           <span>
             <i className="g" />
-            Without resets
+            {compare === "preview" ? "Without this reset" : "Without resets"}
           </span>
         ) : null}
         {maxDemand > 0 ? (

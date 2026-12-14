@@ -252,6 +252,7 @@ export function skipReason(code: string): string {
     MONTHLY_SPEND_CAP: "Monthly cap reached",
     NO_KEYS: "No keys",
     NEEDS_SIGNIN: "Needs sign-in",
+    RESTING: "Resting",
     VALIDATION_REQUIRED: "Needs verification",
     UNKNOWN: "Not configured",
   }

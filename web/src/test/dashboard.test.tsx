@@ -470,7 +470,7 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     expect(screen.getByRole("img", { name: "New week: not checked yet" })).toBeInTheDocument()
   })
 
-  test("a group out only for its 5h window or a provider flag reads unavailable, not spent", () => {
+  test("a group out only for its 5h window reads waiting, not spent", () => {
     const base = deriveAccountCapacity(acct("g", "G", [bucket("five_hour", 10, 1), bucket("seven_day", 10, 50)]), NOW)
     const fam = (family: string, week: number, eligible: boolean) => ({
       family,
@@ -484,7 +484,7 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
       ineligible_reason: eligible ? null : "EXHAUSTED:5h",
     })
     const waiting: AccountCapacity = { ...base, provider: "antigravity", families: [fam("gemini", 60, false), fam("claude_gpt", 70, true)], exhausted_scopes: ["gemini"] }
-    expect(scopeDivergence(waiting)).toBe("Gemini unavailable · Claude + GPT ready")
+    expect(scopeDivergence(waiting)).toBe("Gemini waiting · Claude + GPT ready")
     const gone: AccountCapacity = { ...waiting, families: [fam("gemini", 0, false), fam("claude_gpt", 70, true)] }
     expect(scopeDivergence(gone)).toMatch(/^Gemini spent · /)
   })

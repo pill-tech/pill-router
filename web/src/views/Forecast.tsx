@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
-import { isDemo, post } from "../api/client"
+import { Toggle } from "@ui-sdk/react/toggle"
+import { errorMessage, get, isDemo, post } from "../api/client"
 import type {
   Account,
   AccountGrant,
@@ -15,12 +16,14 @@ import type {
   RedemptionStatus,
   ResetPolicy,
   ResetPolicyBody,
+  ResetPreview,
   ResetsResponse,
+  WhatIfDelta,
 } from "../api/types"
 import { CapBar } from "../components/Capacity"
-import { EVENT_WORD, ForecastChart, Swimlanes, type ChartMark } from "../components/ForecastChart"
+import { EVENT_WORD, ForecastChart, Swimlanes, type ChartCompare, type ChartMark } from "../components/ForecastChart"
 import { Icon } from "../components/Icon"
-import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, run } from "../components/ui"
+import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, notifyError, run } from "../components/ui"
 import { accountName, ago, hours, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
 import { givesBackWeekly, reportSpend, resetEffect, scheduledAt, spendReset } from "../lib/resets"
 import { invalidate, useNow, useResource } from "../lib/resource"
@@ -94,11 +97,157 @@ export const HORIZONS = [
 ] as const
 type Horizon = (typeof HORIZONS)[number]["value"]
 
-export function forecastPath(horizon: string, provider: string, group: string): string {
+/** A what-if on the forecast: scaled demand, accounts taken offline, a banked reset previewed at once. */
+export interface WhatIf {
+  demand: Demand
+  offline: string[]
+  preview: string | null
+}
+
+/** Demand choices: the forecast as is, half again, and double. */
+export const DEMANDS = [
+  { value: "1", label: "Normal" },
+  { value: "1.5", label: "1.5×" },
+  { value: "2", label: "2×" },
+] as const
+export type Demand = (typeof DEMANDS)[number]["value"]
+
+export const NO_WHAT_IF: WhatIf = { demand: "1", offline: [], preview: null }
+
+export const whatIfActive = (w: WhatIf): boolean => w.demand !== "1" || w.offline.length > 0 || w.preview !== null
+
+export function forecastPath(horizon: string, provider: string, group: string, w: WhatIf = NO_WHAT_IF): string {
   const q = new URLSearchParams({ horizon_hours: horizon })
   if (provider !== "all") q.set("provider", provider)
   if (group !== "all") q.set("group", group)
+  if (w.demand !== "1") q.set("demand_multiplier", w.demand)
+  if (w.offline.length > 0) q.set("offline_accounts", [...w.offline].sort().join(","))
+  if (w.preview) q.set("preview_grant_id", w.preview)
   return `/api/forecast?${q.toString()}`
+}
+
+/** `5h`, `3d`, `2d 4h`: a whole number of hours, as the router words spans. */
+export function span(h: number): string {
+  const n = Math.round(Math.abs(h))
+  const d = Math.floor(n / 24)
+  const r = n % 24
+  return d === 0 ? `${r}h` : r === 0 ? `${d}d` : `${d}d ${r}h`
+}
+
+/** When subscriptions first fall short, from now: `in 2d 4h`, `now`, or `not within 7d`. */
+export function firstShort(h: number | null, horizonLabel: string): string {
+  if (h == null) return `not within ${horizonLabel}`
+  return h < 1 ? "now" : `in ${span(h)}`
+}
+
+/** Covered hours gained (`+5h`), lost (`−5h`) or unchanged. */
+export function coveredDelta(h: number): string {
+  const r = Math.round(h)
+  return r >= 1 ? `+${span(r)}` : r <= -1 ? `\u2212${span(r)}` : "No change"
+}
+
+/** Paid-API change: `−$38`, `+$12` or `No change`. */
+export function paidDelta(usdDelta: number): string {
+  const r = Math.round(usdDelta)
+  return r <= -1 ? `\u2212${usd(-r, 0)}` : r >= 1 ? `+${usd(r, 0)}` : "No change"
+}
+
+/**
+ * The figures behind a what-if or a reset preview. "First short hour" is when subscriptions first fail to cover
+ * demand; "Covered hours" counts every hour across the horizon, so the two can move differently.
+ */
+function DeltaFigures({ d, horizonLabel }: { d: Pick<WhatIfDelta, "runway_before_hours" | "runway_after_hours" | "hours_gained" | "paid_api_before_usd" | "paid_api_after_usd" | "paid_api_delta_usd">; horizonLabel: string }) {
+  const paid = d.paid_api_before_usd > 0 || d.paid_api_after_usd > 0
+  return (
+    <dl className="wi-kv num">
+      <div>
+        <dt>First short hour</dt>
+        <dd>
+          {d.runway_before_hours === d.runway_after_hours ? (
+            <>Same, {firstShort(d.runway_after_hours, horizonLabel)}</>
+          ) : (
+            <>
+              {firstShort(d.runway_before_hours, horizonLabel)} → {firstShort(d.runway_after_hours, horizonLabel)}
+            </>
+          )}
+        </dd>
+      </div>
+      <div>
+        <dt>Covered hours</dt>
+        <dd>
+          {coveredDelta(d.hours_gained)}
+          <span className="mu">across the next {horizonLabel}</span>
+        </dd>
+      </div>
+      {paid ? (
+        <div>
+          <dt>Paid API</dt>
+          <dd>
+            {usd(d.paid_api_before_usd, 0)} → {usd(d.paid_api_after_usd, 0)}
+            <span className="mu">{paidDelta(d.paid_api_delta_usd)}</span>
+          </dd>
+        </div>
+      ) : null}
+    </dl>
+  )
+}
+
+/** `+10h covered · −$38 paid API`: covered hours always; paid API only where some is spent before or after. */
+export function coveredHeadline(d: Pick<WhatIfDelta, "hours_gained" | "paid_api_before_usd" | "paid_api_after_usd" | "paid_api_delta_usd">): string {
+  const h = Math.round(d.hours_gained)
+  const parts = [h >= 1 ? `+${span(h)} covered` : h <= -1 ? `\u2212${span(h)} covered` : "Same covered hours"]
+  if (d.paid_api_before_usd > 0 || d.paid_api_after_usd > 0) {
+    const p = Math.round(d.paid_api_delta_usd)
+    parts.push(p <= -1 ? `\u2212${usd(-p, 0)} paid API` : p >= 1 ? `+${usd(p, 0)} paid API` : "same paid API")
+  }
+  return parts.join(" \u00b7 ")
+}
+
+const USING_NOW = "Using it now:"
+const HOLD_NOTE = ". It is on hold, so it will not be used until its policy changes"
+
+/**
+ * The preview's headline. A reset that would apply now is worded from its figures, in covered hours (the router's
+ * own line calls them runway, which "First short hour" means here). Any other summary is the router's own
+ * sentence (not usable now, a resting or signed-out account, a missing account), shown as sent.
+ */
+export function previewHeadline(pv: ResetPreview): string {
+  if (!pv.redeemable_now || !pv.summary.startsWith(USING_NOW)) return pv.summary
+  return `${USING_NOW} ${coveredHeadline(pv)}${pv.on_hold ? HOLD_NOTE : ""}`
+}
+
+/**
+ * Whether this router previews a reset without spending it. Older routers ignore `dry_run` and spend the grant,
+ * so every preview is preceded by a read-only forecast: what-if and the dry run shipped together, and an older
+ * router answers a what-if with no `what_if`. Never remembered: an open tab outlives an upgrade or a rollback.
+ */
+async function canDryRun(grantId: string): Promise<boolean> {
+  const q = new URLSearchParams({ horizon_hours: "1", preview_grant_id: grantId })
+  const fc = await get<DetailedForecast>(`/api/forecast?${q.toString()}`)
+  return fc?.what_if != null
+}
+
+/** The router can't preview a reset without spending it. */
+export class PreviewUnsupported extends Error {
+  constructor() {
+    super("Previewing a reset needs a newer router.")
+    this.name = "PreviewUnsupported"
+  }
+}
+
+/**
+ * `POST /api/resets/{id}/spend?dry_run=1`: read-only, nothing is spent. Never sent unless a read-only forecast
+ * just showed the router knows dry runs; a reply that isn't a dry run is an error, never a preview.
+ */
+export async function previewReset(grantId: string): Promise<ResetPreview> {
+  if (!(await canDryRun(grantId))) throw new PreviewUnsupported()
+  const res = await post<ResetPreview>(`/api/resets/${encodeURIComponent(grantId)}/spend?dry_run=1`)
+  if (!res || res.dry_run !== true) {
+    // Whatever happened is the router's to report: refresh so Recent shows it.
+    invalidate()
+    throw new Error("The router didn't answer with a preview. Check Recent in case the reset was used.")
+  }
+  return res
 }
 
 /** Groups the catalog lists for a provider choice (`all` for every provider), each once. */
@@ -145,12 +294,27 @@ function PlanRow({
   autoConsume,
   policy,
   setPolicy,
+  onChart,
+  setOnChart,
+  horizonLabel,
+  invalidation,
+  invalidationRef,
+  onSpend,
 }: {
   row: GrantRow
   now: number
   autoConsume: boolean
   policy: ResetPolicy | null
   setPolicy: (b: ResetPolicyBody) => void
+  /** This grant is previewed on the chart. */
+  onChart: boolean
+  setOnChart: (on: boolean) => void
+  horizonLabel: string
+  /** Bumped by the view on every policy change and every reset spent: any open or loading preview is stale. */
+  invalidation: number
+  /** The same count, bumped at once, before React renders: a reply in flight checks it the moment it lands. */
+  invalidationRef: { readonly current: number }
+  onSpend: (grantId: string) => Promise<unknown>
 }) {
   const { grant: g, account: a, rec } = row
   const scheduled = scheduledAt(rec)
@@ -161,6 +325,52 @@ function PlanRow({
   const sourceName = source === "provider" ? (providerShort[a.provider] ?? a.provider) : source === "global" ? "default" : null
   const pinned = policy ? (policy.per_grant[g.id] ?? "inherit") : null
   const blocked = mode === "hold" || !g.usable_now
+  const [pv, setPv] = useState<ResetPreview | null>(null)
+  const [unsupported, setUnsupported] = useState(false)
+  const [busy, setBusy] = useState(false)
+  // Bumped on every open and close: a reply that lands after the preview was closed (a policy change) is dropped.
+  const gen = useRef(0)
+  const closePreview = () => {
+    gen.current++
+    setPv(null)
+    setUnsupported(false)
+    setBusy(false)
+    if (onChart) setOnChart(false)
+  }
+  // A preview is read under one policy and one grant state. When the view invalidates previews (any policy change
+  // or a reset spent) or a reload changes this grant's mode or readiness, close it. Layout effect: it runs in the
+  // same commit as the change, and never on mount.
+  const seen = useRef({ invalidation, mode: g.effective_mode, usable: g.usable_now })
+  useLayoutEffect(() => {
+    const s = seen.current
+    if (s.invalidation === invalidation && s.mode === g.effective_mode && s.usable === g.usable_now) return
+    seen.current = { invalidation, mode: g.effective_mode, usable: g.usable_now }
+    closePreview()
+    // Not a dependency: closePreview is new each render and only reads onChart, which the view clears itself.
+  }, [invalidation, g.effective_mode, g.usable_now])
+  const togglePreview = async () => {
+    if (pv || unsupported) return closePreview()
+    const mine = ++gen.current
+    const asOf = invalidationRef.current
+    // Both counts are refs, so a reply landing before the next render is already dropped.
+    const current = () => gen.current === mine && invalidationRef.current === asOf
+    setBusy(true)
+    try {
+      const res = await previewReset(g.id)
+      if (current()) setPv(res)
+    } catch (e) {
+      if (e instanceof PreviewUnsupported) {
+        if (current()) setUnsupported(true)
+      } else {
+        // Still said when stale: a reply that isn't a preview may mean the reset was used.
+        notifyError(e, "Couldn't preview this reset")
+      }
+    } finally {
+      if (current()) setBusy(false)
+    }
+  }
+  const open = !!pv || unsupported
+  const name = `${g.label} on ${a.label}`
   return (
     <div className="row plan">
       <div className="when">
@@ -188,6 +398,9 @@ function PlanRow({
         <span>{rec && rec.api_usd_saved > 0 ? `~${usd(rec.api_usd_saved, 0)}` : ""}</span>
       </div>
       <div className="acts">
+        <Button className="btn btn-sm btn-line" aria-label={open ? `Hide preview: ${name}` : `Preview reset: ${name}`} aria-expanded={open} disabled={busy} onClick={() => void togglePreview()}>
+          {open ? "Hide preview" : "Preview reset"}
+        </Button>
         <Confirm
           trigger="Use reset"
           title={`Use ${g.label} on ${a.label}?`}
@@ -196,10 +409,39 @@ function PlanRow({
           agentNote={`Redeems banked reset ${g.label} on ${a.label}`}
           disabled={blocked}
           triggerLabel={`Use reset: ${g.label} on ${a.label}`}
-          onConfirm={() => spendReset(g.id)}
+          onConfirm={() => onSpend(g.id)}
         />
-        <Seg label={`Policy for ${g.label} on ${a.label}`} size="sm" value={pinned} onChange={(m) => setPolicy({ grant_id: g.id, mode: m })} items={POLICY_ITEMS(autoConsume)} />
+        <Seg
+          label={`Policy for ${g.label} on ${a.label}`}
+          size="sm"
+          value={pinned}
+          onChange={(m) => {
+            // A preview read under the old policy (its hold note and figures) no longer holds.
+            closePreview()
+            setPolicy({ grant_id: g.id, mode: m })
+          }}
+          items={POLICY_ITEMS(autoConsume)}
+        />
       </div>
+      {unsupported ? (
+        <div className="pv-out" role="region" aria-label={`Preview: ${name}`}>
+          <span className="mu">Previewing a reset needs a newer router.</span>
+        </div>
+      ) : pv ? (
+        <div className="pv-out" role="region" aria-label={`Preview: ${name}`}>
+          <b>{previewHeadline(pv)}</b>
+          {pv.on_hold || !pv.redeemable_now ? (
+            <span className="tags">
+              {pv.on_hold ? <span className="tag tag-mu">On hold</span> : null}
+              {!pv.redeemable_now ? <span className="tag tag-mu">Can't be used right now</span> : null}
+            </span>
+          ) : null}
+          <DeltaFigures d={pv} horizonLabel={horizonLabel} />
+          <Toggle pressed={onChart} onPressedChange={(p) => setOnChart(p)} aria-label={`Show on chart: ${name}`}>
+            Show on chart
+          </Toggle>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -384,29 +626,53 @@ export function Forecast() {
   const [group, setGroup] = useState<string>("all")
   // Model groups from the last reply with no group filter: a reply narrowed to a group lists only that group.
   const [catalog, setCatalog] = useState<ModelGroupCapacity[]>([])
+  const [whatIf, setWhatIf] = useState<WhatIf>(NO_WHAT_IF)
   const resets = useResource<ResetsResponse>("/api/resets")
   // A newer selection replaces the request in flight; its reply is dropped.
-  const forecast = useResource<DetailedForecast>(forecastPath(horizon, provider, group))
+  const forecast = useResource<DetailedForecast>(forecastPath(horizon, provider, group, whatIf))
   const accounts = useResource<{ accounts: Account[] }>("/api/accounts")
   // Newer routers return the stored overrides with the plan; otherwise use what the last change returned.
   const [lastPolicy, setLastPolicy] = useState<ResetPolicy | null>(null)
   const policy = resets.data?.policy ?? lastPolicy
-  const setPolicy = (body: ResetPolicyBody, ok?: string) =>
+  // Every reset preview was read under the current policy and banked resets. Any change to either (global
+  // Auto-consume, a provider's or a grant's policy, a reset spent) makes them stale: rows close their previews and
+  // drop replies still in flight, and the chart stops showing one. Demand and offline accounts stay.
+  const [invalidation, setInvalidation] = useState(0)
+  const invalidationRef = useRef(0)
+  const invalidatePreviews = () => {
+    setInvalidation(++invalidationRef.current)
+    setWhatIf((w) => (w.preview ? { ...w, preview: null } : w))
+  }
+  const spend = (grantId: string) => {
+    invalidatePreviews()
+    return spendReset(grantId)
+  }
+  const setPolicy = (body: ResetPolicyBody, ok?: string) => {
+    invalidatePreviews()
     void run(async () => {
       const r = await post<{ policy: ResetPolicy }>("/api/resets/policy", body)
       if (r?.policy) setLastPolicy(r.policy)
       invalidate()
     }, ok)
+  }
 
   const plan = resets.data?.plan
   const fc = forecast.data
   useEffect(() => {
     if (fc) setCatalog((prev) => mergeCatalog(prev, fc))
   }, [fc])
-  // A group stays picked only while the new provider still reports it.
+  const accts = accounts.data?.accounts ?? []
+  // A group stays picked only while the new provider still reports it; offline accounts only on that provider.
   const pickProvider = (p: string) => {
     setProvider(p)
     setGroup(groupAfterProvider(catalog, p, group))
+    if (p !== "all") setWhatIf((w) => ({ ...w, offline: w.offline.filter((id) => accts.find((a) => a.id === id)?.provider === p) }))
+  }
+  const toggleOffline = (id: string, off: boolean) => setWhatIf((w) => ({ ...w, offline: off ? [...new Set([...w.offline, id])] : w.offline.filter((x) => x !== id) }))
+  // A previewed reset charts its own provider.
+  const chartGrant = (r: GrantRow, on: boolean) => {
+    setWhatIf((w) => ({ ...w, preview: on ? r.grant.id : w.preview === r.grant.id ? null : w.preview }))
+    if (on && provider !== r.account.provider) pickProvider(r.account.provider)
   }
   // A group card is one provider's group: chart exactly that.
   const pickGroupCard = (g: ModelGroupCapacity) => {
@@ -415,7 +681,6 @@ export function Forecast() {
   }
   const runway = sortRunway(plan?.runway ?? fc?.runway ?? [])
   const lead = runway[0]
-  const accts = accounts.data?.accounts ?? []
   // Everything under the chart heading follows the reply on screen, not the selection still loading.
   const chartProvider: Provider | null = fc?.provider ? fc.provider : (sortRunway(fc?.runway ?? []).find((r) => (fc?.series[r.provider]?.length ?? 0) > 0)?.provider ?? (Object.keys(fc?.series ?? {})[0] as Provider | undefined) ?? null)
   const points = chartProvider ? (fc?.series[chartProvider] ?? []) : []
@@ -430,7 +695,17 @@ export function Forecast() {
       const ty = y.rec?.scheduled_at ? Date.parse(y.rec.scheduled_at) : Infinity
       return tx - ty
     })
-  const marks: ChartMark[] = chartProvider
+  const wiOn = whatIfActive(whatIf)
+  const wi = fc?.what_if ?? null
+  // A what-if charts no planned resets: only the previewed one, used at once, and with none there is one line.
+  const previewRow = whatIf.preview ? accts.flatMap((a) => a.grants.filter((g) => g.id === whatIf.preview).map((g) => ({ g, a })))[0] : undefined
+  // The dashed line is "without this reset" only on the previewed reset's own provider.
+  const compare: ChartCompare = !wiOn ? "resets" : whatIf.preview && (!previewRow || previewRow.a.provider === chartProvider) ? "preview" : "none"
+  const marks: ChartMark[] = wiOn
+    ? previewRow && points[0] && (!chartProvider || previewRow.a.provider === chartProvider)
+      ? [{ t: points[0].t, label: `Preview · ${previewRow.g.label} on ${previewRow.a.label}` }]
+      : []
+    : chartProvider
     ? recs
         .filter((r) => r.provider === chartProvider)
         .flatMap((r) => {
@@ -445,7 +720,10 @@ export function Forecast() {
   const hLabel = fc ? horizonLabel(fc.horizon_hours) : HORIZONS.find((h) => h.value === horizon)!.label
   const shownGroup = fc?.group ?? null
   // The router still charts a provider for a group none of its accounts report: that line is 0% by construction.
-  const groupUnreported = !!fc && shownGroup != null && !!chartProvider && !fc.model_groups.some((g) => g.provider === chartProvider && g.group === shownGroup)
+  // With every provider and no account reporting the group, nothing is charted at all: the same empty state.
+  const groupUnreported =
+    !!fc && shownGroup != null && ((!!chartProvider && !fc.model_groups.some((g) => g.provider === chartProvider && g.group === shownGroup)) || points.length === 0)
+  const offlineChoices = accts.filter((a) => a.enabled && (provider === "all" || a.provider === provider))
 
   return (
     <>
@@ -518,6 +796,55 @@ export function Forecast() {
           <Pick label="Provider" size="sm" value={provider} onChange={pickProvider} items={providerItems} />
           <Pick label="Model group" size="sm" value={group} onChange={setGroup} items={groupItems} />
         </div>
+        <div className="whatif" role="group" aria-label="What if">
+          <div className="wi-row">
+            <span className="wi-k" aria-hidden="true">
+              Demand
+            </span>
+            <Seg label="Demand" size="sm" value={whatIf.demand} onChange={(d) => setWhatIf((w) => ({ ...w, demand: d }))} items={DEMANDS.map((d) => ({ value: d.value, label: d.label }))} />
+          </div>
+          {offlineChoices.length > 0 ? (
+            <Collapsible className="whatif-offline">
+              <CollapsibleTrigger className="disc wi-disc">
+                <Icon name="down" size="sm" />
+                <span className="nm">Take accounts offline</span>
+                {whatIf.offline.length > 0 ? <span className="mu num">{whatIf.offline.length} off</span> : null}
+              </CollapsibleTrigger>
+              <CollapsiblePanel>
+                <div className="chips" role="group" aria-label="Accounts to take offline">
+                  {offlineChoices.map((a) => (
+                    <Toggle key={a.id} pressed={whatIf.offline.includes(a.id)} onPressedChange={(p) => toggleOffline(a.id, p)}>
+                      {a.label || a.id}
+                    </Toggle>
+                  ))}
+                </div>
+              </CollapsiblePanel>
+            </Collapsible>
+          ) : null}
+          {wiOn ? (
+            <section className="wi-panel" aria-label="What-if result">
+              {forecast.error && !forecast.loading ? (
+                // A failed what-if leaves the previous reply on screen: never show its figures as this one's.
+                <span className="wi-err" role="alert">
+                  This what-if couldn't run. {errorMessage(forecast.error)}
+                </span>
+              ) : wi ? (
+                <>
+                  <span className="wi-sum num">{coveredHeadline(wi.delta)}</span>
+                  <span className="wi-basis mu">{wi.preview_grant_id != null && (wi.demand_multiplier !== 1 || wi.offline_accounts.length > 0) ? "Compared with the same what-if without this reset" : "Compared with the live forecast"}</span>
+                  <DeltaFigures d={wi.delta} horizonLabel={hLabel} />
+                </>
+              ) : fc && !forecast.loading ? (
+                <span className="mu">This router can't run a what-if yet.</span>
+              ) : (
+                <Skel w={220} h={20} />
+              )}
+              <Button className="btn btn-sm" onClick={() => setWhatIf(NO_WHAT_IF)}>
+                Reset what-if
+              </Button>
+            </section>
+          ) : null}
+        </div>
         {forecast.error && !fc ? (
           <BlockError error={forecast.error} what="the forecast" onRetry={forecast.reload} />
         ) : !fc ? (
@@ -532,7 +859,7 @@ export function Forecast() {
               </Button>
             }
           >
-            No {providerName[chartProvider!] ?? chartProvider} account has a {scopeName(shownGroup!)} limit.
+            {chartProvider ? `No ${providerName[chartProvider] ?? chartProvider} account has a ${scopeName(shownGroup!)} limit.` : `No account has a ${scopeName(shownGroup!)} limit.`}
           </Empty>
         ) : points.length === 0 ? (
           <Empty>No usage history yet. The forecast appears after the first requests.</Empty>
@@ -543,6 +870,7 @@ export function Forecast() {
               horizonHours={fc.horizon_hours}
               marks={marks}
               now={now}
+              compare={compare}
               title={`${providerName[chartProvider!] ?? chartProvider}${shownGroup ? ` ${scopeName(shownGroup)}` : ""} usable capacity over the next ${hLabel}`}
             />
             {lanes.length > 0 ? (
@@ -585,7 +913,20 @@ export function Forecast() {
                   </h3>
                   <CollapsiblePanel className="rows">
                     {mine.map((r) => (
-                      <PlanRow key={r.grant.id} row={r} now={now} autoConsume={autoConsume} policy={policy} setPolicy={setPolicy} />
+                      <PlanRow
+                        key={r.grant.id}
+                        row={r}
+                        now={now}
+                        autoConsume={autoConsume}
+                        policy={policy}
+                        setPolicy={setPolicy}
+                        onChart={whatIf.preview === r.grant.id}
+                        setOnChart={(on) => chartGrant(r, on)}
+                        horizonLabel={plan ? horizonLabel(plan.horizon_hours) : hLabel}
+                        invalidation={invalidation}
+                        invalidationRef={invalidationRef}
+                        onSpend={spend}
+                      />
                     ))}
                   </CollapsiblePanel>
                 </Collapsible>

@@ -1,10 +1,12 @@
 import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from "@ui-sdk/react/drawer"
+import { Toggle } from "@ui-sdk/react/toggle"
 import { del, patch, post } from "../api/client"
-import type { Account, AccountCapacity, QuotaBucket, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
-import { isStale, shortFill, weekFill, type BarFill } from "../lib/capacity"
+import type { Account, AccountCapacity, QuotaBucket, RoutingPriority, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
+import { PRIORITY_WORD, isResting, isStale, shortFill, weekFill, type BarFill } from "../lib/capacity"
 import { ago, bucketLabel, clamp, compact, compareBuckets, httpOauthAllowed, pct, plural, ratioPct, scopeName, skipReason, until, when } from "../lib/format"
 import { resetEffect, spendReset } from "../lib/resets"
 import { invalidate, useResource } from "../lib/resource"
+import { ActivityLog } from "./ActivityLog"
 import { CapBar, StateMark, planName } from "./Capacity"
 import { Button, Confirm, SwitchRow, notifyOk, run } from "./ui"
 
@@ -14,7 +16,8 @@ const GATED = new Set(["disabled", "needs_signin", "locked"])
 export function bucketFill(b: QuotaBucket, cap: AccountCapacity | undefined, now: number): BarFill {
   const expired = b.resets_at ? Date.parse(b.resets_at) <= now : false
   const left = expired ? 100 : clamp(100 - b.used_pct)
-  if (!cap || GATED.has(cap.state)) return { solid: 0, hatched: left }
+  // A gate or a rest keeps every window out of reach: hollow, never solid.
+  if (!cap || GATED.has(cap.state) || isResting(cap)) return { solid: 0, hatched: left }
   const [kind, scope = ""] = b.key.split(":")
   if (kind === "five_hour") return shortFill(cap) ?? { solid: 0, hatched: left }
   if (kind === "seven_day") return weekFill(cap)
@@ -48,6 +51,25 @@ export function usageLine(usage: UsageTotals | undefined, failed: boolean): stri
       .join(" · ")
   return failed ? "Usage unavailable" : "No requests"
 }
+
+const PRIORITIES: RoutingPriority[] = ["use_first", "normal", "save_for_last", "rest"]
+
+/** The toast after a priority change, in plain words. */
+export function priorityToast(name: string, p: RoutingPriority): string {
+  switch (p) {
+    case "use_first":
+      return `${name} is used first`
+    case "save_for_last":
+      return `${name} is saved for last`
+    case "rest":
+      return `${name} is resting`
+    case "normal":
+      return `${name} is back to normal`
+  }
+}
+
+/** How a priority change reaches traffic, as the router applies it. */
+export const PRIORITY_NOTE = "Applies to new sessions. Running sessions stay on their account until they end or fail over; Rest moves them now."
 
 function Sparkline({ values, label }: { values: number[]; label: string }) {
   const max = Math.max(...values, 0)
@@ -118,8 +140,8 @@ export function AccountDrawer({
             </div>
             {cap ? (
               <div className="drw-state">
-                <StateMark state={cap.state} low={cap.low} />
-                {cap.unlock_at && Date.parse(cap.unlock_at) > now ? <span className="mu num">back in {until(cap.unlock_at, now)}</span> : null}
+                <StateMark state={cap.state} low={cap.low} resting={isResting(cap)} />
+                {cap.unlock_at && Date.parse(cap.unlock_at) > now && !isResting(cap) ? <span className="mu num">back in {until(cap.unlock_at, now)}</span> : null}
               </div>
             ) : null}
 
@@ -189,6 +211,32 @@ export function AccountDrawer({
               ) : null}
             </dl>
 
+            {a.routing_priority !== undefined ? (
+              <section className="drw-sec drw-prio" aria-labelledby="drw-prio-h">
+                <h3 id="drw-prio-h">Routing priority</h3>
+                {/* Pills, not a radio group: arrow keys never change it; a click, Space or Enter does, so no
+                    stray key reroutes traffic (or sends running sessions away with Rest). They wrap on a narrow phone. */}
+                <div className="chips" role="group" aria-label={`Routing priority for ${name}`}>
+                  {PRIORITIES.map((p) => (
+                    <Toggle
+                      key={p}
+                      pressed={a.routing_priority === p}
+                      onPressedChange={(on) => {
+                        if (!on || p === a.routing_priority) return
+                        void run(async () => {
+                          await patch(`/api/accounts/${encodeURIComponent(a.id)}`, { routing_priority: p })
+                          invalidate()
+                        }, priorityToast(name, p))
+                      }}
+                    >
+                      {PRIORITY_WORD[p]}
+                    </Toggle>
+                  ))}
+                </div>
+                <p className="note">{PRIORITY_NOTE}</p>
+              </section>
+            ) : null}
+
             {a.grants.length > 0 ? (
               <section className="drw-sec" aria-label="Banked resets">
                 <h3>Banked resets</h3>
@@ -221,6 +269,11 @@ export function AccountDrawer({
                 })}
               </section>
             ) : null}
+
+            <section className="drw-sec" aria-labelledby="drw-act-h">
+              <h3 id="drw-act-h">Activity</h3>
+              <ActivityLog now={now} limit={10} accountId={a.id} label={`Activity on ${name}`} />
+            </section>
 
             <section className="drw-sec drw-acts" aria-label="Account actions">
               <h3>Actions</h3>

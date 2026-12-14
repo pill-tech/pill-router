@@ -10,6 +10,7 @@ import type {
   ProviderCapacity,
   QuotaBucket,
   RoutePreview,
+  RoutingPriority,
   Runway,
   ScopedCapCapacity,
   StateCounts,
@@ -57,31 +58,79 @@ export const STATE_WORD: Record<AccountState, string> = {
 
 export const glyphOf = (s: AccountState): Glyph => TONE_GLYPH[STATE_TONE[s]]
 
+/** States a gate holds an account in: they win over the operator's priority. */
+const GATED: ReadonlySet<AccountState> = new Set(["disabled", "needs_signin", "locked"])
+
+/** The account's routing priority; older routers send none (`normal`). */
+export const priorityOf = (x: { routing_priority?: RoutingPriority | null }): RoutingPriority => x.routing_priority ?? "normal"
+
+/**
+ * Resting: set to rest by its operator and not held back by a gate (disabled, sign-in, lock), as the router
+ * counts it. Read from the priority or the `rest` binding, never from `state`, which keeps its quota reading.
+ */
+export function isResting(a: Pick<AccountCapacity, "state" | "binding" | "routing_priority">): boolean {
+  if (GATED.has(a.state)) return false
+  return priorityOf(a) === "rest" || a.binding === "rest"
+}
+
+/** Plain words for each priority. */
+export const PRIORITY_WORD: Record<RoutingPriority, string> = {
+  use_first: "Use first",
+  normal: "Normal",
+  save_for_last: "Save for last",
+  rest: "Rest",
+}
+
+/** The quiet tag a row carries for a non-normal priority (resting reads in the state column instead). */
+export function priorityTag(a: Pick<AccountCapacity, "routing_priority">): string | null {
+  const p = priorityOf(a)
+  return p === "use_first" || p === "save_for_last" ? PRIORITY_WORD[p] : null
+}
+
 /** True when the account's last poll is older than 15 minutes. */
 export function isStale(updatedAt: string | null | undefined, now: number): boolean {
   if (!updatedAt) return false
   return now - Date.parse(updatedAt) > STALE_MS
 }
 
+/** Why one model group is out on an account: its week is gone, its 5h window is full, or the provider holds it back. */
+export type ScopeOut = "spent" | "waiting" | "unavailable"
+
+export function scopeOut(a: AccountCapacity, scope: string): ScopeOut {
+  const cap = a.scoped_caps.find((c) => c.scope === scope)
+  const fam = a.families.find((f) => f.family === scope)
+  if ((cap && cap.left_pct <= 0) || (fam && fam.week_left_pct != null && fam.week_left_pct <= 0)) return "spent"
+  const reason = fam?.ineligible_reason ?? cap?.ineligible_reason ?? null
+  if (reason?.startsWith("EXHAUSTED:5h") || (fam && fam.short_left_pct != null && fam.short_left_pct <= 0 && (!reason || reason.startsWith("EXHAUSTED")))) return "waiting"
+  return "unavailable"
+}
+
 /**
  * `Opus spent · Sonnet ready`: only when some model group is out on this account. A group whose week is gone is
- * "spent"; one only behind a full 5h window or flagged by the provider is "unavailable" (its week may be intact).
+ * "spent"; one behind a full 5h window is "waiting" (its week is intact); one the provider holds back with weekly
+ * room left is "unavailable".
  */
 export function scopeDivergence(a: AccountCapacity): string | null {
   if (a.exhausted_scopes.length === 0) return null
   const exhausted = new Set(a.exhausted_scopes)
-  const weekGone = (scope: string) =>
-    a.scoped_caps.some((c) => c.scope === scope && c.left_pct <= 0) || a.families.some((f) => f.family === scope && f.week_left_pct != null && f.week_left_pct <= 0)
-  const spentNames = [...new Set(a.exhausted_scopes.filter(weekGone).map(scopeName))]
-  const outNames = [...new Set(a.exhausted_scopes.filter((s) => !weekGone(s)).map(scopeName))].filter((n) => !spentNames.includes(n))
+  const named = (why: ScopeOut) => [...new Set(a.exhausted_scopes.filter((s) => scopeOut(a, s) === why).map(scopeName))]
+  const spentNames = named("spent")
+  const waitNames = named("waiting").filter((n) => !spentNames.includes(n))
+  const outNames = named("unavailable").filter((n) => !spentNames.includes(n) && !waitNames.includes(n))
   const open = [
     ...a.scoped_caps.filter((c) => !exhausted.has(c.scope) && c.eligible).map((c) => c.scope),
     ...a.families.filter((f) => !exhausted.has(f.family) && f.eligible && (f.week_left_pct ?? 100) > 0).map((f) => f.family),
   ].map(scopeName)
-  const head = [spentNames.length ? `${spentNames.join(", ")} spent` : null, outNames.length ? `${outNames.join(", ")} unavailable` : null].filter(Boolean).join(" · ")
+  const head = [
+    spentNames.length ? `${spentNames.join(", ")} spent` : null,
+    waitNames.length ? `${waitNames.join(", ")} waiting` : null,
+    outNames.length ? `${outNames.join(", ")} unavailable` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ")
   const rest = [...new Set(open)]
-  // Every group out is no divergence: the state already says so.
-  if (a.state !== "ready") return rest.length ? head : null
+  // Every group out is no divergence: the state already says so. A resting account serves no group now.
+  if (a.state !== "ready" || isResting(a)) return rest.length ? head : null
   return rest.length ? `${head} · ${rest.join(", ")} ready` : `${head} · others ready`
 }
 
@@ -109,7 +158,8 @@ export function shortFill(a: AccountCapacity): BarFill | null {
   if (a.short_left_pct == null) return null
   if (!a.quota_known) return NO_FILL
   const left = clamp(a.short_left_pct)
-  const solid = Math.min(left, clamp(a.usable_now_pct))
+  // A resting account serves nothing: no solid ink, whatever its windows hold.
+  const solid = isResting(a) ? 0 : Math.min(left, clamp(a.usable_now_pct))
   return { solid, hatched: Math.max(0, left - solid) }
 }
 
@@ -119,6 +169,11 @@ export function shortFill(a: AccountCapacity): BarFill | null {
  */
 export function weekFill(a: AccountCapacity): BarFill {
   if (!a.quota_known) return NO_FILL
+  if (isResting(a)) {
+    // Its weekly room is all out of reach: hollow, never solid.
+    const room = clamp(a.week_left_pct ?? a.trapped_week_pct)
+    return { solid: 0, hatched: room }
+  }
   const solid = clamp(a.usable_now_pct)
   const week = a.week_left_pct == null ? solid + a.trapped_week_pct : a.week_left_pct
   return { solid, hatched: Math.max(0, Math.min(clamp(a.trapped_week_pct), clamp(week) - solid)) }
@@ -140,7 +195,7 @@ export function poolSegments(accounts: AccountCapacity[]): Segment[] {
   return on.map((a) => ({
     account: a,
     share: a.tier_weight / total,
-    now: shortFill(a) ?? (a.quota_known ? { solid: clamp(a.usable_now_pct), hatched: 0 } : NO_FILL),
+    now: shortFill(a) ?? (!a.quota_known ? NO_FILL : isResting(a) ? { solid: 0, hatched: clamp(a.week_left_pct ?? a.trapped_week_pct) } : { solid: clamp(a.usable_now_pct), hatched: 0 }),
     week: weekFill(a),
   }))
 }
@@ -307,6 +362,15 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     trapped = a.enabled ? (weekLeft ?? 0) : 0
     usable = 0
   }
+  // Set to rest (and no gate wins): serves nothing now, its weekly room is trapped, it never unlocks on its own.
+  const resting = !gate && (a.routing_priority ?? "normal") === "rest"
+  if (resting) {
+    usable = 0
+    trapped = weekLeft ?? 0
+    binding = "rest"
+    unlockAt = null
+    unlockAdds = 0
+  }
   const quotaKnown = a.buckets.length > 0
   if (!quotaKnown && !gate) {
     usable = 0
@@ -325,7 +389,7 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     calibration_source: "nominal",
     quota_known: quotaKnown,
     state,
-    low: state === "ready" && quotaKnown && u > 0 && u <= LOW_USABLE_PCT,
+    low: !resting && state === "ready" && quotaKnown && u > 0 && u <= LOW_USABLE_PCT,
     binding,
     short_left_pct: shortLeft == null ? null : round1(shortLeft),
     short_resets_at: shortResets,
@@ -335,7 +399,8 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     trapped_week_pct: round1(clamp(trapped)),
     unlock_at: unlock,
     unlock_adds_pct: unlock ? round1(clamp(unlockAdds)) : 0,
-    route_rank: routeRank,
+    route_rank: resting ? null : routeRank,
+    routing_priority: a.routing_priority ?? "normal",
     scoped_caps,
     families,
     exhausted_scopes,
@@ -343,13 +408,15 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
   }
 }
 
+/** Counts per state, as the router counts them: a resting account counts under `resting`, not its quota state. */
 export function stateCounts(accounts: AccountCapacity[]): StateCounts {
-  const c: StateCounts = { total: 0, enabled: 0, ready: 0, low: 0, waiting_5h: 0, week_spent: 0, group_spent: 0, locked: 0, needs_signin: 0, disabled: 0 }
+  const c: StateCounts = { total: 0, enabled: 0, ready: 0, low: 0, waiting_5h: 0, week_spent: 0, group_spent: 0, locked: 0, needs_signin: 0, disabled: 0, resting: 0 }
   for (const a of accounts) {
     c.total++
     if (a.enabled) c.enabled++
-    c[a.state]++
     if (a.low) c.low++
+    if (isResting(a)) c.resting = (c.resting ?? 0) + 1
+    else c[a.state]++
   }
   return c
 }
@@ -432,7 +499,9 @@ export function capacityFor(accounts: Account[], snapshot: PoolCapacitySnapshot 
   for (const a of accounts) {
     const c = snapshot?.accounts.find((x) => x.account_id === a.id)
     const gate = gateOf(a)
-    const agrees = c && c.enabled === a.enabled && (gate === null ? c.state !== "disabled" && c.state !== "needs_signin" : c.state === gate)
+    // A priority change lands before the next snapshot too.
+    const samePriority = !c || a.routing_priority === undefined || priorityOf(c) === a.routing_priority
+    const agrees = c && samePriority && c.enabled === a.enabled && (gate === null ? c.state !== "disabled" && c.state !== "needs_signin" : c.state === gate)
     out.set(a.id, agrees ? c : deriveAccountCapacity(a, now))
   }
   return out
@@ -440,7 +509,7 @@ export function capacityFor(accounts: Account[], snapshot: PoolCapacitySnapshot 
 
 // ------------------------------------------------------------------ wall mode
 
-export type WallKey = "ready" | "waiting" | "spent" | "blocked"
+export type WallKey = "ready" | "waiting" | "spent" | "resting" | "blocked"
 
 export interface WallSection {
   key: WallKey
@@ -448,15 +517,16 @@ export interface WallSection {
   accounts: AccountCapacity[]
   /** Soonest time an account in this section comes back. */
   soonest: string | null
-  /** Ready and blocked sections start open; waiting and spent start collapsed. */
+  /** Ready and blocked sections start open; waiting, spent and resting start collapsed. */
   open: boolean
 }
 
-const WALL_TITLE: Record<WallKey, string> = { ready: "Ready", waiting: "Waiting", spent: "Week spent", blocked: "Needs sign-in or locked" }
+const WALL_TITLE: Record<WallKey, string> = { ready: "Ready", waiting: "Waiting", spent: "Week spent", resting: "Resting", blocked: "Needs sign-in or locked" }
 
 export function wallSections(accounts: AccountCapacity[], now: number): WallSection[] {
-  const keyOf = (a: AccountCapacity): WallKey => STATE_TONE[a.state]
-  return (["ready", "waiting", "spent", "blocked"] as WallKey[])
+  // Resting accounts never sit under Ready: they take no requests.
+  const keyOf = (a: AccountCapacity): WallKey => (isResting(a) ? "resting" : STATE_TONE[a.state])
+  return (["ready", "waiting", "spent", "resting", "blocked"] as WallKey[])
     .map((key) => {
       const list = accounts.filter((a) => keyOf(a) === key)
       const soon = list
@@ -544,6 +614,17 @@ export function soonestUnlock(snapshot: PoolCapacitySnapshot, now: number) {
       .flatMap((p) => (p.next_unlock && Date.parse(p.next_unlock.at) > now ? [{ ...p.next_unlock, provider: p.provider }] : []))
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0] ?? null
   )
+}
+
+/**
+ * The unlock the overview's strip shows beside the lead's "usable now": the lead provider's own next unlock while
+ * it has nothing usable (that is the answer to "when can I work again"), else the soonest across providers.
+ * `other` is true when the unlock belongs to another provider than the lead, so its scope must be named.
+ */
+export function stripUnlock(snapshot: PoolCapacitySnapshot, lead: ProviderCapacity | null, now: number) {
+  const own = lead?.next_unlock && Date.parse(lead.next_unlock.at) > now ? { ...lead.next_unlock, provider: lead.provider } : null
+  const u = lead && showsZero(lead.usable_now_pct) && own ? own : soonestUnlock(snapshot, now)
+  return u ? { ...u, other: !!lead && u.provider !== lead.provider } : null
 }
 
 // ------------------------------------------------------------------ next up

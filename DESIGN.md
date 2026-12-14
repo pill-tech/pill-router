@@ -280,8 +280,10 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   controls all start on the sidebar's own padding edge; nothing gets an extra inline-start inset.
 - **Touch targets:** on touch, every control takes a 44x44 tap. Phones grow the controls themselves
   to 44px; coarse pointers at desktop widths keep the desktop look and add an invisible `::after`
-  hit box that never overlaps a neighbour's (so the tablet sidebar nav gap is 10px, not 2px). Text
-  fields take no `::after`, so they grow to 44px on both.
+  hit box that never overlaps a neighbour's (so the tablet sidebar nav gap is 10px, not 2px, and
+  stacked or wrapped controls whose boxes reach 8px each sit 16px apart). Text fields take no
+  `::after`, so they grow to 44px on both. An inline link in prose grows its tap height with block
+  padding, so the line keeps its height.
 - **Light and dark** both ship; the sidebar footer toggles them and the choice persists, defaulting
   to `prefers-color-scheme`.
 - **Capacity grammar:** every quota bar says three things with no new colour. Solid ink (`--tx`) is
@@ -295,12 +297,49 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   `◐` Waiting on 5h, `○` Week spent or Group spent, `⊘` Needs sign-in, Locked or Disabled. Only a
   needed sign-in takes a Signal glyph. A poll older than 15 minutes mutes the row's solid ink to
   Ash and shows its age (the row's own `is-stale` modifier; the rest of the row keeps its type).
-  A model group out for its week reads "spent"; one only behind a full 5h window or a provider flag
-  reads "unavailable".
+  A model group out for its week reads "spent"; one behind a full 5h window reads "waiting"; one a
+  provider flag holds back with weekly room left reads "unavailable".
+- **Resting:** an account its operator set to Rest (and not disabled, needing sign-in or locked)
+  reads `⊘ Resting` in the muted ink, never Signal. It is read from the routing priority or the
+  `rest` binding, never from the quota state. It draws no solid ink on either bar; its weekly room
+  is hollow and hatched (trapped). It never carries Next, and in Wall mode it sits in its own
+  collapsed Resting group, never under Ready. The provider summary counts it ("2 resting").
+- **Routing priority:** set in the account drawer with four wrap-safe pills (Use first · Normal ·
+  Save for last · Rest; a pill group, not a radio group, so arrow keys never change it; a click,
+  Space or Enter does) and one muted line on how it applies: new sessions follow it, running
+  sessions stay put until they end or fail over, and Rest moves them at once. Rows carry a
+  quiet `tag-mu` pill for Use first or Save for last (12px, never Signal); Normal and Rest carry
+  none (Rest reads in the state column).
 - **Next:** the badge marks the router's `route_rank` 0 (0-based: 0 is the next account served).
 - **Account rows:** one flat four-column row per account (who, 5h and week bars, state, one
   action); above 12 accounts a provider opens as a Wall grouped by state, with a Wall | List
   toggle. Details open in a 400px side drawer (a full-width sheet on phones).
+- **Activity log:** newest first, one ledger row per event: a 6px dot, the router's plain-English
+  summary and a relative time (the exact time on hover). The dot is muted for information, ink for
+  a warning, and Signal only for an error or a sign-in alert. Raw details, codes and payloads are
+  never shown. Overview's "Recent activity" shows 15 with wrap-safe pill filters (All, Switches,
+  Quota locks, Resets, Paid API, Sign-ins, Controls); the account drawer shows that account's last
+  10. "Show more" pages back.
+- **What-if:** under the forecast's horizon and filters, a Demand segmented control (Normal · 1.5× ·
+  2×) and a collapsible "Take accounts offline" pill strip, scoped to the provider shown. While any
+  of them (or a previewed reset) is on, one flat panel (1px rule, `s1` tone, no shadow) leads with a
+  headline in covered hours ("+10h covered · −$38 paid API"; paid API only when there is any), a
+  muted line on what it is compared with ("Compared with the live forecast", or "…with the same
+  what-if without this reset" when a previewed reset joins a demand or offline change), and keeps
+  three figures apart: **First short hour** (when subscriptions first
+  fall short, before → after), **Covered hours** (hours short across the whole horizon, gained or
+  lost) and **Paid API** (before → after). A what-if that fails says so in plain words instead of
+  showing the last one's figures. "Reset what-if" goes back to the live forecast. With no
+  reset previewed the chart draws one line, never a "with resets" comparison.
+- **Preview reset:** each banked reset row has a bordered "Preview reset" button beside "Use reset".
+  It asks the router for a dry run (nothing is spent, no confirmation), but only once a read-only
+  forecast has shown the router understands one; an older router would spend the reset, so it
+  reads "Previewing a reset needs a newer router." and nothing is sent. A reply that is not a dry
+  run is an error, never a preview. It shows the same figures inline over the planner's horizon
+  (labelled with it, e.g. 14d), a covered-hours headline when the reset would apply now (the
+  router's own sentence otherwise), an On hold or "Can't be used right now" tag when that applies,
+  and a "Show on chart" pill that charts the reset against the same forecast without it. A policy
+  change on the row closes the preview. "Use reset" still confirms.
 
 ## Do's and Don'ts
 

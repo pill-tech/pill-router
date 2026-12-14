@@ -55,12 +55,17 @@ export interface AccountGrant {
   effective_mode: EffectiveConsume
 }
 
+/** How eagerly the router draws on an account. `rest` takes no requests at all. */
+export type RoutingPriority = "use_first" | "normal" | "save_for_last" | "rest"
+
 export interface Account {
   id: string
   provider: Provider
   label: string
   plan_tier: string
   enabled: boolean
+  /** Missing on routers older than routing priorities (reads as `normal`). */
+  routing_priority?: RoutingPriority
   http_oauth_enabled: boolean
   http_oauth_supported: boolean
   status: string
@@ -199,6 +204,8 @@ export interface AccountCapacity {
   unlock_adds_pct: number
   /** 0-based place in the router's serving order: 0 is the next account to serve; null when not serving. */
   route_rank: number | null
+  /** The operator's priority. Missing on older routers (reads as `normal`). A resting account serves nothing. */
+  routing_priority?: RoutingPriority
   scoped_caps: ScopedCapCapacity[]
   families: FamilyCapacity[]
   exhausted_scopes: string[]
@@ -216,6 +223,8 @@ export interface StateCounts {
   locked: number
   needs_signin: number
   disabled: number
+  /** Accounts set to rest (and not disabled, needing sign-in or locked), counted here instead of under their quota state. */
+  resting?: number
 }
 
 export interface NextUnlock {
@@ -444,7 +453,7 @@ export interface TierCalibration {
   accounts: number
 }
 
-/** `GET /api/forecast?horizon_hours=&provider=&group=`. */
+/** `GET /api/forecast?horizon_hours=&provider=&group=[&demand_multiplier=&offline_accounts=&preview_grant_id=]`. */
 export interface DetailedForecast {
   generated_at: Iso
   horizon_hours: number
@@ -459,6 +468,50 @@ export interface DetailedForecast {
   paid_api: PaidApiForecast
   model_groups: ModelGroupCapacity[]
   calibration: TierCalibration[]
+  /** Present only when a what-if was asked for. */
+  what_if?: ForecastWhatIf
+}
+
+/** What a what-if changes. Runway hours are counted from now to the first hour subscriptions fall short (null: never). */
+export interface WhatIfDelta {
+  runway_before_hours: number | null
+  runway_after_hours: number | null
+  /** Hours short of capacity before minus after, over the whole horizon (positive: more hours covered). */
+  hours_gained: number
+  paid_api_before_usd: number
+  paid_api_after_usd: number
+  /** After minus before: negative is money saved. */
+  paid_api_delta_usd: number
+  summary: string
+}
+
+/** The what-if a forecast was run with. Without a previewed reset the change is measured against the live forecast. */
+export interface ForecastWhatIf {
+  demand_multiplier: number
+  offline_accounts: string[]
+  preview_grant_id: string | null
+  delta: WhatIfDelta
+}
+
+/** `POST /api/resets/{id}/spend?dry_run=1`: what using a banked reset now would do. Nothing is spent. */
+export interface ResetPreview {
+  dry_run: true
+  grant_id: string
+  account_id: string
+  provider: Provider
+  label: string
+  redeemable_now: boolean
+  on_hold: boolean
+  runway_before_hours: number | null
+  runway_after_hours: number | null
+  hours_gained: number
+  paid_api_before_usd: number
+  paid_api_after_usd: number
+  paid_api_delta_usd: number
+  recovered_usd: number
+  weekly_giveback_usd: number
+  forfeited_refill_usd: number
+  summary: string
 }
 
 export type RecommendationAction =
@@ -879,4 +932,31 @@ export interface McpTokenRecord {
   scope: "read_only" | "admin"
   expires_at: Iso | null
   created_at: Iso
+}
+
+// ------------------------------------------------------------------ activity events
+
+export type ActivityEventKind = "account_switch" | "quota_lock" | "reset_redeemed" | "paid_api_spill" | "signin_alert" | "account_control"
+export type ActivitySeverity = "info" | "warn" | "error"
+
+/** One entry of the plain-English activity log. `detail` is for machines and is never shown. */
+export interface ActivityEvent {
+  id: number
+  ts: Iso
+  kind: ActivityEventKind
+  severity: ActivitySeverity
+  /** A subscription provider (`claude_code`) or, for paid API spill, an API provider id. */
+  provider?: string
+  account_id?: string
+  model?: string
+  target?: string
+  summary: string
+  detail?: unknown
+}
+
+/** `GET /api/events?limit=&kind=&account_id=&provider=&since=&before_id=`, newest first. */
+export interface ActivityEventsPage {
+  events: ActivityEvent[]
+  has_more: boolean
+  next_before_id: number | null
 }
