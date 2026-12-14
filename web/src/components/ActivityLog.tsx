@@ -70,11 +70,13 @@ export function ActivityLog({
   const first = useResource<ActivityEventsPage>(path)
   const [more, setMore] = useState<More>({ key: path, pages: [] })
   const [busy, setBusy] = useState(false)
-  const live = useRef(path)
-  live.current = path
+  // Bumped whenever the first page changes (a new filter or a refresh): a "Show more" reply fetched with the old
+  // page's cursor would sit under the new page with the events between them missing, so it is dropped.
+  const gen = useRef(0)
 
   // A refreshed first page (or a new filter) drops the pages loaded under the old one.
   useEffect(() => {
+    gen.current++
     setMore({ key: path, pages: [] })
   }, [path, first.data])
 
@@ -90,10 +92,11 @@ export function ActivityLog({
   const showMore = async () => {
     if (!last?.has_more || last.next_before_id == null) return
     const at = path
+    const g = gen.current
     setBusy(true)
     try {
       const page = await get<ActivityEventsPage>(eventsPath({ limit, kind, accountId, beforeId: last.next_before_id }))
-      if (live.current === at) setMore((m) => ({ key: at, pages: m.key === at ? [...m.pages, page] : [page] }))
+      if (gen.current === g) setMore((m) => ({ key: at, pages: m.key === at ? [...m.pages, page] : [page] }))
     } catch (e) {
       notifyError(e, "Couldn't load more activity")
     } finally {

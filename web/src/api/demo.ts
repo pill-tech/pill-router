@@ -352,9 +352,9 @@ type EventSeed = Omit<ActivityEvent, "id" | "ts"> & { h: number }
 const EVENT_SEEDS: EventSeed[] = [
   { h: -70, kind: "signin_alert", severity: "info", provider: "antigravity", account_id: "ag-ultra-1", summary: "Antigravity Ultra #1 is signed in and ready" },
   { h: -60, kind: "account_control", severity: "info", provider: "claude_code", account_id: "cc-max-3", summary: "Claude Max #3 set to Save for last", detail: { change: "routing_priority", from: "normal", to: "save_for_last" } },
-  { h: -52, kind: "reset_redeemed", severity: "info", provider: "claude_code", account_id: "cc-max-3", summary: "Used a banked reset on Claude Max #3 (auto)" },
+  { h: -52, kind: "reset_redeemed", severity: "info", provider: "claude_code", account_id: "cc-max-3", summary: "Used a banked reset on Claude Max #3 automatically" },
   { h: -40, kind: "account_switch", severity: "info", provider: "claude_code", account_id: "cc-max-1", model: "claude-opus-5-5", summary: "Switched claude-opus-5-5 from Claude Max #2 to Claude Max #1" },
-  { h: -36, kind: "quota_lock", severity: "warn", provider: "codex", account_id: "codex-pro-2", model: "gpt-6-astra", summary: "OpenAI Pro #2 reached its limit for gpt-6-astra; paused until Fri 09:00" },
+  { h: -36, kind: "quota_lock", severity: "warn", provider: "codex", account_id: "codex-pro-2", model: "gpt-6-astra", summary: "OpenAI Pro #2 reached its limit for gpt-6-astra; paused until 09:00 UTC" },
   { h: -30, kind: "paid_api_spill", severity: "warn", provider: "openai-api", model: "gpt-6-astra", target: "api:openai-api", summary: "No subscription account could serve gpt-6-astra, so paid API OpenAI API took over" },
   { h: -26, kind: "account_control", severity: "info", provider: "antigravity", account_id: "ag-ultra-6", summary: "Antigravity Ultra #6 is resting and takes no requests", detail: { change: "routing_priority", from: "normal", to: "rest" } },
   { h: -22, kind: "account_switch", severity: "info", provider: "antigravity", account_id: "ag-ultra-3", model: "gemini-4-neon", summary: "Switched gemini-4-neon from Antigravity Ultra #6 to Antigravity Ultra #3" },
@@ -362,7 +362,7 @@ const EVENT_SEEDS: EventSeed[] = [
   { h: -18, kind: "account_control", severity: "info", provider: "claude_code", account_id: "cc-max-2", summary: "Claude Max #2 set to Use first", detail: { change: "routing_priority", from: "normal", to: "use_first" } },
   { h: -16, kind: "account_switch", severity: "info", provider: "claude_code", account_id: "cc-max-5", model: "claude-sonnet-5-5", summary: "Switched claude-sonnet-5-5 from Claude Max #1 to Claude Max #5" },
   { h: -14, kind: "quota_lock", severity: "warn", provider: "antigravity", account_id: "ag-ultra-13", model: "gemini-4-neon", summary: "Antigravity Ultra #13 reached its limit for gemini-4-neon; paused for now" },
-  { h: -12, kind: "reset_redeemed", severity: "error", provider: "codex", account_id: "codex-pro-1", summary: "A banked reset on OpenAI Pro #1 was refused by the provider" },
+  { h: -12, kind: "reset_redeemed", severity: "error", provider: "codex", account_id: "codex-pro-1", summary: "A banked reset on OpenAI Pro #1 was turned down by the provider" },
   { h: -10, kind: "signin_alert", severity: "warn", provider: "antigravity", account_id: "ag-ultra-15", summary: "Antigravity Ultra #15 needs to be signed in again" },
   { h: -8, kind: "account_switch", severity: "info", provider: "codex", account_id: "codex-pro-1", model: "gpt-6-astra", summary: "Switched gpt-6-astra from OpenAI Pro #2 to OpenAI Pro #1" },
   { h: -7, kind: "paid_api_spill", severity: "warn", provider: "anthropic-api", model: "claude-opus-5-5", target: "api:anthropic-api", summary: "No subscription account could serve claude-opus-5-5, so paid API Anthropic API took over" },
@@ -1013,10 +1013,14 @@ function resetPreview(id: string): ResetPreview {
   const usd = USD_WEEK[acct.provider] * tierWeight(acct.plan_tier)
   const week = acct.buckets.find((b) => b.key === "seven_day")
   const recovered = r2(((week?.used_pct ?? 50) / 100) * usd)
-  let summary = d.summary
-  if (resting) summary = "This account is set to rest: using this reset refills it, but nothing draws on it until it is back in rotation"
+  // Worded like the router: "Using it now: …" with the hold note and no closing stop; a resting account's own
+  // sentence ends with one.
+  let summary = resting ? "This account is set to rest: using this reset refills it, but nothing draws on it until it is back in rotation" : `Using it now: ${d.summary}`
   if (onHold) summary += ". It is on hold, so it will not be used until its policy changes"
-  if (resting || onHold) summary += "."
+  if (resting) summary += "."
+  // A grant that can't be used now gets the router's own sentence, with no hold note.
+  if (!g.usable_now)
+    summary = g.requires_limit ? "This reset only works once the account reaches its limit, and it has not yet." : "This reset cannot be used right now (paused, expired, cooling down or used up)."
   return {
     dry_run: true,
     grant_id: id,
@@ -1757,7 +1761,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
   if (path === "/api/resets" && method === "GET") {
     return {
       auto_consume_enabled: state.autoConsume,
-      plan: { generated_at: at(-0.05), horizon_hours: 168, recommendations: recommendations(), runway: runway(), value: VALUE, summary: "" },
+      plan: { generated_at: at(-0.05), horizon_hours: HORIZON_DAYS * 24, recommendations: recommendations(), runway: runway(), value: VALUE, summary: "" },
       recent_redemptions: state.redemptions,
       policy: policyView(),
     }
@@ -1792,7 +1796,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     for (const bk of acct.buckets) if (g.clears.some((c) => bk.key.startsWith(c))) bk.used_pct = 0
     const rec: Redemption = { request_id: `rdm-${rid().slice(0, 4)}`, grant_id: id, account_id: acct.id, status: "redeemed", detail: `${g.label} applied`, attempts: 1, trigger: "manual", created_at: at(0), updated_at: at(0) }
     state.redemptions.unshift(rec)
-    recordEvent({ kind: "reset_redeemed", severity: "info", provider: acct.provider, account_id: acct.id, summary: `Used a banked reset on ${acct.label} (by hand)` })
+    recordEvent({ kind: "reset_redeemed", severity: "info", provider: acct.provider, account_id: acct.id, summary: `Used a banked reset on ${acct.label}` })
     return { redemption: rec }
   }
   if (path === "/api/models" && method === "GET") {

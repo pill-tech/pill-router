@@ -304,8 +304,9 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   `rest` binding, never from the quota state. It draws no solid ink on either bar; its weekly room
   is hollow and hatched (trapped). It never carries Next, and in Wall mode it sits in its own
   collapsed Resting group, never under Ready. The provider summary counts it ("2 resting").
-- **Routing priority:** set in the account drawer with a four-way segmented control (Use first ·
-  Normal · Save for last · Rest) and one muted line on how it applies: new sessions follow it,
+- **Routing priority:** set in the account drawer with four wrap-safe pills (Use first · Normal ·
+  Save for last · Rest; a pill group, not a radio group, so arrow keys only move focus and a change
+  commits on a click, Space or Enter) and one muted line on how it applies: new sessions follow it,
   running sessions stay put until they end or fail over, and Rest moves them at once. Rows carry a
   quiet `tag-mu` pill for Use first or Save for last (12px, never Signal); Normal and Rest carry
   none (Rest reads in the state column).
@@ -321,15 +322,24 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   10. "Show more" pages back.
 - **What-if:** under the forecast's horizon and filters, a Demand segmented control (Normal · 1.5× ·
   2×) and a collapsible "Take accounts offline" pill strip, scoped to the provider shown. While any
-  of them (or a previewed reset) is on, one flat panel (1px rule, `s1` tone, no shadow) gives the
-  router's summary and keeps three figures apart: **First short hour** (when subscriptions first
+  of them (or a previewed reset) is on, one flat panel (1px rule, `s1` tone, no shadow) leads with a
+  headline in covered hours ("+10h covered · −$38 paid API"; paid API only when there is any), a
+  muted line on what it is compared with ("Compared with the live forecast", or "…with the same
+  what-if without this reset" when a previewed reset joins a demand or offline change), and keeps
+  three figures apart: **First short hour** (when subscriptions first
   fall short, before → after), **Covered hours** (hours short across the whole horizon, gained or
-  lost) and **Paid API** (before → after). "Reset what-if" goes back to the live forecast. With no
+  lost) and **Paid API** (before → after). A what-if that fails says so in plain words instead of
+  showing the last one's figures. "Reset what-if" goes back to the live forecast. With no
   reset previewed the chart draws one line, never a "with resets" comparison.
 - **Preview reset:** each banked reset row has a bordered "Preview reset" button beside "Use reset".
-  It asks the router for a dry run (nothing is spent, no confirmation), shows the same figures
-  inline, an On hold or "Can't be used right now" tag when that applies, and a "Show on chart"
-  pill that charts the reset against the same forecast without it. "Use reset" still confirms.
+  It asks the router for a dry run (nothing is spent, no confirmation), but only once a read-only
+  forecast has shown the router understands one; an older router would spend the reset, so it
+  reads "Previewing a reset needs a newer router." and nothing is sent. A reply that is not a dry
+  run is an error, never a preview. It shows the same figures inline over the planner's horizon
+  (labelled with it, e.g. 14d), a covered-hours headline when the reset would apply now (the
+  router's own sentence otherwise), an On hold or "Can't be used right now" tag when that applies,
+  and a "Show on chart" pill that charts the reset against the same forecast without it. A policy
+  change on the row closes the preview. "Use reset" still confirms.
 
 ## Do's and Don'ts
 

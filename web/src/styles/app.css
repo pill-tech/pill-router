@@ -3507,6 +3507,11 @@ pre.snippet {
   .prov .acts {
     row-gap: 16px;
   }
+  /* Wrapped plan-row actions on tablets (the policy control drops under Preview reset and Use reset): the
+     buttons' 8px and the control's 6px of hit box both fit in the 16px row gap. */
+  .plan .acts {
+    row-gap: 16px;
+  }
 }
 
 
@@ -3521,6 +3526,10 @@ pre.snippet {
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
+}
+/* Routing priority pills commit on a click, Space or Enter only; no arrow-key selection. */
+.drw-prio .chips {
+  margin-bottom: 0;
 }
 .drw-prio .note {
   margin: 0;
@@ -3621,6 +3630,17 @@ pre.snippet {
   font-size: 15px;
   line-height: 22px;
   font-weight: 600;
+}
+/* What the figures are measured against: the live forecast, or the same what-if without the previewed reset. */
+.wi-panel .wi-basis {
+  margin-top: -6px;
+  font-size: 12px;
+  line-height: 16px;
+}
+.wi-panel .wi-err {
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--tx);
 }
 .wi-kv {
   display: grid;

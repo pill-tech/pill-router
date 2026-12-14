@@ -1,4 +1,5 @@
 import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from "@ui-sdk/react/drawer"
+import { Toggle } from "@ui-sdk/react/toggle"
 import { del, patch, post } from "../api/client"
 import type { Account, AccountCapacity, QuotaBucket, RoutingPriority, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
 import { PRIORITY_WORD, isResting, isStale, shortFill, weekFill, type BarFill } from "../lib/capacity"
@@ -7,7 +8,7 @@ import { resetEffect, spendReset } from "../lib/resets"
 import { invalidate, useResource } from "../lib/resource"
 import { ActivityLog } from "./ActivityLog"
 import { CapBar, StateMark, planName } from "./Capacity"
-import { Button, Confirm, Seg, SwitchRow, notifyOk, run } from "./ui"
+import { Button, Confirm, SwitchRow, notifyOk, run } from "./ui"
 
 const GATED = new Set(["disabled", "needs_signin", "locked"])
 
@@ -213,19 +214,25 @@ export function AccountDrawer({
             {a.routing_priority !== undefined ? (
               <section className="drw-sec drw-prio" aria-labelledby="drw-prio-h">
                 <h3 id="drw-prio-h">Routing priority</h3>
-                <Seg
-                  label={`Routing priority for ${name}`}
-                  size="sm"
-                  value={a.routing_priority}
-                  onChange={(p) => {
-                    if (p === a.routing_priority) return
-                    void run(async () => {
-                      await patch(`/api/accounts/${encodeURIComponent(a.id)}`, { routing_priority: p })
-                      invalidate()
-                    }, priorityToast(name, p))
-                  }}
-                  items={PRIORITIES.map((p) => ({ value: p, label: PRIORITY_WORD[p] }))}
-                />
+                {/* Pills, not a radio group: arrow keys only move focus, so no key press reroutes traffic
+                    (or sends running sessions away with Rest) by accident. They wrap on a narrow phone. */}
+                <div className="chips" role="group" aria-label={`Routing priority for ${name}`}>
+                  {PRIORITIES.map((p) => (
+                    <Toggle
+                      key={p}
+                      pressed={a.routing_priority === p}
+                      onPressedChange={(on) => {
+                        if (!on || p === a.routing_priority) return
+                        void run(async () => {
+                          await patch(`/api/accounts/${encodeURIComponent(a.id)}`, { routing_priority: p })
+                          invalidate()
+                        }, priorityToast(name, p))
+                      }}
+                    >
+                      {PRIORITY_WORD[p]}
+                    </Toggle>
+                  ))}
+                </div>
                 <p className="note">{PRIORITY_NOTE}</p>
               </section>
             ) : null}
