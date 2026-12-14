@@ -1042,6 +1042,7 @@ target = { kind = "api_provider_pool", providers = ["resp"] }
         // ...but the next request reads it.
         assert!(!UsableAccounts::new(&s).check(ag1));
     }
+
     fn state_at(toml: &str, clock: pill_router_core::SharedClock) -> ProxyState {
         let cfg = RouterConfig::parse(toml).expect("config");
         let config = ConfigStore::new(cfg, None).unwrap();

@@ -3784,13 +3784,17 @@ impl<'a> Engine<'a> {
                         config_rev,
                     ),
                     Ok(_) => false,
-                    Err(_) => {
-                        // The named ladder did not hold up: report none.
+                    // The upstream refused the clamped effort too: the ladder
+                    // it named did not hold up, so report none.
+                    Err((ErrorKind::Invalid, ..)) => {
                         self.state
                             .effort_clamp_memo
                             .evict_ladder(&p.id, &target.upstream_model);
                         true
                     }
+                    // A transient, credit or auth failure says nothing about
+                    // the efforts: a ladder verified earlier stays.
+                    Err(_) => true,
                 };
                 if report {
                     record_error(

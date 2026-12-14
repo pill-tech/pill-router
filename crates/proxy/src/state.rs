@@ -1015,6 +1015,7 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m.get("fresh", "m", "medium", far, 0), Some("high"));
     }
+
     const LADDER: [&str; 5] = ["none", "low", "high", "xhigh", "max"];
 
     #[test]

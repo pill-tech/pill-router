@@ -50,12 +50,17 @@ fn completion() -> Value {
     })
 }
 
+/// `(effort, status, body)`: the answer to requests at that effort.
+type EffortFault = Option<(&'static str, u16, Value)>;
+
 /// What the mock upstream accepts, and what its 400 says it supports; or,
-/// while `fault` is set, the one answer it gives to every request.
+/// while `fault` is set, the one answer it gives to every request; or, while
+/// `effort_fault` is set, the answer it gives to requests at that effort.
 #[derive(Clone)]
 struct Efforts {
     lists: Arc<Mutex<(Vec<&'static str>, Vec<&'static str>)>>,
     fault: Arc<Mutex<Option<(u16, Value)>>>,
+    effort_fault: Arc<Mutex<EffortFault>>,
 }
 
 impl Efforts {
@@ -63,6 +68,7 @@ impl Efforts {
         Self {
             lists: Arc::new(Mutex::new((accepted.to_vec(), listed.to_vec()))),
             fault: Arc::default(),
+            effort_fault: Arc::default(),
         }
     }
 
@@ -72,6 +78,10 @@ impl Efforts {
 
     fn fail_with(&self, status: u16, body: Value) {
         *self.fault.lock().unwrap() = Some((status, body));
+    }
+
+    fn fail_effort_with(&self, effort: &'static str, status: u16, body: Value) {
+        *self.effort_fault.lock().unwrap() = Some((effort, status, body));
     }
 }
 
@@ -90,6 +100,12 @@ async fn upstream(rec: &Recorder, efforts: &Efforts) -> String {
                 let body: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
                 if let Some((status, fault)) = efforts.fault.lock().unwrap().clone() {
                     return json_resp(status, fault);
+                }
+                if let Some((effort, status, fault)) = efforts.effort_fault.lock().unwrap().clone()
+                {
+                    if body["reasoning_effort"].as_str() == Some(effort) {
+                        return json_resp(status, fault);
+                    }
                 }
                 let (accepted, listed) = efforts.lists.lock().unwrap().clone();
                 match body["reasoning_effort"].as_str() {
@@ -560,6 +576,8 @@ async fn capabilities_list_no_ladder_from_a_failed_clamp() {
     assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
     up.set(&[], ALL_BUT_MEDIUM);
     assert_eq!(chat(&h, "xhigh").await, StatusCode::BAD_REQUEST);
+    // A 400 relayed without a clamp retry leaves the ladder alone.
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
     assert_eq!(chat(&h, "medium").await, StatusCode::BAD_REQUEST);
     assert_eq!(
         efforts(&rec),
@@ -610,4 +628,38 @@ async fn capabilities_ladder_expires_with_its_clamp() {
     assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
     clock.advance(ChronoDuration::seconds(1));
     assert_eq!(listed_efforts(&h).await, None);
+}
+
+#[tokio::test]
+async fn capabilities_keep_a_ladder_through_a_transient_clamp_retry_failure() {
+    let overloaded = || json!({"error": {"message": "overloaded", "type": "server_error"}});
+
+    // A transient failure of the clamp retry learns nothing.
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    up.fail_effort_with("high", 503, overloaded());
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+    assert_ne!(chat(&h, "medium").await, StatusCode::OK);
+    let sent = efforts(&rec);
+    assert_eq!(sent[..2], ["medium", "high"], "{sent:?}");
+    assert_eq!(listed_efforts(&h).await, None);
+    assert!(h.state.effort_clamp_memo.is_empty());
+    assert_eq!(h.state.effort_clamp_memo.ladders_len(), 0);
+
+    // Nor does it wipe a ladder verified earlier.
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+    assert_eq!(chat(&h, "minimal").await, StatusCode::OK);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    up.fail_effort_with("high", 503, overloaded());
+    assert_ne!(chat(&h, "medium").await, StatusCode::OK);
+    let sent = efforts(&rec);
+    assert_eq!(sent[..4], ["minimal", "low", "medium", "high"], "{sent:?}");
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    // Only the earlier clamp is held; the failed one was not recorded.
+    assert_eq!(h.state.effort_clamp_memo.len(), 1);
+    assert_eq!(h.state.effort_clamp_memo.ladders_len(), 1);
 }
