@@ -2697,3 +2697,89 @@ async fn discovery_models_path_must_stay_on_the_provider_host() {
         .await
         .unwrap();
 }
+
+/// The `quota_lock` activity events of `account`, oldest first.
+fn quota_locks(h: &H, account: &str) -> Vec<pill_router_core::events::ActivityEvent> {
+    use pill_router_core::events::{ActivityEventKind, ActivityQuery};
+    let mut v =
+        h.s.db
+            .query_activity_events(&ActivityQuery {
+                kind: Some(ActivityEventKind::QuotaLock),
+                account_id: Some(account.into()),
+                ..ActivityQuery::default()
+            })
+            .unwrap()
+            .events;
+    v.reverse();
+    v
+}
+
+#[tokio::test]
+async fn grant_feedback_and_sign_in_locks_are_logged_once() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+
+    // A limit learned through feedback: one event, not one per report.
+    for _ in 0..2 {
+        let r = h
+            .feedback(json!({"account_id": "ag-a", "model": MODEL, "outcome": "quota_exhausted", "retry_after_secs": 3600}))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    let evs = quota_locks(&h, "ag-a");
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    let ev = &evs[0];
+    assert_eq!(ev.detail.as_ref().unwrap()["why"], "limit");
+    assert_eq!(ev.model.as_deref(), Some(MODEL));
+    assert_eq!(ev.provider.as_deref(), Some("antigravity"));
+    assert!(
+        ev.summary.starts_with("Alpha reached its limit for"),
+        "{}",
+        ev.summary
+    );
+
+    // Rate limits: one event when repeated failures stretch the lock.
+    for _ in 0..4 {
+        let r = h
+            .feedback(
+                json!({"account_id": "ag-b", "outcome": "rate_limited", "retry_after_secs": 5}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    let evs = quota_locks(&h, "ag-b");
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].detail.as_ref().unwrap()["why"], "repeated_failures");
+    for e in quota_locks(&h, "ag-a").iter().chain(&evs) {
+        for bad in ["LOCKED:", "acct:", "ACP", "refresh"] {
+            assert!(!e.summary.contains(bad), "{bad} in {}", e.summary);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_grant_that_finds_the_account_signed_out_logs_the_pause() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store("ag-a", "old-a", Some(Utc::now() - Duration::minutes(5)));
+    h.store_valid("ag-b");
+    h.mock.reply(
+        &refresh_of("ag-a"),
+        401,
+        json!({"error": "invalid_grant", "error_description": "Token has been expired or revoked."}),
+    );
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let evs = quota_locks(&h, "ag-a");
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].detail.as_ref().unwrap()["why"], "sign_in");
+    assert!(
+        evs[0].summary.contains("needs sign-in"),
+        "{}",
+        evs[0].summary
+    );
+    // Still locked: the next grant skips it and logs nothing new.
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-b");
+    assert_eq!(quota_locks(&h, "ag-a").len(), 1);
+}

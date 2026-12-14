@@ -21,7 +21,7 @@ use crate::dialect;
 use crate::engine::{
     DEFAULT_TRANSIENT_LOCK_SECS, auth_headers, json_response, reference_pricing, retry_hint,
 };
-use crate::state::ProxyState;
+use crate::state::{AccountLock, ProxyState};
 
 fn err(status: StatusCode, msg: &str) -> Response {
     json_response(
@@ -676,14 +676,17 @@ fn harness_error(
     let msg = e.to_string();
     let kind = match e {
         ExecError::QuotaExhausted { reset_at } => {
-            state.router.observe_rejection_at(
+            state.lock_account(AccountLock {
                 key,
-                LockKind::Hard,
-                None,
-                future_reset(*reset_at, state.router.now()),
-                &msg,
-                Some(sent_at),
-            );
+                account_id,
+                model,
+                kind: LockKind::Hard,
+                retry_after: None,
+                until: future_reset(*reset_at, state.router.now()),
+                reason: &msg,
+                sent_at: Some(sent_at),
+                auth: false,
+            });
             "quota_exhausted"
         }
         ExecError::RateLimited { retry_at } => {
@@ -692,14 +695,17 @@ fn harness_error(
                 .map(|t| t - state.router.now())
                 .filter(|d| *d > chrono::Duration::zero())
                 .unwrap_or_else(|| chrono::Duration::seconds(DEFAULT_TRANSIENT_LOCK_SECS));
-            state.router.observe_rejection_at(
+            state.lock_account(AccountLock {
                 key,
-                LockKind::Transient,
-                Some(retry),
-                None,
-                &msg,
-                Some(sent_at),
-            );
+                account_id,
+                model,
+                kind: LockKind::Transient,
+                retry_after: Some(retry),
+                until: None,
+                reason: &msg,
+                sent_at: Some(sent_at),
+                auth: false,
+            });
             "image_generation"
         }
         _ => "image_generation",
@@ -863,7 +869,7 @@ pub async fn handle_images(
     let mut last = LastError::new();
     // What this request's own attempts learnt about upstream credit.
     let mut credit = crate::engine::CreditFailure::default();
-    for tier in &plan.tiers {
+    for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Api { providers } => {
                 for id in state.pool.order(providers, tier.strategy, &cfg) {
@@ -912,6 +918,11 @@ pub async fn handle_images(
                     };
                     match try_provider(state, p, &plan.model, &body, &prompt, parts).await {
                         Attempt::Done(images, v) => {
+                            if crate::engine::spills_behind_subscription(
+                                state, &cfg, &plan, tier_pos, &p.id,
+                            ) {
+                                state.record_paid_api_spill(p, &plan.model);
+                            }
                             let key = api_key(&p.id);
                             state.pool.record_success(&p.id, upstream_model, None);
                             state.router.observe_success(

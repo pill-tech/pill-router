@@ -65,4 +65,4 @@ pub use report::{
     route_test_summary,
 };
 pub use sniff::{BodyKind, sniff_body};
-pub use state::{InFlight, ProxyDeps, ProxyState};
+pub use state::{AccountLock, InFlight, ProxyDeps, ProxyState};

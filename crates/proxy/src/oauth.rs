@@ -9,7 +9,7 @@ use pill_router_core::quota::{
     AccountQuota, BucketKey, BucketKind, QuotaBucket, is_non_model_scope_suffix,
     scoped_weekly_codename_family,
 };
-use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
+use pill_router_core::routing::{LockKind, ModelPoolRouter, QuotaLock, account_key};
 use pill_router_core::{
     AccountConfig, ApiDialect, CoreError, OAuthCredential, SubscriptionProvider,
 };
@@ -480,6 +480,19 @@ pub struct RateLimitOutcome {
     /// A rejection scoped to one model family: that scoped weekly bucket was
     /// marked exhausted instead of locking the whole account.
     pub scoped_rejection: Option<String>,
+    /// The rejection hard-locked the whole account: the lock on it just
+    /// before and the lock's end, so the caller can tell whether it is news
+    /// (see [`crate::ProxyState::apply_oauth_rate_limits`]).
+    pub account_lock: Option<AccountHardLock>,
+}
+
+/// A whole-account hard lock a rate-limit rejection installed (or kept).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountHardLock {
+    /// The account's lock just before the rejection.
+    pub prior: Option<QuotaLock>,
+    /// When the account's hard lock ends now.
+    pub until: DateTime<Utc>,
 }
 
 /// Applies header-derived quota state with a per-account monotonic guard: data
@@ -607,6 +620,8 @@ impl RateLimitApplier {
                 until = ?until,
                 "unified rate limit rejected; pausing the whole account"
             );
+            let now = router.now();
+            let prior = router.locks().get(&key, now);
             router.observe_rejection(
                 &key,
                 LockKind::Hard,
@@ -614,6 +629,14 @@ impl RateLimitApplier {
                 until,
                 "unified rate limit rejected",
             );
+            out.account_lock = router
+                .locks()
+                .get(&key, now)
+                .filter(|l| l.kind == LockKind::Hard)
+                .map(|l| AccountHardLock {
+                    prior,
+                    until: l.until,
+                });
         }
         {
             let mut g = self.last_applied.lock();

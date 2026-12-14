@@ -47,6 +47,10 @@ pub const MIN_EXPLAINED_SHARE: f64 = 0.10;
 /// same window, that is checked for recorded value on its own (smaller rises
 /// are within the providers' whole-percent rounding).
 pub const MIN_RECENT_METERING_DELTA_UTIL: f64 = 0.05;
+/// Smallest what-if demand multiplier (a quarter of the forecast).
+pub const MIN_DEMAND_MULTIPLIER: f64 = 0.25;
+/// Largest what-if demand multiplier (four times the forecast).
+pub const MAX_DEMAND_MULTIPLIER: f64 = 4.0;
 
 /// A demand stream: provider plus optional scope (family or scoped allowance).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -519,6 +523,20 @@ impl DemandProfile {
         self.streams.get(key).map(|s| s.at(t)).unwrap_or(0.0)
     }
 
+    /// Scale every stream's demand by `factor` (what-if: "50% more work").
+    /// The hour-of-day shape is kept. A factor of exactly 1 changes nothing.
+    pub fn scale(&mut self, factor: f64) {
+        if factor == 1.0 {
+            return;
+        }
+        for s in self.streams.values_mut() {
+            s.rate_24h *= factor;
+            s.rate_7d *= factor;
+            s.base_usd_per_hour *= factor;
+            s.observed_usd_per_hour *= factor;
+        }
+    }
+
     pub fn providers(&self) -> BTreeSet<SubscriptionProvider> {
         self.streams.keys().map(|k| k.provider).collect()
     }
@@ -564,6 +582,36 @@ mod tests {
             api_equiv_usd: usd,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn scale_multiplies_rates_and_keeps_the_shape() {
+        let key = StreamKey::base(SubscriptionProvider::ClaudeCode);
+        let mut d = DemandProfile {
+            start: now(),
+            horizon_hours: 24,
+            streams: BTreeMap::from([(
+                key.clone(),
+                StreamDemand {
+                    rate_24h: 2.0,
+                    rate_7d: 1.0,
+                    base_usd_per_hour: 1.6,
+                    hour_shape: vec![1.0; 24],
+                    observed_usd_per_hour: 0.4,
+                },
+            )]),
+        };
+        let before = d.clone();
+        d.scale(1.0);
+        assert_eq!(d, before);
+        d.scale(1.5);
+        let s = &d.streams[&key];
+        assert!((s.rate_24h - 3.0).abs() < 1e-12);
+        assert!((s.rate_7d - 1.5).abs() < 1e-12);
+        assert!((s.base_usd_per_hour - 2.4).abs() < 1e-12);
+        assert!((s.observed_usd_per_hour - 0.6).abs() < 1e-12);
+        assert_eq!(s.hour_shape, before.streams[&key].hour_shape);
+        assert!((d.at(&key, now()) - 2.4).abs() < 1e-12);
     }
 
     #[test]

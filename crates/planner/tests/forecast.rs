@@ -935,3 +935,470 @@ fn transient_locks_reach_the_capacity_snapshot_but_never_the_hourly_simulation()
         f.swimlanes
     );
 }
+
+// ---------------------------------------------------------------- what-if
+
+/// One Claude account whose week is spent for the next 96h (so demand spills
+/// onto paid API from hour 0), with a banked grant that clears it.
+fn spent_week_input() -> PlannerInput {
+    let mut i = input(
+        vec![account("a", CC, "pro")],
+        vec![quota("a", CC, (0.0, 3), (100.0, 96))],
+        vec![grant("g", "a")],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    i.horizon_hours = Some(168);
+    i
+}
+
+/// `quota` plus a half-week Fable allowance, so the account reports a model
+/// group.
+fn quota_with_fable(id: &str, five: (f64, i64), week: (f64, i64)) -> AccountQuota {
+    let mut q = quota(id, CC, five, week);
+    let mut fable = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+        10.0,
+        Some(now() + Duration::hours(100)),
+    );
+    fable.allowance_of_weekly = Some(0.5);
+    q.upsert_bucket(fable);
+    q
+}
+
+#[test]
+fn an_inactive_what_if_is_the_plain_forecast_without_a_what_if_field() {
+    let i = spent_week_input();
+    let plain = detailed(&i);
+    assert!(plain.what_if.is_none());
+    let v = serde_json::to_value(&plain).unwrap();
+    assert!(v.get("what_if").is_none(), "{}", v["what_if"]);
+    // A multiplier of exactly 1 (or none) and no other what-if is the same
+    // searched plan, byte for byte.
+    for m in [None, Some(1.0)] {
+        let opts = ForecastOptions {
+            demand_multiplier: m,
+            ..ForecastOptions::default()
+        };
+        assert!(!opts.what_if_active());
+        assert_eq!(build_detailed_forecast(&i, &[], &opts), plain, "{m:?}");
+    }
+    assert_eq!(plain.runway, plan(&i).runway);
+}
+
+#[test]
+fn demand_multiplier_scales_the_spill_and_reports_it_in_plain_english() {
+    let i = spent_week_input();
+    let live = detailed(&i);
+    let quarter = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            demand_multiplier: Some(0.25),
+            ..ForecastOptions::default()
+        },
+    );
+    let w = quarter.what_if.as_ref().expect("what_if");
+    assert_eq!(w.demand_multiplier, 0.25);
+    assert!(w.offline_accounts.is_empty());
+    assert_eq!(w.preview_grant_id, None);
+    // Measured against the live forecast without resets.
+    assert!(
+        (w.delta.paid_api_before_usd - live.paid_api.total_spill_usd_without).abs() < 0.02,
+        "{w:?} vs {:?}",
+        live.paid_api
+    );
+    assert!(
+        w.delta.paid_api_after_usd < w.delta.paid_api_before_usd,
+        "{w:?}"
+    );
+    assert!(w.delta.paid_api_delta_usd < 0.0, "{w:?}");
+    assert!(
+        (w.delta.paid_api_delta_usd - (w.delta.paid_api_after_usd - w.delta.paid_api_before_usd))
+            .abs()
+            < 0.011
+    );
+    assert!(w.delta.summary.contains("paid API"), "{}", w.delta.summary);
+    assert!(w.delta.summary.contains("\u{2212}$"), "{}", w.delta.summary);
+    // No reset is searched for or previewed: both scenarios are the same.
+    assert_eq!(quarter.value, ValueBreakdown::default());
+    assert_eq!(
+        quarter.paid_api.total_spill_usd_without,
+        quarter.paid_api.total_spill_usd_with
+    );
+    assert!(
+        quarter
+            .swimlanes
+            .iter()
+            .flat_map(|s| &s.events)
+            .all(|e| e.kind != ForecastEventKind::GrantRedeem)
+    );
+    // Demand in the series is scaled.
+    let d_live: f64 = live.series[&CC].iter().map(|p| p.demand_usd).sum();
+    let d_quarter: f64 = quarter.series[&CC].iter().map(|p| p.demand_usd).sum();
+    assert!(
+        (d_quarter - d_live * 0.25).abs() < 0.5,
+        "{d_live} {d_quarter}"
+    );
+
+    // Out-of-range or non-finite multipliers are clamped (or ignored) by the
+    // planner; the surfaces refuse them before.
+    let clamped = ForecastOptions {
+        demand_multiplier: Some(100.0),
+        ..ForecastOptions::default()
+    };
+    assert_eq!(clamped.effective_demand_multiplier(), MAX_DEMAND_MULTIPLIER);
+    let nan = ForecastOptions {
+        demand_multiplier: Some(f64::NAN),
+        ..ForecastOptions::default()
+    };
+    assert_eq!(nan.effective_demand_multiplier(), 1.0);
+    assert_eq!(
+        ForecastOptions {
+            demand_multiplier: Some(0.0),
+            ..ForecastOptions::default()
+        }
+        .effective_demand_multiplier(),
+        MIN_DEMAND_MULTIPLIER
+    );
+}
+
+#[test]
+fn subscription_only_providers_never_show_paid_api_in_a_what_if() {
+    let mut i = spent_week_input();
+    i.api_fallback_available = false;
+    let f = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            demand_multiplier: Some(2.0),
+            ..ForecastOptions::default()
+        },
+    );
+    let d = &f.what_if.as_ref().unwrap().delta;
+    assert_eq!(d.paid_api_before_usd, 0.0);
+    assert_eq!(d.paid_api_after_usd, 0.0);
+    assert_eq!(d.paid_api_delta_usd, 0.0);
+    assert!(!d.summary.contains("paid API"), "{}", d.summary);
+    assert!(d.summary.contains("runway"), "{}", d.summary);
+}
+
+#[test]
+fn an_offline_account_serves_nothing_in_the_what_if_only() {
+    let mut i = input(
+        vec![account("a", CC, "pro"), account("b", CC, "pro")],
+        vec![
+            quota_with_fable("a", (0.0, 3), (10.0, 100)),
+            quota_with_fable("b", (0.0, 3), (10.0, 100)),
+        ],
+        vec![],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    i.horizon_hours = Some(48);
+    let live = detailed(&i);
+    let ready = |f: &DetailedForecast| -> usize {
+        f.model_groups
+            .iter()
+            .filter(|g| g.provider == CC)
+            .map(|g| g.ready_accounts)
+            .sum()
+    };
+    let opts = ForecastOptions {
+        offline_accounts: ["b".to_string()].into_iter().collect(),
+        ..ForecastOptions::default()
+    };
+    assert!(opts.what_if_active());
+    let f = build_detailed_forecast(&i, &[], &opts);
+    let w = f.what_if.as_ref().unwrap();
+    assert_eq!(w.offline_accounts, vec!["b".to_string()]);
+    assert_eq!(w.demand_multiplier, 1.0);
+    let b = f.swimlanes.iter().find(|s| s.account_id == "b").unwrap();
+    assert!(
+        b.segments.iter().all(|s| s.state == LaneState::Inactive),
+        "{b:?}"
+    );
+    assert!(
+        ready(&f) < ready(&live),
+        "{} vs {}",
+        ready(&f),
+        ready(&live)
+    );
+    // The live forecast (and input) are untouched.
+    let again = detailed(&i);
+    assert_eq!(again, live);
+    let b_live = live.swimlanes.iter().find(|s| s.account_id == "b").unwrap();
+    assert!(b_live.segments.iter().any(|s| s.state == LaneState::Ready));
+}
+
+#[test]
+fn previewing_a_grant_redeems_it_now_in_a_single_pass() {
+    let i = spent_week_input();
+    let f = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            preview_grant_id: Some("g".into()),
+            ..ForecastOptions::default()
+        },
+    );
+    let w = f.what_if.as_ref().unwrap();
+    assert_eq!(w.preview_grant_id.as_deref(), Some("g"));
+    // Against the same world without the grant: it saves paid API.
+    assert!(w.delta.paid_api_delta_usd < 0.0, "{w:?}");
+    assert!(
+        (w.delta.paid_api_before_usd - f.paid_api.total_spill_usd_without).abs() < 0.011,
+        "{w:?} {:?}",
+        f.paid_api
+    );
+    assert!(
+        (w.delta.paid_api_after_usd - f.paid_api.total_spill_usd_with).abs() < 0.011,
+        "{w:?} {:?}",
+        f.paid_api
+    );
+    let redeem = f.swimlanes[0]
+        .events
+        .iter()
+        .find(|e| e.kind == ForecastEventKind::GrantRedeem)
+        .expect("previewed redemption");
+    assert_eq!(redeem.at, now());
+    assert!(f.value.avoided_api_fallback_usd > 0.0, "{:?}", f.value);
+    // Runway with resets reads the previewed grant.
+    let r = f.runway.iter().find(|r| r.provider == CC).unwrap();
+    assert!(r.api_usd_saved > 0.0, "{r:?}");
+}
+
+#[test]
+fn reset_preview_is_scoped_to_the_grants_provider() {
+    let cx = SubscriptionProvider::Codex;
+    let mut i = spent_week_input();
+    i.accounts.push(account("x", cx, "plus"));
+    i.quotas.push(quota("x", cx, (0.0, 3), (100.0, 96)));
+    i.usage.extend(flat_usage("acct:x", "gpt-5", 1.0));
+    let p = preview_reset_grant(&i, "g").expect("preview");
+    assert!(p.dry_run);
+    assert_eq!(p.grant_id, "g");
+    assert_eq!(p.account_id, "a");
+    assert_eq!(p.provider, CC);
+    assert!(p.redeemable_now, "{p:?}");
+    assert!(!p.on_hold);
+    assert!(p.recovered_usd > 0.0, "{p:?}");
+    assert!(p.paid_api_delta_usd < 0.0, "{p:?}");
+    assert!(p.summary.starts_with("Using it now: "), "{}", p.summary);
+    // Codex spill is not counted: only Claude Code's own.
+    let f = detailed(&i);
+    let cc_spill: f64 = f.series[&CC].iter().map(|h| h.api_spill_usd_without).sum();
+    assert!(
+        (p.paid_api_before_usd - cc_spill).abs() < 0.05,
+        "{} vs {cc_spill}",
+        p.paid_api_before_usd
+    );
+    assert!(preview_reset_grant(&i, "nope").is_none());
+    let v = serde_json::to_value(&p).unwrap();
+    for k in [
+        "dry_run",
+        "grant_id",
+        "account_id",
+        "provider",
+        "label",
+        "redeemable_now",
+        "on_hold",
+        "runway_before_hours",
+        "runway_after_hours",
+        "hours_gained",
+        "paid_api_before_usd",
+        "paid_api_after_usd",
+        "paid_api_delta_usd",
+        "recovered_usd",
+        "weekly_giveback_usd",
+        "forfeited_refill_usd",
+        "summary",
+    ] {
+        assert!(v.get(k).is_some(), "missing {k}");
+    }
+}
+
+#[test]
+fn reset_preview_explains_why_a_grant_would_not_redeem() {
+    use pill_router_core::grants::ConsumeMode;
+    use pill_router_core::routing::RoutingPriority;
+    // Held by policy: still previewed, flagged on hold.
+    let mut i = spent_week_input();
+    i.policy.per_grant.insert("g".into(), ConsumeMode::Hold);
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(p.on_hold);
+    assert!(p.redeemable_now);
+    assert!(p.summary.contains("on hold"), "{}", p.summary);
+
+    // Resting account: a manual spend still redeems the reset, so the
+    // preview says it would; nothing draws on the account, so the forecast
+    // does not move.
+    let mut i = spent_week_input();
+    i.routing_priorities
+        .insert("a".into(), RoutingPriority::Rest);
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(p.redeemable_now);
+    assert!(p.recovered_usd > 0.0, "{p:?}");
+    assert_eq!(p.paid_api_delta_usd, 0.0);
+    assert_eq!(p.hours_gained, 0.0);
+    assert_eq!(
+        p.summary,
+        "This account is set to rest: using this reset refills it, but nothing draws on it until it is back in rotation."
+    );
+    // The same recovery as on the account in rotation.
+    let active = preview_reset_grant(&spent_week_input(), "g").unwrap();
+    assert_eq!(p.recovered_usd, active.recovered_usd);
+
+    // Resting and turned off: the turned-off wording, never "set to rest".
+    let mut i = spent_week_input();
+    i.routing_priorities
+        .insert("a".into(), RoutingPriority::Rest);
+    i.accounts[0].enabled = false;
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(p.redeemable_now);
+    assert_eq!(p.hours_gained, 0.0);
+    assert!(
+        p.summary.starts_with(
+            "This account is turned off or needs sign-in: using this reset refills it"
+        ),
+        "{}",
+        p.summary
+    );
+
+    // Resting, but the reset needs the account at its limit and it is not:
+    // the limit rule still applies.
+    let mut i = spent_week_input();
+    i.routing_priorities
+        .insert("a".into(), RoutingPriority::Rest);
+    i.quotas = vec![quota("a", CC, (10.0, 3), (20.0, 96))];
+    i.grants[0].requires_limit = true;
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(!p.redeemable_now);
+    assert_eq!(p.recovered_usd, 0.0);
+    assert!(p.summary.contains("reaches its limit"), "{}", p.summary);
+
+    // Resting and at its limit (on hold too): it would redeem.
+    let mut i = spent_week_input();
+    i.routing_priorities
+        .insert("a".into(), RoutingPriority::Rest);
+    i.grants[0].requires_limit = true;
+    i.policy.per_grant.insert("g".into(), ConsumeMode::Hold);
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(p.redeemable_now && p.on_hold, "{p:?}");
+    assert!(p.summary.contains("set to rest"), "{}", p.summary);
+    assert!(p.summary.contains("on hold"), "{}", p.summary);
+
+    // Needs the account at its limit, and it is not.
+    let mut i = spent_week_input();
+    i.quotas = vec![quota("a", CC, (10.0, 3), (20.0, 96))];
+    i.grants[0].requires_limit = true;
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(!p.redeemable_now);
+    assert!(p.summary.contains("reaches its limit"), "{}", p.summary);
+
+    // Paused by the provider.
+    let mut i = spent_week_input();
+    i.grants[0].paused = true;
+    let p = preview_reset_grant(&i, "g").unwrap();
+    assert!(!p.redeemable_now);
+    assert!(
+        p.summary.contains("cannot be used right now"),
+        "{}",
+        p.summary
+    );
+
+    for s in [&p.summary] {
+        for jargon in ["ACP", "SSE", "SQLite", "TOML", "PKCE", "LOCKED:", "acct:"] {
+            assert!(!s.contains(jargon), "{jargon} in {s}");
+        }
+    }
+}
+
+#[test]
+fn resting_accounts_serve_nothing_and_their_grants_wait() {
+    use pill_router_core::routing::RoutingPriority;
+    let mut i = input(
+        vec![account("a", CC, "pro"), account("b", CC, "pro")],
+        vec![
+            quota_with_fable("a", (0.0, 3), (10.0, 100)),
+            quota_with_fable("b", (0.0, 3), (10.0, 100)),
+        ],
+        vec![grant("g", "a")],
+        flat_usage("acct:a", "claude-opus-5-5", 1.0),
+    );
+    i.horizon_hours = Some(48);
+    i.routing_priorities
+        .insert("a".into(), RoutingPriority::Rest);
+    let p = plan(&i);
+    let rec = p
+        .recommendations
+        .iter()
+        .find(|r| r.grant_id == "g")
+        .unwrap();
+    assert_eq!(rec.action, RecommendationAction::Wait);
+    assert_eq!(
+        rec.reason,
+        "This account is set to rest, so this grant waits."
+    );
+    assert!(p.routing_hints.iter().all(|h| h.account_id != "a"));
+    let f = detailed(&i);
+    let a = f.swimlanes.iter().find(|s| s.account_id == "a").unwrap();
+    assert!(a.segments.iter().all(|s| s.state == LaneState::Inactive));
+    let groups: Vec<_> = f.model_groups.iter().filter(|g| g.provider == CC).collect();
+    assert_eq!(groups.iter().map(|g| g.ready_accounts).sum::<usize>(), 1);
+
+    // A disabled resting account keeps the disabled reason.
+    i.accounts[0].enabled = false;
+    let rec = plan(&i)
+        .recommendations
+        .into_iter()
+        .find(|r| r.grant_id == "g")
+        .unwrap();
+    assert_eq!(
+        rec.reason,
+        "The account is disabled or needs sign-in, so this grant waits."
+    );
+}
+
+#[test]
+fn a_what_if_counts_a_dry_hour_once_across_providers() {
+    const CX: SubscriptionProvider = SubscriptionProvider::Codex;
+    // A Claude and a Codex account with room to spare: no dry hour live.
+    let mut usage = flat_usage("acct:a", "claude-opus-5-5", 0.2);
+    usage.extend(flat_usage("acct:c", "gpt-6-astra", 0.2));
+    let mut i = input(
+        vec![account("a", CC, "pro"), account("c", CX, "pro")],
+        vec![
+            quota("a", CC, (0.0, 3), (10.0, 100)),
+            quota("c", CX, (0.0, 3), (10.0, 100)),
+        ],
+        vec![],
+        usage,
+    );
+    i.horizon_hours = Some(48);
+    i.api_fallback_available = false;
+    // Both offline: each provider is dry in the same hours.
+    let what_if = |provider: Option<SubscriptionProvider>| {
+        let opts = ForecastOptions {
+            offline_accounts: ["a".to_string(), "c".to_string()].into_iter().collect(),
+            provider,
+            ..ForecastOptions::default()
+        };
+        build_detailed_forecast(&i, &[], &opts)
+            .what_if
+            .expect("what_if")
+            .delta
+    };
+    let cc = what_if(Some(CC));
+    let cx = what_if(Some(CX));
+    assert!(cc.hours_gained < 0.0, "{cc:?}");
+    assert!(cx.hours_gained < 0.0, "{cx:?}");
+    let all = what_if(None);
+    // Never more dry hours than the horizon has, so never the sum of both
+    // providers' losses: an hour both are dry counts once.
+    assert!(all.hours_gained >= -48.0, "{all:?}");
+    assert!(
+        all.hours_gained > cc.hours_gained + cx.hours_gained,
+        "{all:?} vs {cc:?} + {cx:?}"
+    );
+    assert_eq!(all.hours_gained, cc.hours_gained.min(cx.hours_gained));
+    assert_eq!(all.runway_after_hours, Some(0.0));
+}

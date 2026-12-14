@@ -8,7 +8,7 @@ use pill_router_core::config::{AccountConfig, PlannerConfig};
 use pill_router_core::grants::{BankedGrant, EffectiveConsume, ResetPolicyConfig};
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::AccountQuota;
-use pill_router_core::routing::RoutingHint;
+use pill_router_core::routing::{RoutingHint, RoutingPriority};
 use pill_router_core::usage::UsageRollup;
 
 use crate::calibration::{CalibrationSample, TierCalibration};
@@ -41,6 +41,10 @@ pub struct PlannerInput {
     /// Exact simulated horizon in hours (clamped to `1..=720`). `None` uses
     /// `config.horizon_days * 24`.
     pub horizon_hours: Option<usize>,
+    /// The operator's routing priorities (account id -> priority; absent =
+    /// normal). A resting account serves nothing in the simulation, gets no
+    /// grant schedule and no routing hint.
+    pub routing_priorities: BTreeMap<String, RoutingPriority>,
 }
 
 /// Longest simulated horizon, in hours (30 days).
@@ -71,6 +75,7 @@ impl PlannerInput {
             api_fallback_by_provider: BTreeMap::new(),
             active_locks: BTreeMap::new(),
             horizon_hours: None,
+            routing_priorities: BTreeMap::new(),
         }
     }
 }

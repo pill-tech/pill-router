@@ -16,7 +16,8 @@ use pill_router_core::quota::{
 use pill_router_core::routing::{
     AffinityDecision, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind,
     MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey,
-    UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key, session_hash,
+    TierTarget, UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key,
+    session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -49,7 +50,7 @@ use crate::pool::{
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::sse::SseParser;
-use crate::state::{ProxyState, RequestGuard};
+use crate::state::{AccountLock, ProxyState, RequestGuard};
 use crate::thinking::{
     SignatureCapture, producing_family, sanitize_passthrough_json, sanitize_signatures,
 };
@@ -2160,7 +2161,26 @@ impl Settle {
                     _ => None,
                 };
                 if scoped.is_none() {
-                    router.observe_rejection(&self.target_key, LockKind::Hard, None, until, msg);
+                    match &self.account_id {
+                        Some(id) => self.state.lock_account(AccountLock {
+                            key: &self.target_key,
+                            account_id: id,
+                            model: &self.model,
+                            kind: LockKind::Hard,
+                            retry_after: None,
+                            until,
+                            reason: msg,
+                            sent_at: None,
+                            auth: false,
+                        }),
+                        None => router.observe_rejection(
+                            &self.target_key,
+                            LockKind::Hard,
+                            None,
+                            until,
+                            msg,
+                        ),
+                    }
                 }
             }
             ErrorKind::Transient => {
@@ -2171,32 +2191,53 @@ impl Settle {
                     _ => None,
                 }
                 .or(Some(ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS)));
-                let key = match &self.api {
-                    Some(p) => {
+                match (&self.api, &self.account_id) {
+                    (Some(p), _) => {
                         self.state.pool.record_failure(p, &self.upstream_model);
-                        api_model_key(&p.id, &self.upstream_model)
+                        router.observe_rejection_at(
+                            &api_model_key(&p.id, &self.upstream_model),
+                            LockKind::Transient,
+                            retry,
+                            None,
+                            msg,
+                            Some(self.sent_at),
+                        );
                     }
-                    None => self.target_key.clone(),
-                };
-                router.observe_rejection_at(
-                    &key,
-                    LockKind::Transient,
-                    retry,
-                    None,
-                    msg,
-                    Some(self.sent_at),
-                );
+                    (None, Some(id)) => self.state.lock_account(AccountLock {
+                        key: &self.target_key,
+                        account_id: id,
+                        model: &self.model,
+                        kind: LockKind::Transient,
+                        retry_after: retry,
+                        until: None,
+                        reason: msg,
+                        sent_at: Some(self.sent_at),
+                        auth: false,
+                    }),
+                    (None, None) => router.observe_rejection_at(
+                        &self.target_key,
+                        LockKind::Transient,
+                        retry,
+                        None,
+                        msg,
+                        Some(self.sent_at),
+                    ),
+                }
             }
             ErrorKind::Auth => {
                 if let Some(id) = &self.account_id {
                     router.quotas().set_flags(id, Some(true), None);
-                    router.observe_rejection(
-                        &self.target_key,
-                        LockKind::Hard,
-                        Some(ChronoDuration::minutes(5)),
-                        None,
-                        msg,
-                    );
+                    self.state.lock_account(AccountLock {
+                        key: &self.target_key,
+                        account_id: id,
+                        model: &self.model,
+                        kind: LockKind::Hard,
+                        retry_after: Some(ChronoDuration::minutes(5)),
+                        until: None,
+                        reason: msg,
+                        sent_at: None,
+                        auth: true,
+                    });
                 }
             }
             // A credit error after commit: no lock (as in `Engine::reject`);
@@ -2229,6 +2270,9 @@ struct Engine<'a> {
     strip_usage_chunk: bool,
     /// The last attempt failed with a transient error (set by `reject`).
     transient_failure: AtomicBool,
+    /// The current HTTP OAuth reply's rate-limit headers hard-locked its
+    /// account (reported once there, never again by `reject`).
+    headers_hard_locked: AtomicBool,
     /// Upstream credit failures seen by this request, across targets.
     credit: parking_lot::Mutex<CreditFailure>,
     /// SHA-256 of the session key (never the key itself), when there is one.
@@ -2283,6 +2327,7 @@ impl<'a> Engine<'a> {
         self.transport_fallback = false;
         self.api_key_id = None;
         *self.attempt_fail.lock() = None;
+        self.headers_hard_locked.store(false, Ordering::Relaxed);
     }
 
     /// Note why the current attempt failed (the first reason wins).
@@ -2593,30 +2638,69 @@ impl<'a> Engine<'a> {
         self.note_failed_attempt(kind, status);
         self.note_attempt_fail(attempt_fail_reason(kind, status));
         match kind {
-            ErrorKind::QuotaExhausted => {
-                self.state
-                    .router
-                    .observe_rejection(&t.key, LockKind::Hard, retry, None, msg);
-            }
+            ErrorKind::QuotaExhausted => match t.account {
+                Some(a) => {
+                    let l = AccountLock {
+                        key: &t.key,
+                        account_id: &a.id,
+                        model: &self.plan.model,
+                        kind: LockKind::Hard,
+                        retry_after: retry,
+                        until: None,
+                        reason: msg,
+                        sent_at: None,
+                        auth: false,
+                    };
+                    // The rate-limit headers of this same reply already
+                    // locked (and reported) the account at its limit.
+                    if self.headers_hard_locked.load(Ordering::Relaxed) {
+                        self.state.lock_account_already_reported(l);
+                    } else {
+                        self.state.lock_account(l);
+                    }
+                }
+                None => {
+                    self.state
+                        .router
+                        .observe_rejection(&t.key, LockKind::Hard, retry, None, msg);
+                }
+            },
             ErrorKind::Transient => {
+                let retry = retry.or(Some(ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS)));
                 // API providers: the lock, streak and breaker belong to the
                 // failing upstream model, not the whole provider.
-                let key = match t.api {
-                    Some(p) => {
+                match (t.api, t.account) {
+                    (Some(p), _) => {
                         self.state.pool.record_failure(p, &t.upstream_model);
-                        api_model_key(&p.id, &t.upstream_model)
+                        self.state.router.observe_rejection_at(
+                            &api_model_key(&p.id, &t.upstream_model),
+                            LockKind::Transient,
+                            retry,
+                            None,
+                            msg,
+                            Some(sent_at),
+                        );
                     }
-                    None => t.key.clone(),
-                };
-                let retry = retry.or(Some(ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS)));
-                self.state.router.observe_rejection_at(
-                    &key,
-                    LockKind::Transient,
-                    retry,
-                    None,
-                    msg,
-                    Some(sent_at),
-                );
+                    (None, Some(a)) => self.state.lock_account(AccountLock {
+                        key: &t.key,
+                        account_id: &a.id,
+                        model: &self.plan.model,
+                        kind: LockKind::Transient,
+                        retry_after: retry,
+                        until: None,
+                        reason: msg,
+                        sent_at: Some(sent_at),
+                        auth: false,
+                    }),
+                    (None, None) => self.state.router.observe_rejection_at(
+                        &t.key,
+                        LockKind::Transient,
+                        retry,
+                        None,
+                        msg,
+                        Some(sent_at),
+                    ),
+                }
             }
             ErrorKind::Auth => {
                 if let Some(a) = t.account {
@@ -2624,13 +2708,17 @@ impl<'a> Engine<'a> {
                         .router
                         .quotas()
                         .set_flags(&a.id, Some(true), None);
-                    self.state.router.observe_rejection(
-                        &t.key,
-                        LockKind::Hard,
-                        Some(ChronoDuration::minutes(5)),
-                        None,
-                        msg,
-                    );
+                    self.state.lock_account(AccountLock {
+                        key: &t.key,
+                        account_id: &a.id,
+                        model: &self.plan.model,
+                        kind: LockKind::Hard,
+                        retry_after: Some(ChronoDuration::minutes(5)),
+                        until: None,
+                        reason: msg,
+                        sent_at: None,
+                        auth: true,
+                    });
                 }
             }
             // Subscription targets: no lock (a prepaid-credit error is not a
@@ -3577,6 +3665,7 @@ impl<'a> Engine<'a> {
         loop {
             let mut scoped_rejection: Option<String> = None;
             let mut unified: Option<UnifiedRateLimit> = None;
+            self.headers_hard_locked.store(false, Ordering::Relaxed);
             let sent_at = self.state.router.now();
             let started = Instant::now();
             let deadline = tokio::time::Instant::now() + timeouts.first_progress;
@@ -3599,17 +3688,14 @@ impl<'a> Engine<'a> {
                     SubscriptionProvider::Codex => parse_codex_headers(&h, sent_at),
                     _ => parse_unified_headers(&h),
                 };
-                scoped_rejection = self
-                    .state
-                    .rate_limits
-                    .apply_detailed_for_model(
-                        &self.state.router,
-                        acct,
-                        &rl,
-                        sent_at,
-                        Some(&self.plan.model),
-                    )
-                    .scoped_rejection;
+                let applied =
+                    self.state
+                        .apply_oauth_rate_limits(acct, &rl, sent_at, &self.plan.model);
+                // This reply's own status may stretch the same limit
+                // (`Retry-After`): [`Engine::reject`] then reports nothing new.
+                self.headers_hard_locked
+                    .store(applied.account_lock.is_some(), Ordering::Relaxed);
+                scoped_rejection = applied.scoped_rejection;
                 unified = Some(rl).filter(|r| !r.is_empty());
             }
             // A 401 gets exactly one single-flight refresh + resend.
@@ -4051,13 +4137,26 @@ impl<'a> Engine<'a> {
                     )
                 });
                 if scoped.is_none() {
-                    self.state.router.observe_rejection(
-                        &target.key,
-                        LockKind::Hard,
-                        None,
-                        until,
-                        "harness quota exhausted",
-                    );
+                    match target.account {
+                        Some(a) => self.state.lock_account(AccountLock {
+                            key: &target.key,
+                            account_id: &a.id,
+                            model: &self.plan.model,
+                            kind: LockKind::Hard,
+                            retry_after: None,
+                            until,
+                            reason: "harness quota exhausted",
+                            sent_at: None,
+                            auth: false,
+                        }),
+                        None => self.state.router.observe_rejection(
+                            &target.key,
+                            LockKind::Hard,
+                            None,
+                            until,
+                            "harness quota exhausted",
+                        ),
+                    }
                 }
                 Outcome::Next(e.to_string())
             }
@@ -4247,6 +4346,58 @@ async fn wait_out_lock(state: &ProxyState, key: &str, budget_ms: &mut u64) -> bo
     }
 }
 
+/// Whether a failed subscription attempt failed for the account's own
+/// reasons, so the request moving on is an account switch: it was locked,
+/// refused the model, ran empty, or failed in a way the attempt noted. A
+/// harness at its session limit (busy), a harness declining the request, no
+/// harness configured, compaction the account cannot run, or Anthropic
+/// refusing the request's shape are no verdict on the account: moving past
+/// them is routine and never logged.
+fn account_fault(outcome: &Outcome, attempt_fail: Option<RouteSwitchReason>) -> bool {
+    match outcome {
+        Outcome::Done(_) | Outcome::Client(_) | Outcome::OAuthTransportRefused(_) => false,
+        Outcome::ModelUnsupported { .. } | Outcome::Empty(_) => true,
+        Outcome::Next(_) => attempt_fail.is_some_and(|r| r != RouteSwitchReason::FailoverBusy),
+    }
+}
+
+/// Whether the API tier at `pos` in `plan` stands behind subscription
+/// accounts: its route has a subscription tier ahead of it. A paid API
+/// serving then is a spill (subscriptions failed over to it, or were all
+/// out when the route was planned); on an API-only route it is not.
+pub(crate) fn spills_behind_subscription(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    plan: &RoutePlan,
+    pos: usize,
+    provider_id: &str,
+) -> bool {
+    let Some(tier) = plan.tiers.get(pos) else {
+        return false;
+    };
+    let index = match tier.tier_index {
+        Some(i) => i,
+        // A session's lead tier: where its provider sits in the route.
+        None => {
+            let Some(resolved) = state.router.resolve_route(cfg, &plan.model) else {
+                return false;
+            };
+            let found = resolved.route.tiers.iter().position(|t| {
+                matches!(&t.target, TierTarget::ApiProviderPool { providers }
+                    if providers.iter().any(|p| p == provider_id))
+            });
+            match found {
+                Some(i) => i,
+                None => return false,
+            }
+        }
+    };
+    plan.tiers.iter().any(|t| {
+        matches!(t.kind, PlannedTierKind::Subscription { .. })
+            && t.tier_index.is_some_and(|i| i < index)
+    })
+}
+
 /// The account the session is pinned to and stays on for this request, if any.
 fn sticky_lead(plan: &RoutePlan) -> Option<&str> {
     match &plan.affinity {
@@ -4354,6 +4505,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         request_guard: Some(guard),
         strip_usage_chunk: false,
         transient_failure: AtomicBool::new(false),
+        headers_hard_locked: AtomicBool::new(false),
         credit: parking_lot::Mutex::new(CreditFailure::default()),
         session_hash: ctx
             .session
@@ -4396,7 +4548,16 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // retry may succeed: a refused request then still ends in a retryable
     // 503, never a 400.
     let mut other_retryable = false;
-    for tier in &plan.tiers {
+    // The subscription account this request moves off, for the account
+    // switch event: the session's account that could not serve, else the
+    // first subscription account that failed here for its own reasons (see
+    // [`account_fault`]). A cold session moving to the preferred account, or
+    // a move off a busy or declining harness, is no switch.
+    let mut failed_sub: Option<String> = match &plan.affinity {
+        AffinityDecision::Failover { from, .. } => from.strip_prefix("acct:").map(str::to_string),
+        _ => None,
+    };
+    for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
                 for cand in candidates {
@@ -4445,6 +4606,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 } else {
                                     RouteSwitchReason::FailoverTransientLock
                                 });
+                                // The session moves off its locked account.
+                                failed_sub.get_or_insert_with(|| acct.id.clone());
                             }
                             last = format!("{key} stayed locked past the wait budget");
                             other_retryable |= !claude_oauth;
@@ -4463,6 +4626,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     {
                         if is_sticky {
                             engine.note_sticky_fail(RouteSwitchReason::FailoverHardLock);
+                            failed_sub.get_or_insert_with(|| acct.id.clone());
                         }
                         last = l.reason.clone();
                         unsupported.insert(key, l.reason);
@@ -4490,8 +4654,18 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             };
                             engine.note_sticky_fail(engine.attempt_fail().unwrap_or(fallback));
                         }
+                        if account_fault(&outcome, engine.attempt_fail()) {
+                            failed_sub.get_or_insert_with(|| acct.id.clone());
+                        }
                         match outcome {
-                            Outcome::Done(r) | Outcome::Client(r) => return r,
+                            Outcome::Done(r) => {
+                                if let Some(from) = failed_sub.as_deref().filter(|f| *f != acct.id)
+                                {
+                                    state.record_account_switch(&plan.model, from, &acct.id);
+                                }
+                                return r;
+                            }
+                            Outcome::Client(r) => return r,
                             Outcome::Next(e) => {
                                 // A lock means the target failed (a decline,
                                 // such as no harness, leaves none).
@@ -4594,7 +4768,13 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         );
                     }
                     match outcome {
-                        Outcome::Done(r) | Outcome::Client(r) => return r,
+                        Outcome::Done(r) => {
+                            if spills_behind_subscription(state, &cfg, &plan, tier_pos, &p.id) {
+                                state.record_paid_api_spill(p, &plan.model);
+                            }
+                            return r;
+                        }
+                        Outcome::Client(r) => return r,
                         Outcome::Next(e) => {
                             other_retryable = true;
                             last = e;
