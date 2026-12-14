@@ -904,3 +904,43 @@ async fn passive_capture_never_erases_polled_efforts_and_polls_keep_passive_ids(
     assert_eq!(polled.display_name.as_deref(), Some("GPT-9 Codex"));
     assert_eq!(polled.default_effort.as_deref(), Some("medium"));
 }
+
+#[test]
+fn openai_lists_read_flat_effort_fields_after_the_reasoning_ones() {
+    use pill_router_acp::catalog_sync::parse_openai_models;
+    let o = parse_openai_models(&json!({"object": "list", "data": [
+        // Flat fields, with junk, repeats and mixed case.
+        {"id": "flat-1", "supported_efforts": ["MAX", "none", "high", "bad effort!", "low", "high", "xhigh"],
+         "default_effort": "High"},
+        {"id": "flat-2", "efforts": [{"effort": "medium"}, "low"], "default_effort": "turbo mode"},
+        // The reasoning-named fields win over the flat ones.
+        {"id": "both", "supported_reasoning_levels": ["low", "high"], "supported_efforts": ["max"],
+         "default_reasoning_level": "low", "default_effort": "max"},
+        {"id": "both-2", "reasoning_efforts": ["medium"], "efforts": ["max"],
+         "default_reasoning_effort": "medium", "default_effort": "max"},
+        // A default outside the list is dropped.
+        {"id": "outside", "efforts": ["low", "high"], "default_effort": "max"},
+        // Null fields fall through to the next key.
+        {"id": "nulls", "supported_reasoning_levels": null, "supported_efforts": ["low"],
+         "default_reasoning_level": null, "default_effort": "low"},
+        {"id": "plain"}
+    ]}));
+    let get = |id: &str| o.iter().find(|e| e.model_id == id).unwrap().clone();
+    assert_eq!(
+        get("flat-1").efforts,
+        vec!["none", "low", "high", "xhigh", "max"]
+    );
+    assert_eq!(get("flat-1").default_effort.as_deref(), Some("high"));
+    assert_eq!(get("flat-2").efforts, vec!["low", "medium"]);
+    assert_eq!(get("flat-2").default_effort, None);
+    assert_eq!(get("both").efforts, vec!["low", "high"]);
+    assert_eq!(get("both").default_effort.as_deref(), Some("low"));
+    assert_eq!(get("both-2").efforts, vec!["medium"]);
+    assert_eq!(get("both-2").default_effort.as_deref(), Some("medium"));
+    assert_eq!(get("outside").efforts, vec!["low", "high"]);
+    assert_eq!(get("outside").default_effort, None);
+    assert_eq!(get("nulls").efforts, vec!["low"]);
+    assert_eq!(get("nulls").default_effort.as_deref(), Some("low"));
+    assert!(get("plain").efforts.is_empty());
+    assert_eq!(get("plain").default_effort, None);
+}

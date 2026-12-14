@@ -213,8 +213,11 @@ fn hard_lock_news(
 pub const EFFORT_CLAMP_MEMO_TTL_SECS: i64 = 900;
 /// Most `(provider, model, effort)` clamps remembered at once.
 pub const EFFORT_CLAMP_MEMO_MAX: usize = 1024;
+/// Most `(provider, model)` learned effort ladders remembered at once.
+pub const EFFORT_LADDER_MEMO_MAX: usize = 512;
 
 type EffortClampKey = (String, String, String);
+type EffortLadderKey = (String, String);
 
 #[derive(Default)]
 struct EffortClampState {
@@ -222,6 +225,9 @@ struct EffortClampState {
     config_rev: u64,
     /// `(provider, upstream model, requested effort)` to `(clamped, expires)`.
     entries: HashMap<EffortClampKey, (&'static str, DateTime<Utc>)>,
+    /// `(provider, upstream model)` to the efforts its last verified clamp
+    /// named as supported, in canonical order, and when that expires.
+    ladders: HashMap<EffortLadderKey, (Vec<&'static str>, DateTime<Utc>)>,
 }
 
 impl EffortClampState {
@@ -232,9 +238,47 @@ impl EffortClampState {
     fn sync(&mut self, config_rev: u64) -> bool {
         if config_rev > self.config_rev {
             self.entries.clear();
+            self.ladders.clear();
             self.config_rev = config_rev;
         }
         config_rev == self.config_rev
+    }
+
+    /// Store `ladder` for `key` until `expires`, making room first when the
+    /// map is full and `key` is new.
+    fn put_ladder(
+        &mut self,
+        key: EffortLadderKey,
+        ladder: Vec<&'static str>,
+        expires: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) {
+        if !self.ladders.contains_key(&key) {
+            make_room(&mut self.ladders, EFFORT_LADDER_MEMO_MAX, now);
+        }
+        self.ladders.insert(key, (ladder, expires));
+    }
+}
+
+/// With `map` at `max`, drop expired entries, then (still full) the one
+/// expiring first.
+fn make_room<K: Clone + Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, (V, DateTime<Utc>)>,
+    max: usize,
+    now: DateTime<Utc>,
+) {
+    if map.len() < max {
+        return;
+    }
+    map.retain(|_, (_, exp)| *exp > now);
+    if map.len() >= max {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, (_, exp))| *exp)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest {
+            map.remove(&k);
+        }
     }
 }
 
@@ -246,6 +290,22 @@ fn effort_clamp_key(provider: &str, model: &str, requested: &str) -> EffortClamp
     )
 }
 
+fn effort_ladder_key(provider: &str, model: &str) -> EffortLadderKey {
+    (provider.to_string(), model.to_string())
+}
+
+/// `supported` (any case) in
+/// [`CANONICAL_EFFORTS`](pill_router_core::catalog::CANONICAL_EFFORTS)
+/// order, without duplicates or unknown names. `none` is kept: the upstream
+/// accepts it, even though a clamp never picks it.
+fn canonical_ladder(supported: &[&str]) -> Vec<&'static str> {
+    pill_router_core::catalog::CANONICAL_EFFORTS
+        .iter()
+        .copied()
+        .filter(|c| supported.iter().any(|s| s.trim().eq_ignore_ascii_case(c)))
+        .collect()
+}
+
 /// Short in-memory memory of reasoning efforts an API provider's model just
 /// rejected, and the supported effort a retry then succeeded with. While an
 /// entry is live, requests for that effort are sent at the clamped effort
@@ -253,6 +313,10 @@ fn effort_clamp_key(provider: &str, model: &str, requested: &str) -> EffortClamp
 /// expire after [`EFFORT_CLAMP_MEMO_TTL_SECS`] and are never refreshed by a
 /// hit, so the requested effort is probed again at least that often; any
 /// configuration change clears them all.
+///
+/// Alongside, each `(provider, model)` keeps the effort ladder its last
+/// verified clamp named as supported, with the same lifetime, for
+/// `GET /v1/capabilities` to report.
 #[derive(Default)]
 pub struct EffortClampMemo {
     state: parking_lot::Mutex<EffortClampState>,
@@ -286,16 +350,20 @@ impl EffortClampMemo {
     }
 
     /// Remember that `requested` on `(provider, model)` is served at
-    /// `clamped`, until `now` + the TTL. Returns whether this is newly
-    /// learned: `false` when a live entry already holds the same clamp,
-    /// which is then kept as is (its expiry included), and when
-    /// `config_rev` is older than the memo's, which stores nothing.
+    /// `clamped`, and that the model supports `supported` (when it names
+    /// any known effort), until `now` + the TTL. Returns whether this is
+    /// newly learned: `false` when a live entry already holds the same
+    /// clamp, which is then kept as is (its expiry included; a missing
+    /// ladder is filled in with that expiry), and when `config_rev` is
+    /// older than the memo's, which stores nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
         provider: &str,
         model: &str,
         requested: &str,
         clamped: &'static str,
+        supported: &[&str],
         now: DateTime<Utc>,
         config_rev: u64,
     ) -> bool {
@@ -303,33 +371,48 @@ impl EffortClampMemo {
         if !g.sync(config_rev) {
             return false;
         }
+        let ladder = canonical_ladder(supported);
         let key = effort_clamp_key(provider, model, requested);
         match g.entries.get(&key) {
-            Some((held, exp)) if *held == clamped && *exp > now => return false,
-            Some(_) => {}
-            None if g.entries.len() >= EFFORT_CLAMP_MEMO_MAX => {
-                g.entries.retain(|_, (_, exp)| *exp > now);
-                if g.entries.len() >= EFFORT_CLAMP_MEMO_MAX {
-                    let oldest = g
-                        .entries
-                        .iter()
-                        .min_by_key(|(_, (_, exp))| *exp)
-                        .map(|(k, _)| k.clone());
-                    if let Some(k) = oldest {
-                        g.entries.remove(&k);
-                    }
+            Some((held, exp)) if *held == clamped && *exp > now => {
+                let exp = *exp;
+                let lkey = effort_ladder_key(provider, model);
+                let ladder_live = g.ladders.get(&lkey).is_some_and(|(_, e)| *e > now);
+                if !ladder.is_empty() && !ladder_live {
+                    g.put_ladder(lkey, ladder, exp, now);
                 }
+                return false;
             }
-            None => {}
+            Some(_) => {}
+            None => make_room(&mut g.entries, EFFORT_CLAMP_MEMO_MAX, now),
         }
-        g.entries.insert(
-            key,
-            (
-                clamped,
-                now + ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS),
-            ),
-        );
+        let expires = now + ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS);
+        g.entries.insert(key, (clamped, expires));
+        if !ladder.is_empty() {
+            g.put_ladder(effort_ladder_key(provider, model), ladder, expires, now);
+        }
         true
+    }
+
+    /// The live learned effort ladder of `(provider, model)` at `now`, in
+    /// canonical order. Never changes the memo: a `config_rev` other than
+    /// the memo's (a reload no request has caught up with yet, or a stale
+    /// reader) reads nothing.
+    pub fn supported_efforts(
+        &self,
+        provider: &str,
+        model: &str,
+        now: DateTime<Utc>,
+        config_rev: u64,
+    ) -> Option<Vec<&'static str>> {
+        let g = self.state.lock();
+        if config_rev != g.config_rev || g.ladders.is_empty() {
+            return None;
+        }
+        g.ladders
+            .get(&effort_ladder_key(provider, model))
+            .filter(|(_, exp)| *exp > now)
+            .map(|(ladder, _)| ladder.clone())
     }
 
     /// Forget the clamp for `requested` (any case) on `(provider, model)`.
@@ -342,13 +425,46 @@ impl EffortClampMemo {
             .remove(&effort_clamp_key(provider, model, requested));
     }
 
-    /// Entries held, live or not yet pruned.
+    /// Forget the learned effort ladder of `(provider, model)`.
+    pub fn evict_ladder(&self, provider: &str, model: &str) {
+        let mut g = self.state.lock();
+        if g.ladders.is_empty() {
+            return;
+        }
+        g.ladders.remove(&effort_ladder_key(provider, model));
+    }
+
+    /// `(provider, model)` just served `effort` (any case) unclamped: any
+    /// clamp for it is stale, and so is a learned ladder that lacks it. A
+    /// ladder that already lists `effort` is kept.
+    pub fn note_accepted(&self, provider: &str, model: &str, effort: &str) {
+        let mut g = self.state.lock();
+        if g.entries.is_empty() && g.ladders.is_empty() {
+            return;
+        }
+        let lower = effort.trim().to_ascii_lowercase();
+        g.entries.remove(&effort_clamp_key(provider, model, &lower));
+        let lkey = effort_ladder_key(provider, model);
+        if g.ladders
+            .get(&lkey)
+            .is_some_and(|(ladder, _)| !ladder.contains(&lower.as_str()))
+        {
+            g.ladders.remove(&lkey);
+        }
+    }
+
+    /// Clamp entries held, live or not yet pruned (ladders not counted).
     pub fn len(&self) -> usize {
         self.state.lock().entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Learned ladders held, live or not yet pruned.
+    pub fn ladders_len(&self) -> usize {
+        self.state.lock().ladders.len()
     }
 }
 
@@ -786,7 +902,7 @@ mod tests {
     fn effort_memo_expires_after_its_ttl_without_refresh_and_evicts() {
         let m = EffortClampMemo::default();
         assert_eq!(m.get("up", "m", "medium", t0(), 0), None);
-        assert!(m.record("up", "m", "MEDIUM", "high", t0(), 0));
+        assert!(m.record("up", "m", "MEDIUM", "high", &[], t0(), 0));
         // Lookups ignore case and are scoped per provider, model and effort.
         assert_eq!(m.get("up", "m", "medium", t0(), 0), Some("high"));
         assert_eq!(m.get("up", "m", "Medium", t0(), 0), Some("high"));
@@ -799,7 +915,7 @@ mod tests {
         assert_eq!(m.get("up", "m", "medium", last, 0), Some("high"));
         assert_eq!(m.get("up", "m", "medium", t0() + ttl, 0), None);
         assert!(m.is_empty());
-        m.record("up", "m", "medium", "high", t0(), 0);
+        m.record("up", "m", "medium", "high", &[], t0(), 0);
         m.evict("up", "m", "MEDIUM");
         assert_eq!(m.get("up", "m", "medium", t0(), 0), None);
         assert!(m.is_empty());
@@ -809,37 +925,37 @@ mod tests {
     fn effort_memo_record_reports_only_new_learning() {
         let m = EffortClampMemo::default();
         let ttl = ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS);
-        assert!(m.record("up", "m", "medium", "high", t0(), 0));
+        assert!(m.record("up", "m", "medium", "high", &[], t0(), 0));
         // The same clamp while live: not new, and its expiry is kept.
         let later = t0() + ChronoDuration::seconds(60);
-        assert!(!m.record("up", "m", "MEDIUM", "high", later, 0));
+        assert!(!m.record("up", "m", "MEDIUM", "high", &[], later, 0));
         assert_eq!(m.get("up", "m", "medium", t0() + ttl, 0), None);
         // After expiry it is learned again.
-        assert!(m.record("up", "m", "medium", "high", t0() + ttl, 0));
+        assert!(m.record("up", "m", "medium", "high", &[], t0() + ttl, 0));
         // A different clamp replaces the old one.
-        assert!(m.record("up", "m", "medium", "low", t0() + ttl, 0));
+        assert!(m.record("up", "m", "medium", "low", &[], t0() + ttl, 0));
         assert_eq!(m.get("up", "m", "medium", t0() + ttl, 0), Some("low"));
         // After an eviction.
         m.evict("up", "m", "medium");
-        assert!(m.record("up", "m", "medium", "low", t0() + ttl, 0));
+        assert!(m.record("up", "m", "medium", "low", &[], t0() + ttl, 0));
         // After a configuration change.
-        assert!(m.record("up", "m", "medium", "low", t0() + ttl, 1));
+        assert!(m.record("up", "m", "medium", "low", &[], t0() + ttl, 1));
         assert_eq!(m.len(), 1);
     }
 
     #[test]
     fn effort_memo_is_cleared_by_a_config_change() {
         let m = EffortClampMemo::default();
-        m.record("up", "m", "medium", "high", t0(), 3);
-        m.record("up", "m", "xhigh", "high", t0(), 3);
+        m.record("up", "m", "medium", "high", &[], t0(), 3);
+        m.record("up", "m", "xhigh", "high", &[], t0(), 3);
         assert_eq!(m.get("up", "m", "medium", t0(), 3), Some("high"));
         assert_eq!(m.get("up", "m", "medium", t0(), 4), None);
         assert!(m.is_empty());
         // `record` clears too, keeping only what it learns.
-        m.record("up", "m", "medium", "high", t0(), 4);
-        m.record("up", "m", "xhigh", "high", t0(), 4);
+        m.record("up", "m", "medium", "high", &[], t0(), 4);
+        m.record("up", "m", "xhigh", "high", &[], t0(), 4);
         assert_eq!(m.len(), 2);
-        m.record("up", "m", "minimal", "low", t0(), 5);
+        m.record("up", "m", "minimal", "low", &[], t0(), 5);
         assert_eq!(m.len(), 1);
         assert_eq!(m.get("up", "m", "medium", t0(), 5), None);
         assert_eq!(m.get("up", "m", "minimal", t0(), 5), Some("low"));
@@ -848,21 +964,21 @@ mod tests {
     #[test]
     fn effort_memo_ignores_a_stale_config_rev_and_keeps_newer_entries() {
         let m = EffortClampMemo::default();
-        assert!(m.record("up", "m", "medium", "high", t0(), 7));
+        assert!(m.record("up", "m", "medium", "high", &[], t0(), 7));
         // An older revision (a request that started before an edit) neither
         // reads nor writes, and never rolls the memo back.
         assert_eq!(m.get("up", "m", "medium", t0(), 6), None);
-        assert!(!m.record("up", "m", "xhigh", "high", t0(), 6));
-        assert!(!m.record("up", "m", "medium", "low", t0(), 0));
+        assert!(!m.record("up", "m", "xhigh", "high", &[], t0(), 6));
+        assert!(!m.record("up", "m", "medium", "low", &[], t0(), 0));
         assert_eq!(m.len(), 1);
         assert_eq!(m.get("up", "m", "medium", t0(), 7), Some("high"));
         assert_eq!(m.get("up", "m", "xhigh", t0(), 7), None);
         // A newer revision still clears and moves forward.
         assert_eq!(m.get("up", "m", "medium", t0(), 8), None);
         assert!(m.is_empty());
-        assert!(!m.record("up", "m", "medium", "high", t0(), 7));
+        assert!(!m.record("up", "m", "medium", "high", &[], t0(), 7));
         assert!(m.is_empty());
-        assert!(m.record("up", "m", "medium", "high", t0(), 8));
+        assert!(m.record("up", "m", "medium", "high", &[], t0(), 8));
         assert_eq!(m.get("up", "m", "medium", t0(), 8), Some("high"));
     }
 
@@ -875,6 +991,7 @@ mod tests {
                 "m",
                 "medium",
                 "high",
+                &[],
                 t0() + ChronoDuration::milliseconds(i as i64),
                 0,
             );
@@ -882,20 +999,206 @@ mod tests {
         assert_eq!(m.len(), EFFORT_CLAMP_MEMO_MAX);
         // Full, nothing expired: the oldest entry makes room.
         let later = t0() + ChronoDuration::milliseconds(EFFORT_CLAMP_MEMO_MAX as i64);
-        assert!(m.record("new", "m", "medium", "high", later, 0));
+        assert!(m.record("new", "m", "medium", "high", &[], later, 0));
         assert_eq!(m.len(), EFFORT_CLAMP_MEMO_MAX);
         assert_eq!(m.get("p0", "m", "medium", later, 0), None);
         assert_eq!(m.get("p1", "m", "medium", later, 0), Some("high"));
         assert_eq!(m.get("new", "m", "medium", later, 0), Some("high"));
         // Re-recording a held key never evicts another, even with a new clamp.
-        assert!(!m.record("p1", "m", "medium", "high", later, 0));
-        assert!(m.record("p2", "m", "medium", "low", later, 0));
+        assert!(!m.record("p1", "m", "medium", "high", &[], later, 0));
+        assert!(m.record("p2", "m", "medium", "low", &[], later, 0));
         assert_eq!(m.len(), EFFORT_CLAMP_MEMO_MAX);
         assert_eq!(m.get("p3", "m", "medium", later, 0), Some("high"));
         // Full with expired entries: they are pruned first.
         let far = later + ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS * 2);
-        assert!(m.record("fresh", "m", "medium", "high", far, 0));
+        assert!(m.record("fresh", "m", "medium", "high", &[], far, 0));
         assert_eq!(m.len(), 1);
         assert_eq!(m.get("fresh", "m", "medium", far, 0), Some("high"));
+    }
+
+    const LADDER: [&str; 5] = ["none", "low", "high", "xhigh", "max"];
+
+    #[test]
+    fn effort_ladder_is_canonical_deduped_and_keeps_none() {
+        let m = EffortClampMemo::default();
+        assert_eq!(m.supported_efforts("up", "m", t0(), 0), None);
+        let raw = [
+            "MAX", "high", "none", "low", "xhigh", "turbo", "low", " High ",
+        ];
+        assert!(m.record("up", "m", "medium", "high", &raw, t0(), 0));
+        assert_eq!(
+            m.supported_efforts("up", "m", t0(), 0),
+            Some(LADDER.to_vec())
+        );
+        // Per provider and model.
+        assert_eq!(m.supported_efforts("up2", "m", t0(), 0), None);
+        assert_eq!(m.supported_efforts("up", "m2", t0(), 0), None);
+        // Nothing known in the list: no ladder, the clamp is still learned.
+        assert!(m.record("up", "m2", "medium", "high", &["turbo"], t0(), 0));
+        assert_eq!(m.supported_efforts("up", "m2", t0(), 0), None);
+        assert_eq!(m.get("up", "m2", "medium", t0(), 0), Some("high"));
+        assert_eq!(m.ladders_len(), 1);
+    }
+
+    #[test]
+    fn effort_ladder_expires_with_its_clamp_and_reads_never_mutate() {
+        let m = EffortClampMemo::default();
+        let ttl = ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS);
+        m.record("up", "m", "medium", "high", &LADDER, t0(), 3);
+        let last = t0() + ttl - ChronoDuration::seconds(1);
+        assert_eq!(
+            m.supported_efforts("up", "m", last, 3),
+            Some(LADDER.to_vec())
+        );
+        assert_eq!(m.supported_efforts("up", "m", t0() + ttl, 3), None);
+        // A read of an expired ladder does not drop it.
+        assert_eq!(m.ladders_len(), 1);
+        // A newer revision (a reload no request has seen yet) reads nothing
+        // and clears nothing; neither does a stale one.
+        assert_eq!(m.supported_efforts("up", "m", t0(), 4), None);
+        assert_eq!(m.supported_efforts("up", "m", t0(), 2), None);
+        assert_eq!(m.ladders_len(), 1);
+        assert_eq!(
+            m.supported_efforts("up", "m", t0(), 3),
+            Some(LADDER.to_vec())
+        );
+        // Once a request syncs to the new revision, the ladder is gone.
+        assert_eq!(m.get("up", "m", "medium", t0(), 4), None);
+        assert_eq!(m.ladders_len(), 0);
+        assert_eq!(m.supported_efforts("up", "m", t0(), 4), None);
+        // `record` clears too, and a stale revision stores nothing.
+        m.record("up", "m", "medium", "high", &LADDER, t0(), 5);
+        assert!(!m.record("up", "m2", "medium", "high", &LADDER, t0(), 4));
+        assert_eq!(m.ladders_len(), 1);
+        assert_eq!(m.supported_efforts("up", "m2", t0(), 5), None);
+        m.record("up", "m3", "medium", "high", &LADDER, t0(), 6);
+        assert_eq!(m.ladders_len(), 1);
+        assert_eq!(m.supported_efforts("up", "m", t0(), 6), None);
+        assert_eq!(
+            m.supported_efforts("up", "m3", t0(), 6),
+            Some(LADDER.to_vec())
+        );
+    }
+
+    #[test]
+    fn effort_ladder_concurrent_hits_never_refresh_it() {
+        let m = EffortClampMemo::default();
+        let ttl = ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS);
+        let later = t0() + ChronoDuration::seconds(60);
+        assert!(m.record("up", "m", "medium", "high", &LADDER, t0(), 0));
+        // The same clamp again while live: not new, nothing extended.
+        assert!(!m.record("up", "m", "medium", "high", &["low", "high"], later, 0));
+        assert_eq!(
+            m.supported_efforts("up", "m", later, 0),
+            Some(LADDER.to_vec())
+        );
+        assert_eq!(m.supported_efforts("up", "m", t0() + ttl, 0), None);
+        // A clamp learned without a ladder gets one filled in, expiring
+        // with the clamp rather than later.
+        assert!(m.record("up", "m2", "medium", "high", &[], t0(), 0));
+        assert_eq!(m.supported_efforts("up", "m2", t0(), 0), None);
+        assert!(!m.record("up", "m2", "medium", "high", &LADDER, later, 0));
+        assert_eq!(
+            m.supported_efforts("up", "m2", later, 0),
+            Some(LADDER.to_vec())
+        );
+        assert_eq!(m.supported_efforts("up", "m2", t0() + ttl, 0), None);
+        // A changed clamp replaces the ladder with a fresh expiry.
+        assert!(m.record("up", "m", "medium", "low", &["low", "max"], later, 0));
+        assert_eq!(
+            m.supported_efforts("up", "m", t0() + ttl, 0),
+            Some(vec!["low", "max"])
+        );
+        // An empty list leaves a held ladder alone.
+        assert!(m.record("up", "m", "minimal", "low", &[], later, 0));
+        assert_eq!(
+            m.supported_efforts("up", "m", later, 0),
+            Some(vec!["low", "max"])
+        );
+    }
+
+    #[test]
+    fn effort_ladder_note_accepted_keeps_listed_efforts_and_evicts_otherwise() {
+        let m = EffortClampMemo::default();
+        m.record("up", "m", "medium", "high", &LADDER, t0(), 0);
+        m.record("up", "m", "minimal", "low", &LADDER, t0(), 0);
+        // An effort the ladder lists, served as is: the ladder holds.
+        m.note_accepted("up", "m", "HIGH");
+        assert_eq!(
+            m.supported_efforts("up", "m", t0(), 0),
+            Some(LADDER.to_vec())
+        );
+        assert_eq!(m.len(), 2);
+        // Other models are untouched.
+        m.note_accepted("up", "m2", "medium");
+        assert_eq!(
+            m.supported_efforts("up", "m", t0(), 0),
+            Some(LADDER.to_vec())
+        );
+        // An effort outside it, served as is: the ladder and its clamp are stale.
+        m.note_accepted("up", "m", "Medium");
+        assert_eq!(m.supported_efforts("up", "m", t0(), 0), None);
+        assert_eq!(m.get("up", "m", "medium", t0(), 0), None);
+        assert_eq!(m.get("up", "m", "minimal", t0(), 0), Some("low"));
+        assert_eq!(m.ladders_len(), 0);
+    }
+
+    #[test]
+    fn effort_ladder_evicts_on_its_own() {
+        let m = EffortClampMemo::default();
+        m.evict_ladder("up", "m");
+        m.record("up", "m", "medium", "high", &LADDER, t0(), 0);
+        m.record("up", "m2", "medium", "high", &LADDER, t0(), 0);
+        m.evict_ladder("up", "m");
+        assert_eq!(m.supported_efforts("up", "m", t0(), 0), None);
+        assert_eq!(
+            m.supported_efforts("up", "m2", t0(), 0),
+            Some(LADDER.to_vec())
+        );
+        // The clamp itself stays.
+        assert_eq!(m.get("up", "m", "medium", t0(), 0), Some("high"));
+        // And a clamp eviction leaves the ladder.
+        m.evict("up", "m2", "medium");
+        assert_eq!(
+            m.supported_efforts("up", "m2", t0(), 0),
+            Some(LADDER.to_vec())
+        );
+    }
+
+    #[test]
+    fn effort_ladders_are_bounded_pruning_expired_then_oldest() {
+        let m = EffortClampMemo::default();
+        for i in 0..EFFORT_LADDER_MEMO_MAX {
+            m.record(
+                &format!("p{i}"),
+                "m",
+                "medium",
+                "high",
+                &LADDER,
+                t0() + ChronoDuration::milliseconds(i as i64),
+                0,
+            );
+        }
+        assert_eq!(m.ladders_len(), EFFORT_LADDER_MEMO_MAX);
+        let later = t0() + ChronoDuration::milliseconds(EFFORT_LADDER_MEMO_MAX as i64);
+        assert!(m.record("new", "m", "medium", "high", &LADDER, later, 0));
+        assert_eq!(m.ladders_len(), EFFORT_LADDER_MEMO_MAX);
+        assert_eq!(m.supported_efforts("p0", "m", later, 0), None);
+        // Its clamp is bounded separately and still held.
+        assert_eq!(m.get("p0", "m", "medium", later, 0), Some("high"));
+        assert!(m.supported_efforts("p1", "m", later, 0).is_some());
+        assert!(m.supported_efforts("new", "m", later, 0).is_some());
+        // Updating a held ladder never evicts another.
+        assert!(m.record("p1", "m", "medium", "low", &["low"], later, 0));
+        assert_eq!(m.ladders_len(), EFFORT_LADDER_MEMO_MAX);
+        assert!(m.supported_efforts("p2", "m", later, 0).is_some());
+        // Full with expired ladders: they are pruned first.
+        let far = later + ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS * 2);
+        assert!(m.record("fresh", "m", "medium", "high", &LADDER, far, 0));
+        assert_eq!(m.ladders_len(), 1);
+        assert_eq!(
+            m.supported_efforts("fresh", "m", far, 0),
+            Some(LADDER.to_vec())
+        );
     }
 }

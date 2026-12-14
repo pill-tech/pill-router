@@ -745,8 +745,10 @@ pub fn parse_anthropic_models(v: &Value) -> Vec<DiscoveredEntry> {
 }
 
 /// Parse an OpenAI-style model list (`data[]` or a top-level array): `id`,
-/// `name` / `display_name`, optional `supported_reasoning_levels` /
-/// `reasoning_efforts` and default.
+/// `name` / `display_name`, optional efforts (`supported_reasoning_levels`,
+/// `reasoning_efforts`, `supported_reasoning_efforts`, then the flat
+/// `supported_efforts` / `efforts`) and default (`default_reasoning_level`,
+/// `default_reasoning_effort`, then `default_effort`).
 pub fn parse_openai_models(v: &Value) -> Vec<DiscoveredEntry> {
     items(v, &["data", "models"])
         .into_iter()
@@ -769,9 +771,18 @@ pub fn parse_openai_models(v: &Value) -> Vec<DiscoveredEntry> {
                         "supported_reasoning_levels",
                         "reasoning_efforts",
                         "supported_reasoning_efforts",
+                        "supported_efforts",
+                        "efforts",
                     ],
                 )),
-                str_of(m, &["default_reasoning_level", "default_reasoning_effort"]),
+                str_of(
+                    m,
+                    &[
+                        "default_reasoning_level",
+                        "default_reasoning_effort",
+                        "default_effort",
+                    ],
+                ),
             ))
         })
         .collect()
