@@ -22,10 +22,10 @@ pub use calibration::{
 pub use capacity::{
     AccountCapacity, AccountState, FamilyCapacity, ModelGroupCapacity, NextUnlock,
     PoolCapacitySnapshot, ProviderCapacity, ScopedCapCapacity, StateCounts, compute_capacity,
-    compute_capacity_with_priorities,
+    compute_capacity_with_demand, compute_capacity_with_priorities,
 };
 pub use demand::{
-    DemandProfile, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, StreamKey,
+    DemandProfile, FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, StreamKey,
     observed_burn_usd_per_hour, quota_observed_rates, quota_observed_rates_with_history,
 };
 pub use executor::RedemptionExecutor;

@@ -544,8 +544,14 @@ export interface Lead {
   /** The figure in Signal. */
   hit: string
   rest: string
-  /** Secondary per-provider figures under the headline. */
-  others: Array<{ provider: Provider; text: string }>
+  /** Secondary per-provider figures under the headline, each with its display label. */
+  others: Array<{ provider: Provider; label: string; text: string }>
+}
+
+/** "Claude", or "Antigravity (Gemini)" when one model group carries the provider's demand. */
+export function providerLabel(p: Pick<ProviderCapacity, "provider" | "active_group">): string {
+  const name = providerShort[p.provider] ?? p.provider
+  return p.active_group ? `${name} (${scopeName(p.active_group)})` : name
 }
 
 function runwayTail(r: Runway | undefined): string {
@@ -586,7 +592,7 @@ export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], n
     lead = [...zero].sort((a, b) => b.total_weight - a.total_weight)[0]!
     hit = "0%"
     const back = lead.next_unlock ? backAt(lead.next_unlock.at, now) : null
-    rest = back ? `${providerShort[lead.provider] ?? lead.provider} usable until ${back}` : `${providerShort[lead.provider] ?? lead.provider} usable, nothing unlocks soon`
+    rest = back ? `${providerLabel(lead)} usable until ${back}` : `${providerLabel(lead)} usable, nothing unlocks soon`
   } else {
     const order = (p: ProviderCapacity) => {
       const r = rw(p.provider)
@@ -600,9 +606,9 @@ export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], n
       return sa - sb || da - db || a.usable_now_pct - b.usable_now_pct
     })[0]!
     hit = pct(lead.usable_now_pct)
-    rest = `of ${providerShort[lead.provider] ?? lead.provider} usable now${runwayTail(rw(lead.provider))}`
+    rest = `of ${providerLabel(lead)} usable now${runwayTail(rw(lead.provider))}`
   }
-  const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, text: providerFigure(p, rw(p.provider), now) }))
+  const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, label: providerLabel(p), text: providerFigure(p, rw(p.provider), now) }))
   return { provider: lead, hit, rest, others }
 }
 

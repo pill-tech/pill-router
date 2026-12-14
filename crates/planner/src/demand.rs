@@ -98,6 +98,9 @@ impl StreamDemand {
     }
 }
 
+/// Per provider, each scope's (lowercase) share of its scoped demand.
+pub type FamilyShares = BTreeMap<SubscriptionProvider, BTreeMap<String, f64>>;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DemandProfile {
     pub start: DateTime<Utc>,
@@ -496,11 +499,7 @@ impl DemandProfile {
                 .unwrap_or_default();
             let own = hour_of_day_shape(&pts);
             let own_shape = !own.iter().all(|v| (*v - 1.0).abs() < 1e-12);
-            let hour_shape = if own_shape {
-                own
-            } else {
-                global_shape.clone()
-            };
+            let hour_shape = if own_shape { own } else { global_shape.clone() };
             streams.insert(
                 key.clone(),
                 StreamDemand {
@@ -582,6 +581,33 @@ impl DemandProfile {
 
     pub fn providers(&self) -> BTreeSet<SubscriptionProvider> {
         self.streams.keys().map(|k| k.provider).collect()
+    }
+
+    /// Each provider's forecast demand split by scope (Antigravity quota
+    /// family, scoped allowance): scope to its share of the provider's scoped
+    /// demand, summing to 1. Providers without positive scoped demand are
+    /// left out.
+    pub fn family_shares(&self) -> FamilyShares {
+        let mut totals: FamilyShares = BTreeMap::new();
+        for (k, s) in &self.streams {
+            let Some(scope) = &k.scope else { continue };
+            let v = s.base_usd_per_hour;
+            if v.is_finite() && v > 0.0 {
+                *totals
+                    .entry(k.provider)
+                    .or_default()
+                    .entry(scope.to_ascii_lowercase())
+                    .or_default() += v;
+            }
+        }
+        for shares in totals.values_mut() {
+            let sum: f64 = shares.values().sum();
+            for v in shares.values_mut() {
+                *v /= sum;
+            }
+        }
+        totals.retain(|_, s| !s.is_empty());
+        totals
     }
 
     /// Total forecast demand of a provider per hour of the horizon.
@@ -1236,7 +1262,10 @@ mod tests {
         assert!(p.streams[&cc].own_shape);
         assert!(!p.streams[&ag].own_shape);
         let borrowed = p.streams[&ag].hour_shape.clone();
-        assert!(borrowed[19] > 1.5, "borrows every stream's peak: {borrowed:?}");
+        assert!(
+            borrowed[19] > 1.5,
+            "borrows every stream's peak: {borrowed:?}"
+        );
         let cc_shape = p.streams[&cc].hour_shape.clone();
         let old_base = p.streams[&ag].base_usd_per_hour;
 

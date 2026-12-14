@@ -671,6 +671,16 @@ pub struct SimResult {
     /// of each window was used right before it refilled.
     #[serde(skip)]
     pub natural_resets: Vec<NaturalReset>,
+    /// Per demand stream, when traced: hourly demand and spill (USD).
+    #[serde(skip)]
+    pub stream_series: BTreeMap<StreamKey, StreamSeries>,
+}
+
+/// One demand stream's hourly demand and spill (USD) in a traced simulation.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StreamSeries {
+    pub demand_usd: Vec<f64>,
+    pub spill_usd: Vec<f64>,
 }
 
 /// One natural window refill inside a traced simulation.
@@ -835,6 +845,7 @@ impl World {
             events: Vec::new(),
             trace: trace.then(Vec::new),
             natural_resets: Vec::new(),
+            stream_series: BTreeMap::new(),
         };
         let mut cleared: Vec<ClearedWindow> = Vec::new();
         let mut groups: Vec<GiveBackGroup> = Vec::new();
@@ -1015,6 +1026,11 @@ impl World {
                 *demand_by_p.entry(key.provider).or_default() += d;
                 let spill = serve_with_lanes(&mut accounts, key, d, lanes);
                 *spill_by_p.entry(key.provider).or_default() += spill;
+                if trace {
+                    let s = res.stream_series.entry(key.clone()).or_default();
+                    s.demand_usd.push(d);
+                    s.spill_usd.push(spill);
+                }
             }
             for (p, series) in providers.iter_mut() {
                 let d = demand_by_p.get(p).copied().unwrap_or(0.0);

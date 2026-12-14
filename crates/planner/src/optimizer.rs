@@ -62,8 +62,8 @@ use crate::calibration::{
 };
 use crate::demand::{DemandProfile, quota_observed_rates_with_history};
 use crate::simulator::{
-    DRY_FRAC, RedemptionEvent, Schedule, SimResult, WindowSel, World, attach_grants,
-    build_accounts_with_locks_and_priorities, clear_targets, giveback_five_usd,
+    DRY_FRAC, ProviderSeries, RedemptionEvent, Schedule, SimResult, WindowSel, World,
+    attach_grants, build_accounts_with_locks_and_priorities, clear_targets, giveback_five_usd,
     giveback_weekly_usd, recoverable, recoverable_for_targets,
 };
 use crate::types::*;
@@ -1316,62 +1316,75 @@ fn routing_hints(
 }
 
 pub(crate) fn runway(world: &World, baseline: &SimResult, best: &SimResult) -> Vec<RunwaySummary> {
+    baseline
+        .providers
+        .iter()
+        .map(|(p, base)| {
+            let with = best.providers.get(p).cloned().unwrap_or_default();
+            runway_summary(world, *p, base, &with)
+        })
+        .collect()
+}
+
+/// The runway of provider `p` read from its do-nothing series (`base`) and
+/// its smart-reset series (`with`).
+pub(crate) fn runway_summary(
+    world: &World,
+    p: SubscriptionProvider,
+    base: &ProviderSeries,
+    with: &ProviderSeries,
+) -> RunwaySummary {
     let horizon_days = world.hours as f64 / 24.0;
-    let mut out = Vec::new();
-    for (p, base) in &baseline.providers {
-        let with = best.providers.get(p).cloned().unwrap_or_default();
-        let b = base.first_dry();
-        let w = with.first_dry();
-        let days = |h: Option<usize>| h.map(|h| h as f64 / 24.0).unwrap_or(horizon_days);
-        let at = |h: Option<usize>| h.map(|h| world.t(h));
-        let hours_gained = base.dry_hours() as f64 - with.dry_hours() as f64;
-        let api_saved = if world.has_api_fallback(*p) {
-            base.spill_total() - with.spill_total()
-        } else {
-            0.0
-        };
-        let name = provider_name(*p);
-        let total_demand: f64 = base.demand_usd.iter().sum();
-        let has_demand = total_demand > 0.0;
-        let reason = if !has_demand {
-            format!("{name}: no recent demand recorded.")
-        } else {
-            match (b, w) {
-                (None, _) => format!(
-                    "{name} covers forecast demand for the full {horizon_days:.0}-day horizon."
-                ),
-                (Some(bh), Some(wh)) if wh > bh => format!(
-                    "{name} runs dry in {} ({}); smart resets push that to {}.",
-                    runway_days_label(bh as f64 / 24.0),
-                    fmt_t(world.t(bh)),
-                    runway_days_label(wh as f64 / 24.0)
-                ),
-                (Some(bh), None) => format!(
-                    "{name} runs dry in {} ({}); smart resets cover the full {horizon_days:.0}-day horizon.",
-                    runway_days_label(bh as f64 / 24.0),
-                    fmt_t(world.t(bh))
-                ),
-                (Some(bh), _) => format!(
-                    "{name} runs dry in {} ({}).",
-                    runway_days_label(bh as f64 / 24.0),
-                    fmt_t(world.t(bh))
-                ),
+    let b = base.first_dry();
+    let w = with.first_dry();
+    let days = |h: Option<usize>| h.map(|h| h as f64 / 24.0).unwrap_or(horizon_days);
+    let at = |h: Option<usize>| h.map(|h| world.t(h));
+    let hours_gained = base.dry_hours() as f64 - with.dry_hours() as f64;
+    let api_saved = if world.has_api_fallback(p) {
+        base.spill_total() - with.spill_total()
+    } else {
+        0.0
+    };
+    let name = provider_name(p);
+    let total_demand: f64 = base.demand_usd.iter().sum();
+    let has_demand = total_demand > 0.0;
+    let reason = if !has_demand {
+        format!("{name}: no recent demand recorded.")
+    } else {
+        match (b, w) {
+            (None, _) => {
+                format!("{name} covers forecast demand for the full {horizon_days:.0}-day horizon.")
             }
-        };
-        out.push(RunwaySummary {
-            provider: *p,
-            days_runway: days(b),
-            runs_dry_at: at(b),
-            days_runway_with_resets: days(w),
-            runs_dry_at_with_resets: at(w),
-            hours_gained,
-            api_usd_saved: api_saved,
-            reason,
-            has_demand,
-            horizon_days,
-        });
+            (Some(bh), Some(wh)) if wh > bh => format!(
+                "{name} runs dry in {} ({}); smart resets push that to {}.",
+                runway_days_label(bh as f64 / 24.0),
+                fmt_t(world.t(bh)),
+                runway_days_label(wh as f64 / 24.0)
+            ),
+            (Some(bh), None) => format!(
+                "{name} runs dry in {} ({}); smart resets cover the full {horizon_days:.0}-day horizon.",
+                runway_days_label(bh as f64 / 24.0),
+                fmt_t(world.t(bh))
+            ),
+            (Some(bh), _) => format!(
+                "{name} runs dry in {} ({}).",
+                runway_days_label(bh as f64 / 24.0),
+                fmt_t(world.t(bh))
+            ),
+        }
+    };
+    RunwaySummary {
+        provider: p,
+        days_runway: days(b),
+        runs_dry_at: at(b),
+        days_runway_with_resets: days(w),
+        runs_dry_at_with_resets: at(w),
+        hours_gained,
+        api_usd_saved: api_saved,
+        reason,
+        has_demand,
+        horizon_days,
     }
-    out
 }
 
 /// Headline parts for a runway list: `"3.8 days Claude Code"` for providers

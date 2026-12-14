@@ -172,7 +172,13 @@ impl ControlPlane {
         let p = &run.plan;
         let usage_24h = self.db.usage_since(now - Duration::hours(24))?;
         let lead = self.lead_models(&usage_24h);
-        let capacity = self.capacity_snapshot(&input, &run.calibration, &p.runway, &lead)?;
+        let capacity = self.capacity_snapshot(
+            &input,
+            &run.calibration,
+            &p.runway,
+            &run.world.demand.family_shares(),
+            &lead,
+        )?;
 
         // Pooled remaining capacity per canonical model across its subscription candidates.
         let mut models = Vec::new();

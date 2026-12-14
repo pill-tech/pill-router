@@ -15,11 +15,14 @@ use crate::calibration::{
     Calibration, CalibrationSource, TierCalibration, WindowKind, nominal_tier_weight, tier_key,
 };
 use crate::capacity::{ModelGroupCapacity, compute_capacity_with_priorities};
-use crate::demand::{MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER};
+use crate::demand::{FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER};
 use crate::optimizer::{
-    Objective, build_world, enabled_and_signed_in, plan_run, runway, tier_calibration,
+    Objective, build_world, enabled_and_signed_in, plan_run, runway, runway_summary,
+    tier_calibration,
 };
-use crate::simulator::{SimAccount, SimResult, Window, WindowSel, World, recoverable};
+use crate::simulator::{
+    ProviderSeries, SimAccount, SimResult, Window, WindowSel, World, recoverable,
+};
 use crate::types::{PlannerInput, RunwaySummary, ValueBreakdown};
 
 /// Demand at or below this (USD per hour) counts as idle.
@@ -739,12 +742,46 @@ fn lane_reads(a: &SimAccount, group: Option<&str>) -> Option<Vec<LaneRead>> {
 }
 
 /// `(state, usable_pct, week_left_pct)` of an account at one traced hour.
-fn account_read(a: &SimAccount, group: Option<&str>) -> Option<(LaneState, f64, f64)> {
-    let reads = lane_reads(a, group)?;
-    let n = reads.len() as f64;
+///
+/// Without a group, an Antigravity account reads every family; with
+/// `shares` (its provider's demand split by family) only the families that
+/// carry demand count, each weighed by its share, as the capacity snapshot
+/// reads them. Without such a family on the account, every family counts the
+/// same.
+fn account_read(
+    a: &SimAccount,
+    group: Option<&str>,
+    shares: Option<&BTreeMap<String, f64>>,
+) -> Option<(LaneState, f64, f64)> {
+    let mut reads: Vec<(LaneRead, f64)> = lane_reads(a, group)?
+        .into_iter()
+        .map(|r| (r, 1.0))
+        .collect();
+    if let Some(shares) = shares.filter(|_| group.is_none()) {
+        let share = |r: &LaneRead| {
+            a.lanes[r.0]
+                .scope
+                .as_deref()
+                .and_then(|s| shares.get(&s.to_ascii_lowercase()))
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+        };
+        if reads.iter().any(|(r, _)| share(r).is_some()) {
+            reads = reads
+                .into_iter()
+                .filter_map(|(r, _)| share(&r).map(|w| (r, w)))
+                .collect();
+        }
+    }
+    let n: f64 = reads.iter().map(|(_, w)| w).sum();
     let usable_of = |r: &LaneRead| r.1.unwrap_or(100.0).min(r.2.unwrap_or(100.0));
-    let usable = reads.iter().map(usable_of).sum::<f64>() / n;
-    let week = reads.iter().map(|r| r.2.unwrap_or(100.0)).sum::<f64>() / n;
+    let usable = reads.iter().map(|(r, w)| w * usable_of(r)).sum::<f64>() / n;
+    let week = reads
+        .iter()
+        .map(|(r, w)| w * r.2.unwrap_or(100.0))
+        .sum::<f64>()
+        / n;
+    let reads: Vec<LaneRead> = reads.into_iter().map(|(r, _)| r).collect();
     if !a.active {
         return Some((LaneState::Inactive, 0.0, week));
     }
@@ -771,28 +808,34 @@ fn account_read(a: &SimAccount, group: Option<&str>) -> Option<(LaneState, f64, 
 struct HourTally {
     weight: f64,
     usable_w: f64,
+    week_w: f64,
     active: usize,
     ready: usize,
     waiting: usize,
     spent: usize,
 }
 
+/// One provider's tally at one traced hour: enabled accounts weighed by
+/// plan tier, as the capacity snapshot pools them, so hour 0 reads what the
+/// snapshot does and usable never exceeds the weekly share left.
 fn tally(
     trace: &[SimAccount],
     meta: &[AcctMeta],
     p: SubscriptionProvider,
     group: Option<&str>,
+    shares: Option<&BTreeMap<String, f64>>,
 ) -> HourTally {
     let mut t = HourTally::default();
     for (a, m) in trace.iter().zip(meta) {
         if a.provider != p || !m.enabled {
             continue;
         }
-        let Some((state, usable, _)) = account_read(a, group) else {
+        let Some((state, usable, week)) = account_read(a, group, shares) else {
             continue;
         };
         t.weight += m.weight;
         t.usable_w += m.weight * usable;
+        t.week_w += m.weight * week;
         match state {
             LaneState::Inactive => {}
             // Enabled and signed in, but nothing it can serve right now.
@@ -822,6 +865,46 @@ impl HourTally {
             0.0
         }
     }
+
+    fn week_pct(&self) -> f64 {
+        if self.weight > 0.0 {
+            self.week_w / self.weight
+        } else {
+            0.0
+        }
+    }
+}
+
+/// `p`'s hourly demand, spill and dry hours in `r`, from the streams of
+/// group `g` alone (a traced run).
+fn group_series(r: &SimResult, p: SubscriptionProvider, g: &str, hours: usize) -> ProviderSeries {
+    let mut out = ProviderSeries {
+        demand_usd: vec![0.0; hours],
+        spill_usd: vec![0.0; hours],
+        ..ProviderSeries::default()
+    };
+    for (key, s) in &r.stream_series {
+        if key.provider != p
+            || !key
+                .scope
+                .as_deref()
+                .is_some_and(|x| x.eq_ignore_ascii_case(g))
+        {
+            continue;
+        }
+        for h in 0..hours {
+            out.demand_usd[h] += s.demand_usd.get(h).copied().unwrap_or(0.0);
+            out.spill_usd[h] += s.spill_usd.get(h).copied().unwrap_or(0.0);
+        }
+    }
+    // As the simulator marks a provider-hour dry.
+    out.dry = out
+        .demand_usd
+        .iter()
+        .zip(&out.spill_usd)
+        .map(|(d, s)| *d > 1e-9 && *s > (0.01 * d).max(1e-9))
+        .collect();
+    out
 }
 
 /// Build the detailed forecast for `input` (its `horizon_hours` decides the
@@ -875,6 +958,27 @@ pub fn build_detailed_forecast(
     let empty: Vec<Vec<SimAccount>> = Vec::new();
     let base_trace = baseline.trace.as_ref().unwrap_or(&empty);
     let best_trace = best.trace.as_ref().unwrap_or(&empty);
+    // Without a group, a multi-family provider's figures follow its demand.
+    let family_demand: FamilyShares = world.demand.family_shares();
+    let shares = |p: SubscriptionProvider| family_demand.get(&p);
+    // With a group, demand, spill and runway are that group's streams alone.
+    let scoped: BTreeMap<SubscriptionProvider, (ProviderSeries, ProviderSeries)> = match group {
+        Some(g) => baseline
+            .providers
+            .keys()
+            .filter(|p| keep(**p))
+            .map(|p| {
+                (
+                    *p,
+                    (
+                        group_series(baseline, *p, g, world.hours),
+                        group_series(best, *p, g, world.hours),
+                    ),
+                )
+            })
+            .collect(),
+        None => BTreeMap::new(),
+    };
 
     // Hourly series per provider.
     let mut series: BTreeMap<SubscriptionProvider, Vec<HourPoint>> = BTreeMap::new();
@@ -912,6 +1016,12 @@ pub fn build_detailed_forecast(
         if !charted(*p) {
             continue;
         }
+        // Paid-API spill above counts provider-wide; the chart reads the
+        // group's own demand and spill when one is asked for.
+        let (base, with) = match scoped.get(p) {
+            Some((b, w)) => (b, w.clone()),
+            None => (base, with),
+        };
         let mut pts = Vec::with_capacity(world.hours);
         for h in 0..world.hours {
             let demand = base.demand_usd.get(h).copied().unwrap_or(0.0);
@@ -924,16 +1034,17 @@ pub fn build_detailed_forecast(
             };
             let tw = base_trace
                 .get(h)
-                .map(|t| tally(t, &meta, *p, group))
+                .map(|t| tally(t, &meta, *p, group, shares(*p)))
                 .unwrap_or_default();
             let tb = best_trace
                 .get(h)
-                .map(|t| tally(t, &meta, *p, group))
+                .map(|t| tally(t, &meta, *p, group, shares(*p)))
                 .unwrap_or_default();
             pts.push(HourPoint {
                 t: world.t(h),
-                without_resets: base.remaining_pct.get(h).copied().unwrap_or(0.0),
-                with_resets: with.remaining_pct.get(h).copied().unwrap_or(0.0),
+                // Read like usable: the same accounts, weights and families.
+                without_resets: r1(tw.week_pct()),
+                with_resets: r1(tb.week_pct()),
                 api_spill_usd_without: spill_wo,
                 api_spill_usd_with: spill_w,
                 usable_pct_without: r1(tw.usable_pct()),
@@ -980,7 +1091,7 @@ pub fn build_detailed_forecast(
         }
         let mut segments: Vec<SwimlaneSegment> = Vec::new();
         for (h, hour) in best_trace.iter().enumerate() {
-            let Some((state, usable, week)) = account_read(&hour[ai], group) else {
+            let Some((state, usable, week)) = account_read(&hour[ai], group, None) else {
                 continue;
             };
             let (t, end) = (world.t(h), world.t(h + 1));
@@ -1349,7 +1460,10 @@ pub fn build_detailed_forecast(
         .runway
         .iter()
         .filter(|r| keep(r.provider))
-        .cloned()
+        .map(|r| match scoped.get(&r.provider) {
+            Some((b, w)) => runway_summary(world, r.provider, b, w),
+            None => r.clone(),
+        })
         .collect();
 
     DetailedForecast {

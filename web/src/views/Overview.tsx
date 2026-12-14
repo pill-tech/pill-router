@@ -6,7 +6,7 @@ import { ActivityLog } from "../components/ActivityLog"
 import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
 import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
-import { backAt, isResting, leadSentence, snapshotOf, stripUnlock } from "../lib/capacity"
+import { backAt, isResting, leadSentence, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
 import { accountName, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
 import { focusRecommendation, scheduledAt } from "../lib/resets"
 import { useNow, useResource } from "../lib/resource"
@@ -135,7 +135,7 @@ export function Overview() {
               <p className="also">
                 {lead.others.map((o) => (
                   <span key={o.provider}>
-                    {providerShort[o.provider] ?? o.provider} <b>{o.text}</b>
+                    {o.label} <b>{o.text}</b>
                   </span>
                 ))}
               </p>
@@ -144,16 +144,16 @@ export function Overview() {
 
           <div className="strip">
             <div>
-              <span className="lbl">{leadCap ? `${providerShort[leadCap.provider] ?? leadCap.provider} usable now` : "Usable now"}</span>
+              <span className="lbl">{leadCap ? `${providerLabel(leadCap)} usable now` : "Usable now"}</span>
               <span className="v">{leadCap ? pct(leadCap.usable_now_pct) : "—"}</span>
               {leadCap && leadCap.trapped_week_pct > 0 ? <span className="sub">{pct(leadCap.trapped_week_pct)} trapped this week</span> : null}
             </div>
             <div>
-              <span className="lbl">{unlock && leadCap && !unlock.other ? `${providerShort[leadCap.provider] ?? leadCap.provider} next unlock` : "Next unlock"}</span>
+              <span className="lbl">{unlock && leadCap && !unlock.other ? `${providerLabel(leadCap)} next unlock` : "Next unlock"}</span>
               <span className="v">{unlock ? backAt(unlock.at, now) : "None soon"}</span>
               {unlock ? (
                 <span className="sub">
-                  {unlock.other ? `${providerShort[unlock.provider] ?? unlock.provider} · ` : ""}
+                  {unlock.other ? `${providerLabel(snapshot.providers.find((p) => p.provider === unlock.provider) ?? { provider: unlock.provider })} · ` : ""}
                   {unlock.account_label}
                   {unlock.adds_pool_pct > 0 ? ` · +${pct(unlock.adds_pool_pct)} pool` : ""}
                 </span>

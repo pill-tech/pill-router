@@ -2,7 +2,7 @@ import { act, render, screen, within } from "@testing-library/react"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type { OverviewResponse, Provider, ProviderCapacity, ResetsResponse, Runway } from "../api/types"
-import { leadSentence } from "../lib/capacity"
+import { leadSentence, providerLabel } from "../lib/capacity"
 import { runwayDaysLabel, runwayLabel, runwayState, sortRunway } from "../lib/runway"
 import { Overview } from "../views/Overview"
 import { Resets } from "../views/Resets"
@@ -104,7 +104,33 @@ describe("Overview lead", () => {
     const lead = leadSentence(snap, [covering, depleting], Date.parse("2030-01-01T00:00:00Z"))!
     expect(lead.hit).toBe("40%")
     expect(lead.rest).toBe("of Codex usable now, 3.8 days left")
-    expect(lead.others).toEqual([{ provider: "claude_code", text: "62% · 14+ days" }])
+    expect(lead.others).toEqual([{ provider: "claude_code", label: "Claude", text: "62% · 14+ days" }])
+  })
+
+  test("a provider whose demand sits on one model group is named with it, and a sub-day runway reads in hours", () => {
+    const ag = { ...cap("antigravity", 5), active_group: "gemini" }
+    const snap = { generated_at: "2030-01-01T00:00:00Z", accounts: [], providers: [cap("claude_code", 62), ag] }
+    const dry = rw({ provider: "antigravity", days_runway: 3 / 24, runs_dry_at: DRY, days_runway_with_resets: 3 / 24, runs_dry_at_with_resets: DRY })
+    const lead = leadSentence(snap, [covering, dry], Date.parse("2030-01-01T00:00:00Z"))!
+    expect(lead.hit).toBe("5%")
+    expect(lead.rest).toBe("of Antigravity (Gemini) usable now, 3h left")
+    expect(lead.others).toEqual([{ provider: "claude_code", label: "Claude", text: "62% · 14+ days" }])
+    // Behind another provider's headline, it keeps its group in the secondary list.
+    const behind = leadSentence({ ...snap, providers: [{ ...cap("codex", 40) }, { ...ag, usable_now_pct: 70 }] }, [depleting], 0)!
+    expect(behind.others).toEqual([{ provider: "antigravity", label: "Antigravity (Gemini)", text: "70%" }])
+    expect(providerLabel(cap("antigravity", 5))).toBe("Antigravity")
+    expect(providerLabel({ provider: "antigravity", active_group: "claude_gpt" })).toBe("Antigravity (Claude + GPT)")
+  })
+
+  test("the overview strip names the active group beside usable now", async () => {
+    const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const providers = ov.capacity!.providers.map((p) => (p.provider === "antigravity" ? { ...p, usable_now_pct: 0, total_weight: 1e6, active_group: "gemini" } : p))
+    stubFetchWithDemo({ "GET /api/overview": { ...ov, capacity: { ...ov.capacity!, providers } }, "GET /api/providers": { providers: [] } })
+    render(<Overview />)
+    // The biggest pool with nothing usable leads the headline and the strip.
+    await screen.findByRole("heading", { level: 2, name: /Antigravity \(Gemini\) usable/ })
+    expect(screen.getByText("Antigravity (Gemini) usable now")).toBeInTheDocument()
+    await act(async () => {})
   })
 
   test("no usage anywhere never reads as a 14.0 day countdown", () => {

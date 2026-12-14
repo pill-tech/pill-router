@@ -151,11 +151,15 @@ fn legacy_series_fields_match_the_plain_plan() {
     assert_eq!(legacy.len(), pts.len());
     for (l, n) in legacy.iter().zip(pts) {
         assert_eq!(l.t, n.t);
-        assert_eq!(l.remaining_pct_without, n.without_resets);
-        assert_eq!(l.remaining_pct_with, n.with_resets);
         assert_eq!(l.api_spill_usd_without, n.api_spill_usd_without);
         assert_eq!(l.api_spill_usd_with, n.api_spill_usd_with);
+        // The weekly share left is read like usable (tier-weighted at the
+        // start of the hour), so usable never tops it.
+        assert!(n.usable_pct_without <= n.without_resets, "{n:?}");
+        assert!(n.usable_pct_with <= n.with_resets, "{n:?}");
     }
+    // Hour 0 reads the live week: spent.
+    assert_eq!(pts[0].without_resets, 0.0);
     let v = serde_json::to_value(&pts[0]).unwrap();
     for k in [
         "t",
@@ -1401,4 +1405,136 @@ fn a_what_if_counts_a_dry_hour_once_across_providers() {
     );
     assert_eq!(all.hours_gained, cc.hours_gained.min(cx.hours_gained));
     assert_eq!(all.runway_after_hours, Some(0.0));
+}
+
+const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+
+/// Two Antigravity accounts: idle, full `claude_gpt`; `gemini` carries all
+/// the work with its 5h window full (back in 2h / 3h) and 60% of its week left.
+fn gemini_outage_input() -> PlannerInput {
+    let mut accounts = Vec::new();
+    let mut quotas = Vec::new();
+    for (id, back) in [("g1", 2), ("g2", 3)] {
+        let mut q = AccountQuota::new(id, AG, now());
+        for (fam, five, week) in [("claude_gpt", 0.0, 0.0), ("gemini", 100.0, 40.0)] {
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilyFiveHour, fam),
+                five,
+                Some(now() + Duration::hours(if fam == "gemini" { back } else { 4 })),
+            ));
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilySevenDay, fam),
+                week,
+                Some(now() + Duration::hours(100)),
+            ));
+        }
+        accounts.push(account(id, AG, "g1-ultra-tier"));
+        quotas.push(q);
+    }
+    let mut usage = flat_usage("acct:g1", "gemini-4-neon", 2.0);
+    usage.extend(flat_usage("acct:g2", "gemini-4-neon", 2.0));
+    let mut i = input(accounts, quotas, vec![], usage);
+    i.horizon_hours = Some(48);
+    i
+}
+
+#[test]
+fn a_gemini_outage_reads_as_nothing_usable_on_the_forecast_and_the_overview() {
+    let i = gemini_outage_input();
+    let f = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            provider: Some(AG),
+            ..Default::default()
+        },
+    );
+    let pts = &f.series[&AG];
+    // All demand is on gemini: claude_gpt's idle room is not usable now.
+    assert_eq!(pts[0].usable_pct_without, 0.0, "{:?}", pts[0]);
+    assert_eq!(pts[0].ready_count_without, 0);
+    assert_eq!(pts[0].waiting_5h_count_without, 2);
+    assert_eq!(pts[0].without_resets, 60.0);
+    for p in pts {
+        assert!(p.usable_pct_without <= p.without_resets, "{p:?}");
+        assert!(p.usable_pct_with <= p.with_resets, "{p:?}");
+    }
+
+    // The overview's snapshot, from the same planner run, reads hour 0.
+    let (world, calibration) = build_world(&i);
+    let shares = world.demand.family_shares();
+    assert!((shares[&AG]["gemini"] - 1.0).abs() < 1e-12);
+    let snap = compute_capacity_with_demand(
+        &i,
+        &calibration,
+        &f.runway,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &shares,
+    );
+    let cap = snap.provider(AG).unwrap();
+    assert_eq!(cap.usable_now_pct, pts[0].usable_pct_without);
+    assert_eq!(cap.week_left_pct, pts[0].without_resets);
+    assert_eq!(cap.active_group.as_deref(), Some("gemini"));
+    let unlock = cap.next_unlock.as_ref().unwrap();
+    assert_eq!(unlock.account_id, "g1");
+    assert_eq!(unlock.at, now() + Duration::hours(2));
+}
+
+#[test]
+fn a_group_filter_reads_that_groups_demand_and_runway_alone() {
+    let i = gemini_outage_input();
+    let wide = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            provider: Some(AG),
+            ..Default::default()
+        },
+    );
+    let rw = &wide.runway[0];
+    assert!(rw.has_demand);
+    assert_eq!(rw.runs_dry_at, Some(now()), "{rw:?}");
+
+    let group = |g: &str| {
+        build_detailed_forecast(
+            &i,
+            &[],
+            &ForecastOptions {
+                provider: Some(AG),
+                group: Some(g.into()),
+                ..Default::default()
+            },
+        )
+    };
+    // claude_gpt is full and carries no demand: it never runs dry.
+    let claude = group("claude_gpt");
+    let rw = &claude.runway[0];
+    assert!(!rw.has_demand, "{rw:?}");
+    assert_eq!(rw.runs_dry_at, None);
+    assert_eq!(rw.runway_label(false), None);
+    let pts = &claude.series[&AG];
+    assert!(
+        pts.iter()
+            .all(|p| p.demand_usd == 0.0 && p.unmet_usd_without == 0.0)
+    );
+    assert!(pts.iter().all(|p| p.outcome_without == HourOutcome::Idle));
+    assert_eq!(pts[0].usable_pct_without, 100.0);
+    assert_eq!(pts[0].without_resets, 100.0);
+
+    // gemini carries it all: its runway is the provider's.
+    let gemini = group("gemini");
+    assert_eq!(gemini.runway[0].runs_dry_at, Some(now()));
+    assert_eq!(gemini.runway[0].days_runway, wide.runway[0].days_runway);
+    let (g, w) = (&gemini.series[&AG], &wide.series[&AG]);
+    for (a, b) in g.iter().zip(w) {
+        assert!((a.demand_usd - b.demand_usd).abs() < 0.02, "{a:?} vs {b:?}");
+    }
+    assert!(g[0].demand_usd > 0.0);
+    // Paid-API spill stays provider-wide.
+    assert_eq!(
+        claude.paid_api.total_spill_usd_without,
+        wide.paid_api.total_spill_usd_without
+    );
 }
