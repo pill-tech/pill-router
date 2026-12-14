@@ -547,7 +547,7 @@ describe("forecast what-if", () => {
     expect(sum).toMatch(/covered/)
     expect(sum).not.toMatch(/runway/i)
     expect(within(panel).getByText("Compared with the live forecast")).toBeInTheDocument()
-    // n4: no separate "with resets" line while no reset is previewed.
+    // No separate "with resets" line while no reset is previewed.
     await waitFor(() => expect(document.querySelector(".legend")).not.toHaveTextContent(/resets/))
     expect(document.querySelector("path.ghost")).toBeNull()
     expect(document.querySelectorAll(".fchart line.mark")).toHaveLength(0)
@@ -625,7 +625,8 @@ describe("preview reset", () => {
     startPolicy = await readPolicy()
   })
   afterEach(async () => {
-    // Unmount first so nothing on screen posts again. The read below lands after any policy post already sent.
+    // Unmount first so nothing on screen posts again. The read below lands after any policy post already sent,
+    // because demoFetch answers every request after the same fixed 140 ms delay, in the order they were sent.
     cleanup()
     const now = await readPolicy()
     const set = (body: Record<string, unknown>) => demoFetch("POST", "/api/resets/policy", body)
@@ -934,32 +935,50 @@ describe("preview reset", () => {
     await waitFor(() => expect(within(providerPolicy()).getByRole("radio", { name: "Hold" })).toBeChecked())
   })
 
-  test("confirming Use reset closes an open preview and takes it off the chart, keeping the what-if", async () => {
-    // Answer the real spend here so the shared demo keeps its grant for later tests. Previews still reach the demo.
+  // Using any reset changes the banked resets every preview was read under, so it closes the open preview even when
+  // the reset used is on another row.
+  test.each([
+    { which: "the previewed reset", label: NAME, grantId: "g-cc1-weekly" },
+    { which: "another reset", label: "Week restart on OpenAI Pro #1", grantId: "g-codex1-restart" },
+  ])("confirming Use reset on $which closes an open preview and takes it off the chart, keeping the what-if", async ({ label, grantId }) => {
+    // Answer every real spend here, whatever its grant, query or encoding, so the shared demo keeps its resets for
+    // later tests. Only read-only previews (dry_run=1) reach the demo.
+    const ACCOUNT: Record<string, string> = { "g-cc1-weekly": "cc-max-1", "g-codex1-restart": "codex-pro-1" }
     const inner = globalThis.fetch
     const spends: string[] = []
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      if ((init?.method ?? "GET").toUpperCase() === "POST" && url === "/api/resets/g-cc1-weekly/spend") {
-        spends.push(url)
-        const redemption = { request_id: "r-use", grant_id: "g-cc1-weekly", account_id: "cc-max-1", status: "redeemed", detail: "Weekly limit cleared", attempts: 1, trigger: "manual", created_at: inH(0), updated_at: inH(0) }
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase()
+      const url = new URL(input instanceof Request ? input.url : String(input), "http://router.test")
+      const spend = /^\/api\/resets\/([^/]+)\/spend\/?$/.exec(url.pathname)
+      const dryRun = ["1", "true"].includes(url.searchParams.get("dry_run") ?? "")
+      if (method === "POST" && spend && !dryRun) {
+        const grant_id = decodeURIComponent(spend[1]!)
+        spends.push(grant_id)
+        const redemption = { request_id: `r-use-${grant_id}`, grant_id, account_id: ACCOUNT[grant_id] ?? "unknown", status: "redeemed", detail: "Limits cleared", attempts: 1, trigger: "manual", created_at: inH(0), updated_at: inH(0) }
         return new Response(JSON.stringify({ redemption }), { status: 200, headers: { "Content-Type": "application/json" } })
       }
       return inner(input, init)
     })
     const user = userEvent.setup()
     const row = await previewOnChart(user)
-    await user.click(within(row).getByRole("button", { name: `Use reset: ${NAME}` }))
+    await waitFor(() => expect(document.querySelector(".legend")).toHaveTextContent("Usable, with this reset"))
+    await user.click(screen.getByRole("button", { name: `Use reset: ${label}` }))
     const dlg = await screen.findByRole("alertdialog")
-    // Opening the confirmation alone changes nothing.
+    // Opening the confirmation alone changes nothing: the preview stays open and on the chart.
     expect(within(row).getByRole("region", { name: `Preview: ${NAME}`, hidden: true })).toBeInTheDocument()
+    expect(within(row).getByRole("button", { name: `Show on chart: ${NAME}`, hidden: true })).toHaveAttribute("aria-pressed", "true")
+    expect(document.querySelector(".legend")).toHaveTextContent("Usable, with this reset")
+    expect(spends).toHaveLength(0)
     const from = calls.length
     await user.click(within(dlg).getByRole("button", { name: "Use reset" }))
-    await waitFor(() => expect(spends).toHaveLength(1))
+    await waitFor(() => expect(spends).toEqual([grantId]))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
     await expectClosedKeepingWhatIf(row, from)
-    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Reset spent", { description: "Weekly limit cleared" }))
+    // Show on chart goes with the preview.
+    expect(within(row).queryByRole("button", { name: `Show on chart: ${NAME}`, hidden: true })).toBeNull()
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Reset spent", { description: "Limits cleared" }))
     expect(calls.some((c) => c.url === "/api/resets/policy")).toBe(false)
+    expect(spends).toEqual([grantId])
   })
 
   test.each([
