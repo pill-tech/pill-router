@@ -3754,7 +3754,7 @@ pre.snippet {
   list-style: none;
   overflow-y: auto;
   overscroll-behavior: contain;
-  border: 1px solid var(--edge);
+  border: 1px solid var(--edge); /* taste-skill-ignore: a scrolling list needs its edge, like the ledger rows */
   border-radius: var(--r-md);
 }
 .mp-item {
@@ -3766,7 +3766,7 @@ pre.snippet {
   min-height: 40px;
   padding: 10px 14px;
   border: 0;
-  border-top: 1px solid var(--edge);
+  border-top: 1px solid var(--edge); /* taste-skill-ignore: ledger row rule, as .m and .row */
   background: transparent;
   color: var(--tx);
   font: 400 13px/18px var(--sans);
