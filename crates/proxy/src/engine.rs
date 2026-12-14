@@ -1688,10 +1688,33 @@ fn credit_retry_body(body: &Value, error_text: &str) -> Option<Value> {
     Some(retry)
 }
 
+/// A one-shot retry at a supported reasoning effort (see [`effort_retry_body`]).
+#[derive(Debug)]
+struct EffortRetry {
+    /// The request body with the effort rewritten.
+    body: Value,
+    /// The requested effort, lower-cased.
+    from: String,
+    /// The supported effort it is retried at.
+    to: &'static str,
+    /// Every effort the upstream named as supported, in canonical order
+    /// (`none` included when listed).
+    supported: Vec<&'static str>,
+}
+
+/// A reactive clamp retry in flight, settled once the retry answers.
+struct PendingEffortClamp {
+    from: String,
+    to: &'static str,
+    supported: Vec<&'static str>,
+    /// The upstream error that named the supported efforts.
+    error_text: String,
+}
+
 /// The body to resend once after an upstream `400` that rejects the
-/// request's reasoning effort and names the efforts it supports, as
-/// `(body, from, to)`; `None` when the error is about anything else, names
-/// no usable list, or no safe nearer effort exists.
+/// request's reasoning effort and names the efforts it supports; `None`
+/// when the error is about anything else, names no usable list, or no safe
+/// nearer effort exists.
 ///
 /// Only the OpenAI chat `reasoning_effort` and responses `reasoning.effort`
 /// fields are rewritten. The nearest supported effort in
@@ -1699,11 +1722,7 @@ fn credit_retry_body(body: &Value, error_text: &str) -> Option<Value> {
 /// wins, ties going up; thinking is never turned on (`none` is kept) nor off
 /// (`none` is never picked), and an effort the list already holds is not
 /// retried. `body` is left as is, so the next key starts from the request.
-fn effort_retry_body(
-    body: &Value,
-    dialect: ApiDialect,
-    error_text: &str,
-) -> Option<(Value, String, &'static str)> {
+fn effort_retry_body(body: &Value, dialect: ApiDialect, error_text: &str) -> Option<EffortRetry> {
     let pointer = effort_pointer(dialect)?;
     let requested = body.pointer(pointer)?.as_str()?.to_ascii_lowercase();
     let message = extract_error_message(error_text);
@@ -1717,7 +1736,17 @@ fn effort_retry_body(
     let to = pick_clamped_effort(&requested, &supported)?;
     let mut retry = body.clone();
     *retry.pointer_mut(pointer)? = json!(to);
-    Some((retry, requested, to))
+    supported.sort_unstable();
+    supported.dedup();
+    Some(EffortRetry {
+        body: retry,
+        from: requested,
+        to,
+        supported: supported
+            .into_iter()
+            .map(|r| pill_router_core::catalog::CANONICAL_EFFORTS[r])
+            .collect(),
+    })
 }
 
 /// The JSON pointer of the reasoning effort the clamp may rewrite in a
@@ -3566,8 +3595,8 @@ impl<'a> Engine<'a> {
             let mut may_clamp_effort = true;
             // Whether `attempt_body` still carries the proactive clamp.
             let mut proactive_live = proactive_clamp.is_some();
-            // `(from, to, upstream error)` of a reactive clamp being retried.
-            let mut pending_clamp: Option<(String, &'static str, String)> = None;
+            // A reactive clamp being retried.
+            let mut pending_clamp: Option<PendingEffortClamp> = None;
             let (result, sent_at) = loop {
                 let guard = self.state.pool.start(&p.id);
                 let sent_at = self.state.router.now();
@@ -3646,6 +3675,11 @@ impl<'a> Engine<'a> {
                             &target.upstream_model,
                             orig_lower,
                         );
+                        // The ladder that clamp came from is stale too; a
+                        // fresh clamp below learns the newly named one.
+                        self.state
+                            .effort_clamp_memo
+                            .evict_ladder(&p.id, &target.upstream_model);
                         if *status == Some(StatusCode::BAD_REQUEST)
                             && std::mem::take(&mut may_clamp_effort)
                         {
@@ -3657,17 +3691,22 @@ impl<'a> Engine<'a> {
                             // just refused; `None` when the requested effort
                             // is listed again.
                             let fresh = effort_retry_body(&restored, p.dialect, text)
-                                .filter(|(_, _, to)| *to != *clamped);
-                            if let Some((retry, from, to)) = fresh {
+                                .filter(|r| r.to != *clamped);
+                            if let Some(retry) = fresh {
                                 tracing::info!(
                                     provider = %p.id,
                                     model = %target.upstream_model,
-                                    from = %from,
-                                    to = %to,
+                                    from = %retry.from,
+                                    to = %retry.to,
                                     "upstream rejected a recently clamped reasoning_effort; retrying this key once with nearest supported effort"
                                 );
-                                pending_clamp = Some((orig_lower.clone(), to, text.clone()));
-                                attempt_body = Cow::Owned(retry);
+                                pending_clamp = Some(PendingEffortClamp {
+                                    from: orig_lower.clone(),
+                                    to: retry.to,
+                                    supported: retry.supported,
+                                    error_text: text.clone(),
+                                });
+                                attempt_body = Cow::Owned(retry.body);
                                 payload = attempt_body.to_string().into_bytes();
                                 self.note_outbound_json(
                                     TransportKind::Api,
@@ -3701,18 +3740,21 @@ impl<'a> Engine<'a> {
                 }
                 if let Err((ErrorKind::Invalid, Some(StatusCode::BAD_REQUEST), _, text)) = &result {
                     if std::mem::take(&mut may_clamp_effort) {
-                        if let Some((retry, from, to)) =
-                            effort_retry_body(&attempt_body, p.dialect, text)
-                        {
+                        if let Some(retry) = effort_retry_body(&attempt_body, p.dialect, text) {
                             tracing::info!(
                                 provider = %p.id,
                                 model = %target.upstream_model,
-                                from = %from,
-                                to = %to,
+                                from = %retry.from,
+                                to = %retry.to,
                                 "upstream rejected reasoning_effort; retrying this key once with nearest supported effort"
                             );
-                            pending_clamp = Some((from, to, text.clone()));
-                            attempt_body = Cow::Owned(retry);
+                            pending_clamp = Some(PendingEffortClamp {
+                                from: retry.from,
+                                to: retry.to,
+                                supported: retry.supported,
+                                error_text: text.clone(),
+                            });
+                            attempt_body = Cow::Owned(retry.body);
                             payload = attempt_body.to_string().into_bytes();
                             self.note_outbound_json(
                                 TransportKind::Api,
@@ -3727,7 +3769,7 @@ impl<'a> Engine<'a> {
                 }
                 break (result, sent_at);
             };
-            if let Some((from, to, err_text)) = pending_clamp {
+            if let Some(pending) = pending_clamp {
                 // Learned once per spell: concurrent first requests and
                 // proactive hits add no row. A failed clamp is never kept,
                 // and always shows. Telemetry only: no lock, no breaker.
@@ -3735,13 +3777,20 @@ impl<'a> Engine<'a> {
                     Ok(Outcome::Done(_)) => self.state.effort_clamp_memo.record(
                         &p.id,
                         &target.upstream_model,
-                        &from,
-                        to,
+                        &pending.from,
+                        pending.to,
+                        &pending.supported,
                         sent_at,
                         config_rev,
                     ),
                     Ok(_) => false,
-                    Err(_) => true,
+                    Err(_) => {
+                        // The named ladder did not hold up: report none.
+                        self.state
+                            .effort_clamp_memo
+                            .evict_ladder(&p.id, &target.upstream_model);
+                        true
+                    }
                 };
                 if report {
                     record_error(
@@ -3751,19 +3800,20 @@ impl<'a> Engine<'a> {
                         Some(&target.key),
                         Some(400),
                         "effort_clamped_retry",
-                        &err_text,
+                        &pending.error_text,
                     );
                 }
             } else if proactive_clamp.is_none() && matches!(result, Ok(Outcome::Done(_))) {
                 // The requested effort was served as is: any clamp another
-                // request just learned for it is stale.
+                // request just learned for it is stale, and so is a learned
+                // ladder that does not list it.
                 if let Some(req) = pointer
                     .and_then(|ptr| body.pointer(ptr))
                     .and_then(Value::as_str)
                 {
                     self.state
                         .effort_clamp_memo
-                        .evict(&p.id, &target.upstream_model, req);
+                        .note_accepted(&p.id, &target.upstream_model, req);
                 }
             }
             match result {
@@ -6593,6 +6643,15 @@ mod tests {
 
     const EFFORT_400: &str = r#"{"error":{"message":"Unsupported reasoning_effort for this model. Supported values: none, low, high, xhigh, max.","type":"unsupported_parameter","code":"unsupported_parameter"}}"#;
 
+    /// `(body, from, to)` of [`effort_retry_body`].
+    fn clamp_parts(
+        body: &Value,
+        dialect: ApiDialect,
+        error_text: &str,
+    ) -> Option<(Value, String, &'static str)> {
+        effort_retry_body(body, dialect, error_text).map(|r| (r.body, r.from, r.to))
+    }
+
     fn chat_effort(e: &str) -> Value {
         json!({"model": "m", "messages": [], "reasoning_effort": e})
     }
@@ -6613,8 +6672,7 @@ mod tests {
     #[test]
     fn effort_retry_picks_the_nearest_supported_effort_ties_up() {
         let body = chat_effort("medium");
-        let (retry, from, to) =
-            effort_retry_body(&body, ApiDialect::OpenaiChat, EFFORT_400).unwrap();
+        let (retry, from, to) = clamp_parts(&body, ApiDialect::OpenaiChat, EFFORT_400).unwrap();
         assert_eq!((from.as_str(), to), ("medium", "high"));
         assert_eq!(retry["reasoning_effort"], "high");
         assert_eq!(retry["messages"], body["messages"]);
@@ -6623,10 +6681,10 @@ mod tests {
 
         // An upper-case request is matched and named lower-case.
         let (_, from, to) =
-            effort_retry_body(&chat_effort("MEDIUM"), ApiDialect::OpenaiChat, EFFORT_400).unwrap();
+            clamp_parts(&chat_effort("MEDIUM"), ApiDialect::OpenaiChat, EFFORT_400).unwrap();
         assert_eq!((from.as_str(), to), ("medium", "high"));
         // Above the list, the top non-`none` effort.
-        let (_, _, to) = effort_retry_body(
+        let (_, _, to) = clamp_parts(
             &chat_effort("ultra"),
             ApiDialect::OpenaiChat,
             &unsupported("low, medium, high"),
@@ -6636,8 +6694,24 @@ mod tests {
     }
 
     #[test]
+    fn effort_retry_names_the_supported_ladder_in_canonical_order() {
+        let r =
+            effort_retry_body(&chat_effort("medium"), ApiDialect::OpenaiChat, EFFORT_400).unwrap();
+        assert_eq!(r.supported, vec!["none", "low", "high", "xhigh", "max"]);
+        // Listed out of order, with repeats and unknown names.
+        let r = effort_retry_body(
+            &chat_effort("medium"),
+            ApiDialect::OpenaiChat,
+            &unsupported("max, high, turbo, LOW, high, none"),
+        )
+        .unwrap();
+        assert_eq!((r.from.as_str(), r.to), ("medium", "high"));
+        assert_eq!(r.supported, vec!["none", "low", "high", "max"]);
+    }
+
+    #[test]
     fn effort_retry_never_drops_thinking_to_none() {
-        let (_, from, to) = effort_retry_body(
+        let (_, from, to) = clamp_parts(
             &chat_effort("minimal"),
             ApiDialect::OpenaiChat,
             &unsupported("none, low, high"),
@@ -6676,8 +6750,7 @@ mod tests {
         }})
         .to_string();
         let body = responses_effort("xhigh");
-        let (retry, from, to) =
-            effort_retry_body(&body, ApiDialect::OpenaiResponses, &err).unwrap();
+        let (retry, from, to) = clamp_parts(&body, ApiDialect::OpenaiResponses, &err).unwrap();
         assert_eq!((from.as_str(), to), ("xhigh", "high"));
         assert_eq!(
             retry["reasoning"],
@@ -6690,7 +6763,7 @@ mod tests {
             "reasoning.effort xhigh is not allowed (supported values: [low, medium, high])",
             "reasoning_effort: supported values: `low` | `high`\nsee docs",
         ] {
-            let (_, _, to) = effort_retry_body(&body, ApiDialect::OpenaiResponses, msg).unwrap();
+            let (_, _, to) = clamp_parts(&body, ApiDialect::OpenaiResponses, msg).unwrap();
             assert_eq!(to, "high", "{msg}");
         }
         // A body without the dialect's field is not retried.
@@ -6746,7 +6819,7 @@ mod tests {
         .to_string();
         let xhigh = chat_effort("xhigh");
         assert!(effort_retry_body(&xhigh, ApiDialect::OpenaiChat, &err).is_none());
-        let (_, _, to) = effort_retry_body(&xhigh, ApiDialect::OpenaiChat, msg).unwrap();
+        let (_, _, to) = clamp_parts(&xhigh, ApiDialect::OpenaiChat, msg).unwrap();
         assert_eq!(to, "high");
         // A null, empty or blank `param` falls back to the text.
         for param in [Value::Null, json!(""), json!("  ")] {
@@ -6756,8 +6829,8 @@ mod tests {
                 "param": param
             }})
             .to_string();
-            let (_, from, to) = effort_retry_body(&body, ApiDialect::OpenaiChat, &err)
-                .unwrap_or_else(|| panic!("{err}"));
+            let (_, from, to) =
+                clamp_parts(&body, ApiDialect::OpenaiChat, &err).unwrap_or_else(|| panic!("{err}"));
             assert_eq!((from.as_str(), to), ("medium", "high"), "{err}");
         }
         // A padded or upper-case `param` still names the effort.
@@ -6766,7 +6839,7 @@ mod tests {
             "param": " Reasoning_Effort "
         }})
         .to_string();
-        let (_, _, to) = effort_retry_body(&body, ApiDialect::OpenaiChat, &err).unwrap();
+        let (_, _, to) = clamp_parts(&body, ApiDialect::OpenaiChat, &err).unwrap();
         assert_eq!(to, "high");
     }
 
@@ -6777,7 +6850,7 @@ mod tests {
             |msg: &str| json!({"error": {"message": msg, "param": "reasoning_effort"}}).to_string();
         let both =
             err("Unsupported values: 'xhigh'. Supported values are: 'low', 'medium', 'high'.");
-        let (_, from, to) = effort_retry_body(&body, ApiDialect::OpenaiChat, &both).unwrap();
+        let (_, from, to) = clamp_parts(&body, ApiDialect::OpenaiChat, &both).unwrap();
         assert_eq!((from.as_str(), to), ("xhigh", "high"));
         assert!(
             effort_retry_body(

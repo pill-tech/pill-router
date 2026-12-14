@@ -70,16 +70,33 @@ pub struct ModelCapabilities {
     pub default_effort: Option<String>,
 }
 
-/// Effort metadata for a listed route: explicit `[[models]]` `efforts` /
-/// `default_effort` when configured, else synthesized from fresh discovered
-/// rows for the model id or the harness / upstream ids its tiers select
-/// (subscription rows win over API provider rows).
+/// [`route_efforts_at`] under the configuration revision current now.
 pub fn route_efforts(
     state: &ProxyState,
     cfg: &RouterConfig,
     m: &ModelRoute,
 ) -> (Vec<String>, Option<String>) {
-    let (efforts, mut default_effort) = if !m.efforts.is_empty() {
+    route_efforts_at(state, cfg, m, state.config.revision())
+}
+
+/// Effort metadata for a listed route, first found of:
+/// 1. explicit `[[models]]` `efforts` / `default_effort`;
+/// 2. fresh discovered rows for the model id or the harness / upstream ids
+///    its tiers select (subscription rows win over API provider rows);
+/// 3. the effort ladders the route's enabled API providers named in a
+///    recently verified clamp retry (see
+///    [`EffortClampMemo`](crate::state::EffortClampMemo)), learned under
+///    `config_rev`, with no default.
+///
+/// An explicit `default_effort` applies to any of them when listed.
+pub fn route_efforts_at(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+    config_rev: u64,
+) -> (Vec<String>, Option<String>) {
+    let now = state.router.now();
+    let (mut efforts, mut default_effort) = if !m.efforts.is_empty() {
         (
             pill_router_core::catalog::normalize_efforts(m.efforts.iter().cloned()),
             None,
@@ -103,11 +120,12 @@ pub fn route_efforts(
                 }
             }
         }
-        state
-            .router
-            .catalog()
-            .discovered_efforts(cfg, &ids, state.router.now())
+        state.router.catalog().discovered_efforts(cfg, &ids, now)
     };
+    if efforts.is_empty() {
+        efforts = learned_efforts(state, cfg, m, now, config_rev);
+        default_effort = None;
+    }
     if let Some(d) = &m.default_effort {
         default_effort = Some(d.clone());
     }
@@ -118,6 +136,37 @@ pub fn route_efforts(
         }
     }
     (efforts, default_effort)
+}
+
+/// The union of the learned effort ladders of the route's enabled API
+/// providers, normalized.
+fn learned_efforts(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+    now: chrono::DateTime<chrono::Utc>,
+    config_rev: u64,
+) -> Vec<String> {
+    let mut learned: Vec<String> = Vec::new();
+    for t in &m.tiers {
+        let TierTarget::ApiProviderPool { providers } = &t.target else {
+            continue;
+        };
+        for p in providers.iter().filter_map(|id| cfg.api_provider(id)) {
+            if !p.enabled {
+                continue;
+            }
+            if let Some(ladder) = state.effort_clamp_memo.supported_efforts(
+                &p.id,
+                p.upstream_model(&m.model),
+                now,
+                config_rev,
+            ) {
+                learned.extend(ladder.into_iter().map(str::to_string));
+            }
+        }
+    }
+    pill_router_core::catalog::normalize_efforts(learned)
 }
 
 /// Whether `caller` is limited to specific models.
@@ -332,6 +381,10 @@ fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'s
 /// `GET /v1/capabilities` for `caller` (`None`: the data plane is open and no
 /// identity was attached).
 pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capabilities {
+    // Read before the snapshot, as `engine::handle` does: a publish swaps
+    // the config before bumping the revision, so this read can never pair
+    // an older config with a newer revision.
+    let config_rev = state.config.revision();
     let cfg = state.config.current();
     let sub_refused = state.subscription_refusal().is_some();
     let usable = UsableAccounts::new(state);
@@ -351,7 +404,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
         }
         let report = route_test_summary(state, &cfg, &m.model);
         let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts);
-        let (efforts, default_effort) = route_efforts(state, &cfg, m);
+        let (efforts, default_effort) = route_efforts_at(state, &cfg, m, config_rev);
         models.push(ModelCapabilities {
             id,
             aliases,
@@ -988,5 +1041,186 @@ target = { kind = "api_provider_pool", providers = ["resp"] }
         assert_eq!(usable.seen.borrow().len(), 1);
         // ...but the next request reads it.
         assert!(!UsableAccounts::new(&s).check(ag1));
+    }
+    fn state_at(toml: &str, clock: pill_router_core::SharedClock) -> ProxyState {
+        let cfg = RouterConfig::parse(toml).expect("config");
+        let config = ConfigStore::new(cfg, None).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = Arc::new(Vault::new(MasterKey::generate()));
+        let router = Arc::new(ModelPoolRouter::new(clock.clone()));
+        ProxyState::new(ProxyDeps::new(config, router, db, vault, clock))
+    }
+
+    const LEARNED: &str = r#"
+[[api_providers]]
+id = "ladder-prov-a"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/ladder-a/v1"
+model_aliases = { "learned" = "upstream-learned-a" }
+
+[[api_providers]]
+id = "ladder-prov-b"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/ladder-b/v1"
+
+[[api_providers]]
+id = "ladder-prov-off"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/ladder-off/v1"
+enabled = false
+
+[[api_providers]]
+id = "ladder-prov-disc"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/ladder-disc/v1"
+[api_providers.discovery]
+enabled = true
+
+[[models]]
+model = "learned"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["ladder-prov-a", "ladder-prov-off"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["ladder-prov-b"] }
+
+[[models]]
+model = "pinned"
+efforts = ["high", "low"]
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["ladder-prov-b"] }
+
+[[models]]
+model = "discovered"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["ladder-prov-disc"] }
+
+[[models]]
+model = "default-listed"
+default_effort = "high"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["ladder-prov-b"] }
+
+[[models]]
+model = "default-unlisted"
+default_effort = "medium"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["ladder-prov-b"] }
+
+[[models]]
+model = "off-only"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["ladder-prov-off"] }
+"#;
+
+    #[test]
+    fn learned_efforts_fill_in_only_after_explicit_and_discovered() {
+        use pill_router_core::catalog::{DiscoveredModel, DiscoveredSourceKind};
+        let t0 = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(pill_router_core::ManualClock::new(t0));
+        let s = state_at(LEARNED, clock.clone());
+        let rev = s.config.revision();
+        let memo = &s.effort_clamp_memo;
+        let learn = |prov: &str, model: &str, ladder: &[&str]| {
+            assert!(memo.record(prov, model, "medium", "high", ladder, t0, rev));
+        };
+        // Keyed by the provider's upstream model id.
+        learn("ladder-prov-a", "upstream-learned-a", &["high", "low"]);
+        learn("ladder-prov-a", "learned", &["ultra"]);
+        learn("ladder-prov-b", "learned", &["max", "none", "high"]);
+        // A disabled provider's ladder never shows.
+        learn("ladder-prov-off", "learned", &["xhigh"]);
+        learn("ladder-prov-off", "off-only", &["xhigh"]);
+        // Explicit and discovered efforts win.
+        learn("ladder-prov-b", "pinned", &["max"]);
+        learn("ladder-prov-disc", "discovered", &["max"]);
+        for m in ["default-listed", "default-unlisted"] {
+            learn("ladder-prov-b", m, &["none", "low", "high", "xhigh", "max"]);
+        }
+        s.router.catalog().upsert_models([DiscoveredModel {
+            source_kind: DiscoveredSourceKind::ApiProvider,
+            source_id: "ladder-prov-disc".into(),
+            origin: Default::default(),
+            model_id: "discovered".into(),
+            display_name: None,
+            image_generation: false,
+            efforts: vec!["low".into(), "medium".into()],
+            default_effort: Some("medium".into()),
+            first_seen_at: t0,
+            last_seen_at: t0,
+        }]);
+
+        let c = capabilities(&s, None);
+        let m = |id: &str| model(&c, id).clone();
+        // Union across enabled providers, canonical order, no default.
+        assert_eq!(m("learned").efforts, vec!["none", "low", "high", "max"]);
+        assert_eq!(m("learned").default_effort, None);
+        assert!(m("off-only").efforts.is_empty());
+        assert_eq!(m("pinned").efforts, vec!["low", "high"]);
+        assert_eq!(m("discovered").efforts, vec!["low", "medium"]);
+        assert_eq!(m("discovered").default_effort.as_deref(), Some("medium"));
+        // An explicit default applies when the learned ladder lists it.
+        assert_eq!(
+            m("default-listed").efforts,
+            vec!["none", "low", "high", "xhigh", "max"]
+        );
+        assert_eq!(m("default-listed").default_effort.as_deref(), Some("high"));
+        assert_eq!(m("default-unlisted").default_effort, None);
+        // The compatibility entry point reads the same.
+        let cfg = s.config.current();
+        let route = cfg.models.iter().find(|r| r.model == "learned").unwrap();
+        assert_eq!(
+            route_efforts(&s, &cfg, route).0,
+            vec!["none", "low", "high", "max"]
+        );
+
+        // Nothing about providers, their URLs or upstream ids leaks.
+        let text = serde_json::to_string(&c).unwrap();
+        for leak in ["ladder-prov", "127.0.0.1", "upstream-learned"] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        // Reading changed nothing.
+        assert_eq!(memo.ladders_len(), 9);
+    }
+
+    #[test]
+    fn learned_efforts_expire_and_a_reload_hides_them() {
+        use crate::state::EFFORT_CLAMP_MEMO_TTL_SECS;
+        let t0 = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(pill_router_core::ManualClock::new(t0));
+        let s = state_at(LEARNED, clock.clone());
+        let ladder = ["none", "low", "high", "xhigh", "max"];
+        s.effort_clamp_memo.record(
+            "ladder-prov-b",
+            "learned",
+            "medium",
+            "high",
+            &ladder,
+            t0,
+            s.config.revision(),
+        );
+        let efforts = |s: &ProxyState| model(&capabilities(s, None), "learned").efforts.clone();
+        assert_eq!(efforts(&s), ladder);
+        clock.advance(chrono::Duration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS - 1));
+        assert_eq!(efforts(&s), ladder);
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(efforts(&s).is_empty());
+
+        // Learned again, then the configuration is reloaded: hidden at once,
+        // before any request catches the memo up.
+        s.effort_clamp_memo.record(
+            "ladder-prov-b",
+            "learned",
+            "medium",
+            "high",
+            &ladder,
+            s.router.now(),
+            s.config.revision(),
+        );
+        assert_eq!(efforts(&s), ladder);
+        s.config
+            .replace(RouterConfig::parse(LEARNED).unwrap())
+            .unwrap();
+        assert!(efforts(&s).is_empty());
+        assert_eq!(s.effort_clamp_memo.ladders_len(), 1);
     }
 }

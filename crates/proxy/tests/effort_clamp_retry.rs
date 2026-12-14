@@ -3,7 +3,8 @@
 //! supported effort. The retry is bounded, installs no lock and no breaker,
 //! and is recorded as `effort_clamped_retry` once per learned clamp. A
 //! successful clamp is remembered for a while, so later requests for that
-//! effort are sent at the clamped one straight away.
+//! effort are sent at the clamped one straight away, and the efforts the
+//! upstream named are listed in `GET /v1/capabilities` meanwhile.
 
 mod common;
 
@@ -180,6 +181,38 @@ fn assert_unpoisoned(h: &Harness) {
     assert_eq!(up.breaker, BreakerState::Closed);
 }
 
+/// The efforts `GET /v1/capabilities` lists for [`MODEL`] (`None`: omitted).
+/// A learned ladder never carries a default.
+async fn listed_efforts(h: &Harness) -> Option<Vec<String>> {
+    let (st, _, body) = h.get("/v1/capabilities").await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        !text.contains("127.0.0.1") && !text.contains("sk-test"),
+        "{text}"
+    );
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let m = v["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == MODEL)
+        .unwrap()
+        .clone();
+    assert!(m.get("default_effort").is_none(), "{m}");
+    m.get("efforts").map(|e| {
+        e.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect()
+    })
+}
+
+fn ladder(efforts: &[&str]) -> Option<Vec<String>> {
+    Some(efforts.iter().map(|e| e.to_string()).collect())
+}
+
 fn clamp_events(h: &Harness) -> usize {
     h.db.recent_errors(50)
         .unwrap()
@@ -271,6 +304,7 @@ async fn a_stale_clamp_is_forgotten_and_the_request_recovers() {
     assert_eq!(chat(&h, "medium").await, StatusCode::OK);
     assert_eq!(efforts(&rec), vec!["medium", "high", "high", "medium"]);
     assert!(h.state.effort_clamp_memo.is_empty());
+    assert_eq!(listed_efforts(&h).await, None);
     // Nothing new was learned.
     assert_eq!(clamp_events(&h), 1);
     assert_unpoisoned(&h);
@@ -331,10 +365,13 @@ async fn a_422_on_a_clamped_send_evicts_without_a_retry() {
     let h = harness(&base);
 
     assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
     up.fail_with(422, effort_400(&["low", "medium", "xhigh"]));
     assert_eq!(chat(&h, "medium").await, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(efforts(&rec), vec!["medium", "high", "high"]);
     assert!(h.state.effort_clamp_memo.is_empty());
+    // The refused clamp's ladder is stale too.
+    assert_eq!(listed_efforts(&h).await, None);
     assert_eq!(clamp_events(&h), 1);
     assert_unpoisoned(&h);
 }
@@ -381,6 +418,8 @@ async fn a_stale_clamp_is_relearned_when_the_supported_list_moved() {
     assert_eq!(chat(&h, "medium").await, StatusCode::OK);
     assert_eq!(efforts(&rec), vec!["medium", "high", "high", "low"]);
     assert_eq!(clamp_events(&h), 2);
+    // The newly named ladder replaces the stale one.
+    assert_eq!(listed_efforts(&h).await, ladder(&["low"]));
     assert_eq!(chat(&h, "medium").await, StatusCode::OK);
     assert_eq!(efforts(&rec), vec!["medium", "high", "high", "low", "low"]);
     assert_eq!(clamp_events(&h), 2);
@@ -452,4 +491,123 @@ async fn no_retry_when_no_safe_effort_exists() {
     assert_eq!(clamp_events(&h), 0);
     assert!(h.state.effort_clamp_memo.is_empty());
     assert_unpoisoned(&h);
+}
+
+#[tokio::test]
+async fn capabilities_list_a_verified_ladder_and_keep_it_for_listed_efforts() {
+    let rec = Recorder::default();
+    let base = upstream(&rec, &Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM)).await;
+    let h = harness(&base);
+
+    // Nothing is known before a clamp.
+    assert_eq!(listed_efforts(&h).await, None);
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high"]);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    // An effort the ladder lists, served as is, keeps it.
+    assert_eq!(chat(&h, "high").await, StatusCode::OK);
+    assert_eq!(chat(&h, "none").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high", "none"]);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    // So does a proactive clamp, without refreshing it.
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    assert_eq!(clamp_events(&h), 1);
+    assert_unpoisoned(&h);
+}
+
+#[tokio::test]
+async fn capabilities_drop_a_ladder_once_an_unlisted_effort_is_served() {
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+
+    // `minimal` is clamped to `low`, learning the ladder.
+    assert_eq!(chat(&h, "minimal").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["minimal", "low"]);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    // The model now takes `medium`, which the ladder lacks: it is stale.
+    up.set(
+        &["none", "low", "medium", "high", "xhigh", "max"],
+        ALL_BUT_MEDIUM,
+    );
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["minimal", "low", "medium"]);
+    assert_eq!(listed_efforts(&h).await, None);
+    // The clamp for `minimal` itself is still held.
+    assert_eq!(h.state.effort_clamp_memo.len(), 1);
+    assert_eq!(chat(&h, "minimal").await, StatusCode::OK);
+    assert_eq!(rec.last_body()["reasoning_effort"], "low");
+    assert_unpoisoned(&h);
+}
+
+#[tokio::test]
+async fn capabilities_list_no_ladder_from_a_failed_clamp() {
+    let rec = Recorder::default();
+    let up = Efforts::new(&[], ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+
+    // Rejected, clamped, rejected again: nothing learned.
+    assert_eq!(chat(&h, "medium").await, StatusCode::BAD_REQUEST);
+    assert_eq!(efforts(&rec), vec!["medium", "high"]);
+    assert_eq!(listed_efforts(&h).await, None);
+
+    // A ladder learned earlier is cleared by a later failed clamp.
+    up.set(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    assert_eq!(chat(&h, "minimal").await, StatusCode::OK);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    up.set(&[], ALL_BUT_MEDIUM);
+    assert_eq!(chat(&h, "xhigh").await, StatusCode::BAD_REQUEST);
+    assert_eq!(chat(&h, "medium").await, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        efforts(&rec),
+        vec![
+            "medium", "high", "minimal", "low", "xhigh", "medium", "high"
+        ]
+    );
+    assert_eq!(listed_efforts(&h).await, None);
+    assert_unpoisoned(&h);
+}
+
+#[tokio::test]
+async fn capabilities_forget_a_ladder_on_a_config_change() {
+    let rec = Recorder::default();
+    let base = upstream(&rec, &Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM)).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    h.state
+        .config
+        .replace(RouterConfig::parse(&config(&base)).unwrap())
+        .unwrap();
+    // Hidden at once, before any request catches the memo up.
+    assert_eq!(listed_efforts(&h).await, None);
+    // Learned afresh under the new configuration.
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "medium", "high"]);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+}
+
+#[tokio::test]
+async fn capabilities_ladder_expires_with_its_clamp() {
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let rec = Recorder::default();
+    let base = upstream(&rec, &Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM)).await;
+    let h = harness_with(
+        &base,
+        HarnessOpts {
+            clock: Some(clock.clone()),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    clock.advance(ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS - 1));
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    clock.advance(ChronoDuration::seconds(1));
+    assert_eq!(listed_efforts(&h).await, None);
 }
