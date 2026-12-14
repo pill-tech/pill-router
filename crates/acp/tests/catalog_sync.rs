@@ -1023,7 +1023,14 @@ async fn preview_lists_one_provider_with_discovery_and_catalog_off_and_records_n
             Ok(())
         })
         .unwrap();
-    assert!(!e.cfg.current().api_provider("or").unwrap().discovery.enabled);
+    assert!(
+        !e.cfg
+            .current()
+            .api_provider("or")
+            .unwrap()
+            .discovery
+            .enabled
+    );
 
     let p = e.sync.preview_api_models("or", false).await.unwrap();
     let ids: Vec<&str> = p.models.iter().map(|m| m.id.as_str()).collect();
@@ -1047,7 +1054,10 @@ async fn preview_lists_one_provider_with_discovery_and_catalog_off_and_records_n
         "first wins"
     );
     assert!(p.models[2].image_generation);
-    assert_eq!(p.models[2].display_name, None, "a name equal to the id is dropped");
+    assert_eq!(
+        p.models[2].display_name, None,
+        "a name equal to the id is dropped"
+    );
     assert_eq!(p.models[3].efforts, vec!["low", "high"]);
     assert_eq!(p.models[3].default_effort.as_deref(), Some("low"));
     let v = serde_json::to_value(&p).unwrap();
@@ -1124,7 +1134,11 @@ async fn preview_errors_are_plain_redacted_and_never_cached() {
 
     // The upstream body echoes the key: only the status comes back.
     for _ in 0..2 {
-        let err = e.sync.preview_api_models("broken", false).await.unwrap_err();
+        let err = e
+            .sync
+            .preview_api_models("broken", false)
+            .await
+            .unwrap_err();
         let pill_router_acp::PreviewError::Upstream(m) = err else {
             panic!("{err:?}")
         };

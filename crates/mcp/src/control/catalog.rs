@@ -509,9 +509,9 @@ impl ControlPlane {
                 pill_router_acp::PreviewError::UnknownProvider(_) => {
                     ControlError::NotFound(format!("api provider `{id}`"))
                 }
-                pill_router_acp::PreviewError::Upstream(m) => ControlError::Upstream(format!(
-                    "could not list the models of `{id}`: {m}"
-                )),
+                pill_router_acp::PreviewError::Upstream(m) => {
+                    ControlError::Upstream(format!("could not list the models of `{id}`: {m}"))
+                }
             })?;
         Ok(serde_json::to_value(preview)?)
     }

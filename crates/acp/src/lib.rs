@@ -23,8 +23,8 @@ pub mod transport;
 pub mod util;
 
 pub use catalog_sync::{
-    CatalogSync, PreviewError, PreviewModel, ProviderModelsPreview, RefreshScope, RefreshScopeError,
-    RefreshSummary,
+    CatalogSync, PreviewError, PreviewModel, ProviderModelsPreview, RefreshScope,
+    RefreshScopeError, RefreshSummary,
 };
 pub use credentials::{
     OAuthRefresher, reconcile_home_credential, reconcile_home_credential_with,

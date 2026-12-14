@@ -219,7 +219,11 @@ fn preview_fingerprint(p: &ApiProviderConfig) -> String {
         "{}\n{}\n{}",
         p.dialect.as_str(),
         p.base_url.trim(),
-        p.discovery.models_path.as_deref().map(str::trim).unwrap_or("")
+        p.discovery
+            .models_path
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
     )
 }
 

@@ -114,7 +114,10 @@ async fn provider_models_lists_on_demand_with_cache_refresh_and_plain_errors() {
         .collect();
     assert_eq!(
         ids,
-        vec!["anthropic/claude-opus-5.5", "deepseek/deepseek-v4.1-flash-1214"]
+        vec![
+            "anthropic/claude-opus-5.5",
+            "deepseek/deepseek-v4.1-flash-1214"
+        ]
     );
     assert_eq!(r.body["models"][1]["display_name"], "DeepSeek V4.1 Flash");
     assert_eq!(r.body["models"][1]["image_generation"], false);
@@ -124,12 +127,20 @@ async fn provider_models_lists_on_demand_with_cache_refresh_and_plain_errors() {
     assert_eq!(again.body["cached"], true, "{}", again.text);
     assert_eq!(*hits.lock(), 1);
     for q in ["refresh=1", "refresh=true"] {
-        let fresh = send(&h.app, get(&format!("/api/providers/openrouter/models?{q}"), &[])).await;
+        let fresh = send(
+            &h.app,
+            get(&format!("/api/providers/openrouter/models?{q}"), &[]),
+        )
+        .await;
         assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.text);
         assert_eq!(fresh.body["cached"], false, "{q}");
     }
     assert_eq!(*hits.lock(), 3);
-    let bad = send(&h.app, get("/api/providers/openrouter/models?refresh=maybe", &[])).await;
+    let bad = send(
+        &h.app,
+        get("/api/providers/openrouter/models?refresh=maybe", &[]),
+    )
+    .await;
     assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.text);
 
     // Saving the provider drops its cached list.
@@ -188,8 +199,17 @@ async fn provider_models_lists_on_demand_with_cache_refresh_and_plain_errors() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let rejected = send(&h.app, get("/api/providers/openrouter/models", &[])).await;
-    assert_eq!(rejected.status, StatusCode::BAD_GATEWAY, "{}", rejected.text);
-    assert!(rejected.text.contains("credential was rejected"), "{}", rejected.text);
+    assert_eq!(
+        rejected.status,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+        rejected.text
+    );
+    assert!(
+        rejected.text.contains("credential was rejected"),
+        "{}",
+        rejected.text
+    );
     assert!(!rejected.text.contains("wrong-sentinel"));
 
     // Deleting the provider forgets it.
@@ -228,7 +248,9 @@ async fn route_set_maps_upstream_models_in_the_same_write() {
         json!({"openrouter": "deepseek/deepseek-v4.1-flash-1214"})
     );
     assert_eq!(
-        aliases(&h, "openrouter").get("deepseek-v4.1-flash").map(String::as_str),
+        aliases(&h, "openrouter")
+            .get("deepseek-v4.1-flash")
+            .map(String::as_str),
         Some("deepseek/deepseek-v4.1-flash-1214")
     );
     let providers = send(&h.app, get("/api/providers", &[])).await;
@@ -254,7 +276,11 @@ async fn route_set_maps_upstream_models_in_the_same_write() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert!(r.body.get("provider_upstream_models").is_none(), "{}", r.text);
+    assert!(
+        r.body.get("provider_upstream_models").is_none(),
+        "{}",
+        r.text
+    );
     assert!(aliases(&h, "openrouter").contains_key("deepseek-v4.1-flash"));
 
     // `null` removes it; so do a blank name and the route's own name.
@@ -278,7 +304,10 @@ async fn route_set_maps_upstream_models_in_the_same_write() {
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert_eq!(r.body["provider_upstream_models"], json!({"openrouter": null}));
+        assert_eq!(
+            r.body["provider_upstream_models"],
+            json!({"openrouter": null})
+        );
         assert!(
             !aliases(&h, "openrouter").contains_key("deepseek-v4.1-flash"),
             "{clear}"
