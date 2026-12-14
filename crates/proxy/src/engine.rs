@@ -1687,6 +1687,114 @@ fn credit_retry_body(body: &Value, error_text: &str) -> Option<Value> {
     Some(retry)
 }
 
+/// The body to resend once after an upstream `400` that rejects the
+/// request's reasoning effort and names the efforts it supports, as
+/// `(body, from, to)`; `None` when the error is about anything else, names
+/// no usable list, or no safe nearer effort exists.
+///
+/// Only the OpenAI chat `reasoning_effort` and responses `reasoning.effort`
+/// fields are rewritten. The nearest supported effort in
+/// [`CANONICAL_EFFORTS`](pill_router_core::catalog::CANONICAL_EFFORTS) order
+/// wins, ties going up; thinking is never turned on (`none` is kept) nor off
+/// (`none` is never picked), and an effort the list already holds is not
+/// retried. `body` is left as is, so the next key starts from the request.
+fn effort_retry_body(
+    body: &Value,
+    dialect: ApiDialect,
+    error_text: &str,
+) -> Option<(Value, String, String)> {
+    let pointer = match dialect {
+        ApiDialect::OpenaiChat => "/reasoning_effort",
+        ApiDialect::OpenaiResponses => "/reasoning/effort",
+        ApiDialect::AnthropicMessages | ApiDialect::GeminiNative => return None,
+    };
+    let requested = body.pointer(pointer)?.as_str()?.to_ascii_lowercase();
+    let message = extract_error_message(error_text);
+    if !names_reasoning_effort(error_text, &message) {
+        return None;
+    }
+    let mut supported = supported_efforts(&message);
+    if supported.is_empty() {
+        supported = supported_efforts(error_text);
+    }
+    let to = pick_clamped_effort(&requested, &supported)?;
+    let mut retry = body.clone();
+    *retry.pointer_mut(pointer)? = json!(to);
+    Some((retry, requested, to.to_string()))
+}
+
+/// Whether an upstream error is about the reasoning effort: its JSON `param`
+/// names it, or its text does.
+fn names_reasoning_effort(error_text: &str, message: &str) -> bool {
+    const NAMES: [&str; 2] = ["reasoning_effort", "reasoning.effort"];
+    let param = serde_json::from_str::<Value>(error_text.trim())
+        .ok()
+        .and_then(|v| {
+            [v.pointer("/error/param"), v.get("param")]
+                .into_iter()
+                .flatten()
+                .find_map(|p| p.as_str().map(str::to_ascii_lowercase))
+        });
+    if param.is_some_and(|p| NAMES.contains(&p.as_str())) {
+        return true;
+    }
+    let (m, raw) = (
+        message.to_ascii_lowercase(),
+        error_text.to_ascii_lowercase(),
+    );
+    NAMES.iter().any(|n| m.contains(n) || raw.contains(n))
+}
+
+/// Canonical effort ranks listed after `supported values` (optionally `are`
+/// and `:`) up to the end of that clause, in order; empty when none.
+fn supported_efforts(text: &str) -> Vec<usize> {
+    const MARK: &str = "supported values";
+    let lower = text.to_ascii_lowercase();
+    let Some(at) = lower.find(MARK) else {
+        return Vec::new();
+    };
+    let rest = lower[at + MARK.len()..].trim_start();
+    let rest = rest
+        .strip_prefix("are")
+        .filter(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        .unwrap_or(rest)
+        .trim_start();
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    let clause = rest
+        .find(['.', ';', '\n', ')'])
+        .map_or(rest, |end| &rest[..end]);
+    let mut ranks = Vec::new();
+    for token in clause.split(|c: char| c == ',' || c == '|' || c == '/' || c.is_whitespace()) {
+        let token = token.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '[' | ']'));
+        if let Some(rank) = pill_router_core::catalog::CANONICAL_EFFORTS
+            .iter()
+            .position(|e| *e == token)
+        {
+            if !ranks.contains(&rank) {
+                ranks.push(rank);
+            }
+        }
+    }
+    ranks
+}
+
+/// The supported effort nearest `requested` (ties go up), or `None` when
+/// `requested` is unknown, is `none`, is already supported, or only `none`
+/// is left.
+fn pick_clamped_effort(requested: &str, supported: &[usize]) -> Option<&'static str> {
+    use pill_router_core::catalog::CANONICAL_EFFORTS;
+    let req = CANONICAL_EFFORTS.iter().position(|e| *e == requested)?;
+    if req == 0 || supported.contains(&req) {
+        return None;
+    }
+    let best = supported
+        .iter()
+        .copied()
+        .filter(|&r| r > 0)
+        .min_by_key(|&r| (r.abs_diff(req), r < req))?;
+    Some(CANONICAL_EFFORTS[best])
+}
+
 fn api_url(
     p: &ApiProviderConfig,
     endpoint: Endpoint,
@@ -3394,9 +3502,15 @@ impl<'a> Engine<'a> {
             self.api_key_id = key_id;
             let headers = auth_headers(p, key.as_deref(), self.ctx.anthropic_beta.as_deref());
             let mut payload = body_bytes.clone();
+            // What this key last sent: each one-shot retry below builds on
+            // it, so neither undoes the other.
+            let mut attempt_body = body.clone();
             // A router-chosen cap the key's credit cannot reserve gets one
             // smaller try on the same key; the client's own cap never does.
             let mut may_shrink = defaulted;
+            // An effort the upstream model rejects, naming the ones it takes,
+            // gets one try on the same key at the nearest supported effort.
+            let mut may_clamp_effort = true;
             let (result, sent_at) = loop {
                 let guard = self.state.pool.start(&p.id);
                 let sent_at = self.state.router.now();
@@ -3426,11 +3540,11 @@ impl<'a> Engine<'a> {
                     .await;
                 if let Err((ErrorKind::CreditReservation, status, _, text)) = &result {
                     if std::mem::take(&mut may_shrink) {
-                        if let Some(retry) = credit_retry_body(&body, text) {
+                        if let Some(retry) = credit_retry_body(&attempt_body, text) {
                             tracing::info!(
                                 provider = %p.id,
                                 model = %target.upstream_model,
-                                from = body["max_tokens"].as_u64().unwrap_or_default(),
+                                from = attempt_body["max_tokens"].as_u64().unwrap_or_default(),
                                 to = retry["max_tokens"].as_u64().unwrap_or_default(),
                                 "credit cannot reserve the default max_tokens; retrying this key once with a smaller cap"
                             );
@@ -3448,7 +3562,36 @@ impl<'a> Engine<'a> {
                                 &extract_error_message(text),
                                 status.map(|s| s.as_u16()),
                             );
-                            payload = retry.to_string().into_bytes();
+                            attempt_body = retry;
+                            payload = attempt_body.to_string().into_bytes();
+                            continue;
+                        }
+                    }
+                }
+                if let Err((ErrorKind::Invalid, Some(StatusCode::BAD_REQUEST), _, text)) = &result {
+                    if std::mem::take(&mut may_clamp_effort) {
+                        if let Some((retry, from, to)) =
+                            effort_retry_body(&attempt_body, p.dialect, text)
+                        {
+                            tracing::info!(
+                                provider = %p.id,
+                                model = %target.upstream_model,
+                                from = %from,
+                                to = %to,
+                                "upstream rejected reasoning_effort; retrying this key once with nearest supported effort"
+                            );
+                            // Telemetry only: no lock, no breaker.
+                            record_error(
+                                self.state,
+                                ErrorProvenance::Upstream,
+                                &self.plan.model,
+                                Some(&target.key),
+                                Some(400),
+                                "effort_clamped_retry",
+                                text,
+                            );
+                            attempt_body = retry;
+                            payload = attempt_body.to_string().into_bytes();
                             continue;
                         }
                     }
@@ -6273,5 +6416,169 @@ mod tests {
             upstream_request_id(&hdrs(&[("authorization", "Bearer x")])),
             None
         );
+    }
+
+    const EFFORT_400: &str = r#"{"error":{"message":"Unsupported reasoning_effort for this model. Supported values: none, low, high, xhigh, max.","type":"unsupported_parameter","code":"unsupported_parameter"}}"#;
+
+    fn chat_effort(e: &str) -> Value {
+        json!({"model": "m", "messages": [], "reasoning_effort": e})
+    }
+
+    fn responses_effort(e: &str) -> Value {
+        json!({"model": "m", "input": "hi", "reasoning": {"effort": e, "summary": "auto"}})
+    }
+
+    fn unsupported(list: &str) -> String {
+        json!({"error": {
+            "message": format!("Unsupported reasoning_effort for this model. Supported values: {list}."),
+            "type": "unsupported_parameter",
+            "code": "unsupported_parameter"
+        }})
+        .to_string()
+    }
+
+    #[test]
+    fn effort_retry_picks_the_nearest_supported_effort_ties_up() {
+        let body = chat_effort("medium");
+        let (retry, from, to) =
+            effort_retry_body(&body, ApiDialect::OpenaiChat, EFFORT_400).unwrap();
+        assert_eq!((from.as_str(), to.as_str()), ("medium", "high"));
+        assert_eq!(retry["reasoning_effort"], "high");
+        assert_eq!(retry["messages"], body["messages"]);
+        // The original body is untouched for the next key.
+        assert_eq!(body["reasoning_effort"], "medium");
+
+        // An upper-case request is matched and named lower-case.
+        let (_, from, to) =
+            effort_retry_body(&chat_effort("MEDIUM"), ApiDialect::OpenaiChat, EFFORT_400).unwrap();
+        assert_eq!((from.as_str(), to.as_str()), ("medium", "high"));
+        // Above the list, the top non-`none` effort.
+        let (_, _, to) = effort_retry_body(
+            &chat_effort("ultra"),
+            ApiDialect::OpenaiChat,
+            &unsupported("low, medium, high"),
+        )
+        .unwrap();
+        assert_eq!(to, "high");
+    }
+
+    #[test]
+    fn effort_retry_never_drops_thinking_to_none() {
+        let (_, from, to) = effort_retry_body(
+            &chat_effort("minimal"),
+            ApiDialect::OpenaiChat,
+            &unsupported("none, low, high"),
+        )
+        .unwrap();
+        assert_eq!((from.as_str(), to.as_str()), ("minimal", "low"));
+        assert!(
+            effort_retry_body(
+                &chat_effort("low"),
+                ApiDialect::OpenaiChat,
+                &unsupported("none")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn effort_retry_never_turns_thinking_on() {
+        assert!(
+            effort_retry_body(
+                &chat_effort("none"),
+                ApiDialect::OpenaiChat,
+                &unsupported("low, high")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn effort_retry_reads_openai_responses_errors() {
+        let err = json!({"error": {
+            "message": "Invalid value: 'xhigh'. Supported values are: 'low', 'medium', 'high'.",
+            "type": "invalid_request_error",
+            "param": "reasoning.effort",
+            "code": null
+        }})
+        .to_string();
+        let body = responses_effort("xhigh");
+        let (retry, from, to) =
+            effort_retry_body(&body, ApiDialect::OpenaiResponses, &err).unwrap();
+        assert_eq!((from.as_str(), to.as_str()), ("xhigh", "high"));
+        assert_eq!(
+            retry["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
+
+        // The list may end with `and`, sit in brackets, or follow a bare `:`.
+        for msg in [
+            "Unsupported value: 'reasoning.effort' does not support 'xhigh' with this model. Supported values are: 'low', 'medium', and 'high'.",
+            "reasoning.effort xhigh is not allowed (supported values: [low, medium, high])",
+            "reasoning_effort: supported values: `low` | `high`\nsee docs",
+        ] {
+            let (_, _, to) = effort_retry_body(&body, ApiDialect::OpenaiResponses, msg).unwrap();
+            assert_eq!(to, "high", "{msg}");
+        }
+        // A body without the dialect's field is not retried.
+        assert!(effort_retry_body(&body, ApiDialect::OpenaiChat, &err).is_none());
+        assert!(
+            effort_retry_body(&chat_effort("xhigh"), ApiDialect::OpenaiResponses, &err).is_none()
+        );
+    }
+
+    #[test]
+    fn effort_retry_ignores_errors_about_other_fields() {
+        let body = chat_effort("medium");
+        for (param, list) in [
+            ("model", "low, high"),
+            ("service_tier", "auto, default, flex, priority"),
+            ("tool_choice", "none, auto, required"),
+        ] {
+            let err = json!({"error": {
+                "message": format!("Invalid value for {param}. Supported values: {list}."),
+                "type": "invalid_request_error",
+                "param": param
+            }})
+            .to_string();
+            assert!(
+                effort_retry_body(&body, ApiDialect::OpenaiChat, &err).is_none(),
+                "{param}"
+            );
+        }
+        // Names the effort but lists nothing usable.
+        for err in [
+            r#"{"error":{"message":"reasoning_effort is not supported for this model","param":"reasoning_effort"}}"#,
+            r#"{"error":{"message":"Unsupported reasoning_effort. Supported values: fast, slow."}}"#,
+            "upstream said no",
+        ] {
+            assert!(
+                effort_retry_body(&body, ApiDialect::OpenaiChat, err).is_none(),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn effort_retry_skips_an_effort_already_supported() {
+        assert!(
+            effort_retry_body(&chat_effort("high"), ApiDialect::OpenaiChat, EFFORT_400).is_none()
+        );
+        assert!(
+            effort_retry_body(&chat_effort("turbo"), ApiDialect::OpenaiChat, EFFORT_400).is_none()
+        );
+    }
+
+    #[test]
+    fn effort_retry_is_openai_only() {
+        let body = json!({
+            "model": "m",
+            "reasoning_effort": "medium",
+            "reasoning": {"effort": "medium"},
+            "output_config": {"effort": "medium"}
+        });
+        for d in [ApiDialect::AnthropicMessages, ApiDialect::GeminiNative] {
+            assert!(effort_retry_body(&body, d, EFFORT_400).is_none(), "{d:?}");
+        }
     }
 }
