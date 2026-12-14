@@ -11,13 +11,16 @@ import type {
   CatalogStatus,
   ModelListEntry,
   ModelRoute,
+  ModelRouteSetBody,
   Provider,
+  ProviderModel,
   RouteSource,
   RouteTestReport,
   RouteTier,
   Strategy,
 } from "../api/types"
 import { Icon } from "../components/Icon"
+import { ModelPicker } from "../components/ModelPicker"
 import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, notifyOk, run } from "../components/ui"
 import { refreshCatalog, sourceLabels, splitList } from "../lib/catalog"
 import {
@@ -36,7 +39,7 @@ import {
 } from "../lib/format"
 import { modelBreakerOpen } from "../lib/breakers"
 import { invalidate, useNow, useResource } from "../lib/resource"
-import { navigate, useQuery } from "../lib/router"
+import { Link, navigate, useQuery } from "../lib/router"
 import { useRoute, useRoutes } from "../lib/routes"
 
 type TierKind = Provider | "api"
@@ -55,6 +58,29 @@ function strategyItems(t: RouteTier) {
   const list = t.target.kind === "api_provider_pool" ? (["optimal_default", ...apiOnly] as Strategy[]) : STRATEGIES
   return list.map((s) => ({ value: s, label: strategyName[s] }))
 }
+
+/** The model `p` is asked for under `model`, when it differs from the name. */
+export function upstreamOf(p: ApiProvider | undefined, model: string): string | null {
+  const map = p?.model_aliases
+  // Own keys only: a route named `constructor` or `__proto__` must not read the prototype.
+  const raw = map && Object.hasOwn(map, model) ? map[model] : undefined
+  const up = typeof raw === "string" ? raw.trim() : ""
+  return up && up !== model ? up : null
+}
+
+/** A typed upstream value for `id`, ignoring prototype keys. */
+const typedUpstream = (values: Record<string, string>, id: string): string | undefined =>
+  Object.hasOwn(values, id) && typeof values[id] === "string" ? values[id] : undefined
+
+/** Each picked custom API's upstream model, trimmed; blank sends the route's name as it is. */
+export function upstreamBody(ids: string[], upstream: Record<string, string>): Record<string, string | null> | undefined {
+  const touched = ids.filter((id) => typedUpstream(upstream, id) !== undefined)
+  if (touched.length === 0) return undefined
+  return Object.fromEntries(touched.map((id) => [id, typedUpstream(upstream, id)!.trim() || null]))
+}
+
+/** A Custom APIs tier with no API picked: the router refuses it. */
+export const emptyApiTier = (t: RouteTier) => t.target.kind === "api_provider_pool" && t.target.providers.length === 0
 
 function TierMembers({ tier, model, accounts, providers }: { tier: RouteTier; model: string; accounts: Account[]; providers: ApiProvider[] }) {
   if (tier.target.kind === "subscription_pool") {
@@ -93,9 +119,19 @@ function TierMembers({ tier, model, accounts, providers }: { tier: RouteTier; mo
             : breakerOpen
               ? "Breaker open"
               : usd(h?.spend_today_usd ?? 0)
+        const up = upstreamOf(p, model)
         return (
           <div key={id} className={off ? "m off" : "m"}>
-            <span>{p?.name || id}</span>
+            <span className="m-name">
+              {p?.name || id}
+              {up ? (
+                <span className="m-up mono" translate="no" title={`Asks ${p?.name || id} for ${up}`}>
+                  <span aria-hidden="true">→ </span>
+                  <span className="sr-only">asks for </span>
+                  {up}
+                </span>
+              ) : null}
+            </span>
             <span className="mu">{p?.daily_cap_usd != null ? `${usd(p.daily_cap_usd, 0)} daily cap` : "No cap"}</span>
             <span className="r">{status}</span>
           </div>
@@ -156,15 +192,24 @@ function SubscriptionMembers({
 function TierEditor({
   tier,
   index,
+  model,
   accounts,
   providers,
+  upstream,
+  shownBefore,
+  onUpstream,
   onChange,
   onRemove,
 }: {
   tier: RouteTier
   index: number
+  model: string
   accounts: Account[]
   providers: ApiProvider[]
+  upstream: Record<string, string>
+  /** Custom APIs an earlier tier already shows an upstream field for. */
+  shownBefore: string[]
+  onUpstream: (id: string, v: string) => void
   onChange: (t: RouteTier) => void
   onRemove: () => void
 }) {
@@ -212,7 +257,60 @@ function TierEditor({
           ))
         )}
       </div>
+      {target.kind === "api_provider_pool" && target.providers.length === 0 ? (
+        <p className="tier-hint" role="status">
+          Pick at least one custom API
+        </p>
+      ) : null}
+      {target.kind === "api_provider_pool" ? (
+        <UpstreamFields
+          ids={target.providers.filter((id) => !shownBefore.includes(id))}
+          providers={providers}
+          model={model}
+          values={upstream}
+          labelFor={(p) => `Upstream model · ${p.name || p.id}`}
+          onChange={onUpstream}
+        />
+      ) : null}
     </>
+  )
+}
+
+/** One "Upstream model" field per picked custom API: what it is asked for under this route's name. */
+function UpstreamFields({
+  ids,
+  providers,
+  model,
+  values,
+  labelFor,
+  onChange,
+}: {
+  ids: string[]
+  providers: ApiProvider[]
+  model: string
+  values: Record<string, string>
+  labelFor: (p: ApiProvider, count: number) => string
+  onChange: (id: string, v: string) => void
+}) {
+  const picked = ids.map((id) => providers.find((p) => p.id === id)).filter((p): p is ApiProvider => !!p)
+  if (picked.length === 0) return null
+  return (
+    <div className="upstreams">
+      {picked.map((p) => (
+        <Field key={p.id}>
+          <FieldLabel>{labelFor(p, picked.length)}</FieldLabel>
+          <Input
+            className="mono"
+            value={typedUpstream(values, p.id) ?? upstreamOf(p, model) ?? ""}
+            onValueChange={(v) => onChange(p.id, v)}
+            placeholder={model.trim() || "Same as model name"}
+            autoComplete="off"
+            spellCheck={false}
+            translate="no"
+          />
+        </Field>
+      ))}
+    </div>
   )
 }
 
@@ -238,23 +336,85 @@ function newTier(kind: TierKind): RouteTier {
 
 const TIER_KINDS = [...PROVIDERS.map((p) => ({ value: p as string, label: providerName[p] })), { value: "api", label: "Custom APIs" }]
 
-function NewRoute({ existing, onCreated }: { existing: string[]; onCreated: (name: string) => void }) {
+/** What opens the New route dialog from outside: `/routes?new=1&provider=<id>` from Accounts. */
+export interface NewRouteSeed {
+  provider: string | null
+}
+
+/** The route a picked model should start with: its image flag, and its efforts when it lists any. */
+function pickedExtras(m: ProviderModel | null): { image_generation?: boolean; efforts?: string[]; default_effort?: string | null } {
+  if (!m) return {}
+  const efforts = m.efforts ?? []
+  return {
+    image_generation: m.image_generation,
+    ...(efforts.length ? { efforts, default_effort: m.default_effort && efforts.includes(m.default_effort) ? m.default_effort : null } : {}),
+  }
+}
+
+function NewRoute({
+  existing,
+  providers,
+  seed,
+  onSeedUsed,
+  onCreated,
+}: {
+  existing: string[]
+  providers: ApiProvider[]
+  seed: NewRouteSeed | null
+  onSeedUsed: () => void
+  onCreated: (name: string) => void
+}) {
   const [name, setName] = useState("")
   const [aliases, setAliases] = useState("")
   const [first, setFirst] = useState<string>("claude_code")
+  const [chosen, setChosen] = useState<string[]>([])
+  // Once the person picks or unpicks an API, the dialog stops choosing for them.
+  const [chosenTouched, setChosenTouched] = useState(false)
+  const [upstream, setUpstream] = useState<Record<string, string>>({})
+  const [picked, setPicked] = useState<ProviderModel | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
   const clean = name.trim()
+  const api = first === "api"
+  const enabled = providers.filter((p) => p.enabled)
+  // A single enabled API is the obvious choice.
+  const ids = api && !chosenTouched && chosen.length === 0 && enabled.length === 1 ? [enabled[0]!.id] : chosen
+  const selected = ids.map((id) => providers.find((p) => p.id === id)).filter((p): p is ApiProvider => !!p)
+
+  const reset = (s: NewRouteSeed | null) => {
+    const known = s?.provider && providers.some((p) => p.id === s.provider) ? s.provider : null
+    setName("")
+    setAliases("")
+    setFirst(s ? "api" : "claude_code")
+    setChosen(known ? [known] : [])
+    setChosenTouched(!!known)
+    setUpstream({})
+    setPicked(null)
+    setError(null)
+  }
+
+  useEffect(() => {
+    if (!seed) return
+    reset(seed)
+    setOpen(true)
+    onSeedUsed()
+    // Opens once per seed; the caller only seeds once the providers it reads have loaded.
+  }, [seed])
+
+  const toggle = (id: string, on: boolean) => {
+    setChosenTouched(true)
+    setChosen(on ? [...ids.filter((x) => x !== id), id] : ids.filter((x) => x !== id))
+  }
+  // A model already routed here, by name or as some route's upstream model at this API.
+  const taken = (p: ApiProvider, id: string) => existing.includes(id) || Object.values(p.model_aliases ?? {}).includes(id)
+  const blocked = !clean || (api && selected.length === 0)
+
   return (
     <Dialog
       open={open}
       onOpenChange={(o) => {
         setOpen(o)
-        if (o) {
-          setName("")
-          setAliases("")
-          setError(null)
-        }
+        if (o) reset(null)
       }}
     >
       <DialogTrigger className="btn btn-line">
@@ -262,23 +422,80 @@ function NewRoute({ existing, onCreated }: { existing: string[]; onCreated: (nam
         New route
       </DialogTrigger>
       <DialogBackdrop />
-      <DialogContent>
+      <DialogContent className={api ? "dlg-wide" : undefined}>
         <div className="dlg-head">
           <div>
             <DialogTitle>New route</DialogTitle>
           </div>
         </div>
         <form className="form" onSubmit={(e) => e.preventDefault()}>
+          <Pick label="First tier" showLabel value={first} items={TIER_KINDS} onChange={setFirst} />
+          {api ? (
+            providers.length === 0 ? (
+              <div className="nr-none">
+                <p className="mu">No custom APIs yet.</p>
+                <Link className="btn btn-sm" to="/accounts">
+                  Add one in Accounts
+                </Link>
+              </div>
+            ) : (
+              <div className="nr-apis">
+                <span className="lbl" id="nr-apis-l">
+                  Custom APIs
+                </span>
+                <div className="pills" role="group" aria-labelledby="nr-apis-l">
+                  {providers.map((p) => (
+                    <Toggle key={p.id} pressed={ids.includes(p.id)} onPressedChange={(on) => toggle(p.id, on)}>
+                      {p.name || p.id}
+                    </Toggle>
+                  ))}
+                </div>
+              </div>
+            )
+          ) : null}
           <Field invalid={!!error}>
             <FieldLabel>Model name</FieldLabel>
-            <Input className="mono" value={name} onValueChange={(v) => setName(v)} placeholder="claude-opus-5-5…" autoComplete="off" spellCheck={false} />
+            <Input
+              className="mono"
+              value={name}
+              onValueChange={(v) => {
+                setName(v)
+                setError(null)
+              }}
+              placeholder={api ? "deepseek-v4.1-flash…" : "claude-opus-5-5…"}
+              autoComplete="off"
+              spellCheck={false}
+              translate="no"
+            />
           </Field>
+          {api ? (
+            <UpstreamFields
+              ids={ids}
+              providers={providers}
+              model={clean}
+              values={upstream}
+              labelFor={(p, count) => (count > 1 ? `Upstream model · ${p.name || p.id}` : "Upstream model")}
+              onChange={(id, v) => setUpstream((u) => ({ ...u, [id]: v }))}
+            />
+          ) : null}
+          {api && selected.length > 0 ? (
+            <ModelPicker
+              providers={selected}
+              picked={picked?.id ?? null}
+              taken={taken}
+              onPick={(p, m) => {
+                setName(m.id)
+                setUpstream((u) => ({ ...u, [p.id]: m.id }))
+                setPicked(m)
+                setError(null)
+              }}
+            />
+          ) : null}
           <Field>
             <FieldLabel>Aliases</FieldLabel>
             <Input className="mono" value={aliases} onValueChange={(v) => setAliases(v)} placeholder="opus, opus-latest…" autoComplete="off" spellCheck={false} />
             <FieldDescription>Comma separated</FieldDescription>
           </Field>
-          <Pick label="First tier" showLabel value={first} items={TIER_KINDS} onChange={setFirst} />
           {error ? (
             <p className="inline-err" role="alert">
               {error}
@@ -288,17 +505,26 @@ function NewRoute({ existing, onCreated }: { existing: string[]; onCreated: (nam
             <Button
               type="submit"
               className="btn btn-inv"
-              disabled={!clean}
+              disabled={blocked}
               onClick={async () => {
+                if (blocked) return
                 if (existing.includes(clean)) {
                   setError("A route with that name already exists")
                   return
                 }
+                const tier = newTier(first as TierKind)
+                if (tier.target.kind === "api_provider_pool") tier.target.providers = selected.map((p) => p.id)
+                // The picked model's extras apply while the route still asks for it somewhere.
+                const usesPick = !!picked && (clean === picked.id || selected.some((p) => (typedUpstream(upstream, p.id) ?? "").trim() === picked.id))
+                const body: ModelRouteSetBody = {
+                  tiers: [tier],
+                  aliases: splitList(aliases),
+                  ...(api && usesPick ? pickedExtras(picked) : {}),
+                }
+                const mapped = api ? upstreamBody(selected.map((p) => p.id), upstream) : undefined
+                if (mapped) body.provider_upstream_models = mapped
                 try {
-                  await put(`/api/models/${encodeURIComponent(clean)}`, {
-                    tiers: [newTier(first as TierKind)],
-                    aliases: aliases.split(",").map((s) => s.trim()).filter(Boolean),
-                  })
+                  await put(`/api/models/${encodeURIComponent(clean)}`, body)
                   invalidate()
                   setOpen(false)
                   notifyOk("Route created")
@@ -641,7 +867,11 @@ export function Routes() {
   const [draft, setDraft] = useState<RouteTier[] | null>(null)
   const [effortsText, setEffortsText] = useState<string | null>(null)
   const [defaultText, setDefaultText] = useState<string | null>(null)
+  const [aliasesText, setAliasesText] = useState<string | null>(null)
+  // Upstream models typed in this edit, by custom API; the rest are left as they are.
+  const [upstreamDraft, setUpstreamDraft] = useState<Record<string, string>>({})
   const [addKind, setAddKind] = useState<string>("api")
+  const [newSeed, setNewSeed] = useState<NewRouteSeed | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const accts = accounts.data?.accounts ?? []
   const provs = providers.data?.providers ?? []
@@ -655,7 +885,18 @@ export function Routes() {
     setDraft(null)
     setEffortsText(null)
     setDefaultText(null)
+    setAliasesText(null)
+    setUpstreamDraft({})
   }
+  // Accounts' "Add model" lands on `?new=1&provider=<id>`: open New route on that API, then drop the params.
+  const newParam = q.get("new")
+  const providerParam = q.get("provider")
+  const providersReady = providers.data !== undefined || providers.error !== undefined
+  useEffect(() => {
+    if (newParam !== "1" || !providersReady) return
+    setNewSeed({ provider: providerParam })
+    navigate("/routes", { replace: true })
+  }, [newParam, providerParam, providersReady])
   useEffect(stopEditing, [model])
   useEffect(() => {
     if (!editing) return
@@ -713,7 +954,13 @@ export function Routes() {
                 {unpinned ? "Pin route" : "Edit"}
               </Button>
             ) : null}
-            <NewRoute existing={models.filter((m) => entrySource(m) === "explicit").map((m) => m.model)} onCreated={keepInView} />
+            <NewRoute
+              existing={models.filter((m) => entrySource(m) === "explicit").map((m) => m.model)}
+              providers={provs}
+              seed={newSeed}
+              onSeedUsed={() => setNewSeed(null)}
+              onCreated={keepInView}
+            />
           </div>
 
           {route ? <RouteMeta route={route} accounts={accts} providers={provs} /> : null}
@@ -737,8 +984,12 @@ export function Routes() {
                         <TierEditor
                           tier={t}
                           index={i}
+                          model={route.model}
                           accounts={accts}
                           providers={provs}
+                          upstream={upstreamDraft}
+                          shownBefore={tiers.slice(0, i).flatMap((x) => (x.target.kind === "api_provider_pool" ? x.target.providers : []))}
+                          onUpstream={(id, v) => setUpstreamDraft((u) => ({ ...u, [id]: v }))}
                           onChange={(nt) => setDraft(tiers.map((x, j) => (j === i ? nt : x)))}
                           onRemove={() => setDraft(tiers.filter((_, j) => j !== i))}
                         />
@@ -759,6 +1010,19 @@ export function Routes() {
 
               {editing ? (
                 <>
+                  <Field className="route-aliases">
+                    <FieldLabel>Aliases</FieldLabel>
+                    <Input
+                      className="mono"
+                      value={aliasesText ?? route.aliases.join(", ")}
+                      onValueChange={(v) => setAliasesText(v)}
+                      placeholder="opus, opus-latest…"
+                      autoComplete="off"
+                      spellCheck={false}
+                      translate="no"
+                    />
+                    <FieldDescription>Comma separated</FieldDescription>
+                  </Field>
                   <EffortsEditor
                     route={route}
                     efforts={effortsText}
@@ -775,18 +1039,22 @@ export function Routes() {
                     <span style={{ flex: "1 1 auto" }} />
                     <Button
                       className="btn btn-inv"
-                      disabled={tiers.length === 0}
+                      disabled={tiers.length === 0 || tiers.some(emptyApiTier)}
                       onClick={() =>
                         run(
                           async () => {
-                            // Untouched efforts are left out so the router keeps them; emptied ones clear.
-                            await put(`/api/models/${encodeURIComponent(route.model)}`, {
+                            // Untouched efforts and upstream models are left out so the router keeps them; emptied ones clear.
+                            const body: ModelRouteSetBody = {
                               tiers,
-                              aliases: route.aliases,
+                              aliases: aliasesText !== null ? splitList(aliasesText) : route.aliases,
                               image_generation: route.image_generation,
                               ...(effortsText !== null ? { efforts: splitList(effortsText) } : {}),
                               ...(defaultText !== null ? { default_effort: defaultText.trim() || null } : {}),
-                            })
+                            }
+                            const inTiers = tiers.flatMap((x) => (x.target.kind === "api_provider_pool" ? x.target.providers : []))
+                            const mapped = upstreamBody([...new Set(inTiers)], upstreamDraft)
+                            if (mapped) body.provider_upstream_models = mapped
+                            await put(`/api/models/${encodeURIComponent(route.model)}`, body)
                             stopEditing()
                             if (unpinned) keepInView(route.model)
                             invalidate()

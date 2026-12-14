@@ -34,6 +34,15 @@
 //! replaces the source's poll rows (persisted first); rows a harness
 //! offered passively stay. Every pass prunes rows older than
 //! `catalog.stale_ttl_secs`. Discovered models never reach the config file.
+//!
+//! **Model list preview** ([`CatalogSync::preview_api_models`]): one API
+//! provider's model list, asked on demand for the portal's model picker. It
+//! goes through the same host-locked, no-redirect, no-proxy request as
+//! discovery, works whether or not discovery or the catalog is on, never
+//! records anything in the catalog and never waits for a running pass.
+//! Answers are kept in memory for [`PREVIEW_TTL`] (at most
+//! [`PREVIEW_CACHE_MAX`] providers), keyed by the provider id and its
+//! dialect, base URL and list path, and dropped when the provider changes.
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -50,6 +59,7 @@ use pill_router_core::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -72,6 +82,12 @@ pub const CODEX_CLIENT_VERSION: &str = "0.176.0";
 pub const MIN_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Connect timeout of the discovery client.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a model list preview is reused.
+pub const PREVIEW_TTL: Duration = Duration::from_secs(300);
+/// Providers whose model list preview is kept at once.
+pub const PREVIEW_CACHE_MAX: usize = 64;
+/// Most models one preview returns (the rest are left out, `truncated`).
+pub const PREVIEW_MAX_MODELS: usize = 5000;
 
 /// The discovery HTTP client: never follows redirects (a list endpoint
 /// cannot bounce the request, with its credential, to another host) and
@@ -147,6 +163,100 @@ pub enum RefreshScopeError {
     DiscoveryDisabled(String),
 }
 
+/// One model of a provider's model list preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreviewModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub image_generation: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+/// One API provider's model list, as its upstream lists it now (or as it
+/// did at `fetched_at`, when `cached`). Ids and names only, no secrets.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProviderModelsPreview {
+    pub provider_id: String,
+    /// Sorted by id, each id once.
+    pub models: Vec<PreviewModel>,
+    pub cached: bool,
+    pub fetched_at: DateTime<Utc>,
+    /// The list held more than [`PREVIEW_MAX_MODELS`] models.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// A model list preview that could not be made (no secrets in the words).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PreviewError {
+    #[error("unknown api provider `{0}`")]
+    UnknownProvider(String),
+    #[error("{0}")]
+    Upstream(String),
+}
+
+struct PreviewEntry {
+    fingerprint: String,
+    preview: ProviderModelsPreview,
+}
+
+#[derive(Default)]
+struct PreviewCache {
+    entries: HashMap<String, PreviewEntry>,
+    /// Bumped by every invalidation, so a list asked before a provider
+    /// changed is never stored after the change.
+    generation: u64,
+}
+
+/// What a cached preview depends on: a provider edit that changes any of
+/// it misses the cache even before the explicit invalidation lands.
+fn preview_fingerprint(p: &ApiProviderConfig) -> String {
+    format!(
+        "{}\n{}\n{}",
+        p.dialect.as_str(),
+        p.base_url.trim(),
+        p.discovery
+            .models_path
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+    )
+}
+
+/// Trimmed, non-empty ids, each once (first wins), sorted by id.
+fn preview_models(listed: Vec<DiscoveredEntry>) -> (Vec<PreviewModel>, bool) {
+    let mut by_id: std::collections::BTreeMap<String, PreviewModel> =
+        std::collections::BTreeMap::new();
+    for e in listed {
+        let id = e.model_id.trim();
+        if id.is_empty() || by_id.contains_key(id) {
+            continue;
+        }
+        by_id.insert(
+            id.to_string(),
+            PreviewModel {
+                id: id.to_string(),
+                display_name: e
+                    .display_name
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty() && n != id),
+                image_generation: e.image_generation,
+                efforts: e.efforts,
+                default_effort: e.default_effort,
+            },
+        );
+    }
+    let truncated = by_id.len() > PREVIEW_MAX_MODELS;
+    (
+        by_id.into_values().take(PREVIEW_MAX_MODELS).collect(),
+        truncated,
+    )
+}
+
 /// A source to poll in one pass.
 #[derive(Debug, Clone)]
 enum Source {
@@ -182,6 +292,7 @@ pub struct CatalogSync {
     /// One pass at a time (background and manual alike).
     pass: tokio::sync::Mutex<()>,
     source_timeout: Mutex<Duration>,
+    preview_cache: Mutex<PreviewCache>,
 }
 
 impl CatalogSync {
@@ -204,6 +315,7 @@ impl CatalogSync {
             last_refresh: Mutex::new(None),
             pass: tokio::sync::Mutex::new(()),
             source_timeout: Mutex::new(SYNC_SOURCE_TIMEOUT),
+            preview_cache: Mutex::new(PreviewCache::default()),
         }
     }
 
@@ -475,6 +587,86 @@ impl CatalogSync {
             ApiDialect::AnthropicMessages => parse_anthropic_models(&v),
             ApiDialect::GeminiNative => parse_gemini_models(&v),
         })
+    }
+
+    /// One API provider's model list, asked now (or reused from the last
+    /// [`PREVIEW_TTL`] unless `refresh`), for picking a model by hand. See
+    /// the module docs: same request as discovery, whether or not discovery
+    /// or the catalog is on; nothing is recorded and no pass is waited for.
+    pub async fn preview_api_models(
+        &self,
+        provider_id: &str,
+        refresh: bool,
+    ) -> Result<ProviderModelsPreview, PreviewError> {
+        let cfg = self.config.current();
+        let p = cfg
+            .api_provider(provider_id)
+            .ok_or_else(|| PreviewError::UnknownProvider(provider_id.to_string()))?;
+        let fingerprint = preview_fingerprint(p);
+        let now = self.pool.now();
+        let ttl = chrono::Duration::from_std(PREVIEW_TTL).unwrap_or(chrono::Duration::zero());
+        let generation = {
+            let mut cache = self.preview_cache.lock();
+            if !refresh {
+                if let Some(e) = cache.entries.get(&p.id) {
+                    let age = now - e.preview.fetched_at;
+                    if e.fingerprint == fingerprint && age >= chrono::Duration::zero() && age < ttl
+                    {
+                        let mut hit = e.preview.clone();
+                        hit.cached = true;
+                        return Ok(hit);
+                    }
+                }
+            }
+            cache.entries.remove(&p.id);
+            cache.generation
+        };
+        let timeout = *self.source_timeout.lock();
+        let listed = match tokio::time::timeout(timeout, self.list_api(p)).await {
+            Ok(r) => r,
+            Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
+        }
+        .map_err(|message| {
+            tracing::info!(provider = %p.id, error = %message, "model list preview failed");
+            PreviewError::Upstream(message)
+        })?;
+        let (models, truncated) = preview_models(listed);
+        let preview = ProviderModelsPreview {
+            provider_id: p.id.clone(),
+            models,
+            cached: false,
+            fetched_at: now,
+            truncated,
+        };
+        let mut cache = self.preview_cache.lock();
+        if cache.generation == generation {
+            if cache.entries.len() >= PREVIEW_CACHE_MAX && !cache.entries.contains_key(&p.id) {
+                let oldest = cache
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.preview.fetched_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    cache.entries.remove(&k);
+                }
+            }
+            cache.entries.insert(
+                p.id.clone(),
+                PreviewEntry {
+                    fingerprint,
+                    preview: preview.clone(),
+                },
+            );
+        }
+        Ok(preview)
+    }
+
+    /// Forget the model list preview of `provider_id` (after it was edited
+    /// or deleted). A preview being asked right now is not stored either.
+    pub fn invalidate_api_preview(&self, provider_id: &str) {
+        let mut cache = self.preview_cache.lock();
+        cache.entries.remove(provider_id);
+        cache.generation = cache.generation.wrapping_add(1);
     }
 
     /// Sync at startup (without blocking it) and then every
@@ -1115,6 +1307,37 @@ mod tests {
         assert_eq!(m[1].efforts, vec!["low", "high"]);
         assert!(m[2].efforts.is_empty());
         assert!(parse_session_models(&json!({"sessionId": "s"})).is_empty());
+    }
+
+    #[test]
+    fn preview_models_cap_at_the_limit_and_say_so() {
+        let many = |n: usize| -> Vec<DiscoveredEntry> {
+            (0..n)
+                .map(|i| entry(format!("m-{i:05}"), None, false, Vec::new(), None))
+                .collect()
+        };
+        let (models, truncated) = preview_models(many(PREVIEW_MAX_MODELS));
+        assert_eq!(models.len(), PREVIEW_MAX_MODELS);
+        assert!(!truncated, "exactly the limit is not truncated");
+
+        let mut listed = many(PREVIEW_MAX_MODELS + 1);
+        listed.reverse();
+        let (models, truncated) = preview_models(listed);
+        assert_eq!(models.len(), PREVIEW_MAX_MODELS);
+        assert!(truncated);
+        assert_eq!(models[0].id, "m-00000", "sorted before the cut");
+        assert_eq!(
+            models.last().unwrap().id,
+            format!("m-{:05}", PREVIEW_MAX_MODELS - 1)
+        );
+
+        // Repeats and blank ids never count toward the limit.
+        let mut padded = many(PREVIEW_MAX_MODELS);
+        padded.extend(many(10));
+        padded.push(entry("  ".into(), None, false, Vec::new(), None));
+        let (models, truncated) = preview_models(padded);
+        assert_eq!(models.len(), PREVIEW_MAX_MODELS);
+        assert!(!truncated);
     }
 
     #[test]

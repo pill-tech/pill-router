@@ -30,6 +30,8 @@ import type {
   ModelListEntry,
   ModelRoute,
   PoolCapacitySnapshot,
+  ProviderModel,
+  ProviderModelsResponse,
   PreviewSkip,
   PreviewTarget,
   Provider,
@@ -342,6 +344,96 @@ const state = {
   ] as McpTokenRecord[],
   flows: new Map<string, { provider: Provider; label: string; accountId?: string; http: boolean }>(),
   events: [] as ActivityEvent[],
+  /** Model lists asked for the picker, reused for a few minutes like the router does. */
+  previews: new Map<string, { at: number; base: string; value: ProviderModelsResponse }>(),
+}
+
+// ---------------------------------------------------------------- custom API model lists (picker)
+
+const PREVIEW_TTL_MS = 5 * 60_000
+
+const pm = (id: string, display_name?: string, extra: Partial<ProviderModel> = {}): ProviderModel => ({
+  id,
+  ...(display_name ? { display_name } : {}),
+  image_generation: /imagen|banana|-image/i.test(id),
+  ...extra,
+})
+
+/** An OpenRouter-sized list (400+ models, slashed ids), so the picker's search and window get exercised. */
+function openRouterModels(): ProviderModel[] {
+  const featured = [
+    pm("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash"),
+    pm("deepseek/deepseek-v4.1-pro", "DeepSeek V4.1 Pro", { efforts: ["low", "medium", "high"], default_effort: "medium" }),
+    pm("anthropic/claude-opus-5.5", "Claude Opus 5.5", { efforts: ["low", "medium", "high", "xhigh"], default_effort: "high" }),
+    pm("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5"),
+    pm("google/gemini-nano-banana-3", "Nano Banana 3"),
+    pm("qwen/qwen-4-coder", "Qwen 4 Coder"),
+    pm("openai/gpt-6.3-astra", "GPT-6.3 Astra", { efforts: ["low", "medium", "high"], default_effort: "medium" }),
+  ]
+  const vendors: Array<[string, string]> = [
+    ["meta-llama", "Llama"],
+    ["mistralai", "Mistral"],
+    ["x-ai", "Grok"],
+    ["moonshotai", "Kimi"],
+    ["cohere", "Command"],
+    ["nvidia", "Nemotron"],
+    ["microsoft", "Phi"],
+    ["amazon", "Nova"],
+    ["perplexity", "Sonar"],
+    ["ai21", "Jamba"],
+    ["nousresearch", "Hermes"],
+    ["z-ai", "GLM"],
+    ["minimax", "MiniMax"],
+    ["baidu", "Ernie"],
+    ["tencent", "Hunyuan"],
+    ["inflection", "Pi"],
+    ["liquid", "LFM"],
+    ["ibm-granite", "Granite"],
+    ["thudm", "CogView"],
+    ["bytedance", "Seed"],
+  ]
+  const versions = ["4", "4.5", "5"]
+  const sizes: Array<[string, string]> = [
+    ["mini", "Mini"],
+    ["small", "Small"],
+    ["medium", "Medium"],
+    ["large", "Large"],
+    ["instruct", "Instruct"],
+    ["vision", "Vision"],
+    ["free", "(free)"],
+  ]
+  const rest: ProviderModel[] = []
+  for (const [slug, family] of vendors) {
+    const base = family.toLowerCase().replace(/[^a-z0-9]+/g, "-")
+    for (const v of versions) for (const [size, label] of sizes) rest.push(pm(`${slug}/${base}-${v}-${size}`, `${family} ${v} ${label}`))
+  }
+  return [...featured, ...rest].sort((a, b) => a.id.localeCompare(b.id))
+}
+
+const PROVIDER_MODELS: Record<string, () => ProviderModel[]> = {
+  openrouter: openRouterModels,
+  "anthropic-api": () => [pm("claude-fable-5-2", "Claude Fable 5.2"), pm("claude-haiku-5", "Claude Haiku 5"), pm("claude-opus-5-5", "Claude Opus 5.5"), pm("claude-sonnet-5-5", "Claude Sonnet 5.5")],
+  "aws-bedrock": () => [pm("anthropic.claude-haiku-5-v1"), pm("anthropic.claude-opus-5-5-v1"), pm("anthropic.claude-sonnet-5-5-v1")],
+  "openai-api": () => [
+    pm("gpt-6-astra", "GPT-6 Astra", { efforts: ["low", "medium", "high"], default_effort: "medium" }),
+    pm("gpt-6-image", "GPT-6 Image"),
+    pm("gpt-6.3-astra", "GPT-6.3 Astra", { efforts: ["low", "medium", "high", "xhigh"], default_effort: "medium" }),
+  ],
+  "azure-openai": () => [pm("gpt-6-astra-prod"), pm("gpt-6-mini-prod")],
+  "gemini-api": () => [pm("gemini-4-hybrid", "Gemini 4 Hybrid"), pm("gemini-4-neon", "Gemini 4 Neon"), pm("gemini-nano-banana-3", "Nano Banana 3")],
+}
+
+/** `GET /api/providers/{id}/models`: the same answer shape, cache and plain errors as the router. */
+function providerModels(id: string, refresh: boolean): ProviderModelsResponse {
+  const p = state.providers.find((x) => x.id === id)
+  if (!p) throw notFound(`api provider \`${id}\``)
+  if (p.keys.length === 0) throw new ApiError(502, "upstream_error", `could not list the models of \`${id}\`: credential was rejected`)
+  const prev = state.previews.get(id)
+  if (!refresh && prev && prev.base === p.base_url && Date.now() - prev.at < PREVIEW_TTL_MS) return { ...prev.value, cached: true }
+  const models = (PROVIDER_MODELS[id] ?? (() => []))()
+  const value: ProviderModelsResponse = { provider_id: id, models, cached: false, fetched_at: new Date().toISOString() }
+  state.previews.set(id, { at: Date.now(), base: p.base_url, value })
+  return value
 }
 
 // ---------------------------------------------------------------- activity events
@@ -1835,11 +1927,27 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       if (bad !== undefined) throw invalid(`effort \`${bad}\` must be 1-32 characters of a-z, 0-9, _ and -`)
       if (new Set(efforts).size !== efforts.length) throw invalid("efforts must not repeat")
       if (default_effort !== null && efforts.length > 0 && !efforts.includes(default_effort)) throw invalid(`default effort \`${default_effort}\` is not one of the efforts`)
+      // Like the router: a Custom APIs tier names at least one API.
+      if (tiers.some((t) => t.target.kind === "api_provider_pool" && t.target.providers.length === 0)) throw invalid(`model \`${name}\` has an empty api provider tier`)
+      // Upstream models land in the same write: an unknown API fails it before anything changes.
+      const ups = b.provider_upstream_models as Record<string, string | null> | null | undefined
+      for (const id of Object.keys(ups ?? {})) {
+        if (!state.providers.some((p) => p.id === id)) throw invalid(`\`provider_upstream_models\` names unknown api provider \`${id}\``)
+      }
       const route: ModelRoute = { model: name, aliases: (b.aliases as string[]) ?? [], image_generation: !!b.image_generation, efforts, default_effort, tiers }
       const i = state.routes.findIndex((m) => m.model === name)
       if (i >= 0) state.routes[i] = route
       else state.routes.push(route)
-      return route
+      if (!ups) return route
+      const applied: Record<string, string | null> = {}
+      for (const [id, v] of Object.entries(ups)) {
+        const p = state.providers.find((x) => x.id === id)!
+        const up = (v ?? "").trim()
+        if (!up || up === name) delete p.model_aliases[name]
+        else p.model_aliases[name] = up
+        applied[id] = p.model_aliases[name] ?? null
+      }
+      return { ...route, provider_upstream_models: applied }
     }
     if (method === "DELETE") {
       const i = state.routes.findIndex((m) => m.model === name)
@@ -1965,6 +2073,12 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     }
   }
   if (path === "/api/providers" && method === "GET") return { providers: state.providers }
+  if (seg[1] === "providers" && seg[2] && seg[3] === "models") {
+    if (method !== "GET") throw new ApiError(405, "unsupported", "method not allowed")
+    const r = q.get("refresh")
+    if (r !== null && !["", "0", "false", "1", "true"].includes(r)) throw invalid("`refresh` must be 1, true, 0 or false")
+    return providerModels(decodeURIComponent(seg[2]), r === "1" || r === "true")
+  }
   if (seg[1] === "providers" && (method === "POST" || method === "PUT")) {
     const id = String(seg[2] ?? b.id ?? "").trim()
     if (!id) throw invalid("missing field `id`")
@@ -1979,6 +2093,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       p.health!.ewma_ttft_ms = null
       state.providers.push(p)
     }
+    state.previews.delete(id)
     if (b.name !== undefined) p.name = String(b.name)
     p.dialect = b.dialect as ApiProvider["dialect"]
     p.base_url = String(b.base_url)
@@ -2006,6 +2121,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
   }
   if (seg[1] === "providers" && seg[2] && method === "DELETE") {
     const id = seg[2]
+    state.previews.delete(id)
     state.providers = state.providers.filter((p) => p.id !== id)
     const routes_updated: string[] = []
     for (const r of state.routes) {

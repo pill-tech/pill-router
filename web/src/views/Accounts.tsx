@@ -698,7 +698,16 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
             notifyOk(`${p.name || p.id} deleted`)
           }}
         />
-        {/* Last, so Edit and Delete keep their place when the actions wrap. */}
+        {/* After Edit and Delete, so they keep their place when the actions wrap. */}
+        {p.enabled ? (
+          <Button
+            className="btn btn-sm btn-ghost"
+            aria-label={`Add model from ${name}`}
+            onClick={() => navigate(`/routes?new=1&provider=${encodeURIComponent(p.id)}`)}
+          >
+            Add model
+          </Button>
+        ) : null}
         {p.enabled && p.discovery?.enabled ? (
           <Button
             className="btn btn-sm btn-ghost"

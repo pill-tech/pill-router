@@ -22,7 +22,10 @@ pub mod signin;
 pub mod transport;
 pub mod util;
 
-pub use catalog_sync::{CatalogSync, RefreshScope, RefreshScopeError, RefreshSummary};
+pub use catalog_sync::{
+    CatalogSync, PreviewError, PreviewModel, ProviderModelsPreview, RefreshScope,
+    RefreshScopeError, RefreshSummary,
+};
 pub use credentials::{
     OAuthRefresher, reconcile_home_credential, reconcile_home_credential_with,
     store_vault_credential,
