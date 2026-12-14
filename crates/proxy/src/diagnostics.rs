@@ -16,7 +16,7 @@
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use lru::LruCache;
 use parking_lot::Mutex;
-use pill_router_core::routing::{AffinityDecision, MODEL_UNSUPPORTED, SessionKeySource};
+use pill_router_core::routing::{AffinityDecision, MODEL_UNSUPPORTED, OrgBoard, SessionKeySource};
 use pill_router_core::{ApiDialect, DiagnosticHasher, Vault};
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -175,6 +175,19 @@ pub fn commit_org_cohort(vault: &Vault, private: bool, org_ref: Option<&str>) ->
         .map(str::trim)
         .filter(|o| !o.is_empty())
         .map(|o| org_cohort(vault, o))
+}
+
+/// [`commit_org_cohort`] for the lane a reply was served from: a
+/// subscription seat (`acct:<id>`) logs its organization's cohort; an API
+/// target (`api:...`) has none.
+pub fn target_org_cohort(
+    vault: &Vault,
+    orgs: &OrgBoard,
+    private: bool,
+    target_key: &str,
+) -> Option<String> {
+    let org = target_key.strip_prefix("acct:").and_then(|id| orgs.get(id));
+    commit_org_cohort(vault, private, org.as_deref())
 }
 
 /// Reason class of a router `AffinityDecision::Failover` skip reason.
@@ -1264,9 +1277,12 @@ mod tests {
         assert_eq!(c, org_cohort(&v, org), "stable");
         assert!(!c.contains(org) && !c.contains('-'));
         assert_ne!(c, org_cohort(&v, "another-org"));
-        // Domain-separated from cache cohorts over the same bytes.
-        let cache = cache_cohort(&v, TransportKind::HttpOauth, org);
-        assert_ne!(c[3..], cache[3..15]);
+        // Domain-separated: the same framed bytes under the cache cohort
+        // domain give another digest.
+        let other_domain = v.diagnostic_hmac(COHORT_DOMAIN, &[org.as_bytes()]);
+        assert_ne!(c[3..], hex::encode(&other_domain[..6]));
+        let same_domain = v.diagnostic_hmac(ORG_COHORT_DOMAIN, &[org.as_bytes()]);
+        assert_eq!(c[3..], hex::encode(&same_domain[..6]));
         // Another install (master key) cannot link the same organization.
         assert_ne!(c, org_cohort(&vault(), org));
 
@@ -1275,6 +1291,19 @@ mod tests {
         assert_eq!(commit_org_cohort(&v, false, Some(" ")), None);
         assert_eq!(commit_org_cohort(&v, false, None), None);
         assert_eq!(commit_org_cohort(&v, true, Some(org)), None);
+
+        // By served lane: subscription seats only.
+        let orgs = OrgBoard::new();
+        orgs.set("a", org);
+        orgs.set("p", "org-of-a-provider-id");
+        assert_eq!(
+            target_org_cohort(&v, &orgs, false, "acct:a"),
+            Some(c.clone())
+        );
+        assert_eq!(target_org_cohort(&v, &orgs, true, "acct:a"), None);
+        assert_eq!(target_org_cohort(&v, &orgs, false, "acct:unknown"), None);
+        assert_eq!(target_org_cohort(&v, &orgs, false, "api:p"), None);
+        assert_eq!(target_org_cohort(&v, &orgs, false, "p"), None);
     }
 
     #[test]

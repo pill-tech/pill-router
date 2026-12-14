@@ -722,6 +722,7 @@ impl ModelPoolRouter {
                                 &mut tiers,
                                 &transient,
                                 &excluded,
+                                idle <= warm,
                                 readonly,
                             );
                             // Slide the warm window on every request that stays.
@@ -759,10 +760,13 @@ impl ModelPoolRouter {
         })
     }
 
-    /// Apply a warm (or within-TTL) binding to `tiers`, then, when the
-    /// session may leave its account (a failover, or a later runtime fallback
-    /// past the sticky lead), prefer seats of the bound account's provider
-    /// organization: they share its prompt cache.
+    /// Apply a binding (within the session TTL) to `tiers`. Then, for a
+    /// `warm` session of a Claude Code seat that may leave its account (a
+    /// failover, or a later runtime fallback past the sticky lead), prefer
+    /// seats of the bound account's Anthropic organization: they share its
+    /// prompt cache. A cold session's cache has expired, and a plan refusal
+    /// ([`MODEL_UNSUPPORTED`]) is likely organization-wide, so neither is
+    /// steered.
     #[allow(clippy::too_many_arguments)]
     fn apply_affinity(
         &self,
@@ -773,6 +777,7 @@ impl ModelPoolRouter {
         tiers: &mut Vec<PlannedTier>,
         transient: &HashMap<String, (Candidate, u64)>,
         excluded: &HashMap<String, String>,
+        warm: bool,
         readonly: bool,
     ) -> AffinityDecision {
         let d = self.apply_binding(
@@ -785,19 +790,26 @@ impl ModelPoolRouter {
             cfg.affinity.short_lock_wait_ms,
             readonly,
         );
-        if !cfg.affinity.prefer_same_org_failover {
+        if !cfg.affinity.prefer_same_org_failover || !warm {
             return d;
         }
         let Some(from_id) = target.strip_prefix("acct:") else {
             return d;
         };
-        let (Some(from_org), Some(from_provider)) = (
-            self.orgs.get(from_id),
-            cfg.account(from_id).map(|a| a.provider),
-        ) else {
+        // Only Anthropic is known to share prompt caches across an
+        // organization's seats; other providers' org refs are observed only.
+        let Some(from_provider) = cfg
+            .account(from_id)
+            .map(|a| a.provider)
+            .filter(|p| *p == SubscriptionProvider::ClaudeCode)
+        else {
+            return d;
+        };
+        let Some(from_org) = self.orgs.get(from_id) else {
             return d;
         };
         match &d {
+            AffinityDecision::Failover { reason, .. } if reason.starts_with(MODEL_UNSUPPORTED) => {}
             AffinityDecision::Failover { .. } => {
                 self.promote_same_org_candidates(tiers, from_provider, &from_org);
             }
@@ -2948,5 +2960,229 @@ mod tests {
             tier0_reason(&plan, "acct:a"),
             "soonest 5h reset; low 5h headroom; warm session cap"
         );
+    }
+
+    // ------------------------------------------------------- Step 4 fix round
+
+    #[test]
+    fn a_cold_session_failover_follows_the_smoothed_order() {
+        let (r, clock) = org_router();
+        let c = org_cfg();
+        let s = sess("cold");
+        r.bind(M, &s, "acct:t1");
+        // Idle past the warm window: its prompt cache has expired.
+        clock.advance(Duration::minutes(11));
+        exhaust_5h(&r, "t1");
+        // t2 is under the 5h floor: last in its band.
+        set_quota(&r, "t2", 90.0, 20.0, 30);
+        let plan = r.plan(&c, M, Some(&s)).unwrap();
+        assert!(matches!(
+            plan.affinity,
+            AffinityDecision::Failover { ref from, .. } if from == "acct:t1"
+        ));
+        assert_eq!(plan.chain(), keys(&["s1", "s2", "t3", "t2", "x1"]));
+        assert!(reasons_with(&plan, "same org").is_empty());
+        // The same failover for a warm session is steered.
+        let w = sess("warm");
+        r.bind(M, &w, "acct:t1");
+        let plan = r.plan(&c, M, Some(&w)).unwrap();
+        assert_eq!(plan.chain(), keys(&["t3", "t2", "s1", "s2", "x1"]));
+    }
+
+    #[test]
+    fn codex_failover_is_never_org_steered() {
+        let c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "k1"
+            provider = "codex"
+            [[accounts]]
+            id = "k2"
+            provider = "codex"
+            [[accounts]]
+            id = "k3"
+            provider = "codex"
+
+            [[models]]
+            model = "claude-opus-5-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "codex" }
+            "#,
+        )
+        .unwrap();
+        let r = ModelPoolRouter::new(Arc::new(ManualClock::new(t0())));
+        for (id, reset7_h) in [("k2", 10), ("k3", 20), ("k1", 50)] {
+            set_quota(&r, id, 10.0, 20.0, reset7_h);
+        }
+        // k1 and k3 share a workspace; k2 is in another.
+        r.orgs().set("k1", "ws-team");
+        r.orgs().set("k3", "ws-team");
+        r.orgs().set("k2", "ws-other");
+        let s = sess("warm");
+        r.bind(M, &s, "acct:k1");
+        exhaust_5h(&r, "k1");
+        let plan = r.plan(&c, M, Some(&s)).unwrap();
+        assert!(matches!(plan.affinity, AffinityDecision::Failover { .. }));
+        assert_eq!(plan.chain(), keys(&["k2", "k3"]));
+        assert!(reasons_with(&plan, "same org").is_empty());
+        // Nor are the fallbacks behind a warm hit.
+        set_quota(&r, "k1", 10.0, 20.0, 50);
+        r.bind(M, &s, "acct:k1");
+        let plan = r.plan(&c, M, Some(&s)).unwrap();
+        assert_eq!(plan.affinity, hit("acct:k1"));
+        assert_eq!(plan.chain(), keys(&["k1", "k2", "k3"]));
+        assert!(reasons_with(&plan, "same org").is_empty());
+    }
+
+    #[test]
+    fn a_plan_refusal_failover_is_not_org_steered() {
+        let (r, _) = org_router();
+        let c = org_cfg();
+        let s = sess("warm");
+        r.bind(M, &s, "acct:t1");
+        // The seat's plan refused the model: likely the whole organization's.
+        r.observe_rejection(
+            &account_model_key("t1", M),
+            LockKind::Hard,
+            None,
+            None,
+            "model not on plan",
+        );
+        let plan = r.plan(&c, M, Some(&s)).unwrap();
+        assert!(matches!(
+            plan.affinity,
+            AffinityDecision::Failover { ref reason, .. } if reason.starts_with(MODEL_UNSUPPORTED)
+        ));
+        assert_eq!(plan.chain(), keys(&["s1", "s2", "t2", "t3", "x1"]));
+        assert!(reasons_with(&plan, "same org").is_empty());
+    }
+
+    #[test]
+    fn family_soonest_reset_is_smoothed_too() {
+        let mut c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "g1"
+            provider = "antigravity"
+            [[accounts]]
+            id = "g2"
+            provider = "antigravity"
+            [[accounts]]
+            id = "g3"
+            provider = "antigravity"
+
+            [[models]]
+            model = "claude-opus-5-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "antigravity" }
+            "#,
+        )
+        .unwrap();
+        let r = ModelPoolRouter::new(Arc::new(ManualClock::new(t0())));
+        // Family resets g1, g2, g3; g1 has 10% of its family 5h window left.
+        for (id, used5, reset5_h) in [("g1", 90.0, 1), ("g2", 10.0, 2), ("g3", 10.0, 3)] {
+            let mut q = AccountQuota::new(id, SubscriptionProvider::Antigravity, t0());
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilyFiveHour, "claude_gpt"),
+                used5,
+                Some(t0() + Duration::hours(reset5_h)),
+            ));
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+                20.0,
+                Some(t0() + Duration::hours(100)),
+            ));
+            r.quotas().upsert(q);
+        }
+        let plan = r.plan(&c, M, None).unwrap();
+        assert_eq!(plan.tiers[0].strategy, RoutingStrategy::FamilySoonestReset);
+        assert_eq!(plan.chain(), keys(&["g2", "g3", "g1"]));
+        assert_eq!(
+            tier0_reason(&plan, "acct:g1"),
+            "soonest family reset; low 5h headroom"
+        );
+        // A full warm-session bucket goes behind an empty one.
+        c.affinity.max_warm_sessions_per_account = 1;
+        r.bind(M, &sess("w"), "acct:g2");
+        let plan = r.plan(&c, M, None).unwrap();
+        assert_eq!(plan.chain(), keys(&["g3", "g2", "g1"]));
+        assert_eq!(
+            tier0_reason(&plan, "acct:g2"),
+            "soonest family reset; warm session cap"
+        );
+        // Both knobs off: the plain family reset order.
+        c.affinity.max_warm_sessions_per_account = 0;
+        c.affinity.five_hour_headroom_floor_pct = 0.0;
+        assert_eq!(
+            r.plan(&c, M, None).unwrap().chain(),
+            keys(&["g1", "g2", "g3"])
+        );
+    }
+
+    #[test]
+    fn weighted_lb_and_most_remaining_ignore_admission_smoothing() {
+        let (r, _) = router();
+        let mut c = cfg();
+        c.affinity.max_warm_sessions_per_account = 1;
+        // c: under the 5h floor; b and c: three warm sessions each.
+        let mut q = r.quotas().get("c").unwrap();
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            95.0,
+            Some(t0() + Duration::hours(1)),
+        ));
+        r.quotas().upsert(q);
+        for i in 0..3 {
+            r.bind(M, &sess(&format!("on-b-{i}")), "acct:b");
+            r.bind(M, &sess(&format!("on-c-{i}")), "acct:c");
+        }
+        // Weighted round robin picks c (weight 3) first, as it would anyway.
+        c.models[0].tiers[0].strategy = RoutingStrategy::WeightedLb;
+        let plan = r.plan_readonly(&c, M, None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:c", "acct:a", "acct:b", "api:api"]);
+        assert_eq!(tier0_reason(&plan, "acct:c"), "weighted round robin");
+        // Most remaining keeps b (most left, busiest) first.
+        c.models[0].tiers[0].strategy = RoutingStrategy::MostRemaining;
+        let plan = r.plan(&c, M, None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:b", "acct:a", "acct:c", "api:api"]);
+        assert_eq!(tier0_reason(&plan, "acct:b"), "most remaining");
+        // The quota-reset strategy smooths the same accounts.
+        c.models[0].tiers[0].strategy = RoutingStrategy::Soonest7dReset;
+        let plan = r.plan(&c, M, None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:a", "acct:b", "acct:c", "api:api"]);
+        assert_eq!(
+            tier0_reason(&plan, "acct:c"),
+            "soonest 7d reset; low 5h headroom; warm session cap"
+        );
+    }
+
+    #[test]
+    fn a_cold_session_rotates_past_a_low_headroom_account() {
+        let (r, clock) = router();
+        let mut c = cfg();
+        let s = sess("idle-on-a");
+        r.bind(M, &s, "acct:a");
+        clock.advance(Duration::minutes(11));
+        // b would be the natural pick, but its 5h window is nearly spent.
+        let mut q = r.quotas().get("b").unwrap();
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            90.0,
+            Some(r.now() + Duration::hours(1)),
+        ));
+        r.quotas().upsert(q);
+        let plan = r.plan(&c, M, Some(&s)).unwrap();
+        assert!(matches!(
+            plan.affinity,
+            AffinityDecision::ColdRotation { ref from, ref to, .. }
+                if from == "acct:a" && to == "acct:c"
+        ));
+        assert_eq!(plan.chain(), vec!["acct:c", "acct:a", "acct:b", "api:api"]);
+        // Without the floor it rotates onto b.
+        c.affinity.five_hour_headroom_floor_pct = 0.0;
+        assert!(matches!(
+            r.plan(&c, M, Some(&s)).unwrap().affinity,
+            AffinityDecision::ColdRotation { ref to, .. } if to == "acct:b"
+        ));
     }
 }

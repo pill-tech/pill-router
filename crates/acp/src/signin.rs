@@ -43,7 +43,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use crate::error::{AcpError, AcpResult};
 use crate::harness::{MUSE_CREDENTIAL_FILE, account_home};
 use crate::pollers::{
-    PollerRegistry, apply_poll_result_at, persist_plan_tiers, plan_tier_change, with_current_label,
+    META_ORG_REF, PollerRegistry, apply_poll_result_at, persist_plan_tiers, plan_tier_change,
+    with_current_label,
 };
 use crate::util::create_private_dir;
 
@@ -899,6 +900,7 @@ impl SigninManager {
                     Some(id) => {
                         let target = self.existing_account(flow.provider, id)?;
                         self.forget_project_of_another_identity(&target, &cred)?;
+                        self.forget_org_unless_same_identity(&target, &cred)?;
                         self.write_home_credential(&target, &cred)?;
                         self.record_account(
                             flow.provider,
@@ -1110,6 +1112,39 @@ impl SigninManager {
         if forget {
             self.db
                 .delete_account_meta(&account.id, crate::antigravity_project::META_PROJECT_ID)?;
+        }
+        Ok(())
+    }
+
+    /// A re-sign-in that cannot prove it is the same identity (its
+    /// `account_ref` changed, either side has none, or the old vault entry
+    /// is missing or unreadable) may now sit in another provider
+    /// organization: the stored organization is dropped from storage and the
+    /// router's organization board, so org-aware failover never steers by a
+    /// stale one. The next successful poll records the right one.
+    fn forget_org_unless_same_identity(
+        &self,
+        account: &AccountConfig,
+        cred: &OAuthCredential,
+    ) -> AcpResult<()> {
+        let same = match crate::credentials::load_vault_credential(
+            &self.db,
+            &self.vault,
+            account.provider,
+            &account.id,
+        ) {
+            Ok(old) => matches!(
+                (
+                    old.and_then(|c| c.account_ref).as_deref(),
+                    cred.account_ref.as_deref(),
+                ),
+                (Some(a), Some(b)) if a == b
+            ),
+            Err(_) => false,
+        };
+        if !same {
+            self.db.delete_account_meta(&account.id, META_ORG_REF)?;
+            self.pool.orgs().remove(&account.id);
         }
         Ok(())
     }

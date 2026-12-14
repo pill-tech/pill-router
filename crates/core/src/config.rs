@@ -385,9 +385,10 @@ pub struct AffinityConfig {
     /// prefers another. Past it (but within `session_ttl_secs`) the session
     /// moves to the preferred account at its next request.
     pub warm_cache_ttl_secs: u64,
-    /// When a warm session must leave its account, prefer another seat of the
-    /// same provider organization (which shares its prompt cache). Never
-    /// crosses routing priority bands or planner hints.
+    /// When a warm session on a Claude Code seat must leave its account,
+    /// prefer another seat of the same Anthropic organization (which shares
+    /// its prompt cache). Never crosses routing priority bands or planner
+    /// hints; cold sessions and plan refusals are never steered.
     pub prefer_same_org_failover: bool,
     /// For the quota-reset strategies, accounts whose 5h window has less than
     /// this percentage left go after healthier accounts of the same priority

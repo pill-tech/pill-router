@@ -2585,12 +2585,12 @@ impl<'a> Engine<'a> {
             .map(|(_, d)| d);
         // Subscription seats only: the organization whose prompt cache
         // served the reply, as a keyed digest.
-        let org_ref = match (t.api, t.account) {
-            (None, Some(a)) => self.state.router.orgs().get(&a.id),
-            _ => None,
-        };
-        let org_cohort =
-            diagnostics::commit_org_cohort(&self.state.vault, private, org_ref.as_deref());
+        let org_cohort = diagnostics::target_org_cohort(
+            &self.state.vault,
+            self.state.router.orgs(),
+            private,
+            &t.key,
+        );
         CommitDiag {
             private,
             cache_cohort: diagnostics::cache_cohort(&self.state.vault, transport, &lane),
