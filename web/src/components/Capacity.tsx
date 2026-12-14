@@ -7,8 +7,10 @@ import {
   WALL_AT,
   backAt,
   glyphOf,
+  isResting,
   isStale,
   poolSegments,
+  priorityTag,
   scopeDivergence,
   shortFill,
   wallSections,
@@ -74,7 +76,17 @@ export function PoolStrips({ accounts, provider }: { accounts: AccountCapacity[]
 
 // ------------------------------------------------------------------ state
 
-export function StateMark({ state, low }: { state: AccountState; low?: boolean }) {
+/** The state word of an account. A resting account reads `⊘ Resting` in the muted ink, never Signal. */
+export function StateMark({ state, low, resting }: { state: AccountState; low?: boolean; resting?: boolean }) {
+  if (resting)
+    return (
+      <span className="st st-rest">
+        <span className="st-g" aria-hidden="true">
+          ⊘
+        </span>
+        Resting
+      </span>
+    )
   const tone = STATE_TONE[state]
   return (
     <span className={state === "needs_signin" ? `st st-${tone} st-crit` : `st st-${tone}`}>
@@ -114,8 +126,10 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
   const stale = isStale(cap.updated_at, now)
   const back = backAt(cap.unlock_at, now)
   const split = scopeDivergence(cap)
-  const tone = STATE_TONE[cap.state]
+  const resting = isResting(cap)
+  const tone = resting ? "resting" : STATE_TONE[cap.state]
   const plan = cap.plan_tier || account?.plan_tier
+  const prio = priorityTag(cap)
   return (
     <div className={stale ? "arow2 is-stale" : "arow2"} data-account={cap.account_id}>
       <div className="a-id">
@@ -124,7 +138,8 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
         </button>
         <span className="a-tags">
           {plan ? <span className="a-plan">{planName(plan)}</span> : null}
-          {isNext ? <span className="tag tag-line a-next">Next</span> : null}
+          {isNext && !resting ? <span className="tag tag-line a-next">Next</span> : null}
+          {prio ? <span className="tag tag-mu a-prio">{prio}</span> : null}
         </span>
       </div>
       <div className="a-bars">
@@ -142,8 +157,8 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
         </span>
       </div>
       <div className="a-st">
-        <StateMark state={cap.state} low={cap.low} />
-        {back && tone !== "ready" ? <span className="a-sub num">back {back}</span> : null}
+        <StateMark state={cap.state} low={cap.low} resting={resting} />
+        {back && tone !== "ready" && !resting ? <span className="a-sub num">back {back}</span> : null}
         {split ? <span className="a-sub">{split}</span> : null}
         {!cap.quota_known && tone !== "blocked" ? <span className="a-sub">Not checked yet</span> : null}
         {stale ? <span className="a-sub a-stale">Checked {ago(cap.updated_at, now)}</span> : null}
@@ -263,6 +278,7 @@ function countsLine(p: ProviderCapacity): string {
   const parts = [`${c.ready} ready`]
   if (c.waiting_5h) parts.push(`${c.waiting_5h} waiting`)
   if (c.week_spent + c.group_spent) parts.push(`${c.week_spent + c.group_spent} spent`)
+  if (c.resting) parts.push(`${c.resting} resting`)
   if (c.needs_signin + c.locked) parts.push(`${c.needs_signin + c.locked} blocked`)
   return parts.join(" · ")
 }

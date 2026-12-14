@@ -1,10 +1,13 @@
-import { deriveAccountCapacity, deriveProviderCapacity } from "../lib/capacity"
+import { deriveAccountCapacity, deriveProviderCapacity, isResting, priorityOf, tierWeight } from "../lib/capacity"
 import { PROVIDERS, providerName } from "../lib/format"
 import { runwayLabel, sortRunway } from "../lib/runway"
 import { ApiError } from "./errors"
 import type {
   Account,
   AccountCapacity,
+  ActivityEvent,
+  ActivityEventKind,
+  ActivityEventsPage,
   AccountGrant,
   AccountSwimlane,
   ActiveWildcard,
@@ -37,6 +40,8 @@ import type {
   RoutePreview,
   RouteSource,
   RouteTestReport,
+  RoutingPriority,
+  ResetPreview,
   Runway,
   SeriesMoney,
   SigninProviderStatus,
@@ -48,6 +53,7 @@ import type {
   UsageSeriesPoint,
   UsageTotals,
   WasteRisk,
+  WhatIfDelta,
 } from "./types"
 
 const H = 3_600_000
@@ -82,6 +88,7 @@ interface Seed {
   lockH?: number
   /** Hours until a hard lock (out of quota) ends. */
   hardLockH?: number
+  priority?: RoutingPriority
 }
 
 const fam = (used: { cg5: number; cg7: number; g5: number; g7: number }, h: { cg5: number; cg7: number; g5: number; g7: number }) => [
@@ -103,6 +110,8 @@ const AG_FLEET: Seed[] = Array.from({ length: 14 }, (_, i): Seed => {
   if (n === 12) return { id, provider: "antigravity", label, plan: "ultra", lockH: 0.6, buckets: fam({ cg5: 30, cg7: 45, g5: 20, g7: 40 }, hours) }
   // Out of quota while the last poll still reads under 100%, so only the hard lock holds it back.
   if (n === 13) return { id, provider: "antigravity", label, plan: "ultra", hardLockH: 6, buckets: fam({ cg5: 85, cg7: 60, g5: 70, g7: 55 }, hours) }
+  // Set to rest: healthy windows, all of it out of reach.
+  if (n === 6) return { id, provider: "antigravity", label, plan: "ultra", priority: "rest", buckets: fam({ cg5: 10, cg7: 30, g5: 5, g7: 25 }, hours) }
   if (k === 2) return { id, provider: "antigravity", label, plan: "ultra", buckets: fam({ cg5: 100, cg7: 40 + i, g5: 100, g7: 30 }, hours) }
   if (k === 4) return { id, provider: "antigravity", label, plan: "ultra", buckets: fam({ cg5: 20, cg7: 100, g5: 10, g7: 100 }, hours) }
   return { id, provider: "antigravity", label, plan: "ultra", buckets: fam({ cg5: 15 + i * 4, cg7: 25 + i * 3, g5: 5 + i * 2, g7: 20 + i * 2 }, hours) }
@@ -110,10 +119,10 @@ const AG_FLEET: Seed[] = Array.from({ length: 14 }, (_, i): Seed => {
 
 const SEEDS: Seed[] = [
   { id: "cc-max-1", provider: "claude_code", label: "Claude Max #1", plan: "max_20x", buckets: [bucket("five_hour", 34, 2.17), bucket("seven_day", 72, 117), bucket("scoped_weekly:fable", 80, 117, { allowance_of_weekly: 0.5 })] },
-  // Low: a nearly spent week.
-  { id: "cc-max-2", provider: "claude_code", label: "Claude Max #2", plan: "max_20x", buckets: [bucket("five_hour", 58, 3.67), bucket("seven_day", 96, 40), bucket("scoped_weekly:fable", 97, 40, { allowance_of_weekly: 0.5 })] },
-  // Stale: last polled 40 minutes ago.
-  { id: "cc-max-3", provider: "claude_code", label: "Claude Max #3", plan: "max_20x", http: true, checkedH: -0.67, buckets: [bucket("five_hour", 12, 4.83), bucket("seven_day", 49, 141), bucket("scoped_weekly:fable", 66, 141, { allowance_of_weekly: 0.5 })] },
+  // Low: a nearly spent week, used first to finish it off.
+  { id: "cc-max-2", provider: "claude_code", label: "Claude Max #2", plan: "max_20x", priority: "use_first", buckets: [bucket("five_hour", 58, 3.67), bucket("seven_day", 96, 40), bucket("scoped_weekly:fable", 97, 40, { allowance_of_weekly: 0.5 })] },
+  // Stale: last polled 40 minutes ago. Saved for last.
+  { id: "cc-max-3", provider: "claude_code", label: "Claude Max #3", plan: "max_20x", priority: "save_for_last", http: true, checkedH: -0.67, buckets: [bucket("five_hour", 12, 4.83), bucket("seven_day", 49, 141), bucket("scoped_weekly:fable", 66, 141, { allowance_of_weekly: 0.5 })] },
   { id: "cc-max-4", provider: "claude_code", label: "Claude Max #4", plan: "max_20x", signin: true },
   // Scoped divergence: the Opus weekly is spent while the general week and Sonnet are healthy.
   { id: "cc-max-5", provider: "claude_code", label: "Claude Max #5", plan: "max_20x", buckets: [bucket("five_hour", 64, 1.08), bucket("seven_day", 35, 160), bucket("scoped_weekly:omelette", 100, 61, { allowance_of_weekly: 0.5 }), bucket("scoped_weekly:sonnet", 40, 160, { allowance_of_weekly: 0.5 }), bucket("scoped_weekly:fable", 75, 160, { allowance_of_weekly: 0.5 })] },
@@ -332,6 +341,82 @@ const state = {
     { id: "mcp-dash", name: "Dashboard", token_hint: "prm_…e4a2", scope: "read_only", expires_at: at(24 * 30), created_at: at(-24 * 3) },
   ] as McpTokenRecord[],
   flows: new Map<string, { provider: Provider; label: string; accountId?: string; http: boolean }>(),
+  events: [] as ActivityEvent[],
+}
+
+// ---------------------------------------------------------------- activity events
+
+type EventSeed = Omit<ActivityEvent, "id" | "ts"> & { h: number }
+
+/** Plain-English history spanning every kind, oldest first, worded like the router's own summaries. */
+const EVENT_SEEDS: EventSeed[] = [
+  { h: -70, kind: "signin_alert", severity: "info", provider: "antigravity", account_id: "ag-ultra-1", summary: "Antigravity Ultra #1 is signed in and ready" },
+  { h: -60, kind: "account_control", severity: "info", provider: "claude_code", account_id: "cc-max-3", summary: "Claude Max #3 set to Save for last", detail: { change: "routing_priority", from: "normal", to: "save_for_last" } },
+  { h: -52, kind: "reset_redeemed", severity: "info", provider: "claude_code", account_id: "cc-max-3", summary: "Used a banked reset on Claude Max #3 (auto)" },
+  { h: -40, kind: "account_switch", severity: "info", provider: "claude_code", account_id: "cc-max-1", model: "claude-opus-5-5", summary: "Switched claude-opus-5-5 from Claude Max #2 to Claude Max #1" },
+  { h: -36, kind: "quota_lock", severity: "warn", provider: "codex", account_id: "codex-pro-2", model: "gpt-6-astra", summary: "OpenAI Pro #2 reached its limit for gpt-6-astra; paused until Fri 09:00" },
+  { h: -30, kind: "paid_api_spill", severity: "warn", provider: "openai-api", model: "gpt-6-astra", target: "api:openai-api", summary: "No subscription account could serve gpt-6-astra, so paid API OpenAI API took over" },
+  { h: -26, kind: "account_control", severity: "info", provider: "antigravity", account_id: "ag-ultra-6", summary: "Antigravity Ultra #6 is resting and takes no requests", detail: { change: "routing_priority", from: "normal", to: "rest" } },
+  { h: -22, kind: "account_switch", severity: "info", provider: "antigravity", account_id: "ag-ultra-3", model: "gemini-4-neon", summary: "Switched gemini-4-neon from Antigravity Ultra #6 to Antigravity Ultra #3" },
+  { h: -20, kind: "signin_alert", severity: "warn", provider: "antigravity", account_id: "ag-ultra-9", summary: "Antigravity Ultra #9 needs to be signed in again" },
+  { h: -18, kind: "account_control", severity: "info", provider: "claude_code", account_id: "cc-max-2", summary: "Claude Max #2 set to Use first", detail: { change: "routing_priority", from: "normal", to: "use_first" } },
+  { h: -16, kind: "account_switch", severity: "info", provider: "claude_code", account_id: "cc-max-5", model: "claude-sonnet-5-5", summary: "Switched claude-sonnet-5-5 from Claude Max #1 to Claude Max #5" },
+  { h: -14, kind: "quota_lock", severity: "warn", provider: "antigravity", account_id: "ag-ultra-13", model: "gemini-4-neon", summary: "Antigravity Ultra #13 reached its limit for gemini-4-neon; paused for now" },
+  { h: -12, kind: "reset_redeemed", severity: "error", provider: "codex", account_id: "codex-pro-1", summary: "A banked reset on OpenAI Pro #1 was refused by the provider" },
+  { h: -10, kind: "signin_alert", severity: "warn", provider: "antigravity", account_id: "ag-ultra-15", summary: "Antigravity Ultra #15 needs to be signed in again" },
+  { h: -8, kind: "account_switch", severity: "info", provider: "codex", account_id: "codex-pro-1", model: "gpt-6-astra", summary: "Switched gpt-6-astra from OpenAI Pro #2 to OpenAI Pro #1" },
+  { h: -7, kind: "paid_api_spill", severity: "warn", provider: "anthropic-api", model: "claude-opus-5-5", target: "api:anthropic-api", summary: "No subscription account could serve claude-opus-5-5, so paid API Anthropic API took over" },
+  { h: -6, kind: "signin_alert", severity: "warn", provider: "claude_code", account_id: "cc-max-4", summary: "Claude Max #4 needs to be signed in again" },
+  { h: -5, kind: "quota_lock", severity: "warn", provider: "codex", account_id: "codex-pro-1", model: "gpt-6-astra", summary: "OpenAI Pro #1 reached its limit for gpt-6-astra; paused for now" },
+  { h: -4, kind: "account_switch", severity: "info", provider: "claude_code", account_id: "cc-max-2", model: "claude-opus-5-5", summary: "Switched claude-opus-5-5 from Claude Max #1 to Claude Max #2" },
+  { h: -3, kind: "signin_alert", severity: "warn", provider: "antigravity", account_id: "ag-ultra-2", summary: "Antigravity Ultra #2 needs to be verified with its provider before it can serve again" },
+  { h: -2.5, kind: "account_switch", severity: "info", provider: "antigravity", account_id: "ag-ultra-1", model: "gemini-4-neon", summary: "Switched gemini-4-neon from Antigravity Ultra #4 to Antigravity Ultra #1" },
+  { h: -2, kind: "paid_api_spill", severity: "warn", provider: "openai-api", model: "gpt-6-astra", target: "api:openai-api", summary: "No subscription account could serve gpt-6-astra, so paid API OpenAI API took over" },
+  { h: -1.2, kind: "quota_lock", severity: "warn", provider: "antigravity", account_id: "ag-ultra-12", model: "gemini-4-neon", summary: "Antigravity Ultra #12 kept failing for gemini-4-neon; paused for a few minutes" },
+  { h: -0.5, kind: "account_switch", severity: "info", provider: "claude_code", account_id: "cc-max-1", model: "claude-sonnet-5-5", summary: "Switched claude-sonnet-5-5 from Claude Max #2 to Claude Max #1" },
+  { h: -0.2, kind: "account_switch", severity: "info", provider: "codex", account_id: "codex-pro-1", model: "gpt-6-astra", summary: "Switched gpt-6-astra from OpenAI Pro #1 to OpenAI Pro #2" },
+]
+
+state.events = EVENT_SEEDS.map(({ h, ...e }, i) => ({ ...e, id: i + 1, ts: at(h) }))
+
+/** Appends an event as the router records one: next id, now. */
+function recordEvent(e: Omit<ActivityEvent, "id" | "ts">) {
+  const id = (state.events[state.events.length - 1]?.id ?? 0) + 1
+  state.events.push({ ...e, id, ts: new Date().toISOString() })
+}
+
+const EVENT_KINDS: ActivityEventKind[] = ["account_switch", "quota_lock", "reset_redeemed", "paid_api_spill", "signin_alert", "account_control"]
+const PRIORITIES: RoutingPriority[] = ["use_first", "normal", "save_for_last", "rest"]
+const PRIORITY_LABEL: Record<RoutingPriority, string> = { use_first: "Use first", normal: "Normal", save_for_last: "Save for last", rest: "Rest" }
+const BAND: Record<RoutingPriority, number> = { use_first: 0, normal: 1, save_for_last: 2, rest: 3 }
+
+/** `GET /api/events`: newest first, filtered, paged by id like the router. */
+function eventsPage(q: URLSearchParams): ActivityEventsPage {
+  const rawLimit = q.get("limit")
+  const limit = rawLimit == null ? 50 : Number(rawLimit)
+  if (!Number.isInteger(limit)) throw invalid("argument `limit`: expected a whole number")
+  const n = Math.max(1, Math.min(200, limit))
+  const kind = q.get("kind")
+  if (kind && !EVENT_KINDS.includes(kind as ActivityEventKind)) throw invalid(`\`kind\` must be one of ${EVENT_KINDS.join(", ")}`)
+  const before = q.get("before_id")
+  const beforeId = before == null ? null : Number(before)
+  if (beforeId !== null && !Number.isInteger(beforeId)) throw invalid("argument `before_id`: expected a whole number")
+  const since = q.get("since")
+  const sinceMs = since ? Date.parse(since) : null
+  if (since && Number.isNaN(sinceMs)) throw invalid("argument `since`: expected an RFC 3339 time")
+  const match = [...state.events]
+    .reverse()
+    .filter(
+      (e) =>
+        (!kind || e.kind === kind) &&
+        (!q.get("account_id") || e.account_id === q.get("account_id")) &&
+        (!q.get("provider") || e.provider === q.get("provider")) &&
+        (beforeId === null || e.id < beforeId) &&
+        (sinceMs === null || Date.parse(e.ts) >= sinceMs!),
+    )
+  const events = match.slice(0, n)
+  const has_more = match.length > n
+  return { events, has_more, next_before_id: has_more ? events[events.length - 1]!.id : null }
 }
 
 if (typeof window !== "undefined") {
@@ -352,6 +437,7 @@ function seedAccount(s: Seed): Account {
     label: s.label,
     plan_tier: s.plan,
     enabled: true,
+    routing_priority: s.priority ?? "normal",
     http_oauth_enabled: !!s.http,
     http_oauth_supported: s.provider === "claude_code" || s.provider === "codex",
     status: s.signin ? "needs_signin" : s.verify ? "validation_required" : "active",
@@ -439,9 +525,10 @@ function demoCaps(): AccountCapacity[] {
     return { ...c, calibrated: measured, calibration_source: measured ? ("measured" as const) : ("nominal" as const) }
   })
   for (const p of PROVIDERS) {
+    // Priority bands first (resting accounts serve nothing), then the soonest weekly reset.
     const ready = caps
-      .filter((c) => c.provider === p && c.state === "ready")
-      .sort((x, y) => Date.parse(x.week_resets_at ?? at(999)) - Date.parse(y.week_resets_at ?? at(999)))
+      .filter((c) => c.provider === p && c.state === "ready" && !isResting(c))
+      .sort((x, y) => BAND[priorityOf(x)] - BAND[priorityOf(y)] || Date.parse(x.week_resets_at ?? at(999)) - Date.parse(y.week_resets_at ?? at(999)))
     ready.forEach((c, i) => (c.route_rank = i)) // 0 = next to serve, as the router ranks
   }
   return caps
@@ -508,8 +595,15 @@ function laneOf(a: SimAcct, t: number): LaneState {
   return "ready"
 }
 
+/** A what-if: demand scaled, accounts taken offline, one banked reset used at once in place of the plan's. */
+interface SimOpts {
+  mult?: number
+  offline?: ReadonlySet<string>
+  preview?: string | null
+}
+
 /** Hour-by-hour run of one provider's pool against forecast demand, with or without planned resets. */
-function simulate(p: Provider, horizon: number, withResets: boolean, caps: AccountCapacity[]): SimRun {
+function simulate(p: Provider, horizon: number, withResets: boolean, caps: AccountCapacity[], o: SimOpts = {}): SimRun {
   const accts: SimAcct[] = caps
     .filter((c) => c.provider === p && c.enabled)
     .map((c) => {
@@ -522,18 +616,24 @@ function simulate(p: Provider, horizon: number, withResets: boolean, caps: Accou
         sr: ms(c.short_resets_at),
         wr: ms(c.week_resets_at),
         lockUntil: lock?.kind === "hard" ? ms(lock.until) : null,
-        active: c.quota_known && c.state !== "needs_signin" && c.state !== "disabled",
+        // Resting and offline accounts serve nothing, as in the router's forecast.
+        active: c.quota_known && c.state !== "needs_signin" && c.state !== "disabled" && !isResting(c) && !o.offline?.has(c.account_id),
       }
     })
   const total = accts.reduce((x, a) => x + a.cap.tier_weight, 0)
-  const grants = withResets
+  const previewed = o.preview ? GRANTS.find((x) => x.grant.id === o.preview) : undefined
+  const grants = o.preview
+    ? previewed && previewed.provider === p
+      ? [{ t: NOW, account: previewed.accountId, restarts: previewed.grant.restarts_week }]
+      : []
+    : withResets
     ? recommendations().flatMap((r) => {
         const t = r.provider === p && r.effective_mode !== "hold" && r.action.type !== "hold" ? (r.action.type === "spend_now" ? NOW : ms(r.scheduled_at)) : null
         const g = GRANTS.find((x) => x.grant.id === r.grant_id)?.grant
         return t !== null && g ? [{ t, account: r.account_id, restarts: g.restarts_week }] : []
       })
     : []
-  const rate = dailyUsd(p) / 24 / AVG_SHAPE
+  const rate = (dailyUsd(p) / 24 / AVG_SHAPE) * (o.mult ?? 1)
   const t0 = floorHour(NOW)
   const hours: SimHour[] = []
   const events: SimRun["events"] = []
@@ -739,7 +839,48 @@ function inGroup(c: AccountCapacity | undefined, group: string | null): boolean 
   return !!c && (c.scoped_caps.some((x) => x.scope === group) || c.families.some((f) => f.family === group))
 }
 
-function detailedForecast(horizon: number, provider: Provider | null, group: string | null): DetailedForecast {
+/** Runway and paid-API figures of two runs, worded like the router's what-if delta. */
+function deltaOf(before: SimRun[], after: SimRun[], api: boolean[]): Omit<WhatIfDelta, "summary"> & { summary: string } {
+  const first = (runs: SimRun[]) => {
+    const hs = runs.map((r) => r.hours.findIndex((h) => h.unmet > 0.01)).filter((i) => i >= 0)
+    return hs.length ? Math.min(...hs) : null
+  }
+  const dry = (runs: SimRun[]) => {
+    const n = Math.max(0, ...runs.map((r) => r.hours.length))
+    let c = 0
+    for (let i = 0; i < n; i++) if (runs.some((r) => (r.hours[i]?.unmet ?? 0) > 0.01)) c++
+    return c
+  }
+  const paid = (runs: SimRun[]) => runs.reduce((x, r, i) => x + (api[i] ? r.hours.reduce((y, h) => y + h.unmet, 0) : 0), 0)
+  const hasApi = api.some(Boolean)
+  const gained = dry(before) - dry(after)
+  const pb = hasApi ? r2(paid(before)) : 0
+  const pa = hasApi ? r2(paid(after)) : 0
+  const pd = hasApi ? r2(pa - pb) : 0
+  const spanOf = (h: number) => {
+    const n = Math.round(Math.abs(h))
+    const d = Math.floor(n / 24)
+    const r = n % 24
+    return d === 0 ? `${r}h` : r === 0 ? `${d}d` : `${d}d ${r}h`
+  }
+  const g = Math.round(gained)
+  const parts = [g >= 1 ? `+${spanOf(g)} runway` : g <= -1 ? `\u2212${spanOf(g)} runway` : "Same runway"]
+  if (hasApi) {
+    const d = Math.round(pd)
+    parts.push(d <= -1 ? `\u2212$${-d} paid API` : d >= 1 ? `+$${d} paid API` : "same paid API")
+  }
+  return {
+    runway_before_hours: first(before),
+    runway_after_hours: first(after),
+    hours_gained: gained,
+    paid_api_before_usd: pb,
+    paid_api_after_usd: pa,
+    paid_api_delta_usd: pd,
+    summary: parts.join(" \u00b7 "),
+  }
+}
+
+function detailedForecast(horizon: number, provider: Provider | null, group: string | null, w: SimOpts | null = null): DetailedForecast {
   const caps = demoCaps()
   // Like the router: a group narrows the simulated pool to the accounts reporting it. Without a provider only
   // providers with such an account are charted; a provider asked for by name is charted even with none (0%).
@@ -753,9 +894,20 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
   let first1: number | null = null
   let spill0 = 0
   let spill1 = 0
+  const wiBefore: SimRun[] = []
+  const wiAfter: SimRun[] = []
+  const wiApi: boolean[] = []
   for (const p of providers) {
-    const wo = simulate(p, horizon, false, inPool)
-    const wi = simulate(p, horizon, true, inPool)
+    // A what-if: one pass with no planned resets. With a previewed reset, against the same what-if without it;
+    // without one, against the live forecast, and both chart lines are the what-if.
+    const base = w ? simulate(p, horizon, false, inPool, { ...w, preview: null }) : null
+    const wo = w ? base! : simulate(p, horizon, false, inPool)
+    const wi = w ? (w.preview ? simulate(p, horizon, false, inPool, w) : base!) : simulate(p, horizon, true, inPool)
+    if (w) {
+      wiBefore.push(w.preview ? base! : simulate(p, horizon, false, inPool))
+      wiAfter.push(wi)
+      wiApi.push(apiFallback(p))
+    }
     series[p] = hourPoints(p, wo, wi)
     const total = wi.accts.reduce((x, a) => x + a.cap.tier_weight, 0)
     const byId = new Map(caps.map((c) => [c.account_id, c]))
@@ -783,8 +935,8 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
       }
     }
     // Paid API spill counts provider-wide, as the router does.
-    const sw = group ? simulate(p, horizon, false, caps) : wo
-    const sb = group ? simulate(p, horizon, true, caps) : wi
+    const sw = group ? simulate(p, horizon, false, caps, w ? { ...w, preview: null } : {}) : wo
+    const sb = group ? (w ? simulate(p, horizon, false, caps, w) : simulate(p, horizon, true, caps)) : wi
     const f0 = sw.hours.find((h) => h.unmet > 0.01)?.t ?? null
     const f1 = sb.hours.find((h) => h.unmet > 0.01)?.t ?? null
     if (f0 !== null && (first0 === null || f0 < first0)) first0 = f0
@@ -833,6 +985,56 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
       { tier_key: "antigravity:ultra", kind: "seven_day", usd_per_window: 10 * USD_WEEK.antigravity, source: "nominal", accounts: 0 },
       { tier_key: "muse:standard", kind: "seven_day", usd_per_window: USD_WEEK.muse, source: "nominal", accounts: 0 },
     ],
+    ...(w
+      ? {
+          what_if: {
+            demand_multiplier: w.mult ?? 1,
+            offline_accounts: [...(w.offline ?? [])].sort(),
+            preview_grant_id: w.preview ?? null,
+            delta: deltaOf(wiBefore, wiAfter, wiApi),
+          },
+        }
+      : {}),
+  }
+}
+
+/** `POST /api/resets/{id}/spend?dry_run=1`: the same grant used now, against not using it. Nothing changes. */
+function resetPreview(id: string): ResetPreview {
+  const acct = state.accounts.find((a) => a.grants.some((g) => g.id === id))
+  if (!acct) throw notFound(`grant \`${id}\``)
+  const g = acct.grants.find((x) => x.id === id)!
+  const caps = demoCaps()
+  const horizon = HORIZON_DAYS * 24
+  const before = simulate(acct.provider, horizon, false, caps)
+  const after = simulate(acct.provider, horizon, false, caps, { preview: id })
+  const d = deltaOf([before], [after], [apiFallback(acct.provider)])
+  const onHold = effectiveMode({ id }, acct.provider) === "hold"
+  const resting = (acct.routing_priority ?? "normal") === "rest"
+  const usd = USD_WEEK[acct.provider] * tierWeight(acct.plan_tier)
+  const week = acct.buckets.find((b) => b.key === "seven_day")
+  const recovered = r2(((week?.used_pct ?? 50) / 100) * usd)
+  let summary = d.summary
+  if (resting) summary = "This account is set to rest: using this reset refills it, but nothing draws on it until it is back in rotation"
+  if (onHold) summary += ". It is on hold, so it will not be used until its policy changes"
+  if (resting || onHold) summary += "."
+  return {
+    dry_run: true,
+    grant_id: id,
+    account_id: acct.id,
+    provider: acct.provider,
+    label: g.label,
+    redeemable_now: g.usable_now,
+    on_hold: onHold,
+    runway_before_hours: d.runway_before_hours,
+    runway_after_hours: d.runway_after_hours,
+    hours_gained: d.hours_gained,
+    paid_api_before_usd: d.paid_api_before_usd,
+    paid_api_after_usd: d.paid_api_after_usd,
+    paid_api_delta_usd: d.paid_api_delta_usd,
+    recovered_usd: recovered,
+    weekly_giveback_usd: g.gives_back_weekly ? r2(usd * 0.1) : 0,
+    forfeited_refill_usd: g.restarts_week ? r2(usd * 0.15) : 0,
+    summary,
   }
 }
 
@@ -999,6 +1201,8 @@ function plainSkip(code: string): string {
       return "Spend cap reached"
     case "NO_KEYS":
       return "No API key"
+    case "RESTING":
+      return "Resting"
     case "MODEL_UNSUPPORTED":
       return "Model not on this plan"
     case "EXHAUSTED":
@@ -1029,7 +1233,8 @@ function preview(model: string, caps: AccountCapacity[], session?: string): Rout
       continue
     }
     const c = byId.get(key.slice(5))
-    if (!c || c.state === "ready") chain.push(key)
+    if (c && isResting(c)) skip(key, "RESTING", null)
+    else if (!c || c.state === "ready") chain.push(key)
     else if (c.state === "waiting_5h") skip(key, "EXHAUSTED:five_hour", c.unlock_at)
     else if (c.state === "week_spent") skip(key, "EXHAUSTED:seven_day", c.unlock_at)
     else if (c.state === "group_spent") skip(key, "EXHAUSTED:scoped_weekly", c.unlock_at)
@@ -1403,19 +1608,28 @@ function routeTest(model: string, session?: string): RouteTestReport {
         if (!a.enabled) tierSkipped.push([`acct:${a.id}`, "DISABLED"])
         else if (a.needs_signin) tierSkipped.push([`acct:${a.id}`, "NEEDS_SIGNIN"])
         else if (a.validation_required) tierSkipped.push([`acct:${a.id}`, "VALIDATION_REQUIRED"])
+        else if (priorityOf(a) === "rest") tierSkipped.push([`acct:${a.id}`, "RESTING"])
         else {
           const weekly = a.buckets.find((b) => b.key === "seven_day" || b.key.startsWith("family_seven_day")) ?? a.buckets[0]
           cands.push({ a, rem: 100 - (weekly?.used_pct ?? 0), resetsAt: Date.parse(weekly?.resets_at ?? at(999)) })
         }
       }
-      cands.sort((x, y) => (t.strategy === "most_remaining" ? y.rem - x.rem : x.resetsAt - y.resetsAt))
+      // Priority bands first, the tier's strategy within each band.
+      cands.sort((x, y) => BAND[priorityOf(x.a)] - BAND[priorityOf(y.a)] || (t.strategy === "most_remaining" ? y.rem - x.rem : x.resetsAt - y.resetsAt))
       chain.push(...cands.map((c) => `acct:${c.a.id}`))
       skipped.push(...tierSkipped)
       tiers.push({
         tier_index: i,
         strategy: t.strategy,
         provider: pool.provider,
-        candidates: cands.map((c) => ({ account_id: c.a.id, provider: c.a.provider, wait_ms: null, remaining_pct: c.rem, hint_weight: 1, reason: "eligible" })),
+        candidates: cands.map((c) => ({
+          account_id: c.a.id,
+          provider: c.a.provider,
+          wait_ms: null,
+          remaining_pct: c.rem,
+          hint_weight: 1,
+          reason: priorityOf(c.a) === "use_first" ? "eligible; use first" : priorityOf(c.a) === "save_for_last" ? "eligible; save for last" : "eligible",
+        })),
         skipped: tierSkipped,
       })
     } else {
@@ -1524,12 +1738,21 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     return usageSeries(hours, group)
   }
   if (path === "/api/accounts" && method === "GET") return { accounts: accountsView() }
+  if (path === "/api/events" && method === "GET") return eventsPage(q)
   if (path === "/api/forecast") {
     const hh = q.get("horizon_hours")
     const horizon = hh ? Math.max(1, Math.min(720, Number(hh))) : Math.min(30, Math.max(1, Number(q.get("days") ?? 7))) * 24
     const provider = (q.get("provider") as Provider | null) || null
     if (provider && !PROVIDERS.includes(provider)) throw invalid(`unknown provider \`${provider}\``)
-    return detailedForecast(horizon, provider, q.get("group") || null)
+    const dm = q.get("demand_multiplier")
+    const mult = dm == null || dm === "" ? 1 : Number(dm)
+    if (!Number.isFinite(mult) || mult < 0.25 || mult > 4) throw invalid("`demand_multiplier` must be between 0.25 and 4")
+    const offline = new Set((q.get("offline_accounts") ?? "").split(",").map((x) => x.trim()).filter(Boolean))
+    for (const id of offline) if (!state.accounts.some((a) => a.id === id)) throw notFound(`account \`${id}\``)
+    const pg = q.get("preview_grant_id") || null
+    if (pg && !state.accounts.some((a) => a.grants.some((g) => g.id === pg))) throw notFound(`grant \`${pg}\``)
+    const what = mult !== 1 || offline.size > 0 || pg !== null ? { mult, offline, preview: pg } : null
+    return detailedForecast(horizon, provider, q.get("group") || null, what)
   }
   if (path === "/api/resets" && method === "GET") {
     return {
@@ -1557,7 +1780,9 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     return { policy: policyView() }
   }
   if (seg[1] === "resets" && seg[3] === "spend" && method === "POST") {
-    const id = seg[2]!
+    const id = decodeURIComponent(seg[2]!)
+    const dry = q.get("dry_run")
+    if (dry === "1" || dry === "true") return resetPreview(id)
     const acct = state.accounts.find((a) => a.grants.some((g) => g.id === id))
     if (!acct) throw notFound(`grant \`${id}\``)
     if (effectiveMode({ id }, acct.provider) === "hold") throw invalid(`grant \`${id}\` is on hold; change its policy first`)
@@ -1567,6 +1792,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     for (const bk of acct.buckets) if (g.clears.some((c) => bk.key.startsWith(c))) bk.used_pct = 0
     const rec: Redemption = { request_id: `rdm-${rid().slice(0, 4)}`, grant_id: id, account_id: acct.id, status: "redeemed", detail: `${g.label} applied`, attempts: 1, trigger: "manual", created_at: at(0), updated_at: at(0) }
     state.redemptions.unshift(rec)
+    recordEvent({ kind: "reset_redeemed", severity: "info", provider: acct.provider, account_id: acct.id, summary: `Used a banked reset on ${acct.label} (by hand)` })
     return { redemption: rec }
   }
   if (path === "/api/models" && method === "GET") {
@@ -1690,17 +1916,36 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
         if (/[\u0000-\u001f\u007f-\u009f]/.test(label)) throw invalid("`label` cannot contain control characters")
         if ([...label].length > 128) throw invalid("`label` is longer than 128 characters")
       }
-      if (label === undefined && typeof b.enabled !== "boolean" && typeof b.http_oauth_enabled !== "boolean") {
-        throw invalid("pass `label`, `enabled` and/or `http_oauth_enabled`")
+      let priority: RoutingPriority | undefined
+      if (b.routing_priority !== undefined && b.routing_priority !== null) {
+        const p = String(b.routing_priority).trim().toLowerCase() as RoutingPriority
+        if (!PRIORITIES.includes(p)) throw invalid(`\`routing_priority\` must be one of ${PRIORITIES.join(", ")}`)
+        priority = p
+      }
+      if (label === undefined && typeof b.enabled !== "boolean" && typeof b.http_oauth_enabled !== "boolean" && priority === undefined) {
+        throw invalid("pass `label`, `enabled`, `http_oauth_enabled` and/or `routing_priority`")
       }
       if (typeof b.http_oauth_enabled === "boolean") {
         if (!a.http_oauth_supported) throw new ApiError(422, "compliance_violation", `${a.provider} is ACP-only`)
         a.http_oauth_enabled = b.http_oauth_enabled
       }
       if (label !== undefined) a.label = label
-      if (typeof b.enabled === "boolean") {
+      if (typeof b.enabled === "boolean" && b.enabled !== a.enabled) {
         a.enabled = b.enabled
         a.status = b.enabled ? (a.needs_signin ? "needs_signin" : a.validation_required ? "validation_required" : "active") : "disabled"
+        recordEvent({ kind: "account_control", severity: "info", provider: a.provider, account_id: a.id, summary: `${a.label} turned ${b.enabled ? "on" : "off"}` })
+      }
+      if (priority !== undefined && priority !== priorityOf(a)) {
+        const from = priorityOf(a)
+        a.routing_priority = priority
+        recordEvent({
+          kind: "account_control",
+          severity: "info",
+          provider: a.provider,
+          account_id: a.id,
+          summary: priority === "rest" ? `${a.label} is resting and takes no requests` : `${a.label} set to ${PRIORITY_LABEL[priority]}`,
+          detail: { change: "routing_priority", from, to: priority },
+        })
       }
       return a
     }

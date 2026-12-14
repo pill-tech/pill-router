@@ -2,10 +2,11 @@ import { useState } from "react"
 import type { Account, AccountCapacity, ApiProvider, ModelRoute, OverviewResponse, PoolCapacitySnapshot, ResetsResponse, RoutePreview } from "../api/types"
 import { isDemo } from "../api/client"
 import { AccountDrawer } from "../components/AccountDrawer"
+import { ActivityLog } from "../components/ActivityLog"
 import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
 import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
-import { backAt, leadSentence, skipNotes, snapshotOf, soonestUnlock, targetLabel } from "../lib/capacity"
+import { backAt, isResting, leadSentence, skipNotes, snapshotOf, stripUnlock, targetLabel } from "../lib/capacity"
 import { accountName, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
 import { focusRecommendation, scheduledAt } from "../lib/resets"
 import { useNow, useResource } from "../lib/resource"
@@ -115,7 +116,8 @@ export function rowAction(cap: AccountCapacity, account: Account | undefined, on
   if (cap.state === "needs_signin")
     return { label: "Sign in", aria: `Sign in ${name}`, primary: true, onClick: () => navigate(`/accounts?signin=${encodeURIComponent(cap.account_id)}`) }
   const ready = account?.grants.some((g) => g.usable_now && g.effective_mode !== "hold")
-  if (ready && (cap.state === "waiting_5h" || cap.state === "week_spent" || cap.state === "group_spent" || cap.low))
+  // A resting account takes no requests: a reset on it buys nothing until it is back in rotation.
+  if (ready && !isResting(cap) && (cap.state === "waiting_5h" || cap.state === "week_spent" || cap.state === "group_spent" || cap.low))
     return { label: "Use reset", aria: `Use reset on ${name}`, onClick: () => navigate("/forecast") }
   return { label: "Details", aria: `Details for ${name}`, onClick: () => onOpen(cap.account_id) }
 }
@@ -135,7 +137,8 @@ export function Overview() {
   const alerts = data && snapshot ? overviewAlerts(data, snapshot, apis) : { shown: [], more: 0 }
   // Plan weights are not comparable across vendors, so the stat follows the headline's provider, never an average.
   const leadCap = lead?.provider ?? null
-  const unlock = snapshot ? soonestUnlock(snapshot, now) : null
+  // Beside "<lead> usable now": the lead's own unlock while it has nothing usable, and any other provider's named.
+  const unlock = snapshot ? stripUnlock(snapshot, leadCap, now) : null
   const u24 = data?.summary.usage_24h
   const cacheRate = u24?.cache_hit_rate ?? data?.summary.cache_hit_rate_24h ?? 0
   const focus = focusRecommendation(resets.data?.plan.recommendations ?? [])
@@ -189,10 +192,11 @@ export function Overview() {
               {leadCap && leadCap.trapped_week_pct > 0 ? <span className="sub">{pct(leadCap.trapped_week_pct)} trapped this week</span> : null}
             </div>
             <div>
-              <span className="lbl">Next unlock</span>
+              <span className="lbl">{unlock && leadCap && !unlock.other ? `${providerShort[leadCap.provider] ?? leadCap.provider} next unlock` : "Next unlock"}</span>
               <span className="v">{unlock ? backAt(unlock.at, now) : "None soon"}</span>
               {unlock ? (
                 <span className="sub">
+                  {unlock.other ? `${providerShort[unlock.provider] ?? unlock.provider} · ` : ""}
                   {unlock.account_label}
                   {unlock.adds_pool_pct > 0 ? ` · +${pct(unlock.adds_pool_pct)} pool` : ""}
                 </span>
@@ -284,6 +288,13 @@ export function Overview() {
               })}
             </div>
           )}
+
+          <section className="sec" aria-labelledby="act-h">
+            <div className="sec-h">
+              <h2 id="act-h">Recent activity</h2>
+            </div>
+            <ActivityLog now={now} limit={15} filters label="Recent activity" />
+          </section>
         </>
       )}
 

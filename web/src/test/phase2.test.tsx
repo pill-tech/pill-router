@@ -1,0 +1,632 @@
+import { render, screen, waitFor, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
+import { readFileSync } from "node:fs"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { demoFetch } from "../api/demo"
+import type {
+  Account,
+  AccountCapacity,
+  ActivityEventsPage,
+  DetailedForecast,
+  OverviewResponse,
+  PoolCapacitySnapshot,
+  ProviderCapacity,
+  QuotaBucket,
+  ResetPreview,
+  ResetsResponse,
+  RoutePreview,
+  StateCounts,
+} from "../api/types"
+import { AccountDrawer, PRIORITY_NOTE, bucketFill, priorityToast } from "../components/AccountDrawer"
+import { ActivityLog, eventTone, eventsPath, plainSummary } from "../components/ActivityLog"
+import { AccountRow, ProviderHead } from "../components/Capacity"
+import { hourReadout } from "../components/ForecastChart"
+import {
+  capacityFor,
+  deriveAccountCapacity,
+  isResting,
+  poolSegments,
+  priorityTag,
+  scopeDivergence,
+  shortFill,
+  stateCounts,
+  stripUnlock,
+  wallSections,
+  weekFill,
+} from "../lib/capacity"
+import { skipReason } from "../lib/format"
+import { Forecast, coveredDelta, firstShort, forecastPath, paidDelta, span, whatIfActive } from "../views/Forecast"
+import { Overview } from "../views/Overview"
+import { openGroups, stubFetchWithDemo, type Call } from "./fetch-demo"
+
+const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() }))
+vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toast: toastMock }))
+
+const HERE = import.meta.url
+const read = (rel: string): string => new TextDecoder().decode(readFileSync(decodeURIComponent(new URL(rel, HERE).pathname)))
+/** CSS without its comments, so prose in a comment never reads as a rule. */
+const uncomment = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "")
+const NOW = Date.now()
+const inH = (h: number) => new Date(NOW + h * 3_600_000).toISOString()
+const JARGON = /\b(ACP|SSE|SQLite|TOML|PKCE|mutex)\b/
+const text = () => document.body.textContent ?? ""
+
+let calls: Call[]
+beforeEach(() => {
+  calls = stubFetchWithDemo()
+  window.history.replaceState(null, "", "/")
+  vi.clearAllMocks()
+})
+afterEach(() => vi.unstubAllGlobals())
+
+// ------------------------------------------------------------------ literal router fixtures (serde shapes on main)
+
+/** An `AccountCapacity` exactly as `crates/planner/src/capacity.rs` serializes a resting account. */
+const RESTING_CAP: AccountCapacity = JSON.parse(`{
+  "account_id": "cc-rest",
+  "label": "Rest acct",
+  "provider": "claude_code",
+  "plan_tier": "max_20x",
+  "enabled": true,
+  "tier_weight": 20.0,
+  "calibrated": true,
+  "calibration_source": "measured",
+  "quota_known": true,
+  "state": "ready",
+  "low": false,
+  "binding": "rest",
+  "short_left_pct": 90.0,
+  "short_resets_at": "${inH(2)}",
+  "week_left_pct": 60.0,
+  "week_resets_at": "${inH(90)}",
+  "usable_now_pct": 0.0,
+  "trapped_week_pct": 60.0,
+  "unlock_at": null,
+  "unlock_adds_pct": 0.0,
+  "route_rank": null,
+  "routing_priority": "rest",
+  "scoped_caps": [],
+  "families": [],
+  "exhausted_scopes": [],
+  "updated_at": "${inH(-0.05)}"
+}`)
+
+/** `StateCounts` with the additive `resting` count. */
+const COUNTS: StateCounts = JSON.parse(
+  `{"total":3,"enabled":3,"ready":1,"low":0,"waiting_5h":1,"week_spent":0,"group_spent":0,"locked":0,"needs_signin":0,"disabled":0,"resting":1}`,
+)
+
+/** `GET /api/events` as `crates/server/src/admin.rs` returns it (`detail` present, never shown). */
+const EVENTS_PAGE: ActivityEventsPage = JSON.parse(`{
+  "events": [
+    {"id": 42, "ts": "${inH(-0.1)}", "kind": "reset_redeemed", "severity": "error", "provider": "codex", "account_id": "codex-pro-1", "summary": "A banked reset on OpenAI Pro #1 was refused by the provider", "detail": {"status": "rejected", "raw": "{\\"error\\":\\"REJECTED_BY_UPSTREAM\\"}"}},
+    {"id": 41, "ts": "${inH(-1)}", "kind": "account_control", "severity": "info", "provider": "claude_code", "account_id": "cc-max-1", "summary": "Claude Max #1 set to Use first", "detail": {"change": "routing_priority", "from": "normal", "to": "use_first"}},
+    {"id": 40, "ts": "${inH(-2)}", "kind": "quota_lock", "severity": "warn", "provider": "codex", "account_id": "codex-pro-2", "model": "gpt-6-astra", "summary": "OpenAI Pro #2 reached its limit for gpt-6-astra; paused for now"},
+    {"id": 39, "ts": "${inH(-3)}", "kind": "signin_alert", "severity": "warn", "provider": "claude_code", "account_id": "cc-max-4", "summary": "Claude Max #4 needs to be signed in again"},
+    {"id": 38, "ts": "${inH(-4)}", "kind": "paid_api_spill", "severity": "warn", "provider": "openai-api", "model": "gpt-6-astra", "target": "api:openai-api", "summary": "No subscription account could serve gpt-6-astra, so paid API OpenAI API took over"},
+    {"id": 37, "ts": "${inH(-5)}", "kind": "account_switch", "severity": "info", "provider": "claude_code", "account_id": "cc-max-2", "model": "claude-opus-5-5", "summary": "Switched claude-opus-5-5 from Claude Max #1 to Claude Max #2"}
+  ],
+  "has_more": false,
+  "next_before_id": null
+}`)
+
+/** `ResetPreview` from `POST /api/resets/{id}/spend?dry_run=1`. */
+const PREVIEW: ResetPreview = JSON.parse(`{
+  "dry_run": true,
+  "grant_id": "g-cc1-weekly",
+  "account_id": "cc-max-1",
+  "provider": "claude_code",
+  "label": "Weekly reset",
+  "redeemable_now": true,
+  "on_hold": false,
+  "runway_before_hours": 91.0,
+  "runway_after_hours": 110.0,
+  "hours_gained": 19.0,
+  "paid_api_before_usd": 240.5,
+  "paid_api_after_usd": 30.25,
+  "paid_api_delta_usd": -210.25,
+  "recovered_usd": 432.0,
+  "weekly_giveback_usd": 0.0,
+  "forfeited_refill_usd": 0.0,
+  "summary": "+19h runway · −$210 paid API"
+}`)
+
+// ------------------------------------------------------------------ routing priority and resting
+
+describe("routing priority and resting", () => {
+  test("resting is read from the priority or the rest binding, never from state, and a gate wins", () => {
+    expect(isResting(RESTING_CAP)).toBe(true)
+    // The binding alone says it (a snapshot from before the priority was echoed).
+    expect(isResting({ ...RESTING_CAP, routing_priority: undefined })).toBe(true)
+    // The priority alone says it too.
+    expect(isResting({ ...RESTING_CAP, binding: "five_hour", state: "waiting_5h" })).toBe(true)
+    for (const state of ["disabled", "needs_signin", "locked"] as const) expect(isResting({ ...RESTING_CAP, state })).toBe(false)
+    expect(isResting({ ...RESTING_CAP, routing_priority: "normal", binding: "seven_day" })).toBe(false)
+    expect(skipReason("RESTING")).toBe("Resting")
+  })
+
+  test("a resting row reads ⊘ Resting in the muted ink, with zero solid ink and hollow weekly room", () => {
+    // Even a router that still reports something usable draws no solid ink for a resting account.
+    const cap = { ...RESTING_CAP, usable_now_pct: 30 }
+    expect(shortFill(cap)).toEqual({ solid: 0, hatched: 90 })
+    expect(weekFill(cap)).toEqual({ solid: 0, hatched: 60 })
+    expect(poolSegments([cap])[0]).toMatchObject({ now: { solid: 0 }, week: { solid: 0, hatched: 60 } })
+    const { container } = render(<AccountRow cap={cap} now={NOW} isNext onOpen={() => {}} />)
+    expect(container.querySelectorAll(".cap-s")).toHaveLength(0)
+    expect(container.querySelectorAll(".cap-h").length).toBeGreaterThan(0)
+    const st = container.querySelector(".st")!
+    expect(st).toHaveClass("st-rest")
+    expect(st).not.toHaveClass("st-crit")
+    expect(st).toHaveTextContent("⊘Resting")
+    // Never the next account to serve.
+    expect(container).not.toHaveTextContent("Next")
+    const css = read("../styles/app.css")
+    expect(css).toMatch(/\.st-spent,\s*\.st-blocked,\s*\.st-rest \{\s*color: var\(--mu\);/)
+    expect(css).not.toMatch(/\.st-rest[^{]*\{[^}]*--sig/)
+  })
+
+  test("the drawer draws every window of a resting account hollow", () => {
+    const b: QuotaBucket = { key: "seven_day", used_pct: 40, resets_at: inH(90) }
+    expect(bucketFill(b, RESTING_CAP, NOW)).toEqual({ solid: 0, hatched: 60 })
+  })
+
+  test("non-normal priorities carry a quiet tag; normal, rest and older routers carry none", () => {
+    const base = { ...RESTING_CAP, routing_priority: "normal" as const, binding: "five_hour", usable_now_pct: 50 }
+    expect(priorityTag({ routing_priority: "use_first" })).toBe("Use first")
+    expect(priorityTag({ routing_priority: "save_for_last" })).toBe("Save for last")
+    expect(priorityTag({ routing_priority: "rest" })).toBeNull()
+    expect(priorityTag({ routing_priority: "normal" })).toBeNull()
+    expect(priorityTag({})).toBeNull()
+    const { container } = render(<AccountRow cap={{ ...base, routing_priority: "use_first" }} now={NOW} onOpen={() => {}} />)
+    const tag = within(container as HTMLElement).getByText("Use first")
+    expect(tag).toHaveClass("tag", "tag-mu")
+    expect(tag).not.toHaveClass("tag-crit")
+  })
+
+  test("the provider summary counts resting accounts", () => {
+    const p = { provider: "claude_code", total_weight: 3, usable_now_pct: 30, week_left_pct: 50, trapped_week_pct: 20, counts: COUNTS, next_unlock: null } as ProviderCapacity
+    render(<ProviderHead cap={p} accounts={[]} />)
+    expect(screen.getByText("1 ready · 1 waiting · 1 resting")).toBeInTheDocument()
+  })
+
+  test("the client fallback mirrors rest: nothing usable, the week trapped, counted as resting", () => {
+    const buckets: QuotaBucket[] = [
+      { key: "five_hour", used_pct: 10, resets_at: inH(2) },
+      { key: "seven_day", used_pct: 40, resets_at: inH(90) },
+    ]
+    const a = {
+      id: "r",
+      provider: "claude_code",
+      label: "R",
+      plan_tier: "pro",
+      enabled: true,
+      routing_priority: "rest",
+      http_oauth_enabled: false,
+      http_oauth_supported: true,
+      status: "active",
+      needs_signin: false,
+      validation_required: false,
+      expiring_soon: false,
+      last_error: null,
+      last_checked_at: inH(-0.05),
+      credential_expires_at: null,
+      buckets,
+      lock: null,
+      active_sessions: 0,
+      grants: [],
+    } as Account
+    const c = deriveAccountCapacity(a, NOW, 0)
+    expect(c).toMatchObject({ state: "ready", usable_now_pct: 0, trapped_week_pct: 60, binding: "rest", low: false, route_rank: null, routing_priority: "rest", unlock_at: null })
+    const counts = stateCounts([c, deriveAccountCapacity({ ...a, id: "n", routing_priority: "normal" }, NOW)])
+    expect(counts).toMatchObject({ total: 2, ready: 1, resting: 1 })
+    // A gate wins over the priority.
+    const off = deriveAccountCapacity({ ...a, enabled: false }, NOW)
+    expect(off.state).toBe("disabled")
+    expect(isResting(off)).toBe(false)
+    expect(stateCounts([off])).toMatchObject({ disabled: 1, resting: 0 })
+    // A priority change that lands before the next snapshot wins over the snapshot's row.
+    const snap: PoolCapacitySnapshot = { generated_at: inH(0), providers: [], accounts: [{ ...c, routing_priority: "normal", binding: "seven_day", usable_now_pct: 60 }] }
+    expect(capacityFor([a], snap, NOW).get("r")!.usable_now_pct).toBe(0)
+  })
+
+  test("Wall mode keeps resting accounts out of Ready, in a collapsed group of their own", () => {
+    const caps = [
+      { account_id: "r", state: "ready", unlock_at: null, binding: "five_hour" },
+      { account_id: "z", state: "ready", unlock_at: null, binding: "rest", routing_priority: "rest" },
+      { account_id: "z2", state: "waiting_5h", unlock_at: null, binding: "rest", routing_priority: "rest" },
+      { account_id: "b", state: "needs_signin", unlock_at: null, binding: null, routing_priority: "rest" },
+    ] as AccountCapacity[]
+    expect(wallSections(caps, NOW).map((x) => [x.key, x.title, x.accounts.map((a) => a.account_id), x.open])).toEqual([
+      ["ready", "Ready", ["r"], true],
+      ["resting", "Resting", ["z", "z2"], false],
+      ["blocked", "Needs sign-in or locked", ["b"], true],
+    ])
+  })
+
+  test("the demo serves every priority, with trapped room on the resting account", async () => {
+    const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const cap = (id: string) => ov.capacity!.accounts.find((a) => a.account_id === id)!
+    expect(cap("cc-max-2").routing_priority).toBe("use_first")
+    expect(cap("cc-max-3").routing_priority).toBe("save_for_last")
+    expect(cap("ag-ultra-6")).toMatchObject({ routing_priority: "rest", binding: "rest", usable_now_pct: 0, route_rank: null })
+    expect(cap("ag-ultra-6").trapped_week_pct).toBeGreaterThan(0)
+    expect(ov.capacity!.providers.find((p) => p.provider === "antigravity")!.counts.resting).toBe(1)
+    // Use first serves before the rest of its tier; Rest is skipped in plain words.
+    const pv = await demoFetch<RoutePreview>("GET", "/api/route/preview?model=gemini-4-neon")
+    expect(pv.skipped.find((s) => s.id === "ag-ultra-6")).toMatchObject({ reason: "RESTING", plain_reason: "Resting" })
+    expect([pv.next, ...pv.alternates].some((t) => t?.kind === "subscription" && t.account_id === "ag-ultra-6")).toBe(false)
+    expect(cap("cc-max-2").route_rank).toBe(0)
+  })
+
+  test("the drawer sets the priority, says how it applies, and the row follows", async () => {
+    const user = userEvent.setup()
+    render(<Overview />)
+    await user.click(await screen.findByRole("button", { name: "Claude Max #1 details" }))
+    const drawer = await screen.findByRole("dialog", { name: "Claude Max #1" })
+    const group = within(drawer).getByRole("radiogroup", { name: "Routing priority for Claude Max #1" })
+    expect(within(group).getAllByRole("radio").map((r) => r.textContent)).toEqual(["Use first", "Normal", "Save for last", "Rest"])
+    expect(within(group).getByRole("radio", { name: "Normal" })).toBeChecked()
+    expect(within(drawer).getByText(PRIORITY_NOTE)).toBeInTheDocument()
+    expect(PRIORITY_NOTE).toMatch(/new sessions/)
+    expect(PRIORITY_NOTE).toMatch(/Running sessions stay on their account until they end or fail over/)
+    await user.click(within(group).getByRole("radio", { name: "Rest" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "PATCH" && c.url === "/api/accounts/cc-max-1")).toBe(true))
+    const patch = calls.find((c) => c.method === "PATCH" && c.url === "/api/accounts/cc-max-1")!
+    expect(patch.body).toEqual({ routing_priority: "rest" })
+    expect(patch.headers["X-Pill-Router-CSRF"]).toBe("1")
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Claude Max #1 is resting", undefined))
+    await waitFor(() => expect(within(group).getByRole("radio", { name: "Rest" })).toBeChecked())
+    const row = document.querySelector('.arow2[data-account="cc-max-1"]')!
+    await waitFor(() => expect(row).toHaveTextContent("Resting"))
+    expect(row.querySelectorAll(".cap-s")).toHaveLength(0)
+    // The change lands in the activity log.
+    const ev = await demoFetch<ActivityEventsPage>("GET", "/api/events?limit=1&kind=account_control")
+    expect(ev.events[0]).toMatchObject({ account_id: "cc-max-1", summary: "Claude Max #1 is resting and takes no requests" })
+    // Back to normal, so later tests see the seed.
+    await user.click(within(group).getByRole("radio", { name: "Normal" }))
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Claude Max #1 is back to normal", undefined))
+    expect(priorityToast("X", "use_first")).toBe("X is used first")
+    expect(priorityToast("X", "save_for_last")).toBe("X is saved for last")
+  })
+
+  test("a router without priorities shows no priority control", async () => {
+    const a = { id: "o", provider: "codex", label: "Old", plan_tier: "pro", enabled: true, http_oauth_enabled: false, http_oauth_supported: true, status: "active", needs_signin: false, validation_required: false, expiring_soon: false, last_error: null, last_checked_at: inH(-0.05), credential_expires_at: null, buckets: [], lock: null, active_sessions: 0, grants: [] } as Account
+    render(<AccountDrawer account={a} cap={undefined} now={NOW} onClose={() => {}} onSignin={() => {}} onRename={() => {}} />)
+    await screen.findByRole("dialog", { name: "Old" })
+    expect(screen.queryByRole("radiogroup", { name: /Routing priority/ })).toBeNull()
+  })
+})
+
+// ------------------------------------------------------------------ #677 notes 2 and 4
+
+describe("#677 follow-ups", () => {
+  const base: AccountCapacity = { ...RESTING_CAP, provider: "antigravity", routing_priority: "normal", binding: "family_seven_day:claude_gpt", usable_now_pct: 70, trapped_week_pct: 0 }
+  const fam = (family: string, o: Partial<AccountCapacity["families"][number]>) => ({
+    family,
+    short_left_pct: 80,
+    short_resets_at: inH(2),
+    week_left_pct: 70,
+    week_resets_at: inH(90),
+    usable_now_pct: 70,
+    trapped_week_pct: 0,
+    eligible: true,
+    ineligible_reason: null,
+    ...o,
+  })
+
+  test("a group behind a full 5h window is waiting; a provider flag is unavailable; a gone week is spent", () => {
+    const open = fam("claude_gpt", {})
+    const five = fam("gemini", { short_left_pct: 0, usable_now_pct: 0, trapped_week_pct: 60, week_left_pct: 60, eligible: false, ineligible_reason: "EXHAUSTED:5h" })
+    expect(scopeDivergence({ ...base, families: [five, open], exhausted_scopes: ["gemini"] })).toBe("Gemini waiting · Claude + GPT ready")
+    const flagged = fam("gemini", { usable_now_pct: 0, eligible: false, ineligible_reason: "PLAN_BLOCKED" })
+    expect(scopeDivergence({ ...base, families: [flagged, open], exhausted_scopes: ["gemini"] })).toBe("Gemini unavailable · Claude + GPT ready")
+    const gone = fam("gemini", { week_left_pct: 0, usable_now_pct: 0, eligible: false, ineligible_reason: "EXHAUSTED:week" })
+    expect(scopeDivergence({ ...base, families: [gone, open], exhausted_scopes: ["gemini"] })).toBe("Gemini spent · Claude + GPT ready")
+    expect(scopeDivergence({ ...base, families: [gone, five, flagged, open].slice(0, 2), exhausted_scopes: ["gemini"] })).toMatch(/^Gemini spent/)
+  })
+
+  test("the strip's next unlock follows the lead while it has nothing usable, and names any other provider", () => {
+    const nu = (at: string, label: string) => ({ at, account_id: label, account_label: label, kind: "waiting_5h" as const, adds_account_pct: 50, adds_pool_pct: 20 })
+    const claude = { provider: "claude_code", usable_now_pct: 0, next_unlock: nu(inH(3), "Late") } as ProviderCapacity
+    const codex = { provider: "codex", usable_now_pct: 40, next_unlock: nu(inH(1), "Soon") } as ProviderCapacity
+    const snap = { generated_at: inH(0), providers: [claude, codex], accounts: [] } as PoolCapacitySnapshot
+    expect(stripUnlock(snap, claude, NOW)).toMatchObject({ account_label: "Late", provider: "claude_code", other: false })
+    // With something usable on the lead, the soonest across providers, marked as another provider's.
+    expect(stripUnlock(snap, { ...claude, usable_now_pct: 30 }, NOW)).toMatchObject({ account_label: "Soon", provider: "codex", other: true })
+    expect(stripUnlock(snap, codex, NOW)).toMatchObject({ account_label: "Soon", other: false })
+  })
+
+  test("the overview strip labels the unlock with its provider", async () => {
+    render(<Overview />)
+    await screen.findByRole("region", { name: "Codex" })
+    const strip = document.querySelector(".strip")!
+    // Codex has nothing usable in the demo and leads: its own unlock, said as Codex's.
+    expect(strip).toHaveTextContent("Codex usable now")
+    expect(strip).toHaveTextContent("Codex next unlock")
+  })
+})
+
+// ------------------------------------------------------------------ activity log
+
+describe("activity log", () => {
+  test("paths, tones and plain summaries", () => {
+    expect(eventsPath({ limit: 15 })).toBe("/api/events?limit=15")
+    expect(eventsPath({ limit: 10, kind: "quota_lock", accountId: "a b", beforeId: 7 })).toBe("/api/events?limit=10&kind=quota_lock&account_id=a+b&before_id=7")
+    expect(eventsPath({ limit: 10, kind: "all" })).toBe("/api/events?limit=10")
+    expect(eventTone({ kind: "reset_redeemed", severity: "error" })).toBe("crit")
+    expect(eventTone({ kind: "signin_alert", severity: "warn" })).toBe("crit")
+    expect(eventTone({ kind: "quota_lock", severity: "warn" })).toBe("warn")
+    expect(eventTone({ kind: "signin_alert", severity: "info" })).toBe("info")
+    expect(plainSummary("LOCKED:Hard:raw upstream body")).toBe("Out of quota")
+    expect(plainSummary("RESTING")).toBe("Resting")
+    expect(plainSummary("OK, all good")).toBe("OK, all good")
+    expect(plainSummary("  Switched a from b to c ")).toBe("Switched a from b to c")
+  })
+
+  test("the router's page renders summaries only: no detail, Signal only for errors and sign-in alerts", async () => {
+    stubFetchWithDemo({ "GET /api/events": EVENTS_PAGE })
+    render(<ActivityLog now={NOW} limit={15} filters label="Recent activity" />)
+    const list = await screen.findByRole("list", { name: "Recent activity" })
+    const items = within(list).getAllByRole("listitem")
+    expect(items).toHaveLength(6)
+    expect(items[0]).toHaveTextContent("A banked reset on OpenAI Pro #1 was refused by the provider")
+    expect(items[0]).toHaveTextContent("6m ago")
+    expect(list.querySelectorAll(".dot-sig")).toHaveLength(2)
+    expect(items[0]!.querySelector(".dot-sig")).not.toBeNull()
+    expect(items[3]!.querySelector(".dot-sig")).not.toBeNull()
+    expect(items[2]!.querySelector(".dot-sig")).toBeNull()
+    expect(text()).not.toMatch(/REJECTED_BY_UPSTREAM|routing_priority|"from"|\{/)
+    expect(text()).not.toMatch(JARGON)
+    expect(screen.queryByRole("button", { name: /Show more/ })).toBeNull()
+  })
+
+  test("Overview: recent activity filters by kind and pages with Show more", async () => {
+    const user = userEvent.setup()
+    render(<Overview />)
+    const sec = (await screen.findByRole("heading", { name: "Recent activity" })).closest("section")!
+    const list = await within(sec).findByRole("list", { name: "Recent activity" })
+    expect(within(list).getAllByRole("listitem")).toHaveLength(15)
+    expect(calls.some((c) => c.url === "/api/events?limit=15")).toBe(true)
+    const filters = within(sec).getByRole("group", { name: "Recent activity: show" })
+    expect(within(filters).getAllByRole("button").map((b) => b.textContent)).toEqual(["All", "Switches", "Quota locks", "Resets", "Paid API", "Sign-ins", "Controls"])
+    await user.click(within(sec).getByRole("button", { name: "Show more recent activity" }))
+    await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(15))
+    const more = calls.find((c) => c.url.startsWith("/api/events?limit=15&before_id="))
+    expect(more).toBeDefined()
+    // Newest first, no repeats.
+    const all = (await demoFetch<ActivityEventsPage>("GET", "/api/events?limit=200")).events
+    expect(within(list).getAllByRole("listitem").map((li) => li.querySelector(".ev-t")!.textContent!.replace(/^Needs attention: /, ""))).toEqual(all.slice(0, within(list).getAllByRole("listitem").length).map((e) => e.summary))
+    await waitFor(() => expect(within(sec).queryByRole("button", { name: "Show more recent activity" })).toBeNull())
+    // A kind filter asks the router for that kind only.
+    await user.click(within(filters).getByRole("button", { name: "Sign-ins" }))
+    expect(within(filters).getByRole("button", { name: "Sign-ins" })).toHaveAttribute("aria-pressed", "true")
+    await waitFor(() => expect(calls.some((c) => c.url === "/api/events?limit=15&kind=signin_alert")).toBe(true))
+    await waitFor(() => {
+      const items = within(list).getAllByRole("listitem")
+      expect(items.length).toBeGreaterThan(0)
+      for (const li of items) expect(li).toHaveTextContent(/signed in|verified/)
+    })
+    expect(text()).not.toMatch(JARGON)
+  })
+
+  test("the drawer shows one account's activity", async () => {
+    const user = userEvent.setup()
+    render(<Overview />)
+    await user.click(await screen.findByRole("button", { name: "Claude Max #2 details" }))
+    const drawer = await screen.findByRole("dialog", { name: "Claude Max #2" })
+    const list = await within(drawer).findByRole("list", { name: "Activity on Claude Max #2" })
+    expect(calls.some((c) => c.url === "/api/events?limit=10&account_id=cc-max-2")).toBe(true)
+    const items = within(list).getAllByRole("listitem")
+    expect(items.length).toBeGreaterThan(0)
+    for (const li of items) expect(li).toHaveTextContent("Claude Max #2")
+    for (const t of within(list).getAllByRole("time")) expect(t).toHaveAttribute("datetime")
+  })
+
+  test("the demo validates and pages like the router", async () => {
+    const p1 = await demoFetch<ActivityEventsPage>("GET", "/api/events?limit=5")
+    expect(p1.events).toHaveLength(5)
+    expect(p1.has_more).toBe(true)
+    expect(p1.next_before_id).toBe(p1.events[4]!.id)
+    const p2 = await demoFetch<ActivityEventsPage>("GET", `/api/events?limit=5&before_id=${p1.next_before_id}`)
+    expect(p2.events[0]!.id).toBeLessThan(p1.events[4]!.id)
+    const kinds = new Set((await demoFetch<ActivityEventsPage>("GET", "/api/events?limit=200")).events.map((e) => e.kind))
+    expect([...kinds].sort()).toEqual(["account_control", "account_switch", "paid_api_spill", "quota_lock", "reset_redeemed", "signin_alert"])
+    await expect(demoFetch("GET", "/api/events?kind=nope")).rejects.toMatchObject({ status: 400 })
+  })
+})
+
+// ------------------------------------------------------------------ forecast what-if and reset preview
+
+describe("forecast what-if", () => {
+  test("paths and words", () => {
+    expect(forecastPath("168", "all", "all", { demand: "2", offline: ["b", "a"], preview: "g 1" })).toBe(
+      "/api/forecast?horizon_hours=168&demand_multiplier=2&offline_accounts=a%2Cb&preview_grant_id=g+1",
+    )
+    expect(forecastPath("24", "codex", "all", { demand: "1", offline: [], preview: null })).toBe("/api/forecast?horizon_hours=24&provider=codex")
+    expect(whatIfActive({ demand: "1", offline: [], preview: null })).toBe(false)
+    expect(whatIfActive({ demand: "1.5", offline: [], preview: null })).toBe(true)
+    expect(span(52)).toBe("2d 4h")
+    expect(span(72)).toBe("3d")
+    expect(firstShort(null, "7d")).toBe("not within 7d")
+    expect(firstShort(0, "7d")).toBe("now")
+    expect(firstShort(91, "7d")).toBe("in 3d 19h")
+    expect(coveredDelta(5)).toBe("+5h")
+    expect(coveredDelta(-26)).toBe("−1d 2h")
+    expect(coveredDelta(0.2)).toBe("No change")
+    expect(paidDelta(-38.2)).toBe("−$38")
+    expect(paidDelta(12)).toBe("+$12")
+  })
+
+  test("a what-if without a reset draws one line and keeps runway apart from covered hours", async () => {
+    const user = userEvent.setup()
+    render(<Forecast />)
+    await screen.findByRole("slider")
+    expect(document.querySelector(".legend")).toHaveTextContent("Usable, with resets")
+    await user.click(screen.getByRole("radio", { name: "2×" }))
+    await waitFor(() => expect(calls.some((c) => c.url === "/api/forecast?horizon_hours=168&demand_multiplier=2")).toBe(true))
+    const panel = await screen.findByRole("region", { name: "What-if result" })
+    await waitFor(() => expect(within(panel).getByText("First short hour")).toBeInTheDocument())
+    expect(within(panel).getByText("Covered hours")).toBeInTheDocument()
+    expect(panel.querySelector(".wi-sum")!.textContent).toMatch(/runway/)
+    // n4: no separate "with resets" line while no reset is previewed.
+    await waitFor(() => expect(document.querySelector(".legend")).not.toHaveTextContent(/resets/))
+    expect(document.querySelector("path.ghost")).toBeNull()
+    expect(document.querySelectorAll(".fchart line.mark")).toHaveLength(0)
+    // Accounts offline, scoped to the provider shown.
+    await user.click(screen.getByRole("button", { name: /Take accounts offline/ }))
+    await user.click(screen.getByRole("button", { name: "OpenAI Pro #1" }))
+    await waitFor(() => expect(calls.some((c) => c.url.includes("offline_accounts=codex-pro-1"))).toBe(true))
+    expect(screen.getByRole("button", { name: /Take accounts offline/ })).toHaveTextContent("1 off")
+    await user.click(within(panel).getByRole("button", { name: "Reset what-if" }))
+    await waitFor(() => expect(screen.queryByRole("region", { name: "What-if result" })).toBeNull())
+    expect(screen.getByRole("radio", { name: "Normal" })).toBeChecked()
+    expect(text()).not.toMatch(JARGON)
+  })
+
+  test("the demo answers a what-if like the router", async () => {
+    const live = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=168")
+    expect(live.what_if).toBeUndefined()
+    const f = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=168&demand_multiplier=2&offline_accounts=codex-pro-1")
+    expect(f.what_if).toMatchObject({ demand_multiplier: 2, offline_accounts: ["codex-pro-1"], preview_grant_id: null })
+    expect(f.what_if!.delta.hours_gained).toBeLessThanOrEqual(0)
+    // Without a previewed reset both lines are the what-if.
+    for (const pts of Object.values(f.series)) for (const p of pts!) expect(p.usable_pct_with).toBe(p.usable_pct_without)
+    await expect(demoFetch("GET", "/api/forecast?horizon_hours=24&demand_multiplier=9")).rejects.toMatchObject({ status: 400 })
+  })
+})
+
+describe("preview reset", () => {
+  const resetsBefore = async () => (await demoFetch<ResetsResponse>("GET", "/api/resets")).recent_redemptions.length
+
+  test("previews read-only, shows the figures, and charts the reset on request", async () => {
+    const user = userEvent.setup()
+    const before = await resetsBefore()
+    render(<Forecast />)
+    await openGroups()
+    const row = (await screen.findByText("Weekly reset · Claude Max #1")).closest(".row") as HTMLElement
+    await user.click(within(row).getByRole("button", { name: "Preview reset: Weekly reset on Claude Max #1" }))
+    const out = await within(row).findByRole("region", { name: "Preview: Weekly reset on Claude Max #1" })
+    const post = calls.find((c) => c.method === "POST" && c.url === "/api/resets/g-cc1-weekly/spend?dry_run=1")!
+    expect(post.headers["X-Pill-Router-CSRF"]).toBe("1")
+    expect(post.headers["Content-Type"]).toBe("application/json")
+    expect(within(out).getByText("First short hour")).toBeInTheDocument()
+    expect(within(out).getByText("Covered hours")).toBeInTheDocument()
+    // Nothing spent: no confirmation, no redemption, the grant is still there.
+    expect(screen.queryByRole("alertdialog")).toBeNull()
+    expect(await resetsBefore()).toBe(before)
+    const accts = await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
+    expect(accts.accounts.find((a) => a.id === "cc-max-1")!.grants.some((g) => g.id === "g-cc1-weekly")).toBe(true)
+    // Show on chart previews it in the forecast, compared with the same what-if without it.
+    await user.click(within(out).getByRole("button", { name: "Show on chart: Weekly reset on Claude Max #1" }))
+    await waitFor(() => expect(calls.some((c) => c.url.includes("preview_grant_id=g-cc1-weekly"))).toBe(true))
+    await waitFor(() => expect(document.querySelector(".legend")).toHaveTextContent("Usable, with this reset"))
+    expect(await screen.findByRole("region", { name: "What-if result" })).toBeInTheDocument()
+    // Use reset still asks first.
+    await user.click(within(row).getByRole("button", { name: "Use reset: Weekly reset on Claude Max #1" }))
+    expect(await screen.findByRole("alertdialog")).toBeInTheDocument()
+  })
+
+  test("the router's preview: both runway figures apart, the paid API change, and a hold notice", async () => {
+    stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": { ...PREVIEW, on_hold: true, redeemable_now: false } })
+    const user = userEvent.setup()
+    render(<Forecast />)
+    await openGroups()
+    const row = (await screen.findByText("Weekly reset · Claude Max #1")).closest(".row") as HTMLElement
+    await user.click(within(row).getByRole("button", { name: "Preview reset: Weekly reset on Claude Max #1" }))
+    const out = await within(row).findByRole("region", { name: "Preview: Weekly reset on Claude Max #1" })
+    expect(out).toHaveTextContent("+19h runway · −$210 paid API")
+    expect(out).toHaveTextContent("in 3d 19h → in 4d 14h")
+    expect(out).toHaveTextContent("+19h")
+    expect(out).toHaveTextContent("$241 → $30")
+    expect(out).toHaveTextContent("On hold")
+    expect(out).toHaveTextContent("Can't be used right now")
+    await user.click(within(row).getByRole("button", { name: "Hide preview: Weekly reset on Claude Max #1" }))
+    expect(within(row).queryByRole("region")).toBeNull()
+  })
+
+  test("the demo previews a held grant without spending it", async () => {
+    const p = await demoFetch<ResetPreview>("POST", "/api/resets/g-cc5-fable/spend?dry_run=1")
+    expect(p).toMatchObject({ dry_run: true, grant_id: "g-cc5-fable", on_hold: true })
+    expect(p.summary).toMatch(/on hold/)
+    const ok = await demoFetch<ResetPreview>("POST", "/api/resets/g-codex1-restart/spend?dry_run=1")
+    expect(ok).toMatchObject({ on_hold: false, redeemable_now: true })
+    const accts = await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
+    expect(accts.accounts.flatMap((a) => a.grants.map((g) => g.id))).toEqual(expect.arrayContaining(["g-cc5-fable", "g-codex1-restart"]))
+  })
+
+  test("the chart readout names what the dashed line is", () => {
+    const p = { t: inH(1), usable_pct_with: 60, usable_pct_without: 20, demand_usd: 3, outcome_with: "covered", ready_count_with: 2, waiting_5h_count_with: 0, spent_count_with: 0 } as Parameters<typeof hourReadout>[0]
+    expect(hourReadout(p, NOW)).toMatch(/20% without resets/)
+    expect(hourReadout(p, NOW, "preview")).toMatch(/20% without this reset/)
+    expect(hourReadout(p, NOW, "none")).not.toMatch(/without/)
+  })
+})
+
+// ------------------------------------------------------------------ #677 note 3: group empty state with every provider
+
+describe("forecast group empty state", () => {
+  test("a group no account reports reads the same empty state with every provider", async () => {
+    const live = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=168")
+    stubFetchWithDemo({ "GET /api/forecast": { ...live, provider: null, group: "fable", series: {}, model_groups: [] } })
+    render(<Forecast />)
+    expect(await screen.findByText("No account has a Fable limit.")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "All models" })).toBeInTheDocument()
+    expect(screen.queryByText(/No usage history yet/)).toBeNull()
+  })
+})
+
+// ------------------------------------------------------------------ Direction C and hygiene guards
+
+describe("Direction C guards for the new surfaces", () => {
+  const css = () => read("../styles/app.css")
+  const section = (src: string) => uncomment(src.slice(src.indexOf("routing priority, activity, what-if"), src.indexOf("@media (prefers-reduced-motion")))
+
+  test("colours are tokens only, nothing under 12px, flat panels", () => {
+    const s = section(css())
+    expect(s.length).toBeGreaterThan(500)
+    expect(s).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+    expect(s).not.toMatch(/box-shadow|gradient/)
+    for (const [, n] of s.matchAll(/font-size:\s*(\d+)px/g)) expect(Number(n)).toBeGreaterThanOrEqual(12)
+    expect(s).not.toMatch(/--sig/)
+  })
+
+  test("coarse hit boxes never overlap: gate footers, the routes action row and wrapped filters", () => {
+    const src = uncomment(css())
+    const coarse = [...src.matchAll(/@media \(pointer: coarse\) and \(min-width: 769px\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]).join("\n")
+    const rule = (sel: string, prop: string) => {
+      let v: string | undefined
+      for (const [, s = "", body = ""] of coarse.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!s.split(",").some((x) => x.trim() === sel)) continue
+        for (const [, p = "", val = ""] of body.matchAll(/([a-z-]+)\s*:\s*([^;]+);/g)) if (p === prop) v = val.trim()
+      }
+      return v
+    }
+    // Buttons reach 8-9px past their edge, toggles 8px: two facing overhangs need 16px.
+    expect(rule(".gate .foot", "gap")).toBe("16px")
+    expect(rule(".ctrl-row", "row-gap")).toBe("16px")
+    expect(rule(".chips", "row-gap")).toBe("16px")
+    // The guide note link grows its tap height on touch without changing the line.
+    expect(src).toMatch(/@media \(pointer: coarse\) \{\s*\.guide-note a \{\s*padding-block: 14px;/)
+  })
+
+  test("no protocol jargon in the new copy", () => {
+    const sources = ["../components/ActivityLog.tsx", "../components/AccountDrawer.tsx", "../views/Forecast.tsx", "../views/Overview.tsx", "../views/Access.tsx"].map((p) =>
+      read(p),
+    )
+    for (const s of sources) {
+      // User-facing strings: JSX text and string literals (comments aside).
+      const strings = [...s.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "").matchAll(/"([^"\n]*)"|`([^`]*)`|>([^<>{}\n]+)</g)].map((m) => m[1] ?? m[2] ?? m[3] ?? "")
+      for (const t of strings) {
+        expect(t).not.toMatch(JARGON)
+      }
+    }
+  })
+
+  test("the data plane names the agent path in plain words", async () => {
+    const { Access } = await import("../views/Access")
+    render(<Access />)
+    const gate = await screen.findByRole("region", { name: "Data plane" })
+    expect(gate).toHaveTextContent("Where apps and agents send model requests")
+    expect(gate).toHaveTextContent("/v1/* /acp")
+  })
+})

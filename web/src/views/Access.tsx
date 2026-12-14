@@ -215,12 +215,15 @@ function PasswordDialog({ set, portalOn }: { set: boolean; portalOn: boolean }) 
 
 function Gate({
   title,
+  about,
   paths,
   protectedNow,
   state,
   children,
 }: {
   title: string
+  /** What the surface is for, in plain words, when the title alone doesn't say. */
+  about?: string
   paths: string[]
   protectedNow: boolean
   state?: string
@@ -230,7 +233,10 @@ function Gate({
     <section className="gate" aria-label={title}>
       <div>
         <h3>{title}</h3>
-        <span className="path">{paths.join("  ")}</span>
+        {about ? <p className="about">{about}</p> : null}
+        <span className="path" translate="no">
+          {paths.join("  ")}
+        </span>
       </div>
       <span className="state">{state ?? (protectedNow ? "Protected" : "Open")}</span>
       <div className="foot">{children}</div>
@@ -282,7 +288,7 @@ export function Access() {
           </div>
 
           <div className="gates">
-            <Gate title="Data plane" paths={["/v1/*", "/acp"]} protectedNow={s.api !== "none"}>
+            <Gate title="Data plane" about="Where apps and agents send model requests" paths={["/v1/*", "/acp"]} protectedNow={s.api !== "none"}>
               <SwitchRow
                 label="Require API keys"
                 agentConfirm="Changes whether the data plane needs API keys"

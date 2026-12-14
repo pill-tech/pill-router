@@ -2047,6 +2047,12 @@ pre.snippet {
   line-height: 20px;
   font-weight: 600;
 }
+.gate .about {
+  margin: 2px 0 4px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--mu);
+}
 .gate .path {
   font-family: var(--mono);
   font-size: 12px;
@@ -2658,6 +2664,14 @@ pre.snippet {
     row-gap: 16px;
     margin-top: 16px;
   }
+  /* Stacked or wrapped controls whose hit boxes reach 8-9px each: 16px apart, so neither takes the other's strip
+     (Access gate footers, the Routes edit action row when it wraps near 810px). */
+  .gate .foot {
+    gap: 16px;
+  }
+  .ctrl-row {
+    row-gap: 16px;
+  }
   .switch-row {
     min-height: 44px;
   }
@@ -2750,7 +2764,8 @@ pre.snippet {
   line-height: 1;
 }
 .st-spent,
-.st-blocked {
+.st-blocked,
+.st-rest {
   color: var(--mu);
 }
 .st-crit {
@@ -3494,6 +3509,180 @@ pre.snippet {
   }
 }
 
+
+/* ------------------------------------------------------------------ routing priority, activity, what-if */
+
+.a-prio {
+  height: 20px;
+  padding: 0 8px;
+}
+.drw-prio {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.drw-prio .note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--mu);
+}
+
+/* Wrap-safe pill filters: Toggle pills that drop to a new row instead of overflowing on a phone. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.evs {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--edge); /* taste-skill-ignore: the portal's ledger rule, same as .rows */
+}
+.ev {
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--edge); /* taste-skill-ignore: the portal's ledger rule, same as .row */
+  font-size: 13px;
+  line-height: 20px;
+}
+.ev .dot {
+  align-self: center;
+  color: var(--mu);
+}
+.ev-warn .dot {
+  color: var(--tx);
+}
+.ev-t {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ev-at {
+  font-size: 12px;
+  color: var(--mu);
+  white-space: nowrap;
+}
+.ev-more {
+  margin-top: 12px;
+}
+
+/* What-if: one flat panel, a hairline rule and a tone step. */
+.whatif {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.wi-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.wi-k {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--mu);
+}
+.whatif-offline {
+  width: 100%;
+}
+[data-slot="collapsible-trigger"].disc.wi-disc {
+  align-items: center;
+  min-height: 44px;
+  font-size: 14px;
+}
+.wi-disc > svg.ic {
+  margin: 0;
+}
+.whatif-offline .chips {
+  margin: 12px 0 0;
+}
+.wi-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 14px 16px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r-md);
+  background: var(--s1);
+}
+.wi-panel .wi-sum {
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+}
+.wi-kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px 24px;
+  width: 100%;
+  margin: 0;
+}
+.wi-kv dt {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--mu);
+}
+.wi-kv dd {
+  margin: 2px 0 0;
+  font-size: 14px;
+  line-height: 20px;
+}
+.wi-kv dd .mu {
+  display: block;
+  font-size: 12px;
+  line-height: 16px;
+}
+.pv-out {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r-md);
+  background: var(--s1);
+  font-size: 13px;
+  line-height: 20px;
+}
+.pv-out .wi-kv dd {
+  font-size: 13px;
+}
+
+/* The inline link in a guide note: a taller tap area on touch, drawn with block padding so the prose keeps its
+   line height. Nothing interactive sits within 14px above or below a note. */
+.guide-note a {
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  border-radius: 4px;
+}
+.guide-note a:hover {
+  text-decoration-thickness: 2px;
+}
+@media (pointer: coarse) {
+  .guide-note a {
+    padding-block: 14px;
+  }
+}
+
+@media (pointer: coarse) and (min-width: 769px) {
+  /* Wrapped filter pills: 8px + 8px of hit box meet in the 16px row gap. */
+  .chips {
+    row-gap: 16px;
+  }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *,
