@@ -264,6 +264,7 @@ impl AccountQuota {
             seven_day_reset: None,
             family_reset: None,
             exhausted_short_window_only: false,
+            short_window_remaining_pct: None,
             buckets: keys.clone(),
         };
         if self.needs_signin {
@@ -286,6 +287,14 @@ impl AccountQuota {
                 );
             }
             e.remaining_pct = e.remaining_pct.min(b.remaining_at(now));
+            // Only a live short window counts: one whose reset has passed is
+            // fresh again, and weekly windows never say anything about 5h
+            // headroom.
+            if key.kind.is_short_window() && b.resets_at.is_none_or(|r| r > now) {
+                let r = b.remaining_at(now);
+                e.short_window_remaining_pct =
+                    Some(e.short_window_remaining_pct.map_or(r, |cur| cur.min(r)));
+            }
             if b.exhausted_at(now) {
                 if key.kind.is_short_window() {
                     short_exhausted = true;
@@ -332,6 +341,11 @@ pub struct Eligibility {
     pub family_reset: Option<DateTime<Utc>>,
     /// Only a 5h window is exhausted (weekly capacity remains).
     pub exhausted_short_window_only: bool,
+    /// Minimum remaining percentage across the live (not yet reset) short
+    /// windows (`five_hour`, `family_five_hour`) the model draws from;
+    /// `None` when it draws from none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_window_remaining_pct: Option<f64>,
     pub buckets: Vec<BucketKey>,
 }
 
@@ -1627,6 +1641,66 @@ mod tests {
         let keys = q.buckets_for("claude-fable-5-2");
         assert_eq!(keys.len(), 3);
         assert_eq!(q.buckets_for("claude-opus-5-5").len(), 2);
+    }
+
+    #[test]
+    fn short_window_remaining_reads_only_live_short_windows() {
+        let t = now();
+        let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, t);
+        // No short window at all: unknown, even with a nearly spent week.
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            95.0,
+            Some(t + Duration::days(2)),
+        ));
+        let e = q.eligibility("claude-opus-5-5", t);
+        assert_eq!(e.remaining_pct, 5.0);
+        assert_eq!(e.short_window_remaining_pct, None);
+        // A live 5h window counts; the low weekly one does not.
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            40.0,
+            Some(t + Duration::hours(2)),
+        ));
+        let e = q.eligibility("claude-opus-5-5", t);
+        assert_eq!(e.short_window_remaining_pct, Some(60.0));
+        assert_eq!(e.remaining_pct, 5.0);
+        // Once the 5h window has reset it no longer reports headroom.
+        let later = t + Duration::hours(3);
+        assert_eq!(
+            q.eligibility("claude-opus-5-5", later)
+                .short_window_remaining_pct,
+            None
+        );
+        // A 5h window with no known reset still counts.
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            90.0,
+            None,
+        ));
+        let e = q.eligibility("claude-opus-5-5", later);
+        assert!((e.short_window_remaining_pct.unwrap() - 10.0).abs() < 1e-9);
+        // Unknown stays off the wire.
+        let mut e = q.eligibility("claude-opus-5-5", t);
+        e.short_window_remaining_pct = None;
+        let json = serde_json::to_value(&e).unwrap();
+        assert!(json.get("short_window_remaining_pct").is_none());
+        assert_eq!(serde_json::from_value::<Eligibility>(json).unwrap(), e);
+
+        // Antigravity: the family short window the model draws from.
+        let mut ag = AccountQuota::new("ag", SubscriptionProvider::Antigravity, t);
+        ag.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "claude_gpt"),
+            70.0,
+            Some(t + Duration::hours(1)),
+        ));
+        ag.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+            99.0,
+            Some(t + Duration::days(1)),
+        ));
+        let e = ag.eligibility("claude-opus-5-5", t);
+        assert!((e.short_window_remaining_pct.unwrap() - 30.0).abs() < 1e-9);
     }
 
     #[test]

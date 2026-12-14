@@ -385,6 +385,21 @@ pub struct AffinityConfig {
     /// prefers another. Past it (but within `session_ttl_secs`) the session
     /// moves to the preferred account at its next request.
     pub warm_cache_ttl_secs: u64,
+    /// When a warm session on a Claude Code seat must leave its account,
+    /// prefer another seat of the same Anthropic organization (which shares
+    /// its prompt cache). Never crosses routing priority bands or planner
+    /// hints; cold sessions and plan refusals are never steered.
+    pub prefer_same_org_failover: bool,
+    /// For the quota-reset strategies, accounts whose 5h window has less than
+    /// this percentage left go after healthier accounts of the same priority
+    /// band for new, cold-rotated and failed-over sessions. Warm sessions
+    /// stay on their account. `0` turns it off.
+    pub five_hour_headroom_floor_pct: f64,
+    /// For the quota-reset strategies, accounts already holding this many warm
+    /// sessions go after less loaded accounts of the same priority band, in
+    /// buckets of this size. Warm sessions stay on their account. `0` turns
+    /// it off.
+    pub max_warm_sessions_per_account: usize,
 }
 
 impl Default for AffinityConfig {
@@ -393,6 +408,9 @@ impl Default for AffinityConfig {
             short_lock_wait_ms: 8_000,
             session_ttl_secs: 3_600,
             warm_cache_ttl_secs: 600,
+            prefer_same_org_failover: true,
+            five_hour_headroom_floor_pct: 15.0,
+            max_warm_sessions_per_account: 12,
         }
     }
 }
@@ -402,6 +420,17 @@ impl AffinityConfig {
     pub fn effective_warm_cache_ttl_secs(&self) -> u64 {
         self.warm_cache_ttl_secs
             .clamp(1, self.session_ttl_secs.max(1))
+    }
+
+    /// `five_hour_headroom_floor_pct` clamped to `0..=100` (NaN and negative
+    /// values turn the floor off).
+    pub fn effective_five_hour_headroom_floor_pct(&self) -> f64 {
+        let f = self.five_hour_headroom_floor_pct;
+        if f.is_nan() || f <= 0.0 {
+            0.0
+        } else {
+            f.min(100.0)
+        }
     }
 }
 
@@ -2065,5 +2094,48 @@ mod tests {
         let gemini = provider("gemini_native", "");
         let h = api_auth_headers(&gemini, Some("k3"), None);
         assert_eq!(h, vec![("x-goog-api-key".into(), "k3".into())]);
+    }
+
+    #[test]
+    fn affinity_warm_session_knobs_default_and_parse_partially() {
+        let d = AffinityConfig::default();
+        assert!(d.prefer_same_org_failover);
+        assert_eq!(d.five_hour_headroom_floor_pct, 15.0);
+        assert_eq!(d.max_warm_sessions_per_account, 12);
+        assert_eq!(d.effective_five_hour_headroom_floor_pct(), 15.0);
+
+        // An older `[affinity]` section keeps every new default.
+        let c = RouterConfig::parse("[affinity]\nshort_lock_wait_ms = 5000\n").unwrap();
+        assert_eq!(c.affinity.short_lock_wait_ms, 5000);
+        assert_eq!(c.affinity.session_ttl_secs, 3600);
+        assert!(c.affinity.prefer_same_org_failover);
+        assert_eq!(c.affinity.five_hour_headroom_floor_pct, 15.0);
+        assert_eq!(c.affinity.max_warm_sessions_per_account, 12);
+        // No `[affinity]` section at all.
+        assert_eq!(RouterConfig::parse("").unwrap().affinity, d);
+
+        let c = RouterConfig::parse(
+            "[affinity]\nprefer_same_org_failover = false\nfive_hour_headroom_floor_pct = 0.0\nmax_warm_sessions_per_account = 0\n",
+        )
+        .unwrap();
+        assert!(!c.affinity.prefer_same_org_failover);
+        assert_eq!(c.affinity.effective_five_hour_headroom_floor_pct(), 0.0);
+        assert_eq!(c.affinity.max_warm_sessions_per_account, 0);
+
+        for (raw, want) in [
+            (-5.0, 0.0),
+            (f64::NAN, 0.0),
+            (0.0, 0.0),
+            (22.5, 22.5),
+            (100.0, 100.0),
+            (250.0, 100.0),
+            (f64::INFINITY, 100.0),
+        ] {
+            let a = AffinityConfig {
+                five_hour_headroom_floor_pct: raw,
+                ..AffinityConfig::default()
+            };
+            assert_eq!(a.effective_five_hour_headroom_floor_pct(), want, "{raw}");
+        }
     }
 }

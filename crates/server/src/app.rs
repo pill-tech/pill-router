@@ -182,6 +182,14 @@ fn restore_priorities(db: &Database, pool: &ModelPoolRouter) {
     }
 }
 
+fn restore_org_refs(db: &Database, pool: &ModelPoolRouter) {
+    match pool.orgs().restore_from_db(db) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(accounts = n, "restored account organizations"),
+        Err(e) => tracing::warn!(error = %e, "could not restore account organizations"),
+    }
+}
+
 /// Write pending sticky session binding changes to storage.
 pub fn flush_affinity(db: &Database, pool: &ModelPoolRouter) {
     if let Err(e) = db.flush_session_affinity(pool.affinity()) {
@@ -220,6 +228,7 @@ pub fn bootstrap(
     restore_affinity(&cfg, &db, &pool, &clock);
     restore_catalog(&cfg, &db, &pool, &clock);
     restore_priorities(&db, &pool);
+    restore_org_refs(&db, &pool);
     // Accounts the poller never reaches (disabled, needing sign-in, pollers
     // off) still list the plan their stored credential knows.
     let filled = backfill_plan_tiers_from_vault(&config, &db, &vault);
@@ -296,7 +305,8 @@ pub fn bootstrap(
                 SubscriptionProvider::ClaudeCode,
                 Arc::new(
                     AnthropicRedeemer::new(http.clone(), config.clone(), db.clone(), vault.clone())
-                        .with_refresher(refresher.clone()),
+                        .with_refresher(refresher.clone())
+                        .with_orgs(pool.orgs().clone()),
                 ),
             )
             .with_redeemer(
@@ -813,6 +823,21 @@ mod tests {
                 .iter()
                 .any(|(k, why)| k == "acct:a" && why == RESTING)
         );
+    }
+
+    #[test]
+    fn account_organizations_restore_into_a_fresh_router() {
+        use pill_router_core::META_ORG_REF;
+        let db = Database::open_in_memory().unwrap();
+        let clock: SharedClock = Arc::new(ManualClock::new(chrono::Utc::now()));
+        db.set_account_meta("a", META_ORG_REF, "org-team").unwrap();
+        db.set_account_meta("b", META_ORG_REF, "org-solo").unwrap();
+        let pool = ModelPoolRouter::new(clock);
+        assert_eq!(pool.orgs().get("a"), None);
+        restore_org_refs(&db, &pool);
+        assert_eq!(pool.orgs().get("a").as_deref(), Some("org-team"));
+        assert_eq!(pool.orgs().get("b").as_deref(), Some("org-solo"));
+        assert_eq!(pool.orgs().len(), 2);
     }
 
     #[test]

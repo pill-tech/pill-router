@@ -153,6 +153,22 @@ fn meta_project(e: &Env, id: &str) -> Option<String> {
     e.db.account_meta(id, META_PROJECT_ID).unwrap()
 }
 
+/// A known provider organization, in storage and on the router's board.
+fn seed_org(e: &Env, id: &str, org: &str) {
+    e.db.set_account_meta(id, pill_router_core::META_ORG_REF, org)
+        .unwrap();
+    e.pool.orgs().set(id, org);
+}
+
+/// The organization in storage and on the board.
+fn org_of(e: &Env, id: &str) -> (Option<String>, Option<String>) {
+    (
+        e.db.account_meta(id, pill_router_core::META_ORG_REF)
+            .unwrap(),
+        e.pool.orgs().get(id),
+    )
+}
+
 fn token_file_of(e: &Env, id: &str) -> Value {
     serde_json::from_slice(
         &std::fs::read(account_home(&e.data_dir(), AG, id).join(ANTIGRAVITY_TOKEN_FILE)).unwrap(),
@@ -2580,6 +2596,7 @@ async fn resignin_as_another_google_identity_drops_the_old_project() {
     write_token_file(&e, &base, "old-at", "rt-1", expiring_in(3600));
     set_token_project(&e, "p-old");
     seed_project(&e, "p-old");
+    seed_org(&e, "ag1", "org-old");
     cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
     cc.reply(LOAD_PATH, 500, json!({"error": {"message": "backend"}}));
     // The new grant belongs to another Google identity.
@@ -2596,6 +2613,8 @@ async fn resignin_as_another_google_identity_drops_the_old_project() {
     // The old identity's project is gone; the new one's is unknown for now.
     assert_eq!(meta_project(&e, "ag1"), None);
     assert!(token_file(&e).get("project_id").is_none());
+    // So is its organization, in storage and on the router's board.
+    assert_eq!(org_of(&e, "ag1"), (None, None));
     assert_eq!(r.status, "error", "{r:?}");
     assert!(r.probe_error.is_some());
 }
@@ -2682,6 +2701,7 @@ async fn resignin_over_an_unreadable_vault_entry_recovers_and_drops_the_project(
     write_token_file(&e, &base, "old-at", "rt-1", expiring_in(3600));
     set_token_project(&e, "p-old");
     seed_project(&e, "p-old");
+    seed_org(&e, "ag1", "org-old");
     // The stored credential is sealed but not a credential any more.
     e.db.set_account_credential(&e.vault, "ag1", &"not a credential".into(), None)
         .unwrap();
@@ -2700,6 +2720,50 @@ async fn resignin_over_an_unreadable_vault_entry_recovers_and_drops_the_project(
     // ...and the unknown old identity's project is not kept.
     assert_eq!(meta_project(&e, "ag1"), None);
     assert!(token_file(&e).get("project_id").is_none());
+    // Nor its organization.
+    assert_eq!(org_of(&e, "ag1"), (None, None));
+}
+
+#[tokio::test]
+async fn resignin_keeps_the_organization_only_for_a_proven_same_identity() {
+    use base64::Engine;
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    // Signed in as `user-ref` (see `store`), its organization known.
+    store(&e, "old-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "old-at", "rt-1", expiring_in(3600));
+    seed_org(&e, "ag1", "org-same");
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    cc.reply(LOAD_PATH, 500, json!({"error": {"message": "backend"}}));
+    let id_token = |claims: Value| {
+        let c = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("e30.{c}.sig")
+    };
+    // The same identity signs in again: its organization stays.
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": "same-at", "refresh_token": "rt-2",
+               "id_token": id_token(json!({"email": "user-ref"})), "expires_in": 3599}),
+    );
+    let m = signin_manager(&e, &base);
+    let s = m.start(AG, "", Some("ag1")).await.unwrap();
+    m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(vault(&e).access_token.expose(), "same-at");
+    assert_eq!(
+        org_of(&e, "ag1"),
+        (Some("org-same".into()), Some("org-same".into()))
+    );
+    // A grant with no identity at all cannot prove it is the same one.
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": "anon-at", "refresh_token": "rt-3", "expires_in": 3599}),
+    );
+    let s = m.start(AG, "", Some("ag1")).await.unwrap();
+    m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(vault(&e).access_token.expose(), "anon-at");
+    assert_eq!(org_of(&e, "ag1"), (None, None));
 }
 
 #[tokio::test]

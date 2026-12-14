@@ -377,6 +377,7 @@ impl ControlPlane {
             // Live state goes first, so a failure below never leaves the
             // removed account's priority, quota or locks behind in memory.
             self.router.priorities().remove(&id);
+            self.router.orgs().remove(&id);
             wiped
         };
         self.router.quotas().remove(&id);

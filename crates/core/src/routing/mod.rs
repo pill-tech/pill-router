@@ -2,6 +2,7 @@
 
 mod hints;
 mod lock;
+mod org;
 mod priority;
 mod router;
 mod session;
@@ -11,6 +12,7 @@ pub use lock::{
     LockKind, QuotaLock, QuotaLockTable, TRANSIENT_ESCALATED_LOCK_SECS,
     TRANSIENT_ESCALATION_THRESHOLD, TRANSIENT_STREAK_WINDOW_SECS,
 };
+pub use org::{META_ORG_REF, OrgBoard};
 pub use priority::{PriorityBoard, RoutingPriority};
 pub use router::{
     AffinityDecision, Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED,

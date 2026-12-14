@@ -394,6 +394,30 @@ impl AffinityTable {
         }
     }
 
+    /// Warm sessions per target: distinct sessions (across every model)
+    /// whose binding was used within `warm_ttl` of `now`. Read-only: expired
+    /// bindings are neither dropped nor reported as changes.
+    pub fn warm_target_counts(
+        &self,
+        now: DateTime<Utc>,
+        warm_ttl: Duration,
+    ) -> HashMap<String, usize> {
+        let g = self.inner.lock();
+        let mut sessions: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for ((_, session_hash), b) in &g.map {
+            if (now - b.last_used).max(Duration::zero()) <= warm_ttl {
+                sessions
+                    .entry(b.target.as_str())
+                    .or_default()
+                    .insert(session_hash.as_str());
+            }
+        }
+        sessions
+            .into_iter()
+            .map(|(t, s)| (t.to_string(), s.len()))
+            .collect()
+    }
+
     /// Drop bindings idle past `ttl`. Storage is pruned separately by age.
     pub fn prune(&self, now: DateTime<Utc>, ttl: Duration) -> usize {
         let mut g = self.inner.lock();
@@ -651,6 +675,36 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert!(t.get_binding("m", "raw-session", late, ttl).is_none());
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn warm_target_counts_are_distinct_sessions_and_read_only() {
+        let t = AffinityTable::new();
+        let now = Utc::now();
+        let warm = Duration::seconds(600);
+        t.enable_persistence();
+        // One session bound under two models counts once per target.
+        t.bind("m1", "s1", "acct:a", now);
+        t.bind("m2", "s1", "acct:a", now - Duration::seconds(30));
+        t.bind("m1", "s2", "acct:a", now - Duration::seconds(600));
+        t.bind("m1", "s3", "acct:b", now);
+        // Idle past the warm window: not counted, and not dropped.
+        t.bind("m1", "s4", "acct:b", now - Duration::seconds(601));
+        // Last used in the future (clock skew) still counts as warm.
+        t.bind("m1", "s5", "api:p", now + Duration::seconds(5));
+        let _ = t.take_changes();
+        let counts = t.warm_target_counts(now, warm);
+        assert_eq!(counts.get("acct:a"), Some(&2));
+        assert_eq!(counts.get("acct:b"), Some(&1));
+        assert_eq!(counts.get("api:p"), Some(&1));
+        assert_eq!(counts.len(), 3);
+        assert_eq!(t.len(), 6);
+        assert!(t.take_changes().is_empty());
+        assert!(
+            AffinityTable::new()
+                .warm_target_counts(now, warm)
+                .is_empty()
+        );
     }
 
     #[test]

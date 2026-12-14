@@ -16,7 +16,7 @@
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use lru::LruCache;
 use parking_lot::Mutex;
-use pill_router_core::routing::{AffinityDecision, MODEL_UNSUPPORTED, SessionKeySource};
+use pill_router_core::routing::{AffinityDecision, MODEL_UNSUPPORTED, OrgBoard, SessionKeySource};
 use pill_router_core::{ApiDialect, DiagnosticHasher, Vault};
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -36,6 +36,7 @@ pub const CACHE_PREFIX_TRACKER_CAPACITY: usize = 4096;
 pub const MAX_EXPLICIT_BREAKPOINTS: usize = 4;
 
 const COHORT_DOMAIN: &str = "cache_cohort:v1";
+const ORG_COHORT_DOMAIN: &str = "org_cohort:v1";
 const PREFIX_DOMAIN: &str = "prefix:v1";
 const BREAKPOINT_DOMAIN: &str = "breakpoint:v1";
 const CACHE_CONTROL: &str = "cache_control";
@@ -154,6 +155,39 @@ pub fn cache_cohort(vault: &Vault, transport: TransportKind, lane_key: &str) -> 
         &[transport.as_str().as_bytes(), lane_key.as_bytes()],
     );
     format!("c1_{}", hex::encode(&d[..8]))
+}
+
+/// `o1_<12 hex>`: keyed digest of the provider organization that served the
+/// reply, so log lines can tell same-organization moves (shared prompt
+/// cache) from cross-organization ones without naming the organization.
+pub fn org_cohort(vault: &Vault, org_ref: &str) -> String {
+    let d = vault.diagnostic_hmac(ORG_COHORT_DOMAIN, &[org_ref.as_bytes()]);
+    format!("o1_{}", hex::encode(&d[..6]))
+}
+
+/// The `org_cohort` a committed reply logs: none for a private request or
+/// an account whose organization is unknown (blank counts as unknown).
+pub fn commit_org_cohort(vault: &Vault, private: bool, org_ref: Option<&str>) -> Option<String> {
+    if private {
+        return None;
+    }
+    org_ref
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .map(|o| org_cohort(vault, o))
+}
+
+/// [`commit_org_cohort`] for the lane a reply was served from: a
+/// subscription seat (`acct:<id>`) logs its organization's cohort; an API
+/// target (`api:...`) has none.
+pub fn target_org_cohort(
+    vault: &Vault,
+    orgs: &OrgBoard,
+    private: bool,
+    target_key: &str,
+) -> Option<String> {
+    let org = target_key.strip_prefix("acct:").and_then(|id| orgs.get(id));
+    commit_org_cohort(vault, private, org.as_deref())
 }
 
 /// Reason class of a router `AffinityDecision::Failover` skip reason.
@@ -719,6 +753,9 @@ fn anthropic_reaches(body: &Value, loc: BreakpointLoc) -> bool {
 pub struct CommitDiag {
     pub private: bool,
     pub cache_cohort: String,
+    /// [`org_cohort`] of the serving account's organization: log line only
+    /// (never a header or ring entry). `None` when unknown or private.
+    pub org_cohort: Option<String>,
     pub route_switch_reason: RouteSwitchReason,
     pub transport: TransportKind,
     /// `passthrough`, `translated` or `acp`.
@@ -1231,10 +1268,50 @@ mod tests {
     }
 
     #[test]
+    fn org_cohorts_are_stable_keyed_and_never_leak_the_org() {
+        let v = vault();
+        let org = "00000000-1111-2222-3333-444444444444";
+        let c = org_cohort(&v, org);
+        assert!(c.starts_with("o1_") && c.len() == 3 + 12, "{c}");
+        assert!(c[3..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(c, org_cohort(&v, org), "stable");
+        assert!(!c.contains(org) && !c.contains('-'));
+        assert_ne!(c, org_cohort(&v, "another-org"));
+        // Domain-separated: the same framed bytes under the cache cohort
+        // domain give another digest.
+        let other_domain = v.diagnostic_hmac(COHORT_DOMAIN, &[org.as_bytes()]);
+        assert_ne!(c[3..], hex::encode(&other_domain[..6]));
+        let same_domain = v.diagnostic_hmac(ORG_COHORT_DOMAIN, &[org.as_bytes()]);
+        assert_eq!(c[3..], hex::encode(&same_domain[..6]));
+        // Another install (master key) cannot link the same organization.
+        assert_ne!(c, org_cohort(&vault(), org));
+
+        // What a committed reply logs: redacted when private or unknown.
+        assert_eq!(commit_org_cohort(&v, false, Some(org)), Some(c.clone()));
+        assert_eq!(commit_org_cohort(&v, false, Some(" ")), None);
+        assert_eq!(commit_org_cohort(&v, false, None), None);
+        assert_eq!(commit_org_cohort(&v, true, Some(org)), None);
+
+        // By served lane: subscription seats only.
+        let orgs = OrgBoard::new();
+        orgs.set("a", org);
+        orgs.set("p", "org-of-a-provider-id");
+        assert_eq!(
+            target_org_cohort(&v, &orgs, false, "acct:a"),
+            Some(c.clone())
+        );
+        assert_eq!(target_org_cohort(&v, &orgs, true, "acct:a"), None);
+        assert_eq!(target_org_cohort(&v, &orgs, false, "acct:unknown"), None);
+        assert_eq!(target_org_cohort(&v, &orgs, false, "api:p"), None);
+        assert_eq!(target_org_cohort(&v, &orgs, false, "p"), None);
+    }
+
+    #[test]
     fn private_diagnostics_set_no_headers() {
         let d = CommitDiag {
             private: true,
             cache_cohort: "c1_0011223344556677".into(),
+            org_cohort: Some("o1_001122334455".into()),
             route_switch_reason: RouteSwitchReason::StickyHit,
             transport: TransportKind::HttpOauth,
             mode: "passthrough",
@@ -1255,7 +1332,12 @@ mod tests {
             ..d
         }
         .apply_headers(&mut h);
+        // The organization cohort never becomes a header.
         assert_eq!(h.len(), 6);
+        assert!(
+            h.values().all(|v| !v.as_bytes().starts_with(b"o1_")),
+            "{h:?}"
+        );
         assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], "sticky_hit");
         assert_eq!(h[HEADER_TRANSPORT], "http_oauth");
         assert_eq!(h[HEADER_PREV_PREFIX_MATCH], "hit");

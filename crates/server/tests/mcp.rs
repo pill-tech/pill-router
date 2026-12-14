@@ -373,10 +373,18 @@ async fn every_control_tool_works_and_never_leaks_secrets() {
             "model not on plan",
         );
     }
+    // Its organization goes too; other accounts keep theirs.
+    h.services.pool.orgs().set("ag-1", "org-removed");
+    h.services.pool.orgs().set("cc-1", "org-kept");
     let (t, (err, _)) = call("account_remove", json!({"account_id": "ag-1"})).await;
     transcript += &t;
     assert!(!err, "{t}");
     assert!(h.services.config.current().account("ag-1").is_none());
+    assert_eq!(h.services.pool.orgs().get("ag-1"), None);
+    assert_eq!(
+        h.services.pool.orgs().get("cc-1").as_deref(),
+        Some("org-kept")
+    );
     let locks = h.services.pool.locks();
     assert!(locks.get("acct:ag-1:gemini-3-pro", now).is_none());
     assert!(locks.get("acct:cc-1:gemini-3-pro", now).is_some());

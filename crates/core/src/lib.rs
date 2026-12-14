@@ -26,6 +26,7 @@ pub use config::{AccountConfig, ApiProviderConfig, ConfigStore, RouterConfig};
 pub use credentials::{CallerIdentity, CallerPolicy, CredentialRefresher, OAuthCredential};
 pub use error::{CoreError, CoreResult};
 pub use provider::{ApiDialect, ModelFamily, SubscriptionProvider};
+pub use routing::META_ORG_REF;
 pub use secret::{REDACTED, SecretString};
 pub use storage::Database;
 pub use vault::{DiagnosticHasher, MasterKey, SecretKind, Vault};
