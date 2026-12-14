@@ -1,7 +1,9 @@
 //! An upstream `400` that rejects the request's reasoning effort and names
 //! the efforts it supports is retried once on the same key at the nearest
 //! supported effort. The retry is bounded, installs no lock and no breaker,
-//! and is recorded as `effort_clamped_retry`.
+//! and is recorded as `effort_clamped_retry` once per learned clamp. A
+//! successful clamp is remembered for a while, so later requests for that
+//! effort are sent at the clamped one straight away.
 
 mod common;
 
@@ -9,18 +11,24 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
+use chrono::{Duration as ChronoDuration, TimeZone, Utc};
 use common::*;
+use pill_router_core::{ManualClock, RouterConfig};
 use pill_router_proxy::BreakerState;
+use pill_router_proxy::state::EFFORT_CLAMP_MEMO_TTL_SECS;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
 const MODEL: &str = "reasoner-1";
 
-const EFFORT_400: &str =
-    "Unsupported reasoning_effort for this model. Supported values: none, low, high, xhigh, max.";
+const ALL_BUT_MEDIUM: &[&str] = &["none", "low", "high", "xhigh", "max"];
 
-fn effort_400() -> Value {
+fn effort_400(listed: &[&str]) -> Value {
     json!({"error": {
-        "message": EFFORT_400,
+        "message": format!(
+            "Unsupported reasoning_effort for this model. Supported values: {}.",
+            listed.join(", ")
+        ),
         "type": "unsupported_parameter",
         "code": "unsupported_parameter"
     }})
@@ -41,19 +49,36 @@ fn completion() -> Value {
     })
 }
 
-/// An OpenAI chat upstream that accepts only the efforts in `accepted`,
-/// answering the reasoning-effort 400 otherwise.
-async fn upstream(rec: &Recorder, accepted: &'static [&'static str]) -> String {
+/// What the mock upstream accepts, and what its 400 says it supports.
+#[derive(Clone)]
+struct Efforts(Arc<Mutex<(Vec<&'static str>, Vec<&'static str>)>>);
+
+impl Efforts {
+    fn new(accepted: &[&'static str], listed: &[&'static str]) -> Self {
+        Self(Arc::new(Mutex::new((accepted.to_vec(), listed.to_vec()))))
+    }
+
+    fn set(&self, accepted: &[&'static str], listed: &[&'static str]) {
+        *self.0.lock().unwrap() = (accepted.to_vec(), listed.to_vec());
+    }
+}
+
+/// An OpenAI chat upstream that accepts only the efforts `efforts` accepts,
+/// answering the reasoning-effort 400 (naming its listed efforts) otherwise.
+async fn upstream(rec: &Recorder, efforts: &Efforts) -> String {
     let rec = rec.clone();
+    let efforts = efforts.clone();
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |h: HeaderMap, b: Bytes| {
             let rec = rec.clone();
+            let efforts = efforts.clone();
             async move {
                 rec.record(&h, &b);
                 let body: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                let (accepted, listed) = efforts.0.lock().unwrap().clone();
                 match body["reasoning_effort"].as_str() {
-                    Some(e) if !accepted.contains(&e) => json_resp(400, effort_400()),
+                    Some(e) if !accepted.contains(&e) => json_resp(400, effort_400(&listed)),
                     _ => json_resp(200, completion()),
                 }
             }
@@ -62,22 +87,34 @@ async fn upstream(rec: &Recorder, accepted: &'static [&'static str]) -> String {
     spawn(app).await
 }
 
-fn harness(base: &str) -> Harness {
-    let toml = format!(
+fn config(base: &str) -> String {
+    // One failure would open the breaker, so an unpoisoned breaker means the
+    // rejected effort was never counted as one.
+    format!(
         r#"
         [[api_providers]]
         id = "up"
         dialect = "openai_chat"
         base_url = "{base}/v1"
+        [api_providers.breaker]
+        failure_threshold = 1
+        cooldown_secs = 30
         [[models]]
         model = "{MODEL}"
         [[models.tiers]]
         target = {{ kind = "api_provider_pool", providers = ["up"] }}
         "#
-    );
-    let h = Harness::new(&toml);
+    )
+}
+
+fn harness_with(base: &str, opts: HarnessOpts) -> Harness {
+    let h = Harness::with(&config(base), opts);
     h.add_key("up", "sk-test-key-0001");
     h
+}
+
+fn harness(base: &str) -> Harness {
+    harness_with(base, HarnessOpts::default())
 }
 
 fn request(effort: &str) -> Value {
@@ -86,6 +123,15 @@ fn request(effort: &str) -> Value {
         "reasoning_effort": effort,
         "messages": [{"role": "user", "content": "hi"}]
     })
+}
+
+async fn chat(h: &Harness, effort: &str) -> StatusCode {
+    let (st, _, body) = h.post("/v1/chat/completions", request(effort)).await;
+    if st == StatusCode::OK {
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "ok");
+    }
+    st
 }
 
 fn efforts(rec: &Recorder) -> Vec<String> {
@@ -114,6 +160,10 @@ fn assert_unpoisoned(h: &Harness) {
         h.state.pool.breaker_state("up", MODEL),
         BreakerState::Closed
     );
+    let health = h.state.pool.status(&h.state.config.current());
+    let up = health.iter().find(|p| p.id == "up").unwrap();
+    assert_eq!(up.consecutive_failures, 0);
+    assert_eq!(up.breaker, BreakerState::Closed);
 }
 
 fn clamp_events(h: &Harness) -> usize {
@@ -127,31 +177,139 @@ fn clamp_events(h: &Harness) -> usize {
 #[tokio::test]
 async fn rejected_effort_is_retried_once_at_the_nearest_supported_effort() {
     let rec = Recorder::default();
-    let base = upstream(&rec, &["none", "low", "high", "xhigh", "max"]).await;
+    let base = upstream(&rec, &Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM)).await;
     let h = harness(&base);
 
-    let (st, _, body) = h.post("/v1/chat/completions", request("medium")).await;
-    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["choices"][0]["message"]["content"], "ok");
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
     assert_eq!(efforts(&rec), vec!["medium", "high"]);
     // Everything but the effort is resent as is.
     let bodies = rec.bodies.lock().clone();
     assert_eq!(bodies[0]["messages"], bodies[1]["messages"]);
     assert_unpoisoned(&h);
     assert_eq!(clamp_events(&h), 1);
+    assert_eq!(h.state.effort_clamp_memo.len(), 1);
 
     // The next request still reaches the same provider.
-    let (st, _, _) = h.post("/v1/chat/completions", request("low")).await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(chat(&h, "low").await, StatusCode::OK);
     assert_eq!(rec.count(), 3);
+}
+
+#[tokio::test]
+async fn a_learned_clamp_is_sent_directly_and_recorded_once() {
+    let rec = Recorder::default();
+    let base = upstream(&rec, &Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM)).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high"]);
+    assert_eq!(clamp_events(&h), 1);
+    // Later requests for the same effort, in any case, skip the rejection.
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(chat(&h, "MEDIUM").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high", "high"]);
+    assert_eq!(clamp_events(&h), 1);
+    assert_unpoisoned(&h);
+    // Other efforts are untouched.
+    assert_eq!(chat(&h, "low").await, StatusCode::OK);
+    assert_eq!(rec.last_body()["reasoning_effort"], "low");
+}
+
+#[tokio::test]
+async fn a_learned_clamp_expires_and_the_requested_effort_is_probed_again() {
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let rec = Recorder::default();
+    let base = upstream(&rec, &Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM)).await;
+    let h = harness_with(
+        &base,
+        HarnessOpts {
+            clock: Some(clock.clone()),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    clock.advance(ChronoDuration::seconds(EFFORT_CLAMP_MEMO_TTL_SECS - 1));
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high"]);
+    // A hit never extends the entry: at its TTL the effort is probed again.
+    clock.advance(ChronoDuration::seconds(1));
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(
+        efforts(&rec),
+        vec!["medium", "high", "high", "medium", "high"]
+    );
+    assert_eq!(clamp_events(&h), 2);
+    assert_unpoisoned(&h);
+}
+
+#[tokio::test]
+async fn a_stale_clamp_is_forgotten_and_the_request_recovers() {
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(h.state.effort_clamp_memo.len(), 1);
+    // The model now takes `medium` and refuses `high`, while still listing it.
+    up.set(&["none", "low", "medium"], ALL_BUT_MEDIUM);
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high", "medium"]);
+    assert!(h.state.effort_clamp_memo.is_empty());
+    // Nothing new was learned.
+    assert_eq!(clamp_events(&h), 1);
+    assert_unpoisoned(&h);
+    // The next request goes straight out as asked.
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(
+        efforts(&rec),
+        vec!["medium", "high", "high", "medium", "medium"]
+    );
+}
+
+#[tokio::test]
+async fn a_stale_clamp_is_relearned_when_the_supported_list_moved() {
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    up.set(&["low"], &["low"]);
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high", "low"]);
+    assert_eq!(clamp_events(&h), 2);
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high", "low", "low"]);
+    assert_eq!(clamp_events(&h), 2);
+    assert_unpoisoned(&h);
+}
+
+#[tokio::test]
+async fn a_config_change_forgets_learned_clamps() {
+    let rec = Recorder::default();
+    let base = upstream(&rec, &Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM)).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high"]);
+    let rev = h.state.config.revision();
+    h.state
+        .config
+        .replace(RouterConfig::parse(&config(&base)).unwrap())
+        .unwrap();
+    assert!(h.state.config.revision() > rev);
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "medium", "high"]);
+    assert_eq!(clamp_events(&h), 2);
 }
 
 #[tokio::test]
 async fn a_second_rejection_is_relayed_without_another_retry() {
     let rec = Recorder::default();
     // Rejects every effort, even the ones it lists.
-    let base = upstream(&rec, &[]).await;
+    let base = upstream(&rec, &Efforts::new(&[], ALL_BUT_MEDIUM)).await;
     let h = harness(&base);
 
     let (st, _, body) = h.post("/v1/chat/completions", request("medium")).await;
@@ -164,21 +322,33 @@ async fn a_second_rejection_is_relayed_without_another_retry() {
     assert_eq!(efforts(&rec), vec!["medium", "high"]);
     assert!(String::from_utf8_lossy(&body).contains("Supported values"));
     assert_eq!(clamp_events(&h), 1);
+    // A clamp that failed is never remembered: the next request starts over.
+    assert!(h.state.effort_clamp_memo.is_empty());
+    assert_eq!(chat(&h, "medium").await, StatusCode::BAD_REQUEST);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "medium", "high"]);
+    assert_eq!(clamp_events(&h), 2);
+    assert!(h.state.effort_clamp_memo.is_empty());
+    assert_unpoisoned(&h);
 }
 
 #[tokio::test]
 async fn no_retry_when_no_safe_effort_exists() {
     let rec = Recorder::default();
-    let base = upstream(&rec, &["low", "high"]).await;
+    // Refuses `none` without listing it, and refuses `xhigh` while listing it.
+    let base = upstream(
+        &rec,
+        &Efforts::new(&["low", "high"], &["low", "high", "xhigh"]),
+    )
+    .await;
     let h = harness(&base);
 
     // `none` is never turned into thinking.
-    let (st, _, _) = h.post("/v1/chat/completions", request("none")).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(chat(&h, "none").await, StatusCode::BAD_REQUEST);
     assert_eq!(efforts(&rec), vec!["none"]);
     // An effort the upstream lists is not retried either.
-    let (st, _, _) = h.post("/v1/chat/completions", request("xhigh")).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(chat(&h, "xhigh").await, StatusCode::BAD_REQUEST);
     assert_eq!(efforts(&rec), vec!["none", "xhigh"]);
     assert_eq!(clamp_events(&h), 0);
+    assert!(h.state.effort_clamp_memo.is_empty());
+    assert_unpoisoned(&h);
 }
