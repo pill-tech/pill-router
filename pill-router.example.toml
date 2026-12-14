@@ -79,6 +79,17 @@ session_ttl_secs = 3600
 # A session idle less than this keeps its account (warm prompt cache) even
 # when the planner now prefers another; past it, it moves at its next request.
 warm_cache_ttl_secs = 600
+# When a session must leave its account, prefer another seat of the same
+# provider organization (it shares the prompt cache). Never overrides
+# routing priorities or planner hints.
+prefer_same_org_failover = true
+# Quota-reset strategies only: accounts with less than this much of their
+# 5h window left go after healthier accounts of the same priority for new,
+# cold and failed-over sessions; warm sessions stay put. 0 turns it off.
+five_hour_headroom_floor_pct = 15.0
+# Quota-reset strategies only: new sessions spread across accounts in
+# buckets of this many warm sessions; warm sessions stay put. 0 turns it off.
+max_warm_sessions_per_account = 12
 
 [planner]
 horizon_days = 14

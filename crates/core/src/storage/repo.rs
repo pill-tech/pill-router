@@ -582,6 +582,17 @@ impl Database {
         })
     }
 
+    /// Every `(account_id, value)` stored under meta `key`, by account id.
+    pub fn list_account_meta_by_key(&self, key: &str) -> CoreResult<Vec<(String, String)>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT account_id, meta_value FROM account_meta WHERE meta_key=?1 ORDER BY account_id",
+            )?;
+            let it = st.query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect()
+        })
+    }
+
     /// Remove one per-account value (a no-op when it is not set).
     pub fn delete_account_meta(&self, account_id: &str, key: &str) -> CoreResult<()> {
         self.with(|c| {
@@ -2151,6 +2162,16 @@ mod tests {
             Some("o-2")
         );
         assert_eq!(db.account_meta("a1", "nope").unwrap(), None);
+        db.set_account_meta("a2", "org", "o-3").unwrap();
+        db.set_account_meta("a2", "other", "x").unwrap();
+        assert_eq!(
+            db.list_account_meta_by_key("org").unwrap(),
+            vec![
+                ("a1".to_string(), "o-2".to_string()),
+                ("a2".to_string(), "o-3".to_string())
+            ]
+        );
+        assert!(db.list_account_meta_by_key("nope").unwrap().is_empty());
     }
 
     #[test]

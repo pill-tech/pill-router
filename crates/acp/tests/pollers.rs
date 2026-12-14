@@ -500,6 +500,38 @@ async fn passive_poll_keeps_harness_observed_buckets() {
 }
 
 #[tokio::test]
+async fn poll_org_ref_reaches_storage_and_the_router_board() {
+    let (e, _) = setup().await;
+    let a = account("a1", SubscriptionProvider::ClaudeCode);
+    let meta = |id: &str| {
+        e.db.account_meta(id, pill_router_acp::pollers::META_ORG_REF)
+            .unwrap()
+    };
+    let r = pill_router_acp::PollResult {
+        org_ref: Some("  org-team  ".into()),
+        ..Default::default()
+    };
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &a, &r).unwrap();
+    assert_eq!(meta("a1").as_deref(), Some("org-team"));
+    assert_eq!(e.pool.orgs().get("a1").as_deref(), Some("org-team"));
+    // A blank or missing org ref keeps what is known.
+    for org_ref in [Some("   ".to_string()), None] {
+        let r = pill_router_acp::PollResult {
+            org_ref,
+            ..Default::default()
+        };
+        pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &a, &r).unwrap();
+        assert_eq!(meta("a1").as_deref(), Some("org-team"));
+        assert_eq!(e.pool.orgs().get("a1").as_deref(), Some("org-team"));
+    }
+    // One shared meta key across crates.
+    assert_eq!(
+        pill_router_acp::pollers::META_ORG_REF,
+        pill_router_core::META_ORG_REF
+    );
+}
+
+#[tokio::test]
 async fn muse_poller_runs_cli_in_isolated_home() {
     let (e, _) = setup().await;
     let p = MusePoller::new(e.config.clone(), e.data_dir());
@@ -527,9 +559,11 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
         e.config.clone(),
         e.db.clone(),
         e.vault.clone(),
-    );
+    )
+    .with_orgs(e.pool.orgs().clone());
     let a1 = account("a1", SubscriptionProvider::ClaudeCode);
     let g = |raw: &str| grant("a1", raw, SubscriptionProvider::ClaudeCode);
+    assert_eq!(e.pool.orgs().get("a1"), None);
 
     // Internal ids hold a `:`; the wire id is derived and regex-safe.
     let wire = anthropic_redeem_request_id("org-uuid-1", "ce_9", "rdm_a1:ce_9_1");
@@ -548,6 +582,8 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
             .as_deref(),
         Some("org-uuid-1")
     );
+    // ...and mirrored on the router's organization board.
+    assert_eq!(e.pool.orgs().get("a1").as_deref(), Some("org-uuid-1"));
     let o = ar.redeem(&a1, &g("ce_9"), "rdm_a1:ce_9_1").await;
     assert!(matches!(o, RedeemOutcome::Redeemed { .. }), "{o:?}");
     assert_eq!(seen.profile_gets.load(Ordering::SeqCst), 1);

@@ -30,6 +30,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{BankedGrant, GrantRedeemer, RedeemOutcome};
+use pill_router_core::routing::OrgBoard;
 use pill_router_core::{
     ConfigStore, CredentialRefresher, Database, OAuthCredential, SubscriptionProvider, Vault,
 };
@@ -205,6 +206,9 @@ pub struct AnthropicRedeemer {
     config: ConfigStore,
     creds: Creds,
     cooldown: Cooldown,
+    /// The router's organization board, kept in step with the cached
+    /// organization id.
+    orgs: Option<Arc<OrgBoard>>,
 }
 
 impl AnthropicRedeemer {
@@ -223,12 +227,19 @@ impl AnthropicRedeemer {
                 refresher: None,
             },
             cooldown: Cooldown::default(),
+            orgs: None,
         }
     }
 
     /// Refresh expiring / rejected tokens through `refresher`.
     pub fn with_refresher(mut self, refresher: Arc<dyn CredentialRefresher>) -> Self {
         self.creds.refresher = Some(refresher);
+        self
+    }
+
+    /// Record organization ids found by profile lookups on `orgs` too.
+    pub fn with_orgs(mut self, orgs: Arc<OrgBoard>) -> Self {
+        self.orgs = Some(orgs);
         self
     }
 
@@ -272,6 +283,9 @@ impl AnthropicRedeemer {
             .creds
             .db
             .set_account_meta(account_id, META_ORG_REF, &org);
+        if let Some(orgs) = &self.orgs {
+            orgs.set(account_id, org.as_str());
+        }
         Ok(org)
     }
 

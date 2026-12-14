@@ -135,7 +135,7 @@ pub struct PollResult {
 }
 
 /// Account meta key holding the provider organization / workspace id.
-pub const META_ORG_REF: &str = "provider_org_ref";
+pub use pill_router_core::META_ORG_REF;
 
 impl PollResult {
     pub fn unauthorized() -> Self {

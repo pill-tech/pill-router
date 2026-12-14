@@ -142,8 +142,14 @@ pub fn apply_poll_result_at(
     poll_started_at: Option<DateTime<Utc>>,
 ) -> CoreResult<String> {
     let now = pool.now();
-    if let Some(org) = &r.org_ref {
+    if let Some(org) = r
+        .org_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+    {
         db.set_account_meta(&account.id, META_ORG_REF, org)?;
+        pool.orgs().set(&account.id, org);
     }
     let has_project = r
         .project_id

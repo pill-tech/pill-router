@@ -948,6 +948,7 @@ impl Tracker {
             message_id = self.message_id.as_deref().unwrap_or(""),
             model = %self.model,
             cache_cohort = %d.cache_cohort,
+            org_cohort = d.org_cohort.as_deref().unwrap_or(""),
             route_switch_reason = d.route_switch_reason.as_str(),
             transport = d.transport.as_str(),
             mode = d.mode,
@@ -2582,9 +2583,18 @@ impl<'a> Engine<'a> {
             .as_ref()
             .filter(|_| !private)
             .map(|(_, d)| d);
+        // Subscription seats only: the organization whose prompt cache
+        // served the reply, as a keyed digest.
+        let org_ref = match (t.api, t.account) {
+            (None, Some(a)) => self.state.router.orgs().get(&a.id),
+            _ => None,
+        };
+        let org_cohort =
+            diagnostics::commit_org_cohort(&self.state.vault, private, org_ref.as_deref());
         CommitDiag {
             private,
             cache_cohort: diagnostics::cache_cohort(&self.state.vault, transport, &lane),
+            org_cohort,
             route_switch_reason: diagnostics::route_switch_reason(
                 &self.plan.affinity,
                 &t.key,
