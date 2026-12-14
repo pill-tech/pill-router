@@ -761,6 +761,37 @@ export interface ApiProvider {
   discovery?: ApiProviderDiscovery
 }
 
+/** One model a custom API lists right now (`GET /api/providers/{id}/models`). */
+export interface ProviderModel {
+  id: string
+  display_name?: string
+  image_generation: boolean
+  efforts?: string[]
+  default_effort?: string | null
+}
+
+export interface ProviderModelsResponse {
+  provider_id: string
+  /** Sorted by id, each id once. */
+  models: ProviderModel[]
+  /** Reused from the last few minutes rather than asked again. */
+  cached: boolean
+  fetched_at: string
+  /** The list held more models than the router returns. */
+  truncated?: boolean
+}
+
+/** `PUT /api/models/{model}` body. */
+export interface ModelRouteSetBody {
+  tiers: RouteTier[]
+  aliases?: string[]
+  image_generation?: boolean
+  efforts?: string[] | null
+  default_effort?: string | null
+  /** Per custom API, the model it is asked for under this route's name; `null` sends the name as it is. Left out: unchanged. */
+  provider_upstream_models?: Record<string, string | null>
+}
+
 export type AffinityDecision =
   | { decision: "none" }
   | { decision: "new_binding" }

@@ -197,7 +197,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "model_route_set",
-        description: "Create or replace a canonical model route (ordered tiers and per-tier strategy). Omitted `efforts` / `default_effort` keep the route's current values; `null` or `[]` clears them.",
+        description: "Create or replace a canonical model route (ordered tiers and per-tier strategy). Omitted `efforts` / `default_effort` keep the route's current values; `null` or `[]` clears them. Optional `provider_upstream_models` sets, in the same write, the upstream model each named API provider sends for this route (`null`, blank or the route's own name removes the mapping); providers left out keep theirs.",
         admin: true,
         schema: || {
             json!({"type": "object", "required": ["model", "tiers"], "properties": {
@@ -206,6 +206,7 @@ pub const TOOLS: &[ToolDef] = &[
                 "image_generation": {"type": "boolean"},
                 "efforts": {"type": ["array", "null"], "items": {"type": "string", "pattern": "^[a-z0-9_-]{1,32}$"}},
                 "default_effort": {"type": ["string", "null"], "pattern": "^[a-z0-9_-]{1,32}$"},
+                "provider_upstream_models": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
                 "tiers": {"type": "array", "minItems": 1, "items": tier_schema()}
             }})
         },
@@ -248,6 +249,17 @@ pub const TOOLS: &[ToolDef] = &[
                     "exclude": {"type": "array", "items": {"type": "string"}},
                     "models_path": {"type": ["string", "null"]}
                 }}
+            }})
+        },
+    },
+    ToolDef {
+        name: "api_provider_models",
+        description: "List the models one API provider offers right now (from its model list, with the provider's own key), for picking a model to route. Works whether or not the provider's discovery is on and never adds the models to the catalog. Answers are reused for 5 minutes unless `refresh` is true. Returns `{provider_id, models: [{id, display_name?, image_generation, efforts?, default_effort?}], cached, fetched_at}`; secrets are never included.",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "required": ["id"], "properties": {
+                "id": {"type": "string"},
+                "refresh": {"type": "boolean"}
             }})
         },
     },

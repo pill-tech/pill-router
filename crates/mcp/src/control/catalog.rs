@@ -56,6 +56,25 @@ pub(super) fn validate_account_label(raw: &str) -> Result<String, ControlError> 
     Ok(label.to_string())
 }
 
+/// Longest upstream model id accepted in `provider_upstream_models`.
+pub const MAX_UPSTREAM_MODEL_CHARS: usize = 256;
+
+/// An upstream model id (already trimmed, not blank): no control
+/// characters, at most [`MAX_UPSTREAM_MODEL_CHARS`].
+fn validate_upstream_model(provider: &str, upstream: &str) -> Result<(), ControlError> {
+    if upstream.chars().any(char::is_control) {
+        return Err(ControlError::Invalid(format!(
+            "upstream model for `{provider}` cannot contain control characters"
+        )));
+    }
+    if upstream.chars().count() > MAX_UPSTREAM_MODEL_CHARS {
+        return Err(ControlError::Invalid(format!(
+            "upstream model for `{provider}` is longer than {MAX_UPSTREAM_MODEL_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
 /// Labels compare trimmed and case-insensitively.
 fn label_key(label: &str) -> String {
     label.trim().to_lowercase()
@@ -473,6 +492,30 @@ impl ControlPlane {
         Ok(serde_json::to_value(summary)?)
     }
 
+    /// `api_provider_models`: one API provider's model list, asked now for
+    /// picking a model by hand (`refresh: true` skips the short-lived
+    /// cache). Works whether or not the provider's discovery is on, and
+    /// never adds the models to the catalog. Ids, names and plain error
+    /// words only, never secrets.
+    pub async fn api_provider_models(&self, args: Value) -> Result<Value, ControlError> {
+        let id: String = arg(&args, "id")?;
+        validate_resource_id("api provider", &id)?;
+        let refresh: bool = opt_arg(&args, "refresh")?.unwrap_or(false);
+        let preview = self
+            .catalog_sync
+            .preview_api_models(&id, refresh)
+            .await
+            .map_err(|e| match e {
+                pill_router_acp::PreviewError::UnknownProvider(_) => {
+                    ControlError::NotFound(format!("api provider `{id}`"))
+                }
+                pill_router_acp::PreviewError::Upstream(m) => ControlError::Upstream(format!(
+                    "could not list the models of `{id}`: {m}"
+                )),
+            })?;
+        Ok(serde_json::to_value(preview)?)
+    }
+
     pub async fn model_route_get(&self, args: Value) -> Result<Value, ControlError> {
         let model: String = arg(&args, "model")?;
         let cfg = self.config.current();
@@ -504,7 +547,48 @@ impl ControlPlane {
             Some(Value::Null) => Some(None),
             Some(_) => Some(opt_arg(&args, "default_effort")?),
         };
+        // Per API provider, the upstream model this route's name maps to
+        // (`model_aliases[model]`), set in the same write as the route.
+        // Left out: every provider keeps its aliases. `null`, blank or the
+        // route's own name: the provider sends the name as it is.
+        let upstream: Option<BTreeMap<String, Option<String>>> =
+            opt_arg(&args, "provider_upstream_models")?;
+        let upstream: Option<BTreeMap<String, Option<String>>> = upstream
+            .map(|m| {
+                m.into_iter()
+                    .map(|(id, v)| {
+                        let v = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                        if let Some(u) = &v {
+                            validate_upstream_model(&id, u)?;
+                        }
+                        Ok((id, v))
+                    })
+                    .collect::<Result<_, ControlError>>()
+            })
+            .transpose()?;
+        let upstream_given = upstream.clone();
         let next = self.config.update(move |c| {
+            if let Some(map) = &upstream {
+                for (id, up) in map {
+                    let p = c
+                        .api_providers
+                        .iter_mut()
+                        .find(|p| &p.id == id)
+                        .ok_or_else(|| {
+                            pill_router_core::CoreError::Invalid(format!(
+                                "`provider_upstream_models` names unknown api provider `{id}`"
+                            ))
+                        })?;
+                    match up.as_deref().filter(|u| *u != model) {
+                        Some(u) => {
+                            p.model_aliases.insert(model.clone(), u.to_string());
+                        }
+                        None => {
+                            p.model_aliases.remove(&model);
+                        }
+                    }
+                }
+            }
             let existing = c.models.iter().find(|m| m.model == model);
             let efforts_given = efforts.is_some();
             let efforts = efforts
@@ -548,7 +632,24 @@ impl ControlPlane {
             catalog.evict_negative(name);
         }
         self.db.save_model_route(&route)?;
-        Ok(serde_json::to_value(route)?)
+        let mut v = serde_json::to_value(&route)?;
+        if let Some(map) = upstream_given {
+            // What each named provider now sends upstream for this name.
+            let applied: serde_json::Map<String, Value> = map
+                .keys()
+                .filter_map(|id| next.api_provider(id))
+                .map(|p| {
+                    (
+                        p.id.clone(),
+                        p.model_aliases
+                            .get(&route.model)
+                            .map_or(Value::Null, |u| json!(u)),
+                    )
+                })
+                .collect();
+            v["provider_upstream_models"] = Value::Object(applied);
+        }
+        Ok(v)
     }
 
     pub async fn model_route_delete(&self, args: Value) -> Result<Value, ControlError> {
@@ -735,6 +836,8 @@ impl ControlPlane {
             // New keys may have fresh credit: drop the old credit verdict.
             self.proxy.pool.clear_credit_state(&id);
         }
+        // Its address, headers or keys may have changed: list it afresh.
+        self.catalog_sync.invalidate_api_preview(&id);
         self.provider_view(p)
     }
 
@@ -812,6 +915,7 @@ impl ControlPlane {
             .forget_source(&self.db, DiscoveredSourceKind::ApiProvider, &id)?;
         // A provider re-created under this id starts without old verdicts.
         self.proxy.pool.clear_credit_state(&id);
+        self.catalog_sync.invalidate_api_preview(&id);
         Ok(json!({
             "deleted": id,
             "routes_updated": referenced,

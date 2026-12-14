@@ -944,3 +944,238 @@ fn openai_lists_read_flat_effort_fields_after_the_reasoning_ones() {
     assert!(get("plain").efforts.is_empty());
     assert_eq!(get("plain").default_effort, None);
 }
+
+/// Model list preview upstream: `/or/v1/models` (an OpenRouter-style list,
+/// unsorted, with repeats and blank ids), `/or2/v1/models` (another list),
+/// `/slow/v1/models` (answers after 5s).
+async fn preview_mock(seen: Arc<Seen>) -> String {
+    let app = axum::Router::new()
+        .route(
+            "/or/v1/models",
+            get(|State(s): State<Arc<Seen>>, hm: HeaderMap| async move {
+                s.hits.lock().push("or".into());
+                if h(&hm, "authorization") != format!("Bearer {API_KEY}") {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({"data": [
+                        {"id": "qwen/qwen-9-coder", "name": "Qwen 9 Coder"},
+                        {"id": "deepseek/deepseek-v4.1-flash-1214", "name": "DeepSeek V4.1 Flash"},
+                        {"id": "  anthropic/claude-opus-5.5  ", "name": "Claude Opus 5.5"},
+                        {"id": "deepseek/deepseek-v4.1-flash-1214", "name": "Repeat"},
+                        {"id": "   "},
+                        {"id": "google/gemini-9-flash-image", "name": "google/gemini-9-flash-image"},
+                        {"id": "openai/o9", "reasoning_efforts": ["high", "low"], "default_reasoning_effort": "low"}
+                    ]})),
+                )
+            }),
+        )
+        .route(
+            "/or2/v1/models",
+            get(|State(s): State<Arc<Seen>>| async move {
+                s.hits.lock().push("or2".into());
+                Json(json!({"data": [{"id": "moved/model-1"}]}))
+            }),
+        )
+        .route(
+            "/slow/v1/models",
+            get(|State(s): State<Arc<Seen>>| async move {
+                s.hits.lock().push("slow".into());
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Json(json!({"data": [{"id": "late"}]}))
+            }),
+        )
+        .with_state(seen);
+    spawn(app).await
+}
+
+fn preview_extra(preview: &str) -> String {
+    format!(
+        r#"
+        [[api_providers]]
+        id = "or"
+        dialect = "openai_chat"
+        base_url = "{preview}/or/v1"
+
+        [[api_providers]]
+        id = "slow"
+        dialect = "openai_chat"
+        base_url = "{preview}/slow/v1"
+        "#
+    )
+}
+
+fn hits_of(seen: &Seen, id: &str) -> usize {
+    seen.hits.lock().iter().filter(|h| *h == id).count()
+}
+
+#[tokio::test]
+async fn preview_lists_one_provider_with_discovery_and_catalog_off_and_records_nothing() {
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let preview = preview_mock(seen.clone()).await;
+    let e = env_with(&sub, &api, &preview_extra(&preview), &["or"], &[]);
+    e.cfg
+        .update(|c| {
+            c.catalog.enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!e.cfg.current().api_provider("or").unwrap().discovery.enabled);
+
+    let p = e.sync.preview_api_models("or", false).await.unwrap();
+    let ids: Vec<&str> = p.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "anthropic/claude-opus-5.5",
+            "deepseek/deepseek-v4.1-flash-1214",
+            "google/gemini-9-flash-image",
+            "openai/o9",
+            "qwen/qwen-9-coder",
+        ],
+        "trimmed, each id once, sorted"
+    );
+    assert_eq!(p.provider_id, "or");
+    assert!(!p.cached && !p.truncated);
+    let ds = &p.models[1];
+    assert_eq!(
+        ds.display_name.as_deref(),
+        Some("DeepSeek V4.1 Flash"),
+        "first wins"
+    );
+    assert!(p.models[2].image_generation);
+    assert_eq!(p.models[2].display_name, None, "a name equal to the id is dropped");
+    assert_eq!(p.models[3].efforts, vec!["low", "high"]);
+    assert_eq!(p.models[3].default_effort.as_deref(), Some("low"));
+    let v = serde_json::to_value(&p).unwrap();
+    assert!(v["models"][0].get("efforts").is_none(), "{v}");
+    assert!(v.get("truncated").is_none(), "{v}");
+    assert!(!v.to_string().contains(API_KEY));
+
+    // Reused within the TTL; `refresh` asks again.
+    let again = e.sync.preview_api_models("or", false).await.unwrap();
+    assert!(again.cached);
+    assert_eq!(again.models, p.models);
+    assert_eq!(hits_of(&seen, "or"), 1);
+    let fresh = e.sync.preview_api_models("or", true).await.unwrap();
+    assert!(!fresh.cached);
+    assert_eq!(hits_of(&seen, "or"), 2);
+
+    // A provider whose discovery is off and that is never polled can be
+    // previewed too, with its full list (discovery filters do not apply).
+    let quiet = e.sync.preview_api_models("quiet", false).await.unwrap();
+    assert_eq!(quiet.models[0].id, "never");
+    let good = e.sync.preview_api_models("good", false).await.unwrap();
+    let good_ids: Vec<&str> = good.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(good_ids, vec!["llama-9", "llama-9-preview"]);
+
+    // Nothing reached the catalog, in memory or stored.
+    assert_eq!(e.pool.catalog().discovered_model_count(), 0);
+    assert!(e.db.list_discovered_models().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn preview_cache_misses_after_an_edit_or_invalidation() {
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let preview = preview_mock(seen.clone()).await;
+    let e = env_with(&sub, &api, &preview_extra(&preview), &["or"], &[]);
+
+    e.sync.preview_api_models("or", false).await.unwrap();
+    assert!(e.sync.preview_api_models("or", false).await.unwrap().cached);
+    e.sync.invalidate_api_preview("or");
+    assert!(!e.sync.preview_api_models("or", false).await.unwrap().cached);
+    assert_eq!(hits_of(&seen, "or"), 2);
+
+    // A new base URL misses the cache even before any invalidation.
+    let moved = format!("{preview}/or2/v1");
+    e.cfg
+        .update(|c| {
+            c.api_providers
+                .iter_mut()
+                .find(|p| p.id == "or")
+                .unwrap()
+                .base_url = moved.clone();
+            Ok(())
+        })
+        .unwrap();
+    let p = e.sync.preview_api_models("or", false).await.unwrap();
+    assert!(!p.cached);
+    assert_eq!(p.models[0].id, "moved/model-1");
+    assert_eq!(hits_of(&seen, "or2"), 1);
+}
+
+#[tokio::test]
+async fn preview_errors_are_plain_redacted_and_never_cached() {
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let preview = preview_mock(seen.clone()).await;
+    let e = env_with(&sub, &api, &preview_extra(&preview), &["or", "slow"], &[]);
+
+    assert_eq!(
+        e.sync.preview_api_models("nope", false).await.unwrap_err(),
+        pill_router_acp::PreviewError::UnknownProvider("nope".into())
+    );
+
+    // The upstream body echoes the key: only the status comes back.
+    for _ in 0..2 {
+        let err = e.sync.preview_api_models("broken", false).await.unwrap_err();
+        let pill_router_acp::PreviewError::Upstream(m) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(m, "upstream returned HTTP 500");
+        assert!(!m.contains(API_KEY));
+    }
+    assert_eq!(hits_of(&seen, "broken"), 2, "a failure is never cached");
+
+    // `nokey` lists `/good` with no key: the upstream rejects it.
+    let err = e.sync.preview_api_models("nokey", false).await.unwrap_err();
+    assert_eq!(
+        err,
+        pill_router_acp::PreviewError::Upstream("credential was rejected".into())
+    );
+
+    e.sync
+        .set_source_timeout(std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let err = e.sync.preview_api_models("slow", false).await.unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(err.to_string().contains("timed out"), "{err}");
+}
+
+#[tokio::test]
+async fn preview_never_waits_for_a_running_pass() {
+    let seen = Arc::new(Seen::default());
+    let api = api_mock(seen.clone()).await;
+    // Subscription sources that accept connections and never answer, so a
+    // pass holds its lock until they time out.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            if let Ok((s, _)) = listener.accept().await {
+                held.push(s);
+            }
+        }
+    });
+    let e = env(&hang, &api);
+    e.sync.set_source_timeout(std::time::Duration::from_secs(4));
+    let sync = e.sync.clone();
+    let pass = tokio::spawn(async move { sync.refresh(&RefreshScope::default()).await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    let p = e.sync.preview_api_models("good", false).await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the preview waited for the pass"
+    );
+    assert_eq!(p.models.len(), 2);
+    assert!(!pass.is_finished(), "the pass is still running");
+    pass.await.unwrap().unwrap();
+}

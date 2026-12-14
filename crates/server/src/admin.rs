@@ -90,6 +90,7 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
             "/api/providers/{id}",
             axum::routing::put(provider_put).delete(provider_delete),
         )
+        .route("/api/providers/{id}/models", get(provider_models))
         .route("/api/route/test", post(route_test))
         .route("/api/route/preview", get(route_preview))
         .route("/api/usage", get(usage))
@@ -349,6 +350,39 @@ async fn provider_put(
     };
     body["id"] = json!(id);
     respond(s.control.api_provider_upsert(body).await)
+}
+
+#[derive(Deserialize)]
+struct RefreshQ {
+    refresh: Option<String>,
+}
+
+/// `GET /api/providers/{id}/models[?refresh=1]`: the provider's model list
+/// now, for picking a model by hand (see `api_provider_models`).
+async fn provider_models(
+    State(s): State<AdminState>,
+    Path(id): Path<String>,
+    Query(q): Query<RefreshQ>,
+) -> Response {
+    let refresh = match q.refresh.as_deref().map(str::trim) {
+        None | Some("" | "0" | "false") => false,
+        Some("1" | "true") => true,
+        Some(_) => {
+            return err(ControlError::Invalid(
+                "`refresh` must be 1, true, 0 or false".into(),
+            ));
+        }
+    };
+    let mut resp = respond(
+        s.control
+            .api_provider_models(json!({"id": id, "refresh": refresh}))
+            .await,
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 async fn provider_delete(State(s): State<AdminState>, Path(id): Path<String>) -> Response {

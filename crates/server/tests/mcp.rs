@@ -72,6 +72,7 @@ async fn lifecycle_initialize_list_ping() {
         "api_provider_list",
         "api_provider_upsert",
         "api_provider_delete",
+        "api_provider_models",
         "route_test",
         "route_preview",
         "usage_series",
@@ -82,7 +83,7 @@ async fn lifecycle_initialize_list_ping() {
     ] {
         assert!(names.iter().any(|n| n == want), "missing tool {want}");
     }
-    assert_eq!(names.len(), 27);
+    assert_eq!(names.len(), 28);
     for t in list.body["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
@@ -438,6 +439,10 @@ async fn read_only_vs_admin_scopes() {
     assert!(names.contains(&"diagnostics_cache_recent"));
     assert!(!names.contains(&"account_remove"));
     assert!(!names.contains(&"reset_spend"));
+    assert!(
+        !names.contains(&"api_provider_models"),
+        "asking a provider with its key is admin-only"
+    );
     let ok = mcp(
         &h.app,
         "tools/call",
@@ -471,7 +476,7 @@ async fn read_only_vs_admin_scopes() {
 
     // admin: full catalog and admin tools work
     let list = mcp(&h.app, "tools/list", json!({}), Some(admin.expose())).await;
-    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 27);
+    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 28);
     let toggled = mcp(
         &h.app,
         "tools/call",

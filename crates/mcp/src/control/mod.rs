@@ -122,6 +122,7 @@ impl ControlPlane {
             "api_provider_list" => self.api_provider_list().await,
             "api_provider_upsert" => self.api_provider_upsert(args).await,
             "api_provider_delete" => self.api_provider_delete(args).await,
+            "api_provider_models" => self.api_provider_models(args).await,
             "route_test" => self.route_test(args).await,
             "route_preview" => self.route_preview(args).await,
             "usage_series" => self.usage_series(args).await,
