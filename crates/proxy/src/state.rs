@@ -225,12 +225,16 @@ struct EffortClampState {
 }
 
 impl EffortClampState {
-    /// Forget everything learned under another configuration.
-    fn sync(&mut self, config_rev: u64) {
-        if self.config_rev != config_rev {
+    /// Move forward to `config_rev`, forgetting everything learned under an
+    /// older configuration. Returns `false` for a stale (lower) revision:
+    /// the caller then neither reads nor writes, and the newer entries and
+    /// revision are kept as they are.
+    fn sync(&mut self, config_rev: u64) -> bool {
+        if config_rev > self.config_rev {
             self.entries.clear();
             self.config_rev = config_rev;
         }
+        config_rev == self.config_rev
     }
 }
 
@@ -256,7 +260,8 @@ pub struct EffortClampMemo {
 
 impl EffortClampMemo {
     /// The clamped effort for `requested` (any case) on `(provider, model)`
-    /// at `now`, if a live entry holds one; an expired one is dropped.
+    /// at `now`, if a live entry holds one; an expired one is dropped. A
+    /// `config_rev` older than the memo's never matches.
     pub fn get(
         &self,
         provider: &str,
@@ -266,7 +271,9 @@ impl EffortClampMemo {
         config_rev: u64,
     ) -> Option<&'static str> {
         let mut g = self.state.lock();
-        g.sync(config_rev);
+        if !g.sync(config_rev) || g.entries.is_empty() {
+            return None;
+        }
         let key = effort_clamp_key(provider, model, requested);
         match g.entries.get(&key) {
             Some((clamped, exp)) if *exp > now => Some(*clamped),
@@ -281,7 +288,8 @@ impl EffortClampMemo {
     /// Remember that `requested` on `(provider, model)` is served at
     /// `clamped`, until `now` + the TTL. Returns whether this is newly
     /// learned: `false` when a live entry already holds the same clamp,
-    /// which is then kept as is (its expiry included).
+    /// which is then kept as is (its expiry included), and when
+    /// `config_rev` is older than the memo's, which stores nothing.
     pub fn record(
         &self,
         provider: &str,
@@ -292,7 +300,9 @@ impl EffortClampMemo {
         config_rev: u64,
     ) -> bool {
         let mut g = self.state.lock();
-        g.sync(config_rev);
+        if !g.sync(config_rev) {
+            return false;
+        }
         let key = effort_clamp_key(provider, model, requested);
         match g.entries.get(&key) {
             Some((held, exp)) if *held == clamped && *exp > now => return false,
@@ -324,9 +334,11 @@ impl EffortClampMemo {
 
     /// Forget the clamp for `requested` (any case) on `(provider, model)`.
     pub fn evict(&self, provider: &str, model: &str, requested: &str) {
-        self.state
-            .lock()
-            .entries
+        let mut g = self.state.lock();
+        if g.entries.is_empty() {
+            return;
+        }
+        g.entries
             .remove(&effort_clamp_key(provider, model, requested));
     }
 
@@ -831,6 +843,27 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m.get("up", "m", "medium", t0(), 5), None);
         assert_eq!(m.get("up", "m", "minimal", t0(), 5), Some("low"));
+    }
+
+    #[test]
+    fn effort_memo_ignores_a_stale_config_rev_and_keeps_newer_entries() {
+        let m = EffortClampMemo::default();
+        assert!(m.record("up", "m", "medium", "high", t0(), 7));
+        // An older revision (a request that started before an edit) neither
+        // reads nor writes, and never rolls the memo back.
+        assert_eq!(m.get("up", "m", "medium", t0(), 6), None);
+        assert!(!m.record("up", "m", "xhigh", "high", t0(), 6));
+        assert!(!m.record("up", "m", "medium", "low", t0(), 0));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("up", "m", "medium", t0(), 7), Some("high"));
+        assert_eq!(m.get("up", "m", "xhigh", t0(), 7), None);
+        // A newer revision still clears and moves forward.
+        assert_eq!(m.get("up", "m", "medium", t0(), 8), None);
+        assert!(m.is_empty());
+        assert!(!m.record("up", "m", "medium", "high", t0(), 7));
+        assert!(m.is_empty());
+        assert!(m.record("up", "m", "medium", "high", t0(), 8));
+        assert_eq!(m.get("up", "m", "medium", t0(), 8), Some("high"));
     }
 
     #[test]

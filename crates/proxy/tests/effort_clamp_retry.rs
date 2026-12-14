@@ -49,17 +49,28 @@ fn completion() -> Value {
     })
 }
 
-/// What the mock upstream accepts, and what its 400 says it supports.
+/// What the mock upstream accepts, and what its 400 says it supports; or,
+/// while `fault` is set, the one answer it gives to every request.
 #[derive(Clone)]
-struct Efforts(Arc<Mutex<(Vec<&'static str>, Vec<&'static str>)>>);
+struct Efforts {
+    lists: Arc<Mutex<(Vec<&'static str>, Vec<&'static str>)>>,
+    fault: Arc<Mutex<Option<(u16, Value)>>>,
+}
 
 impl Efforts {
     fn new(accepted: &[&'static str], listed: &[&'static str]) -> Self {
-        Self(Arc::new(Mutex::new((accepted.to_vec(), listed.to_vec()))))
+        Self {
+            lists: Arc::new(Mutex::new((accepted.to_vec(), listed.to_vec()))),
+            fault: Arc::default(),
+        }
     }
 
     fn set(&self, accepted: &[&'static str], listed: &[&'static str]) {
-        *self.0.lock().unwrap() = (accepted.to_vec(), listed.to_vec());
+        *self.lists.lock().unwrap() = (accepted.to_vec(), listed.to_vec());
+    }
+
+    fn fail_with(&self, status: u16, body: Value) {
+        *self.fault.lock().unwrap() = Some((status, body));
     }
 }
 
@@ -76,7 +87,10 @@ async fn upstream(rec: &Recorder, efforts: &Efforts) -> String {
             async move {
                 rec.record(&h, &b);
                 let body: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
-                let (accepted, listed) = efforts.0.lock().unwrap().clone();
+                if let Some((status, fault)) = efforts.fault.lock().unwrap().clone() {
+                    return json_resp(status, fault);
+                }
+                let (accepted, listed) = efforts.lists.lock().unwrap().clone();
                 match body["reasoning_effort"].as_str() {
                     Some(e) if !accepted.contains(&e) => json_resp(400, effort_400(&listed)),
                     _ => json_resp(200, completion()),
@@ -266,6 +280,93 @@ async fn a_stale_clamp_is_forgotten_and_the_request_recovers() {
         efforts(&rec),
         vec!["medium", "high", "high", "medium", "medium"]
     );
+}
+
+#[tokio::test]
+async fn a_stale_clamp_recovers_as_asked_when_the_requested_effort_is_listed_again() {
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    // `high` is now refused and `medium` listed: `xhigh` is as near to the
+    // refused `high` as `medium` is, but the request asked for `medium`.
+    up.set(&["low", "medium", "xhigh"], &["low", "medium", "xhigh"]);
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high", "medium"]);
+    assert!(h.state.effort_clamp_memo.is_empty());
+    assert_eq!(clamp_events(&h), 1);
+    assert_unpoisoned(&h);
+}
+
+#[tokio::test]
+async fn a_transient_error_on_a_clamped_send_keeps_the_clamp() {
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(h.state.effort_clamp_memo.len(), 1);
+    up.fail_with(
+        503,
+        json!({"error": {"message": "overloaded", "type": "server_error"}}),
+    );
+    assert_ne!(chat(&h, "medium").await, StatusCode::OK);
+    // Inspected before any later send: the open breaker (threshold 1) is
+    // the transient failure's business, not the clamp's.
+    assert_eq!(h.state.effort_clamp_memo.len(), 1);
+    let sent = efforts(&rec);
+    assert!(sent.len() >= 3, "{sent:?}");
+    assert!(sent[2..].iter().all(|e| e == "high"), "{sent:?}");
+    assert_eq!(clamp_events(&h), 1);
+}
+
+#[tokio::test]
+async fn a_422_on_a_clamped_send_evicts_without_a_retry() {
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    up.fail_with(422, effort_400(&["low", "medium", "xhigh"]));
+    assert_eq!(chat(&h, "medium").await, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high"]);
+    assert!(h.state.effort_clamp_memo.is_empty());
+    assert_eq!(clamp_events(&h), 1);
+    assert_unpoisoned(&h);
+}
+
+#[tokio::test]
+async fn an_unrelated_400_on_a_clamped_send_evicts_and_is_relayed_as_is() {
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    up.fail_with(
+        400,
+        json!({"error": {
+            "message": "Invalid 'max_tokens': integer above maximum value. Supported values: low, medium, xhigh.",
+            "type": "invalid_request_error",
+            "param": "max_tokens"
+        }}),
+    );
+    let (st, _, body) = h.post("/v1/chat/completions", request("medium")).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(String::from_utf8_lossy(&body).contains("max_tokens"));
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high"]);
+    assert!(h.state.effort_clamp_memo.is_empty());
+    assert_eq!(clamp_events(&h), 1);
+    assert_unpoisoned(&h);
 }
 
 #[tokio::test]

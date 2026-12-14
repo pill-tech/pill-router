@@ -2419,6 +2419,9 @@ struct Engine<'a> {
     attempt_fail: parking_lot::Mutex<Option<RouteSwitchReason>>,
     /// Why the session's sticky target failed during this request.
     sticky_fail: Option<RouteSwitchReason>,
+    /// The [`ConfigStore::revision`] read just before `cfg` was snapshotted:
+    /// what this request's learned effort clamps are recorded under.
+    config_rev: u64,
 }
 
 impl<'a> Engine<'a> {
@@ -3499,10 +3502,10 @@ impl<'a> Engine<'a> {
         let defaulted = prepare_api_body(&mut body, p, &upstream_model, defaulted);
         // A requested effort this provider's model recently rejected, and
         // then served at a supported one, is sent at that one straight away.
-        let config_rev = self.state.config.revision();
+        let config_rev = self.config_rev;
         let pointer = effort_pointer(p.dialect);
-        // `(original effort as sent, lower-cased)` of a proactive clamp.
-        let mut proactive_clamp: Option<(String, String)> = None;
+        // `(original effort as sent, lower-cased, clamped)` of a proactive clamp.
+        let mut proactive_clamp: Option<(String, String, &'static str)> = None;
         if let Some(ptr) = pointer {
             if let Some(raw) = body.pointer(ptr).and_then(Value::as_str) {
                 if let Some(clamped) = self.state.effort_clamp_memo.get(
@@ -3512,7 +3515,7 @@ impl<'a> Engine<'a> {
                     self.state.router.now(),
                     config_rev,
                 ) {
-                    let orig = (raw.to_string(), raw.to_ascii_lowercase());
+                    let orig = (raw.to_string(), raw.to_ascii_lowercase(), clamped);
                     tracing::debug!(
                         provider = %p.id,
                         model = %upstream_model,
@@ -3527,13 +3530,6 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.note_outbound_json(
-            TransportKind::Api,
-            p.dialect,
-            &upstream_model,
-            self.ctx.anthropic_beta.as_deref(),
-            &body,
-        );
         let body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(p.timeout_secs);
         let keys = self.state.pool.keys(&p.id);
@@ -3548,6 +3544,15 @@ impl<'a> Engine<'a> {
         let mut credit = KeyCredit::default();
         for (key_id, key) in key_iter {
             self.api_key_id = key_id;
+            // Each key starts from `body`, not from a retry an earlier key
+            // rewrote, so its prefix diagnostics do too.
+            self.note_outbound_json(
+                TransportKind::Api,
+                p.dialect,
+                &upstream_model,
+                self.ctx.anthropic_beta.as_deref(),
+                &body,
+            );
             let headers = auth_headers(p, key.as_deref(), self.ctx.anthropic_beta.as_deref());
             let mut payload = body_bytes.clone();
             // What this key last sent: each one-shot retry below builds on
@@ -3622,9 +3627,12 @@ impl<'a> Engine<'a> {
                 }
                 // A proactively clamped effort the upstream now rejects: the
                 // clamp is stale. Forget it and, on a 400 about the effort,
-                // retry once, clamped afresh or with the original effort.
-                if let (Err((ErrorKind::Invalid, status, _, text)), Some((orig_raw, orig_lower))) =
-                    (&result, proactive_clamp.as_ref())
+                // retry once from the requested effort: clamped afresh to
+                // another supported one, or else as asked.
+                if let (
+                    Err((ErrorKind::Invalid, status, _, text)),
+                    Some((orig_raw, orig_lower, clamped)),
+                ) = (&result, proactive_clamp.as_ref())
                 {
                     if proactive_live
                         && matches!(
@@ -3641,9 +3649,16 @@ impl<'a> Engine<'a> {
                         if *status == Some(StatusCode::BAD_REQUEST)
                             && std::mem::take(&mut may_clamp_effort)
                         {
-                            if let Some((retry, from, to)) =
-                                effort_retry_body(&attempt_body, p.dialect, text)
-                            {
+                            let mut restored = Value::clone(&attempt_body);
+                            if let Some(slot) = pointer.and_then(|ptr| restored.pointer_mut(ptr)) {
+                                *slot = json!(orig_raw);
+                            }
+                            // Nearest to the requested effort, never the clamp
+                            // just refused; `None` when the requested effort
+                            // is listed again.
+                            let fresh = effort_retry_body(&restored, p.dialect, text)
+                                .filter(|(_, _, to)| *to != *clamped);
+                            if let Some((retry, from, to)) = fresh {
                                 tracing::info!(
                                     provider = %p.id,
                                     model = %target.upstream_model,
@@ -3651,29 +3666,35 @@ impl<'a> Engine<'a> {
                                     to = %to,
                                     "upstream rejected a recently clamped reasoning_effort; retrying this key once with nearest supported effort"
                                 );
-                                if to != orig_lower.as_str() {
-                                    pending_clamp = Some((orig_lower.clone(), to, text.clone()));
-                                }
+                                pending_clamp = Some((orig_lower.clone(), to, text.clone()));
                                 attempt_body = Cow::Owned(retry);
                                 payload = attempt_body.to_string().into_bytes();
+                                self.note_outbound_json(
+                                    TransportKind::Api,
+                                    p.dialect,
+                                    &target.upstream_model,
+                                    self.ctx.anthropic_beta.as_deref(),
+                                    &attempt_body,
+                                );
                                 continue;
                             }
-                            if let Some(ptr) = pointer.filter(|_| {
-                                names_reasoning_effort(text, &extract_error_message(text))
-                            }) {
-                                let mut restored = Value::clone(&attempt_body);
-                                if let Some(slot) = restored.pointer_mut(ptr) {
-                                    *slot = json!(orig_raw);
-                                    tracing::info!(
-                                        provider = %p.id,
-                                        model = %target.upstream_model,
-                                        effort = %orig_lower,
-                                        "upstream rejected a recently clamped reasoning_effort; retrying this key once with the requested effort"
-                                    );
-                                    attempt_body = Cow::Owned(restored);
-                                    payload = attempt_body.to_string().into_bytes();
-                                    continue;
-                                }
+                            if names_reasoning_effort(text, &extract_error_message(text)) {
+                                tracing::info!(
+                                    provider = %p.id,
+                                    model = %target.upstream_model,
+                                    effort = %orig_lower,
+                                    "upstream rejected a recently clamped reasoning_effort; retrying this key once with the requested effort"
+                                );
+                                attempt_body = Cow::Owned(restored);
+                                payload = attempt_body.to_string().into_bytes();
+                                self.note_outbound_json(
+                                    TransportKind::Api,
+                                    p.dialect,
+                                    &target.upstream_model,
+                                    self.ctx.anthropic_beta.as_deref(),
+                                    &attempt_body,
+                                );
+                                continue;
                             }
                         }
                     }
@@ -3693,6 +3714,13 @@ impl<'a> Engine<'a> {
                             pending_clamp = Some((from, to, text.clone()));
                             attempt_body = Cow::Owned(retry);
                             payload = attempt_body.to_string().into_bytes();
+                            self.note_outbound_json(
+                                TransportKind::Api,
+                                p.dialect,
+                                &target.upstream_model,
+                                self.ctx.anthropic_beta.as_deref(),
+                                &attempt_body,
+                            );
                             continue;
                         }
                     }
@@ -4726,6 +4754,10 @@ fn empty_completion_response(
 pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let guard = state.inflight.enter();
     let client = ctx.endpoint.client_dialect();
+    // Read before the snapshot: a publish swaps the config before bumping
+    // the revision, so this request can never pair an older config with a
+    // newer revision.
+    let config_rev = state.config.revision();
     let cfg = state.config.current();
     if let Some(c) = &ctx.caller {
         if !c.allows(&ctx.model) {
@@ -4802,6 +4834,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         waited_ms: 0,
         attempt_fail: parking_lot::Mutex::new(None),
         sticky_fail: None,
+        config_rev,
     };
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip
