@@ -17,7 +17,7 @@ import {
   weekFill,
   type BarFill,
 } from "../lib/capacity"
-import { ago, pct, plural, providerName } from "../lib/format"
+import { ago, pct, plural, providerName, scopeName } from "../lib/format"
 import { Icon } from "./Icon"
 import { Button, Seg } from "./ui"
 
@@ -45,8 +45,8 @@ function fillLabel(what: string, f: BarFill): string {
 }
 
 /** Both pool strips of a provider: one segment per enabled account, sized by plan weight, so account N lines up across both. */
-export function PoolStrips({ accounts, provider }: { accounts: AccountCapacity[]; provider: Provider }) {
-  const segs = poolSegments(accounts)
+export function PoolStrips({ accounts, provider, activeGroup }: { accounts: AccountCapacity[]; provider: Provider; activeGroup?: string | null }) {
+  const segs = poolSegments(accounts, activeGroup)
   if (segs.length === 0) return null
   const weeklyOnly = segs.every((s) => s.account.short_left_pct == null)
   const strip = (kind: "now" | "week") => (
@@ -59,7 +59,7 @@ export function PoolStrips({ accounts, provider }: { accounts: AccountCapacity[]
     </div>
   )
   return (
-    <div className="pool" role="group" aria-label={`${providerName[provider] ?? provider} pool by account`}>
+    <div className="pool" role="group" aria-label={`${headName(provider, activeGroup)} pool by account`}>
       {weeklyOnly ? null : (
         <div className="pool-row">
           <span className="pool-k">Now</span>
@@ -283,14 +283,20 @@ function countsLine(p: ProviderCapacity): string {
   return parts.join(" · ")
 }
 
-/** Provider header: truthful pool figures, state counts and both aligned pool strips. */
+/** "Antigravity", or "Antigravity (Gemini)" when one model group carries the provider's demand. */
+function headName(provider: Provider, activeGroup?: string | null): string {
+  const name = providerName[provider] ?? provider
+  return activeGroup ? `${name} (${scopeName(activeGroup)})` : name
+}
+
+/** Provider header: truthful pool figures, state counts and both aligned pool strips (read for the active group). */
 export function ProviderHead({ cap, accounts, headingLevel = 3, end }: { cap: ProviderCapacity; accounts: AccountCapacity[]; headingLevel?: 2 | 3; end?: ReactNode }) {
   const H = headingLevel === 2 ? "h2" : "h3"
   const id = `prov-${cap.provider}`
   return (
     <div className="phead">
       <div className="phead-t">
-        <H id={id}>{providerName[cap.provider] ?? cap.provider}</H>
+        <H id={id}>{headName(cap.provider, cap.active_group)}</H>
         <span className="mu num">{countsLine(cap)}</span>
         {end ? <span className="phead-end">{end}</span> : null}
       </div>
@@ -310,7 +316,7 @@ export function ProviderHead({ cap, accounts, headingLevel = 3, end }: { cap: Pr
           </div>
         ) : null}
       </dl>
-      <PoolStrips accounts={accounts} provider={cap.provider} />
+      <PoolStrips accounts={accounts} provider={cap.provider} activeGroup={cap.active_group} />
     </div>
   )
 }

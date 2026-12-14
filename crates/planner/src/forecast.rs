@@ -14,8 +14,8 @@ use pill_router_core::routing::RoutingPriority;
 use crate::calibration::{
     Calibration, CalibrationSource, TierCalibration, WindowKind, nominal_tier_weight, tier_key,
 };
-use crate::capacity::{ModelGroupCapacity, compute_capacity_with_priorities, fold_family_shares};
-use crate::demand::{FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER};
+use crate::capacity::{ModelGroupCapacity, compute_capacity_with_priorities, family_share};
+use crate::demand::{FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, StreamKey};
 use crate::optimizer::{
     Objective, build_world, enabled_and_signed_in, plan_run, runway, runway_summary,
     tier_calibration,
@@ -24,7 +24,7 @@ use crate::simulator::{
     ProviderSeries, SimAccount, SimResult, Window, WindowSel, World, recoverable,
 };
 use crate::types::{PlannerInput, RunwaySummary, ValueBreakdown};
-use pill_router_core::quota::{ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON};
+use pill_router_core::quota::{ANTIGRAVITY_GEMINI_ARGON, BucketKind};
 
 /// Demand at or below this (USD per hour) counts as idle.
 const EPS_USD: f64 = 1e-6;
@@ -65,8 +65,10 @@ pub struct ApiProviderSpend {
 pub struct ForecastOptions {
     pub provider: Option<SubscriptionProvider>,
     /// A model group (scoped weekly allowance or Antigravity family): usable
-    /// shares, counts and swimlanes read only that group's windows. Demand
-    /// and spill stay provider-wide (the simulator routes per provider).
+    /// shares, counts and swimlanes read only that group's windows, and the
+    /// hourly demand, spill, outcomes, runway and what-if delta read only
+    /// the demand streams the group's lanes serve ([`group_streams`]). The
+    /// paid-API summary stays provider-wide.
     pub group: Option<String>,
     /// Account-wide locks active now (account id -> end), hard and transient,
     /// for the real-time model-group capacity snapshot only. The hourly
@@ -522,6 +524,11 @@ fn scenario(input: &PlannerInput, opts: &ForecastOptions) -> Scenario {
     }
     let empty = world.empty_schedule();
     let baseline = world.simulate(&empty, true);
+    // Under a group the delta compares that group's demand alone.
+    let gstreams = opts
+        .group
+        .as_deref()
+        .map(|g| group_streams(&world, input, g));
     let (best, value, delta) = match &opts.preview_grant_id {
         Some(gid) => {
             let mut schedule = empty.clone();
@@ -534,12 +541,13 @@ fn scenario(input: &PlannerInput, opts: &ForecastOptions) -> Scenario {
             }
             let best = world.simulate(&schedule, true);
             let value = Objective::new(&world, &baseline, &input.config).score(&best);
-            let delta = delta_parts(&world, &baseline, &best, keep).into_delta();
+            let delta = what_if_delta(&world, &baseline, &best, keep, gstreams.as_ref());
             (best, value, delta)
         }
         None => {
-            let live = world_base.simulate(&world_base.empty_schedule(), false);
-            let delta = delta_parts(&world, &live, &baseline, keep).into_delta();
+            let live =
+                world_base.simulate_with(&world_base.empty_schedule(), false, gstreams.is_some());
+            let delta = what_if_delta(&world, &live, &baseline, keep, gstreams.as_ref());
             (baseline.clone(), ValueBreakdown::default(), delta)
         }
     };
@@ -685,6 +693,10 @@ struct AcctMeta {
     enabled: bool,
     weight: f64,
     calibrated: bool,
+    /// Its lanes come from its own quota windows ([`quota_backed`]).
+    backed: bool,
+    /// It reports its own flagship Gemini (`gemini_argon`) window.
+    argon: bool,
 }
 
 /// Share left (0..=100) of a window, honoring ineligibility.
@@ -745,27 +757,27 @@ fn lane_reads(a: &SimAccount, group: Option<&str>) -> Option<Vec<LaneRead>> {
 /// `(state, usable_pct, week_left_pct)` of an account at one traced hour.
 ///
 /// Without a group, an Antigravity account reads every family; with
-/// `shares` (its provider's demand split by family) only the families that
-/// carry demand count, each weighed by its share, as the capacity snapshot
-/// reads them. Without such a family on the account, every family counts the
-/// same.
+/// `shares` (its provider's demand split by family, and whether this account
+/// reports its own flagship Gemini window) only the families that carry
+/// demand count, each weighed by its share as the capacity snapshot weighs
+/// it ([`family_share`]). Without such a family on the account, every family
+/// counts the same.
 fn account_read(
     a: &SimAccount,
     group: Option<&str>,
-    shares: Option<&BTreeMap<String, f64>>,
+    shares: Option<(&BTreeMap<String, f64>, bool)>,
 ) -> Option<(LaneState, f64, f64)> {
     let mut reads: Vec<(LaneRead, f64)> = lane_reads(a, group)?
         .into_iter()
         .map(|r| (r, 1.0))
         .collect();
-    if let Some(shares) = shares.filter(|_| group.is_none()) {
+    if let Some((shares, argon)) = shares.filter(|_| group.is_none()) {
         let share = |r: &LaneRead| {
             a.lanes[r.0]
                 .scope
                 .as_deref()
-                .and_then(|s| shares.get(&s.to_ascii_lowercase()))
-                .copied()
-                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|s| family_share(shares, s, argon))
+                .filter(|v| *v > 0.0)
         };
         if reads.iter().any(|(r, _)| share(r).is_some()) {
             reads = reads
@@ -831,6 +843,9 @@ fn tally(
         if a.provider != p || !m.enabled {
             continue;
         }
+        // Only quota-backed lanes weigh by demand: an account not polled yet
+        // carries the simulator's default families, not its own.
+        let shares = shares.filter(|_| m.backed).map(|s| (s, m.argon));
         let Some((state, usable, week)) = account_read(a, group, shares) else {
             continue;
         };
@@ -876,35 +891,88 @@ impl HourTally {
     }
 }
 
-/// `p`'s hourly demand, spill and dry hours in `r`, from the streams of
-/// group `g` alone (a traced run). Without a `gemini_argon` lane on any of
-/// `p`'s accounts (`reports_argon`), flagship Gemini demand counts under
-/// `gemini`, the window it draws on.
+/// The quota families `input` reports for account `id` (Antigravity family
+/// windows), lowercase.
+fn reported_families(input: &PlannerInput, id: &str) -> BTreeSet<String> {
+    input
+        .quotas
+        .iter()
+        .filter(|q| q.account_id == id)
+        .flat_map(|q| q.buckets.iter())
+        .filter(|b| {
+            matches!(
+                b.key.kind,
+                BucketKind::FamilyFiveHour | BucketKind::FamilySevenDay
+            )
+        })
+        .filter_map(|b| b.key.scope.as_deref().map(str::to_ascii_lowercase))
+        .collect()
+}
+
+/// Whether `a`'s lanes come from its own quota windows: always on an
+/// account-wide provider; on Antigravity only once it reports family
+/// windows (until then the simulator gives it default families).
+fn quota_backed(a: &SimAccount, input: &PlannerInput) -> bool {
+    a.provider != SubscriptionProvider::Antigravity || !reported_families(input, &a.id).is_empty()
+}
+
+/// The demand streams of group `g`: those a quota-backed account of their
+/// provider serves from a lane named `g`, as the simulator routes them
+/// ([`SimAccount::lane_for`]: codenames such as `omelette` / `opus`,
+/// versions, flagship Gemini on `gemini` without a `gemini_argon` window).
+/// A provider without such an account matches streams named `g`.
+fn group_streams(world: &World, input: &PlannerInput, g: &str) -> BTreeSet<StreamKey> {
+    world
+        .demand
+        .streams
+        .keys()
+        .filter(|k| {
+            let backed: Vec<&SimAccount> = world
+                .accounts
+                .iter()
+                .filter(|a| a.provider == k.provider && quota_backed(a, input))
+                .collect();
+            if backed.is_empty() {
+                return k
+                    .scope
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(g));
+            }
+            backed.iter().any(|a| {
+                a.lane_for(&k.scope)
+                    .and_then(|i| a.lanes[i].scope.as_deref())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(g))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// `p`'s hourly demand, spill and dry hours in `r`, from `streams` alone (a
+/// run that recorded its stream series).
 fn group_series(
     r: &SimResult,
     p: SubscriptionProvider,
-    g: &str,
-    reports_argon: bool,
+    streams: &BTreeSet<StreamKey>,
     hours: usize,
 ) -> ProviderSeries {
-    let in_group = |scope: &str| {
-        scope.eq_ignore_ascii_case(g)
-            || (!reports_argon
-                && g.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI)
-                && scope.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI_ARGON))
-    };
     let mut out = ProviderSeries {
         demand_usd: vec![0.0; hours],
         spill_usd: vec![0.0; hours],
         ..ProviderSeries::default()
     };
     for (key, s) in &r.stream_series {
-        if key.provider != p || !key.scope.as_deref().is_some_and(in_group) {
+        if key.provider != p || !streams.contains(key) {
             continue;
         }
-        for h in 0..hours {
-            out.demand_usd[h] += s.demand_usd.get(h).copied().unwrap_or(0.0);
-            out.spill_usd[h] += s.spill_usd.get(h).copied().unwrap_or(0.0);
+        for (h, (d, sp)) in out
+            .demand_usd
+            .iter_mut()
+            .zip(out.spill_usd.iter_mut())
+            .enumerate()
+        {
+            *d += s.demand_usd.get(h).copied().unwrap_or(0.0);
+            *sp += s.spill_usd.get(h).copied().unwrap_or(0.0);
         }
     }
     // As the simulator marks a provider-hour dry.
@@ -915,6 +983,48 @@ fn group_series(
         .map(|(d, s)| *d > 1e-9 && *s > (0.01 * d).max(1e-9))
         .collect();
     out
+}
+
+/// `r` with every provider's series read from `streams` alone (what the
+/// what-if delta compares under a group).
+fn group_scoped(r: &SimResult, streams: &BTreeSet<StreamKey>) -> SimResult {
+    SimResult {
+        start: r.start,
+        hours: r.hours,
+        api_fallback_usd: 0.0,
+        unmet_usd: 0.0,
+        dry_hours: 0,
+        providers: r
+            .providers
+            .keys()
+            .map(|p| (*p, group_series(r, *p, streams, r.hours)))
+            .collect(),
+        events: Vec::new(),
+        trace: None,
+        natural_resets: Vec::new(),
+        stream_series: BTreeMap::new(),
+    }
+}
+
+/// The what-if delta from `before` to `after`, read from `streams` alone
+/// when a group is asked for.
+fn what_if_delta(
+    world: &World,
+    before: &SimResult,
+    after: &SimResult,
+    keep: impl Fn(SubscriptionProvider) -> bool,
+    streams: Option<&BTreeSet<StreamKey>>,
+) -> WhatIfDelta {
+    match streams {
+        Some(s) => delta_parts(
+            world,
+            &group_scoped(before, s),
+            &group_scoped(after, s),
+            keep,
+        ),
+        None => delta_parts(world, before, after, keep),
+    }
+    .into_delta()
 }
 
 /// Build the detailed forecast for `input` (its `horizon_hours` decides the
@@ -953,7 +1063,10 @@ pub fn build_detailed_forecast(
                 ),
                 None => (sa.id.clone(), false, "", sa.provider),
             };
+            let families = reported_families(input, &sa.id);
             AcctMeta {
+                backed: sa.provider != SubscriptionProvider::Antigravity || !families.is_empty(),
+                argon: families.contains(ANTIGRAVITY_GEMINI_ARGON),
                 label,
                 enabled,
                 weight: nominal_tier_weight(tier),
@@ -968,29 +1081,14 @@ pub fn build_detailed_forecast(
     let empty: Vec<Vec<SimAccount>> = Vec::new();
     let base_trace = baseline.trace.as_ref().unwrap_or(&empty);
     let best_trace = best.trace.as_ref().unwrap_or(&empty);
-    // Whether any of a provider's accounts has its own flagship Gemini lane.
-    let reports_argon = |p: SubscriptionProvider| {
-        world.accounts.iter().any(|a| {
-            a.provider == p
-                && a.lanes.iter().any(|l| {
-                    l.scope
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI_ARGON))
-                })
-        })
-    };
     // Without a group, a multi-family provider's figures follow its demand,
-    // folded onto the families its accounts draw it from.
-    let family_demand: FamilyShares = world
-        .demand
-        .family_shares()
-        .into_iter()
-        .map(|(p, s)| (p, fold_family_shares(&s, reports_argon(p))))
-        .collect();
+    // each account's families weighed as they serve it ([`family_share`]).
+    let family_demand: FamilyShares = world.demand.family_shares();
     let shares = |p: SubscriptionProvider| family_demand.get(&p);
     // With a group, demand, spill and runway are that group's streams alone.
-    let scoped: BTreeMap<SubscriptionProvider, (ProviderSeries, ProviderSeries)> = match group {
-        Some(g) => baseline
+    let gstreams = group.map(|g| group_streams(world, input, g));
+    let scoped: BTreeMap<SubscriptionProvider, (ProviderSeries, ProviderSeries)> = match &gstreams {
+        Some(gs) => baseline
             .providers
             .keys()
             .filter(|p| keep(**p))
@@ -998,8 +1096,8 @@ pub fn build_detailed_forecast(
                 (
                     *p,
                     (
-                        group_series(baseline, *p, g, reports_argon(*p), world.hours),
-                        group_series(best, *p, g, reports_argon(*p), world.hours),
+                        group_series(baseline, *p, gs, world.hours),
+                        group_series(best, *p, gs, world.hours),
                     ),
                 )
             })

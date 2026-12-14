@@ -185,9 +185,33 @@ export interface Segment {
   week: BarFill
 }
 
-/** Segments of a provider's pool strips: every enabled account, sized by plan weight, in the same order for both strips. */
-export function poolSegments(accounts: AccountCapacity[]): Segment[] {
-  const on = accounts.filter((a) => a.enabled)
+/**
+ * An account read for one model group (Antigravity family): that family's windows and usable share, as the
+ * provider figures read it when the group carries the demand. A disabled, signed-out, locked or resting account
+ * keeps nothing usable. An account that does not report the group stays as it is.
+ */
+export function groupView(a: AccountCapacity, group: string): AccountCapacity {
+  const f = a.families.find((x) => x.family.toLowerCase() === group.toLowerCase())
+  if (!f) return a
+  const gated = isResting(a) || a.state === "disabled" || a.state === "needs_signin" || a.state === "locked"
+  const usable = gated ? 0 : clamp(f.usable_now_pct)
+  return {
+    ...a,
+    short_left_pct: f.short_left_pct,
+    short_resets_at: f.short_resets_at,
+    week_left_pct: f.week_left_pct,
+    week_resets_at: f.week_resets_at,
+    usable_now_pct: usable,
+    trapped_week_pct: gated ? clamp(f.week_left_pct ?? f.trapped_week_pct) : clamp(f.trapped_week_pct),
+  }
+}
+
+/**
+ * Segments of a provider's pool strips: every enabled account, sized by plan weight, in the same order for both
+ * strips. With an active group, each account is read for that group ({@link groupView}).
+ */
+export function poolSegments(accounts: AccountCapacity[], activeGroup?: string | null): Segment[] {
+  const on = accounts.filter((a) => a.enabled).map((a) => (activeGroup ? groupView(a, activeGroup) : a))
   const total = on.reduce((s, a) => s + a.tier_weight, 0)
   if (total <= 0) return []
   return on.map((a) => ({

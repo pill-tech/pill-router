@@ -162,7 +162,7 @@ impl SimAccount {
         self.lanes.iter().position(|l| l.scope.is_none())
     }
 
-    fn lane_for(&self, scope: &Option<String>) -> Option<usize> {
+    pub(crate) fn lane_for(&self, scope: &Option<String>) -> Option<usize> {
         let exact = self.lanes.iter().position(|l| match (&l.scope, scope) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             (None, None) => true,
@@ -671,7 +671,8 @@ pub struct SimResult {
     /// of each window was used right before it refilled.
     #[serde(skip)]
     pub natural_resets: Vec<NaturalReset>,
-    /// Per demand stream, when traced: hourly demand and spill (USD).
+    /// Per demand stream, when traced (or asked for): hourly demand and
+    /// spill (USD).
     #[serde(skip)]
     pub stream_series: BTreeMap<StreamKey, StreamSeries>,
 }
@@ -820,6 +821,18 @@ impl World {
     }
 
     pub fn simulate(&self, schedule: &Schedule, trace: bool) -> SimResult {
+        self.simulate_with(schedule, trace, trace)
+    }
+
+    /// [`World::simulate`], recording each demand stream's hourly demand and
+    /// spill ([`SimResult::stream_series`]) when `streams` is set, traced or
+    /// not.
+    pub(crate) fn simulate_with(
+        &self,
+        schedule: &Schedule,
+        trace: bool,
+        streams: bool,
+    ) -> SimResult {
         let mut accounts = self.accounts.clone();
         let mut by_hour: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (gi, h) in schedule.iter().enumerate() {
@@ -1026,7 +1039,7 @@ impl World {
                 *demand_by_p.entry(key.provider).or_default() += d;
                 let spill = serve_with_lanes(&mut accounts, key, d, lanes);
                 *spill_by_p.entry(key.provider).or_default() += spill;
-                if trace {
+                if streams {
                     let s = res.stream_series.entry(key.clone()).or_default();
                     s.demand_usd.push(d);
                     s.spill_usd.push(spill);

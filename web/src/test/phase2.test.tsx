@@ -194,6 +194,70 @@ describe("routing priority and resting", () => {
     expect(screen.getByText("1 ready · 1 waiting · 1 resting")).toBeInTheDocument()
   })
 
+  test("with an active group the provider head and its pool strips read that group", () => {
+    const fam = (family: string, short: number, week: number) => ({
+      family,
+      short_left_pct: short,
+      short_resets_at: inH(2),
+      week_left_pct: week,
+      week_resets_at: inH(90),
+      usable_now_pct: Math.min(short, week),
+      trapped_week_pct: Math.max(0, week - Math.min(short, week)),
+      eligible: short > 0,
+      ineligible_reason: short > 0 ? null : "EXHAUSTED:5h",
+    })
+    // Idle, full claude_gpt beside a gemini whose 5h window is full: the account reads half usable.
+    const ag: AccountCapacity = {
+      account_id: "ag",
+      label: "Ultra",
+      provider: "antigravity",
+      plan_tier: "ultra",
+      enabled: true,
+      tier_weight: 10,
+      calibrated: false,
+      calibration_source: "nominal",
+      quota_known: true,
+      state: "ready",
+      low: false,
+      binding: "family_five_hour:gemini",
+      short_left_pct: 50,
+      short_resets_at: inH(2),
+      week_left_pct: 80,
+      week_resets_at: inH(90),
+      usable_now_pct: 50,
+      trapped_week_pct: 30,
+      unlock_at: null,
+      unlock_adds_pct: 0,
+      route_rank: null,
+      scoped_caps: [],
+      families: [fam("claude_gpt", 100, 100), fam("gemini", 0, 60)],
+      exhausted_scopes: ["gemini"],
+      updated_at: inH(-0.05),
+    }
+    const locked: AccountCapacity = { ...ag, account_id: "lk", label: "Locked", state: "locked", usable_now_pct: 0, trapped_week_pct: 80, families: [fam("claude_gpt", 100, 100), fam("gemini", 100, 70)] }
+    // Equal weights: the account's own average; for gemini nothing is usable now and the week shows 60% trapped.
+    expect(poolSegments([ag])[0]!.now.solid).toBe(50)
+    const [g, l] = poolSegments([ag, locked], "gemini")
+    expect(g!.now.solid).toBe(0)
+    expect(g!.week).toEqual({ solid: 0, hatched: 60 })
+    // A locked account keeps nothing usable even where its gemini window is open.
+    expect(l!.now.solid).toBe(0)
+    expect(l!.week.solid).toBe(0)
+    const counts: StateCounts = { ...COUNTS, total: 2, enabled: 2, ready: 0, waiting_5h: 1, locked: 1, resting: 0 }
+    const p = { provider: "antigravity", total_weight: 20, usable_now_pct: 0, week_left_pct: 65, trapped_week_pct: 65, counts, next_unlock: null, active_group: "gemini" } as ProviderCapacity
+    const { container } = render(<ProviderHead cap={p} accounts={[ag, locked]} />)
+    expect(screen.getByRole("heading", { level: 3, name: "Antigravity (Gemini)" })).toBeInTheDocument()
+    expect(screen.getByText("0 ready · 1 waiting · 1 blocked")).toBeInTheDocument()
+    expect(screen.getByRole("group", { name: "Antigravity (Gemini) pool by account" })).toBeInTheDocument()
+    expect(container.querySelectorAll(".strip-now .cap-s")).toHaveLength(0)
+    expect(container.querySelectorAll(".strip-week .cap-s")).toHaveLength(0)
+    cleanup()
+    // Without one, the same accounts draw their own average.
+    const plain = render(<ProviderHead cap={{ ...p, active_group: undefined }} accounts={[ag, locked]} />)
+    expect(screen.getByRole("heading", { level: 3, name: "Antigravity" })).toBeInTheDocument()
+    expect(plain.container.querySelectorAll(".strip-now .cap-s")).toHaveLength(1)
+  })
+
   test("the client fallback mirrors rest: nothing usable, the week trapped, counted as resting", () => {
     const buckets: QuotaBucket[] = [
       { key: "five_hour", used_pct: 10, resets_at: inH(2) },

@@ -841,6 +841,66 @@ mod tests {
     }
 
     #[test]
+    fn google_ai_ultra_tier_scales_borrowed_nominal_and_floor_values_tenfold() {
+        let ultra = "antigravity:g1-ultra-tier";
+        let pro = "antigravity:g1-pro-tier";
+        // Nothing measured: the nominal window is 10x a base-weight tier's.
+        let none = Calibration::default();
+        let n = none.capacity(ultra, WindowKind::SevenDay);
+        assert_eq!(n.source, CalibrationSource::Nominal);
+        assert!((n.usd_per_window - 10.0 * DEFAULT_USD_PER_WEIGHT_7D).abs() < 1e-9);
+        let n5 = none.capacity(ultra, WindowKind::FiveHour);
+        assert!((n5.usd_per_window - 10.0 * DEFAULT_USD_PER_WEIGHT_5H).abs() < 1e-9);
+
+        // An account-wide measurement elsewhere: Ultra borrows 10x the ratio.
+        let samples = vec![
+            s("a", "claude_code:max_5x", WindowKind::SevenDay, 250.0, 0.5),
+            s("a", "claude_code:max_5x", WindowKind::SevenDay, 250.0, 0.5),
+        ];
+        let cal = Calibration::from_samples(&samples);
+        // 500 / weight 5 = 100 per weight unit.
+        let u = cal.capacity(ultra, WindowKind::SevenDay);
+        assert_eq!(u.source, CalibrationSource::Borrowed);
+        assert!((u.usd_per_window - 1000.0).abs() < 1e-9);
+        let p = cal.capacity(pro, WindowKind::SevenDay);
+        assert!((u.usd_per_window / p.usd_per_window - 10.0).abs() < 1e-9);
+
+        // The sample floor scales too: 5% of $1,200 a week, of $120 per 5h.
+        let floor7 =
+            MIN_CALIBRATION_NOMINAL_SHARE * nominal_window_usd(ultra, WindowKind::SevenDay);
+        let floor5 =
+            MIN_CALIBRATION_NOMINAL_SHARE * nominal_window_usd(ultra, WindowKind::FiveHour);
+        assert!((floor7 - 60.0).abs() < 1e-9 && (floor5 - 6.0).abs() < 1e-9);
+        let read = |kind, spent| s("g", ultra, kind, spent, 0.1).full_window_usd();
+        assert_eq!(read(WindowKind::SevenDay, 5.9), None);
+        assert!((read(WindowKind::SevenDay, 6.1).unwrap() - 61.0).abs() < 1e-9);
+        assert_eq!(read(WindowKind::FiveHour, 0.59), None);
+        assert!((read(WindowKind::FiveHour, 0.61).unwrap() - 6.1).abs() < 1e-9);
+        // A value a base-weight tier keeps is below the Ultra floor.
+        assert!(
+            s("g", pro, WindowKind::SevenDay, 0.7, 0.1)
+                .full_window_usd()
+                .is_some()
+        );
+        assert_eq!(read(WindowKind::SevenDay, 0.7), None);
+
+        // Ultra's own measurements win over the borrowed value, once each
+        // family window has two readings above the floor.
+        let fam = |spent: f64| CalibrationSample {
+            scope: Some("gemini".into()),
+            ..s("g", ultra, WindowKind::SevenDay, spent, 0.5)
+        };
+        let mut with_ultra = samples.clone();
+        with_ultra.extend([fam(400.0), fam(400.0)]);
+        let m = Calibration::from_samples(&with_ultra).capacity(ultra, WindowKind::SevenDay);
+        assert_eq!(m.source, CalibrationSource::Measured);
+        assert!((m.usd_per_window - 800.0).abs() < 1e-9);
+        // Family readings never set the ratio other tiers borrow.
+        let p2 = Calibration::from_samples(&with_ultra).capacity(pro, WindowKind::SevenDay);
+        assert!((p2.usd_per_window - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn uncalibrated_tier_borrows_ratio() {
         let samples = vec![
             s(

@@ -238,8 +238,8 @@ pub fn observed_burn_usd_per_hour(
     Some(w.used_frac * window_usd / w.elapsed_hours())
 }
 
-/// Steady USD/h burned by usage the router did not record, per stream, summed
-/// over enabled, signed-in accounts.
+/// Steady USD/h burned by usage the router did not record, per stream, over
+/// enabled, signed-in accounts.
 ///
 /// For each account lane the active window ([`active_window`], read at the
 /// quota snapshot) is worth `used share × calibrated window value`. The
@@ -255,7 +255,13 @@ pub fn observed_burn_usd_per_hour(
 ///   readings would let a dollar of recorded use hide a window used mostly
 ///   outside the router.
 ///
-/// Otherwise the unexplained part over the window's age is added.
+/// Otherwise the lane's unexplained part counts, with its burn time (the
+/// window's age). Lanes pool per stream and window kind: the router drains a
+/// pool's accounts one after another, so their windows open staggered, and
+/// summing each account's own rate would count one steady burn once per
+/// account. A pool burns its unexplained total over its longest burn time,
+/// and never slower than its fastest lane on its own (an old, barely used
+/// window must not dilute a busy one).
 ///
 /// Per-family windows (Antigravity) feed that family's stream; account-wide
 /// windows feed the provider's base stream. The weekly window is preferred;
@@ -282,8 +288,10 @@ pub fn quota_observed_rates(
 /// After a same-window drop ([`CalibrationSample::drops_below`], a
 /// redemption that keeps the window's clock), only the active segment
 /// counts: used share, recorded value and burn time run from the drop, and
-/// the earlier reading is picked from that segment alone. A snapshot that
-/// itself drops below the latest reading adds nothing.
+/// the earlier reading is picked from that segment alone. Such re-anchored
+/// segments pool apart from whole windows (their burn time is shorter and
+/// their use before the drop is left out). A snapshot that itself drops below
+/// the latest reading adds nothing.
 pub fn quota_observed_rates_with_history(
     accounts: &[AccountConfig],
     quotas: &[AccountQuota],
@@ -292,12 +300,14 @@ pub fn quota_observed_rates_with_history(
     history: &[CalibrationSample],
     now: DateTime<Utc>,
 ) -> BTreeMap<StreamKey, f64> {
-    // Unexplained USD and the longest burn time per stream and window kind:
-    // the router drains a pool's accounts one after another, so their windows
-    // open staggered over the pool's observation span. Summing each account's
-    // own rate would count the same steady burn once per account (a harmonic
-    // series); the pool's total over its longest span conserves it.
-    let mut pools: BTreeMap<(StreamKey, WindowKind), (f64, f64)> = BTreeMap::new();
+    // Per stream, window kind and whether the lane was re-anchored after a
+    // same-window drop: unexplained USD, the longest burn time and the
+    // fastest single lane's rate. The router drains a pool's accounts one
+    // after another, so their windows open staggered over the pool's
+    // observation span. Summing each account's own rate would count the same
+    // steady burn once per account (a harmonic series); the pool's total over
+    // its longest span conserves it, floored at its fastest lane.
+    let mut pools: BTreeMap<(StreamKey, WindowKind, bool), (f64, f64, f64)> = BTreeMap::new();
     for a in accounts.iter().filter(|a| a.enabled) {
         let Some(q) = quotas.iter().find(|q| q.account_id == a.id) else {
             continue;
@@ -439,16 +449,18 @@ pub fn quota_observed_rates_with_history(
                             scope,
                         },
                         w.kind,
+                        anchor.is_some(),
                     ))
-                    .or_insert((0.0, 0.0));
+                    .or_insert((0.0, 0.0, 0.0));
                 pool.0 += unexplained;
                 pool.1 = pool.1.max(elapsed);
+                pool.2 = pool.2.max(unexplained / elapsed);
             }
         }
     }
     let mut out: BTreeMap<StreamKey, f64> = BTreeMap::new();
-    for ((key, _), (unexplained, span)) in pools {
-        let rate = unexplained / span;
+    for ((key, ..), (unexplained, span, fastest)) in pools {
+        let rate = (unexplained / span).max(fastest);
         if rate.is_finite() && rate > 0.0 {
             *out.entry(key).or_default() += rate;
         }
@@ -1290,5 +1302,58 @@ mod tests {
         let mut fresh = DemandProfile::build(now(), &[], &accounts, &[], 14);
         fresh.add_observed_quota_burn(&BTreeMap::from([(ag.clone(), 2.0)]));
         assert!(fresh.streams[&ag].hour_shape.iter().all(|v| *v == 1.0));
+    }
+
+    #[test]
+    fn an_old_barely_used_window_never_dilutes_a_busy_one() {
+        let accounts = vec![
+            acct("busy", SubscriptionProvider::Antigravity),
+            acct("old", SubscriptionProvider::Antigravity),
+        ];
+        // busy: 50% in a window opened 10h ago; old: 1% over 160h.
+        let quotas = vec![
+            gemini_week("busy", 50.0, 10.0),
+            gemini_week("old", 1.0, 160.0),
+        ];
+        let cal = Calibration::default();
+        let cap7 = cal.account_capacity(&accounts[0], WindowKind::SevenDay);
+        let rate = quota_observed_rates(&accounts, &quotas, &[], &cal, now())[&gemini_key()];
+        // The pool burns at least as fast as its busiest lane alone.
+        assert!((rate - 0.05 * cap7).abs() < 1e-9, "{rate}");
+        assert!(rate > 10.0 * 0.51 * cap7 / 160.0);
+    }
+
+    #[test]
+    fn a_re_anchored_segment_pools_apart_from_whole_windows() {
+        let accounts = vec![
+            acct("redeemed", SubscriptionProvider::Antigravity),
+            acct("whole", SubscriptionProvider::Antigravity),
+        ];
+        // redeemed: its window opened 100h ago, dropped to 0% by a redemption
+        // 10h ago and is back at 30%. whole: 10% over 100h.
+        let quotas = vec![
+            gemini_week("redeemed", 30.0, 100.0),
+            gemini_week("whole", 10.0, 100.0),
+        ];
+        let reading = |util: f64, h_ago: i64| CalibrationSample {
+            account_id: "redeemed".into(),
+            tier_key: "antigravity:pro".into(),
+            kind: WindowKind::SevenDay,
+            scope: Some("gemini".into()),
+            spent_usd: 0.0,
+            utilization_frac: util,
+            observed_at: now() - Duration::hours(h_ago),
+            window_opened: Some(now() - Duration::hours(100)),
+        };
+        let history = vec![reading(0.6, 20), reading(0.0, 10)];
+        let cal = Calibration::default();
+        let cap7 = cal.account_capacity(&accounts[0], WindowKind::SevenDay);
+        let rate =
+            quota_observed_rates_with_history(&accounts, &quotas, &[], &cal, &history, now())
+                [&gemini_key()];
+        // 30% over the 10h since the drop, plus 10% over 100h.
+        let want = 0.3 * cap7 / 10.0 + 0.1 * cap7 / 100.0;
+        assert!((rate - want).abs() < 1e-9, "{rate} vs {want}");
+        assert!(rate > 5.0 * 0.4 * cap7 / 100.0);
     }
 }
