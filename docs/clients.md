@@ -549,9 +549,9 @@ and `default_effort` the provider's default; both are left out otherwise.
 curl http://127.0.0.1:8317/v1/capabilities -H 'Authorization: Bearer <api-key>'
 ```
 
-### ACP
+### Editor agents
 
-ACP clients launch the stdio bridge:
+Editors and agent hosts that speak the Agent Client Protocol (ACP) launch the stdio bridge:
 
 ```bash
 pill-router acp-stdio --url http://127.0.0.1:8317

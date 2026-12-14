@@ -438,7 +438,7 @@ function other(p: Parts): ClientGuide {
     name: "Other",
     groups: [
       { title: "HTTP", snippets: [{ id: "other-http", label: "HTTP endpoints", code: endpoints }] },
-      { title: "ACP", snippets: [{ id: "other-acp", label: "ACP command", code: acp }] },
+      { title: "Editor agents", snippets: [{ id: "other-acp", label: "Editor agent command", code: acp }] },
       {
         title: "MCP",
         snippets: [{ id: "other-mcp", label: p.http ? "Streamable HTTP config" : "Local stdio config", code: json({ mcpServers: { "pill-router": server } }) }],

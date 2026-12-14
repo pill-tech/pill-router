@@ -20,6 +20,8 @@ import {
 } from "../lib/clientGuides"
 
 const ORIGIN = "http://127.0.0.1:8317"
+/** Internal words no guide heading, note or snippet label should show a user. */
+const JARGON = /\b(ACP|SSE|SQLite|TOML|PKCE|mutex)\b/
 const ctx = (over: Partial<GuideContext> = {}): GuideContext => ({ origin: ORIGIN, api: "none", mcp: "none", transport: "http", ...over })
 const group = (g: ClientGuide, title: string) => g.groups.find((x) => x.title === title)
 const code = (g: ClientGuide, title: string) => (group(g, title)?.snippets ?? []).map((s) => s.code).join("\n")
@@ -141,7 +143,7 @@ describe("every client, every auth state", () => {
         } else {
           expect(mcp, `${g.id} MCP stays open`).not.toMatch(/mcp-token|PILL_ROUTER_MCP_TOKEN|Authorization/)
         }
-        const models = g.id === "other" ? code(g, "HTTP") + code(g, "ACP") : code(g, "Models")
+        const models = g.id === "other" ? code(g, "HTTP") + code(g, "Editor agents") : code(g, "Models")
         if (g.id === "antigravity") {
           expect(group(g, "Models")!.snippets).toHaveLength(0)
           expect(group(g, "Models")!.note).toBeTruthy()
@@ -149,9 +151,17 @@ describe("every client, every auth state", () => {
           expect(models, `${g.id} models carry the key`).toMatch(/<api-key>|PILL_ROUTER_API_KEY/)
         }
         if (s.api === "none") expect(all(g), `${g.id} asks for no key while open`).not.toContain(API_KEY_PLACEHOLDER)
+        for (const x of g.groups) {
+          expect(x.title, `${g.id} "${x.title}" heading stays plain English`).not.toMatch(JARGON)
+          if (x.note !== undefined) {
+            const note = x.note.map((part) => (typeof part === "string" ? part : part.text)).join("")
+            expect(note, `${g.id} "${x.title}" note stays plain English`).not.toMatch(JARGON)
+          }
+        }
         for (const sn of g.groups.flatMap((x) => x.snippets)) {
           expect(sn.code.trim(), `${sn.id} is empty`).not.toBe("")
           expect(sn.label.trim(), `${sn.id} has no label`).not.toBe("")
+          expect(sn.label, `${sn.id} label stays plain English`).not.toMatch(JARGON)
           expect(() => jsonBodies(sn.code), `${sn.id} JSON parses`).not.toThrow()
         }
       }
@@ -352,8 +362,10 @@ describe("pill", () => {
 })
 
 describe("Other", () => {
-  test("lists the HTTP endpoints, ACP and the generic MCP configs", () => {
+  test("lists the HTTP endpoints, the editor agent bridge and the generic MCP configs", () => {
     const g = buildGuide("other", ctx({ api: "api_keys" }))
+    expect(g.groups.map((x) => x.title)).toEqual(["HTTP", "Editor agents", "MCP"])
+    expect(group(g, "Editor agents")!.snippets.map((x) => x.label)).toEqual(["Editor agent command"])
     const http = snippet(g, "other-http")
     for (const p of ["/v1/responses", "/v1/chat/completions", "/v1/messages"]) expect(http).toContain(`${ORIGIN}${p}`)
     expect(http).toContain("Authorization: Bearer <api-key>")
