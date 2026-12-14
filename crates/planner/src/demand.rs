@@ -80,6 +80,11 @@ pub struct StreamDemand {
     /// the router did not record (0 when none).
     #[serde(default)]
     pub observed_usd_per_hour: f64,
+    /// `hour_shape` was read from this stream's own recorded hours (at least
+    /// [`MIN_SHAPE_HOURS`] distinct non-zero ones). False when it is flat or
+    /// borrowed from every stream's shape.
+    #[serde(default)]
+    pub own_shape: bool,
 }
 
 impl StreamDemand {
@@ -284,7 +289,12 @@ pub fn quota_observed_rates_with_history(
     history: &[CalibrationSample],
     now: DateTime<Utc>,
 ) -> BTreeMap<StreamKey, f64> {
-    let mut out: BTreeMap<StreamKey, f64> = BTreeMap::new();
+    // Unexplained USD and the longest burn time per stream and window kind:
+    // the router drains a pool's accounts one after another, so their windows
+    // open staggered over the pool's observation span. Summing each account's
+    // own rate would count the same steady burn once per account (a harmonic
+    // series); the pool's total over its longest span conserves it.
+    let mut pools: BTreeMap<(StreamKey, WindowKind), (f64, f64)> = BTreeMap::new();
     for a in accounts.iter().filter(|a| a.enabled) {
         let Some(q) = quotas.iter().find(|q| q.account_id == a.id) else {
             continue;
@@ -417,14 +427,27 @@ pub fn quota_observed_rates_with_history(
             if explains(seg_recorded, seg_used, seg_implied) && recent {
                 continue;
             }
-            let rate = (seg_implied - seg_recorded).max(0.0) / elapsed;
-            if rate > 0.0 {
-                *out.entry(StreamKey {
-                    provider: a.provider,
-                    scope,
-                })
-                .or_default() += rate;
+            let unexplained = (seg_implied - seg_recorded).max(0.0);
+            if unexplained > 0.0 && unexplained.is_finite() && elapsed > 0.0 {
+                let pool = pools
+                    .entry((
+                        StreamKey {
+                            provider: a.provider,
+                            scope,
+                        },
+                        w.kind,
+                    ))
+                    .or_insert((0.0, 0.0));
+                pool.0 += unexplained;
+                pool.1 = pool.1.max(elapsed);
             }
+        }
+    }
+    let mut out: BTreeMap<StreamKey, f64> = BTreeMap::new();
+    for ((key, _), (unexplained, span)) in pools {
+        let rate = unexplained / span;
+        if rate.is_finite() && rate > 0.0 {
+            *out.entry(key).or_default() += rate;
         }
     }
     out
@@ -472,10 +495,11 @@ impl DemandProfile {
                 .map(|m| m.iter().map(|(t, v)| (*t, *v)).collect())
                 .unwrap_or_default();
             let own = hour_of_day_shape(&pts);
-            let hour_shape = if own.iter().all(|v| (*v - 1.0).abs() < 1e-12) {
-                global_shape.clone()
-            } else {
+            let own_shape = !own.iter().all(|v| (*v - 1.0).abs() < 1e-12);
+            let hour_shape = if own_shape {
                 own
+            } else {
+                global_shape.clone()
             };
             streams.insert(
                 key.clone(),
@@ -485,6 +509,7 @@ impl DemandProfile {
                     base_usd_per_hour: WEIGHT_24H * rate_24h + WEIGHT_7D * rate_7d,
                     hour_shape,
                     observed_usd_per_hour: 0.0,
+                    own_shape,
                 },
             );
         }
@@ -498,7 +523,11 @@ impl DemandProfile {
     /// Add the burn of usage the router did not record (`observed`, from
     /// [`quota_observed_rates`]) to each stream. It is only the part recorded
     /// rows do not explain, so it adds to, never replaces, the recorded
-    /// demand. Streams created here have a flat hour-of-day shape.
+    /// demand. The burn is steady (flat over the day): streams created here
+    /// are flat, and a stream without its own recorded shape (one borrowed
+    /// from every stream's, often another provider's peak) is blended toward
+    /// flat by weight, `(base × shape[h] + rate) / (base + rate)`. A stream
+    /// with its own recorded shape keeps it.
     pub fn add_observed_quota_burn(&mut self, observed: &BTreeMap<StreamKey, f64>) {
         for (key, rate) in observed {
             if !rate.is_finite() || *rate <= 0.0 {
@@ -513,7 +542,21 @@ impl DemandProfile {
                     base_usd_per_hour: 0.0,
                     hour_shape: flat_shape(),
                     observed_usd_per_hour: 0.0,
+                    own_shape: false,
                 });
+            if !stream.own_shape {
+                let old = stream.base_usd_per_hour.max(0.0);
+                let total = old + rate;
+                stream.hour_shape = if stream.hour_shape.len() == 24 && total > 0.0 {
+                    stream
+                        .hour_shape
+                        .iter()
+                        .map(|v| (old * v + rate) / total)
+                        .collect()
+                } else {
+                    flat_shape()
+                };
+            }
             stream.observed_usd_per_hour += rate;
             stream.base_usd_per_hour += rate;
         }
@@ -598,6 +641,7 @@ mod tests {
                     base_usd_per_hour: 1.6,
                     hour_shape: vec![1.0; 24],
                     observed_usd_per_hour: 0.4,
+                    own_shape: false,
                 },
             )]),
         };
@@ -1075,5 +1119,147 @@ mod tests {
         let five = bucket(BucketKind::FiveHour, None, 10.0, 4.5);
         let r = observed_burn_usd_per_hour(&five, 12.0, now()).unwrap();
         assert!((r - 0.1 * 12.0).abs() < 1e-9, "{r}");
+    }
+
+    fn gemini_week(id: &str, used_pct: f64, age_h: f64) -> AccountQuota {
+        ag_quota(
+            id,
+            vec![bucket(
+                BucketKind::FamilySevenDay,
+                Some("gemini"),
+                used_pct,
+                168.0 - age_h,
+            )],
+        )
+    }
+
+    fn gemini_key() -> StreamKey {
+        StreamKey {
+            provider: SubscriptionProvider::Antigravity,
+            scope: Some("gemini".into()),
+        }
+    }
+
+    #[test]
+    fn staggered_sequential_drain_conserves_the_pool_burn() {
+        // The router drains a pool one account after another: windows open
+        // staggered over 118h, each used to ~84.5%.
+        let ages = [20.0, 34.0, 39.0, 43.0, 64.0, 74.0, 79.0, 118.0];
+        let ids: Vec<String> = (0..ages.len()).map(|i| format!("ag{i}")).collect();
+        let accounts: Vec<AccountConfig> = ids
+            .iter()
+            .map(|id| acct(id, SubscriptionProvider::Antigravity))
+            .collect();
+        let quotas: Vec<AccountQuota> = ids
+            .iter()
+            .zip(ages)
+            .map(|(id, age)| gemini_week(id, 84.475, age))
+            .collect();
+        let cal = Calibration::default();
+        let cap7 = cal.account_capacity(&accounts[0], WindowKind::SevenDay);
+        let observed = quota_observed_rates(&accounts, &quotas, &[], &cal, now());
+        let rate = observed[&gemini_key()];
+        // The conserved fleet rate: every account's unexplained USD over the
+        // pool's longest span.
+        let conserved = ages.len() as f64 * 0.84475 * cap7 / 118.0;
+        assert!((rate - conserved).abs() < 1e-9, "{rate} vs {conserved}");
+        // Summing each account's own rate would inflate it ~2.4x.
+        let naive: f64 = ages.iter().map(|age| 0.84475 * cap7 / age).sum();
+        assert!(naive / rate > 2.0, "{naive} / {rate}");
+    }
+
+    #[test]
+    fn parallel_open_and_single_account_burn_are_unchanged() {
+        let accounts = vec![
+            acct("a", SubscriptionProvider::Antigravity),
+            acct("b", SubscriptionProvider::Antigravity),
+            acct("c", SubscriptionProvider::Antigravity),
+        ];
+        let used = [30.0, 50.0, 10.0];
+        let quotas: Vec<AccountQuota> = ["a", "b", "c"]
+            .iter()
+            .zip(used)
+            .map(|(id, u)| gemini_week(id, u, 84.0))
+            .collect();
+        let cal = Calibration::default();
+        let cap7 = cal.account_capacity(&accounts[0], WindowKind::SevenDay);
+        // Windows opened together: the pool rate is the sum of each account's.
+        let each: f64 = used.iter().map(|u| u / 100.0 * cap7 / 84.0).sum();
+        let observed = quota_observed_rates(&accounts, &quotas, &[], &cal, now());
+        assert!((observed[&gemini_key()] - each).abs() < 1e-9);
+        // One account: its own rate.
+        let one = quota_observed_rates(&accounts[..1], &quotas[..1], &[], &cal, now());
+        assert!((one[&gemini_key()] - 0.3 * cap7 / 84.0).abs() < 1e-9);
+        // A 5h-only account burns in its own window kind, added on top.
+        let mut q5 = AccountQuota::new("d", SubscriptionProvider::Antigravity, now());
+        q5.upsert_bucket(bucket(
+            BucketKind::FamilyFiveHour,
+            Some("gemini"),
+            20.0,
+            3.0,
+        ));
+        let mut acc = accounts.clone();
+        acc.push(acct("d", SubscriptionProvider::Antigravity));
+        let mut qs = quotas.clone();
+        qs.push(q5);
+        let cap5 = cal.account_capacity(&acc[3], WindowKind::FiveHour);
+        let mixed = quota_observed_rates(&acc, &qs, &[], &cal, now());
+        assert!((mixed[&gemini_key()] - (each + 0.2 * cap5 / 2.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn observed_burn_does_not_inherit_another_providers_peak() {
+        let accounts = vec![
+            acct("cc", SubscriptionProvider::ClaudeCode),
+            acct("ag", SubscriptionProvider::Antigravity),
+        ];
+        let mut usage = Vec::new();
+        for h in 1..=168i64 {
+            let t = now() - Duration::hours(h);
+            // Claude Code: a strong evening peak.
+            let usd = if (17..23).contains(&t.hour()) {
+                8.0
+            } else {
+                1.0
+            };
+            usage.push(row(h, "claude-opus-5-5", "acct:cc", usd));
+        }
+        // Antigravity: a handful of recorded hours, too few for its own shape.
+        for h in 1..=3 {
+            usage.push(row(h, "gemini-4-neon", "acct:ag", 0.5));
+        }
+        let mut p = DemandProfile::build(now(), &usage, &accounts, &[], 14);
+        let cc = StreamKey::base(SubscriptionProvider::ClaudeCode);
+        let ag = StreamClassifier::new(&accounts, &[])
+            .classify("gemini-4-neon", "acct:ag")
+            .unwrap();
+        assert!(p.streams[&cc].own_shape);
+        assert!(!p.streams[&ag].own_shape);
+        let borrowed = p.streams[&ag].hour_shape.clone();
+        assert!(borrowed[19] > 1.5, "borrows every stream's peak: {borrowed:?}");
+        let cc_shape = p.streams[&cc].hour_shape.clone();
+        let old_base = p.streams[&ag].base_usd_per_hour;
+
+        let rate = 50.0 * old_base;
+        let observed = BTreeMap::from([(ag.clone(), rate), (cc.clone(), 1.0)]);
+        p.add_observed_quota_burn(&observed);
+        let s = &p.streams[&ag];
+        let mean = s.hour_shape.iter().sum::<f64>() / 24.0;
+        assert!((mean - 1.0).abs() < 1e-9, "{mean}");
+        // Blended by weight toward flat: the steady burn dominates.
+        for (h, v) in s.hour_shape.iter().enumerate() {
+            let want = (old_base * borrowed[h] + rate) / (old_base + rate);
+            assert!((v - want).abs() < 1e-12, "hour {h}: {v} vs {want}");
+            assert!((v - 1.0).abs() < 0.2, "hour {h}: {v}");
+        }
+        // The peak hour no longer multiplies the observed burn.
+        let peak = now() + Duration::hours(19);
+        assert!(p.at(&ag, peak) < 1.1 * s.base_usd_per_hour);
+        // A stream with its own recorded shape keeps it.
+        assert_eq!(p.streams[&cc].hour_shape, cc_shape);
+        // A stream created by the burn alone is flat.
+        let mut fresh = DemandProfile::build(now(), &[], &accounts, &[], 14);
+        fresh.add_observed_quota_burn(&BTreeMap::from([(ag.clone(), 2.0)]));
+        assert!(fresh.streams[&ag].hour_shape.iter().all(|v| *v == 1.0));
     }
 }

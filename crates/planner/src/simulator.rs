@@ -1281,6 +1281,7 @@ pub(crate) mod tests {
                             base_usd_per_hour: *r,
                             hour_shape: vec![1.0; 24],
                             observed_usd_per_hour: 0.0,
+                            own_shape: false,
                         },
                     )
                 })
