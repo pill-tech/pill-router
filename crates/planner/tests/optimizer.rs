@@ -1173,7 +1173,16 @@ fn runway_reports_depleting_covered_and_no_demand_honestly() {
     assert!(idle.reason.contains("no recent demand"), "{}", idle.reason);
 
     let parts = runway_parts(&plan.runway, false);
-    assert!(parts[0].ends_with("days Claude Code"), "{parts:?}");
+    // Under a day it reads in hours.
+    assert_eq!(
+        parts[0],
+        format!("{} Claude Code", runway_days_label(dry.days_runway)),
+        "{parts:?}"
+    );
+    assert!(
+        dry.days_runway < 1.0 && parts[0].ends_with("h Claude Code"),
+        "{parts:?}"
+    );
     assert_eq!(parts[1], "14+ days Codex");
     assert_eq!(parts[2], "No recent usage: Muse");
     assert!(!plan.summary.contains("14.0 days"), "{}", plan.summary);
