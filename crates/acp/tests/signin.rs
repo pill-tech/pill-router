@@ -686,6 +686,44 @@ async fn resignin_updates_the_existing_account_in_place() {
 }
 
 #[tokio::test]
+async fn resignin_lifts_a_live_verification_latch() {
+    use pill_router_acp::validation::{latch_validation_required, validation_latched_at};
+    let (e, _base, _seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "old-token");
+    latch_validation_required(
+        &e.pool,
+        &e.db,
+        "a1",
+        SubscriptionProvider::ClaudeCode,
+        "Google account verification required",
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert!(e.pool.quotas().get("a1").unwrap().validation_required);
+    assert!(validation_latched_at(&e.db, "a1").unwrap().is_some());
+
+    let start = m
+        .start(SubscriptionProvider::ClaudeCode, "", Some("a1"))
+        .await
+        .unwrap();
+    let state = query(&start.auth_url, "state");
+    let res = m
+        .complete_signin(&start.flow_id, &format!("code9#{state}"))
+        .await
+        .unwrap();
+    assert_eq!(res.status, "active");
+    assert!(validation_latched_at(&e.db, "a1").unwrap().is_none());
+    assert!(
+        e.pool
+            .quotas()
+            .get("a1")
+            .is_none_or(|q| !q.validation_required)
+    );
+    assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
+}
+
+#[tokio::test]
 async fn first_signin_persists_the_plan_the_probe_reads() {
     let (e, _base, _seen, settings) = setup().await;
     let m = manager(&e, settings);

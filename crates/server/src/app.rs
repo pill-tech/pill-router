@@ -129,13 +129,17 @@ fn restore_quotas(
         let buckets = db.load_buckets(&a.id)?;
         let rec = db.get_account(&a.id)?;
         let status = rec.as_ref().map(|r| r.status.as_str()).unwrap_or("pending");
-        if buckets.is_empty() && status != "needs_signin" && status != "validation_required" {
+        // Verification seen live is latched apart from the status, which a
+        // poll error or an account toggle may have rewritten since.
+        let validation = status == "validation_required"
+            || pill_router_acp::validation::validation_latched_at(db, &a.id)?.is_some();
+        if buckets.is_empty() && status != "needs_signin" && !validation {
             continue;
         }
         let mut q = AccountQuota::new(&a.id, a.provider, clock.now());
         q.buckets = buckets;
         q.needs_signin = status == "needs_signin";
-        q.validation_required = status == "validation_required";
+        q.validation_required = validation;
         pool.quotas().upsert(q);
     }
     Ok(())
@@ -823,6 +827,37 @@ mod tests {
                 .iter()
                 .any(|(k, why)| k == "acct:a" && why == RESTING)
         );
+    }
+
+    #[test]
+    fn a_live_verification_latch_restores_whatever_the_stored_status() {
+        use pill_router_acp::validation::META_VALIDATION_OBSERVED;
+        use pill_router_core::SubscriptionProvider::ClaudeCode;
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let clock: SharedClock = Arc::new(ManualClock::new(chrono::Utc::now()));
+        // `a` was latched, then a poll error rewrote its status; `b` has a
+        // status alone (no latch), as a poll leaves it.
+        db.upsert_account("a", ClaudeCode, "a", "active").unwrap();
+        db.set_account_status("a", "error", Some("poll timed out"))
+            .unwrap();
+        db.set_account_meta("a", META_VALIDATION_OBSERVED, &clock.now().to_rfc3339())
+            .unwrap();
+        db.upsert_account("b", ClaudeCode, "b", "active").unwrap();
+        db.set_account_status("b", "validation_required", None)
+            .unwrap();
+        let pool = ModelPoolRouter::new(clock.clone());
+        restore_quotas(&cfg, &db, &pool, &clock).unwrap();
+        for id in ["a", "b"] {
+            let q = pool.quotas().get(id).expect(id);
+            assert!(q.validation_required && !q.needs_signin, "{id}: {q:?}");
+        }
+        // Neither is planned before its first poll.
+        let chain = pool
+            .plan(&cfg, "claude-opus-5-5", None)
+            .map(|p| p.chain())
+            .unwrap_or_default();
+        assert!(chain.is_empty(), "{chain:?}");
     }
 
     #[test]

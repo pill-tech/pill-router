@@ -51,9 +51,9 @@ use tokio::task::JoinHandle;
 use crate::error::{AcpError, AcpResult, quota_rpc};
 use crate::harness::{AcpChild, ChildEvent, ChildSessionGuard, HarnessManager};
 use crate::protocol::{
-    Message, PROTOCOL_VERSION, RequestId, RpcError, codes, harness_quota_banner,
-    is_harness_quota_banner, is_visible_update, methods, parse_harness_quota_reset,
-    quota_signal_masking,
+    HARNESS_VALIDATION_SUMMARY, Message, PROTOCOL_VERSION, RequestId, RpcError, codes,
+    harness_quota_banner, harness_validation_banner, is_harness_quota_banner, is_visible_update,
+    methods, parse_harness_quota_reset, quota_signal_masking,
 };
 
 /// Outbound channel to one client connection (stdio, WebSocket, SSE).
@@ -435,6 +435,10 @@ struct GateState {
     /// Antigravity's quota banner arrived after output was already shown:
     /// the turn is delivered as is, but the account is locked afterwards.
     post_commit_quota: Option<String>,
+    /// Antigravity's account-verification banner arrived. Its text (a
+    /// one-time sign-in link) is never kept or forwarded: before commit the
+    /// turn fails over, after commit the account is flagged once it ends.
+    validation: bool,
 }
 
 #[derive(Default)]
@@ -1553,6 +1557,66 @@ impl AcpRouter {
         );
     }
 
+    /// Antigravity asked for the account to be verified before it serves:
+    /// flag it `validation_required` (routing and grants skip it, as when a
+    /// quota poll flags it), store that status with a fixed reason (never
+    /// the banner's sign-in link), and drop the session's affinity to it.
+    fn flag_validation_required(&self, session: &RoutedSession, account_id: &str, key: &str) {
+        let now = self.pool.now();
+        let provider = self
+            .config
+            .current()
+            .account(account_id)
+            .map_or(SubscriptionProvider::Antigravity, |a| a.provider);
+        // Latched: a poll (which cannot see this challenge) never lifts it.
+        if let Err(e) = crate::validation::latch_validation_required(
+            &self.pool,
+            &self.db,
+            account_id,
+            provider,
+            HARNESS_VALIDATION_SUMMARY,
+            now,
+        ) {
+            tracing::warn!(account = account_id, error = %e, "could not store validation_required status");
+        }
+        if let Some(sk) = &session.session_key {
+            self.pool.unbind_if_target(&session.model, sk, key);
+        }
+        self.record_error(
+            &session.model,
+            key,
+            "validation_required",
+            ErrorProvenance::Upstream,
+            HARNESS_VALIDATION_SUMMARY,
+        );
+        tracing::warn!(
+            account = account_id,
+            model = %session.model,
+            "account needs Google account verification; failing over"
+        );
+    }
+
+    /// Lift a live verification latch on `account_id` set at or before
+    /// `sent_at` (see [`crate::validation`]).
+    fn lift_validation_latch(&self, account_id: &str, sent_at: DateTime<Utc>) {
+        if !self
+            .pool
+            .quotas()
+            .get(account_id)
+            .is_some_and(|q| q.validation_required)
+        {
+            return;
+        }
+        if let Err(e) = crate::validation::clear_validation_latch_set_by(
+            Some(&self.pool),
+            &self.db,
+            account_id,
+            sent_at,
+        ) {
+            tracing::warn!(account = account_id, error = %e, "could not lift the verification latch");
+        }
+    }
+
     /// The account's display label (its id when blank or unknown).
     fn account_label(&self, account_id: &str) -> String {
         self.config
@@ -1776,6 +1840,7 @@ impl AcpRouter {
             let now = self.pool.now();
             deferred.retain(|c| {
                 cfg.account(&c.account_id).is_some_and(|a| self.routable(a))
+                    && !self.awaits_verification(session, &c.account_id)
                     && self
                         .pool
                         .locks()
@@ -1814,6 +1879,7 @@ impl AcpRouter {
                 let usable = cfg
                     .account(&cand.account_id)
                     .filter(|a| self.routable(a))
+                    .filter(|a| !self.awaits_verification(session, &a.id))
                     .filter(|_| {
                         self.pool
                             .locks()
@@ -1844,6 +1910,18 @@ impl AcpRouter {
         );
         note_at_capacity(session);
         None
+    }
+
+    /// Whether `account_id` is flagged for account verification and
+    /// `session` may move off it (it is not pinned): such an account is never
+    /// bound, and a binding to it is dropped before the next turn.
+    fn awaits_verification(&self, session: &RoutedSession, account_id: &str) -> bool {
+        !session.pinned
+            && self
+                .pool
+                .quotas()
+                .get(account_id)
+                .is_some_and(|q| q.validation_required)
     }
 
     /// Whether new work may go to `account`: enabled and not resting.
@@ -1921,6 +1999,11 @@ impl AcpRouter {
                     };
                     // Disabled or rested since the session was planned.
                     if !self.routable(&account) {
+                        continue;
+                    }
+                    // Flagged for account verification since then (e.g. by
+                    // another session's turn): it cannot serve.
+                    if self.awaits_verification(session, &account.id) {
                         continue;
                     }
                     let permit = match reuse {
@@ -2293,12 +2376,14 @@ impl AcpRouter {
             return Err(AcpError::SessionNotFound(session.id.clone()).to_rpc());
         }
         // A harness that died between turns is replaced (with history replay),
-        // and so is a binding whose account was rested since: a resting
-        // account takes no more turns, so the conversation moves on. (A
+        // and so is a binding whose account was rested, or flagged for
+        // account verification (e.g. by another session's turn), since: such
+        // an account takes no more turns, so the conversation moves on. (A
         // pinned session never moves; its caller decides.)
         if slot.as_ref().is_some_and(|b| {
             !b.child.is_alive()
                 || (!session.pinned && self.pool.priorities().get(&b.account.id).is_rest())
+                || self.awaits_verification(session, &b.account.id)
         }) {
             *slot = None;
             *session.current.lock() = None;
@@ -2334,6 +2419,7 @@ impl AcpRouter {
                 committed,
                 quota_msg,
                 post_commit_quota,
+                validation,
                 account_id,
                 key,
                 sent_at,
@@ -2392,6 +2478,7 @@ impl AcpRouter {
                     st.committed,
                     st.quota_msg.take(),
                     st.post_commit_quota.take(),
+                    std::mem::take(&mut st.validation),
                     b.account.id.clone(),
                     key,
                     sent_at,
@@ -2404,6 +2491,21 @@ impl AcpRouter {
                 // The harness was retired before this prompt reached it.
                 retired_retry = false;
                 reused = self.rebind_same_account(session, &mut slot).await;
+                continue;
+            }
+
+            if validation && !committed {
+                // Google wants this account verified before it serves: flag
+                // it (every router skips it until a poll or sign-in clears
+                // it) and move on, unless the caller pinned the account.
+                self.flag_validation_required(session, &account_id, &key);
+                *slot = None;
+                *session.current.lock() = None;
+                if session.pinned {
+                    return Err(validation_rpc());
+                }
+                *session.last_error.lock() =
+                    Some(Failure::Other(HARNESS_VALIDATION_SUMMARY.to_string()));
                 continue;
             }
 
@@ -2461,6 +2563,22 @@ impl AcpRouter {
             }
             if !session.headless {
                 self.record_prompt_usage(&session.model, &account_id, &user_text, &assistant);
+            }
+            if !validation && result.is_ok() {
+                // The account served a turn sent after it was flagged for
+                // verification: it works. Only a pinned caller sends one;
+                // other sessions drop a flagged binding before their next
+                // turn and never bind a flagged account.
+                self.lift_validation_latch(&account_id, sent_at);
+            }
+            if validation {
+                // The banner came after output was already shown: the turn
+                // ends as it is, and the session moves to another account
+                // for its next turn.
+                self.flag_validation_required(session, &account_id, &key);
+                *slot = None;
+                *session.current.lock() = None;
+                return result;
             }
             return match result {
                 Ok(v) if session.pinned => Ok(v),
@@ -2595,7 +2713,10 @@ impl AcpRouter {
     /// Unlike [`AcpRouter::run_prompt`] this never fails over and never touches the
     /// pool's locks, affinity or session counters: a quota error before the first
     /// output is reported as `PromptEvent::Error { quota: true, .. }` and the
-    /// proxy decides what to lock and where to go next.
+    /// proxy decides what to lock and where to go next. An Antigravity
+    /// account-verification banner is the exception: the account is flagged
+    /// `validation_required` (and latched, see [`crate::validation`]) and the
+    /// turn ends with a fixed `VALIDATION_REQUIRED` error, never the banner.
     ///
     /// The session is headless: agent permission and `fs/*` requests are
     /// answered (cancelled / refused) immediately, `model` is forwarded to the
@@ -2804,6 +2925,16 @@ struct SessionOpts {
     headless: bool,
 }
 
+/// The error a pinned session gets when its account needs verification: a
+/// fixed message, never the harness banner (it holds a sign-in link).
+fn validation_rpc() -> RpcError {
+    RpcError::new(
+        codes::VALIDATION_REQUIRED,
+        format!("account unavailable: {HARNESS_VALIDATION_SUMMARY}"),
+    )
+    .with_data(json!({"validationRequired": true}))
+}
+
 /// ACP `session/request_permission` result meaning "the user cancelled".
 fn cancelled_outcome() -> Value {
     json!({"outcome": {"outcome": "cancelled"}})
@@ -2867,7 +2998,19 @@ async fn forward_events(
                     let update = params.get("update").cloned().unwrap_or(Value::Null);
                     let provider = child.provider();
                     let mut st = gate.state.lock();
-                    if st.quota_msg.is_some() {
+                    if st.quota_msg.is_some() || (st.validation && !st.committed) {
+                        continue;
+                    }
+                    if st.active && harness_validation_banner(provider, &update).is_some() {
+                        // Google wants the account verified: the banner's
+                        // sign-in link is withheld from the client and from
+                        // the history whether or not output was shown.
+                        st.validation = true;
+                        let early = !st.committed;
+                        drop(st);
+                        if early {
+                            gate.quota.notify_one();
+                        }
                         continue;
                     }
                     let mut banner_after_commit = false;

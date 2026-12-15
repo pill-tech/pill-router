@@ -2439,6 +2439,356 @@ async fn grant_validation_is_flagged_like_a_poll() {
     );
 }
 
+const VERIFY_BANNER: &str = "Verify your account to continue.\n\nVerify your account: https://accounts.google.com/v3/signin/continue?plt=FAKEPLTTOKEN&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
+
+/// No stored status, lock reason, recorded error or activity event holds a
+/// sign-in token.
+fn assert_no_plt(h: &H) {
+    for r in h.s.db.list_accounts().unwrap() {
+        let le = r.last_error.unwrap_or_default();
+        assert!(!le.contains("FAKEPLTTOKEN"), "{le}");
+    }
+    for e in h.s.db.recent_errors(100).unwrap() {
+        assert!(!e.message.contains("FAKEPLTTOKEN"), "{e:?}");
+    }
+    for id in ["ag-a", "ag-b"] {
+        if let Some(l) = h.s.pool.locks().get(&account_key(id), Utc::now()) {
+            assert!(!l.reason.contains("FAKEPLTTOKEN"), "{l:?}");
+        }
+    }
+    let events =
+        h.s.db
+            .query_activity_events(&pill_router_core::events::ActivityQuery::default())
+            .unwrap()
+            .events;
+    for ev in events {
+        let text = serde_json::to_string(&ev).unwrap();
+        assert!(!text.contains("FAKEPLTTOKEN"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn validation_required_feedback_flags_unbinds_and_rotates() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    for body in [
+        json!({"session": "v1"}),
+        json!({"model": MODEL, "session": "v2"}),
+    ] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(r.body["account_id"], "ag-a", "{body}: {}", r.text);
+    }
+    assert_eq!(h.bound("antigravity", "v1").as_deref(), Some("acct:ag-a"));
+    assert_eq!(h.bound(MODEL, "v2").as_deref(), Some("acct:ag-a"));
+
+    let r = h
+        .feedback(json!({
+            "account_id": "ag-a",
+            "outcome": "validation_required",
+            "model": MODEL,
+            "session": "v2",
+            "reason": VERIFY_BANNER,
+        }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": false, "validation_required": true})
+    );
+    assert!(!r.text.contains("FAKEPLTTOKEN"), "{}", r.text);
+    // Flagged as a poll would flag it, with a fixed reason.
+    assert!(h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+    let row = h.s.db.get_account("ag-a").unwrap().unwrap();
+    assert_eq!(row.status, "validation_required");
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("Google account verification required")
+    );
+    assert_no_plt(&h);
+    // The reporting session's binding is gone; the next grants rotate away
+    // on both the routed and the fallback paths, sessions included.
+    assert_eq!(h.bound(MODEL, "v2"), None);
+    for body in [
+        json!({}),
+        json!({"model": MODEL}),
+        json!({"session": "v1"}),
+        json!({"model": MODEL, "session": "v2"}),
+    ] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{body}: {}", r.text);
+        assert_eq!(r.body["account_id"], "ag-b", "{body}");
+    }
+    assert_eq!(h.bound(MODEL, "v2").as_deref(), Some("acct:ag-b"));
+
+    // With ag-b flagged too, nothing is left: a clean 503, not a rate limit.
+    let r = h
+        .feedback(json!({"account_id": "ag-b", "outcome": "validation_required"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["validation_required"], true);
+    assert_eq!(
+        h.s.db
+            .get_account("ag-b")
+            .unwrap()
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("Google account verification required")
+    );
+    for body in [json!({}), json!({"model": MODEL})] {
+        let r = h.grant(body.clone()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{body}: {}",
+            r.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn validation_required_feedback_sanitizes_its_reason() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    // A free-form reason keeps its words but never a link's query string.
+    let r = h
+        .feedback(json!({
+            "account_id": "ag-a",
+            "outcome": "validation_required",
+            "reason": "google asked to verify at https://accounts.google.com/v3/signin/continue?plt=FAKEPLTTOKEN&x=1 (plt=FAKEPLTTOKEN)",
+        }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let le =
+        h.s.db
+            .get_account("ag-a")
+            .unwrap()
+            .unwrap()
+            .last_error
+            .unwrap();
+    assert!(
+        le.starts_with("Google account verification required: google asked to verify at https://accounts.google.com/v3/signin/continue?[redacted]"),
+        "{le}"
+    );
+    assert!(le.ends_with("(plt=[redacted])"), "{le}");
+    assert_no_plt(&h);
+
+    // The banner filed under another outcome still means verification:
+    // flagged (no rate-limit lock, no token renewal) with the fixed reason.
+    for outcome in ["rate_limited", "unauthorized", "quota_exhausted"] {
+        let r = h
+            .feedback(json!({"account_id": "ag-b", "outcome": outcome, "reason": VERIFY_BANNER}))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{outcome}: {}", r.text);
+        assert_eq!(r.body["validation_required"], true, "{outcome}");
+        assert_eq!(r.body["locked"], false, "{outcome}");
+        let row = h.s.db.get_account("ag-b").unwrap().unwrap();
+        assert_eq!(row.status, "validation_required", "{outcome}");
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("Google account verification required")
+        );
+        assert_no_plt(&h);
+    }
+    // Every other reason is redacted the same way, whatever the outcome.
+    h.s.pool.locks().clear(&account_key("ag-a"));
+    let r = h
+        .feedback(json!({
+            "account_id": "ag-a",
+            "outcome": "rate_limited",
+            "reason": "slow down, see https://example.com/x?plt=FAKEPLTTOKEN",
+        }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body.get("validation_required").is_none(), "{}", r.text);
+    assert_no_plt(&h);
+}
+
+#[tokio::test]
+async fn validation_required_feedback_is_bound_to_the_lessee() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    api_keys_on(&h);
+    let k1 = api_key(&h, "k1", &[MODEL], None);
+    let k2 = api_key(&h, "k2", &[MODEL], None);
+    let open = api_key(&h, "open", &[], None);
+    let r = post_as(&h, GRANT, json!({"model": MODEL, "session": "s1"}), &k1).await;
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+    let t1 = r.body["access_token"].as_str().unwrap().to_string();
+
+    let fb = |account: &str, token: Option<&str>, model: Option<&str>| {
+        let mut b =
+            json!({"account_id": account, "outcome": "validation_required", "session": "s1"});
+        if let Some(t) = token {
+            b["access_token"] = json!(t);
+        }
+        if let Some(m) = model {
+            b["model"] = json!(m);
+        }
+        b
+    };
+    for (auth, body, kind) in [
+        (&k1, fb("ag-a", Some(&t1), None), "model_not_allowed"),
+        (&k1, fb("ag-a", None, Some(MODEL)), "permission_error"),
+        (&k1, fb("ag-b", Some(&t1), Some(MODEL)), "permission_error"),
+        (&k2, fb("ag-a", Some(&t1), Some(MODEL)), "permission_error"),
+        (&open, fb("ag-a", Some(&t1), None), "permission_error"),
+    ] {
+        let r = post_as(&h, FEEDBACK, body.clone(), auth).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], kind, "{body}");
+    }
+    // Refused calls flag nothing and unbind nothing.
+    for id in ["ag-a", "ag-b"] {
+        assert!(
+            h.s.pool
+                .quotas()
+                .get(id)
+                .is_none_or(|q| !q.validation_required),
+            "{id}"
+        );
+        assert_ne!(
+            h.s.db.get_account(id).unwrap().unwrap().status,
+            "validation_required"
+        );
+    }
+    assert_eq!(h.bound(MODEL, "s1").as_deref(), Some("acct:ag-a"));
+    // Unknown accounts are refused too.
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "nope", "outcome": "validation_required"}),
+        &open,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+
+    // The lessee reporting on its own lease.
+    let r = post_as(&h, FEEDBACK, fb("ag-a", Some(&t1), Some(MODEL)), &k1).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["validation_required"], true);
+    assert_eq!(h.bound(MODEL, "s1"), None);
+    let r = post_as(&h, GRANT, json!({"model": MODEL, "session": "s1"}), &k1).await;
+    assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+}
+
+#[tokio::test]
+async fn reported_verification_outlasts_polls_until_a_settled_ok() {
+    use pill_router_acp::pollers::{PollResult, apply_poll_result};
+    use pill_router_acp::validation::{META_VALIDATION_OBSERVED, validation_latched_at};
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "validation_required", "reason": VERIFY_BANNER}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(validation_latched_at(&h.s.db, "ag-a").unwrap().is_some());
+
+    // A quota poll that sees nothing wrong (all `loadCodeAssist` can see)
+    // keeps the account flagged and out of grants.
+    let acct = h.s.config.current().account("ag-a").unwrap().clone();
+    for passive in [false, true] {
+        let poll = PollResult {
+            passive,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_poll_result(&h.s.pool, &h.s.db, &acct, &poll).unwrap(),
+            "validation_required"
+        );
+        assert!(h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+        assert_eq!(
+            h.s.db
+                .get_account("ag-a")
+                .unwrap()
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("Google account verification required")
+        );
+        let r = h.grant(json!({"model": MODEL})).await;
+        assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+    }
+    assert_no_plt(&h);
+
+    // `ok` right after the report may be about a token used before the
+    // challenge: the latch holds.
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "ok"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(validation_latched_at(&h.s.db, "ag-a").unwrap().is_some());
+    assert_eq!(
+        h.s.db.get_account("ag-a").unwrap().unwrap().status,
+        "validation_required"
+    );
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+
+    // Once settled, `ok` means the account works again: lifted everywhere,
+    // and ag-a (first by priority) is granted again.
+    let old = (Utc::now() - Duration::seconds(120)).to_rfc3339();
+    h.s.db
+        .set_account_meta("ag-a", META_VALIDATION_OBSERVED, &old)
+        .unwrap();
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "ok"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(validation_latched_at(&h.s.db, "ag-a").unwrap().is_none());
+    assert!(!h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+    assert_eq!(
+        h.s.db.get_account("ag-a").unwrap().unwrap().status,
+        "active"
+    );
+    assert_eq!(
+        apply_poll_result(&h.s.pool, &h.s.db, &acct, &PollResult::default()).unwrap(),
+        "active"
+    );
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_polled_verification_flag_is_not_latched() {
+    // `ProjectRefusal::ValidationRequired` comes from `loadCodeAssist`
+    // itself: the next poll that says otherwise clears it, as before.
+    use pill_router_acp::pollers::{PollResult, apply_poll_result};
+    use pill_router_acp::validation::validation_latched_at;
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.mock.cc_reply(
+        LOAD_PATH,
+        None,
+        403,
+        json!({"error": {"code": 403, "message": "VALIDATION_REQUIRED: verify your account"}}),
+    );
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert!(h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+    assert!(validation_latched_at(&h.s.db, "ag-a").unwrap().is_none());
+    let acct = h.s.config.current().account("ag-a").unwrap().clone();
+    assert_eq!(
+        apply_poll_result(&h.s.pool, &h.s.db, &acct, &PollResult::default()).unwrap(),
+        "active"
+    );
+    assert!(!h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+}
+
+#[tokio::test]
+async fn unknown_outcome_lists_validation_required() {
+    let h = harness(&["ag-a"]).await;
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "verify"}))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.text.contains("validation_required"), "{}", r.text);
+}
+
 fn discovered_on(account: &str, model: &str) -> pill_router_core::catalog::DiscoveredModel {
     pill_router_core::catalog::DiscoveredModel {
         source_kind: pill_router_core::catalog::DiscoveredSourceKind::Subscription,

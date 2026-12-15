@@ -752,6 +752,350 @@ async fn antigravity_quota_banner_after_output_locks_the_account_for_the_next_tu
     assert_banner_lock(&e, "a1");
 }
 
+/// The fake sign-in token inside the mock harness's verification banner.
+const MOCK_PLT: &str = "MOCKPLTSECRET";
+
+/// `id` is flagged `validation_required` in the pool and the DB with the
+/// fixed reason, and no stored error or lock reason holds the sign-in link.
+fn assert_validation_flagged(e: &common::Env, id: &str) {
+    let q = e.pool.quotas().get(id).expect("quota row");
+    assert!(q.validation_required, "{q:?}");
+    let row = e.db.get_account(id).unwrap().expect("account row");
+    assert_eq!(row.status, "validation_required");
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("Google account verification required")
+    );
+    assert_no_plt_leak(e);
+}
+
+fn assert_no_plt_leak(e: &common::Env) {
+    for r in e.db.list_accounts().unwrap() {
+        let le = r.last_error.unwrap_or_default();
+        assert!(!le.contains(MOCK_PLT) && !le.contains("plt="), "{le}");
+    }
+    for err in e.db.recent_errors(100).unwrap() {
+        assert!(
+            !err.message.contains(MOCK_PLT) && !err.message.contains("accounts.google.com"),
+            "{err:?}"
+        );
+    }
+    for id in ["a1", "a2"] {
+        if let Some(l) = e.pool.locks().get(&format!("acct:{id}"), e.pool.now()) {
+            assert!(!l.reason.contains(MOCK_PLT), "{l:?}");
+        }
+    }
+    for ev in
+        e.db.query_activity_events(&pill_router_core::events::ActivityQuery::default())
+            .unwrap()
+            .events
+    {
+        let text = serde_json::to_string(&ev).unwrap();
+        assert!(!text.contains(MOCK_PLT), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn antigravity_validation_banner_is_withheld_flags_and_fails_over() {
+    // Google wants a1 verified: Antigravity says so as a plain assistant
+    // chunk with a sign-in link, then ends the turn normally.
+    let e = ag_env();
+    set_ag_mode(&e, "a1", "antigravity_validation_banner");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let res = c.prompt(&sid, "hello").await.unwrap();
+    assert_eq!(res["stopReason"], "end_turn");
+    let msgs = c.drain();
+    let raw = serde_json::to_string(&msgs).unwrap();
+    assert!(!raw.contains(MOCK_PLT), "sign-in link leaked: {raw}");
+    assert!(!raw.contains("Verify your account"), "banner leaked: {raw}");
+    let texts = chunk_texts(&msgs);
+    assert!(texts.iter().any(|t| t == "echo: hello"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.ends_with("/a2")), "{texts:?}");
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+    assert_validation_flagged(&e, "a1");
+    // Not a quota limit: no lock, no spent window, one sign-in alert.
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+    assert!(activity(&e, ActivityEventKind::QuotaLock).is_empty());
+    assert_eq!(activity(&e, ActivityEventKind::SigninAlert).len(), 1);
+
+    // The history replayed on a2 never holds the banner, and new sessions
+    // skip a1 from the start.
+    c.prompt(&sid, "again").await.unwrap();
+    let echo = chunk_texts(&c.drain()).join("\n");
+    assert!(!echo.contains(MOCK_PLT), "{echo}");
+    let (sid2, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+    c.prompt(&sid2, "x").await.unwrap();
+    assert!(chunk_texts(&c.drain()).iter().any(|t| t.ends_with("/a2")));
+    assert_no_plt_leak(&e);
+}
+
+#[tokio::test]
+async fn antigravity_validation_banner_unbinds_affinity_on_the_http_bridge() {
+    let e = ag_env();
+    set_ag_mode(&e, "a1", "antigravity_validation_banner");
+    let now = e.pool.now();
+    e.pool.affinity().bind(AG_MODEL, "hint-1", "acct:a1", now);
+    let mut rx = e
+        .router
+        .run_prompt(
+            AG_MODEL,
+            Some("hint-1"),
+            vec![json!({"type": "text", "text": "hi"})],
+        )
+        .await
+        .unwrap();
+    let mut texts = Vec::new();
+    let mut done = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            PromptEvent::Update(u) => {
+                if let Some(t) = u.pointer("/content/text").and_then(Value::as_str) {
+                    texts.push(t.to_string());
+                }
+            }
+            PromptEvent::Done { account_id, .. } => done = Some(account_id),
+            PromptEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+        }
+    }
+    assert_eq!(done.as_deref(), Some("a2"));
+    assert!(texts.iter().all(|t| !t.contains(MOCK_PLT)), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "echo: hi"), "{texts:?}");
+    assert_validation_flagged(&e, "a1");
+    // The hint moved with the turn to a2.
+    let ttl = chrono::Duration::hours(1);
+    let peek = |h: &str| e.pool.affinity().peek(AG_MODEL, h, e.pool.now(), ttl);
+    assert_eq!(peek("hint-1").as_deref(), Some("acct:a2"));
+
+    // A banner after output ends the turn on a1 itself, so nothing rebinds
+    // the hint: only the unbind takes it off the flagged account.
+    let e = ag_env();
+    set_ag_mode(&e, "a1", "antigravity_validation_banner_after_output");
+    let now = e.pool.now();
+    e.pool.affinity().bind(AG_MODEL, "hint-2", "acct:a1", now);
+    let rx = e
+        .router
+        .run_prompt(
+            AG_MODEL,
+            Some("hint-2"),
+            vec![json!({"type": "text", "text": "hi"})],
+        )
+        .await
+        .unwrap();
+    // The turn ends cleanly (its account already let go of the session, as
+    // after a quota banner past output).
+    let done = drain_prompt(rx).await;
+    assert!(done.is_ok(), "{done:?}");
+    assert_validation_flagged(&e, "a1");
+    assert_eq!(
+        e.pool
+            .affinity()
+            .peek(AG_MODEL, "hint-2", e.pool.now(), ttl),
+        None
+    );
+}
+
+#[tokio::test]
+async fn pinned_antigravity_validation_banner_is_a_clean_error() {
+    // The proxy's `/v1` path pins the account: no failover here, a fixed
+    // error without the sign-in link, and the account is flagged for the
+    // planner's next pick.
+    let e = ag_env();
+    set_ag_mode(&e, "a1", "antigravity_validation_banner");
+    let mut rx = e
+        .router
+        .run_prompt_on_account("a1", AG_MODEL, vec![json!({"type": "text", "text": "hi"})])
+        .await
+        .unwrap();
+    let mut err = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            PromptEvent::Update(u) => {
+                let raw = u.to_string();
+                assert!(!raw.contains(MOCK_PLT), "{raw}");
+            }
+            PromptEvent::Done { .. } => panic!("pinned turn should fail"),
+            PromptEvent::Error {
+                message,
+                quota,
+                lock_kind,
+                ..
+            } => err = Some((message, quota, lock_kind)),
+        }
+    }
+    let (message, quota, lock_kind) = err.expect("an error event");
+    assert!(
+        message.contains("Google account verification required"),
+        "{message}"
+    );
+    assert!(!message.contains(MOCK_PLT), "{message}");
+    assert!(!quota && lock_kind.is_none(), "not a quota limit");
+    assert_validation_flagged(&e, "a1");
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+}
+
+#[tokio::test]
+async fn antigravity_validation_banner_after_output_moves_the_next_turn() {
+    let e = ag_env();
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "first question").await.unwrap();
+    assert_eq!(chunk_texts(&c.drain())[0], "echo: first question");
+
+    // Output is already streaming when the verification banner arrives: the
+    // turn ends as it is, without the banner.
+    set_ag_mode(&e, "a1", "antigravity_validation_banner_after_output");
+    let res = c.prompt(&sid, "second question").await.unwrap();
+    assert_eq!(res["stopReason"], "end_turn");
+    let msgs = c.drain();
+    let raw = serde_json::to_string(&msgs).unwrap();
+    assert!(!raw.contains(MOCK_PLT), "{raw}");
+    assert_eq!(chunk_texts(&msgs), vec!["partial answer".to_string()]);
+    assert_validation_flagged(&e, "a1");
+
+    // The next turn fails over to a2 and replays history without the banner.
+    c.prompt(&sid, "third question").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    let echo = &texts[0];
+    assert!(echo.contains("Assistant: partial answer"), "{echo}");
+    assert!(!echo.contains("Verify your account"), "{echo}");
+    assert!(!echo.contains(MOCK_PLT), "{echo}");
+    assert!(echo.ends_with("third question"), "{echo}");
+    assert!(texts[1].ends_with("/a2"), "{texts:?}");
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+    assert_no_plt_leak(&e);
+}
+
+/// Drain a bridge prompt: `Ok(account)` when it finished, else its error.
+async fn drain_prompt(mut rx: tokio::sync::mpsc::Receiver<PromptEvent>) -> Result<String, String> {
+    let mut out = Err("no end".to_string());
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            PromptEvent::Update(_) => {}
+            PromptEvent::Done { account_id, .. } => out = Ok(account_id),
+            PromptEvent::Error { message, .. } => out = Err(message),
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn sessions_bound_to_a_flagged_account_move_before_their_next_turn() {
+    use pill_router_acp::validation::validation_latched_at;
+    let e = ag_env();
+    let mut c = Client::new(e.router.clone());
+    let (s1, m1) = c.new_session().await;
+    let (s2, m2) = c.new_session().await;
+    for m in [&m1, &m2] {
+        assert_eq!(m["_meta"]["pillRouter"]["accountId"], "a1");
+    }
+    c.prompt(&s2, "first").await.unwrap();
+    c.drain();
+
+    // S1 meets the banner: a1 is flagged and S1 moves to a2.
+    set_ag_mode(&e, "a1", "antigravity_validation_banner");
+    c.prompt(&s1, "hello").await.unwrap();
+    c.drain();
+    assert_validation_flagged(&e, "a1");
+
+    // a1 would answer now, but S2 must not try it: its binding is dropped
+    // before the turn, it moves to a2 with its history, and the latch stays.
+    set_ag_mode(&e, "a1", "ok");
+    c.prompt(&s2, "second").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    assert!(texts.iter().any(|t| t.ends_with("/a2")), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.contains("User: first")),
+        "history replayed: {texts:?}"
+    );
+    assert!(texts.iter().all(|t| !t.ends_with("/a1")), "{texts:?}");
+    for s in e.router.sessions() {
+        assert_eq!(s.account_id.as_deref(), Some("a2"), "{s:?}");
+    }
+    assert!(validation_latched_at(&e.db, "a1").unwrap().is_some());
+    assert_validation_flagged(&e, "a1");
+}
+
+#[tokio::test]
+async fn live_verification_latch_holds_until_the_account_serves_again() {
+    use pill_router_acp::pollers::{PollResult, apply_poll_result};
+    use pill_router_acp::validation::validation_latched_at;
+    let e = ag_env();
+    let a1 = e.config.current().account("a1").unwrap().clone();
+    let hi = || vec![json!({"type": "text", "text": "hi"})];
+
+    set_ag_mode(&e, "a1", "antigravity_validation_banner");
+    let r = drain_prompt(
+        e.router
+            .run_prompt_on_account("a1", AG_MODEL, hi())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(r.is_err(), "{r:?}");
+    assert_validation_flagged(&e, "a1");
+    assert!(validation_latched_at(&e.db, "a1").unwrap().is_some());
+
+    // Google's quota poll cannot see the challenge: it never lifts the flag.
+    for passive in [false, true] {
+        let poll = PollResult {
+            passive,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_poll_result(&e.pool, &e.db, &a1, &poll).unwrap(),
+            "validation_required"
+        );
+        assert_validation_flagged(&e, "a1");
+    }
+    // Routed sessions keep skipping a1.
+    let mut c = Client::new(e.router.clone());
+    let (_, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+
+    // The account was verified: a turn sent to it now succeeds and lifts it.
+    set_ag_mode(&e, "a1", "ok");
+    let r = drain_prompt(
+        e.router
+            .run_prompt_on_account("a1", AG_MODEL, hi())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.as_deref(), Ok("a1"));
+    assert!(validation_latched_at(&e.db, "a1").unwrap().is_none());
+    assert!(!e.pool.quotas().get("a1").unwrap().validation_required);
+    assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
+    assert_eq!(
+        apply_poll_result(&e.pool, &e.db, &a1, &PollResult::default()).unwrap(),
+        "active"
+    );
+    let (_, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a1");
+}
+
+#[tokio::test]
+async fn validation_banner_text_from_other_harnesses_is_forwarded() {
+    // Only Antigravity's harness sends the banner; the same words from a
+    // Claude Code account are assistant output and flag nothing.
+    let e = env("strict_priority");
+    e.set_mode("a1", "antigravity_validation_banner");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "hello").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].starts_with("Verify your account to continue."));
+    assert!(
+        e.pool
+            .quotas()
+            .get("a1")
+            .is_none_or(|q| !q.validation_required)
+    );
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a1"));
+}
+
 #[tokio::test]
 async fn quota_error_after_first_output_is_surfaced_not_retried() {
     let e = env("strict_priority");

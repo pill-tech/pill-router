@@ -1196,6 +1196,9 @@ impl SigninManager {
             .upsert_account(account_id, provider, db_label, "pending")?;
         if let Some(c) = cred {
             crate::credentials::store_vault_credential(&self.db, &self.vault, account_id, c)?;
+            // A fresh sign-in is how a verified account comes back: the
+            // probe below says whether it still needs verification.
+            crate::validation::clear_validation_latch(Some(&self.pool), &self.db, account_id)?;
         }
         let account = match existing {
             Some(account) => {

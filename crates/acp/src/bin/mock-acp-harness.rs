@@ -23,6 +23,12 @@
 //!   the same banner chunk, then ends the turn normally.
 //! - `antigravity_quota_banner_split`: sends the banner title and body as two
 //!   separate chunks (not what Antigravity does), then ends the turn.
+//! - `antigravity_validation_banner`: asks for Google account verification
+//!   the way Antigravity's ACP server does, as a single "Verify your account
+//!   to continue." assistant message chunk carrying a sign-in link (whose
+//!   `plt=` token is `MOCKPLTSECRET`), then ends the turn normally.
+//! - `antigravity_validation_banner_after_output`: streams `partial answer`,
+//!   then the same verification chunk, then ends the turn normally.
 //! - `tool_image`: an image tool's output: `tool_call` and `tool_call_update`
 //!   carrying one image (`TOOL_IMAGE`), the same image under a second
 //!   `toolCallId` and again as an assistant image chunk, then the text chunk
@@ -114,6 +120,9 @@ fn mode() -> String {
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "ok".into())
 }
+
+/// Antigravity's account-verification banner (with a fake sign-in token).
+const VALIDATION_BANNER: &str = "Verify your account to continue.\n\nVerify your account: https://accounts.google.com/v3/signin/continue?plt=MOCKPLTSECRET&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
 
 /// Antigravity's quota banner, resetting after `mock-banner-reset` (if set).
 fn banner() -> String {
@@ -518,6 +527,21 @@ fn main() {
                     }
                     "antigravity_quota_banner" => {
                         chunk(&mut out, &sid, &banner());
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "antigravity_validation_banner" => {
+                        chunk(&mut out, &sid, VALIDATION_BANNER);
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "antigravity_validation_banner_after_output" => {
+                        chunk(&mut out, &sid, "partial answer");
+                        chunk(&mut out, &sid, VALIDATION_BANNER);
                         send(
                             &mut out,
                             json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
