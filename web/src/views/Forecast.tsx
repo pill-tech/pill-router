@@ -25,7 +25,7 @@ import { EVENT_WORD, ForecastChart, Swimlanes, type ChartCompare, type ChartMark
 import { Icon } from "../components/Icon"
 import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, notifyError, run } from "../components/ui"
 import { accountName, ago, hours, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
-import { givesBackWeekly, reportSpend, resetEffect, scheduledAt, spendReset } from "../lib/resets"
+import { givesBackWeekly, reportSpend, resetEffect, resetOutlook, scheduledAt, spendReset } from "../lib/resets"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
 import { providerGroups } from "./Accounts"
@@ -779,7 +779,7 @@ export function Forecast() {
                   <b>+{hours(lead.hours_gained)}</b> on {runwayLabel(lead)}
                 </span>
               ) : (
-                <span>No reset needed</span>
+                <span>{{ due: "Reset due now", planned: "Reset planned", none: "No reset needed" }[resetOutlook(recs.filter((r) => r.provider === lead.provider))]}</span>
               )}
             </p>
           ) : null}

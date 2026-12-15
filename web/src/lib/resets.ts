@@ -56,12 +56,18 @@ function scheduledAt(r: Recommendation | undefined): string | null {
   return r?.scheduled_at ?? (r?.action.type === "schedule_at" ? r.action.at : null)
 }
 
+/** Not on hold, by the plan or by policy. */
+function notHeld(r: Recommendation): boolean {
+  return r.effective_mode !== "hold" && r.action.type !== "hold"
+}
+
 /**
- * The one reset worth acting on: due now first, then the soonest planned one. Held resets and plans without
- * any gain never lead.
+ * The one reset worth acting on: due now first, then the soonest planned one. Held resets never lead, nor do
+ * planned ones without any gain. A reset due now always counts: one that restarts the week under demand the
+ * account cannot carry gains no runway over the horizon, yet keeps work going now.
  */
 export function focusRecommendation(recs: Recommendation[]): Recommendation | null {
-  const live = recs.filter((r) => r.effective_mode !== "hold" && r.action.type !== "hold" && (r.hours_gained > 0 || r.api_usd_saved > 0))
+  const live = recs.filter((r) => notHeld(r) && (r.action.type === "spend_now" || r.hours_gained > 0 || r.api_usd_saved > 0))
   const due = live.find((r) => r.action.type === "spend_now")
   if (due) return due
   return (
@@ -69,6 +75,14 @@ export function focusRecommendation(recs: Recommendation[]): Recommendation | nu
       .filter((r) => scheduledAt(r))
       .sort((a, b) => Date.parse(scheduledAt(a)!) - Date.parse(scheduledAt(b)!))[0] ?? null
   )
+}
+
+/** Whether any reset not on hold is due now, planned for later, or neither. */
+export function resetOutlook(recs: Recommendation[]): "due" | "planned" | "none" {
+  const active = recs.filter((r) => notHeld(r) && r.action.type !== "wait")
+  if (active.some((r) => r.action.type === "spend_now" || r.action.type === "harvest")) return "due"
+  if (active.some((r) => r.action.type === "schedule_at")) return "planned"
+  return "none"
 }
 
 export { scheduledAt }

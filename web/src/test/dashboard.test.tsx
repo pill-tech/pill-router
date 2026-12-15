@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { App } from "../App"
 import { demoFetch } from "../api/demo"
-import type { Account, AccountCapacity, AccountGrant, DetailedForecast, ModelGroupCapacity, OverviewResponse, QuotaBucket, Runway } from "../api/types"
+import type { Account, AccountCapacity, AccountGrant, DetailedForecast, ModelGroupCapacity, OverviewResponse, QuotaBucket, Recommendation, ResetsResponse, Runway } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { AccountRow } from "../components/Capacity"
 import { LANE_WORD, Swimlanes } from "../components/ForecastChart"
@@ -20,7 +20,7 @@ import {
   weekFill,
 } from "../lib/capacity"
 import { ago } from "../lib/format"
-import { givesBackWeekly, resetEffect } from "../lib/resets"
+import { focusRecommendation, givesBackWeekly, resetEffect, resetOutlook } from "../lib/resets"
 import { Accounts } from "../views/Accounts"
 import { Forecast, forecastPath, groupAfterProvider, groupsFor, mergeCatalog, wasteDollars } from "../views/Forecast"
 import { Overview, overviewAlerts } from "../views/Overview"
@@ -782,5 +782,95 @@ describe("Overview alerts", () => {
     expect(screen.queryByRole("heading", { name: "Next up" })).toBeNull()
     await waitFor(() => expect(document.querySelector(".a-next")).not.toBeNull())
     expect(screen.getByText("Paid API, 24h").nextElementSibling).toHaveTextContent("$25.35")
+  })
+})
+
+describe("a reset due now with no runway gain still reads as due", () => {
+  // A week restart under demand the account cannot carry for a week: it keeps work going now, but the
+  // horizon holds as many refills either way, so it gains no runway and (without a paid fallback) saves no API.
+  const rec = (over: Partial<Recommendation>): Recommendation => ({
+    grant_id: "g",
+    account_id: "a",
+    provider: "codex",
+    label: "Full reset",
+    action: { type: "spend_now" },
+    effective_mode: "auto",
+    scheduled_at: null,
+    expires_at: null,
+    hours_gained: 0,
+    api_usd_saved: 0,
+    forfeited_refill_usd: 61,
+    net_value_usd: -0.7,
+    trigger: "shortfall_rescue",
+    reason: "Codex account `a` runs out of weekly capacity; redeeming now recovers about $120.",
+    ...over,
+  })
+  const LATER = "2026-12-20T00:00:00Z"
+  const wait = rec({ grant_id: "w", action: { type: "wait" }, trigger: "none" })
+  const planned = rec({ grant_id: "p", action: { type: "schedule_at", at: LATER }, scheduled_at: LATER, hours_gained: 8 })
+  const zeroPlanned = rec({ grant_id: "z", action: { type: "schedule_at", at: LATER }, scheduled_at: LATER })
+  const held = rec({ grant_id: "h", effective_mode: "hold" })
+  const holdAction = rec({ grant_id: "ha", action: { type: "hold" } })
+
+  test("focus keeps a zero-gain reset due now, never a held one or a zero-gain plan", () => {
+    expect(focusRecommendation([wait, rec({})])?.grant_id).toBe("g")
+    expect(focusRecommendation([planned, rec({})])?.grant_id).toBe("g")
+    expect(focusRecommendation([held, holdAction, wait])).toBeNull()
+    expect(focusRecommendation([zeroPlanned])).toBeNull()
+    expect(focusRecommendation([zeroPlanned, planned])?.grant_id).toBe("p")
+  })
+
+  test("the outlook is due, planned or none from active resets only", () => {
+    expect(resetOutlook([wait, rec({})])).toBe("due")
+    expect(resetOutlook([wait, rec({ action: { type: "harvest" }, trigger: "expiry_harvest" })])).toBe("due")
+    expect(resetOutlook([wait, zeroPlanned])).toBe("planned")
+    expect(resetOutlook([planned, rec({})])).toBe("due")
+    expect(resetOutlook([wait, held, holdAction])).toBe("none")
+    expect(resetOutlook([])).toBe("none")
+  })
+
+  /** The demo's resets reply with Codex leading the runway, no runway gain, and only `recs` planned. */
+  async function resetsWith(recs: Recommendation[]): Promise<ResetsResponse> {
+    const base = await demoFetch<ResetsResponse>("GET", "/api/resets")
+    const runway = base.plan.runway
+      .filter((r) => r.provider === "codex")
+      .map((r) => ({ ...r, hours_gained: 0, api_usd_saved: 0, days_runway_with_resets: r.days_runway, runs_dry_at_with_resets: r.runs_dry_at }))
+    expect(runway).toHaveLength(1)
+    return { ...base, plan: { ...base.plan, runway, recommendations: recs } }
+  }
+
+  test("Overview advises the zero-gain reset due now", async () => {
+    calls = stubFetchWithDemo({ "GET /api/resets": await resetsWith([wait, rec({})]) })
+    render(<Overview />)
+    const advice = await screen.findByRole("region", { name: "Reset advice" })
+    expect(advice).toHaveTextContent(/Use Full reset on .+ now/)
+    expect(advice).toHaveTextContent("runs out of weekly capacity")
+  })
+
+  test.each([
+    ["a zero-gain reset due now", [wait, rec({})], "Reset due now"],
+    ["a harvest due now", [rec({ action: { type: "harvest" }, trigger: "expiry_harvest" })], "Reset due now"],
+    ["a reset planned for later", [wait, zeroPlanned], "Reset planned"],
+    ["only waiting or held resets", [wait, held, holdAction], "No reset needed"],
+  ])("Forecast says so with %s", async (_, recs, want) => {
+    calls = stubFetchWithDemo({ "GET /api/resets": await resetsWith(recs as Recommendation[]) })
+    render(<Forecast />)
+    await waitFor(() => expect(document.querySelector(".answer .also")).toHaveTextContent(want))
+    expect(document.querySelector(".answer .also")).toHaveTextContent(new RegExp(`^${want}$`))
+    await act(async () => {})
+  })
+
+  test("Forecast never shows another provider's reset under the lead's runway", async () => {
+    const other = { provider: "claude_code" as const, account_id: "cc" }
+    const recs = [
+      wait,
+      rec({ ...other, grant_id: "cc-planned", action: { type: "schedule_at", at: LATER }, scheduled_at: LATER, hours_gained: 8 }),
+      rec({ ...other, grant_id: "cc-harvest", action: { type: "harvest" }, trigger: "expiry_harvest" }),
+    ]
+    calls = stubFetchWithDemo({ "GET /api/resets": await resetsWith(recs) })
+    render(<Forecast />)
+    await waitFor(() => expect(document.querySelector(".answer .also")).toHaveTextContent(/^No reset needed$/))
+    expect(document.querySelector(".answer .also")).not.toHaveTextContent(/Reset planned|Reset due now/)
+    await act(async () => {})
   })
 })

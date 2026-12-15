@@ -3189,3 +3189,370 @@ fn a_lapsing_full_reset_on_a_spent_week_rescues_a_starved_pool_now() {
     // Without a paid fallback the same spent week is rescued now too.
     assert_rescued_now(&lapsing_reset_on_one_account(100.0, 83, 0.25, false));
 }
+
+// Sustained overload: demand the account cannot carry for a whole week. A
+// week restart now only moves the account's refills earlier (the 14-day
+// horizon holds two refills either way), so its undiscounted value sees no
+// gain; the discounted search counts the work served now, while charging
+// the whole forfeited refill now, so restarts close to the natural reset
+// stay wasteful.
+
+/// A Codex account on `tier` that has spent its week, which comes back in
+/// `reset_h` hours, holding a Full reset (lapsing in 10 days when
+/// `expiring`, else never), under `demand_usd_per_hour` of total demand.
+fn spent_codex_week(
+    tier: &str,
+    reset_h: i64,
+    demand_usd_per_hour: f64,
+    expiring: bool,
+    paid_fallback: bool,
+) -> PlannerInput {
+    let mut acct = account("codex-pro", CODEX);
+    acct.plan_tier = tier.into();
+    let mut g = lapsing_full_reset("pro-reset", "codex-pro");
+    if !expiring {
+        g.expires_at = None;
+    }
+    let mut i = input(
+        vec![acct],
+        vec![quota("codex-pro", CODEX, (0.0, 3), (100.0, reset_h))],
+        vec![g],
+        codex_usage("acct:codex-pro", demand_usd_per_hour / 2.0),
+    );
+    i.api_fallback_by_provider.insert(CODEX, paid_fallback);
+    i
+}
+
+const PROLITE_WEEK_USD: f64 = 281.66;
+
+/// Earlier readings that measure the `prolite` tier at
+/// [`PROLITE_WEEK_USD`] a week (and a tenth of that per 5h window, the
+/// same ratio as the nominal Pro tier).
+fn calibrated_prolite(mut i: PlannerInput) -> PlannerInput {
+    let reading = |kind: WindowKind, full: f64, used: f64, hours_ago: i64| CalibrationSample {
+        account_id: "codex-pro".into(),
+        tier_key: "codex:prolite".into(),
+        kind,
+        scope: None,
+        spent_usd: full * used,
+        utilization_frac: used,
+        observed_at: now() - Duration::hours(hours_ago),
+        window_opened: None,
+    };
+    i.calibration_samples = vec![
+        reading(WindowKind::SevenDay, PROLITE_WEEK_USD, 0.5, 200),
+        reading(WindowKind::SevenDay, PROLITE_WEEK_USD, 0.8, 180),
+        reading(WindowKind::FiveHour, PROLITE_WEEK_USD / 10.0, 0.5, 30),
+        reading(WindowKind::FiveHour, PROLITE_WEEK_USD / 10.0, 0.8, 20),
+    ];
+    i
+}
+
+/// `id` restarts the week now as a live rescue, explained truthfully, and
+/// its reported value stays the undiscounted one.
+fn assert_live_restart(i: &PlannerInput, id: &str, case: &str) -> GrantRecommendation {
+    let (world, _) = build_world(i);
+    let baseline = world.simulate(&world.empty_schedule(), false);
+    assert_eq!(
+        baseline.providers[&CODEX].dry.first(),
+        Some(&true),
+        "{case}"
+    );
+    let plan = plan(i);
+    let r = rec(&plan, id).clone();
+    assert_eq!(
+        r.action,
+        RecommendationAction::SpendNow,
+        "{case}: {}",
+        r.reason
+    );
+    assert_eq!(
+        r.trigger,
+        RecommendationTrigger::ShortfallRescue,
+        "{case}: {}",
+        r.reason
+    );
+    assert_eq!(r.scheduled_at, Some(now()), "{case}");
+    assert!(r.forfeited_refill_usd > 0.0, "{case}: {r:?}");
+    assert!(
+        r.reason.contains("runs out of weekly capacity") && r.reason.contains("natural refill"),
+        "{case}: {}",
+        r.reason
+    );
+    for wrong in [
+        "harvests",
+        "waiting is worth more",
+        "Expires",
+        "instead of letting it lapse",
+        "runway",
+    ] {
+        assert!(!r.reason.contains(wrong), "{case}: {}", r.reason);
+    }
+    if !world.has_api_fallback(CODEX) {
+        assert!(!r.reason.contains("paid API"), "{case}: {}", r.reason);
+    }
+    r
+}
+
+/// The single grant `pro-reset` is not spent now.
+fn assert_not_spent_now(i: &PlannerInput, case: &str) {
+    let plan = plan(i);
+    let r = rec(&plan, "pro-reset");
+    assert_ne!(
+        r.action,
+        RecommendationAction::SpendNow,
+        "{case}: {}",
+        r.reason
+    );
+    assert_ne!(
+        r.action,
+        RecommendationAction::Harvest,
+        "{case}: {}",
+        r.reason
+    );
+    assert_ne!(r.scheduled_at, Some(now()), "{case}: {}", r.reason);
+}
+
+#[test]
+fn sustained_overload_restarts_a_spent_pro_week_now() {
+    for demand in [1.5, 2.7, 4.0, 9.0] {
+        let case = format!("pro, ${demand}/h");
+        let i = spent_codex_week("pro", 83, demand, true, false);
+        // Restarting now serves no more work over the horizon and gives up
+        // most of the natural refill: undiscounted it barely breaks even.
+        let now_value = evaluate_schedule(&i, &[("pro-reset", 0)]);
+        let idle_value = evaluate_schedule(&i, &[]);
+        assert!(
+            now_value.net_value_usd - idle_value.net_value_usd
+                < pill_router_planner::optimizer::MIN_GAIN_USD,
+            "{case}: {now_value:?} vs {idle_value:?}"
+        );
+        let r = assert_live_restart(&i, "pro-reset", &case);
+        let refill = 120.0 * (1.0 - 83.0 / 168.0);
+        assert!(
+            (r.forfeited_refill_usd - refill).abs() < 1e-6,
+            "{case}: {r:?}"
+        );
+        // The reported value is the undiscounted difference, never the
+        // discounted search score.
+        assert!(
+            (r.net_value_usd - (now_value.net_value_usd - idle_value.net_value_usd)).abs() < 1e-6,
+            "{case}: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn sustained_overload_restarts_a_calibrated_prolite_week_now() {
+    for demand in [4.0, 9.0] {
+        let case = format!("prolite, ${demand}/h");
+        let i = calibrated_prolite(spent_codex_week("prolite", 83, demand, true, false));
+        let plan = plan(&i);
+        let week = weekly(&plan, "codex:prolite");
+        assert_eq!(week.source, CalibrationSource::Measured, "{case}: {week:?}");
+        assert!(
+            (week.usd_per_window - PROLITE_WEEK_USD).abs() < 1e-6,
+            "{case}: {week:?}"
+        );
+        let r = assert_live_restart(&i, "pro-reset", &case);
+        let refill = PROLITE_WEEK_USD * (1.0 - 83.0 / 168.0);
+        assert!(
+            (r.forfeited_refill_usd - refill).abs() < 1e-6,
+            "{case}: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn sustained_overload_behind_a_plan_excluded_free_account_restarts_the_pro_week_now() {
+    let mut i = codex_pool_behind_a_plan_excluded_free_account();
+    i.usage = codex_usage("acct:codex-pro", 4.5);
+    let i = with_free_model_locks(
+        i,
+        &[
+            ("gpt-6.1-terra", model_lock(1, true)),
+            ("gpt-6.3-astra", model_lock(1, true)),
+        ],
+    );
+    let plan = plan(&i);
+    let free = rec(&plan, "free-reset");
+    assert_eq!(free.action, RecommendationAction::Wait, "{}", free.reason);
+    assert!(
+        free.reason.contains("plan does not include"),
+        "{}",
+        free.reason
+    );
+    assert_live_restart(&i, "pro-reset", "live shape, $9/h");
+}
+
+#[test]
+fn sustained_overload_restarts_a_non_expiring_week_now() {
+    for demand in [1.5, 4.0, 9.0] {
+        let i = spent_codex_week("pro", 83, demand, false, false);
+        assert_live_restart(&i, "pro-reset", &format!("non-expiring, ${demand}/h"));
+    }
+}
+
+/// `pro-reset` is planned for after the natural refill due in `reset_h`
+/// hours, never spent now.
+fn assert_restart_after_the_refill(i: &PlannerInput, reset_h: i64, case: &str) {
+    let plan = plan(i);
+    let r = rec(&plan, "pro-reset");
+    match r.action {
+        RecommendationAction::ScheduleAt(t) => {
+            assert!(
+                t > now() + Duration::hours(reset_h),
+                "{case}: {t}: {}",
+                r.reason
+            )
+        }
+        ref other => panic!("{case}: {other:?}: {}", r.reason),
+    }
+}
+
+#[test]
+fn a_lapsing_restart_waits_for_a_better_hour_after_the_refill() {
+    // With a paid fallback, restarting once the coming refill drains avoids
+    // real paid API, which the beam ranks above restarting now.
+    let i = spent_codex_week("pro", 83, 9.0, true, true);
+    assert_restart_after_the_refill(&i, 83, "paid fallback, reset in 83h");
+    // Without one, a refill a day or two out still beats a restart now:
+    // restarting after it drains serves more work, and gives up less.
+    for reset_h in [36, 48] {
+        let i = spent_codex_week("pro", reset_h, 9.0, true, false);
+        assert_restart_after_the_refill(&i, reset_h, &format!("no fallback, reset in {reset_h}h"));
+    }
+}
+
+#[test]
+fn a_week_restart_close_to_the_natural_reset_is_not_spent_now() {
+    for reset_h in [1, 6, 12] {
+        let i = spent_codex_week("pro", reset_h, 9.0, true, false);
+        assert_not_spent_now(&i, &format!("expiring, reset in {reset_h}h"));
+    }
+    for reset_h in [1, 6, 12, 24] {
+        let i = spent_codex_week("pro", reset_h, 9.0, false, false);
+        assert_not_spent_now(&i, &format!("non-expiring, reset in {reset_h}h"));
+    }
+}
+
+#[test]
+fn a_week_restart_is_not_spent_now_on_a_brief_five_hour_dip() {
+    // A full 5h window for a few hours with 70% of the week left is no
+    // outage past a 5h window, so the discounted restart rule never applies.
+    for expiring in [true, false] {
+        for dip_h in [2, 3, 4] {
+            let mut i = spent_codex_week("pro", 150, 9.0, expiring, false);
+            i.quotas = vec![quota("codex-pro", CODEX, (100.0, dip_h), (30.0, 150))];
+            let (world, _) = build_world(&i);
+            let baseline = world.simulate(&world.empty_schedule(), false);
+            assert_eq!(baseline.providers[&CODEX].dry.first(), Some(&true));
+            assert_not_spent_now(&i, &format!("expiring {expiring}, {dip_h}h dip"));
+        }
+    }
+}
+
+#[test]
+fn sustained_overload_on_two_spent_weeks_restarts_only_one_now() {
+    let mut i = input(
+        vec![account("codex-pro-1", CODEX), account("codex-pro-2", CODEX)],
+        vec![
+            quota("codex-pro-1", CODEX, (0.0, 3), (100.0, 83)),
+            quota("codex-pro-2", CODEX, (0.0, 3), (100.0, 83)),
+        ],
+        vec![
+            lapsing_full_reset("reset-1", "codex-pro-1"),
+            lapsing_full_reset("reset-2", "codex-pro-2"),
+        ],
+        codex_usage("acct:codex-pro-1", 4.5),
+    );
+    i.api_fallback_by_provider.insert(CODEX, false);
+    let plan = plan(&i);
+    let now_ids: Vec<&str> = ["reset-1", "reset-2"]
+        .into_iter()
+        .filter(|id| rec(&plan, id).scheduled_at == Some(now()))
+        .collect();
+    assert_eq!(
+        now_ids.len(),
+        1,
+        "{now_ids:?}: {:?}",
+        plan.recommendations
+            .iter()
+            .map(|r| (&r.grant_id, &r.action, &r.reason))
+            .collect::<Vec<_>>()
+    );
+    assert_live_restart(&i, now_ids[0], "two spent weeks");
+}
+
+#[test]
+fn which_of_two_restarts_is_spent_now_never_depends_on_grant_order() {
+    // Two spent Pro weeks: one Full reset lapses in 10 days, the other never
+    // does. Spending the lapsing one now loses nothing it would keep; the
+    // other is worth more held. Grant order comes from storage, so both
+    // orders must agree.
+    let lapsing = lapsing_full_reset("reset-lapse", "codex-pro-1");
+    let mut keeps = lapsing_full_reset("reset-keep", "codex-pro-2");
+    keeps.expires_at = None;
+    for grants in [
+        vec![lapsing.clone(), keeps.clone()],
+        vec![keeps.clone(), lapsing.clone()],
+    ] {
+        let order: Vec<String> = grants.iter().map(|g| g.id.clone()).collect();
+        let case = format!("order {order:?}");
+        let mut i = input(
+            vec![account("codex-pro-1", CODEX), account("codex-pro-2", CODEX)],
+            vec![
+                quota("codex-pro-1", CODEX, (0.0, 3), (100.0, 83)),
+                quota("codex-pro-2", CODEX, (0.0, 3), (100.0, 83)),
+            ],
+            grants,
+            codex_usage("acct:codex-pro-1", 4.5),
+        );
+        i.api_fallback_by_provider.insert(CODEX, false);
+        assert_live_restart(&i, "reset-lapse", &case);
+        let plan = plan(&i);
+        let r = rec(&plan, "reset-keep");
+        assert_ne!(
+            r.action,
+            RecommendationAction::SpendNow,
+            "{case}: {}",
+            r.reason
+        );
+        assert_ne!(r.scheduled_at, Some(now()), "{case}: {}", r.reason);
+    }
+}
+
+#[test]
+fn a_lapsing_grant_harvested_during_a_brief_dip_stays_a_harvest() {
+    // A Claude Code reset (it keeps the reset date) lapses in 30 minutes
+    // while the 5h window is full for an hour and 40% of the week is left.
+    // Spending it now harvests what it recovers; the week is not running
+    // out, so it is never labelled a rescue.
+    let mut g = grant("g", "a", CC);
+    g.expires_at = Some(now() + Duration::minutes(30));
+    let i = input(
+        vec![account("a", CC)],
+        vec![quota("a", CC, (100.0, 1), (60.0, 120))],
+        vec![g],
+        flat_usage("acct:a", "claude-opus-5-5", 0.2),
+    );
+    assert!(i.api_fallback_available);
+    let (world, _) = build_world(&i);
+    let baseline = world.simulate(&world.empty_schedule(), false);
+    assert_eq!(baseline.providers[&CC].dry.first(), Some(&true));
+    let plan = plan(&i);
+    let r = rec(&plan, "g");
+    assert_eq!(r.action, RecommendationAction::Harvest, "{}", r.reason);
+    assert_eq!(
+        r.trigger,
+        RecommendationTrigger::ExpiryHarvest,
+        "{}",
+        r.reason
+    );
+    assert!(r.reason.contains("harvests"), "{}", r.reason);
+    assert!(
+        !r.reason.contains("runs out of weekly capacity"),
+        "{}",
+        r.reason
+    );
+}

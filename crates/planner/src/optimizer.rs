@@ -36,12 +36,21 @@
 //! The beam ranks partial schedules by the same terms discounted by the hour
 //! they happen (see `SEARCH_DISCOUNT_HALF_LIFE_HOURS`), so a live outage is
 //! rescued now rather than a grant held for a bigger recovery days later.
-//! Reported values and the final zero-value pruning stay undiscounted.
+//! Reported values stay undiscounted, and so does the final pruning of
+//! redemptions worth (almost) nothing, with one exception below.
 //!
 //! A grant that rescues a provider that is dry right now, with positive
 //! undiscounted value, is never deferred to a later hour in the hope of a
 //! bigger fill: the live pool is rescued first, and later grants still chain
 //! onto later shortfalls.
+//!
+//! A week restart under demand its account cannot carry for a whole week
+//! only moves the account's refills earlier: the horizon holds as many
+//! refills either way, so its undiscounted value sees only the refill given
+//! up. When the beam's own discounted ranking still picks it right now, as
+//! a live rescue on an account out for longer than a 5h window, the final
+//! pruning keeps it. It is never forced over a later hour the beam ranks
+//! higher.
 //!
 //! Auto grants are searched first; suggest-only grants are then searched on
 //! top of the fixed auto schedule, so a suggestion can never displace a grant
@@ -75,7 +84,9 @@ pub const HARVEST_WEIGHT: f64 = 0.5;
 pub const OPTION_FRACTION: f64 = 0.05;
 pub const MAX_RESCUE_CANDIDATES: usize = 6;
 pub const MAX_HARVEST_CANDIDATES: usize = 3;
-/// A redemption must add at least this much net value to be kept.
+/// A redemption must add at least this much undiscounted net value to be
+/// kept, except a live week restart the beam ranks first (this much
+/// discounted value).
 pub const MIN_GAIN_USD: f64 = 0.5;
 /// Share of a non-expiring grant's capacity that is wasted (cleared while
 /// unused) counted as opportunity cost: that grant could instead have rescued
@@ -94,9 +105,9 @@ pub const REACH_LIMIT_WINDOW_HOURS: i64 = 72;
 /// An account is "freshly reset" when more than this share of its week is ahead.
 pub const FRESH_RESET_AHEAD: f64 = 0.75;
 /// A grant that lapses inside the horizon can be a live rescue when its
-/// account is locked for longer than this (a 5h window), and redeeming now
-/// is still net-positive inside the horizon: a lock that ends sooner is a
-/// brief dip the expiry harvest outlasts.
+/// account is locked for longer than this (a 5h window): a lock that ends
+/// sooner is a brief dip the expiry harvest outlasts. The live-rescue tests
+/// still apply (see `live_rescue` and `keeps_live_restart`).
 pub const LIVE_RESCUE_LONG_LOCK_HOURS: i64 = 5;
 /// The beam search ranks partial schedules by a discounted (net present)
 /// value: a dollar of shortfall avoided, or of grant wasted, this many hours
@@ -606,21 +617,93 @@ enum LiveRescue {
     Declined(Node),
 }
 
+/// Spill (paid API, or unmet work without a fallback) on `provider` in hour
+/// `hour` of `sim`.
+fn spill_at(sim: &SimResult, provider: SubscriptionProvider, hour: usize) -> f64 {
+    sim.providers
+        .get(&provider)
+        .and_then(|p| p.spill_usd.get(hour))
+        .copied()
+        .unwrap_or(0.0)
+}
+
+/// Whether the account behind grant slot `gi` (as `state`) is out for longer
+/// than a 5h window right now: the weekly window the grant clears is
+/// drained, or a lock the grant lifts runs past
+/// [`LIVE_RESCUE_LONG_LOCK_HOURS`].
+fn out_past_five_hours(
+    world: &World,
+    obj: &Objective<'_>,
+    gi: usize,
+    state: &crate::simulator::SimAccount,
+) -> bool {
+    let g = &world.grants[gi];
+    let week_dry = dry_windows(state, &g.grant, &obj.grant_targets[gi]).week_dry;
+    let long_lock = !g.grant.requires_limit
+        && state
+            .lock_until
+            .is_some_and(|u| u > world.start + Duration::hours(LIVE_RESCUE_LONG_LOCK_HOURS));
+    week_dry || long_lock
+}
+
+/// The tests every live rescue of grant slot `gi` passes before it is
+/// simulated, read from `sim` (traced, without the slot redeemed): its
+/// provider is dry right now with a real shortfall (no paid fallback, or a
+/// next-day spill over the tolerated paid-API spend), the grant can be
+/// redeemed now and recovers at least [`MIN_GAIN_USD`], and a grant that
+/// lapses inside the horizon has its account out past a 5h window
+/// ([`out_past_five_hours`]). Returns whether the account is out past a 5h
+/// window, or `None` when hour 0 is no live rescue for the slot.
+fn live_rescue_eligibility(
+    world: &World,
+    obj: &Objective<'_>,
+    sim: &SimResult,
+    gi: usize,
+    config: &PlannerConfig,
+) -> Option<bool> {
+    let g = &world.grants[gi];
+    let provider = world.accounts[g.account_index].provider;
+    let series = sim.providers.get(&provider)?;
+    if series.dry.first() != Some(&true) {
+        return None;
+    }
+    let day0_spill: f64 = series.spill_usd.iter().take(DIP_SPILL_WINDOW_HOURS).sum();
+    if world.has_api_fallback(provider) && day0_spill <= config.fallback_threshold_usd {
+        return None;
+    }
+    let state = sim
+        .trace
+        .as_ref()
+        .and_then(|tr| tr.first())
+        .and_then(|s| s.get(g.account_index))?;
+    let out_long = out_past_five_hours(world, obj, gi, state);
+    if obj.expiring[gi] && !out_long {
+        return None;
+    }
+    match usable_recoverable(world, g, state, 0, &obj.grant_targets[gi]) {
+        Some(rec) if rec >= MIN_GAIN_USD => Some(out_long),
+        _ => None,
+    }
+}
+
 /// Grant slot `gi` redeemed now on top of `node` (simulated as `sim`), when
-/// that is a live rescue: its provider is dry right now with a real
-/// shortfall (no paid fallback, or a next-day spill over the tolerated
-/// paid-API spend), the grant can be redeemed now, and doing so cuts this
-/// hour's spill and adds at least [`MIN_GAIN_USD`] of undiscounted net
-/// value. Such a grant is never deferred to a later hour chasing a bigger
-/// fill while the pool stays starved.
+/// that is a live rescue: it passes [`live_rescue_eligibility`], and
+/// redeeming now cuts this hour's spill and adds at least [`MIN_GAIN_USD`]
+/// of undiscounted net value. Such a grant is never deferred to a later hour
+/// chasing a bigger fill while the pool stays starved.
 ///
 /// A grant that lapses inside the horizon gets its own rescue and harvest
 /// candidates, so it is judged for a live rescue only when its account is
 /// out for longer than a 5h window right now: its week is drained, or a lock
-/// that the grant lifts runs past [`LIVE_RESCUE_LONG_LOCK_HOURS`]. It is then
-/// a live rescue only under the same tests as any other grant, net-positive
-/// inside the horizon included. A brief 5h dip with weekly room left keeps
-/// the expiry harvest, which spends the grant once the week drains instead.
+/// that the grant lifts runs past [`LIVE_RESCUE_LONG_LOCK_HOURS`]. A brief 5h
+/// dip with weekly room left keeps the expiry harvest, which spends the
+/// grant once the week drains instead.
+///
+/// Only undiscounted value forces a rescue here. A week restart that only
+/// moves refills earlier stays an ordinary hour-0 candidate: the beam ranks
+/// it against every later hour on the discounted value, and
+/// [`keeps_live_restart`] keeps it through the final pruning only when it
+/// wins that ranking.
 fn live_rescue(
     world: &World,
     obj: &Objective<'_>,
@@ -629,52 +712,15 @@ fn live_rescue(
     gi: usize,
     config: &PlannerConfig,
 ) -> LiveRescue {
+    if live_rescue_eligibility(world, obj, sim, gi, config).is_none() {
+        return LiveRescue::NotApplicable;
+    }
     let g = &world.grants[gi];
     let provider = world.accounts[g.account_index].provider;
-    let Some(series) = sim.providers.get(&provider) else {
-        return LiveRescue::NotApplicable;
-    };
-    if series.dry.first() != Some(&true) {
-        return LiveRescue::NotApplicable;
-    }
-    let day0_spill: f64 = series.spill_usd.iter().take(DIP_SPILL_WINDOW_HOURS).sum();
-    if world.has_api_fallback(provider) && day0_spill <= config.fallback_threshold_usd {
-        return LiveRescue::NotApplicable;
-    }
-    let Some(state) = sim
-        .trace
-        .as_ref()
-        .and_then(|tr| tr.first())
-        .and_then(|s| s.get(g.account_index))
-    else {
-        return LiveRescue::NotApplicable;
-    };
-    if obj.expiring[gi] {
-        let targets = &obj.grant_targets[gi];
-        let week_dry = dry_windows(state, &g.grant, targets).week_dry;
-        let long_lock = !g.grant.requires_limit
-            && state
-                .lock_until
-                .is_some_and(|u| u > world.start + Duration::hours(LIVE_RESCUE_LONG_LOCK_HOURS));
-        if !week_dry && !long_lock {
-            return LiveRescue::NotApplicable;
-        }
-    }
-    match usable_recoverable(world, g, state, 0, &obj.grant_targets[gi]) {
-        Some(rec) if rec >= MIN_GAIN_USD => {}
-        _ => return LiveRescue::NotApplicable,
-    }
     let mut s0 = node.schedule.clone();
     s0[gi] = Some(0);
     let (v0, sim0) = obj.evaluate(&s0);
-    let spill_now = |s: &SimResult| {
-        s.providers
-            .get(&provider)
-            .and_then(|p| p.spill_usd.first())
-            .copied()
-            .unwrap_or(0.0)
-    };
-    let rescues_now = spill_now(&sim0) < spill_now(sim) - 1e-9;
+    let rescues_now = spill_at(&sim0, provider, 0) < spill_at(sim, provider, 0) - 1e-9;
     let worth_it = v0.net_value_usd - node.value.net_value_usd >= MIN_GAIN_USD;
     let n0 = Node::from_eval(obj, s0, v0, &sim0);
     if rescues_now && worth_it {
@@ -684,10 +730,49 @@ fn live_rescue(
     }
 }
 
+/// Whether the final pruning keeps grant slot `gi` of `best` although
+/// dropping it (`without`) loses less than [`MIN_GAIN_USD`] of undiscounted
+/// value: the beam ranked a week restart at hour 0 first, and it is a live
+/// rescue. Under demand its account cannot carry for a week, a restart only
+/// moves refills earlier, so the undiscounted value sees only the refill
+/// given up. Judged afresh from the two schedules, so it holds whatever
+/// path the beam took: the slot passes [`live_rescue_eligibility`] on an
+/// account out past a 5h window against `without`, adds at least
+/// [`MIN_GAIN_USD`] of discounted value ([`Objective::search_score`], which
+/// charges the whole forfeited refill now), and cuts this hour's spill.
+fn keeps_live_restart(
+    world: &World,
+    obj: &Objective<'_>,
+    best: &Node,
+    without: &Node,
+    gi: usize,
+    config: &PlannerConfig,
+) -> bool {
+    if best.schedule[gi] != Some(0)
+        || !world.grants[gi].grant.restarts_week
+        || best.search - without.search < MIN_GAIN_USD
+    {
+        return false;
+    }
+    let sim_without = world.simulate(&without.schedule, true);
+    if live_rescue_eligibility(world, obj, &sim_without, gi, config) != Some(true) {
+        return false;
+    }
+    let provider = world.accounts[world.grants[gi].account_index].provider;
+    let sim_with = world.simulate(&best.schedule, false);
+    spill_at(&sim_with, provider, 0) < spill_at(&sim_without, provider, 0) - 1e-9
+}
+
 /// Bounded beam search over the `searchable` slots, starting from `initial`
 /// (other slots stay as in `initial`). Candidate hours for each slot are the
 /// static `candidates` plus those found in the partial schedule's own
-/// simulation (chaining). Returns the best schedule and its value.
+/// simulation (chaining). A live rescue ([`live_rescue`]) is redeemed now and
+/// never deferred. Finally searched redemptions that add less than
+/// [`MIN_GAIN_USD`] of undiscounted value are dropped one at a time, each
+/// time the one whose removal leaves the best-ranked schedule, so the grant
+/// order never decides which survives. A week restart the beam ranked first
+/// as a live rescue is kept ([`keeps_live_restart`]). Returns the best
+/// schedule and its value.
 pub fn beam_search(
     world: &World,
     obj: &Objective<'_>,
@@ -783,12 +868,27 @@ pub fn beam_search(
         next.truncate(width);
         beam = next;
     }
-    let mut best = beam.swap_remove(0);
-    // Never keep a searched redemption that adds (almost) nothing, judged on
-    // the undiscounted value that is reported. Dropping a use also drops the
-    // grant's later uses.
+    let best = prune_worthless(world, obj, searchable, beam.swap_remove(0), config);
+    (best.schedule, best.value)
+}
+
+/// The final pruning of [`beam_search`]: drops every `searchable` slot of
+/// `best` that adds less than [`MIN_GAIN_USD`] of undiscounted value, the
+/// value that is reported, unless it is a week restart the beam ranked
+/// first as a live rescue ([`keeps_live_restart`]). One removal at a time:
+/// the one that leaves the best-ranked schedule ([`rank`]), then every slot
+/// is judged again, since two restarts can each look redundant beside the
+/// other and grant order must never decide which survives. Dropping a use
+/// also drops the grant's later uses.
+fn prune_worthless(
+    world: &World,
+    obj: &Objective<'_>,
+    searchable: &[bool],
+    mut best: Node,
+    config: &PlannerConfig,
+) -> Node {
     loop {
-        let mut changed = false;
+        let mut best_drop: Option<Node> = None;
         for (gi, &search) in searchable.iter().enumerate().take(best.schedule.len()) {
             if best.schedule[gi].is_none() || !search {
                 continue;
@@ -796,16 +896,19 @@ pub fn beam_search(
             let mut s = best.schedule.clone();
             clear_from(world, &mut s, gi);
             let n = Node::new(obj, s);
-            if best.value.net_value_usd - n.value.net_value_usd < MIN_GAIN_USD {
-                best = n;
-                changed = true;
+            if best.value.net_value_usd - n.value.net_value_usd < MIN_GAIN_USD
+                && !keeps_live_restart(world, obj, &best, &n, gi, config)
+                && best_drop.as_ref().is_none_or(|d| rank(&n, d).is_lt())
+            {
+                best_drop = Some(n);
             }
         }
-        if !changed {
-            break;
+        match best_drop {
+            Some(n) => best = n,
+            None => break,
         }
     }
-    (best.schedule, best.value)
+    best
 }
 
 /// Calibrate, forecast demand and build the simulation world for `input`.
@@ -1113,7 +1216,23 @@ fn recommendations(
                 let avoided_shortfall = saved + (sim_without.unmet_usd - best_sim.unmet_usd);
                 let sim_gain = avoided_shortfall
                     + (best_value.recovered_hours_value_usd - v_without.recovered_hours_value_usd);
-                let trigger = if sim_gain > MIN_GAIN_USD * 0.5 || !obj.expiring[gi] {
+                // A week restart spent now as a live rescue (the same tests
+                // as `keeps_live_restart`) is a rescue even when the horizon
+                // ends up serving no more work: under demand the account
+                // cannot carry for a week it only moves refills earlier.
+                // Any other redemption keeps the plain classification.
+                let rescues_now = h == 0
+                    && g.restarts_week
+                    && spill_at(best_sim, acct.provider, 0)
+                        < spill_at(&sim_without, acct.provider, 0) - 1e-9
+                    && live_rescue_eligibility(
+                        world,
+                        obj,
+                        &world.simulate(&without, true),
+                        gi,
+                        &input.config,
+                    ) == Some(true);
+                let trigger = if sim_gain > MIN_GAIN_USD * 0.5 || rescues_now || !obj.expiring[gi] {
                     RecommendationTrigger::ShortfallRescue
                 } else {
                     RecommendationTrigger::ExpiryHarvest
@@ -1544,6 +1663,192 @@ pub fn effective_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pill_router_core::config::AccountConfig;
+    use pill_router_core::grants::{BankedGrant, GrantClears};
+    use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+    use pill_router_core::usage::UsageRollup;
+
+    const CODEX: SubscriptionProvider = SubscriptionProvider::Codex;
+
+    fn t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-07T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// A Full reset on Codex account `acct`: it restarts the week, and lapses
+    /// in 10 days when `lapsing`.
+    fn full_reset(id: &str, acct: &str, lapsing: bool) -> BankedGrant {
+        BankedGrant {
+            id: id.into(),
+            account_id: acct.into(),
+            provider: CODEX,
+            label: "Full reset".into(),
+            scope: GrantScope::AllModels,
+            clears: vec![GrantClears::FiveHour, GrantClears::SevenDay],
+            gives_back_weekly: false,
+            restarts_week: true,
+            requires_limit: false,
+            starts_at: None,
+            expires_at: lapsing.then(|| t0() + Duration::days(10)),
+            cooldown_until: None,
+            usable_now: true,
+            paused: false,
+            unavailable_reason: None,
+            resets_left: 1,
+        }
+    }
+
+    /// A window reading: used %, and the hours until it resets.
+    type Reading = (f64, i64);
+
+    /// Pro Codex accounts, each `(id, 5h reading, 7d reading)`, holding
+    /// `grants`, under `usd_per_hour` of demand and no paid fallback.
+    fn codex_input(
+        accounts: &[(&str, Reading, Reading)],
+        grants: Vec<BankedGrant>,
+        usd_per_hour: f64,
+    ) -> PlannerInput {
+        let mut i = PlannerInput::new(t0());
+        for (id, five, week) in accounts {
+            i.accounts.push(AccountConfig {
+                id: (*id).into(),
+                provider: CODEX,
+                label: String::new(),
+                enabled: true,
+                http_oauth_enabled: false,
+                plan_tier: "pro".into(),
+                priority: 0,
+                weight: 1,
+            });
+            let mut q = AccountQuota::new(*id, CODEX, t0());
+            for (kind, (used, h)) in [(BucketKind::FiveHour, five), (BucketKind::SevenDay, week)] {
+                q.upsert_bucket(QuotaBucket::new(
+                    BucketKey::new(kind),
+                    *used,
+                    Some(t0() + Duration::hours(*h)),
+                ));
+            }
+            i.quotas.push(q);
+        }
+        i.grants = grants;
+        i.usage = (1..=168)
+            .map(|h| UsageRollup {
+                hour: t0() - Duration::hours(h),
+                model: "gpt-6.1-terra".into(),
+                target: format!("acct:{}", accounts[0].0),
+                requests: 1,
+                api_equiv_usd: usd_per_hour,
+                ..Default::default()
+            })
+            .collect();
+        i.api_fallback_by_provider.insert(CODEX, false);
+        i
+    }
+
+    fn slot(world: &World, id: &str) -> usize {
+        world.grants.iter().position(|g| g.grant.id == id).unwrap()
+    }
+
+    #[test]
+    fn pruning_keeps_the_better_of_two_redundant_restarts_in_either_order() {
+        // Both spent Pro weeks restarted now, under $9/h: either restart
+        // alone already serves this hour, so each looks redundant beside the
+        // other. Spending the lapsing one loses nothing it would keep; the
+        // other is worth more held. Whichever comes first, the lapsing one
+        // survives.
+        let lapse = full_reset("lapse", "pro-1", true);
+        let keep = full_reset("keep", "pro-2", false);
+        for grants in [
+            vec![lapse.clone(), keep.clone()],
+            vec![keep.clone(), lapse.clone()],
+        ] {
+            let i = codex_input(
+                &[
+                    ("pro-1", (0.0, 3), (100.0, 83)),
+                    ("pro-2", (0.0, 3), (100.0, 83)),
+                ],
+                grants,
+                9.0,
+            );
+            let (world, _) = build_world(&i);
+            let baseline = world.simulate(&world.empty_schedule(), true);
+            let obj = Objective::new(&world, &baseline, &i.config);
+            let (l, k) = (slot(&world, "lapse"), slot(&world, "keep"));
+            let mut both = world.empty_schedule();
+            both[l] = Some(0);
+            both[k] = Some(0);
+            let best = Node::new(&obj, both);
+            // Each removal on its own is a drop the pruning may take.
+            for gi in [l, k] {
+                let mut s = best.schedule.clone();
+                s[gi] = None;
+                let n = Node::new(&obj, s);
+                assert!(
+                    best.value.net_value_usd - n.value.net_value_usd < MIN_GAIN_USD
+                        && !keeps_live_restart(&world, &obj, &best, &n, gi, &i.config),
+                    "slot {gi}: {:?} vs {:?}",
+                    best.value,
+                    n.value
+                );
+            }
+            let searchable = vec![true; world.grants.len()];
+            let kept = prune_worthless(&world, &obj, &searchable, best, &i.config);
+            assert_eq!(
+                kept.schedule[l],
+                Some(0),
+                "order {l}/{k}: {:?}",
+                kept.schedule
+            );
+            assert_eq!(kept.schedule[k], None, "order {l}/{k}: {:?}", kept.schedule);
+        }
+    }
+
+    #[test]
+    fn pruning_drops_a_restart_on_a_brief_five_hour_dip() {
+        // A non-expiring Full reset on an account whose 5h window is full for
+        // a few hours with 70% of its week left: the pool is dry right now,
+        // but the account is not out past a 5h window, so a restart now is
+        // no live rescue, even where it ranks well on the discounted value.
+        let mut judged = 0;
+        for dip_h in [1, 2, 3, 4] {
+            for usd_per_hour in [3.0, 6.0, 9.0, 12.0] {
+                let i = codex_input(
+                    &[("pro", (100.0, dip_h), (30.0, 150))],
+                    vec![full_reset("g", "pro", false)],
+                    usd_per_hour,
+                );
+                let (world, _) = build_world(&i);
+                let baseline = world.simulate(&world.empty_schedule(), true);
+                let obj = Objective::new(&world, &baseline, &i.config);
+                let best = Node::new(&obj, vec![Some(0)]);
+                let without = Node::new(&obj, vec![None]);
+                // Only cases the discounted rule would keep, were the outage
+                // not checked, say anything about the check.
+                let restart_ranks_well = best.search - without.search >= MIN_GAIN_USD
+                    && best.value.net_value_usd - without.value.net_value_usd < MIN_GAIN_USD
+                    && live_rescue_eligibility(&world, &obj, &baseline, 0, &i.config)
+                        == Some(false)
+                    && spill_at(&world.simulate(&vec![Some(0)], false), CODEX, 0)
+                        < spill_at(&baseline, CODEX, 0) - 1e-9;
+                if !restart_ranks_well {
+                    continue;
+                }
+                judged += 1;
+                let case = format!("{dip_h}h dip, ${usd_per_hour}/h");
+                assert!(
+                    !keeps_live_restart(&world, &obj, &best, &without, 0, &i.config),
+                    "{case}"
+                );
+                let kept = prune_worthless(&world, &obj, &[true], best, &i.config);
+                assert_eq!(kept.schedule, vec![None], "{case}");
+            }
+        }
+        assert!(
+            judged > 0,
+            "no dip case ranks a restart now well enough to judge"
+        );
+    }
 
     #[test]
     fn scope_display_names_never_show_codenames() {
