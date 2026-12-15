@@ -732,9 +732,9 @@ impl PollerLoop {
                 {
                     Ok(status) => {
                         health.needs_signin = r.needs_signin || status == "needs_signin";
-                        health.status = status;
                         health.validation_required =
                             r.validation_required || status == "validation_required";
+                        health.status = status;
                         health.buckets = r.buckets;
                         health.grants = r.grants.len();
                         health.plan_tier = r.plan_tier;
