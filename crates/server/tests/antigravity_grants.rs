@@ -2446,7 +2446,7 @@ const VERIFY_BANNER: &str = "Verify your account to continue.\n\nVerify your acc
 fn assert_no_plt(h: &H) {
     for r in h.s.db.list_accounts().unwrap() {
         let le = r.last_error.unwrap_or_default();
-        assert!(!le.contains("FAKEPLTTOKEN") && !le.contains("plt="), "{le}");
+        assert!(!le.contains("FAKEPLTTOKEN"), "{le}");
     }
     for e in h.s.db.recent_errors(100).unwrap() {
         assert!(!e.message.contains("FAKEPLTTOKEN"), "{e:?}");
@@ -2572,6 +2572,7 @@ async fn validation_required_feedback_sanitizes_its_reason() {
         le.starts_with("Google account verification required: google asked to verify at https://accounts.google.com/v3/signin/continue?[redacted]"),
         "{le}"
     );
+    assert!(le.ends_with("(plt=[redacted])"), "{le}");
     assert_no_plt(&h);
 
     // The banner filed under another outcome still means verification:
@@ -2656,9 +2657,13 @@ async fn validation_required_feedback_is_bound_to_the_lessee() {
     }
     assert_eq!(h.bound(MODEL, "s1").as_deref(), Some("acct:ag-a"));
     // Unknown accounts are refused too.
-    let r = h
-        .feedback(json!({"account_id": "nope", "outcome": "validation_required"}))
-        .await;
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "nope", "outcome": "validation_required"}),
+        &open,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
 
     // The lessee reporting on its own lease.

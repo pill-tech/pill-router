@@ -553,7 +553,9 @@ fn mask_bare_plt(text: &str) -> String {
         let at = i + off + "plt=".len();
         out.push_str(&text[i..at]);
         let end = text[at..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']' | '>')
+            })
             .map_or(text.len(), |e| at + e);
         if end > at {
             out.push_str("[redacted]");
@@ -888,6 +890,10 @@ mod tests {
             "token PLT=[redacted]&next=1; plt=[redacted]"
         );
         assert_eq!(redact_url_queries("plt="), "plt=");
+        assert_eq!(
+            redact_url_queries("(plt=abc) [plt=def]"),
+            "(plt=[redacted]) [plt=[redacted]]"
+        );
         assert_eq!(redact_url_queries("nothing to hide"), "nothing to hide");
         // Non-ASCII text around links survives intact.
         assert_eq!(
