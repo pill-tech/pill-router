@@ -291,9 +291,12 @@ impl ControlPlane {
                     &id,
                 );
             }
-            let status = if e { "active" } else { "disabled" };
-            let _ = self.db.set_account_status(&id, status, None);
             if was_enabled != Some(e) {
+                // Only a real toggle rewrites the status: enabling an account
+                // already enabled keeps `validation_required`,
+                // `needs_signin` or `error` (and its reason) as they are.
+                let status = if e { "active" } else { "disabled" };
+                let _ = self.db.set_account_status(&id, status, None);
                 self.record_account_control(
                     &id,
                     summary_enabled_changed(&self.account_label(&id), e),

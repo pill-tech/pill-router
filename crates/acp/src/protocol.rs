@@ -515,21 +515,17 @@ pub fn harness_validation_banner(provider: SubscriptionProvider, update: &Value)
 /// off (replaced by `?[redacted]`) and any bare `plt=` value masked, so
 /// one-time sign-in tokens never reach a lock reason, log or stored error.
 pub fn redact_url_queries(text: &str) -> String {
+    // Lowercased once: ASCII lowercasing keeps every byte offset, so offsets
+    // found in `lower` index `text` too.
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let start = match (lower.find("http://"), lower.find("https://")) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => break,
-        };
-        out.push_str(&rest[..start]);
-        let url_and_after = &rest[start..];
-        let end = url_and_after
+    let mut i = 0;
+    while let Some(start) = next_link(&lower, i) {
+        out.push_str(&text[i..start]);
+        let end = text[start..]
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
-            .unwrap_or(url_and_after.len());
-        let url = &url_and_after[..end];
+            .map_or(text.len(), |e| start + e);
+        let url = &text[start..end];
         match url.find(['?', '#']) {
             Some(q) => {
                 out.push_str(&url[..q]);
@@ -537,10 +533,25 @@ pub fn redact_url_queries(text: &str) -> String {
             }
             None => out.push_str(url),
         }
-        rest = &url_and_after[end..];
+        i = end;
     }
-    out.push_str(rest);
+    out.push_str(&text[i..]);
     mask_bare_plt(&out)
+}
+
+/// Byte offset of the next `http://` or `https://` in `lower` at or after
+/// `from`. One forward scan: the text is never searched twice.
+fn next_link(lower: &str, from: usize) -> Option<usize> {
+    let mut i = from;
+    while let Some(off) = lower[i..].find("http") {
+        let at = i + off;
+        let after = &lower[at + "http".len()..];
+        if after.starts_with("://") || after.starts_with("s://") {
+            return Some(at);
+        }
+        i = at + "http".len();
+    }
+    None
 }
 
 /// Mask the value of every `plt=` parameter outside a link (see
@@ -895,6 +906,17 @@ mod tests {
             "(plt=[redacted]) [plt=[redacted]]"
         );
         assert_eq!(redact_url_queries("nothing to hide"), "nothing to hide");
+        // Links that are only scheme-like text are kept as they are.
+        assert_eq!(
+            redact_url_queries("httpx http:/x https:/y http://z?q"),
+            "httpx http:/x https:/y http://z?[redacted]"
+        );
+        // Linear in the reason's size: many links of one scheme (no second
+        // scheme to search for) stay fast.
+        let many = "see http://h.example/p?plt=x ".repeat(20_000);
+        let r = redact_url_queries(&many);
+        assert!(!r.contains("plt=x"));
+        assert_eq!(r.matches("?[redacted]").count(), 20_000);
         // Non-ASCII text around links survives intact.
         assert_eq!(
             redact_url_queries("ünïcode https://x.example/a?b=c ✓"),

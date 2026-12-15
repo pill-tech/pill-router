@@ -355,6 +355,14 @@ async fn re_enabling_an_account_lifts_a_live_verification_latch() {
             validation_latched_at(&s.db, "ag-1").unwrap().is_some(),
             "{body}"
         );
+        // Nor does it rewrite the stored status or its reason.
+        let row = s.db.get_account("ag-1").unwrap().unwrap();
+        assert_eq!(row.status, "validation_required", "{body}");
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("Google account verification required"),
+            "{body}"
+        );
     }
     let acct = s.config.current().account("ag-1").unwrap().clone();
     assert_eq!(

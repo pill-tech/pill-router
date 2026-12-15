@@ -863,14 +863,33 @@ async fn antigravity_validation_banner_unbinds_affinity_on_the_http_bridge() {
     assert!(texts.iter().all(|t| !t.contains(MOCK_PLT)), "{texts:?}");
     assert!(texts.iter().any(|t| t == "echo: hi"), "{texts:?}");
     assert_validation_flagged(&e, "a1");
-    // The session hint no longer points at the flagged account.
+    // The hint moved with the turn to a2.
     let ttl = chrono::Duration::hours(1);
-    assert_ne!(
+    let peek = |h: &str| e.pool.affinity().peek(AG_MODEL, h, e.pool.now(), ttl);
+    assert_eq!(peek("hint-1").as_deref(), Some("acct:a2"));
+
+    // A banner after output ends the turn on a1 itself, so nothing rebinds
+    // the hint: only the unbind takes it off the flagged account.
+    let e = ag_env();
+    set_ag_mode(&e, "a1", "antigravity_validation_banner_after_output");
+    let now = e.pool.now();
+    e.pool.affinity().bind(AG_MODEL, "hint-2", "acct:a1", now);
+    let rx = e
+        .router
+        .run_prompt(
+            AG_MODEL,
+            Some("hint-2"),
+            vec![json!({"type": "text", "text": "hi"})],
+        )
+        .await
+        .unwrap();
+    assert_eq!(drain_prompt(rx).await.as_deref(), Ok("a1"));
+    assert_validation_flagged(&e, "a1");
+    assert_eq!(
         e.pool
             .affinity()
-            .peek(AG_MODEL, "hint-1", e.pool.now(), ttl)
-            .as_deref(),
-        Some("acct:a1")
+            .peek(AG_MODEL, "hint-2", e.pool.now(), ttl),
+        None
     );
 }
 
@@ -956,6 +975,43 @@ async fn drain_prompt(mut rx: tokio::sync::mpsc::Receiver<PromptEvent>) -> Resul
         }
     }
     out
+}
+
+#[tokio::test]
+async fn sessions_bound_to_a_flagged_account_move_before_their_next_turn() {
+    use pill_router_acp::validation::validation_latched_at;
+    let e = ag_env();
+    let mut c = Client::new(e.router.clone());
+    let (s1, m1) = c.new_session().await;
+    let (s2, m2) = c.new_session().await;
+    for m in [&m1, &m2] {
+        assert_eq!(m["_meta"]["pillRouter"]["accountId"], "a1");
+    }
+    c.prompt(&s2, "first").await.unwrap();
+    c.drain();
+
+    // S1 meets the banner: a1 is flagged and S1 moves to a2.
+    set_ag_mode(&e, "a1", "antigravity_validation_banner");
+    c.prompt(&s1, "hello").await.unwrap();
+    c.drain();
+    assert_validation_flagged(&e, "a1");
+
+    // a1 would answer now, but S2 must not try it: its binding is dropped
+    // before the turn, it moves to a2 with its history, and the latch stays.
+    set_ag_mode(&e, "a1", "ok");
+    c.prompt(&s2, "second").await.unwrap();
+    let texts = chunk_texts(&c.drain());
+    assert!(texts.iter().any(|t| t.ends_with("/a2")), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.contains("User: first")),
+        "history replayed: {texts:?}"
+    );
+    assert!(texts.iter().all(|t| !t.ends_with("/a1")), "{texts:?}");
+    for s in e.router.sessions() {
+        assert_eq!(s.account_id.as_deref(), Some("a2"), "{s:?}");
+    }
+    assert!(validation_latched_at(&e.db, "a1").unwrap().is_some());
+    assert_validation_flagged(&e, "a1");
 }
 
 #[tokio::test]

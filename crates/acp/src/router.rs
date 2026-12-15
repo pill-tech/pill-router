@@ -1840,6 +1840,7 @@ impl AcpRouter {
             let now = self.pool.now();
             deferred.retain(|c| {
                 cfg.account(&c.account_id).is_some_and(|a| self.routable(a))
+                    && !self.awaits_verification(session, &c.account_id)
                     && self
                         .pool
                         .locks()
@@ -1878,6 +1879,7 @@ impl AcpRouter {
                 let usable = cfg
                     .account(&cand.account_id)
                     .filter(|a| self.routable(a))
+                    .filter(|a| !self.awaits_verification(session, &a.id))
                     .filter(|_| {
                         self.pool
                             .locks()
@@ -1908,6 +1910,18 @@ impl AcpRouter {
         );
         note_at_capacity(session);
         None
+    }
+
+    /// Whether `account_id` is flagged for account verification and
+    /// `session` may move off it (it is not pinned): such an account is never
+    /// bound, and a binding to it is dropped before the next turn.
+    fn awaits_verification(&self, session: &RoutedSession, account_id: &str) -> bool {
+        !session.pinned
+            && self
+                .pool
+                .quotas()
+                .get(account_id)
+                .is_some_and(|q| q.validation_required)
     }
 
     /// Whether new work may go to `account`: enabled and not resting.
@@ -1989,13 +2003,7 @@ impl AcpRouter {
                     }
                     // Flagged for account verification since then (e.g. by
                     // another session's turn): it cannot serve.
-                    if !session.pinned
-                        && self
-                            .pool
-                            .quotas()
-                            .get(&account.id)
-                            .is_some_and(|q| q.validation_required)
-                    {
+                    if self.awaits_verification(session, &account.id) {
                         continue;
                     }
                     let permit = match reuse {
@@ -2368,12 +2376,14 @@ impl AcpRouter {
             return Err(AcpError::SessionNotFound(session.id.clone()).to_rpc());
         }
         // A harness that died between turns is replaced (with history replay),
-        // and so is a binding whose account was rested since: a resting
-        // account takes no more turns, so the conversation moves on. (A
+        // and so is a binding whose account was rested, or flagged for
+        // account verification (e.g. by another session's turn), since: such
+        // an account takes no more turns, so the conversation moves on. (A
         // pinned session never moves; its caller decides.)
         if slot.as_ref().is_some_and(|b| {
             !b.child.is_alive()
                 || (!session.pinned && self.pool.priorities().get(&b.account.id).is_rest())
+                || self.awaits_verification(session, &b.account.id)
         }) {
             *slot = None;
             *session.current.lock() = None;
@@ -2556,7 +2566,9 @@ impl AcpRouter {
             }
             if !validation && result.is_ok() {
                 // The account served a turn sent after it was flagged for
-                // verification (only a pinned caller sends one): it works.
+                // verification: it works. Only a pinned caller sends one;
+                // other sessions drop a flagged binding before their next
+                // turn and never bind a flagged account.
                 self.lift_validation_latch(&account_id, sent_at);
             }
             if validation {
@@ -2701,7 +2713,10 @@ impl AcpRouter {
     /// Unlike [`AcpRouter::run_prompt`] this never fails over and never touches the
     /// pool's locks, affinity or session counters: a quota error before the first
     /// output is reported as `PromptEvent::Error { quota: true, .. }` and the
-    /// proxy decides what to lock and where to go next.
+    /// proxy decides what to lock and where to go next. An Antigravity
+    /// account-verification banner is the exception: the account is flagged
+    /// `validation_required` (and latched, see [`crate::validation`]) and the
+    /// turn ends with a fixed `VALIDATION_REQUIRED` error, never the banner.
     ///
     /// The session is headless: agent permission and `fs/*` requests are
     /// answered (cancelled / refused) immediately, `model` is forwarded to the
@@ -2910,7 +2925,6 @@ struct SessionOpts {
     headless: bool,
 }
 
-/// ACP `session/request_permission` result meaning "the user cancelled".
 /// The error a pinned session gets when its account needs verification: a
 /// fixed message, never the harness banner (it holds a sign-in link).
 fn validation_rpc() -> RpcError {
@@ -2921,6 +2935,7 @@ fn validation_rpc() -> RpcError {
     .with_data(json!({"validationRequired": true}))
 }
 
+/// ACP `session/request_permission` result meaning "the user cancelled".
 fn cancelled_outcome() -> Value {
     json!({"outcome": {"outcome": "cancelled"}})
 }
