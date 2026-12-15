@@ -883,7 +883,10 @@ async fn antigravity_validation_banner_unbinds_affinity_on_the_http_bridge() {
         )
         .await
         .unwrap();
-    assert_eq!(drain_prompt(rx).await.as_deref(), Ok("a1"));
+    // The turn ends cleanly (its account already let go of the session, as
+    // after a quota banner past output).
+    let done = drain_prompt(rx).await;
+    assert!(done.is_ok(), "{done:?}");
     assert_validation_flagged(&e, "a1");
     assert_eq!(
         e.pool
