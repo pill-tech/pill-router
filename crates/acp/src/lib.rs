@@ -21,6 +21,7 @@ pub mod router;
 pub mod signin;
 pub mod transport;
 pub mod util;
+pub mod validation;
 
 pub use catalog_sync::{
     CatalogSync, PreviewError, PreviewModel, ProviderModelsPreview, RefreshScope,

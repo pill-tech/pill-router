@@ -1652,19 +1652,14 @@ async fn feedback(
             } else {
                 format!("{summary}: {detail}")
             };
-            let mut q = s
-                .pool
-                .quotas()
-                .get(&account_id)
-                .unwrap_or_else(|| AccountQuota::new(&account_id, AG, now));
-            q.validation_required = true;
-            q.updated_at = now;
-            s.pool.quotas().upsert(q);
-            if let Err(e) = set_account_status_noting_signin(
+            // Latched: a quota poll, which cannot see this challenge, never
+            // lifts it (see `pill_router_acp::validation`).
+            if let Err(e) = pill_router_acp::validation::latch_validation_required(
+                &s.pool,
                 &s.db,
                 &account_id,
-                "validation_required",
-                Some(&safe_reason),
+                AG,
+                &safe_reason,
                 now,
             ) {
                 tracing::warn!(account = %account_id, error = %e, "could not store validation_required status");
@@ -1783,6 +1778,25 @@ async fn feedback(
             }
         }
         _ => {
+            // The account served the lessee. A verification latch is lifted
+            // only once it has settled: an earlier `ok` may be about a token
+            // used before the challenge.
+            let settled = s.pool.now()
+                - Duration::seconds(pill_router_acp::validation::VALIDATION_LATCH_SETTLE_SECS);
+            match pill_router_acp::validation::clear_validation_latch_set_by(
+                Some(&s.pool),
+                &s.db,
+                &account_id,
+                settled,
+            ) {
+                Ok(true) => {
+                    tracing::info!(account = %account_id, "Antigravity grant reported healthy; verification latch lifted");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(account = %account_id, error = %e, "could not lift the verification latch");
+                }
+            }
             // Healthy: keep the session's binding warm.
             if let Some(sess) = session.as_deref() {
                 if s.pool

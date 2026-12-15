@@ -176,9 +176,15 @@ pub fn apply_poll_result_at(
             }
         }
     }
+    // Verification seen live (a streamed banner or grant feedback) outlasts
+    // polls that see nothing wrong: `loadCodeAssist` cannot see that
+    // challenge. Only a sign-in or other recovery lifts it (see
+    // [`crate::validation`]).
+    let latched = crate::validation::validation_latched_at(db, &account.id)?.is_some();
+    let validation_required = r.validation_required || latched;
     let status = if r.needs_signin {
         "needs_signin"
-    } else if r.validation_required {
+    } else if validation_required {
         "validation_required"
     } else if r.problem.is_some() {
         // The poll answered, but something keeps the account from working.
@@ -207,7 +213,7 @@ pub fn apply_poll_result_at(
             // A passive poll cannot tell whether a rejected credential works
             // again: keep the account out of routing (and its DB status and
             // last error) until a sign-in clears the flag.
-            q.validation_required = r.validation_required;
+            q.validation_required = validation_required;
             q.updated_at = now;
             pool.quotas().upsert(q);
             db.ensure_account(&account.id, account.provider, &account.label)?;
@@ -216,7 +222,7 @@ pub fn apply_poll_result_at(
             return Ok("needs_signin".to_string());
         }
         q.needs_signin = false;
-        q.validation_required = r.validation_required;
+        q.validation_required = validation_required;
         q.updated_at = now;
         pool.quotas().upsert(q);
     } else {
@@ -224,14 +230,14 @@ pub fn apply_poll_result_at(
             account_id: account.id.clone(),
             provider: account.provider,
             buckets: r.buckets.clone(),
-            validation_required: r.validation_required,
+            validation_required,
             needs_signin: false,
             updated_at: now,
         });
         db.save_buckets(&account.id, &r.buckets)?;
         db.save_grants(&account.id, &r.grants)?;
         if let Some(started) =
-            poll_started_at.filter(|_| !r.validation_required && r.problem.is_none())
+            poll_started_at.filter(|_| !validation_required && r.problem.is_none())
         {
             clear_stale_quota_lock(pool, account, &r.buckets, started, now);
         }
@@ -241,6 +247,11 @@ pub fn apply_poll_result_at(
     let why = if r.needs_signin {
         db.account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)?
             .or_else(|| r.problem.clone())
+    } else if latched && !r.validation_required {
+        // The poll saw nothing wrong: keep saying why the account is out.
+        r.problem
+            .clone()
+            .or_else(|| Some(crate::protocol::HARNESS_VALIDATION_SUMMARY.to_string()))
     } else {
         r.problem.clone()
     };
@@ -722,7 +733,8 @@ impl PollerLoop {
                     Ok(status) => {
                         health.needs_signin = r.needs_signin || status == "needs_signin";
                         health.status = status;
-                        health.validation_required = r.validation_required;
+                        health.validation_required =
+                            r.validation_required || status == "validation_required";
                         health.buckets = r.buckets;
                         health.grants = r.grants.len();
                         health.plan_tier = r.plan_tier;
@@ -960,5 +972,125 @@ mod signin_alert_tests {
         let a = alerts(&db);
         assert_eq!(a.len(), 3);
         assert_eq!(a[0].summary, "cx-2 needs to be signed in again");
+    }
+
+    #[test]
+    fn live_validation_latch_survives_clean_polls_until_lifted() {
+        use crate::validation::{
+            clear_validation_latch, clear_validation_latch_set_by, latch_validation_required,
+            validation_latched_at,
+        };
+        let db = Database::open_in_memory().unwrap();
+        let pool = ModelPoolRouter::new(pill_router_core::system_clock());
+        let account = AccountConfig {
+            id: "ag-1".into(),
+            provider: SubscriptionProvider::Antigravity,
+            label: "Gem".into(),
+            enabled: true,
+            http_oauth_enabled: false,
+            plan_tier: String::new(),
+            priority: 0,
+            weight: 1,
+        };
+        let ok = PollResult::default();
+        let passive_ok = PollResult {
+            passive: true,
+            ..Default::default()
+        };
+        let polled_validation = PollResult {
+            validation_required: true,
+            ..Default::default()
+        };
+        let signin = PollResult {
+            needs_signin: true,
+            ..Default::default()
+        };
+        let apply = |r: &PollResult| apply_poll_result(&pool, &db, &account, r).unwrap();
+        let flagged = || {
+            pool.quotas()
+                .get("ag-1")
+                .is_some_and(|q| q.validation_required)
+        };
+        let row = || db.get_account("ag-1").unwrap().unwrap();
+
+        // A flag the poll raised itself clears with the next clean poll.
+        assert_eq!(apply(&ok), "active");
+        assert_eq!(apply(&polled_validation), "validation_required");
+        assert!(flagged());
+        assert_eq!(apply(&ok), "active");
+        assert!(!flagged());
+        assert!(validation_latched_at(&db, "ag-1").unwrap().is_none());
+
+        // Seen live: neither an active nor a passive clean poll lifts it.
+        let now = pool.now();
+        latch_validation_required(
+            &pool,
+            &db,
+            "ag-1",
+            SubscriptionProvider::Antigravity,
+            crate::protocol::HARNESS_VALIDATION_SUMMARY,
+            now,
+        )
+        .unwrap();
+        for r in [&ok, &passive_ok, &ok] {
+            assert_eq!(apply(r), "validation_required", "{r:?}");
+            assert!(flagged());
+            assert_eq!(
+                row().last_error.as_deref(),
+                Some(crate::protocol::HARNESS_VALIDATION_SUMMARY)
+            );
+        }
+        // Staying flagged is not news: one sign-in alert for the live flag.
+        let a = alerts(&db);
+        assert_eq!(
+            a.iter()
+                .filter(|e| e.detail.as_ref().unwrap()["status"] == "validation_required")
+                .count(),
+            2,
+            "{a:?}"
+        );
+        // A sign-in block still wins while it lasts; the latch outlives it.
+        assert_eq!(apply(&signin), "needs_signin");
+        assert_eq!(apply(&ok), "validation_required");
+
+        // Evidence from before the latch does not lift it.
+        let before = now - chrono::Duration::seconds(1);
+        assert!(!clear_validation_latch_set_by(Some(&pool), &db, "ag-1", before).unwrap());
+        assert_eq!(apply(&ok), "validation_required");
+
+        // Recovery lifts it everywhere, and polls rule again.
+        assert!(clear_validation_latch(Some(&pool), &db, "ag-1").unwrap());
+        assert!(!flagged());
+        assert_eq!(row().status, "active");
+        assert!(!clear_validation_latch(Some(&pool), &db, "ag-1").unwrap());
+        assert_eq!(apply(&ok), "active");
+        assert_eq!(apply(&passive_ok), "active");
+        // ...including a poll that finds verification needed after all.
+        assert_eq!(apply(&polled_validation), "validation_required");
+        assert_eq!(apply(&ok), "active");
+
+        // Lifting by evidence from after the latch.
+        latch_validation_required(
+            &pool,
+            &db,
+            "ag-1",
+            SubscriptionProvider::Antigravity,
+            crate::protocol::HARNESS_VALIDATION_SUMMARY,
+            pool.now(),
+        )
+        .unwrap();
+        assert!(clear_validation_latch_set_by(Some(&pool), &db, "ag-1", pool.now()).unwrap());
+        assert_eq!(apply(&ok), "active");
+
+        // A latch value that does not parse still counts (and still lifts).
+        db.set_account_meta(
+            "ag-1",
+            crate::validation::META_VALIDATION_OBSERVED,
+            "garbage",
+        )
+        .unwrap();
+        assert_eq!(apply(&ok), "validation_required");
+        assert!(clear_validation_latch_set_by(Some(&pool), &db, "ag-1", pool.now()).unwrap());
+        assert_eq!(apply(&ok), "active");
     }
 }

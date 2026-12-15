@@ -1568,19 +1568,13 @@ impl AcpRouter {
             .current()
             .account(account_id)
             .map_or(SubscriptionProvider::Antigravity, |a| a.provider);
-        let mut q = self
-            .pool
-            .quotas()
-            .get(account_id)
-            .unwrap_or_else(|| AccountQuota::new(account_id, provider, now));
-        q.validation_required = true;
-        q.updated_at = now;
-        self.pool.quotas().upsert(q);
-        if let Err(e) = pill_router_core::events::set_account_status_noting_signin(
+        // Latched: a poll (which cannot see this challenge) never lifts it.
+        if let Err(e) = crate::validation::latch_validation_required(
+            &self.pool,
             &self.db,
             account_id,
-            "validation_required",
-            Some(HARNESS_VALIDATION_SUMMARY),
+            provider,
+            HARNESS_VALIDATION_SUMMARY,
             now,
         ) {
             tracing::warn!(account = account_id, error = %e, "could not store validation_required status");
@@ -1600,6 +1594,27 @@ impl AcpRouter {
             model = %session.model,
             "account needs Google account verification; failing over"
         );
+    }
+
+    /// Lift a live verification latch on `account_id` set at or before
+    /// `sent_at` (see [`crate::validation`]).
+    fn lift_validation_latch(&self, account_id: &str, sent_at: DateTime<Utc>) {
+        if !self
+            .pool
+            .quotas()
+            .get(account_id)
+            .is_some_and(|q| q.validation_required)
+        {
+            return;
+        }
+        if let Err(e) = crate::validation::clear_validation_latch_set_by(
+            Some(&self.pool),
+            &self.db,
+            account_id,
+            sent_at,
+        ) {
+            tracing::warn!(account = account_id, error = %e, "could not lift the verification latch");
+        }
     }
 
     /// The account's display label (its id when blank or unknown).
@@ -2538,6 +2553,11 @@ impl AcpRouter {
             }
             if !session.headless {
                 self.record_prompt_usage(&session.model, &account_id, &user_text, &assistant);
+            }
+            if !validation && result.is_ok() {
+                // The account served a turn sent after it was flagged for
+                // verification (only a pinned caller sends one): it works.
+                self.lift_validation_latch(&account_id, sent_at);
             }
             if validation {
                 // The banner came after output was already shown: the turn

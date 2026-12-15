@@ -326,6 +326,62 @@ async fn rename_keeps_status_and_persists_everywhere() {
 }
 
 #[tokio::test]
+async fn re_enabling_an_account_lifts_a_live_verification_latch() {
+    use pill_router_acp::pollers::{PollResult, apply_poll_result};
+    use pill_router_acp::validation::{latch_validation_required, validation_latched_at};
+    let h = harness().await;
+    let s = &h.services;
+    s.db.upsert_account(
+        "ag-1",
+        pill_router_core::SubscriptionProvider::Antigravity,
+        "ag-1",
+        "active",
+    )
+    .unwrap();
+    latch_validation_required(
+        &s.pool,
+        &s.db,
+        "ag-1",
+        pill_router_core::SubscriptionProvider::Antigravity,
+        "Google account verification required",
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    // Renaming, or enabling an account already enabled, is not a recovery.
+    for body in [json!({"label": "Gem"}), json!({"enabled": true})] {
+        let r = send(&h.app, patch("ag-1", body.clone())).await;
+        assert_eq!(r.status, 200, "{body}: {}", r.text);
+        assert!(
+            validation_latched_at(&s.db, "ag-1").unwrap().is_some(),
+            "{body}"
+        );
+    }
+    let acct = s.config.current().account("ag-1").unwrap().clone();
+    assert_eq!(
+        apply_poll_result(&s.pool, &s.db, &acct, &PollResult::default()).unwrap(),
+        "validation_required"
+    );
+    // Turning it off and on again is the operator's explicit clear.
+    let r = send(&h.app, patch("ag-1", json!({"enabled": false}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(validation_latched_at(&s.db, "ag-1").unwrap().is_some());
+    let r = send(&h.app, patch("ag-1", json!({"enabled": true}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(validation_latched_at(&s.db, "ag-1").unwrap().is_none());
+    assert!(
+        s.pool
+            .quotas()
+            .get("ag-1")
+            .is_none_or(|q| !q.validation_required)
+    );
+    let acct = s.config.current().account("ag-1").unwrap().clone();
+    assert_eq!(
+        apply_poll_result(&s.pool, &s.db, &acct, &PollResult::default()).unwrap(),
+        "active"
+    );
+}
+
+#[tokio::test]
 async fn rename_combined_with_enabled_applies_both() {
     let h = harness().await;
     let r = send(

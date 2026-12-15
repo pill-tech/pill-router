@@ -281,6 +281,16 @@ impl ControlPlane {
             self.db.set_account_label(&id, l)?;
         }
         if let Some(e) = enabled {
+            if e && was_enabled == Some(false) {
+                // Re-enabling is the operator saying the account was dealt
+                // with: a live verification latch goes with it (the next
+                // poll still flags the account if Google says so).
+                let _ = pill_router_acp::validation::clear_validation_latch(
+                    Some(&self.router),
+                    &self.db,
+                    &id,
+                );
+            }
             let status = if e { "active" } else { "disabled" };
             let _ = self.db.set_account_status(&id, status, None);
             if was_enabled != Some(e) {

@@ -945,6 +945,77 @@ async fn antigravity_validation_banner_after_output_moves_the_next_turn() {
     assert_no_plt_leak(&e);
 }
 
+/// Drain a bridge prompt: `Ok(account)` when it finished, else its error.
+async fn drain_prompt(mut rx: tokio::sync::mpsc::Receiver<PromptEvent>) -> Result<String, String> {
+    let mut out = Err("no end".to_string());
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            PromptEvent::Update(_) => {}
+            PromptEvent::Done { account_id, .. } => out = Ok(account_id),
+            PromptEvent::Error { message, .. } => out = Err(message),
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn live_verification_latch_holds_until_the_account_serves_again() {
+    use pill_router_acp::pollers::{PollResult, apply_poll_result};
+    use pill_router_acp::validation::validation_latched_at;
+    let e = ag_env();
+    let a1 = e.config.current().account("a1").unwrap().clone();
+    let hi = || vec![json!({"type": "text", "text": "hi"})];
+
+    set_ag_mode(&e, "a1", "antigravity_validation_banner");
+    let r = drain_prompt(
+        e.router
+            .run_prompt_on_account("a1", AG_MODEL, hi())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(r.is_err(), "{r:?}");
+    assert_validation_flagged(&e, "a1");
+    assert!(validation_latched_at(&e.db, "a1").unwrap().is_some());
+
+    // Google's quota poll cannot see the challenge: it never lifts the flag.
+    for passive in [false, true] {
+        let poll = PollResult {
+            passive,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_poll_result(&e.pool, &e.db, &a1, &poll).unwrap(),
+            "validation_required"
+        );
+        assert_validation_flagged(&e, "a1");
+    }
+    // Routed sessions keep skipping a1.
+    let mut c = Client::new(e.router.clone());
+    let (_, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a2");
+
+    // The account was verified: a turn sent to it now succeeds and lifts it.
+    set_ag_mode(&e, "a1", "ok");
+    let r = drain_prompt(
+        e.router
+            .run_prompt_on_account("a1", AG_MODEL, hi())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.as_deref(), Ok("a1"));
+    assert!(validation_latched_at(&e.db, "a1").unwrap().is_none());
+    assert!(!e.pool.quotas().get("a1").unwrap().validation_required);
+    assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
+    assert_eq!(
+        apply_poll_result(&e.pool, &e.db, &a1, &PollResult::default()).unwrap(),
+        "active"
+    );
+    let (_, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a1");
+}
+
 #[tokio::test]
 async fn validation_banner_text_from_other_harnesses_is_forwarded() {
     // Only Antigravity's harness sends the banner; the same words from a

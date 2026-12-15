@@ -2671,6 +2671,110 @@ async fn validation_required_feedback_is_bound_to_the_lessee() {
 }
 
 #[tokio::test]
+async fn reported_verification_outlasts_polls_until_a_settled_ok() {
+    use pill_router_acp::pollers::{PollResult, apply_poll_result};
+    use pill_router_acp::validation::{META_VALIDATION_OBSERVED, validation_latched_at};
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "validation_required", "reason": VERIFY_BANNER}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(validation_latched_at(&h.s.db, "ag-a").unwrap().is_some());
+
+    // A quota poll that sees nothing wrong (all `loadCodeAssist` can see)
+    // keeps the account flagged and out of grants.
+    let acct = h.s.config.current().account("ag-a").unwrap().clone();
+    for passive in [false, true] {
+        let poll = PollResult {
+            passive,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_poll_result(&h.s.pool, &h.s.db, &acct, &poll).unwrap(),
+            "validation_required"
+        );
+        assert!(h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+        assert_eq!(
+            h.s.db
+                .get_account("ag-a")
+                .unwrap()
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("Google account verification required")
+        );
+        let r = h.grant(json!({"model": MODEL})).await;
+        assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+    }
+    assert_no_plt(&h);
+
+    // `ok` right after the report may be about a token used before the
+    // challenge: the latch holds.
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "ok"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(validation_latched_at(&h.s.db, "ag-a").unwrap().is_some());
+    assert_eq!(
+        h.s.db.get_account("ag-a").unwrap().unwrap().status,
+        "validation_required"
+    );
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+
+    // Once settled, `ok` means the account works again: lifted everywhere,
+    // and ag-a (first by priority) is granted again.
+    let old = (Utc::now() - Duration::seconds(120)).to_rfc3339();
+    h.s.db
+        .set_account_meta("ag-a", META_VALIDATION_OBSERVED, &old)
+        .unwrap();
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "ok"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(validation_latched_at(&h.s.db, "ag-a").unwrap().is_none());
+    assert!(!h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+    assert_eq!(
+        h.s.db.get_account("ag-a").unwrap().unwrap().status,
+        "active"
+    );
+    assert_eq!(
+        apply_poll_result(&h.s.pool, &h.s.db, &acct, &PollResult::default()).unwrap(),
+        "active"
+    );
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_polled_verification_flag_is_not_latched() {
+    // `ProjectRefusal::ValidationRequired` comes from `loadCodeAssist`
+    // itself: the next poll that says otherwise clears it, as before.
+    use pill_router_acp::pollers::{PollResult, apply_poll_result};
+    use pill_router_acp::validation::validation_latched_at;
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.mock.cc_reply(
+        LOAD_PATH,
+        None,
+        403,
+        json!({"error": {"code": 403, "message": "VALIDATION_REQUIRED: verify your account"}}),
+    );
+    let r = h.grant(json!({})).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert!(h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+    assert!(validation_latched_at(&h.s.db, "ag-a").unwrap().is_none());
+    let acct = h.s.config.current().account("ag-a").unwrap().clone();
+    assert_eq!(
+        apply_poll_result(&h.s.pool, &h.s.db, &acct, &PollResult::default()).unwrap(),
+        "active"
+    );
+    assert!(!h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+}
+
+#[tokio::test]
 async fn unknown_outcome_lists_validation_required() {
     let h = harness(&["ag-a"]).await;
     let r = h
