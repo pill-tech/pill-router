@@ -788,6 +788,7 @@ fn assert_no_plt_leak(e: &common::Env) {
     for ev in
         e.db.query_activity_events(&pill_router_core::events::ActivityQuery::default())
             .unwrap()
+            .events
     {
         let text = serde_json::to_string(&ev).unwrap();
         assert!(!text.contains(MOCK_PLT), "{text}");

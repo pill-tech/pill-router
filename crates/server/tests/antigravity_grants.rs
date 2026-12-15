@@ -2459,7 +2459,8 @@ fn assert_no_plt(h: &H) {
     let events =
         h.s.db
             .query_activity_events(&pill_router_core::events::ActivityQuery::default())
-            .unwrap();
+            .unwrap()
+            .events;
     for ev in events {
         let text = serde_json::to_string(&ev).unwrap();
         assert!(!text.contains("FAKEPLTTOKEN"), "{text}");
