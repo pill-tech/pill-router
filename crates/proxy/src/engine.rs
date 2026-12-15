@@ -176,7 +176,7 @@ pub fn reference_pricing(cfg: &RouterConfig, model: &str) -> Pricing {
 /// Short, fixed, model-free lock and skip reason for an account whose plan
 /// refused the model (`code` from [`crate::canonical::account_model_unsupported`]).
 fn model_unsupported_reason(code: &str) -> String {
-    format!("plan does not include this model ({code})")
+    crate::canonical::plan_exclusion_reason(code)
 }
 
 /// Lock reason when an upstream on a discovered route does not know the

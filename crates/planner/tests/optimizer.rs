@@ -2891,3 +2891,301 @@ fn a_starved_pool_spends_a_lapsing_grant_on_a_locked_account_now() {
     let r = rec(&plan, "l:launch-fable");
     assert_eq!(r.scheduled_at, Some(now()), "{:?}: {}", r.action, r.reason);
 }
+
+const CODEX: SubscriptionProvider = SubscriptionProvider::Codex;
+
+/// Codex usage on the two models in use, over the last week.
+fn codex_usage(target: &str, usd_per_hour_each: f64) -> Vec<UsageRollup> {
+    let mut u = flat_usage(target, "gpt-6.1-terra", usd_per_hour_each);
+    u.extend(flat_usage(target, "gpt-6.3-astra", usd_per_hour_each));
+    u
+}
+
+fn model_lock(hours: i64, plan_excluded: bool) -> ModelLock {
+    ModelLock {
+        until: now() + Duration::hours(hours),
+        plan_excluded,
+    }
+}
+
+/// A Full reset (it restarts the week) that lapses in 10 days, inside the
+/// 14-day horizon.
+fn lapsing_full_reset(id: &str, acct: &str) -> BankedGrant {
+    let mut g = grant(id, acct, CODEX);
+    g.label = "Full reset".into();
+    g.restarts_week = true;
+    g.expires_at = Some(now() + Duration::days(10));
+    g
+}
+
+/// `codex-pro` has spent its week and is locked for 83h; `codex-free` has
+/// its whole week left, but its plan includes neither model in use. Both
+/// hold a lapsing Full reset; no paid API catches Codex spill. Demand fits
+/// in one Pro account's week once it is back.
+fn codex_pool_behind_a_plan_excluded_free_account() -> PlannerInput {
+    let mut free = account("codex-free", CODEX);
+    free.plan_tier = "free".into();
+    let mut free_grant = lapsing_full_reset("free-reset", "codex-free");
+    free_grant.label = "Full reset (Monthly)".into();
+    let mut i = input(
+        vec![account("codex-pro", CODEX), free],
+        vec![
+            quota("codex-pro", CODEX, (0.0, 3), (100.0, 83)),
+            quota("codex-free", CODEX, (0.0, 3), (0.0, 100)),
+        ],
+        vec![lapsing_full_reset("pro-reset", "codex-pro"), free_grant],
+        codex_usage("acct:codex-pro", 0.25),
+    );
+    i.api_fallback_by_provider.insert(CODEX, false);
+    i.active_locks
+        .insert("codex-pro".into(), now() + Duration::hours(83));
+    i
+}
+
+fn with_free_model_locks(mut i: PlannerInput, locks: &[(&str, ModelLock)]) -> PlannerInput {
+    i.active_model_locks.insert(
+        "codex-free".into(),
+        locks.iter().map(|(m, l)| (m.to_string(), *l)).collect(),
+    );
+    i
+}
+
+fn codex_capacity(i: &PlannerInput) -> (PoolCapacitySnapshot, ResetPlan) {
+    let run = plan_run(i);
+    let snap = compute_capacity(
+        i,
+        &run.calibration,
+        &run.plan.runway,
+        &i.active_locks,
+        &std::collections::BTreeMap::new(),
+    );
+    (snap, run.plan)
+}
+
+#[test]
+fn a_model_locked_free_account_does_not_mask_a_starved_codex_pool() {
+    // Without the model locks the free account looks able to carry the
+    // pool, which is what hid the outage.
+    let open = codex_pool_behind_a_plan_excluded_free_account();
+    let (world, _) = build_world(&open);
+    let sim = world.simulate(&world.empty_schedule(), false);
+    assert_eq!(sim.providers[&CODEX].dry.first(), Some(&false));
+
+    let i = with_free_model_locks(
+        open,
+        &[
+            ("gpt-6.1-terra", model_lock(1, true)),
+            ("gpt-6.3-astra", model_lock(1, true)),
+        ],
+    );
+    let (world, _) = build_world(&i);
+    let free = world
+        .accounts
+        .iter()
+        .find(|a| a.id == "codex-free")
+        .unwrap();
+    assert!(!free.active && free.plan_excluded, "{free:?}");
+    let sim = world.simulate(&world.empty_schedule(), false);
+    assert_eq!(sim.providers[&CODEX].dry.first(), Some(&true));
+
+    let (snap, plan) = codex_capacity(&i);
+    let p = snap.provider(CODEX).unwrap();
+    assert_eq!(p.counts.ready, 0, "{p:?}");
+    assert_eq!(p.usable_now_pct, 0.0, "{p:?}");
+    assert_eq!(p.dry_at, Some(now()), "{p:?}");
+    let fc = snap.account("codex-free").unwrap();
+    assert_eq!(fc.state, AccountState::Locked, "{fc:?}");
+    assert_eq!(fc.usable_now_pct, 0.0, "{fc:?}");
+    // A plan that leaves the models out never unlocks on its own.
+    assert_eq!(fc.unlock_at, None, "{fc:?}");
+
+    // The free account's own grant is no rescue: it cannot serve the work.
+    let r = rec(&plan, "free-reset");
+    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
+    assert_eq!(r.trigger, RecommendationTrigger::None);
+    assert!(
+        r.reason.contains("plan does not include the models in use"),
+        "{}",
+        r.reason
+    );
+    for jargon in [
+        "model_not_in_accessible_catalog",
+        "LockKind",
+        "PlannerInput",
+    ] {
+        assert!(!r.reason.contains(jargon), "{}", r.reason);
+    }
+
+    // The paid account's lapsing reset is spent now.
+    let r = rec(&plan, "pro-reset");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert_eq!(r.trigger, RecommendationTrigger::ShortfallRescue);
+    assert_eq!(r.scheduled_at, Some(now()));
+}
+
+#[test]
+fn a_rarely_used_model_or_paid_api_use_never_hides_a_plan_excluded_free_account() {
+    // The live shape: two models carry 98% of what the Codex accounts
+    // served, a tail of rarely used (or unvalued) models the free account
+    // was never asked for holds no lock there, and a same-family model runs
+    // on a paid API. The free account still serves none of the work.
+    let mut i = codex_pool_behind_a_plan_excluded_free_account();
+    let week = |usd: f64| usd / 168.0;
+    i.usage = flat_usage("acct:codex-pro", "gpt-6.1-terra", week(180.0));
+    for (model, usd) in [
+        ("gpt-6.3-astra", 194.0),
+        ("gpt-6.2-sol", 3.0),
+        ("gpt-6.2-astra", 0.06),
+        ("gpt-6-luna", 0.0),
+    ] {
+        i.usage
+            .extend(flat_usage("acct:codex-pro", model, week(usd)));
+    }
+    i.usage
+        .extend(flat_usage("api:openrouter", "gpt-oss-120b", week(500.0)));
+    let i = with_free_model_locks(
+        i,
+        &[
+            ("gpt-6.1-terra", model_lock(1, true)),
+            ("gpt-6.3-astra", model_lock(1, true)),
+        ],
+    );
+    let (world, _) = build_world(&i);
+    let free = world
+        .accounts
+        .iter()
+        .find(|a| a.id == "codex-free")
+        .unwrap();
+    assert!(!free.active && free.plan_excluded, "{free:?}");
+    let sim = world.simulate(&world.empty_schedule(), false);
+    assert_eq!(sim.providers[&CODEX].dry.first(), Some(&true));
+    let (snap, plan) = codex_capacity(&i);
+    let p = snap.provider(CODEX).unwrap();
+    assert_eq!(p.counts.ready, 0, "{p:?}");
+    assert_eq!(p.usable_now_pct, 0.0, "{p:?}");
+    assert_eq!(p.dry_at, Some(now()), "{p:?}");
+    let r = rec(&plan, "free-reset");
+    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
+}
+
+#[test]
+fn temporary_model_locks_on_every_demanded_model_hold_the_account_until_the_first_ends() {
+    let i = with_free_model_locks(
+        codex_pool_behind_a_plan_excluded_free_account(),
+        &[
+            ("gpt-6.1-terra", model_lock(6, false)),
+            ("gpt-6.3-astra", model_lock(9, false)),
+        ],
+    );
+    let (world, _) = build_world(&i);
+    let free = world
+        .accounts
+        .iter()
+        .find(|a| a.id == "codex-free")
+        .unwrap();
+    assert!(free.active && !free.plan_excluded, "{free:?}");
+    assert_eq!(free.lock_until, Some(now() + Duration::hours(6)));
+    let (snap, _) = codex_capacity(&i);
+    let fc = snap.account("codex-free").unwrap();
+    assert_eq!(fc.state, AccountState::Locked, "{fc:?}");
+    assert_eq!(fc.unlock_at, Some(now() + Duration::hours(6)), "{fc:?}");
+    assert_eq!(snap.provider(CODEX).unwrap().counts.ready, 0);
+}
+
+#[test]
+fn a_lock_on_one_of_the_models_in_use_keeps_the_account_serving() {
+    // Locked on `gpt-6.3-astra` only: it still serves `gpt-6.1-terra`.
+    let i = with_free_model_locks(
+        codex_pool_behind_a_plan_excluded_free_account(),
+        &[("gpt-6.3-astra", model_lock(1, true))],
+    );
+    let (world, _) = build_world(&i);
+    let free = world
+        .accounts
+        .iter()
+        .find(|a| a.id == "codex-free")
+        .unwrap();
+    assert!(free.active && !free.plan_excluded, "{free:?}");
+    assert_eq!(free.lock_until, None);
+    let sim = world.simulate(&world.empty_schedule(), false);
+    assert_eq!(sim.providers[&CODEX].dry.first(), Some(&false));
+    let (snap, _) = codex_capacity(&i);
+    let fc = snap.account("codex-free").unwrap();
+    assert_eq!(fc.state, AccountState::Ready, "{fc:?}");
+    assert!(fc.usable_now_pct > 0.0, "{fc:?}");
+    assert_eq!(snap.provider(CODEX).unwrap().counts.ready, 1);
+
+    // Without usage nothing is demanded, so even a lock on every model
+    // listed takes nothing out.
+    let mut idle = with_free_model_locks(
+        codex_pool_behind_a_plan_excluded_free_account(),
+        &[
+            ("gpt-6.1-terra", model_lock(1, true)),
+            ("gpt-6.3-astra", model_lock(1, true)),
+        ],
+    );
+    idle.usage.clear();
+    let (world, _) = build_world(&idle);
+    let free = world
+        .accounts
+        .iter()
+        .find(|a| a.id == "codex-free")
+        .unwrap();
+    assert!(free.active && !free.plan_excluded, "{free:?}");
+    let (snap, _) = codex_capacity(&idle);
+    assert_eq!(
+        snap.account("codex-free").unwrap().state,
+        AccountState::Ready
+    );
+}
+
+/// One Pro Codex account whose week comes back in `reset_h` hours, with
+/// `week_used` % of it spent and a Full reset that lapses in 10 days, under
+/// `usd_per_hour_each` of demand on each of the two models in use.
+fn lapsing_reset_on_one_account(
+    week_used: f64,
+    reset_h: i64,
+    usd_per_hour_each: f64,
+    paid_fallback: bool,
+) -> PlannerInput {
+    let mut i = input(
+        vec![account("codex-pro", CODEX)],
+        vec![quota("codex-pro", CODEX, (0.0, 3), (week_used, reset_h))],
+        vec![lapsing_full_reset("pro-reset", "codex-pro")],
+        codex_usage("acct:codex-pro", usd_per_hour_each),
+    );
+    i.api_fallback_by_provider.insert(CODEX, paid_fallback);
+    i
+}
+
+fn assert_rescued_now(i: &PlannerInput) {
+    let (world, _) = build_world(i);
+    let baseline = world.simulate(&world.empty_schedule(), false);
+    assert_eq!(baseline.providers[&CODEX].dry.first(), Some(&true));
+    let plan = plan(i);
+    let r = rec(&plan, "pro-reset");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert_eq!(r.trigger, RecommendationTrigger::ShortfallRescue);
+    assert_eq!(r.scheduled_at, Some(now()));
+    assert!(r.net_value_usd > 0.0, "{r:?}");
+}
+
+#[test]
+fn a_lapsing_full_reset_on_a_spent_week_rescues_a_starved_pool_now() {
+    // The week is spent and comes back in 83h; the work spills onto paid
+    // API well over the tolerated daily spend. Holding the reset for a
+    // later drained week ranks higher on the discounted search (about 8
+    // days out), but the pool is starved now: it is spent now.
+    assert_rescued_now(&lapsing_reset_on_one_account(100.0, 83, 0.5, true));
+
+    // Locked for 120h with a stale reading that still shows room: the lock
+    // alone makes it a live rescue, not a wait for a later drained week.
+    let mut locked = lapsing_reset_on_one_account(40.0, 120, 0.5, true);
+    locked
+        .active_locks
+        .insert("codex-pro".into(), now() + Duration::hours(120));
+    assert_rescued_now(&locked);
+
+    // Without a paid fallback the same spent week is rescued now too.
+    assert_rescued_now(&lapsing_reset_on_one_account(100.0, 83, 0.25, false));
+}

@@ -143,6 +143,10 @@ impl ControlPlane {
         // Transient overload locks last seconds and stay out of the hourly
         // simulation.
         input.active_locks = self.hard_account_locks();
+        // An account locked on every model its provider is asked for (its
+        // plan does not include them, or they are out for now) serves none
+        // of that demand, whatever its quota reading shows.
+        input.active_model_locks = self.hard_model_locks();
         // Resting accounts serve nothing and get no grant schedule.
         input.routing_priorities = self.router.priorities().snapshot();
         Ok(input)

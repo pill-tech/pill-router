@@ -38,6 +38,12 @@ pub struct PlannerInput {
     /// its lock ends, whatever its last quota reading. Transient overload
     /// locks (seconds long) never belong here.
     pub active_locks: BTreeMap<String, DateTime<Utc>>,
+    /// Hard locks on single models active now (account id -> canonical
+    /// model -> lock). An account locked on every model its provider is
+    /// asked for serves that provider's demand no sooner than those locks
+    /// end, and never while its plan excludes them all; one that can still
+    /// serve a demanded model is left as it is.
+    pub active_model_locks: BTreeMap<String, BTreeMap<String, ModelLock>>,
     /// Exact simulated horizon in hours (clamped to `1..=720`). `None` uses
     /// `config.horizon_days * 24`.
     pub horizon_hours: Option<usize>,
@@ -45,6 +51,16 @@ pub struct PlannerInput {
     /// normal). A resting account serves nothing in the simulation, gets no
     /// grant schedule and no routing hint.
     pub routing_priorities: BTreeMap<String, RoutingPriority>,
+}
+
+/// A hard lock on one (account, model) pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLock {
+    /// When the lock ends.
+    pub until: DateTime<Utc>,
+    /// The account's plan does not include the model: the lock is re-armed
+    /// on every try, so the account never serves it inside the horizon.
+    pub plan_excluded: bool,
 }
 
 /// Longest simulated horizon, in hours (30 days).
@@ -74,6 +90,7 @@ impl PlannerInput {
             api_fallback_available: true,
             api_fallback_by_provider: BTreeMap::new(),
             active_locks: BTreeMap::new(),
+            active_model_locks: BTreeMap::new(),
             horizon_hours: None,
             routing_priorities: BTreeMap::new(),
         }

@@ -842,6 +842,25 @@ pub const MODEL_NOT_IN_ACCESSIBLE_CATALOG: &str = "model_not_in_accessible_catal
 /// Short reason for a Codex refusal recognised by its sentence alone.
 pub const CODEX_CHATGPT_ACCOUNT: &str = "codex_chatgpt_account";
 
+/// Start of the lock and skip reason for an account whose plan refuses a
+/// model; the short code from [`account_model_unsupported`] follows in
+/// brackets. The planner reads it back off model locks (see
+/// [`is_plan_exclusion_reason`]), so it is only ever built by
+/// [`plan_exclusion_reason`].
+pub const PLAN_EXCLUSION_REASON_PREFIX: &str = "plan does not include this model";
+
+/// The lock and skip reason for a plan refusal with short `code`.
+pub fn plan_exclusion_reason(code: &str) -> String {
+    format!("{PLAN_EXCLUSION_REASON_PREFIX} ({code})")
+}
+
+/// Whether a lock reason says the account's plan does not include the model
+/// (built by [`plan_exclusion_reason`]).
+pub fn is_plan_exclusion_reason(reason: &str) -> bool {
+    let r = reason.trim_start().to_ascii_lowercase();
+    r.starts_with(PLAN_EXCLUSION_REASON_PREFIX) || r.contains(MODEL_NOT_IN_ACCESSIBLE_CATALOG)
+}
+
 /// Whether an upstream HTTP 400 body says this account's plan does not
 /// include `model` (as opposed to a malformed request). Such a refusal is
 /// scoped to the (account, model) pair: another account may serve it.
@@ -1624,6 +1643,23 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn plan_exclusion_reasons_are_recognised_and_nothing_else_is() {
+        for code in [MODEL_NOT_IN_ACCESSIBLE_CATALOG, CODEX_CHATGPT_ACCOUNT] {
+            let reason = plan_exclusion_reason(code);
+            assert_eq!(reason, format!("plan does not include this model ({code})"));
+            assert!(is_plan_exclusion_reason(&reason), "{reason}");
+        }
+        for other in [
+            "upstream does not serve this model (model_not_found)",
+            "harness rejected this model",
+            "EXHAUSTED:seven_day",
+            "529",
+        ] {
+            assert!(!is_plan_exclusion_reason(other), "{other}");
+        }
     }
 
     #[test]

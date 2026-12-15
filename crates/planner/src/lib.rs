@@ -10,6 +10,7 @@ pub mod capacity;
 pub mod demand;
 pub mod executor;
 pub mod forecast;
+pub mod model_locks;
 pub mod optimizer;
 pub mod scheduler;
 pub mod simulator;
@@ -34,6 +35,9 @@ pub use forecast::{
     ForecastUnlock, ForecastWhatIf, HourOutcome, HourPoint, LaneState, PaidApiForecast,
     ResetPreview, SwimlaneEvent, SwimlaneSegment, WasteRisk, WhatIfDelta, build_detailed_forecast,
     hour_outcome, preview_reset_grant,
+};
+pub use model_locks::{
+    LOCKOUT_DEMAND_COVERAGE, ModelLockout, demanded_model_weights, model_lockouts,
 };
 pub use optimizer::{
     PlanRun, auto_due, build_world, evaluate_schedule, plan, plan_run, provider_name, runway_parts,

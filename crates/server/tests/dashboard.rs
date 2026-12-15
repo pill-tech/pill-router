@@ -703,3 +703,73 @@ async fn planner_input_holds_only_hard_locks_and_judges_fallback_per_provider() 
     assert_eq!(input.api_fallback_by_provider, expect(false));
     assert!(!input.api_fallback_available);
 }
+
+#[tokio::test]
+async fn planner_input_holds_hard_model_locks_and_marks_plan_exclusions() {
+    use pill_router_core::routing::{LockKind, account_key, account_model_key};
+    use pill_router_planner::ModelLock;
+    use pill_router_proxy::canonical::{MODEL_NOT_IN_ACCESSIBLE_CATALOG, plan_exclusion_reason};
+    use std::collections::BTreeMap;
+    let h = harness().await;
+    let locks = h.services.pool.locks();
+    let now = h.services.pool.now();
+    let until = now + Duration::hours(1);
+    // The plan refuses one model; another is out for a while; a third had
+    // a seconds-long overload, which never belongs in the plan.
+    locks.observe_rejection(
+        &account_model_key("cc-1", "model-a"),
+        LockKind::Hard,
+        now,
+        until,
+        plan_exclusion_reason(MODEL_NOT_IN_ACCESSIBLE_CATALOG),
+    );
+    locks.observe_rejection(
+        &account_model_key("cc-1", "model-b"),
+        LockKind::Hard,
+        now,
+        now + Duration::hours(3),
+        "upstream does not serve this model (model_not_found)",
+    );
+    locks.observe_rejection(
+        &account_model_key("cc-1", "model-c"),
+        LockKind::Transient,
+        now,
+        now + Duration::seconds(30),
+        "529",
+    );
+    // An account-wide lock is not a model lock.
+    locks.observe_rejection(
+        &account_key("ag-1"),
+        LockKind::Hard,
+        now,
+        until,
+        "EXHAUSTED:seven_day",
+    );
+    let input = h.services.control.planner_input(None).unwrap();
+    assert_eq!(
+        input.active_model_locks,
+        BTreeMap::from([(
+            "cc-1".to_string(),
+            BTreeMap::from([
+                (
+                    "model-a".to_string(),
+                    ModelLock {
+                        until,
+                        plan_excluded: true,
+                    },
+                ),
+                (
+                    "model-b".to_string(),
+                    ModelLock {
+                        until: now + Duration::hours(3),
+                        plan_excluded: false,
+                    },
+                ),
+            ]),
+        )])
+    );
+    assert_eq!(
+        input.active_locks,
+        BTreeMap::from([("ag-1".to_string(), until)])
+    );
+}

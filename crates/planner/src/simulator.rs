@@ -155,6 +155,11 @@ pub struct SimAccount {
     /// redeems), told apart from disabled or needing sign-in for reasons.
     #[serde(default)]
     pub resting: bool,
+    /// Its plan includes none of the models its provider is asked for:
+    /// inactive (serves nothing, never redeems), told apart from disabled or
+    /// needing sign-in for reasons.
+    #[serde(default)]
+    pub plan_excluded: bool,
 }
 
 impl SimAccount {
@@ -1260,6 +1265,7 @@ pub fn build_accounts_with_locks_and_priorities(
                 lanes,
                 lock_until: active_locks.get(&a.id).copied().filter(|u| *u > now),
                 resting,
+                plan_excluded: false,
             }
         })
         .collect()
@@ -1345,6 +1351,7 @@ pub(crate) mod tests {
             }],
             lock_until: None,
             resting: false,
+            plan_excluded: false,
         }
     }
 

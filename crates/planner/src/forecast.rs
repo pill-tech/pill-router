@@ -602,6 +602,7 @@ pub fn preview_reset_grant(input: &PlannerInput, grant_id: &str) -> Option<Reset
                 let ai = probe.grants[gi].account_index;
                 probe.accounts[ai].active = true;
                 probe.accounts[ai].resting = false;
+                probe.accounts[ai].plan_excluded = false;
                 let probed = probe.simulate(&at_now, false);
                 probed.events.into_iter().find(|e| e.grant_index == gi)
             } else {
@@ -621,6 +622,8 @@ pub fn preview_reset_grant(input: &PlannerInput, grant_id: &str) -> Option<Reset
         Some(a) if applied && inactive => {
             let mut s = if a.resting && enabled_and_signed_in(input, &a.id) {
                 "This account is set to rest: using this reset refills it, but nothing draws on it until it is back in rotation".to_string()
+            } else if a.plan_excluded && enabled_and_signed_in(input, &a.id) {
+                "This account's plan does not include the models in use: using this reset refills it, but nothing draws on it".to_string()
             } else {
                 "This account is turned off or needs sign-in: using this reset refills it, but nothing draws on it until it is active again".to_string()
             };

@@ -16,9 +16,11 @@ use pill_router_core::routing::{LockKind, PlannedTierKind, TierTarget, account_k
 use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
 use pill_router_planner::{
     AccountCapacity, AccountState, ApiProviderSpend, Calibration, FamilyShares, ForecastOptions,
-    PlannerInput, PoolCapacitySnapshot, RunwaySummary, build_detailed_forecast,
+    ModelLock, PlannerInput, PoolCapacitySnapshot, RunwaySummary, build_detailed_forecast,
     compute_capacity_with_demand, provider_name,
 };
+
+use pill_router_proxy::canonical::is_plan_exclusion_reason;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
 
@@ -154,6 +156,40 @@ impl ControlPlane {
                     .get(&account_key(&a.id), now)
                     .filter(|l| l.kind == LockKind::Hard && l.until > now)
                     .map(|l| (a.id.clone(), l.until))
+            })
+            .collect()
+    }
+
+    /// Hard locks on single models active now (account id -> canonical model
+    /// -> lock), for the planner: an account locked on every model its
+    /// provider is asked for serves none of that demand. A lock from a plan
+    /// that does not include the model is marked as such: the router re-arms
+    /// it on every try, so it never ends on its own.
+    pub(crate) fn hard_model_locks(&self) -> BTreeMap<String, BTreeMap<String, ModelLock>> {
+        let cfg = self.config.current();
+        let now = self.clock.now();
+        cfg.accounts
+            .iter()
+            .filter_map(|a| {
+                let prefix = format!("{}:", account_key(&a.id));
+                let locks: BTreeMap<String, ModelLock> = self
+                    .router
+                    .locks()
+                    .snapshot_prefix(&prefix, now)
+                    .into_iter()
+                    .filter(|(_, l)| l.kind == LockKind::Hard && l.until > now)
+                    .filter_map(|(key, l)| {
+                        let model = key.strip_prefix(&prefix)?.to_string();
+                        (!model.is_empty()).then(|| {
+                            let lock = ModelLock {
+                                until: l.until,
+                                plan_excluded: is_plan_exclusion_reason(&l.reason),
+                            };
+                            (model, lock)
+                        })
+                    })
+                    .collect();
+                (!locks.is_empty()).then(|| (a.id.clone(), locks))
             })
             .collect()
     }

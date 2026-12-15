@@ -22,6 +22,7 @@ use crate::calibration::{
     Calibration, CalibrationSource, WindowKind, nominal_tier_weight, tier_key,
 };
 use crate::demand::FamilyShares;
+use crate::model_locks::{model_lockouts, plan_excluded_accounts, with_model_lockouts};
 use crate::types::{PlannerInput, RunwaySummary};
 
 /// An account counts as low when it is ready with at most this much usable.
@@ -285,6 +286,9 @@ struct Gate {
     enabled: bool,
     needs_signin: bool,
     lock_until: Option<DateTime<Utc>>,
+    /// Its plan includes none of the models its provider is asked for:
+    /// locked with no end in sight.
+    plan_excluded: bool,
 }
 
 struct Evaluated {
@@ -308,7 +312,7 @@ fn gate_state(gate: &Gate) -> Option<AccountState> {
         Some(AccountState::Disabled)
     } else if gate.needs_signin {
         Some(AccountState::NeedsSignin)
-    } else if gate.lock_until.is_some() {
+    } else if gate.lock_until.is_some() || gate.plan_excluded {
         Some(AccountState::Locked)
     } else {
         None
@@ -431,7 +435,10 @@ fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) 
         } else {
             0.0
         };
-        if state == AccountState::Locked {
+        if state == AccountState::Locked && gate.plan_excluded {
+            // Nothing it serves comes back on its own: no unlock to wait for.
+            e.binding = Some("plan".into());
+        } else if state == AccountState::Locked {
             e.binding = Some("lock".into());
             e.unlock_at = gate.lock_until;
             e.unlock_adds = open;
@@ -620,7 +627,10 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
         } else {
             0.0
         };
-        if state == AccountState::Locked {
+        if state == AccountState::Locked && gate.plan_excluded {
+            // Nothing it serves comes back on its own: no unlock to wait for.
+            e.binding = Some("plan".into());
+        } else if state == AccountState::Locked {
             e.binding = Some("lock".into());
             e.unlock_at = gate.lock_until;
             e.unlock_adds = open;
@@ -746,12 +756,28 @@ pub fn compute_capacity_with_demand(
     family_demand: &FamilyShares,
 ) -> PoolCapacitySnapshot {
     let now = input.now;
+    // An account locked on every model its provider is asked for serves
+    // none of it: locked until the first of those locks ends, or for good
+    // when its plan excludes them all.
+    let lockouts = model_lockouts(input);
+    let locks = with_model_lockouts(active_locks, &lockouts);
+    let excluded = plan_excluded_accounts(&lockouts);
     let accounts: Vec<AccountCapacity> = input
         .accounts
         .iter()
         .map(|a| {
             let priority = priorities.get(&a.id).copied().unwrap_or_default();
-            account_capacity(a, input, calibration, active_locks, route_ranks, priority)
+            let gate = Gate {
+                enabled: a.enabled,
+                needs_signin: input
+                    .quotas
+                    .iter()
+                    .find(|q| q.account_id == a.id)
+                    .is_some_and(|q| q.needs_signin || q.validation_required),
+                lock_until: locks.get(&a.id).copied().filter(|u| *u > now),
+                plan_excluded: excluded.contains(&a.id),
+            };
+            account_capacity(a, input, calibration, gate, route_ranks, priority)
         })
         .collect();
     let mut providers_seen: Vec<SubscriptionProvider> = Vec::new();
@@ -775,17 +801,12 @@ fn account_capacity(
     a: &AccountConfig,
     input: &PlannerInput,
     calibration: &Calibration,
-    active_locks: &BTreeMap<String, DateTime<Utc>>,
+    gate: Gate,
     route_ranks: &BTreeMap<String, usize>,
     routing_priority: RoutingPriority,
 ) -> AccountCapacity {
     let now = input.now;
     let q = input.quotas.iter().find(|q| q.account_id == a.id);
-    let gate = Gate {
-        enabled: a.enabled,
-        needs_signin: q.is_some_and(|q| q.needs_signin || q.validation_required),
-        lock_until: active_locks.get(&a.id).copied().filter(|u| *u > now),
-    };
     let mut e = if a.provider == SubscriptionProvider::Antigravity {
         evaluate_antigravity(q, &gate, now)
     } else {

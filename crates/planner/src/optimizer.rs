@@ -61,6 +61,7 @@ use crate::calibration::{
     repeats_in_active_segment, tier_key,
 };
 use crate::demand::{DemandProfile, quota_observed_rates_with_history};
+use crate::model_locks::{model_lockouts, plan_excluded_accounts, with_model_lockouts};
 use crate::simulator::{
     DRY_FRAC, ProviderSeries, RedemptionEvent, Schedule, SimResult, WindowSel, World,
     attach_grants, build_accounts_with_locks_and_priorities, clear_targets, giveback_five_usd,
@@ -92,6 +93,11 @@ pub const DIP_SPILL_WINDOW_HOURS: usize = 24;
 pub const REACH_LIMIT_WINDOW_HOURS: i64 = 72;
 /// An account is "freshly reset" when more than this share of its week is ahead.
 pub const FRESH_RESET_AHEAD: f64 = 0.75;
+/// A grant that lapses inside the horizon can be a live rescue when its
+/// account is locked for longer than this (a 5h window), and redeeming now
+/// is still net-positive inside the horizon: a lock that ends sooner is a
+/// brief dip the expiry harvest outlasts.
+pub const LIVE_RESCUE_LONG_LOCK_HOURS: i64 = 5;
 /// The beam search ranks partial schedules by a discounted (net present)
 /// value: a dollar of shortfall avoided, or of grant wasted, this many hours
 /// out weighs half as much as one now. Rescuing a live outage then beats
@@ -387,6 +393,51 @@ fn usable_recoverable(
     Some(rec)
 }
 
+/// Which windows a grant would lift are drained on `acct`.
+struct DryWindows {
+    week_dry: bool,
+    five_dry: bool,
+}
+
+/// Whether the weekly and 5h windows `grant` clears on `acct` (its
+/// `targets`) are drained, at [`DRY_FRAC`].
+fn dry_windows(
+    acct: &crate::simulator::SimAccount,
+    grant: &pill_router_core::grants::BankedGrant,
+    targets: &[(usize, WindowSel)],
+) -> DryWindows {
+    let frac = |sel: WindowSel| {
+        targets
+            .iter()
+            .filter(|(_, s)| *s == sel)
+            .filter_map(|(l, s)| match s {
+                WindowSel::Five => acct.lanes[*l].five.as_ref(),
+                WindowSel::Week => acct.lanes[*l].week.as_ref(),
+            })
+            .map(|w| w.used_frac())
+            .fold(0.0f64, f64::max)
+    };
+    // A grant that hands its scoped use back to the base lane also lifts a
+    // drained base week (or 5h window), even while the scoped lane it clears
+    // is not full itself.
+    let base_frac = |sel: WindowSel| {
+        acct.base_lane()
+            .and_then(|b| match sel {
+                WindowSel::Five => acct.lanes[b].five.as_ref(),
+                WindowSel::Week => acct.lanes[b].week.as_ref(),
+            })
+            .map_or(0.0, |w| w.used_frac())
+    };
+    let base_week_dry = giveback_weekly_usd(acct, grant, targets) >= MIN_GAIN_USD
+        && base_frac(WindowSel::Week) >= DRY_FRAC;
+    let base_five_dry = giveback_five_usd(acct, grant, targets) >= MIN_GAIN_USD
+        && base_frac(WindowSel::Five) >= DRY_FRAC;
+    DryWindows {
+        week_dry: frac(WindowSel::Week) >= DRY_FRAC || base_week_dry,
+        five_dry: frac(WindowSel::Five) >= DRY_FRAC || base_five_dry,
+    }
+}
+
 /// Candidate redemption hours for grant slot `gi` from a traced simulation
 /// (the do-nothing baseline, or a partial schedule's own simulation).
 pub fn candidate_hours(
@@ -417,34 +468,7 @@ pub fn candidate_hours(
             prev_pool_dry = pool_dry;
             continue;
         };
-        let frac = |sel: WindowSel| {
-            targets
-                .iter()
-                .filter(|(_, s)| *s == sel)
-                .filter_map(|(l, s)| match s {
-                    WindowSel::Five => acct.lanes[*l].five.as_ref(),
-                    WindowSel::Week => acct.lanes[*l].week.as_ref(),
-                })
-                .map(|w| w.used_frac())
-                .fold(0.0f64, f64::max)
-        };
-        // A grant that hands its scoped use back to the base lane also lifts
-        // a drained base week (or 5h window), even while the scoped lane it
-        // clears is not full itself.
-        let base_frac = |sel: WindowSel| {
-            acct.base_lane()
-                .and_then(|b| match sel {
-                    WindowSel::Five => acct.lanes[b].five.as_ref(),
-                    WindowSel::Week => acct.lanes[b].week.as_ref(),
-                })
-                .map_or(0.0, |w| w.used_frac())
-        };
-        let base_week_dry = giveback_weekly_usd(acct, &g.grant, targets) >= MIN_GAIN_USD
-            && base_frac(WindowSel::Week) >= DRY_FRAC;
-        let base_five_dry = giveback_five_usd(acct, &g.grant, targets) >= MIN_GAIN_USD
-            && base_frac(WindowSel::Five) >= DRY_FRAC;
-        let week_dry = frac(WindowSel::Week) >= DRY_FRAC || base_week_dry;
-        let five_dry = frac(WindowSel::Five) >= DRY_FRAC || base_five_dry;
+        let DryWindows { week_dry, five_dry } = dry_windows(acct, &g.grant, targets);
         // 5h blips only count when they spill more onto paid API than tolerated:
         // the spill over the next day is compared with the per-day threshold.
         let dip_spill: f64 = series
@@ -583,14 +607,20 @@ enum LiveRescue {
 }
 
 /// Grant slot `gi` redeemed now on top of `node` (simulated as `sim`), when
-/// that is a live rescue: the grant does not lapse inside the horizon (a
-/// lapsing grant gets its own rescue and harvest candidates, and the
-/// no-redeem node it is judged against already pays its harvest cost), its
-/// provider is dry right now with a real shortfall (no paid fallback, or a
-/// next-day spill over the tolerated paid-API spend), the grant can be
-/// redeemed now, and doing so cuts this hour's spill and adds at least
-/// [`MIN_GAIN_USD`] of undiscounted net value. Such a grant is never deferred
-/// to a later hour chasing a bigger fill while the pool stays starved.
+/// that is a live rescue: its provider is dry right now with a real
+/// shortfall (no paid fallback, or a next-day spill over the tolerated
+/// paid-API spend), the grant can be redeemed now, and doing so cuts this
+/// hour's spill and adds at least [`MIN_GAIN_USD`] of undiscounted net
+/// value. Such a grant is never deferred to a later hour chasing a bigger
+/// fill while the pool stays starved.
+///
+/// A grant that lapses inside the horizon gets its own rescue and harvest
+/// candidates, so it is judged for a live rescue only when its account is
+/// out for longer than a 5h window right now: its week is drained, or a lock
+/// that the grant lifts runs past [`LIVE_RESCUE_LONG_LOCK_HOURS`]. It is then
+/// a live rescue only under the same tests as any other grant, net-positive
+/// inside the horizon included. A brief 5h dip with weekly room left keeps
+/// the expiry harvest, which spends the grant once the week drains instead.
 fn live_rescue(
     world: &World,
     obj: &Objective<'_>,
@@ -599,9 +629,6 @@ fn live_rescue(
     gi: usize,
     config: &PlannerConfig,
 ) -> LiveRescue {
-    if obj.expiring[gi] {
-        return LiveRescue::NotApplicable;
-    }
     let g = &world.grants[gi];
     let provider = world.accounts[g.account_index].provider;
     let Some(series) = sim.providers.get(&provider) else {
@@ -622,6 +649,17 @@ fn live_rescue(
     else {
         return LiveRescue::NotApplicable;
     };
+    if obj.expiring[gi] {
+        let targets = &obj.grant_targets[gi];
+        let week_dry = dry_windows(state, &g.grant, targets).week_dry;
+        let long_lock = !g.grant.requires_limit
+            && state
+                .lock_until
+                .is_some_and(|u| u > world.start + Duration::hours(LIVE_RESCUE_LONG_LOCK_HOURS));
+        if !week_dry && !long_lock {
+            return LiveRescue::NotApplicable;
+        }
+    }
     match usable_recoverable(world, g, state, 0, &obj.grant_targets[gi]) {
         Some(rec) if rec >= MIN_GAIN_USD => {}
         _ => return LiveRescue::NotApplicable,
@@ -818,14 +856,24 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
     ));
     let hours = input.effective_horizon_hours();
     demand.horizon_hours = hours as i64;
-    let accounts = build_accounts_with_locks_and_priorities(
+    // An account locked on every model its provider is asked for serves
+    // none of that demand: held back like an account-wide lock until the
+    // first of those locks ends, or for good when its plan excludes them all
+    // (a reset cannot add a model to a plan, so none is redeemed there).
+    let lockouts = model_lockouts(input);
+    let mut accounts = build_accounts_with_locks_and_priorities(
         &input.accounts,
         &input.quotas,
         &calibration,
         now,
-        &input.active_locks,
+        &with_model_lockouts(&input.active_locks, &lockouts),
         &input.routing_priorities,
     );
+    let excluded = plan_excluded_accounts(&lockouts);
+    for a in accounts.iter_mut().filter(|a| excluded.contains(&a.id)) {
+        a.active = false;
+        a.plan_excluded = true;
+    }
     let grants = attach_grants(&accounts, &input.grants);
     let world = World {
         start: now,
@@ -1029,6 +1077,9 @@ fn recommendations(
         if !acct.active {
             rec.reason = if acct.resting && enabled_and_signed_in(input, &acct.id) {
                 "This account is set to rest, so this grant waits.".into()
+            } else if acct.plan_excluded && enabled_and_signed_in(input, &acct.id) {
+                "This account's plan does not include the models in use, so this grant waits."
+                    .into()
             } else {
                 "The account is disabled or needs sign-in, so this grant waits.".into()
             };
