@@ -8,11 +8,15 @@
 //! vault and the account home.
 //!
 //! `POST /v1/grants/antigravity/feedback` reports how a leased token fared
-//! (`rate_limited`, `quota_exhausted`, `unauthorized`, `ok`), so the next
-//! grant rotates away from a limited account. A `quota_exhausted` outcome, or
-//! a `reason` carrying Antigravity's "Usage Limit Reached" banner, hard-locks
-//! the account until the reported reset (at most 7 days) and marks the
-//! model's quota window spent. Every issued token is remembered (as a SHA-256
+//! (`rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required`,
+//! `ok`), so the next grant rotates away from a limited account. A
+//! `quota_exhausted` outcome, or a `reason` carrying Antigravity's "Usage
+//! Limit Reached" banner, hard-locks the account until the reported reset (at
+//! most 7 days) and marks the model's quota window spent. A
+//! `validation_required` outcome, or a `reason` carrying Antigravity's
+//! "Verify your account to continue." banner, flags the account
+//! `validation_required` (as a quota poll does) until it is verified; links
+//! in a `reason` are kept without their query strings (sign-in tokens). Every issued token is remembered (as a SHA-256
 //! digest, never in plaintext) in a bounded in-memory [`LeaseLedger`], so
 //! feedback naming a leased token can only come from the caller it was leased
 //! to.
@@ -1548,12 +1552,12 @@ async fn feedback(
     let outcome = non_empty(req.outcome).unwrap_or_default();
     if !matches!(
         outcome.as_str(),
-        "rate_limited" | "quota_exhausted" | "unauthorized" | "ok"
+        "rate_limited" | "quota_exhausted" | "unauthorized" | "validation_required" | "ok"
     ) {
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `ok`",
+            "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required`, `ok`",
         );
     }
     if let Err(r) = admit_allowlist(&caller, model.as_deref()) {
@@ -1610,13 +1614,25 @@ async fn feedback(
             }
         }
     };
-    // The full reason is read for a quota banner and its reset time; only a
-    // bounded prefix is kept in the lock.
+    // The full reason is read for a harness banner and its reset time; only
+    // a bounded prefix, with every link's query string (one-time sign-in
+    // tokens) cut off, is kept in a lock or status.
     let raw_reason = non_empty(req.reason);
     let detail = raw_reason
         .as_deref()
-        .map(|r| r.chars().take(200).collect::<String>())
+        .map(|r| {
+            pill_router_acp::protocol::redact_url_queries(r)
+                .chars()
+                .take(200)
+                .collect::<String>()
+        })
         .unwrap_or_default();
+    // Antigravity's verification banner means the same, whatever outcome
+    // the lessee filed it under.
+    let validation_banner = raw_reason
+        .as_deref()
+        .is_some_and(pill_router_acp::protocol::is_harness_validation_banner);
+    let validation = outcome == "validation_required" || (outcome != "ok" && validation_banner);
     let reason = |prefix: &str| {
         if detail.is_empty() {
             prefix.to_string()
@@ -1626,6 +1642,40 @@ async fn feedback(
     };
 
     match outcome.as_str() {
+        _ if validation => {
+            // As a poll or a grant's project lookup flags it: the account is
+            // out of every grant and route until it is verified.
+            let now = s.pool.now();
+            let summary = pill_router_acp::protocol::HARNESS_VALIDATION_SUMMARY;
+            let safe_reason = if detail.is_empty() || validation_banner {
+                summary.to_string()
+            } else {
+                format!("{summary}: {detail}")
+            };
+            let mut q = s
+                .pool
+                .quotas()
+                .get(&account_id)
+                .unwrap_or_else(|| AccountQuota::new(&account_id, AG, now));
+            q.validation_required = true;
+            q.updated_at = now;
+            s.pool.quotas().upsert(q);
+            if let Err(e) = set_account_status_noting_signin(
+                &s.db,
+                &account_id,
+                "validation_required",
+                Some(&safe_reason),
+                now,
+            ) {
+                tracing::warn!(account = %account_id, error = %e, "could not store validation_required status");
+            }
+            unbind();
+            tracing::info!(
+                account = %account_id,
+                outcome = %outcome,
+                "Antigravity grant reported account verification required"
+            );
+        }
         "rate_limited" | "quota_exhausted" => {
             let now = s.pool.now();
             let is_banner = raw_reason
@@ -1747,11 +1797,11 @@ async fn feedback(
         }
     }
     let locked = s.pool.locks().get(&key, s.pool.now()).is_some();
-    (
-        StatusCode::OK,
-        axum::Json(json!({"ok": true, "account_id": account_id, "locked": locked})),
-    )
-        .into_response()
+    let mut body = json!({"ok": true, "account_id": account_id, "locked": locked});
+    if validation {
+        body["validation_required"] = json!(true);
+    }
+    (StatusCode::OK, axum::Json(body)).into_response()
 }
 
 #[cfg(test)]

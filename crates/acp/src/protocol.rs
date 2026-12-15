@@ -41,6 +41,9 @@ pub mod codes {
     pub const QUOTA_EXHAUSTED: i64 = -32003;
     /// Unknown session id.
     pub const SESSION_NOT_FOUND: i64 = -32004;
+    /// The provider wants the account verified (e.g. Google account
+    /// verification for Antigravity) before it serves.
+    pub const VALIDATION_REQUIRED: i64 = -32005;
 }
 
 /// JSON-RPC id: number or string.
@@ -458,6 +461,109 @@ pub fn harness_quota_banner(provider: SubscriptionProvider, update: &Value) -> O
         .map(str::to_string)
 }
 
+/// First line of the banner Antigravity's ACP server sends, as a plain
+/// `agent_message_chunk`, when Google wants the account verified before it
+/// serves inference (instead of an error frame or a JSON-RPC error).
+const ANTIGRAVITY_VALIDATION_TITLE: &str = "verify your account to continue.";
+/// Start of the banner line carrying the verification link.
+const ANTIGRAVITY_VALIDATION_LINK: &str = "verify your account:";
+/// Host the verification link must point at.
+const ANTIGRAVITY_VALIDATION_HOST: &str = "https://accounts.google.com/";
+
+/// Fixed, safe description of Antigravity's verification banner. The banner
+/// itself carries a one-time sign-in link (its query string holds a `plt=`
+/// token): it is never stored, logged or shown to a client; this is.
+pub const HARNESS_VALIDATION_SUMMARY: &str = "Google account verification required";
+
+/// Whether `text` is Antigravity's account-verification banner: its first
+/// non-empty line is exactly "Verify your account to continue." and a later
+/// non-empty line starts with "Verify your account:" and holds a
+/// `https://accounts.google.com/` link. Matched case-insensitively but
+/// anchored on both parts, so assistant prose about verifying accounts never
+/// matches. Like [`is_harness_quota_banner`], `text` is one whole
+/// `agent_message_chunk`; chunks are not stitched together.
+pub fn is_harness_validation_banner(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case(ANTIGRAVITY_VALIDATION_TITLE)
+        && lines.any(|l| {
+            let l = l.to_ascii_lowercase();
+            l.starts_with(ANTIGRAVITY_VALIDATION_LINK) && l.contains(ANTIGRAVITY_VALIDATION_HOST)
+        })
+}
+
+/// The text of `update` when it is an `agent_message_chunk` holding the
+/// Antigravity account-verification banner and `provider` is Antigravity.
+/// The text holds a sign-in token: callers keep it out of every record (see
+/// [`HARNESS_VALIDATION_SUMMARY`]).
+pub fn harness_validation_banner(provider: SubscriptionProvider, update: &Value) -> Option<String> {
+    if provider != SubscriptionProvider::Antigravity
+        || update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk")
+    {
+        return None;
+    }
+    update
+        .pointer("/content/text")
+        .and_then(Value::as_str)
+        .filter(|t| is_harness_validation_banner(t))
+        .map(str::to_string)
+}
+
+/// `text` with the query string and fragment of every `http(s)://` link cut
+/// off (replaced by `?[redacted]`) and any bare `plt=` value masked, so
+/// one-time sign-in tokens never reach a lock reason, log or stored error.
+pub fn redact_url_queries(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let start = match (lower.find("http://"), lower.find("https://")) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+        out.push_str(&rest[..start]);
+        let url_and_after = &rest[start..];
+        let end = url_and_after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+            .unwrap_or(url_and_after.len());
+        let url = &url_and_after[..end];
+        match url.find(['?', '#']) {
+            Some(q) => {
+                out.push_str(&url[..q]);
+                out.push_str("?[redacted]");
+            }
+            None => out.push_str(url),
+        }
+        rest = &url_and_after[end..];
+    }
+    out.push_str(rest);
+    mask_bare_plt(&out)
+}
+
+/// Mask the value of every `plt=` parameter outside a link (see
+/// [`redact_url_queries`]).
+fn mask_bare_plt(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(off) = lower[i..].find("plt=") {
+        let at = i + off + "plt=".len();
+        out.push_str(&text[i..at]);
+        let end = text[at..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+            .map_or(text.len(), |e| at + e);
+        if end > at {
+            out.push_str("[redacted]");
+        }
+        i = end;
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
 /// When a quota banner says the limit resets "in 3 days, 59 minutes" (or
 /// "resets in 1 day, 2 hours, 5 minutes", "reset in 45 minutes", ...), the
 /// moment that happens counted from `now`. Units are days, hours, minutes and
@@ -683,6 +789,111 @@ mod tests {
         ] {
             assert!(quota_signal(AG, &chunk(part)).is_none(), "{part:?}");
         }
+    }
+
+    const VALIDATION_BANNER: &str = "Verify your account to continue.\n\nVerify your account: https://accounts.google.com/v3/signin/continue?plt=SECRETPLT123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
+
+    #[test]
+    fn antigravity_validation_banner_is_detected() {
+        const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+        let chunk = |t: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}});
+        assert!(is_harness_validation_banner(VALIDATION_BANNER));
+        assert_eq!(
+            harness_validation_banner(AG, &chunk(VALIDATION_BANNER)).as_deref(),
+            Some(VALIDATION_BANNER)
+        );
+        // Case and surrounding whitespace do not matter.
+        for variant in [
+            format!("\n  {}  \n", VALIDATION_BANNER.to_uppercase()),
+            VALIDATION_BANNER.to_lowercase(),
+            VALIDATION_BANNER.replace("\n\n", "\r\n   \r\n\t"),
+        ] {
+            assert!(
+                harness_validation_banner(AG, &chunk(&variant)).is_some(),
+                "{variant:?}"
+            );
+        }
+        // It is not a quota banner, and a quota banner is not this.
+        assert!(!is_harness_quota_banner(VALIDATION_BANNER));
+        assert!(quota_signal(AG, &chunk(VALIDATION_BANNER)).is_none());
+        assert!(!is_harness_validation_banner(
+            "Usage Limit Reached\n\nYou have reached your current quota for this period."
+        ));
+    }
+
+    #[test]
+    fn validation_banner_is_antigravity_only() {
+        let chunk = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": VALIDATION_BANNER}});
+        for p in [
+            SubscriptionProvider::ClaudeCode,
+            SubscriptionProvider::Codex,
+            SubscriptionProvider::Muse,
+        ] {
+            assert!(harness_validation_banner(p, &chunk).is_none(), "{p}");
+        }
+        // Only message chunks are inspected.
+        const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+        for kind in ["agent_thought_chunk", "user_message_chunk", "error"] {
+            let u = json!({"sessionUpdate": kind, "content": {"type": "text", "text": VALIDATION_BANNER}});
+            assert!(harness_validation_banner(AG, &u).is_none(), "{kind}");
+        }
+        let no_text = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "image"}});
+        assert!(harness_validation_banner(AG, &no_text).is_none());
+    }
+
+    #[test]
+    fn prose_and_partial_validation_banners_do_not_match() {
+        for text in [
+            // Prose about verification.
+            "To keep using the service, verify your account to continue.",
+            "Verify your account to continue. Here is how Google's flow works.",
+            "Here is the banner:\nVerify your account to continue.\n\nVerify your account: https://accounts.google.com/x",
+            "Verify your account to continue.\n\nYou can verify your account at https://accounts.google.com/.",
+            // Title only, link only, or a link elsewhere.
+            "Verify your account to continue.",
+            "Verify your account to continue.\n\n",
+            "\n\nVerify your account: https://accounts.google.com/v3/signin/continue?plt=x",
+            "Verify your account to continue.\n\nVerify your account: https://example.com/accounts.google.com",
+            "Verify your account to continue.\n\nVerify your account: http://accounts.google.com/v3",
+            "Verify your account to continue.\n\nVerify your account:",
+            // The link line must come after the title, not before it.
+            "Verify your account: https://accounts.google.com/x\nVerify your account to continue.",
+            "",
+        ] {
+            assert!(!is_harness_validation_banner(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn url_queries_and_plt_tokens_are_redacted() {
+        let r = redact_url_queries(VALIDATION_BANNER);
+        assert!(!r.contains("SECRETPLT123"), "{r}");
+        assert!(!r.contains("continue="), "{r}");
+        assert!(
+            r.contains("https://accounts.google.com/v3/signin/continue?[redacted]"),
+            "{r}"
+        );
+        assert!(r.starts_with("Verify your account to continue."), "{r}");
+        // Several links, mixed case scheme, fragments, quotes.
+        let r = redact_url_queries(
+            "see HTTPS://a.example/x?token=abc and \"http://b.example/#frag\" then https://c.example/plain.",
+        );
+        assert_eq!(
+            r,
+            "see HTTPS://a.example/x?[redacted] and \"http://b.example/?[redacted]\" then https://c.example/plain."
+        );
+        // A bare `plt=` value outside a link is masked too.
+        assert_eq!(
+            redact_url_queries("token PLT=abc123&next=1; plt=xyz"),
+            "token PLT=[redacted]&next=1; plt=[redacted]"
+        );
+        assert_eq!(redact_url_queries("plt="), "plt=");
+        assert_eq!(redact_url_queries("nothing to hide"), "nothing to hide");
+        // Non-ASCII text around links survives intact.
+        assert_eq!(
+            redact_url_queries("ünïcode https://x.example/a?b=c ✓"),
+            "ünïcode https://x.example/a?[redacted] ✓"
+        );
     }
 
     #[test]
