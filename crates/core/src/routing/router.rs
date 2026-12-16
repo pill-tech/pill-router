@@ -583,7 +583,14 @@ impl ModelPoolRouter {
                             excluded.insert(key, r);
                             continue;
                         }
-                        let elig = match self.quotas.get(&acct.id) {
+                        // A Workspace plan refuses third-party models even
+                        // before its first poll (`with_plan_exclusions`).
+                        let quota = crate::quota::with_plan_exclusions(
+                            acct,
+                            self.quotas.get(&acct.id),
+                            now,
+                        );
+                        let elig = match quota {
                             Some(q) => q.eligibility(&canonical, now),
                             None => Eligibility {
                                 eligible: true,
@@ -3055,6 +3062,49 @@ mod tests {
         ));
         assert_eq!(plan.chain(), keys(&["s1", "s2", "t2", "t3", "x1"]));
         assert!(reasons_with(&plan, "same org").is_empty());
+    }
+
+    #[test]
+    fn an_unpolled_workspace_account_is_never_routed_third_party_models() {
+        let c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "ws"
+            provider = "antigravity"
+            plan_tier = "ws-gemini-teams-premium-tier"
+            [[accounts]]
+            id = "ultra"
+            provider = "antigravity"
+            plan_tier = "g1-ultra-tier"
+
+            [[models]]
+            model = "claude-opus-5-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "antigravity" }
+            [[models]]
+            model = "gemini-4-neon-high"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "antigravity" }
+            "#,
+        )
+        .unwrap();
+        // Neither account has been polled yet.
+        let r = ModelPoolRouter::new(Arc::new(ManualClock::new(t0())));
+        let plan = r.plan_readonly(&c, M, None).unwrap();
+        assert_eq!(plan.chain(), keys(&["ultra"]));
+        assert!(
+            plan.tiers[0].skipped.contains(&(
+                "acct:ws".to_string(),
+                crate::quota::PLAN_NOT_INCLUDED.to_string()
+            )),
+            "{:?}",
+            plan.tiers[0].skipped
+        );
+        // Gemini still routes to it (unmetered).
+        let plan = r.plan_readonly(&c, "gemini-4-neon-high", None).unwrap();
+        let mut chain = plan.chain();
+        chain.sort();
+        assert_eq!(chain, keys(&["ultra", "ws"]));
     }
 
     #[test]

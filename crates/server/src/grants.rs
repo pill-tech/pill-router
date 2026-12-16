@@ -856,7 +856,14 @@ fn verdict(
     model: Option<&str>,
     now: DateTime<Utc>,
 ) -> QuotaVerdict {
-    match pool.quotas().get(id) {
+    // A Workspace plan refuses third-party models even before its first
+    // poll, as the router does.
+    let q = pool.quotas().get(id);
+    let q = match cfg.account(id) {
+        Some(a) => pill_router_core::quota::with_plan_exclusions(a, q, now),
+        None => q,
+    };
+    match q {
         Some(q) => match model {
             Some(m) => model_verdict(&q, m, now),
             None => overall_verdict(&q, &served_models(cfg, id), now),
@@ -2175,6 +2182,36 @@ mod tests {
             &["gemini-4-hydrogen-high", "mystery-model"],
             now,
         );
+        assert!(v.eligible && !v.lacks_family);
+    }
+
+    #[test]
+    fn an_unpolled_workspace_account_is_refused_third_party_models() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "ws"
+            provider = "antigravity"
+            plan_tier = "ws-gemini-teams-premium-tier"
+            [[accounts]]
+            id = "ultra"
+            provider = "antigravity"
+            plan_tier = "g1-ultra-tier"
+            "#,
+        )
+        .unwrap();
+        let now = Utc::now();
+        // No poll yet for either account.
+        let pool =
+            ModelPoolRouter::new(std::sync::Arc::new(pill_router_core::ManualClock::new(now)));
+        for m in ["claude-opus-5-5", "gpt-6"] {
+            let v = verdict(&pool, &cfg, "ws", Some(m), now);
+            assert!(!v.eligible, "{m}");
+            assert!(!v.exhausted, "{m}: never a rate limit");
+            assert!(v.lacks_family, "{m}");
+            assert!(verdict(&pool, &cfg, "ultra", Some(m), now).eligible, "{m}");
+        }
+        let v = verdict(&pool, &cfg, "ws", Some("gemini-4-neon-high"), now);
         assert!(v.eligible && !v.lacks_family);
     }
 

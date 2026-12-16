@@ -99,6 +99,33 @@ pub fn plan_not_included_marker(family: &str) -> QuotaBucket {
     b
 }
 
+/// The quota routing reads for `account`, from its polled quota `q`. A
+/// Google Workspace Antigravity plan ([`is_workspace_plan_tier`]) has no
+/// third-party models in its base quota: while no poll has reported that
+/// family (a new account, or one not polled since a restart), its
+/// [`PLAN_NOT_INCLUDED`] marker stands in, so Claude and GPT are refused
+/// before the first poll as after it (never billed pay-as-you-go). Every
+/// other account's quota is returned as it is.
+pub fn with_plan_exclusions(
+    account: &crate::config::AccountConfig,
+    q: Option<AccountQuota>,
+    now: DateTime<Utc>,
+) -> Option<AccountQuota> {
+    let workspace = account.provider == SubscriptionProvider::Antigravity
+        && is_workspace_plan_tier(&account.plan_tier);
+    let reported = q.as_ref().is_some_and(|q| {
+        q.buckets
+            .iter()
+            .any(|b| b.key.scope.as_deref() == Some(ANTIGRAVITY_CLAUDE_GPT))
+    });
+    if !workspace || reported {
+        return q;
+    }
+    let mut q = q.unwrap_or_else(|| AccountQuota::new(&account.id, account.provider, now));
+    q.upsert_bucket(plan_not_included_marker(ANTIGRAVITY_CLAUDE_GPT));
+    Some(q)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum BucketKind {
@@ -1978,6 +2005,56 @@ mod tests {
             Some(now() + Duration::days(4)),
         ));
         q
+    }
+
+    #[test]
+    fn a_workspace_plan_excludes_third_party_models_before_its_first_poll() {
+        let now = Utc::now();
+        let account = |tier: &str| crate::config::AccountConfig {
+            id: "g".into(),
+            provider: SubscriptionProvider::Antigravity,
+            label: String::new(),
+            enabled: true,
+            http_oauth_enabled: false,
+            plan_tier: tier.into(),
+            priority: 0,
+            weight: 1,
+        };
+        let ws = account("ws-gemini-teams-premium-tier");
+        let q = with_plan_exclusions(&ws, None, now).expect("a stand-in quota");
+        assert_eq!(q.buckets.len(), 1);
+        assert!(is_plan_not_included(&q.buckets[0]));
+        for model in ["claude-opus-5-5", "gpt-6"] {
+            let e = q.eligibility(model, now);
+            assert!(!e.eligible, "{model}");
+            assert_eq!(e.reason.as_deref(), Some(PLAN_NOT_INCLUDED), "{model}");
+        }
+        assert!(q.eligibility("gemini-4-neon-high", now).eligible);
+
+        // A poll that reported the family wins; one that did not gets the marker.
+        let mut polled = AccountQuota::new("g", SubscriptionProvider::Antigravity, now);
+        polled.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            20.0,
+            None,
+        ));
+        let q = with_plan_exclusions(&ws, Some(polled.clone()), now).unwrap();
+        assert_eq!(q.buckets.len(), 2);
+        assert!(!q.eligibility("claude-opus-5-5", now).eligible);
+        let mut reported = polled.clone();
+        reported.upsert_bucket(plan_not_included_marker(ANTIGRAVITY_CLAUDE_GPT));
+        assert_eq!(
+            with_plan_exclusions(&ws, Some(reported.clone()), now),
+            Some(reported)
+        );
+
+        // Any other plan, or no quota at all for one, is left as it is.
+        let ultra = account("g1-ultra-tier");
+        assert_eq!(with_plan_exclusions(&ultra, None, now), None);
+        assert_eq!(
+            with_plan_exclusions(&ultra, Some(polled.clone()), now),
+            Some(polled)
+        );
     }
 
     #[test]

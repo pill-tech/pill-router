@@ -2,9 +2,12 @@ import { ApiError } from "./errors"
 
 export { ApiError }
 
+/** `?demo=1` runs the portal on its built-in demo; `?demo=workspace` on the demo's Workspace QA scenario. */
+export const DEMO_VALUES: readonly string[] = ["1", "workspace"]
+
 export const isDemo = (() => {
   if (typeof window === "undefined") return false
-  return new URLSearchParams(window.location.search).get("demo") === "1"
+  return DEMO_VALUES.includes(new URLSearchParams(window.location.search).get("demo") ?? "")
 })()
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE"

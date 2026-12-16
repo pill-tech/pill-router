@@ -683,7 +683,8 @@ struct MergedSummary {
 
 /// Merge the endpoints' quota summaries (endpoint order; `primary` is the
 /// index of the endpoint whose `loadCodeAssist` named `plan_tier`; `stored`
-/// is the plan the account last had).
+/// is the plan the account last had, passed only while some endpoint named
+/// no plan: see [`stored_plan_stand_in`]).
 ///
 /// Google's two endpoints disagree on Google Workspace plans: the endpoint
 /// Antigravity really uses names the paid plan and reports a Gemini group
@@ -692,8 +693,8 @@ struct MergedSummary {
 /// quota. So:
 /// - the plan is paid when any endpoint names a paid plan, when an endpoint
 ///   that named no plan answers with the Workspace shape (an unmetered Gemini
-///   group next to a pay-as-you-go third-party group), or, while an endpoint
-///   named no plan, when the stored plan is paid ([`MergedSummary::plan`]);
+///   group next to a pay-as-you-go third-party group), or when the stored
+///   plan standing in is paid ([`MergedSummary::plan`]);
 /// - an endpoint naming a free plan while the plan is paid is dropped;
 /// - on a Workspace plan (`ws-*`) an endpoint naming another plan is
 ///   dropped, and Hydrogen-only groups never count;
@@ -707,6 +708,20 @@ struct MergedSummary {
 /// Workspace plan with that summary or a pay-as-you-go third-party group,
 /// and on any other plan only when a pay-as-you-go third-party group stands
 /// in for it (no endpoint reported a third-party bucket).
+/// The account's stored plan, standing in for the plan while some
+/// endpoint's `loadCodeAssist` named none (it failed, or answered without
+/// one): one endpoint's hiccup never turns a stored paid or Workspace plan
+/// into the `free-tier` another endpoint names. When every endpoint named a
+/// plan, theirs is the answer (a real downgrade shows).
+fn stored_plan_stand_in<'a>(
+    tiers: &[Option<String>],
+    endpoints: usize,
+    stored: Option<&'a str>,
+) -> Option<&'a str> {
+    let unnamed = tiers.len() < endpoints || tiers.iter().any(Option::is_none);
+    stored.map(str::trim).filter(|t| unnamed && !t.is_empty())
+}
+
 fn merge_endpoint_summaries(
     plan_tier: Option<&str>,
     stored: Option<&str>,
@@ -715,13 +730,12 @@ fn merge_endpoint_summaries(
 ) -> MergedSummary {
     use crate::account_identity::is_unpaid_plan;
     let is_paid = |t: &str| !is_unpaid_plan(Some(t));
-    let unnamed = answers.iter().any(|(_, s)| s.tier.is_none());
     let named_paid = plan_tier
         .into_iter()
         .chain(answers.iter().filter_map(|(_, s)| s.tier.as_deref()))
         .find(|t| is_paid(t));
     let plan = named_paid
-        .or(stored.filter(|t| unnamed && is_paid(t)))
+        .or(stored.filter(|t| is_paid(t)))
         .map(str::to_string);
     let workspace_shape = answers
         .iter()
@@ -1404,7 +1418,7 @@ impl AntigravityPoller {
             }
             let merged = merge_endpoint_summaries(
                 plan_tier.as_deref(),
-                Some(account.plan_tier.as_str()).filter(|t| !t.trim().is_empty()),
+                stored_plan_stand_in(&tiers, endpoints.len(), Some(account.plan_tier.as_str())),
                 primary,
                 answers,
             );
@@ -3722,6 +3736,41 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_workspace_plan_stands_in_only_while_an_endpoint_named_none() {
+        let ws = Some("ws-gemini-teams-premium-tier");
+        let free = Some("free-tier".to_string());
+        let named = Some("ws-gemini-teams-premium-tier".to_string());
+        // Daily's loadCodeAssist failed (or named nothing): the stored plan
+        // stands in, so prod's `free-tier` is never persisted over it.
+        assert_eq!(stored_plan_stand_in(&[None, free.clone()], 2, ws), ws);
+        assert_eq!(stored_plan_stand_in(&[free.clone()], 2, ws), ws);
+        // Every endpoint named a plan: theirs is the answer.
+        assert_eq!(
+            stored_plan_stand_in(&[free.clone(), free.clone()], 2, ws),
+            None
+        );
+        assert_eq!(stored_plan_stand_in(&[named, free.clone()], 2, ws), None);
+        // Nothing stored: nothing stands in.
+        assert_eq!(
+            stored_plan_stand_in(&[None, free.clone()], 2, Some(" ")),
+            None
+        );
+
+        // Daily down entirely, prod naming `free-tier` with the Starter
+        // Quota: the stored Workspace plan wins, and the Starter Quota is
+        // dropped (so the poll falls back instead of reading 100% Gemini).
+        let m = merge_endpoint_summaries(
+            Some("free-tier"),
+            stored_plan_stand_in(&[None, free], 2, ws),
+            Some(1),
+            vec![(1, ep(Some("free-tier"), starter_quota()))],
+        );
+        assert_eq!(m.plan.as_deref(), ws);
+        assert!(!has_gemini(&m.buckets));
+        assert_eq!(m.dropped, 1);
+    }
+
+    #[test]
     fn a_failed_daily_plan_lookup_never_brings_back_the_starter_quota() {
         // Daily's loadCodeAssist failed while its summary answered; prod
         // named `free-tier` (and won the plan) with the Starter Quota.
@@ -3771,11 +3820,11 @@ mod tests {
         assert!(m.unmetered);
         assert_eq!(m.plan.as_deref(), Some(ws));
 
-        // A really free account (both endpoints say so) keeps its Starter
-        // Quota, whatever plan was stored.
+        // A really free account (both endpoints say so, so no stored plan
+        // stands in) keeps its Starter Quota.
         let m = merge_endpoint_summaries(
             Some("free-tier"),
-            Some(ws),
+            None,
             Some(0),
             vec![
                 (0, ep(Some("free-tier"), starter_quota())),

@@ -1,4 +1,5 @@
 import { useSyncExternalStore, type AnchorHTMLAttributes, type MouseEvent } from "react"
+import { DEMO_VALUES } from "../api/client"
 
 const subs = new Set<() => void>()
 const subscribe = (fn: () => void) => {
@@ -23,7 +24,8 @@ function withKeptParams(to: string): string {
   const [path, query = ""] = to.split("?")
   const keep = new URLSearchParams(query)
   const cur = new URLSearchParams(window.location.search)
-  if (cur.get("demo") === "1" && !keep.has("demo")) keep.set("demo", "1")
+  const demo = cur.get("demo")
+  if (demo && DEMO_VALUES.includes(demo) && !keep.has("demo")) keep.set("demo", demo)
   const s = keep.toString()
   return s ? `${path}?${s}` : (path ?? "/")
 }

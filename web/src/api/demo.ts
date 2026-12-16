@@ -333,36 +333,25 @@ const USAGE: ModelUsageSeed[] = [
 ]
 
 /**
- * QA scenarios for states the default fleet never reaches, picked with `?demo=1&ag=...` (the defaults stay as they are):
- * - `lead`: Gemini spent on every metered Antigravity account while every other provider keeps room, so
- *   Antigravity (Gemini) leads the runway and the "All providers" forecast charts that lane.
- * - `unmetered`: every Antigravity account on a Workspace plan, so the Gemini lane reports no quota at all.
+ * The Workspace QA scenario, `?demo=workspace` (`?demo=1` keeps the default fleet as it is): every Antigravity account
+ * on a Google Workspace plan, so the Gemini lane is all unmetered (no quota known, no third-party lane), while every
+ * other provider keeps room. Unmetered accounts serve no forecast Gemini, so Antigravity (Gemini) runs dry first and
+ * leads the forecast: the default "All providers" chart shows that lane only.
  */
-type AgScenario = "lead" | "unmetered" | null
-
-function agScenario(): AgScenario {
-  if (typeof window === "undefined") return null
-  const v = new URLSearchParams(window.location.search).get("ag")
-  return v === "lead" || v === "unmetered" ? v : null
-}
-
-function scenarioSeed(s: Seed, scenario: AgScenario): Seed {
-  if (scenario === "unmetered") {
-    if (s.provider !== "antigravity") return s
+function workspaceScenarioSeed(s: Seed): Seed {
+  if (s.provider === "antigravity") {
     const marker = bucket("family_seven_day:claude_gpt", 100, 0, { resets_at: null, eligible: false, ineligible_reason: PLAN_NOT_INCLUDED })
     return { id: s.id, provider: s.provider, label: s.label, plan: "ws-gemini-teams-premium-tier", buckets: [marker] }
   }
-  if (scenario === "lead") {
-    if (s.provider === "antigravity") return { ...s, buckets: s.buckets?.map((b) => (b.key.endsWith(":gemini") ? { ...b, used_pct: 100 } : b)) }
-    return { ...s, lockH: undefined, hardLockH: undefined, buckets: s.buckets?.map((b) => ({ ...b, used_pct: Math.min(b.used_pct, 40) })) }
-  }
-  return s
+  return { ...s, lockH: undefined, hardLockH: undefined, buckets: s.buckets?.map((b) => ({ ...b, used_pct: Math.min(b.used_pct, 40) })) }
 }
+
+const workspaceScenario = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "workspace"
 
 // ---------------------------------------------------------------- mutable state
 
 const state = {
-  accounts: SEEDS.map((s) => seedAccount(scenarioSeed(s, agScenario()))),
+  accounts: SEEDS.map((s) => seedAccount(workspaceScenario ? workspaceScenarioSeed(s) : s)),
   providers: PROVIDER_SEEDS.map(seedProvider),
   routes: structuredClone(ROUTES),
   discovered: structuredClone(DISCOVERED),
