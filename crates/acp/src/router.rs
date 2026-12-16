@@ -37,6 +37,9 @@ use pill_router_core::routing::{
     TRANSIENT_ESCALATION_THRESHOLD, account_key, account_model_key, skip_is_harness_rejection,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
+use pill_router_core::usage_study::{
+    LedgerKind, NewLedgerEntry, SOURCE_DATA_PLANE, quoted_error_field,
+};
 use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1463,6 +1466,48 @@ impl AcpRouter {
         });
     }
 
+    /// Usage study: a data-plane turn hit a quota limit (`QUOTA_EXHAUSTED`
+    /// or Antigravity's "Usage Limit Reached" banner). Written once per
+    /// limit: not again while the account (or this model on it) is already
+    /// hard locked. Called under `lock_notes`, before the lock is installed.
+    fn record_limit_event(
+        &self,
+        model: &str,
+        account_id: &str,
+        reason: &str,
+        resets_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) {
+        let hard = |k: &str| {
+            self.pool
+                .locks()
+                .get(k, now)
+                .is_some_and(|l| l.kind == LockKind::Hard)
+        };
+        if hard(&account_key(account_id)) || hard(&account_model_key(account_id, model)) {
+            return;
+        }
+        let mut e = NewLedgerEntry::new(now, LedgerKind::Limit, SOURCE_DATA_PLANE, account_id);
+        e.model = Some(model.to_string());
+        e.reason = Some(
+            if is_harness_quota_banner(reason) {
+                "usage_limit_reached"
+            } else {
+                "quota_exhausted"
+            }
+            .to_string(),
+        );
+        e.quota_reset_delay = quoted_error_field(reason, "quotaResetDelay");
+        e.quota_reset_timestamp = quoted_error_field(reason, "quotaResetTimeStamp")
+            .or_else(|| resets_at.map(|r| r.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
+        e.message = Some(reason.to_string());
+        e.lock_kind = Some("hard".into());
+        e.lock_until = resets_at;
+        if let Err(err) = self.db.insert_ledger_entry(&e) {
+            tracing::debug!(account = %account_id, error = %err, "usage study: limit row not written");
+        }
+    }
+
     fn lock_account(
         &self,
         model: &str,
@@ -1478,6 +1523,9 @@ impl AcpRouter {
         // Each pause is logged once: not again for every session that runs
         // into the same limit while the account is already paused for it.
         let notes = self.lock_notes.lock();
+        if kind == LockKind::Hard {
+            self.record_limit_event(model, account_id, reason, resets_at, now);
+        }
         if kind == LockKind::Hard {
             if let Some(news) = self.pause_scoped_weekly(model, account_id, now, resets_at) {
                 drop(notes);

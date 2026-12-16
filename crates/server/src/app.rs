@@ -204,6 +204,26 @@ pub fn flush_affinity(db: &Database, pool: &ModelPoolRouter) {
 /// How often binding changes are written to storage.
 pub const AFFINITY_FLUSH_SECS: u64 = 5;
 
+/// How often (in minutes of the maintenance loop) the usage study tables
+/// are compacted.
+const USAGE_STUDY_COMPACT_EVERY_MINUTES: u64 = 60;
+
+/// Age out, thin and cap the usage study tables; a failure is logged.
+fn compact_usage_study(db: &Database, now: chrono::DateTime<chrono::Utc>) {
+    match db.compact_usage_study(now) {
+        Ok(c) if c.expired + c.thinned + c.capped > 0 => {
+            tracing::info!(
+                expired = c.expired,
+                thinned = c.thinned,
+                capped = c.capped,
+                "usage study tables compacted"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "usage study compaction failed"),
+    }
+}
+
 /// Open storage + vault and construct every service.
 pub fn bootstrap(
     config: ConfigStore,
@@ -228,6 +248,11 @@ pub fn bootstrap(
     seed_storage(&cfg, &db, &vault)?;
 
     let pool = Arc::new(ModelPoolRouter::new(clock.clone()));
+    // Usage study: every lock install and early release on an account is
+    // written to the lease ledger (observational only).
+    pool.locks().set_observer(Arc::new(
+        pill_router_core::usage_study::LedgerLockRecorder::new(db.clone(), clock.clone()),
+    ));
     restore_quotas(&cfg, &db, &pool, &clock)?;
     restore_affinity(&cfg, &db, &pool, &clock);
     restore_catalog(&cfg, &db, &pool, &clock);
@@ -558,7 +583,15 @@ pub async fn serve(
         let signatures = services.proxy.signatures.clone();
         let db = services.db.clone();
         tokio::spawn(async move {
+            let mut minutes: u64 = 0;
             loop {
+                // The usage study tables are compacted at start and hourly.
+                if minutes % USAGE_STUDY_COMPACT_EVERY_MINUTES == 0 {
+                    let (db, now) = (db.clone(), pool.now());
+                    let _ =
+                        tokio::task::spawn_blocking(move || compact_usage_study(&db, now)).await;
+                }
+                minutes = minutes.wrapping_add(1);
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 let ttl =
                     chrono::Duration::seconds(config.current().affinity.session_ttl_secs as i64);

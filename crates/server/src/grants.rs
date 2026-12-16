@@ -68,6 +68,10 @@ use pill_router_core::routing::{
     LockKind, ModelPoolRouter, PlannedTierKind, SessionKey, SessionKeySource,
     TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key,
 };
+use pill_router_core::usage_study::{
+    LedgerKind, NewLedgerEntry, ReportedUsage, SOURCE_GRANT, lease_id, quoted_error_field,
+    session_digest,
+};
 use pill_router_core::{
     CallerIdentity, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider,
     Vault,
@@ -343,6 +347,8 @@ struct GrantRequest {
     /// Minimum remaining lifetime of the granted token, clamped to
     /// [`MIN_GRANT_VALIDITY_SECS`]..=[`MAX_GRANT_VALIDITY_SECS`].
     min_validity_secs: Option<u64>,
+    /// Optional caller node name (usage study only; a non-string is ignored).
+    node: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -355,6 +361,122 @@ struct FeedbackRequest {
     retry_after_secs: Option<u64>,
     reason: Option<String>,
     access_token: Option<String>,
+    // Usage study fields (SPEC.md "Grant feedback usage contract"). All
+    // optional and read leniently: a malformed one is dropped, never a 400,
+    // so a feedback report always lands its outcome.
+    /// `{input, output, cache_read, cache_write, requests}`.
+    usage: Option<Value>,
+    /// Unix milliseconds: the report interval `usage` covers.
+    interval_start: Option<Value>,
+    interval_end: Option<Value>,
+    /// Google's raw error fields, as the lessee received them.
+    #[serde(rename = "quotaResetDelay")]
+    quota_reset_delay: Option<Value>,
+    #[serde(rename = "quotaResetTimeStamp")]
+    quota_reset_timestamp: Option<Value>,
+    /// Error text (kept to its first 300 characters).
+    message: Option<Value>,
+    node: Option<Value>,
+}
+
+/// The usage-study fields of a feedback report, read leniently.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct StudyFields {
+    usage: Option<ReportedUsage>,
+    interval_start: Option<DateTime<Utc>>,
+    interval_end: Option<DateTime<Utc>>,
+    quota_reset_delay: Option<String>,
+    quota_reset_timestamp: Option<String>,
+    message: Option<String>,
+    node: Option<String>,
+}
+
+/// A JSON string as is, a number or other value as compact JSON; `None` for
+/// null or an empty string.
+fn raw_text(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::Null => None,
+        Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        other => Some(other.to_string()),
+    }
+}
+
+/// A non-negative integer (a JSON number, or a string of digits).
+fn count_of(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Unix milliseconds as a time.
+fn millis_of(v: Option<&Value>) -> Option<DateTime<Utc>> {
+    let ms = match v? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    DateTime::from_timestamp_millis(ms).filter(|_| ms >= 0)
+}
+
+/// The feedback `usage` object: each of `input`, `output`, `cache_read`,
+/// `cache_write`, `requests` that is a non-negative integer; unknown keys are
+/// ignored. `None` when it is absent, not an object, or names none of them.
+fn reported_usage(v: Option<&Value>) -> Option<ReportedUsage> {
+    let o = v?.as_object()?;
+    let u = ReportedUsage {
+        input: count_of(o.get("input")),
+        output: count_of(o.get("output")),
+        cache_read: count_of(o.get("cache_read")),
+        cache_write: count_of(o.get("cache_write")),
+        requests: count_of(o.get("requests")),
+    };
+    (!u.is_empty()).then_some(u)
+}
+
+fn study_fields(req: &FeedbackRequest) -> StudyFields {
+    let (mut start, mut end) = (
+        millis_of(req.interval_start.as_ref()),
+        millis_of(req.interval_end.as_ref()),
+    );
+    if let (Some(a), Some(b)) = (start, end) {
+        if a > b {
+            (start, end) = (Some(b), Some(a));
+        }
+    }
+    let message = raw_text(req.message.as_ref());
+    // Sent as fields, else quoted in the reason or message text.
+    let quoted = |key: &str| {
+        [req.reason.as_deref(), message.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|t| quoted_error_field(t, key))
+    };
+    StudyFields {
+        usage: reported_usage(req.usage.as_ref()),
+        interval_start: start,
+        interval_end: end,
+        quota_reset_delay: raw_text(req.quota_reset_delay.as_ref())
+            .or_else(|| quoted("quotaResetDelay")),
+        quota_reset_timestamp: raw_text(req.quota_reset_timestamp.as_ref())
+            .or_else(|| quoted("quotaResetTimeStamp")),
+        message,
+        node: req
+            .node
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string),
+    }
+}
+
+/// Append a usage study row; a failure is logged, never returned.
+fn ledger_write(s: &GrantState, e: &NewLedgerEntry) {
+    if let Err(err) = s.db.insert_ledger_entry(e) {
+        tracing::warn!(account = %e.account_id, error = %err, "usage study: lease ledger row not written");
+    }
 }
 
 /// The caller identity `api_gate` always attaches; absent means the route
@@ -1286,6 +1408,13 @@ async fn grant(
         Ok(r) => r,
         Err(r) => return r,
     };
+    let node = req
+        .node
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string);
     let (model, session) = match (bounded("model", req.model), bounded("session", req.session)) {
         (Ok(m), Ok(s)) => (m, s),
         (Err(r), _) | (_, Err(r)) => return r,
@@ -1431,6 +1560,15 @@ async fn grant(
             },
             now,
         );
+        {
+            let mut e = NewLedgerEntry::new(now, LedgerKind::Lease, SOURCE_GRANT, &acct.id);
+            e.lease_id = Some(lease_id(access));
+            e.model = model.clone();
+            e.session = session.as_deref().map(session_digest);
+            e.node = node.clone();
+            e.expires_at = Some(expires_at);
+            ledger_write(&s, &e);
+        }
         let meta = token_file_meta(&s, &acct.id);
         let mut out = Map::new();
         out.insert("account_id".into(), json!(acct.id));
@@ -1641,6 +1779,8 @@ async fn feedback(
         Ok(r) => r,
         Err(r) => return r,
     };
+    let study = study_fields(&req);
+    let retry_after_secs = req.retry_after_secs;
     let (account_id, model, session) = match (
         bounded("account_id", req.account_id),
         bounded("model", req.model),
@@ -1832,6 +1972,20 @@ async fn feedback(
                         Some(lock_until),
                     );
                 }
+                let mut e = NewLedgerEntry::new(now, LedgerKind::Limit, SOURCE_GRANT, &account_id);
+                e.lease_id = access_token.as_deref().map(lease_id);
+                e.model = model.clone();
+                e.session = session.as_deref().map(session_digest);
+                e.node = study.node.clone();
+                e.outcome = Some(outcome.clone());
+                e.retry_after_secs = retry_after_secs;
+                e.reason = raw_reason.clone();
+                e.quota_reset_delay = study.quota_reset_delay.clone();
+                e.quota_reset_timestamp = study.quota_reset_timestamp.clone();
+                e.message = study.message.clone();
+                e.lock_kind = Some("hard".into());
+                e.lock_until = Some(lock_until);
+                ledger_write(&s, &e);
             } else {
                 lock_reporting(
                     &s,
@@ -1916,6 +2070,37 @@ async fn feedback(
                 }
             }
         }
+    }
+    {
+        let mut e = NewLedgerEntry::new(
+            s.pool.now(),
+            LedgerKind::Feedback,
+            SOURCE_GRANT,
+            &account_id,
+        );
+        e.lease_id = access_token.as_deref().map(lease_id);
+        e.model = model.clone();
+        e.session = session.as_deref().map(session_digest);
+        e.outcome = Some(outcome.clone());
+        e.retry_after_secs = retry_after_secs;
+        e.reason = raw_reason.clone();
+        let StudyFields {
+            usage,
+            interval_start,
+            interval_end,
+            quota_reset_delay,
+            quota_reset_timestamp,
+            message,
+            node,
+        } = study;
+        e.node = node;
+        e.usage = usage;
+        e.interval_start = interval_start;
+        e.interval_end = interval_end;
+        e.quota_reset_delay = quota_reset_delay;
+        e.quota_reset_timestamp = quota_reset_timestamp;
+        e.message = message;
+        ledger_write(&s, &e);
     }
     let locked = s.pool.locks().get(&key, s.pool.now()).is_some();
     let mut body = json!({"ok": true, "account_id": account_id, "locked": locked});
