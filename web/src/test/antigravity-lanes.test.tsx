@@ -18,7 +18,7 @@ import {
 } from "../lib/capacity"
 import { laneName, skipReason } from "../lib/format"
 import { Accounts } from "../views/Accounts"
-import { chartPoints, chartPool, forecastPath, groupsFor, providerChoices } from "../views/Forecast"
+import { Forecast, chartPoints, chartPool, chartSwimlanes, forecastPath, groupsFor, inChartPool, providerChoices } from "../views/Forecast"
 import { Overview } from "../views/Overview"
 import { showList, stubFetchWithDemo } from "./fetch-demo"
 
@@ -254,6 +254,33 @@ describe("views", () => {
     uniqueIds()
     await act(async () => {})
   })
+
+  test("a lane whose every account is unmetered shows no figures and raises no 0% alarm", async () => {
+    const demo = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const accounts = [ws, wsMarked]
+    const capacity = deriveSnapshot(accounts, [], NOW)
+    expect(capacity.providers.map(providerKey)).toEqual(["antigravity:gemini"])
+    expect(capacity.providers[0]).toMatchObject({ quota_known: false, unmetered_accounts: 2 })
+    const ov: OverviewResponse = { summary: { ...demo.summary, attention: [] }, accounts, capacity, next_up: [] }
+    stubFetchWithDemo({ "GET /api/overview": ov, "GET /api/accounts": { accounts }, "GET /api/providers": { providers: [] } })
+    render(<Overview />)
+    const gemini = await screen.findByRole("region", { name: "Antigravity (Gemini)" })
+    const lead = document.querySelector<HTMLElement>("h2.lead")!
+    expect(lead.querySelector(".hit")).toHaveTextContent(/^—$/)
+    expect(lead).not.toHaveTextContent(/\d%/)
+    expect(screen.queryByRole("region", { name: "Antigravity (Third-party models)" })).toBeNull()
+    expect(within(gemini).getByText(/2 unmetered/)).toBeInTheDocument()
+    const figs = gemini.querySelector(".phead-figs")!
+    expect(within(figs as HTMLElement).getAllByText("—").length).toBeGreaterThanOrEqual(2)
+    expect(figs).not.toHaveTextContent(/\d%/)
+    await showList("Antigravity (Gemini)")
+    for (const id of ["ws", "ws2"]) {
+      const row = gemini.querySelector<HTMLElement>(`.arow2[data-account="${id}"]`)
+      expect(row).toHaveTextContent("Quota not reported")
+      expect(row).toHaveTextContent("Ready")
+    }
+    await act(async () => {})
+  })
 })
 
 describe("Forecast lanes", () => {
@@ -297,5 +324,73 @@ describe("Forecast lanes", () => {
     expect(fc.runway.map((r) => r.group)).toEqual(["claude_gpt"])
     expect(fc.swimlanes.map((l) => l.account_id)).not.toContain("ag-team-1")
     expect(chartPool(fc)).toEqual({ provider: "antigravity", group: "claude_gpt" })
+  })
+
+  /** The demo forecast with Antigravity (Gemini) ahead of every other pool in the runway. */
+  async function geminiLeads() {
+    const fc = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=168")
+    const isGemini = (r: Runway) => r.provider === "antigravity" && r.group === "gemini"
+    const lead = { ...fc.runway.find(isGemini)!, days_runway: 0.2, runs_dry_at: inH(5), days_runway_with_resets: 0.2, runs_dry_at_with_resets: inH(5), has_demand: true }
+    return { ...fc, runway: [...fc.runway.filter((r) => !isGemini(r)).map((r) => ({ ...r, days_runway: Math.max(r.days_runway, 3), days_runway_with_resets: Math.max(r.days_runway_with_resets, 3) })), lead] }
+  }
+
+  test("with every provider and the Gemini lane leading, the chart draws only that lane", async () => {
+    const fc = await geminiLeads()
+    const pool = chartPool(fc)
+    expect(pool).toEqual({ provider: "antigravity", group: "gemini" })
+    // The lane's own series, never the blended Antigravity one.
+    const points = chartPoints(fc, pool)
+    expect(points).toBe(fc.lane_series!["antigravity:gemini"])
+    expect(points).not.toBe(fc.series.antigravity)
+    expect(points.length).toBeGreaterThan(0)
+    // Only that lane's swimlanes: no other provider, no third-party swimlane, the Workspace account included.
+    const lanes = chartSwimlanes(fc.swimlanes, pool)
+    expect(lanes.length).toBeGreaterThan(0)
+    expect(lanes.every((l) => l.provider === "antigravity" && l.group === "gemini")).toBe(true)
+    expect(lanes).toHaveLength(fc.swimlanes.filter((l) => l.provider === "antigravity" && l.group === "gemini").length)
+    expect(lanes.some((l) => l.account_id === "ag-team-1")).toBe(true)
+    // Unlocks follow the lane too.
+    expect(inChartPool(pool, "antigravity", "gemini_argon")).toBe(true)
+    expect(inChartPool(pool, "antigravity", "claude_gpt")).toBe(false)
+    expect(inChartPool(pool, "claude_code", null)).toBe(false)
+  })
+
+  test("the Forecast view charts the leading Gemini lane by default", async () => {
+    const fc = await geminiLeads()
+    stubFetchWithDemo({ "GET /api/forecast": fc })
+    render(<Forecast />)
+    expect(await screen.findByRole("slider", { name: /^Antigravity \(Gemini\) usable capacity over the next/ })).toBeInTheDocument()
+    const n = fc.swimlanes.filter((l) => l.provider === "antigravity" && l.group === "gemini").length
+    expect(screen.getByRole("img", { name: `${n} accounts over the next 168 hours` })).toBeInTheDocument()
+    await act(async () => {})
+  })
+
+  describe("demo QA scenarios", () => {
+    afterEach(() => {
+      window.history.replaceState(null, "", "/")
+      vi.resetModules()
+    })
+
+    async function demoWith(search: string) {
+      window.history.replaceState(null, "", `/${search}`)
+      vi.resetModules()
+      return await import("../api/demo")
+    }
+
+    test("?ag=lead puts Antigravity (Gemini) at the head of the default forecast", async () => {
+      const demo = await demoWith("?demo=1&ag=lead")
+      const fc = await demo.demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=168")
+      expect(chartPool(fc)).toEqual({ provider: "antigravity", group: "gemini" })
+      expect(chartSwimlanes(fc.swimlanes, chartPool(fc)).every((l) => l.provider === "antigravity" && l.group === "gemini")).toBe(true)
+    })
+
+    test("?ag=unmetered leaves a Gemini lane with no quota known and no third-party lane", async () => {
+      const demo = await demoWith("?demo=1&ag=unmetered")
+      const ov = await demo.demoFetch<OverviewResponse>("GET", "/api/overview")
+      const ag = ov.capacity.providers.filter((p) => p.provider === "antigravity")
+      expect(ag.map(providerKey)).toEqual(["antigravity:gemini"])
+      expect(ag[0]).toMatchObject({ quota_known: false })
+      expect(ag[0]!.unmetered_accounts).toBeGreaterThan(0)
+    })
   })
 })

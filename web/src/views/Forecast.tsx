@@ -7,6 +7,7 @@ import type {
   Account,
   AccountCapacity,
   AccountGrant,
+  AccountSwimlane,
   ConsumeMode,
   DetailedForecast,
   EffectiveConsume,
@@ -315,6 +316,18 @@ export function chartPoints(fc: Pick<DetailedForecast, "provider" | "group" | "s
   if (!pool) return []
   if (pool.group && !fc.provider && !fc.group) return fc.lane_series?.[providerKey(pool)] ?? []
   return fc.series[pool.provider] ?? []
+}
+
+/** The swimlanes under the chart: only the charted pool's accounts, and on a lane each account's swimlane for that lane. */
+export function chartSwimlanes(swimlanes: AccountSwimlane[], pool: Lane | null): AccountSwimlane[] {
+  if (!pool) return swimlanes
+  return swimlanes.filter((l) => l.provider === pool.provider && (!pool.group || (l.group ?? pool.group) === pool.group))
+}
+
+/** Whether an event of `provider` (on a family or lane `group`) belongs to the charted pool. */
+export function inChartPool(pool: Lane | null, provider: Provider, group: string | null): boolean {
+  if (!pool) return true
+  return provider === pool.provider && (!pool.group || !group || (laneOfFamily(provider, group) ?? group) === pool.group)
 }
 
 /**
@@ -766,8 +779,8 @@ export function Forecast() {
   const chartLane = pool?.group ?? null
   const points = fc ? chartPoints(fc, pool) : []
   // Only the charted pool's accounts: on a lane, each account's swimlane for that lane.
-  const lanes = (fc?.swimlanes ?? []).filter((l) => !chartProvider || (l.provider === chartProvider && (!chartLane || (l.group ?? chartLane) === chartLane)))
-  const inChart = (provider: Provider, group: string | null) => !chartProvider || (provider === chartProvider && (!chartLane || !group || (laneOfFamily(provider, group) ?? group) === chartLane))
+  const lanes = chartSwimlanes(fc?.swimlanes ?? [], pool)
+  const inChart = (provider: Provider, group: string | null) => inChartPool(pool, provider, group)
   const autoConsume = resets.data?.auto_consume_enabled ?? true
 
   const recs = plan?.recommendations ?? []
