@@ -1075,7 +1075,7 @@ pub const ANTIGRAVITY_QUOTA_ENDPOINTS: &[&str] = &[
 const QUOTA_SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
 const LOAD_CODE_ASSIST_PATH: &str = "/v1internal:loadCodeAssist";
 /// Per-model quota (read-only), asked only for Workspace plans and only with
-/// `pollers.antigravity_workspace_user_quota` on.
+/// `pollers.antigravity_workspace_user_quota` on (the default).
 const USER_QUOTA_PATH: &str = "/v1internal:retrieveUserQuota";
 /// Sets up the project of an account on a managed tier: changes the Google
 /// account (see [`onboard_user`]).
@@ -1551,7 +1551,7 @@ impl AntigravityPoller {
                 }
             }
             // A Workspace plan's summary has no Gemini window: its per-model
-            // quota may (opt-in, read-only, see
+            // quota may (read-only, on by default, see
             // `pollers.antigravity_workspace_user_quota`).
             let workspace_plan = plan_tier.as_deref().filter(|t| is_workspace_plan_tier(t));
             let project = match &*seen {
