@@ -184,14 +184,6 @@ pub fn apply_poll_result_at(
             }
         }
     }
-    // Plan details are display only: stored as the poll read them (written
-    // only when they changed).
-    if let Some(d) = &r.plan_details {
-        let json = serde_json::to_string(d).unwrap_or_else(|_| "{}".into());
-        if db.account_meta(&account.id, META_PLAN_DETAILS)?.as_deref() != Some(json.as_str()) {
-            db.set_account_meta(&account.id, META_PLAN_DETAILS, &json)?;
-        }
-    }
     // Verification seen live (a streamed banner or grant feedback) outlasts
     // polls that see nothing wrong: `loadCodeAssist` cannot see that
     // challenge. Only a sign-in or other recovery lifts it (see
@@ -259,6 +251,11 @@ pub fn apply_poll_result_at(
         }
     }
     db.ensure_account(&account.id, account.provider, &account.label)?;
+    // Plan details are display only: stored as the poll read them (written
+    // only when they changed), after the quota, and never failing the poll.
+    if let Some(d) = &r.plan_details {
+        store_plan_details(db, &account.id, d);
+    }
     // A sign-in block caused by a rejected token renewal keeps saying why.
     let why = if r.needs_signin {
         db.account_meta(&account.id, crate::credentials::META_RENEWAL_REJECTED)?
@@ -277,6 +274,26 @@ pub fn apply_poll_result_at(
     let prior = db.set_account_status(&account.id, status, why.as_deref())?;
     note_signin_transition(db, &account.id, Some(&prior), status, now);
     Ok(status.to_string())
+}
+
+/// Store `d` as the account's plan details when they changed; a failure is
+/// logged, never returned (they are display only).
+fn store_plan_details(db: &Database, account_id: &str, d: &super::PlanDetails) {
+    let json = match serde_json::to_string(d) {
+        Ok(j) => j,
+        Err(e) => {
+            tracing::debug!(account = %account_id, error = %e, "antigravity plan details could not be encoded");
+            return;
+        }
+    };
+    let res = match db.account_meta(account_id, META_PLAN_DETAILS) {
+        Ok(cur) if cur.as_deref() == Some(json.as_str()) => Ok(()),
+        Ok(_) => db.set_account_meta(account_id, META_PLAN_DETAILS, &json),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = res {
+        tracing::warn!(account = %account_id, error = %e, "antigravity plan details were not stored");
+    }
 }
 
 /// Clear `account`'s account-wide hard lock when a poll sent at `started`

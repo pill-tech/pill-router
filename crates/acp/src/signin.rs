@@ -1352,7 +1352,7 @@ impl SigninManager {
     /// (its `account_ref` changed): the stored Cloud Code project belongs to
     /// the old identity, so it is dropped before the new credential is
     /// written (which would restore it) and the first probe finds the new
-    /// identity's own.
+    /// identity's own. Its stored plan details go with it.
     ///
     /// An old vault entry that can't be read (it fails to decrypt or parse)
     /// never aborts the re-sign-in, which is how such an account recovers:
@@ -1392,6 +1392,10 @@ impl SigninManager {
         if forget {
             self.db
                 .delete_account_meta(&account.id, crate::antigravity_project::META_PROJECT_ID)?;
+            // The old identity's plan details (credits, quota note) are not
+            // the new one's: the next poll records its own.
+            self.db
+                .delete_account_meta(&account.id, crate::pollers::META_PLAN_DETAILS)?;
         }
         Ok(())
     }
