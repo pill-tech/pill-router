@@ -307,6 +307,19 @@ export function laneOfModel(model: string): string {
   return /gemini/i.test(model) ? "gemini" : "claude_gpt"
 }
 
+/**
+ * The Antigravity lane a model draws from as the router classifies it (`antigravity_family` in
+ * `crates/core/src/provider.rs`, then `antigravity_lane_of`): Gemini and Gemma models on `gemini`, Claude and GPT
+ * models on `claude_gpt`, and null for a model of no known family.
+ */
+export function antigravityLaneOfModel(model: string): string | null {
+  const m = model.toLowerCase().split("/").pop() ?? ""
+  if (m.startsWith("claude") || /opus|sonnet|haiku/.test(m)) return "claude_gpt"
+  if (m.startsWith("gemini") || m.startsWith("gemma")) return "gemini"
+  if (/^(gpt|o1|o3|o4|codex|chatgpt)/.test(m)) return "claude_gpt"
+  return null
+}
+
 /** A Google Workspace plan (`ws-gemini-teams-premium-tier`). */
 export function isWorkspacePlan(tier: string | null | undefined): boolean {
   return (tier ?? "").trim().toLowerCase().replace(/-/g, "_").startsWith("ws_")

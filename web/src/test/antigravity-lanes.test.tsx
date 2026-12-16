@@ -4,6 +4,7 @@ import { demoFetch } from "../api/demo"
 import type { Account, DetailedForecast, OverviewResponse, ProviderCapacity, QuotaBucket, Runway } from "../api/types"
 import { AccountRow } from "../components/Capacity"
 import {
+  antigravityLaneOfModel,
   deriveAccountCapacity,
   deriveSnapshot,
   inProviderLane,
@@ -440,4 +441,14 @@ describe("Forecast lanes", () => {
       await act(async () => {})
     })
   })
+})
+
+test("a model's Antigravity lane follows the router's family rule", () => {
+  expect(antigravityLaneOfModel("gemini-4-neon")).toBe("gemini")
+  expect(antigravityLaneOfModel("gemma-4-27b")).toBe("gemini")
+  expect(antigravityLaneOfModel("claude-opus-5-5")).toBe("claude_gpt")
+  expect(antigravityLaneOfModel("vendor/sonnet-5")).toBe("claude_gpt")
+  expect(antigravityLaneOfModel("gpt-6-astra")).toBe("claude_gpt")
+  expect(antigravityLaneOfModel("llama-4")).toBeNull()
+  expect(antigravityLaneOfModel("team-coder")).toBeNull()
 })

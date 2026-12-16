@@ -125,9 +125,9 @@ export interface ModelPool {
   subscription_accounts_available: number
   /** Tier-weighted share the model can draw now, 0..100 (skipped accounts count as 0; unmetered ones are left out). */
   pooled_remaining_pct: number
-  /** Accounts serving the model unmetered (a Gemini model on a polled, signed-in Workspace plan), left out of the pooled share. Always 0 on a third-party model. */
+  /** Antigravity accounts serving the model unmetered (polled and signed in, with no Gemini window, such as a Workspace plan), left out of the pooled share. Always 0 on a third-party model. */
   unmetered_accounts?: number
-  /** False when every account behind the model was left out of the pooled share (unmetered, or not polled yet): the pooled share is no reading. */
+  /** False when every account behind the model was left out of the pooled share: only Antigravity accounts are, when they have no window in the model's lane (unmetered, or not polled yet). Other providers pool polled or not, so their pools always read true here, unlike `capacity.providers[].quota_known`. */
   quota_known?: boolean
   api_fallback_providers: number
   ready_accounts?: number
@@ -615,7 +615,7 @@ export interface SpendResponse {
 }
 
 export type TierTarget =
-  | { kind: "subscription_pool"; provider: Provider; accounts: string[] }
+  | { kind: "subscription_pool"; provider: Provider; accounts: string[]; harness_model?: string }
   | { kind: "api_provider_pool"; providers: string[] }
 
 export interface RouteTier {

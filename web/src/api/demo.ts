@@ -1,5 +1,6 @@
 import {
   PLAN_NOT_INCLUDED,
+  antigravityLaneOfModel,
   deriveAccountCapacity,
   deriveProviderCapacity,
   isResting,
@@ -1301,17 +1302,33 @@ function summary() {
  * is left out of the weight; on a Gemini model the polled, signed-in ones among them count as unmetered.
  */
 function modelPool(m: ModelRoute, caps: AccountCapacity[]) {
-  const lane = laneOfModel(m.model)
+  // Each member in the Antigravity lane of the model its first tier serves (`harness_model` first), as
+  // `model_capacity` reads it; null off Antigravity and for a model of no known family.
+  const laneOf = new Map<string, string | null>()
+  for (const t of m.tiers) {
+    if (t.target.kind !== "subscription_pool") continue
+    const target = t.target
+    const lane = target.provider === "antigravity" ? antigravityLaneOfModel(target.harness_model ?? m.model) : null
+    for (const c of caps) {
+      if (c.provider === target.provider && (target.accounts.length === 0 || target.accounts.includes(c.account_id)) && !laneOf.has(c.account_id)) {
+        laneOf.set(c.account_id, lane)
+      }
+    }
+  }
+  const lane = (c: AccountCapacity) => laneOf.get(c.account_id) ?? null
+  const reports = (c: AccountCapacity, l: string) =>
+    c.families.some((f) => f.ineligible_reason !== PLAN_NOT_INCLUDED && laneOfFamily("antigravity", f.family) === l)
   const excluded = (c: AccountCapacity) =>
     c.provider === "antigravity" &&
-    lane === "claude_gpt" &&
-    (isWorkspacePlan(c.plan_tier) || c.families.some((f) => f.ineligible_reason === PLAN_NOT_INCLUDED && laneOfFamily("antigravity", f.family) === "claude_gpt"))
-  const members = caps.filter((c) =>
-    c.enabled &&
-    !excluded(c) &&
-    m.tiers.some((t) => t.target.kind === "subscription_pool" && t.target.provider === c.provider && (t.target.accounts.length === 0 || t.target.accounts.includes(c.account_id))),
-  )
-  const leftOut = (c: AccountCapacity) => c.provider === "antigravity" && !c.quota_known
+    lane(c) === "claude_gpt" &&
+    (isWorkspacePlan(c.plan_tier) ||
+      c.families.some((f) => f.ineligible_reason === PLAN_NOT_INCLUDED && laneOfFamily("antigravity", f.family) === "claude_gpt") ||
+      (c.families.length > 0 && !reports(c, "claude_gpt")))
+  const members = caps.filter((c) => c.enabled && laneOf.has(c.account_id) && !excluded(c))
+  const leftOut = (c: AccountCapacity) => {
+    const l = lane(c)
+    return c.provider === "antigravity" && !(l ? reports(c, l) : c.quota_known)
+  }
   const metered = members.filter((c) => !leftOut(c))
   const total = metered.reduce((x, c) => x + c.tier_weight, 0)
   const ready = members.filter((c) => c.state === "ready")
@@ -1320,7 +1337,7 @@ function modelPool(m: ModelRoute, caps: AccountCapacity[]) {
     model: m.model,
     subscription_accounts_available: ready.length,
     pooled_remaining_pct: total > 0 ? Math.round((metered.filter((c) => c.state === "ready").reduce((x, c) => x + c.tier_weight * c.usable_now_pct, 0) / total) * 10) / 10 : 0,
-    unmetered_accounts: lane === "gemini" ? members.filter((c) => leftOut(c) && !!c.updated_at && c.state !== "needs_signin").length : 0,
+    unmetered_accounts: members.filter((c) => lane(c) === "gemini" && leftOut(c) && !!c.updated_at && c.state !== "needs_signin").length,
     quota_known: members.length === 0 || metered.length > 0,
     api_fallback_providers: m.tiers.filter((t) => t.target.kind === "api_provider_pool").reduce((x, t) => x + (t.target.kind === "api_provider_pool" ? t.target.providers.length : 0), 0),
     ready_accounts: ready.length,
