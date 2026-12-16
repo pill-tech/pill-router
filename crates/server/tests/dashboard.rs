@@ -773,3 +773,117 @@ async fn planner_input_holds_hard_model_locks_and_marks_plan_exclusions() {
         BTreeMap::from([("ag-1".to_string(), until)])
     );
 }
+
+/// `models[]` reads each Antigravity member in the lane of the model its
+/// tier serves (`harness_model` first): one Ultra account and one
+/// Workspace account behind a Gemini model, a third-party model and a
+/// third-party model only the Workspace account is on.
+#[tokio::test]
+async fn model_pools_read_antigravity_accounts_in_the_models_lane() {
+    use pill_router_core::quota::plan_not_included_marker;
+    use pill_router_core::routing::{ModelRoute, RouteTier};
+    let h = harness().await;
+    let tier = |harness_model: Option<&str>, accounts: &[&str]| -> RouteTier {
+        serde_json::from_value(json!({"target": {
+            "kind": "subscription_pool", "provider": "antigravity",
+            "accounts": accounts, "harness_model": harness_model,
+        }}))
+        .unwrap()
+    };
+    let route = |model: &str, tier: RouteTier| -> ModelRoute {
+        serde_json::from_value(json!({"model": model, "tiers": [tier]})).unwrap()
+    };
+    h.services
+        .config
+        .update(|c| {
+            let ultra = c.accounts.iter_mut().find(|a| a.id == "ag-1").unwrap();
+            ultra.plan_tier = "g1-ultra-tier".into();
+            let mut ws = ultra.clone();
+            ws.id = "ag-ws".into();
+            ws.label = "team".into();
+            ws.plan_tier = "ws-gemini-teams-premium-tier".into();
+            c.accounts.push(ws);
+            c.models.push(route("gemini-4-neon", tier(None, &[])));
+            c.models
+                .push(route("claude-team", tier(Some("claude-opus-5-5"), &[])));
+            // No family in the name: only `harness_model` puts it on the
+            // third-party lane.
+            c.models.push(route(
+                "team-coder-ws",
+                tier(Some("claude-opus-5-5"), &["ag-ws"]),
+            ));
+            Ok(())
+        })
+        .unwrap();
+    let cred = pill_router_core::credentials::OAuthCredential {
+        access_token: "ag-access".into(),
+        refresh_token: Some("ag-refresh".into()),
+        ..Default::default()
+    };
+    let db = &h.services.db;
+    db.upsert_account("ag-ws", SubscriptionProvider::Antigravity, "team", "active")
+        .unwrap();
+    for id in ["ag-1", "ag-ws"] {
+        db.set_account_credential(&h.services.vault, id, &cred.to_secret(), None)
+            .unwrap();
+    }
+
+    let now = Utc::now();
+    let mut ultra = AccountQuota::new("ag-1", SubscriptionProvider::Antigravity, now);
+    for (family, used5, used7) in [("gemini", 75.0, 50.0), ("claude_gpt", 40.0, 20.0)] {
+        ultra.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, family),
+            used5,
+            Some(now + Duration::hours(2)),
+        ));
+        ultra.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, family),
+            used7,
+            Some(now + Duration::hours(100)),
+        ));
+    }
+    h.services.pool.quotas().upsert(ultra);
+    // An unmetered Workspace plan: no Gemini window, third-party models
+    // marked as not on the plan.
+    let mut ws = AccountQuota::new("ag-ws", SubscriptionProvider::Antigravity, now);
+    ws.upsert_bucket(plan_not_included_marker("claude_gpt"));
+    h.services.pool.quotas().upsert(ws);
+
+    let (err, v, t) = tool(&h, "quotas_summary", json!({})).await;
+    assert!(!err, "{t}");
+    assert_no_secrets(&t);
+    let pool = |model: &str| {
+        let m = find(&v["models"], "model", model);
+        (
+            m["pooled_remaining_pct"].as_f64().unwrap(),
+            m["unmetered_accounts"].as_u64().unwrap(),
+            m["quota_known"].as_bool().unwrap(),
+            m["ready_accounts"].as_u64().unwrap(),
+        )
+    };
+    // Gemini: the Ultra account pools alone; the Workspace one serves
+    // unmetered beside it.
+    assert_eq!(pool("gemini-4-neon"), (25.0, 1, true, 2), "{v}");
+    // Third-party models: the Workspace account is no member at all.
+    assert_eq!(pool("claude-team"), (60.0, 0, true, 1), "{v}");
+    // Read in the lane of its `harness_model`, nothing behind it serves
+    // third-party models: a known empty pool, not a missing reading.
+    assert_eq!(pool("team-coder-ws"), (0.0, 0, true, 0), "{v}");
+
+    // The same reading as the capacity lanes.
+    let lane = |group: &str| {
+        v["capacity"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "antigravity" && p["group"] == group)
+            .unwrap_or_else(|| panic!("no antigravity:{group} in {v}"))
+            .clone()
+    };
+    let gemini = lane("gemini");
+    assert_eq!(gemini["unmetered_accounts"], 1, "{gemini}");
+    assert_eq!(gemini["quota_known"], true, "{gemini}");
+    let third = lane("claude_gpt");
+    assert_eq!(third["unmetered_accounts"], 0, "{third}");
+    assert_eq!(third["quota_known"], true, "{third}");
+}

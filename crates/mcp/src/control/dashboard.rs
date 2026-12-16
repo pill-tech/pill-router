@@ -851,14 +851,30 @@ fn excludes_third_party(a: &AccountCapacity) -> bool {
         })
 }
 
-/// `candidates` as the capacity lanes count them: on a third-party model an
-/// account whose plan excludes third-party models is not a member at all
-/// (it can never serve it without paying per use).
+/// Whether Antigravity account `a` reports a window of its own in `lane`
+/// (a plan-excluded marker is no window): a polled account with none was
+/// left without that lane's figures.
+fn reports_lane(a: &AccountCapacity, lane: &str) -> bool {
+    a.families.iter().any(|f| {
+        f.ineligible_reason.as_deref() != Some(PLAN_NOT_INCLUDED)
+            && antigravity_lane_of(&f.family) == Some(lane)
+    })
+}
+
+/// `candidates` with the capacity lanes' membership rule
+/// (`in_antigravity_lane`): on a third-party model an account is not a
+/// member when its plan excludes third-party models, or when it was polled
+/// and reported no `claude_gpt` window (the router refuses it there, so it
+/// would only pull the pooled share down with a 0).
 fn lane_members<'a>(candidates: &[RouteMember<'a>]) -> Vec<RouteMember<'a>> {
     candidates
         .iter()
         .copied()
-        .filter(|(a, lane)| !(*lane == Some(ANTIGRAVITY_CLAUDE_GPT) && excludes_third_party(a)))
+        .filter(|(a, lane)| {
+            *lane != Some(ANTIGRAVITY_CLAUDE_GPT)
+                || !(excludes_third_party(a)
+                    || (!a.families.is_empty() && !reports_lane(a, ANTIGRAVITY_CLAUDE_GPT)))
+        })
         .collect()
 }
 
@@ -868,7 +884,7 @@ struct PoolShare {
     /// Tier-weighted share the metered members can draw now.
     pooled: f64,
     /// Members serving a Gemini model unmetered: polled, signed in, with no
-    /// quota window, as `capacity.providers[].unmetered_accounts` counts them.
+    /// Gemini window, as `capacity.providers[].unmetered_accounts` counts them.
     unmetered: usize,
     /// False only when every member was left out of `pooled`.
     quota_known: bool,
@@ -876,23 +892,29 @@ struct PoolShare {
 
 /// The tier-weighted share `members` can draw now (`remaining`, each
 /// candidate's router share; only a ready account the router would pick
-/// counts). An Antigravity account with no quota known (an unmetered
-/// Workspace plan, or one not polled yet) has no share to pool, so it is
-/// left out: it neither inflates a spent pool nor dilutes a full one, as in
-/// the capacity lanes.
+/// counts). An Antigravity member with no quota known in its model's lane
+/// (an unmetered Workspace plan, a summary that hid that lane's windows, or
+/// an account not polled yet) has no share to pool, so it is left out: it
+/// neither inflates a spent pool nor dilutes a full one, as in the capacity
+/// lanes. A model of no known lane reads the account as a whole.
 fn pooled_share(members: &[RouteMember<'_>], remaining: &HashMap<String, f64>) -> PoolShare {
-    let left_out =
-        |a: &AccountCapacity| a.provider == SubscriptionProvider::Antigravity && !a.quota_known;
+    let left_out = |a: &AccountCapacity, lane: Option<&str>| {
+        a.provider == SubscriptionProvider::Antigravity
+            && !match lane {
+                Some(lane) => reports_lane(a, lane),
+                None => a.quota_known,
+            }
+    };
     let metered: Vec<&AccountCapacity> = members
         .iter()
+        .filter(|(a, lane)| !left_out(a, *lane))
         .map(|(a, _)| *a)
-        .filter(|a| !left_out(a))
         .collect();
     let unmetered = members
         .iter()
         .filter(|(a, lane)| {
             *lane == Some(ANTIGRAVITY_GEMINI)
-                && left_out(a)
+                && left_out(a, *lane)
                 && a.updated_at.is_some()
                 && a.state != AccountState::NeedsSignin
         })
@@ -929,14 +951,31 @@ mod tests {
     use super::*;
     use pill_router_planner::FamilyCapacity;
 
+    /// A route member. A known Antigravity member reports a window in both
+    /// lanes, as an Ultra plan does.
     fn member(id: &str, provider: &str, quota_known: bool, state: &str) -> AccountCapacity {
-        serde_json::from_value(json!({
+        let mut a: AccountCapacity = serde_json::from_value(json!({
             "account_id": id, "label": id, "provider": provider, "plan_tier": "",
             "enabled": true, "tier_weight": 1.0, "calibrated": false,
             "calibration_source": "nominal", "quota_known": quota_known,
             "state": state, "low": false, "usable_now_pct": 0.0,
             "trapped_week_pct": 0.0, "unlock_adds_pct": 0.0,
             "scoped_caps": [], "families": [], "exhausted_scopes": []
+        }))
+        .unwrap();
+        if provider == "antigravity" && quota_known {
+            a.families = vec![window("gemini"), window("claude_gpt")];
+        }
+        a
+    }
+
+    /// A reported window of `family`, spent: membership and known-ness
+    /// never read the figures.
+    fn window(family: &str) -> FamilyCapacity {
+        serde_json::from_value(json!({
+            "family": family, "week_left_pct": 0.0, "usable_now_pct": 0.0,
+            "trapped_week_pct": 0.0, "eligible": false,
+            "ineligible_reason": "EXHAUSTED:week"
         }))
         .unwrap()
     }
@@ -1121,6 +1160,62 @@ mod tests {
         let accounts = [workspace("ws")];
         let members: Vec<RouteMember<'_>> = accounts.iter().map(|a| (a, None)).collect();
         assert_eq!(pooled_share(&members, &remaining).unmetered, 0);
+    }
+
+    #[test]
+    fn quota_known_is_read_in_the_models_own_lane() {
+        // (a) The summary hid Gemini and the probe after it failed: only a
+        // real `claude_gpt` window is left. The router serves it at 100% on
+        // a Gemini model, yet nothing is measured in that lane.
+        let mut hidden = member("hidden", "antigravity", true, "ready");
+        hidden.plan_tier = "g1-ultra-tier".into();
+        hidden.updated_at = polled();
+        hidden.families = vec![window("claude_gpt")];
+        // (b) Gemini windows, no `claude_gpt` window and no marker.
+        let mut gemini_only = member("gemini-only", "antigravity", true, "ready");
+        gemini_only.plan_tier = "g1-ultra-tier".into();
+        gemini_only.updated_at = polled();
+        gemini_only.families = vec![window("gemini")];
+        let full = member("full", "antigravity", true, "ready");
+        let accounts = [hidden, gemini_only, full];
+        let remaining: HashMap<String, f64> = accounts
+            .iter()
+            .map(|a| (a.account_id.clone(), 100.0))
+            .collect();
+
+        let gemini = on_lane(&accounts, ANTIGRAVITY_GEMINI);
+        assert_eq!(gemini.len(), 3, "every account serves Gemini");
+        let share = pooled_share(&gemini, &remaining);
+        assert_eq!(
+            share,
+            PoolShare {
+                pooled: 100.0,
+                unmetered: 1,
+                quota_known: true
+            },
+            "(a) is unmetered on Gemini, out of the pooled weight"
+        );
+
+        let claude = on_lane(&accounts, ANTIGRAVITY_CLAUDE_GPT);
+        let ids: Vec<&str> = claude.iter().map(|(a, _)| a.account_id.as_str()).collect();
+        assert_eq!(ids, ["hidden", "full"], "(b) is not a member on Claude");
+        let mut remaining = remaining;
+        remaining.remove("gemini-only");
+        let share = pooled_share(&claude, &remaining);
+        assert_eq!(
+            share,
+            PoolShare {
+                pooled: 100.0,
+                unmetered: 0,
+                quota_known: true
+            },
+            "(a) is metered on Claude; (b) pulls nothing down"
+        );
+
+        // A model of no known lane reads the account as a whole.
+        let members: Vec<RouteMember<'_>> = accounts.iter().map(|a| (a, None)).collect();
+        assert_eq!(members.len(), lane_members(&members).len());
+        assert!((pooled_share(&members, &remaining).pooled - 200.0 / 3.0).abs() < 1e-9);
     }
 
     #[test]
