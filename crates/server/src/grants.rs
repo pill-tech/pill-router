@@ -81,6 +81,10 @@ use pill_router_core::routing::{
     LockKind, ModelPoolRouter, PlannedTierKind, SessionKey, SessionKeySource,
     TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key, account_model_key,
 };
+use pill_router_core::usage_study::{
+    LedgerKind, NewLedgerEntry, ReportedUsage, SOURCE_GRANT, lease_id, quoted_error_field,
+    session_digest,
+};
 use pill_router_core::{
     CallerIdentity, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider,
     Vault,
@@ -497,6 +501,8 @@ struct GrantRequest {
     /// Minimum remaining lifetime of the granted token, clamped to
     /// [`MIN_GRANT_VALIDITY_SECS`]..=[`MAX_GRANT_VALIDITY_SECS`].
     min_validity_secs: Option<u64>,
+    /// Optional caller node name (usage study only; a non-string is ignored).
+    node: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -514,6 +520,194 @@ struct FeedbackRequest {
     retry_after_secs: Option<u64>,
     reason: Option<String>,
     access_token: Option<String>,
+    // Usage study fields (SPEC.md "Grant feedback usage contract"). All
+    // optional and read leniently: a malformed one is dropped, never a 400,
+    // so a feedback report always lands its outcome.
+    /// `{input, output, cache_read, cache_write, requests}`.
+    usage: Option<Value>,
+    /// Unix milliseconds: the report interval `usage` covers.
+    interval_start: Option<Value>,
+    interval_end: Option<Value>,
+    /// Google's raw error fields, as the lessee received them.
+    #[serde(rename = "quotaResetDelay")]
+    quota_reset_delay: Option<Value>,
+    #[serde(rename = "quotaResetTimeStamp")]
+    quota_reset_timestamp: Option<Value>,
+    /// Error text (kept to its first 300 characters).
+    message: Option<Value>,
+    node: Option<Value>,
+    /// The reporter's idempotency key (1..=64 printable characters).
+    report_id: Option<Value>,
+}
+
+/// The usage-study fields of a feedback report, read leniently.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct StudyFields {
+    usage: Option<ReportedUsage>,
+    interval_start: Option<DateTime<Utc>>,
+    interval_end: Option<DateTime<Utc>>,
+    quota_reset_delay: Option<String>,
+    quota_reset_timestamp: Option<String>,
+    message: Option<String>,
+    node: Option<String>,
+    report_id: Option<String>,
+}
+
+/// The record-only feedback outcome (SPEC.md §1): the report is written to
+/// the usage study ledger and changes nothing else.
+const OUTCOME_USAGE: &str = "usage";
+/// Longest `report_id` accepted.
+const MAX_REPORT_ID_CHARS: usize = 64;
+/// A report interval may end at most this far ahead of the router's clock.
+const INTERVAL_FUTURE_SKEW_SECS: i64 = 300;
+/// A report interval may start at most this long ago.
+const INTERVAL_MAX_AGE_DAYS: i64 = 7;
+
+/// A JSON string as is, a number or other value as compact JSON; `None` for
+/// null or an empty string.
+fn raw_text(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::Null => None,
+        Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        other => Some(other.to_string()),
+    }
+}
+
+/// An integer in `0..=i64::MAX`: a JSON integer, or a string of plain
+/// ASCII decimal digits once surrounding whitespace is trimmed (no sign);
+/// anything else is malformed and dropped.
+fn count_of(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => {
+            let s = s.trim();
+            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| s.parse::<u64>().ok())
+                .flatten()
+        }
+        _ => None,
+    }
+    .filter(|n| i64::try_from(*n).is_ok())
+}
+
+/// Unix milliseconds as a time.
+fn millis_of(v: Option<&Value>) -> Option<DateTime<Utc>> {
+    let ms = match v? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    DateTime::from_timestamp_millis(ms).filter(|_| ms >= 0)
+}
+
+/// The feedback `usage` object (SPEC.md §1): each of `input`, `output`,
+/// `cache_read`, `cache_write`, `reasoning`, `requests` that is a valid
+/// count; unknown keys are ignored. `None` when it is absent, not an object,
+/// or names none of them.
+fn reported_usage(v: Option<&Value>) -> Option<ReportedUsage> {
+    let o = v?.as_object()?;
+    let u = ReportedUsage {
+        input: count_of(o.get("input")),
+        output: count_of(o.get("output")),
+        cache_read: count_of(o.get("cache_read")),
+        cache_write: count_of(o.get("cache_write")),
+        reasoning: count_of(o.get("reasoning")),
+        requests: count_of(o.get("requests")),
+    };
+    (!u.is_empty()).then_some(u)
+}
+
+/// A `report_id` of 1..=[`MAX_REPORT_ID_CHARS`] printable characters.
+fn report_id_of(v: Option<&Value>) -> Option<String> {
+    let s = v?.as_str()?.trim();
+    (!s.is_empty()
+        && s.chars().count() <= MAX_REPORT_ID_CHARS
+        && s.chars().all(|c| !c.is_control()))
+    .then(|| s.to_string())
+}
+
+/// The report interval, when it is plausible: start <= end, end at most
+/// [`INTERVAL_FUTURE_SKEW_SECS`] ahead of `now`, start at most
+/// [`INTERVAL_MAX_AGE_DAYS`] ago. Anything else (seconds sent as
+/// milliseconds, a swapped pair) is dropped whole.
+fn report_interval(
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+    let latest = now + Duration::seconds(INTERVAL_FUTURE_SKEW_SECS);
+    let earliest = now - Duration::days(INTERVAL_MAX_AGE_DAYS);
+    let ok = |t: DateTime<Utc>| t >= earliest && t <= latest;
+    match (start, end) {
+        (Some(a), Some(b)) if a <= b && ok(a) && ok(b) => (Some(a), Some(b)),
+        (Some(a), None) if ok(a) => (Some(a), None),
+        (None, Some(b)) if ok(b) => (None, Some(b)),
+        _ => (None, None),
+    }
+}
+
+fn study_fields(req: &FeedbackRequest, now: DateTime<Utc>) -> StudyFields {
+    let (start, end) = report_interval(
+        millis_of(req.interval_start.as_ref()),
+        millis_of(req.interval_end.as_ref()),
+        now,
+    );
+    let message = raw_text(req.message.as_ref());
+    // Sent as fields, else quoted in the reason or message text.
+    let quoted = |key: &str| {
+        [req.reason.as_deref(), message.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|t| quoted_error_field(t, key))
+    };
+    StudyFields {
+        usage: reported_usage(req.usage.as_ref()),
+        interval_start: start,
+        interval_end: end,
+        quota_reset_delay: raw_text(req.quota_reset_delay.as_ref())
+            .or_else(|| quoted("quotaResetDelay")),
+        quota_reset_timestamp: raw_text(req.quota_reset_timestamp.as_ref())
+            .or_else(|| quoted("quotaResetTimeStamp")),
+        message,
+        node: req
+            .node
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string),
+        report_id: report_id_of(req.report_id.as_ref()),
+    }
+}
+
+/// The feedback answer's `locked`: the account, or this account for the
+/// reported route model, is locked now.
+fn feedback_locked(
+    s: &GrantState,
+    cfg: &RouterConfig,
+    account_id: &str,
+    model: Option<&str>,
+) -> bool {
+    let now = s.pool.now();
+    s.pool.locks().get(&account_key(account_id), now).is_some()
+        || antigravity_route(cfg, model).is_some_and(|r| {
+            s.pool
+                .locks()
+                .get(&account_model_key(account_id, &r.model), now)
+                .is_some()
+        })
+}
+
+/// Append a usage study row; a failure is logged, never returned. `false`
+/// only when the row repeats a `report_id` already recorded.
+fn ledger_write(s: &GrantState, e: &NewLedgerEntry) -> bool {
+    match s.db.insert_ledger_entry(e) {
+        Ok(id) => id.is_some(),
+        Err(err) => {
+            tracing::warn!(account = %e.account_id, error = %err, "usage study: lease ledger row not written");
+            true
+        }
+    }
 }
 
 /// The caller identity `api_gate` always attaches; absent means the route
@@ -1525,6 +1719,13 @@ async fn grant(
         Ok(r) => r,
         Err(r) => return r,
     };
+    let node = req
+        .node
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string);
     let (model, session) = match (bounded("model", req.model), bounded("session", req.session)) {
         (Ok(m), Ok(s)) => (m, s),
         (Err(r), _) | (_, Err(r)) => return r,
@@ -1670,6 +1871,16 @@ async fn grant(
             },
             now,
         );
+        {
+            let mut e = NewLedgerEntry::new(now, LedgerKind::Lease, SOURCE_GRANT, &acct.id);
+            e.lease_id = Some(lease_id(access));
+            e.model = model.clone();
+            e.session = session.as_deref().map(session_digest);
+            e.node = node.clone();
+            e.expires_at = Some(expires_at);
+            e.api_key_id = caller.api_key_id.clone();
+            ledger_write(&s, &e);
+        }
         let meta = token_file_meta(&s, &acct.id);
         let mut out = Map::new();
         out.insert("account_id".into(), json!(acct.id));
@@ -1920,6 +2131,8 @@ async fn feedback(
         Ok(r) => r,
         Err(r) => return r,
     };
+    let study = study_fields(&req, s.pool.now());
+    let retry_after_secs = req.retry_after_secs;
     let (account_id, model, session) = match (
         bounded("account_id", req.account_id),
         bounded("model", req.model),
@@ -1935,7 +2148,12 @@ async fn feedback(
             "`account_id` is required",
         );
     };
-    let outcome = non_empty(req.outcome).unwrap_or_default();
+    // A body with `usage` (any value but null) and no outcome is a
+    // record-only usage report, even when none of its counts is valid.
+    let sent_usage = req.usage.as_ref().is_some_and(|u| !u.is_null());
+    let outcome = non_empty(req.outcome)
+        .or_else(|| sent_usage.then(|| OUTCOME_USAGE.to_string()))
+        .unwrap_or_default();
     if !matches!(
         outcome.as_str(),
         "rate_limited"
@@ -1944,13 +2162,15 @@ async fn feedback(
             | "validation_required"
             | "invalid_argument"
             | "ok"
+            | OUTCOME_USAGE
     ) {
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required`, `invalid_argument`, `ok`",
+            "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required`, `invalid_argument`, `ok`, `usage`",
         );
     }
+    let record_only = outcome == OUTCOME_USAGE;
     if let Err(r) = admit_allowlist(&caller, model.as_deref()) {
         return r;
     }
@@ -1973,7 +2193,10 @@ async fn feedback(
             );
         }
         Some(_) => {}
-        None if !caller.allowed_models.is_empty() => {
+        // A record-only usage report may outlive its lease (pruned after
+        // expiry, or a restart): it changes nothing, so it is kept under
+        // the account and the reporting key.
+        None if !caller.allowed_models.is_empty() && !record_only => {
             return json_error(
                 StatusCode::FORBIDDEN,
                 "permission_error",
@@ -1990,6 +2213,44 @@ async fn feedback(
         );
     }
     let key = account_key(&account_id);
+    // The report is recorded before it acts, so a retried `report_id` is
+    // recognised and changes nothing the second time.
+    let fresh = {
+        let mut e = NewLedgerEntry::new(
+            s.pool.now(),
+            LedgerKind::Feedback,
+            SOURCE_GRANT,
+            &account_id,
+        );
+        e.lease_id = access_token.as_deref().map(lease_id);
+        e.lease_known = access_token.as_ref().map(|_| lease.is_some());
+        e.api_key_id = caller.api_key_id.clone();
+        e.model = model.clone();
+        e.session = session.as_deref().map(session_digest);
+        e.outcome = Some(outcome.clone());
+        e.retry_after_secs = retry_after_secs;
+        e.reason = non_empty(req.reason.clone());
+        e.node = study.node.clone();
+        e.usage = study.usage;
+        e.interval_start = study.interval_start;
+        e.interval_end = study.interval_end;
+        e.quota_reset_delay = study.quota_reset_delay.clone();
+        e.quota_reset_timestamp = study.quota_reset_timestamp.clone();
+        e.message = study.message.clone();
+        e.report_id = study.report_id.clone();
+        ledger_write(&s, &e)
+    };
+    if record_only || !fresh {
+        if !fresh {
+            tracing::debug!(account = %account_id, "repeated feedback report_id ignored");
+        }
+        let locked = feedback_locked(&s, &cfg, &account_id, model.as_deref());
+        return (
+            StatusCode::OK,
+            axum::Json(json!({"ok": true, "account_id": account_id, "locked": locked})),
+        )
+            .into_response();
+    }
     let aff = affinity_model(&cfg, model.as_deref());
     let ttl = Duration::seconds(cfg.affinity.session_ttl_secs as i64);
     // Drop the session's binding when it points at this account.
@@ -2086,6 +2347,18 @@ async fn feedback(
                 (None, None) => DEFAULT_RATE_LIMIT_SECS,
             };
             let lock_until = now + Duration::seconds(secs as i64);
+            // One `limit` row per limit and model, not per report: none
+            // while this account and model's last limit is still open and
+            // the account still hard-locked (a dead seat is reported over
+            // and over). A lock healed early lets the next limit count.
+            let already_limited = is_quota
+                && s.pool
+                    .locks()
+                    .get(&key, now)
+                    .is_some_and(|l| l.kind == LockKind::Hard && !broker_non_rate_limit(&l.reason))
+                && s.db
+                    .limit_open(&account_id, model.as_deref(), now)
+                    .unwrap_or(false);
             if is_quota {
                 lock_reporting(
                     &s,
@@ -2115,6 +2388,23 @@ async fn feedback(
                         window_reset,
                         Some(lock_until),
                     );
+                }
+                let mut e = NewLedgerEntry::new(now, LedgerKind::Limit, SOURCE_GRANT, &account_id);
+                e.api_key_id = caller.api_key_id.clone();
+                e.lease_id = access_token.as_deref().map(lease_id);
+                e.model = model.clone();
+                e.session = session.as_deref().map(session_digest);
+                e.node = study.node.clone();
+                e.outcome = Some(outcome.clone());
+                e.retry_after_secs = retry_after_secs;
+                e.reason = raw_reason.clone();
+                e.quota_reset_delay = study.quota_reset_delay.clone();
+                e.quota_reset_timestamp = study.quota_reset_timestamp.clone();
+                e.message = study.message.clone();
+                e.lock_kind = Some("hard".into());
+                e.lock_until = Some(lock_until);
+                if !already_limited {
+                    ledger_write(&s, &e);
                 }
             } else {
                 lock_reporting(
@@ -2245,15 +2535,7 @@ async fn feedback(
             }
         }
     }
-    // The account, or this account for the reported route model.
-    let now = s.pool.now();
-    let locked = s.pool.locks().get(&key, now).is_some()
-        || antigravity_route(&cfg, model.as_deref()).is_some_and(|r| {
-            s.pool
-                .locks()
-                .get(&account_model_key(&account_id, &r.model), now)
-                .is_some()
-        });
+    let locked = feedback_locked(&s, &cfg, &account_id, model.as_deref());
     let mut body = json!({"ok": true, "account_id": account_id, "locked": locked});
     if validation {
         body["validation_required"] = json!(true);

@@ -20,6 +20,86 @@
 | `crates/mcp` | Hosted Streamable HTTP MCP server (`/mcp`) + local stdio bridge (`pill-router mcp-stdio`) exposing full control-plane parity with strict secret redaction. |
 | `crates/server` | `pill-router` binary, Axum server, three independent optional auth gates, hot config reload, graceful drain, embedded Web Portal (`rust-embed`), CLI (`serve`, `mcp-stdio`, `doctor`, `version`). |
 
+### Grant Feedback Usage Contract (pinned, version 1)
+
+`POST /v1/grants/antigravity/feedback` takes the optional fields below. Send them only to a router whose `GET /v1/capabilities` answers `"grant_feedback_usage"` with 1 or higher (older routers reject the `usage` outcome with a 400). Every field sits at the top level of the JSON body, next to `account_id` and `outcome`. A body with none of them is handled, and answered, exactly as before: `{"ok": true, "account_id": "...", "locked": <bool>}`, plus `"validation_required": true` when the report flagged the account for verification.
+
+**Rules that apply to every report**, `usage` reports included:
+
+- A model-restricted API key must name one of its allowed models in `model`, or it gets a 403.
+- `model` decides which model the report's tokens count under. Without it, they count under the model the lease was granted for.
+- An account the router no longer has answers 404. Drop that report; don't retry it.
+
+**Outcomes.** These are the existing `ok`, `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required` and `invalid_argument`, plus:
+
+- `usage`: **record-only**. The report is written to the usage study ledger and nothing else happens. It installs or lifts no lock, latch or verification flag, binds or unbinds no session affinity, renews no token, and never starts or ends a limit episode.
+  - A body that carries `usage` (any JSON value but `null`) and no `outcome` is read as `outcome: "usage"`. It is answered 200 even when `usage` is `{}` or none of its counts is valid.
+- Interval reports (usage while a lease is still in use) must use `usage`.
+- A lease that ends normally gets a final report with `usage`.
+- **Every other outcome acts every time it is sent**, as listed below.
+  - So the failure report sent when the failure happens is that lease's final report, and it carries the lease's remaining `usage` (`usage` is accepted with every outcome).
+  - Never repeat a failure outcome later or in a batch. Any later or delayed report about the same lease must use `usage`.
+
+**What each acting outcome does** (§2 points here; its `invalid_argument` sentence is the same). Two banners in `reason` override the outcome:
+- Antigravity's "Verify your account" banner makes any acting outcome but `ok` a `validation_required` report.
+- Its "Usage Limit Reached" banner makes `rate_limited` a `quota_exhausted` report.
+
+| Outcome | Effects |
+| --- | --- |
+| `quota_exhausted` | Hard-locks the account from the time of the report until the reset: `retry_after_secs`, else the reset named in `reason`, else 1 hour; at most 7 days. Marks the model's quota window spent and unbinds the session. Writes a `limit` row unless that account and model's last limit is still open and the account still hard-locked for a limit (§10); the row opens a limit episode, or joins the one still open for that scope. This is the only outcome that marks a window spent or writes a `limit` row. |
+| `rate_limited` | A transient lock on the account for `retry_after_secs`, else a reset named in `reason` ("resets in 2 hours"), else 60 s; at most 24 h (repeated failures stretch a shorter lock to at least 30 s). Unbinds the session. Marks nothing spent and opens no episode. |
+| `unauthorized` | Renews the account's token. When renewal is refused, the account is locked until it is signed in again; when renewal fails for now, it gets a short transient lock. Either way the session is unbound. |
+| `validation_required` | Flags the account as needing verification (out of every grant and route until verified) and unbinds the session. The answer carries `"validation_required": true`. |
+| `invalid_argument` | `invalid_argument` (Google's `400 INVALID_ARGUMENT`) locks nothing on its own: once 2 distinct sessions report it for the same account and `model` within 10 minutes, that (account, model) pair is paused (a transient lock: 10 minutes, doubling for each repeat within 2 hours, up to 1 hour; never a quota statement). Reports while the pause runs are dropped. |
+| `ok` | A health statement about a call that just succeeded. It lifts a verification flag set at least 60 s earlier and keeps the session's affinity, so never send it on a delayed batch. |
+
+**`usage`**: an object whose keys are each optional. A key's value is an integer from 0 to 2^63−1: a JSON integer, or a string of plain ASCII decimal digits (`"1500"`; surrounding whitespace is trimmed, but a sign such as `+` or any other character makes it invalid). Unknown keys are ignored. Any other value (negative, fractional, too large, or anything else) is dropped, and the report's `outcome` still applies. The counts follow the router's own data-plane convention:
+
+| Key | Counts |
+| --- | --- |
+| `input` | Fresh prompt tokens only: prompt tokens **not** served from cache. |
+| `cache_read` | Prompt tokens served from cache. |
+| `cache_write` | Tokens written to cache, summed over every cache-write tier. |
+| `output` | Every generated token, **reasoning included**. |
+| `reasoning` | Reasoning ("thinking") tokens. Informational: already part of `output`. |
+| `requests` | Upstream model calls. |
+
+The total is `input + cache_read + cache_write + output`; `reasoning` is never added on top. Worked example, from Gemini's `usageMetadata`:
+
+| Gemini field | Value |
+| --- | --- |
+| `promptTokenCount` | 1000 |
+| `cachedContentTokenCount` | 800 |
+| `candidatesTokenCount` | 150 |
+| `thoughtsTokenCount` | 50 |
+
+For one call this gives `{"input": 200, "cache_read": 800, "cache_write": 0, "output": 200, "reasoning": 50, "requests": 1}`, a total of 1200.
+
+**`report_id`**: a string of 1 to 64 printable characters (a UUID per report is fine), unique per report, compared after trimming surrounding whitespace. A retry reuses the same `report_id`. A repeated `report_id` for the same account is answered 200 and changes nothing: no row, no lock, no latch. Without a valid `report_id` every report is counted, so retries double-count. An invalid one (not a string, empty after trimming, over 64 characters, or holding control characters) is ignored as if it were absent.
+
+**`interval_start`, `interval_end`**: unix milliseconds. Send both when `usage` covers one report interval rather than the whole lease. Usage counts toward the time (and UTC day) of `interval_start`, else the time of the report. An interval is used only when start ≤ end, end ≤ now + 5 min and start ≥ now − 7 days; otherwise it is dropped and the usage counts at report time. Send per-interval reports or one whole-lease report for a lease, never both: the router adds up every distinct report.
+
+**`access_token`**: the access token the usage was served with. An expired or rotated one is fine. It ties the report to its lease, which is stored only as a one-way digest, never the token.
+
+- An unknown token is no error for an unrestricted API key.
+- A model-restricted key may send an unknown token (for example, a lease pruned after expiry or a router restart) on `usage` reports only. The report is then tied to `account_id` and the key.
+- A token leased to another caller or account is refused (403), as before.
+- Without `access_token`, an unrestricted key's report is tied to `account_id` only. A model-restricted key without a token is accepted **only** for `usage`; every other outcome is refused (403).
+
+**`quotaResetDelay`, `quotaResetTimeStamp`**: exactly these camelCase names, Google's raw error fields as the lessee received them. Send Google's own string forms (`"3h12m5s"`, an RFC 3339 time); unix seconds or milliseconds would be lost to the cleaning. On a failure outcome, send them and `message` even when there is no `usage`. A string is kept as is and any other JSON value as compact JSON, cleaned like `message` (any run of 10 or more digits, even inside a word, becomes `[number]`) and cut to 128 characters. When absent, they are read from `reason` or `message` if quoted there.
+
+**`message`**: Google's raw error text. Before it is stored, the router removes:
+- credentials, including bare Google tokens (`ya29.…`, `1//…`, `AIza…`);
+- email addresses and Cloud Code project ids;
+- every run of 10 or more digits, even inside a word (`consumer:681255809395`);
+- URL query strings and fragments.
+
+Whitespace is collapsed, and only the first 300 characters are kept.
+
+**`node`**: the caller's node name, at most 128 characters. It is also accepted on `POST /v1/grants/antigravity`. It is stored cleaned like `message`, so a run of 10 or more digits, an email-like word or a token shape in it is masked; use a plain short name.
+
+Rows record the account id, lease digest, API key id, session digest, node, model and the fields above (§10).
+
 ---
 
 ## 2. Subscription Providers & Compliance Model (ACP-First + Opt-In HTTP OAuth)
@@ -36,7 +116,7 @@ Antigravity and Muse cannot be configured for raw HTTP OAuth execution. This is 
 
 Antigravity quota polling is separate from completions: the poller reads Google's Cloud Code quota summary (`/v1internal:retrieveUserQuotaSummary`, plus `/v1internal:loadCodeAssist` on every poll) with the account's own token when `pollers.antigravity_quota_summary = true` (default), and falls back to the ACP probe when the summary is unavailable (filling in from the probe any family the summary omits). It may renew an expired or 401-rejected Antigravity OAuth token via plain `grant_type=refresh_token`. The same switch covers project setup: `loadCodeAssist` names the account's Cloud Code project, and for an account without one on a managed tier pill-router calls `/v1internal:onboardUser` (which changes the Google account: it enrols it in the tier and Google creates the project), at most once at a time per account. The project is kept in the account meta and `acp_token.json`; `/v1/grants/antigravity` never hands out a token without one. The same two answers also carry display-only plan details (`paidTier.availableCredits`, `paidTier.quotaAccessOverride`, `isWorkspaceUser`, `modelAvailabilities`, `bankedResets`): they are kept in the account meta and shown in the portal's account drawer, never read by routing or planning, and on a Google Workspace plan (`ws-*`) both raw answers are written to the debug log with project ids, emails, tokens, account names and URLs removed. With `pollers.antigravity_workspace_user_quota = true` (the default; it needs `antigravity_quota_summary` on too) a Workspace plan whose summary reports no Gemini window is also asked for its read-only per-model quota (`/v1internal:retrieveUserQuota {project}`), only on each endpoint whose `loadCodeAssist` named the Workspace plan, with the project that endpoint named; Gemini windows it reports become the account's real usage and reset (one current window per family, the most-used model's), third-party models stay off the plan, and an answer with no Gemini model leaves the plan unmetered, as does the free-tier Starter Quota (an answer whose only Gemini model is Hydrogen, or one where every Gemini window is at 0% with its reset a full week ahead); a failed read keeps the per-model windows already known until they reset, but only while at least one of them is spent (when none is, the plan stays unmetered), and a flagship window kept without a plain Gemini one counts as plain Gemini, and on a Workspace plan the ACP probe's Gemini reading is never used (neither when the summary is down nor when it omits the Gemini group). With the switch off no Cloud Code endpoint is called at all, and an account without a stored project shows an error and gets no grants. Completions never use these endpoints.
 
-Callers that lease a token from `/v1/grants/antigravity` report how it fared to `/v1/grants/antigravity/feedback` (`outcome`: `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required`, `invalid_argument`, `ok`). `invalid_argument` (Google's `400 INVALID_ARGUMENT`) locks nothing on its own: once 2 distinct sessions report it for the same account and `model` within 10 minutes, that (account, model) pair is paused (a transient lock: 10 minutes, doubling for each repeat within 2 hours, up to 1 hour; never a quota statement). Reports while the pause runs are dropped. Such reports must carry `model` and the caller's stable per-thread `session`: without a session they fall back, best effort, to the leased `access_token` (shared by every session on the account's current token), and with neither they do not count. The response's `locked` is true while any lock holds the account, or the account for the reported `model`.
+Callers that lease a token from `/v1/grants/antigravity` report how it fared to `/v1/grants/antigravity/feedback` (`outcome`: `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required`, `invalid_argument`, `ok`, or the record-only `usage`; §1 lists what each does, in the same words as here for `invalid_argument`). `invalid_argument` (Google's `400 INVALID_ARGUMENT`) locks nothing on its own: once 2 distinct sessions report it for the same account and `model` within 10 minutes, that (account, model) pair is paused (a transient lock: 10 minutes, doubling for each repeat within 2 hours, up to 1 hour; never a quota statement). Reports while the pause runs are dropped. Such reports must carry `model` and the caller's stable per-thread `session`: without a session they fall back, best effort, to the leased `access_token` (shared by every session on the account's current token), and with neither they do not count. The response's `locked` is true while any lock holds the account, or the account for the reported `model`.
 
 ### Remote Sign-In Flow (Web Portal + MCP)
 Because `pill-router` may run headless on a remote server, every subscription provider supports a two-step remote sign-in state machine:
@@ -230,3 +310,52 @@ Built in React + TypeScript + Vite using `@ui-sdk/react` for accessible interact
 4. **Accounts & APIs:** Unified Accounts (Claude, Codex, Antigravity, Muse) with remote sign-in modal + Custom API Providers drawer (dialect, keys, aliases, LB strategy, spend cap).
 5. **Usage & Cache:** Cache hit rate breakdown, per-model internal burn inside shared buckets, subscription value harvested vs. paid API spend, live request/error log with upstream-vs-local badges.
 6. **Access & MCP:** Independent toggles for Data Plane keys, Web Portal password, MCP auth, plus one-click copyable MCP client configs.
+
+---
+
+## 10. Usage Study Ledger (quota history & lease ledger)
+
+pill-router records how every account's quota moves and how its grant leases fare. The record is observational: it never steers routing. It lives in two append-only SQLite tables (schema v7):
+
+- **`quota_history`**: one row per account, per poll, per window. A row is written only when a value changed, or as an hourly heartbeat (`heartbeat = 1`). The reset of a window at 0% is ignored, because an unstarted window's reset floats.
+  - `source` is `summary` (the provider's windows as polled), `probe` (windows an ACP probe read) or `per_model`. A `per_model` row is one model's own window, from Cloud Code `retrieveUserQuota` on Workspace plans; it keeps `remaining_fraction`, `remaining_amount` and `token_type` as Google sent them, and each model and token type is its own series.
+  - `bucket` is the bucket key (`family_five_hour:gemini`), or the model id for `per_model`.
+  - Windows a poll carried over from an earlier poll are routed on but never written as readings: stored windows after a failed read, or a probe's preserved layout.
+  - Each row also has `plan_tier`, `used_pct`, `resets_at` and `eligible`.
+- **`lease_ledger`**: `kind` is one of:
+  - `lease`: a grant went out, with `lease_id`, `model`, session digest, `node`, `expires_at` and the API key id.
+  - `feedback`: every report (§1), with its `outcome`, raw fields, `usage`, interval, `report_id`, and `lease_known` (whether the token named a lease the router still knew). It is written before the report acts.
+  - `limit`: one row when a quota limit begins for an account and model, never one per report. It comes from grant feedback (`quota_exhausted`, or the quota banner) or from a data-plane ACP turn that hit a hard quota lock (any subscription provider). No new row is written while that account and model's last limit is still open and still hard-locked: its `lock_until` lies ahead (or, with no known end, it is under an hour old) and the router's hard lock on the account (or, on the data plane, on that model) still holds. A lock a poll healed early lets the next limit be recorded as a new one. Data-plane rows set `reason` to `usage_limit_reached` or `quota_exhausted`.
+  - `lock` / `unlock`: each lock install or change, and each early release, on an account or account model, with its kind, end and reason.
+  - `attributed_at` is the time the row's tokens count: the interval start, else the row time.
+
+Rows hold account ids only. They never hold tokens: a lease is a one-way digest. Free text is cleaned before it is stored:
+- credentials, email addresses and URL query strings and fragments (including bare `plt=` values) are removed;
+- Cloud Code project ids are removed in every shape Google writes them (`projects/…`, `project: …`, `"project": "…"`, `project_number:…`, `in project N`), and so is the account's stored project id, by value;
+- bare Google tokens (`ya29.…`, `1//…`, `AIza…`) and every run of 10 or more digits, even inside a word, are removed;
+- the result is cut to 300 characters.
+
+Rows age out after 60 days. Quota rows older than 14 days are thinned to the last reading per window per hour, and both tables are capped in rows. Compaction runs at start and then hourly. The migration is additive: dropping both tables and the version-7 row restores the earlier schema.
+
+**Admin-only, read-only API.** Rows are read a day at a time, so a long range never holds the database connection for long.
+
+- `GET /api/accounts/{id}/usage-history?from&to&grain=5m|1h` returns:
+  - `quota`: series per source, bucket and token type, with the last reading in each slot;
+  - `leases`, `feedback` and `limit_events` (`limit`, `lock`, `unlock` rows), by when they happened;
+  - `tokens`: per slot, `grant`, `data_plane` and `total` counts (`input`, `output`, `cache_read`, `cache_write`, `reasoning`, `requests`) plus `total_tokens`. Reported tokens count at their interval start. Data-plane usage is hourly, so at a 5-minute grain it falls in the slot that starts the hour.
+- `GET /api/usage-study/summary?from&to` returns, per account and UTC day:
+  - `tokens`: grant, data plane and total, plus `total_tokens = input + cache_read + cache_write + output`; reasoning is part of output and is never added again;
+  - `tokens_by_model`, `requests`, `leases`, `limit_events` (limit episodes that began, however many `limit` rows each collected), `recoveries`, `first_limit_after_recovery_secs` and `remaining_fraction` (an hourly trajectory per window).
+
+  Each entry in `recoveries` is one **limit episode** of one scope: a model on the account, or the whole account.
+  - It opens at a `limit` row. Further limits of the scope join it (`limits`).
+  - `lock_released_at` / `lock_secs` report when the episode's **first** hard lock ended: its first hard `unlock` between the limit and the recovery, else when it ran out (extensions while it was on count as the same lock). `relocks` counts the hard locks installed again after that, before recovery; each is a re-lease that failed again.
+  - `recovered_at` / `recovery_secs` / `recovered_by` report the first true recovery:
+    - a lease of the scope that no limit of the scope follows within 120 s; the re-lease when a lock runs out on a still-spent window is limited again within seconds and does not count;
+    - or an `ok` feedback about a lease issued (or an interval begun) after the limit.
+  - An `ok` or lease that names no model speaks for its lease's model.
+  - Lock expiry, transient unlocks, `usage` reports and every other outcome (`invalid_argument` included) neither start nor end an episode.
+  - `first_limit_after_recovery_secs` is the time from one recovery of a scope to its next limit.
+  - The ledger is read from 24 h before `from` to 24 h after `to` (never past now). Episodes are built from all of it, so one crossing either end of the range is seen whole when it ends within 24 h of that end. Each episode is reported on the day it began, and only when it began inside the range.
+
+`from` and `to` are RFC 3339 times or unix milliseconds. `to` defaults to now and `from` to one day before `to`. A range may span at most 62 days, and at most 10,000 slots per series.

@@ -25,12 +25,12 @@ pub struct AdminState {
     pub auth: AuthState,
 }
 
-fn ok(mut v: Value) -> Response {
+pub(crate) fn ok(mut v: Value) -> Response {
     redact(&mut v);
     Json(v).into_response()
 }
 
-fn err(e: ControlError) -> Response {
+pub(crate) fn err(e: ControlError) -> Response {
     let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
         status,
@@ -95,6 +95,14 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
         .route("/api/route/preview", get(route_preview))
         .route("/api/usage", get(usage))
         .route("/api/usage/series", get(usage_series))
+        .route(
+            "/api/accounts/{id}/usage-history",
+            get(crate::usage_study::usage_history),
+        )
+        .route(
+            "/api/usage-study/summary",
+            get(crate::usage_study::study_summary),
+        )
         .route("/api/errors", get(errors))
         .route("/api/events", get(events))
         .route("/api/diagnostics/cache-recent", get(cache_recent))

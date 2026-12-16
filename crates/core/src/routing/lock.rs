@@ -9,6 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,15 +52,77 @@ struct TransientStreak {
     last_at: DateTime<Utc>,
 }
 
+/// A change to a lock, as a [`LockObserver`] sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LockChange<'a> {
+    /// A lock was installed, or an active one changed (longer, harder, or a
+    /// new reason). `lock` is the lock as it now stands.
+    Installed {
+        target: &'a str,
+        lock: &'a QuotaLock,
+    },
+    /// A lock was removed before it ran out. `lock` is the lock removed.
+    Cleared {
+        target: &'a str,
+        lock: &'a QuotaLock,
+    },
+}
+
+/// Told about every lock install and early release (never about a lock
+/// simply running out). Called after the table's own locks are released,
+/// so it may read the table; it must not block for long.
+pub trait LockObserver: Send + Sync {
+    fn on_change(&self, change: LockChange<'_>);
+}
+
+#[derive(Default)]
+struct ObserverSlot(RwLock<Option<Arc<dyn LockObserver>>>);
+
+impl std::fmt::Debug for ObserverSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.read().is_some() {
+            "Some(LockObserver)"
+        } else {
+            "None"
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct QuotaLockTable {
     locks: RwLock<HashMap<String, QuotaLock>>,
     streaks: RwLock<HashMap<String, TransientStreak>>,
+    observer: ObserverSlot,
 }
 
 impl QuotaLockTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Report every later lock install and early release to `observer`
+    /// (replacing any earlier one).
+    pub fn set_observer(&self, observer: Arc<dyn LockObserver>) {
+        *self.observer.0.write() = Some(observer);
+    }
+
+    fn notify_installed(&self, target: &str, lock: &QuotaLock) {
+        let o = self.observer.0.read().clone();
+        if let Some(o) = o {
+            o.on_change(LockChange::Installed { target, lock });
+        }
+    }
+
+    fn notify_cleared(&self, removed: &[(String, QuotaLock)]) {
+        if removed.is_empty() {
+            return;
+        }
+        let o = self.observer.0.read().clone();
+        if let Some(o) = o {
+            for (target, lock) in removed {
+                o.on_change(LockChange::Cleared { target, lock });
+            }
+        }
     }
 
     /// Install (or extend) a lock. A newer rejection never shortens a lock, and
@@ -83,8 +146,9 @@ impl QuotaLockTable {
             until,
             reason: reason.into(),
         };
-        match g.get_mut(target) {
+        let changed = match g.get_mut(target) {
             Some(existing) if existing.active_at(next.rejected_at) => {
+                let before = (existing.kind, existing.until, existing.reason.clone());
                 let takes_reason = next.until >= existing.until
                     || (next.kind == LockKind::Hard && existing.kind != LockKind::Hard);
                 if next.kind == LockKind::Hard {
@@ -95,10 +159,17 @@ impl QuotaLockTable {
                 if takes_reason {
                     existing.reason = next.reason;
                 }
+                (before != (existing.kind, existing.until, existing.reason.clone()))
+                    .then(|| existing.clone())
             }
             _ => {
-                g.insert(target.to_string(), next);
+                g.insert(target.to_string(), next.clone());
+                Some(next)
             }
+        };
+        drop(g);
+        if let Some(lock) = changed {
+            self.notify_installed(target, &lock);
         }
     }
 
@@ -158,14 +229,24 @@ impl QuotaLockTable {
             }
         }
         let mut g = self.locks.write();
-        match g.get(target) {
-            Some(lock) if lock.rejected_at > sent_at => false,
-            Some(_) => {
-                g.remove(target);
-                true
-            }
-            None => false,
-        }
+        let removed = match g.get(target) {
+            Some(lock) if lock.rejected_at > sent_at => None,
+            Some(_) => g.remove(target),
+            None => None,
+        };
+        drop(g);
+        self.cleared_one(target, removed)
+    }
+
+    /// Report `removed` (a lock just taken off `target`); returns whether a
+    /// lock was removed at all. The observer judges whether it had already
+    /// run out (it holds the clock).
+    fn cleared_one(&self, target: &str, removed: Option<QuotaLock>) -> bool {
+        let Some(lock) = removed else {
+            return false;
+        };
+        self.notify_cleared(&[(target.to_string(), lock)]);
+        true
     }
 
     /// Clear `target`'s lock only when it is a hard lock installed at or
@@ -175,13 +256,14 @@ impl QuotaLockTable {
     /// when a lock was cleared.
     pub fn clear_hard_lock(&self, target: &str, sent_at: DateTime<Utc>) -> bool {
         let mut g = self.locks.write();
-        match g.get(target) {
+        let removed = match g.get(target) {
             Some(lock) if lock.kind == LockKind::Hard && lock.rejected_at <= sent_at => {
-                g.remove(target);
-                true
+                g.remove(target)
             }
-            _ => false,
-        }
+            _ => None,
+        };
+        drop(g);
+        self.cleared_one(target, removed)
     }
 
     pub fn get(&self, target: &str, now: DateTime<Utc>) -> Option<QuotaLock> {
@@ -216,15 +298,25 @@ impl QuotaLockTable {
     }
 
     pub fn clear(&self, target: &str) {
-        self.locks.write().remove(target);
+        let removed = self.locks.write().remove(target);
         self.streaks.write().remove(target);
+        self.cleared_one(target, removed);
     }
 
     /// Clear every lock and streak whose key starts with `prefix`, such as
     /// all of one account's per-model locks (`acct:{id}:`).
     pub fn clear_prefix(&self, prefix: &str) {
-        self.locks.write().retain(|k, _| !k.starts_with(prefix));
+        let mut removed = Vec::new();
+        self.locks.write().retain(|k, l| {
+            let keep = !k.starts_with(prefix);
+            if !keep {
+                removed.push((k.clone(), l.clone()));
+            }
+            keep
+        });
         self.streaks.write().retain(|k, _| !k.starts_with(prefix));
+        removed.sort_by(|a, b| a.0.cmp(&b.0));
+        self.notify_cleared(&removed);
     }
 }
 
@@ -453,5 +545,56 @@ mod tests {
         table.clear_prefix("acct:a:");
         assert!(keys(t(1)).is_empty());
         assert_eq!(table.snapshot_prefix("acct:ab:", t(1)).len(), 1);
+    }
+
+    #[derive(Default)]
+    struct Seen(parking_lot::Mutex<Vec<String>>);
+
+    impl LockObserver for Seen {
+        fn on_change(&self, change: LockChange<'_>) {
+            let line = match change {
+                LockChange::Installed { target, lock } => {
+                    format!("+{target} {:?} {}", lock.kind, lock.reason)
+                }
+                LockChange::Cleared { target, lock } => format!("-{target} {}", lock.reason),
+            };
+            self.0.lock().push(line);
+        }
+    }
+
+    #[test]
+    fn the_observer_sees_installs_changes_and_releases_once_each() {
+        let table = QuotaLockTable::new();
+        let seen = Arc::new(Seen::default());
+        table.set_observer(seen.clone());
+        table.observe_rejection("acct:a", LockKind::Transient, t(0), t(30), "429");
+        // The same lock again changes nothing: not reported.
+        table.observe_rejection("acct:a", LockKind::Transient, t(1), t(30), "429");
+        // Harder: reported.
+        table.observe_rejection("acct:a", LockKind::Hard, t(2), t(3600), "quota");
+        // A success sent before the rejection clears nothing.
+        assert!(!table.observe_success("acct:a", t(1)));
+        assert!(table.observe_success("acct:a", t(5)));
+        table.observe_rejection("acct:a:m", LockKind::Hard, t(0), t(60), "plan");
+        table.observe_rejection("acct:a:n", LockKind::Hard, t(0), t(60), "plan");
+        table.clear_prefix("acct:a:");
+        table.observe_rejection("acct:b", LockKind::Hard, t(0), t(60), "q");
+        assert!(table.clear_hard_lock("acct:b", t(1)));
+        // Clearing what is not there reports nothing.
+        table.clear("acct:b");
+        assert_eq!(
+            *seen.0.lock(),
+            [
+                "+acct:a Transient 429",
+                "+acct:a Hard quota",
+                "-acct:a quota",
+                "+acct:a:m Hard plan",
+                "+acct:a:n Hard plan",
+                "-acct:a:m plan",
+                "-acct:a:n plan",
+                "+acct:b Hard q",
+                "-acct:b q",
+            ]
+        );
     }
 }

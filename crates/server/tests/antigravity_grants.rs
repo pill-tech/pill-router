@@ -3636,3 +3636,606 @@ async fn a_healthy_poll_leaves_the_cooldown_in_place() {
     let r = h.grant(json!({"model": MODEL})).await;
     assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
 }
+
+// ------------------------------------------------------------ usage study
+
+fn ledger(h: &H, id: &str) -> Vec<pill_router_core::usage_study::LedgerRow> {
+    h.s.db
+        .ledger_entries(
+            Some(id),
+            Utc::now() - Duration::days(1),
+            Utc::now() + Duration::days(1),
+        )
+        .unwrap()
+}
+
+fn kinds(rows: &[pill_router_core::usage_study::LedgerRow]) -> Vec<&'static str> {
+    rows.iter().map(|r| r.entry.kind.as_str()).collect()
+}
+
+#[tokio::test]
+async fn leases_and_feedback_are_ledgered_with_usage_and_raw_reason_fields() {
+    use pill_router_core::usage_study::{LedgerKind, ReportedUsage, lease_id};
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let r = h
+        .grant(json!({"model": MODEL, "session": "sess-1", "node": "hub-node-1"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let tok = r.body["access_token"].as_str().unwrap().to_string();
+    let rows = ledger(&h, "ag-a");
+    assert_eq!(kinds(&rows), ["lease"]);
+    let lease = &rows[0].entry;
+    assert_eq!(lease.lease_id.as_deref(), Some(lease_id(&tok).as_str()));
+    assert_eq!(lease.model.as_deref(), Some(MODEL));
+    assert_eq!(lease.node.as_deref(), Some("hub-node-1"));
+    let sess = lease.session.as_deref().unwrap();
+    assert_ne!(sess, "sess-1");
+    assert!(lease.expires_at.is_some());
+
+    // Usage for a report interval; unknown keys are ignored. The answer is
+    // exactly what it was before usage existed.
+    let start = Utc::now() - Duration::minutes(5);
+    let end = Utc::now();
+    let r = h
+        .feedback(json!({
+            "account_id": "ag-a", "outcome": "ok", "model": MODEL, "access_token": tok,
+            "session": "sess-1",
+            "usage": {"input": 1000, "output": 200, "cache_read": 3000, "cache_write": 50,
+                      "requests": 4, "reasoning": 7, "audio": 9},
+            "interval_start": start.timestamp_millis(),
+            "interval_end": end.timestamp_millis()
+        }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": false})
+    );
+    let rows = ledger(&h, "ag-a");
+    let fb = &rows.last().unwrap().entry;
+    assert_eq!(fb.kind, LedgerKind::Feedback);
+    assert_eq!(fb.outcome.as_deref(), Some("ok"));
+    assert_eq!(fb.lease_id, lease.lease_id);
+    assert_eq!(fb.session.as_deref(), Some(sess));
+    assert_eq!(
+        fb.usage,
+        Some(ReportedUsage {
+            input: Some(1000),
+            output: Some(200),
+            cache_read: Some(3000),
+            cache_write: Some(50),
+            reasoning: Some(7),
+            requests: Some(4),
+        })
+    );
+    assert_eq!(
+        fb.interval_start.map(|t| t.timestamp_millis()),
+        Some(start.timestamp_millis())
+    );
+    assert_eq!(
+        fb.interval_end.map(|t| t.timestamp_millis()),
+        Some(end.timestamp_millis())
+    );
+
+    // A quota limit with Google's raw fields: a feedback row, a limit row
+    // and the router's lock row, each with the reason kept clean.
+    let long = format!(
+        "RESOURCE_EXHAUSTED for someone@example.com {}",
+        "z".repeat(900)
+    );
+    let r = h
+        .feedback(json!({
+            "account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+            "access_token": tok, "retry_after_secs": 900,
+            "reason": "Usage Limit Reached on projects/proj-123",
+            "quotaResetDelay": "3h12m5s",
+            "quotaResetTimeStamp": "2030-01-01T00:00:00Z",
+            "message": long,
+            "usage": {"input": 10, "requests": 1}
+        }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": true})
+    );
+    let rows = ledger(&h, "ag-a");
+    let mut k = kinds(&rows);
+    k.sort_unstable();
+    assert_eq!(k, ["feedback", "feedback", "lease", "limit", "lock"]);
+    for kind in [LedgerKind::Feedback, LedgerKind::Limit] {
+        let e = &rows
+            .iter()
+            .rev()
+            .find(|r| r.entry.kind == kind)
+            .unwrap()
+            .entry;
+        assert_eq!(e.outcome.as_deref(), Some("quota_exhausted"));
+        assert_eq!(e.retry_after_secs, Some(900));
+        assert_eq!(e.quota_reset_delay.as_deref(), Some("3h12m5s"));
+        assert_eq!(
+            e.quota_reset_timestamp.as_deref(),
+            Some("2030-01-01T00:00:00Z")
+        );
+        let reason = e.reason.as_deref().unwrap();
+        assert!(reason.starts_with("Usage Limit Reached"), "{reason}");
+        assert!(!reason.contains("proj-123"), "{reason}");
+        let msg = e.message.as_deref().unwrap();
+        assert_eq!(msg.chars().count(), 300);
+        assert!(!msg.contains("someone@example.com"), "{msg}");
+    }
+    let lock = &rows
+        .iter()
+        .find(|r| r.entry.kind == LedgerKind::Lock)
+        .unwrap()
+        .entry;
+    assert_eq!(lock.lock_kind.as_deref(), Some("hard"));
+    assert!(lock.lock_until.is_some());
+
+    // No access token, refresh token or session name is stored anywhere.
+    let dump = serde_json::to_string(&rows).unwrap();
+    for secret in [tok.as_str(), "sess-1", &refresh_of("ag-a"), CLIENT_SECRET] {
+        assert!(!dump.contains(secret), "{secret} stored");
+    }
+}
+
+#[tokio::test]
+async fn malformed_usage_never_costs_the_outcome_and_absent_usage_changes_nothing() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    // Malformed usage fields are dropped; the outcome still lands.
+    let r = h
+        .feedback(json!({
+            "account_id": "ag-a", "outcome": "rate_limited", "retry_after_secs": 60,
+            "usage": {"input": -5, "output": "lots", "requests": 1.5},
+            "interval_start": "soon", "quotaResetDelay": null, "node": 7
+        }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": true})
+    );
+    let (kind, _, reason) = h.lock_of("ag-a");
+    assert_eq!(kind, LockKind::Transient);
+    assert_eq!(reason, "grant:rate_limited");
+    let fb = ledger(&h, "ag-a")
+        .into_iter()
+        .rev()
+        .find(|r| r.entry.kind.as_str() == "feedback")
+        .unwrap()
+        .entry;
+    assert_eq!(fb.usage, None);
+    assert_eq!(fb.interval_start, None);
+    assert_eq!(fb.node, None);
+    assert_eq!(fb.quota_reset_delay, None);
+    // `usage` that is not an object is ignored too.
+    let r = h
+        .feedback(json!({"account_id": "ag-b", "outcome": "ok", "usage": [1, 2]}))
+        .await;
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-b", "locked": false})
+    );
+    // Today's request, byte for byte today's answer.
+    let r = h
+        .feedback(json!({"account_id": "ag-b", "outcome": "ok"}))
+        .await;
+    assert_eq!(r.text, r#"{"ok":true,"account_id":"ag-b","locked":false}"#);
+}
+
+#[tokio::test]
+async fn usage_study_read_api_reports_leases_tokens_and_limits() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let r = h.grant(json!({"model": MODEL})).await;
+    let tok = r.body["access_token"].as_str().unwrap().to_string();
+    h.feedback(
+        json!({"account_id": "ag-a", "outcome": "ok", "access_token": tok,
+                      "usage": {"input": 100, "output": 10, "requests": 2}}),
+    )
+    .await;
+    h.feedback(
+        json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+                      "access_token": tok, "usage": {"input": 5, "requests": 1}}),
+    )
+    .await;
+
+    let r = send(
+        &h.app,
+        common::get("/api/accounts/ag-a/usage-history?grain=1h", &[]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let b = &r.body;
+    assert_eq!(b["account_id"], "ag-a");
+    assert_eq!(b["grain"], "1h");
+    assert_eq!(b["leases"].as_array().unwrap().len(), 1);
+    assert_eq!(b["feedback"].as_array().unwrap().len(), 2);
+    let limits: Vec<&str> = b["limit_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        limits.contains(&"limit") && limits.contains(&"lock"),
+        "{limits:?}"
+    );
+    let grant_input: u64 = b["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["grant"]["input"].as_u64().unwrap())
+        .sum();
+    assert_eq!(grant_input, 105);
+    assert!(!r.text.contains(&tok));
+
+    let r = send(&h.app, common::get("/api/usage-study/summary", &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let acct = r.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["account_id"] == "ag-a")
+        .unwrap()
+        .clone();
+    let day = &acct["days"][0];
+    assert_eq!(day["tokens"]["grant"]["input"], 105);
+    assert_eq!(day["tokens"]["total"]["requests"], 3);
+    assert_eq!(day["leases"], 1);
+    assert_eq!(day["limit_events"], 1);
+    assert_eq!(day["recoveries"].as_array().unwrap().len(), 1);
+
+    // Bad input is a 400, never a panic.
+    for uri in [
+        "/api/accounts/ag-a/usage-history?grain=1d",
+        "/api/accounts/ag-a/usage-history?from=yesterday",
+        "/api/accounts/Not%20An%20Id/usage-history",
+        "/api/accounts/ag-a/usage-history?from=2026-01-01T00:00:00Z&to=2026-03-01T00:00:00Z&grain=5m",
+        "/api/usage-study/summary?from=2026-12-17T00:00:00Z&to=2026-12-16T00:00:00Z",
+    ] {
+        let r = send(&h.app, common::get(uri, &[])).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text);
+    }
+}
+
+#[tokio::test]
+async fn record_only_usage_reports_change_nothing_but_the_ledger() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let r = h.grant(json!({"model": MODEL, "session": "s-1"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let tok = r.body["access_token"].as_str().unwrap().to_string();
+    let bound_before = h.bound(MODEL, "s-1");
+    assert!(bound_before.is_some());
+    let untouched = |h: &H| {
+        assert!(
+            h.s.pool
+                .locks()
+                .get(&account_key("ag-a"), Utc::now())
+                .is_none()
+        );
+        assert!(
+            h.s.pool
+                .quotas()
+                .get("ag-a")
+                .is_none_or(|q| !q.validation_required && !q.needs_signin)
+        );
+        assert_eq!(h.bound(MODEL, "s-1"), bound_before);
+    };
+    // Banners in the text of a usage report change nothing.
+    for body in [
+        json!({"account_id": "ag-a", "outcome": "usage", "model": MODEL, "session": "s-1",
+               "access_token": tok, "reason": BANNER_31M, "message": VERIFY_BANNER,
+               "usage": {"input": 1, "requests": 1}}),
+        // No outcome, with usage: the same.
+        json!({"account_id": "ag-a", "model": MODEL, "session": "s-1", "access_token": tok,
+               "reason": VERIFY_BANNER, "usage": {"output": 2}}),
+    ] {
+        let r = h.feedback(body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.text, r#"{"ok":true,"account_id":"ag-a","locked":false}"#);
+        untouched(&h);
+    }
+    let fb: Vec<_> = ledger(&h, "ag-a")
+        .into_iter()
+        .filter(|r| r.entry.kind.as_str() == "feedback")
+        .collect();
+    assert_eq!(fb.len(), 2);
+    assert!(
+        fb.iter()
+            .all(|r| r.entry.outcome.as_deref() == Some("usage"))
+    );
+    assert!(!kinds(&ledger(&h, "ag-a")).contains(&"limit"));
+    // A usage report with no outcome is record-only even when none of its
+    // counts is valid (an idle interval, unknown keys, bad values).
+    for usage in [
+        json!({}),
+        json!({"audio": 3}),
+        json!({"input": -1}),
+        json!("x"),
+    ] {
+        let r = h
+            .feedback(json!({"account_id": "ag-a", "usage": usage, "reason": BANNER_31M}))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{usage}: {}", r.text);
+        assert_eq!(r.text, r#"{"ok":true,"account_id":"ag-a","locked":false}"#);
+        untouched(&h);
+    }
+    let usage_rows = ledger(&h, "ag-a")
+        .into_iter()
+        .filter(|r| r.entry.outcome.as_deref() == Some("usage"))
+        .count();
+    assert_eq!(usage_rows, 6);
+    // No outcome and no usage (or a null one) is still refused.
+    for body in [
+        json!({"account_id": "ag-a"}),
+        json!({"account_id": "ag-a", "usage": null}),
+    ] {
+        let r = h.feedback(body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_report_id_changes_nothing_the_second_time() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let quota = json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+                       "retry_after_secs": 900, "report_id": "rep-quota-1",
+                       "usage": {"input": 10, "requests": 1}});
+    let r = h.feedback(quota.clone()).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+    // The lock is lifted; the retried report must not install it again.
+    h.s.pool.locks().clear(&account_key("ag-a"));
+    let r = h.feedback(quota).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": false})
+    );
+    // Retried usage reports count once; the same id on another account is
+    // its own report.
+    for _ in 0..3 {
+        h.feedback(
+            json!({"account_id": "ag-a", "outcome": "usage", "report_id": "rep-u-1",
+                          "usage": {"input": 100}}),
+        )
+        .await;
+    }
+    h.feedback(
+        json!({"account_id": "ag-b", "outcome": "usage", "report_id": "rep-u-1",
+                      "usage": {"input": 100}}),
+    )
+    .await;
+    let input = |id: &str| -> u64 {
+        ledger(&h, id)
+            .iter()
+            .filter_map(|r| r.entry.usage.and_then(|u| u.input))
+            .sum()
+    };
+    assert_eq!(input("ag-a"), 110);
+    assert_eq!(input("ag-b"), 100);
+    assert_eq!(
+        kinds(&ledger(&h, "ag-a"))
+            .iter()
+            .filter(|k| **k == "limit")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn late_usage_from_a_restricted_key_is_kept_and_plausible_intervals_only() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    let key = api_key(&h, "hub", &[MODEL], None);
+    // A token this router never leased (pruned, or before a restart).
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-a", "outcome": "usage", "model": MODEL,
+               "access_token": "expired-token-from-before-restart",
+               "usage": {"input": 5, "output": 7, "reasoning": 3},
+               // Seconds sent as milliseconds: dropped, counted at report time.
+               "interval_start": 1_797_452_076i64, "interval_end": 1_797_452_376i64}),
+        &key,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let fb = ledger(&h, "ag-a").pop().unwrap().entry;
+    assert_eq!(fb.outcome.as_deref(), Some("usage"));
+    assert_eq!(fb.lease_known, Some(false));
+    assert!(fb.api_key_id.is_some());
+    assert_eq!(fb.interval_start, None);
+    assert_eq!(fb.interval_end, None);
+    let u = fb.usage.unwrap();
+    assert_eq!(
+        (u.input, u.output, u.reasoning),
+        (Some(5), Some(7), Some(3))
+    );
+    // Anything that acts still needs a token the key leased.
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-a", "outcome": "ok", "model": MODEL,
+               "access_token": "expired-token-from-before-restart"}),
+        &key,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    // A plausible interval is kept; values beyond i64 are dropped.
+    let start = Utc::now() - Duration::minutes(5);
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-a", "outcome": "usage", "model": MODEL,
+               "usage": {"input": 18_446_744_073_709_551_615u64, "output": 1},
+               "interval_start": start.timestamp_millis(),
+               "interval_end": Utc::now().timestamp_millis()}),
+        &key,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let fb = ledger(&h, "ag-a").pop().unwrap().entry;
+    assert_eq!(
+        fb.interval_start.map(|t| t.timestamp_millis()),
+        Some(start.timestamp_millis())
+    );
+    assert_eq!(fb.usage.unwrap().input, None);
+    assert_eq!(fb.usage.unwrap().output, Some(1));
+}
+
+#[tokio::test]
+async fn invalid_argument_cooldowns_are_ledgered_but_never_limit_episodes() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    for sess in ["thr-1", "thr-2"] {
+        let r = h.grant(json!({"model": MODEL, "session": sess})).await;
+        assert_eq!(r.body["account_id"], "ag-a", "{sess}");
+        let r = h
+            .feedback(
+                json!({"account_id": "ag-a", "model": MODEL, "session": sess,
+                             "outcome": "invalid_argument",
+                             "reason": "Request contains an invalid argument.",
+                             "usage": {"input": 4, "requests": 1}}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    let rows = ledger(&h, "ag-a");
+    let fb: Vec<_> = rows
+        .iter()
+        .filter(|r| r.entry.kind.as_str() == "feedback")
+        .collect();
+    assert_eq!(fb.len(), 2);
+    assert!(
+        fb.iter()
+            .all(|r| r.entry.outcome.as_deref() == Some("invalid_argument")
+                && r.entry.usage.and_then(|u| u.input) == Some(4))
+    );
+    // The cooldown is a transient lock on (ag-a, model): recorded, but no
+    // limit and no episode.
+    let lock = rows
+        .iter()
+        .find(|r| r.entry.kind.as_str() == "lock")
+        .expect("cooldown lock row");
+    assert_eq!(lock.entry.lock_kind.as_deref(), Some("transient"));
+    assert_eq!(lock.entry.model.as_deref(), Some(MODEL));
+    assert!(!kinds(&rows).contains(&"limit"));
+    let r = send(&h.app, common::get("/api/usage-study/summary", &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let acct = r.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["account_id"] == "ag-a")
+        .unwrap()
+        .clone();
+    for d in acct["days"].as_array().unwrap() {
+        assert_eq!(d["limit_events"], 0);
+        assert!(d["recoveries"].as_array().unwrap().is_empty());
+        assert_eq!(d["tokens"]["grant"]["input"], 8);
+    }
+}
+
+#[tokio::test]
+async fn count_strings_must_be_plain_digits() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "usage",
+                         "usage": {"input": "+5", "output": " 7 ", "cache_read": "-1",
+                                   "cache_write": "1e3", "requests": "0x10", "reasoning": "١٢"}}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let u = ledger(&h, "ag-a").pop().unwrap().entry.usage.unwrap();
+    assert_eq!(u.output, Some(7));
+    for v in [
+        u.input,
+        u.cache_read,
+        u.cache_write,
+        u.requests,
+        u.reasoning,
+    ] {
+        assert_eq!(v, None);
+    }
+}
+
+#[tokio::test]
+async fn one_limit_row_per_account_and_model() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let quota = |model: Option<&str>| {
+        let mut b = json!({"account_id": "ag-a", "outcome": "quota_exhausted",
+                           "retry_after_secs": 900});
+        if let Some(m) = model {
+            b["model"] = json!(m);
+        }
+        b
+    };
+    // The same model reported again while its limit is open: one row.
+    for _ in 0..3 {
+        h.feedback(quota(Some(MODEL))).await;
+    }
+    // A report naming no model is its own scope.
+    h.feedback(quota(None)).await;
+    let limits: Vec<Option<String>> = ledger(&h, "ag-a")
+        .into_iter()
+        .filter(|r| r.entry.kind.as_str() == "limit")
+        .map(|r| r.entry.model)
+        .collect();
+    assert_eq!(limits, [Some(MODEL.to_string()), None]);
+}
+
+/// A poll heals the account's quota lock early, a re-lease goes out and
+/// Google refuses it again: the refusal is a new `limit` row (the router
+/// had released the account), and the re-lease is no recovery.
+#[tokio::test]
+async fn a_limit_after_an_early_heal_is_recorded_and_the_re_lease_is_no_recovery() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.seed_gemini("ag-a", None);
+    let quota = json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+                       "retry_after_secs": 3600});
+    let r = h.feedback(quota.clone()).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+    // A poll found room and lifted the lock long before its end.
+    h.s.pool.locks().clear(&account_key("ag-a"));
+    h.seed_gemini("ag-a", None);
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = h.feedback(quota).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+    let rows = ledger(&h, "ag-a");
+    assert_eq!(
+        kinds(&rows).iter().filter(|k| **k == "limit").count(),
+        2,
+        "{:?}",
+        kinds(&rows)
+    );
+    let r = send(&h.app, common::get("/api/usage-study/summary", &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let acct = r.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["account_id"] == "ag-a")
+        .unwrap()
+        .clone();
+    let recoveries: Vec<Value> = acct["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|d| d["recoveries"].as_array().unwrap().clone())
+        .collect();
+    assert_eq!(recoveries.len(), 1, "{recoveries:?}");
+    assert_eq!(recoveries[0]["limits"], 2);
+    assert!(recoveries[0]["recovered_at"].is_null(), "{recoveries:?}");
+}

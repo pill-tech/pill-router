@@ -46,6 +46,7 @@ use async_trait::async_trait;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::QuotaBucket;
+use pill_router_core::usage_study::{QuotaSample, QuotaSource};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -142,12 +143,32 @@ pub struct PollResult {
     /// `None`: the poll did not read them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_details: Option<PlanDetails>,
+    /// Where `buckets` came from, for the usage study's quota history
+    /// (`None`: the provider's own quota read, recorded as `summary`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_source: Option<QuotaSource>,
+    /// Per-model windows exactly as the provider reported them (Cloud Code
+    /// `retrieveUserQuota`), recorded in the quota history only: never
+    /// routed on (the routed windows are in `buckets`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_samples: Vec<QuotaSample>,
+    /// Keys of `buckets` kept from an earlier poll rather than read now
+    /// (stored windows after a failed read, a probe's preserved layout):
+    /// routed on as usual, but never written to the quota history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried: Vec<String>,
 }
 
 /// Account meta key holding the provider organization / workspace id.
 pub use pill_router_core::META_ORG_REF;
 
 impl PollResult {
+    /// `self`, marked as read from `source`.
+    pub fn with_quota_source(mut self, source: QuotaSource) -> Self {
+        self.quota_source = Some(source);
+        self
+    }
+
     pub fn unauthorized() -> Self {
         Self {
             needs_signin: true,

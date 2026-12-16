@@ -769,6 +769,7 @@ async fn body_holds_no_secrets_or_account_identity() {
         [
             "auth",
             "grant_brokers",
+            "grant_feedback_usage",
             "models",
             "service",
             "version",
@@ -776,6 +777,7 @@ async fn body_holds_no_secrets_or_account_identity() {
         ]
     );
     assert_eq!(keys(&r.body["auth"]), ["data_plane_protected"]);
+    assert_eq!(r.body["grant_feedback_usage"], 1);
     assert_eq!(keys(&r.body["grant_brokers"]), ["antigravity"]);
     assert_eq!(
         keys(&r.body["grant_brokers"]["antigravity"]),

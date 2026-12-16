@@ -283,7 +283,103 @@ CREATE INDEX idx_activity_events_kind_ts ON activity_events(kind, ts);
 CREATE INDEX idx_activity_events_account_ts ON activity_events(account_id, ts);
 "#,
     ),
+    (
+        7,
+        r#"
+-- Usage study (see `crate::usage_study`). Both tables are append-only,
+-- stand alone (nothing else reads or joins them on a hot path) and are
+-- compacted, aged out after 60 days and capped in rows. `ts` is fixed-width
+-- RFC 3339 UTC so it sorts as text. Rows carry account ids only: never a
+-- token, email or Cloud Code project id. Reverted by `USAGE_STUDY_DOWN`.
+--
+-- One quota reading per account, per poll, per window, written only when it
+-- changed or as an hourly heartbeat. `source`: `summary` (the provider's
+-- quota windows as the poller read them), `per_model` (one model's own
+-- window, e.g. Cloud Code `retrieveUserQuota`) or `probe` (windows a harness
+-- probe reported). `bucket`: a bucket key (`family_five_hour:gemini`) or,
+-- for `per_model`, the model id.
+CREATE TABLE quota_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    plan_tier TEXT,
+    source TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    used_pct REAL,
+    remaining_fraction REAL,
+    remaining_amount INTEGER,
+    token_type TEXT,
+    resets_at TEXT,
+    eligible INTEGER NOT NULL DEFAULT 1,
+    heartbeat INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_quota_history_series ON quota_history(account_id, source, bucket, id);
+CREATE INDEX idx_quota_history_account_ts ON quota_history(account_id, ts);
+CREATE INDEX idx_quota_history_ts ON quota_history(ts);
+
+-- Grant leases and everything that happened to them: `kind` is `lease` (a
+-- token went out), `feedback` (the lessee reported back, with any token
+-- usage), `limit` (a quota limit began: grant feedback or a data-plane turn
+-- that found the account not yet hard locked), `lock` / `unlock` (the router locked or released the account
+-- or one of its models). `lease_id` is a one-way digest, never the token.
+CREATE TABLE lease_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    lease_id TEXT,
+    model TEXT,
+    session TEXT,
+    node TEXT,
+    expires_at TEXT,
+    outcome TEXT,
+    retry_after_secs INTEGER,
+    reason TEXT,
+    quota_reset_delay TEXT,
+    quota_reset_timestamp TEXT,
+    message TEXT,
+    lock_kind TEXT,
+    lock_until TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    requests INTEGER,
+    interval_start TEXT,
+    interval_end TEXT,
+    -- When the row's tokens count: `interval_start`, else `ts`.
+    attributed_at TEXT NOT NULL,
+    api_key_id TEXT,
+    report_id TEXT,
+    lease_known INTEGER
+);
+CREATE INDEX idx_lease_ledger_account_ts ON lease_ledger(account_id, ts);
+CREATE INDEX idx_lease_ledger_ts ON lease_ledger(ts);
+CREATE INDEX idx_lease_ledger_attributed ON lease_ledger(attributed_at);
+-- A reporter's `report_id` counts once per account (retries are dropped).
+CREATE UNIQUE INDEX idx_lease_ledger_report ON lease_ledger(account_id, report_id)
+    WHERE report_id IS NOT NULL;
+-- The last limit of an account and model (`Database::limit_open`).
+CREATE INDEX idx_lease_ledger_limits ON lease_ledger(account_id, model, id)
+    WHERE kind = 'limit';
+"#,
+    ),
 ];
+
+/// Schema version that added the usage study tables.
+pub(crate) const USAGE_STUDY_VERSION: i64 = 7;
+
+/// Undo [`USAGE_STUDY_VERSION`]: the two tables are self-contained, so
+/// dropping them (and the version row) restores the earlier schema exactly;
+/// the next start re-creates them empty.
+pub(crate) const USAGE_STUDY_DOWN: &str = r#"
+DROP TABLE IF EXISTS quota_history;
+DROP TABLE IF EXISTS lease_ledger;
+DELETE FROM schema_migrations WHERE version = 7;
+"#;
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     migrate_to(conn, i64::MAX)
