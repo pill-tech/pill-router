@@ -1764,8 +1764,8 @@ impl AcpRouter {
         quotas.scoped_weekly_for_model(account_id, model, now, SCOPED_FALLBACK_GENERAL_FULL_PCT)
     }
 
-    /// The account's `scope` scoped weekly bucket as `(still spent at
-    /// `now`, reset)`.
+    /// The account's `scope` scoped weekly bucket as `(spent, reset)`:
+    /// whether it is still spent at `now`, and when it resets.
     fn scoped_weekly_state(
         &self,
         account_id: &str,

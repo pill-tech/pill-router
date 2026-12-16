@@ -354,6 +354,43 @@ async fn sessions_hitting_one_model_group_limit_log_one_pause() {
     assert_eq!(limit_rows(&e, "a1"), 1);
 }
 
+/// Seed Claude Code account `id` with a general weekly window that has room
+/// and an `opus` scoped weekly bucket at `opus_pct`.
+fn seed_opus_weekly(e: &common::Env, id: &str, opus_pct: f64) {
+    let now = e.pool.now();
+    let mut q = AccountQuota::new(id, SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::SevenDay),
+        60.0,
+        Some(now + chrono::Duration::days(4)),
+    ));
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "opus"),
+        opus_pct,
+        None,
+    ));
+    e.pool.quotas().upsert(q);
+}
+
+#[tokio::test]
+async fn a_model_group_limit_hit_again_after_its_weekly_allowance_healed_is_a_new_limit_row() {
+    let e = env("strict_priority");
+    seed_opus_weekly(&e, "a1", 50.0);
+    let mut c = Client::new(e.router.clone());
+    let (s1, m1) = c.new_session().await;
+    let (s2, m2) = c.new_session().await;
+    assert_eq!(m1["_meta"]["pillRouter"]["accountId"], "a1");
+    assert_eq!(m2["_meta"]["pillRouter"]["accountId"], "a1");
+    e.set_mode("a1", "quota");
+    c.prompt(&s1, "one").await.unwrap();
+    assert_eq!(limit_rows(&e, "a1"), 1);
+    // A poll found room: the model's weekly allowance is no longer spent, so
+    // the next hit is a new limit even though the first one is still open.
+    seed_opus_weekly(&e, "a1", 40.0);
+    c.prompt(&s2, "two").await.unwrap();
+    assert_eq!(limit_rows(&e, "a1"), 2);
+}
+
 /// The usage ledger's `limit` rows for `id`.
 fn limit_rows(e: &common::Env, id: &str) -> usize {
     let now = e.pool.now();
