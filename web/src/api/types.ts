@@ -84,6 +84,17 @@ export interface Account {
   model_locks?: ModelQuotaLock[]
   active_sessions: number
   grants: AccountGrant[]
+  /** What Google says about an Antigravity plan beyond its quota windows. Missing on older routers. */
+  plan_details?: PlanDetails | null
+}
+
+/** Display-only plan details an Antigravity poll reads (every field optional). */
+export interface PlanDetails {
+  workspace_user?: boolean
+  quota_override?: { label?: string; description?: string }
+  credits?: Array<{ credit_type?: string; amount?: number; minimum_for_usage?: number }>
+  model_availability?: Record<string, { state?: string; explanation?: string }>
+  banked_resets?: Array<{ label?: string; expires_at?: Iso; claimable?: boolean; ineligible_reason?: string; remaining?: number; bucket_ids?: string[] }>
 }
 
 export interface Runway {

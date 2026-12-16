@@ -1,7 +1,7 @@
 import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from "@ui-sdk/react/drawer"
 import { Toggle } from "@ui-sdk/react/toggle"
 import { del, patch, post } from "../api/client"
-import type { Account, AccountCapacity, QuotaBucket, RoutingPriority, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
+import type { Account, AccountCapacity, PlanDetails, QuotaBucket, RoutingPriority, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
 import { PLAN_NOT_INCLUDED, PRIORITY_WORD, isResting, isStale, shortFill, weekFill, type BarFill } from "../lib/capacity"
 import { ago, bucketLabel, clamp, compact, compareBuckets, httpOauthAllowed, pct, plural, ratioPct, scopeName, skipReason, until, when } from "../lib/format"
 import { resetEffect, spendReset } from "../lib/resets"
@@ -50,6 +50,20 @@ export function usageLine(usage: UsageTotals | undefined, failed: boolean): stri
       .filter(Boolean)
       .join(" · ")
   return failed ? "Usage unavailable" : "No requests"
+}
+
+const COUNT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 })
+
+/** Credit balances Google reports for a plan, one line each: kind, amount, and a minimum the balance is under. */
+export function creditLines(d: PlanDetails | null | undefined): Array<{ label: string; value: string }> {
+  return (d?.credits ?? [])
+    .filter((c) => typeof c.amount === "number")
+    .map((c) => {
+      const amount = c.amount as number
+      const min = c.minimum_for_usage
+      const under = typeof min === "number" && amount < min ? ` · under the ${COUNT.format(min)} needed to use them` : ""
+      return { label: c.credit_type === "GOOGLE_ONE_AI" ? "AI credits" : "Credits", value: `${COUNT.format(amount)}${under}` }
+    })
 }
 
 const PRIORITIES: RoutingPriority[] = ["use_first", "normal", "save_for_last", "rest"]
@@ -112,6 +126,10 @@ export function AccountDrawer({
   // One timestamp for both the reading and its staleness.
   const polled = cap?.updated_at ?? a?.last_checked_at ?? null
   const stale = isStale(polled, now)
+  // Google's own words on how this plan's quota is set (e.g. by a Workspace admin).
+  const override = a?.plan_details?.quota_override
+  const quotaNote = override && (override.label?.trim() || override.description?.trim()) ? { label: override.label?.trim(), description: override.description?.trim() } : null
+  const credits = creditLines(a?.plan_details)
   const toggle = (body: Record<string, boolean>, ok: string) =>
     run(async () => {
       await patch(`/api/accounts/${encodeURIComponent(a!.id)}`, body)
@@ -180,6 +198,12 @@ export function AccountDrawer({
                   )
                 })
               )}
+              {quotaNote ? (
+                <div className="drw-bucket drw-plan-note">
+                  <span className="n">{quotaNote.label || quotaNote.description}</span>
+                  {quotaNote.label && quotaNote.description ? <span className="sub">{quotaNote.description}</span> : null}
+                </div>
+              ) : null}
             </section>
 
             <dl className="drw-kv">
@@ -191,6 +215,12 @@ export function AccountDrawer({
                 <dt>Capacity</dt>
                 <dd>{cap?.calibrated ? "Measured from use" : "Estimated from plan"}</dd>
               </div>
+              {credits.map((c, i) => (
+                <div key={`cr-${i}`}>
+                  <dt>{c.label}</dt>
+                  <dd className="num">{c.value}</dd>
+                </div>
+              ))}
               <div>
                 <dt>24h</dt>
                 <dd className="num">

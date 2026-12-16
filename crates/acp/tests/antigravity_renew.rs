@@ -1756,6 +1756,715 @@ async fn paid_plan_ignores_a_free_tier_endpoint() {
     assert!(r.buckets.iter().all(|b| b.eligible), "{r:?}");
 }
 
+/// Plan details Google already sends: read from the endpoint that named the
+/// Workspace plan (never its free-tier twin) and attached to the poll; the
+/// quota itself is unchanged.
+#[tokio::test]
+async fn workspace_plan_details_come_from_the_endpoint_naming_the_plan() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    daily.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-ws",
+               "isWorkspaceUser": true,
+               "paidTier": {"id": "ws-gemini-teams-premium-tier",
+                            "availableCredits": [{"creditType": "GOOGLE_ONE_AI", "creditAmount": "300"}],
+                            "quotaAccessOverride": {"label": "Managed by your admin",
+                                                    "description": "Your admin sets Gemini usage."}}}),
+    );
+    let mut summary = workspace_daily_summary();
+    summary["modelAvailabilities"] = json!({
+        "gemini-4-neon": {"state": "QUOTA_EXHAUSTED", "explanation": "Usage Limit Reached"}
+    });
+    summary["bankedResets"] = json!([{"displayLabel": "Weekly reset", "remainingCount": 1}]);
+    daily.reply(SUMMARY_PATH, 200, summary);
+    prod.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-ws",
+               "paidTier": {"id": "free-tier",
+                            "quotaAccessOverride": {"label": "Starter Quota"}}}),
+    );
+    let mut starter = starter_quota_summary();
+    starter["bankedResets"] = json!([{"displayLabel": "Starter reset", "remainingCount": 9}]);
+    prod.reply(SUMMARY_PATH, 200, starter);
+
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "{r:?}"
+    );
+    let d = r.plan_details.clone().expect("plan details");
+    assert_eq!(d.workspace_user, Some(true));
+    assert_eq!(
+        d.quota_override.and_then(|o| o.label).as_deref(),
+        Some("Managed by your admin")
+    );
+    assert_eq!(d.credits[0].amount, Some(300.0));
+    assert_eq!(
+        d.model_availability["gemini-4-neon"].state.as_deref(),
+        Some("QUOTA_EXHAUSTED")
+    );
+    assert_eq!(d.banked_resets.len(), 1);
+    assert_eq!(d.banked_resets[0].label.as_deref(), Some("Weekly reset"));
+
+    // Stored in account meta for the portal, and replaced by the next read.
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    let stored = pill_router_acp::pollers::stored_plan_details(&e.db, "ag1").expect("stored");
+    assert_eq!(stored.credits[0].amount, Some(300.0));
+    let mut next = r.clone();
+    next.plan_details = Some(Default::default());
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &next).unwrap();
+    assert_eq!(
+        pill_router_acp::pollers::stored_plan_details(&e.db, "ag1"),
+        None
+    );
+}
+
+/// An Ultra plan's quota is exactly what it was; answers without the new
+/// fields give empty plan details.
+#[tokio::test]
+async fn ultra_quota_is_unchanged_by_plan_details() {
+    let (base, _token) = token_mock().await;
+    let (a_base, a) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-1");
+    a.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-1", "paidTier": {"id": "g1-ultra-tier"}}),
+    );
+    a.reply(SUMMARY_PATH, 200, weekly_spent_summary(0.5));
+    let p = summary_poller(&e, &[&a_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.plan_tier.as_deref(), Some("g1-ultra-tier"));
+    assert_eq!(r.buckets.len(), 4, "{r:?}");
+    assert_eq!(used(&r, "family_seven_day:gemini"), 100.0);
+    assert!((used(&r, "family_seven_day:claude_gpt") - 50.0).abs() < 1e-9);
+    assert!(r.plan_details.expect("read").is_empty());
+}
+
+const USER_QUOTA_PATH: &str = "/v1internal:retrieveUserQuota";
+
+fn is_gemini_scope(b: &pill_router_core::quota::QuotaBucket) -> bool {
+    matches!(b.key.scope.as_deref(), Some("gemini" | "gemini_argon"))
+}
+
+/// A `retrieveUserQuota` answer: per-model Gemini windows (resets 3 hours
+/// and 5 days away) and a third-party model that must stay off a Workspace
+/// plan.
+fn workspace_user_quota() -> Value {
+    let soon = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+    let later = (chrono::Utc::now() + chrono::Duration::days(5)).to_rfc3339();
+    json!({"buckets": [
+        {"modelId": "gemini-4-neon-high", "remainingFraction": 0.25, "remainingAmount": "250",
+         "resetTime": soon, "tokenType": "REQUESTS"},
+        {"modelId": "gemini-4-hydrogen", "remainingFraction": 0.9, "resetTime": soon,
+         "tokenType": "REQUESTS"},
+        {"modelId": "gemini-4-carbon", "remainingFraction": 0.6, "resetTime": later,
+         "tokenType": "WTUS"},
+        {"modelId": "claude-opus-5-5", "remainingFraction": 1.0, "resetTime": later}
+    ]})
+}
+
+fn workspace_endpoints() -> (Value, Value) {
+    (
+        json!({"cloudaicompanionProject": "p-ws",
+               "paidTier": {"id": "ws-gemini-teams-premium-tier"}}),
+        json!({"cloudaicompanionProject": "p-ws",
+               "paidTier": {"id": "free-tier"}}),
+    )
+}
+
+/// Turned off, a Workspace plan's per-model quota is never asked for.
+#[tokio::test]
+async fn workspace_user_quota_can_be_turned_off() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_workspace_user_quota = false;
+            Ok(())
+        })
+        .unwrap();
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let (ws, free) = workspace_endpoints();
+    daily.reply(LOAD_PATH, 200, ws);
+    daily.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    daily.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+    prod.reply(LOAD_PATH, 200, free);
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "{r:?}"
+    );
+    assert!(daily.calls_to(USER_QUOTA_PATH).is_empty());
+    assert!(prod.calls_to(USER_QUOTA_PATH).is_empty());
+}
+
+/// On by default: asked only of the endpoint that named the Workspace plan,
+/// its Gemini windows become real usage and resets, and third-party models
+/// stay off the plan.
+#[tokio::test]
+async fn workspace_user_quota_gives_real_gemini_windows_by_default() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    assert!(e.config.current().pollers.antigravity_workspace_user_quota);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let env_file = e.data_dir().join("probe-env");
+    use_probe_log(
+        &e,
+        QUOTA_LOG,
+        &["--mock-ag-env".into(), env_file.display().to_string()],
+    );
+    let (ws, free) = workspace_endpoints();
+    daily.reply(LOAD_PATH, 200, ws);
+    daily.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    daily.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+    prod.reply(LOAD_PATH, 200, free);
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+    // The free-tier twin's per-model quota is never this plan's.
+    prod.reply(
+        USER_QUOTA_PATH,
+        200,
+        json!({"buckets": [{"modelId": "gemini-4-hydrogen", "remainingFraction": 1.0}]}),
+    );
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    // One window per family, whatever its reset's distance.
+    assert_eq!(
+        bucket_keys(&r),
+        vec![
+            "family_five_hour:gemini",
+            "family_five_hour:gemini_argon",
+            "family_seven_day:claude_gpt",
+        ],
+        "{r:?}"
+    );
+    // Real usage per window (flagship Neon on its own, next to Gemini; the
+    // most-used Gemini model, Carbon, with its reset).
+    assert!((used(&r, "family_five_hour:gemini_argon") - 75.0).abs() < 1e-9);
+    assert!((used(&r, "family_five_hour:gemini") - 40.0).abs() < 1e-9);
+    let gemini_resets = r
+        .buckets
+        .iter()
+        .filter(|b| is_gemini_scope(b))
+        .all(|b| b.resets_at.is_some() && b.eligible);
+    assert!(gemini_resets, "{r:?}");
+    let marker = r
+        .buckets
+        .iter()
+        .find(|b| b.key.scope.as_deref() == Some("claude_gpt"))
+        .unwrap();
+    assert_eq!(
+        marker.ineligible_reason.as_deref(),
+        Some(pill_router_core::quota::PLAN_NOT_INCLUDED)
+    );
+    let calls = daily.calls_to(USER_QUOTA_PATH);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body, json!({"project": "p-ws"}));
+    assert!(
+        prod.calls_to(USER_QUOTA_PATH).is_empty(),
+        "never the free-tier twin"
+    );
+    assert!(!env_file.exists(), "no ACP probe");
+
+    // No Gemini model in the answer, or a failing call: still unmetered.
+    daily.reply(USER_QUOTA_PATH, 200, json!({"buckets": []}));
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "{r:?}"
+    );
+    // Nothing stored yet: a failing call leaves it unmetered too (see
+    // `a_failed_per_model_read_keeps_the_known_windows`).
+    daily.reply(
+        USER_QUOTA_PATH,
+        503,
+        json!({"error": {"message": "backend"}}),
+    );
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "{r:?}"
+    );
+    assert!(!r.needs_signin && !r.passive, "{r:?}");
+}
+
+/// A Workspace account whose per-model quota was read and stored.
+async fn workspace_with_stored_windows() -> (
+    Env,
+    AntigravityPoller,
+    CloudCode,
+    CloudCode,
+    pill_router_acp::PollResult,
+) {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "ws-gemini-teams-premium-tier".into();
+            Ok(())
+        })
+        .unwrap();
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let (ws, free) = workspace_endpoints();
+    daily.reply(LOAD_PATH, 200, ws);
+    daily.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    daily.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+    prod.reply(LOAD_PATH, 200, free);
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(has_gemini_windows(&r), "{r:?}");
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    (e, p, daily, prod, r)
+}
+
+fn has_gemini_windows(r: &pill_router_acp::PollResult) -> bool {
+    r.buckets.iter().any(is_gemini_scope)
+}
+
+/// The Gemini windows of `r` (key, used, reset to the second).
+fn gemini_windows(r: &pill_router_acp::PollResult) -> Vec<(String, f64, Option<i64>)> {
+    r.buckets
+        .iter()
+        .filter(|b| is_gemini_scope(b))
+        .map(|b| {
+            (
+                b.key.to_string(),
+                b.used_pct,
+                b.resets_at.map(|t| t.timestamp()),
+            )
+        })
+        .collect()
+}
+
+/// A per-model read that fails (an outage, a refused token, a refusal)
+/// keeps the windows already known until they reset; only an answer
+/// reporting no Gemini model clears them.
+#[tokio::test]
+async fn a_failed_per_model_read_keeps_the_known_windows() {
+    let (e, p, daily, _prod, first) = workspace_with_stored_windows().await;
+    let known = gemini_windows(&first);
+    assert_eq!(known.len(), 2, "{first:?}");
+    for (status, body) in [
+        (503, json!({"error": {"message": "backend"}})),
+        (
+            401,
+            json!({"error": {"code": 401, "message": "token refused"}}),
+        ),
+        (
+            403,
+            json!({"error": {"code": 403, "message": "project p-ws is not allowed"}}),
+        ),
+    ] {
+        daily.reply(USER_QUOTA_PATH, status, body);
+        let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+        assert_eq!(gemini_windows(&r), known, "HTTP {status}: {r:?}");
+        assert!(!r.needs_signin && !r.passive, "HTTP {status}: {r:?}");
+        let marker = r
+            .buckets
+            .iter()
+            .find(|b| b.key.scope.as_deref() == Some("claude_gpt"))
+            .expect("the plan exclusion stays");
+        assert_eq!(
+            marker.ineligible_reason.as_deref(),
+            Some(pill_router_core::quota::PLAN_NOT_INCLUDED)
+        );
+        pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    }
+    // Google answering with no Gemini model: the plan is unmetered again.
+    daily.reply(USER_QUOTA_PATH, 200, json!({"buckets": []}));
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "{r:?}"
+    );
+}
+
+/// Every Cloud Code call down: the poll fails over to the ACP probe (a total
+/// outage never reads as a successful poll), but on a Workspace plan the
+/// probe's Gemini reading is never the plan's quota. The stored per-model
+/// windows (and the plan exclusion) stay.
+#[tokio::test]
+async fn a_workspace_outage_keeps_stored_windows_never_the_probes() {
+    let (e, p, daily, prod, first) = workspace_with_stored_windows().await;
+    let known = gemini_windows(&first);
+    // The probe reports Gemini at 50% used, and leaves a mark when it runs.
+    let env_file = e.data_dir().join("probe-env");
+    use_probe_log(
+        &e,
+        QUOTA_LOG,
+        &["--mock-ag-env".into(), env_file.display().to_string()],
+    );
+    let down = json!({"error": {"message": "backend"}});
+    for cc in [&daily, &prod] {
+        cc.reply(LOAD_PATH, 503, down.clone());
+        cc.reply(SUMMARY_PATH, 503, down.clone());
+        cc.reply(USER_QUOTA_PATH, 503, down.clone());
+    }
+    let asked_before = daily.calls_to(USER_QUOTA_PATH).len();
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(env_file.exists(), "the ACP probe ran: {r:?}");
+    assert_eq!(gemini_windows(&r), known, "{r:?}");
+    assert!(r.buckets.iter().all(|b| b.used_pct != 50.0), "{r:?}");
+    assert!(
+        r.buckets
+            .iter()
+            .any(|b| b.key.scope.as_deref() == Some("claude_gpt")
+                && b.ineligible_reason.as_deref()
+                    == Some(pill_router_core::quota::PLAN_NOT_INCLUDED)),
+        "{r:?}"
+    );
+    assert_eq!(
+        daily.calls_to(USER_QUOTA_PATH).len(),
+        asked_before,
+        "nothing confirmed the plan, so no per-model read"
+    );
+}
+
+/// A weekly Gemini window an older router stored for a Workspace account
+/// (the free-tier Starter Quota at 0%) never comes back when the per-model
+/// read fails: the poll stays unmetered.
+#[tokio::test]
+async fn a_failed_per_model_read_never_brings_back_a_stored_starter_quota() {
+    use pill_router_core::quota::QuotaBucket;
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "ws-gemini-teams-premium-tier".into();
+            Ok(())
+        })
+        .unwrap();
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let week = chrono::Utc::now() + chrono::Duration::days(7);
+    e.db.save_buckets(
+        "ag1",
+        &[QuotaBucket::new(
+            "family_seven_day:gemini".parse().unwrap(),
+            0.0,
+            Some(week),
+        )],
+    )
+    .unwrap();
+    let (ws, free) = workspace_endpoints();
+    daily.reply(LOAD_PATH, 200, ws);
+    daily.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    daily.reply(
+        USER_QUOTA_PATH,
+        503,
+        json!({"error": {"message": "backend"}}),
+    );
+    prod.reply(LOAD_PATH, 200, free);
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(daily.calls_to(USER_QUOTA_PATH).len(), 1);
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "only the plan exclusion: {r:?}"
+    );
+    assert!(!has_gemini_windows(&r), "{r:?}");
+}
+
+/// An untouched flagship window stored next to a `gemini` window that has
+/// since reset never stands alone when the per-model read fails: no stored
+/// window is spent, so the poll stays unmetered and Carbon stays routable
+/// (a lone `gemini_argon` would read as plain Gemini missing).
+#[tokio::test]
+async fn a_failed_per_model_read_never_leaves_an_untouched_flagship_window_alone() {
+    use pill_router_acp::pollers::apply_poll_result;
+    use pill_router_core::quota::{QuotaBucket, plan_not_included_marker};
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "ws-gemini-teams-premium-tier".into();
+            Ok(())
+        })
+        .unwrap();
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let week = chrono::Utc::now() + chrono::Duration::days(7);
+    e.db.save_buckets(
+        "ag1",
+        &[
+            QuotaBucket::new(
+                "family_five_hour:gemini_argon".parse().unwrap(),
+                0.0,
+                Some(week),
+            ),
+            plan_not_included_marker("claude_gpt"),
+        ],
+    )
+    .unwrap();
+    let (ws, free) = workspace_endpoints();
+    daily.reply(LOAD_PATH, 200, ws);
+    daily.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    daily.reply(
+        USER_QUOTA_PATH,
+        503,
+        json!({"error": {"message": "backend"}}),
+    );
+    prod.reply(LOAD_PATH, 200, free);
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(daily.calls_to(USER_QUOTA_PATH).len(), 1);
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "only the plan exclusion: {r:?}"
+    );
+    assert!(!has_gemini_windows(&r), "{r:?}");
+    apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    let q = e.pool.quotas().get("ag1").expect("quota applied");
+    let now = chrono::Utc::now();
+    let el = q.eligibility("gemini-4-carbon", now);
+    assert!(el.eligible, "{el:?}");
+}
+
+/// Prod confirming the Workspace plan while its per-model answer is the
+/// Starter Quota (Hydrogen only), unspent or spent: no Gemini window.
+#[tokio::test]
+async fn a_hydrogen_only_per_model_answer_gives_no_gemini_window() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let (ws, _) = workspace_endpoints();
+    daily.reply(LOAD_PATH, 200, ws.clone());
+    daily.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    daily.reply(USER_QUOTA_PATH, 200, json!({"buckets": []}));
+    prod.reply(LOAD_PATH, 200, ws);
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let week = (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339();
+    for (what, hydrogen) in [
+        (
+            "unspent",
+            json!({"modelId": "gemini-4-hydrogen", "remainingFraction": 1.0,
+                   "resetTime": week, "tokenType": "REQUESTS"}),
+        ),
+        (
+            "spent",
+            json!({"modelId": "gemini-4-hydrogen", "resetTime": week,
+                   "tokenType": "REQUESTS"}),
+        ),
+    ] {
+        prod.reply(
+            USER_QUOTA_PATH,
+            200,
+            json!({"buckets": [
+                hydrogen,
+                {"modelId": "claude-opus-5-5", "remainingFraction": 1.0, "resetTime": week}
+            ]}),
+        );
+        let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+        assert_eq!(
+            bucket_keys(&r),
+            vec!["family_seven_day:claude_gpt"],
+            "{what}: {r:?}"
+        );
+        assert_eq!(r.plan_tier.as_deref(), Some("ws-gemini-teams-premium-tier"));
+    }
+    assert_eq!(prod.calls_to(USER_QUOTA_PATH).len(), 2, "prod was asked");
+}
+
+/// A Workspace plan's summary that omits the Gemini group: the ACP probe
+/// fills the other families and the model list, never Gemini.
+#[tokio::test]
+async fn a_workspace_summary_without_gemini_never_takes_the_probes_gemini() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let env_file = e.data_dir().join("probe-env");
+    use_probe_log(
+        &e,
+        QUOTA_LOG,
+        &["--mock-ag-env".into(), env_file.display().to_string()],
+    );
+    let (ws, _) = workspace_endpoints();
+    daily.reply(LOAD_PATH, 200, ws);
+    daily.reply(
+        SUMMARY_PATH,
+        200,
+        json!({"groups": [
+            {"displayName": "Claude and GPT models",
+             "buckets": [{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.5}]}
+        ]}),
+    );
+    daily.reply(USER_QUOTA_PATH, 200, json!({"buckets": []}));
+    let p = summary_poller(&e, &[&daily_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(env_file.exists(), "the ACP probe ran: {r:?}");
+    assert!(!has_gemini_windows(&r), "{r:?}");
+    assert!((used(&r, "family_seven_day:claude_gpt") - 50.0).abs() < 1e-9);
+}
+
+/// The summary down but `loadCodeAssist` and the per-model quota answering:
+/// real windows, still with third-party models off the plan, and no probe.
+#[tokio::test]
+async fn per_model_quota_alone_still_excludes_third_party_models() {
+    let (e, p, daily, prod, _) = workspace_with_stored_windows().await;
+    let env_file = e.data_dir().join("probe-env");
+    use_probe_log(
+        &e,
+        QUOTA_LOG,
+        &["--mock-ag-env".into(), env_file.display().to_string()],
+    );
+    let down = json!({"error": {"message": "backend"}});
+    daily.reply(SUMMARY_PATH, 503, down.clone());
+    prod.reply(SUMMARY_PATH, 503, down);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec![
+            "family_five_hour:gemini",
+            "family_five_hour:gemini_argon",
+            "family_seven_day:claude_gpt",
+        ],
+        "{r:?}"
+    );
+    assert_eq!(
+        r.buckets[2].ineligible_reason.as_deref(),
+        Some(pill_router_core::quota::PLAN_NOT_INCLUDED)
+    );
+    assert!(!env_file.exists(), "no ACP probe");
+}
+
+/// An account Google wants verified is never asked for per-model quota.
+#[tokio::test]
+async fn validation_required_skips_the_per_model_read() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let (ws, _) = workspace_endpoints();
+    daily.reply(LOAD_PATH, 200, ws);
+    daily.reply(
+        SUMMARY_PATH,
+        403,
+        json!({"error": {"code": 403, "status": "PERMISSION_DENIED",
+            "message": "VALIDATION_REQUIRED: verify your account"}}),
+    );
+    daily.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+    let p = summary_poller(&e, &[&daily_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(r.validation_required, "{r:?}");
+    assert!(daily.calls_to(USER_QUOTA_PATH).is_empty());
+}
+
+/// Each endpoint confirming the Workspace plan is asked with the project
+/// its own `loadCodeAssist` named.
+#[tokio::test]
+async fn each_endpoint_is_asked_with_its_own_project() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    for (cc, project) in [(&daily, "p-daily"), (&prod, "p-prod")] {
+        cc.reply(
+            LOAD_PATH,
+            200,
+            json!({"cloudaicompanionProject": project,
+                   "paidTier": {"id": "ws-gemini-teams-premium-tier"}}),
+        );
+        cc.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+        cc.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+    }
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(has_gemini_windows(&r), "{r:?}");
+    assert_eq!(
+        daily.calls_to(USER_QUOTA_PATH)[0].body,
+        json!({"project": "p-daily"})
+    );
+    assert_eq!(
+        prod.calls_to(USER_QUOTA_PATH)[0].body,
+        json!({"project": "p-prod"})
+    );
+}
+
+/// Ultra never asks for per-model quota, even with the switch on: its
+/// summary already reports its windows.
+#[tokio::test]
+async fn ultra_never_asks_for_per_model_quota() {
+    let (base, _token) = token_mock().await;
+    let (a_base, a) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_workspace_user_quota = true;
+            Ok(())
+        })
+        .unwrap();
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-1");
+    a.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-1", "paidTier": {"id": "g1-ultra-tier"}}),
+    );
+    a.reply(SUMMARY_PATH, 200, weekly_spent_summary(0.5));
+    a.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+    let p = summary_poller(&e, &[&a_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.buckets.len(), 4, "{r:?}");
+    assert_eq!(used(&r, "family_seven_day:gemini"), 100.0);
+    assert!(a.calls_to(USER_QUOTA_PATH).is_empty());
+}
+
 #[tokio::test]
 async fn quota_summary_unauthorized_renews_once_and_retries() {
     let (base, token) = token_mock().await;
