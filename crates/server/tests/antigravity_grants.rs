@@ -4342,7 +4342,12 @@ async fn a_removed_accounts_reports_and_tokens_never_reach_the_account_re_added_
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
 
     // The re-added account is granted, and its own token's reports land.
-    let r = h.grant(json!({"model": MODEL})).await;
+    h.s.db
+        .set_account_meta("ag-a", META_PROJECT_ID, "proj-123")
+        .unwrap();
+    let r = h
+        .grant(json!({"model": MODEL, "exclude_accounts": ["ag-b"]}))
+        .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["account_id"], "ag-a");
     let new = r.body["access_token"].as_str().unwrap().to_string();
