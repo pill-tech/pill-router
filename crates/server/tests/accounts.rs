@@ -1031,3 +1031,38 @@ async fn listed_accounts_show_email_and_pending_plan_but_the_data_plane_never_do
         }
     }
 }
+
+#[tokio::test]
+async fn listed_antigravity_accounts_show_stored_plan_details() {
+    use pill_router_acp::pollers::META_PLAN_DETAILS;
+    let h = harness().await;
+    let db = &h.services.db;
+    assert_eq!(listed(&h, "ag-1").await["plan_details"], Value::Null);
+    db.set_account_meta(
+        "ag-1",
+        META_PLAN_DETAILS,
+        &json!({
+            "workspace_user": true,
+            "quota_override": {"label": "Managed by your admin", "description": "Your admin sets Gemini usage."},
+            "credits": [{"credit_type": "GOOGLE_ONE_AI", "amount": 300.0}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ag = listed(&h, "ag-1").await;
+    assert_eq!(
+        ag["plan_details"]["quota_override"]["label"],
+        "Managed by your admin"
+    );
+    assert_eq!(ag["plan_details"]["credits"][0]["amount"], 300.0);
+    // Empty or unreadable details read as none; other providers never carry them.
+    db.set_account_meta("ag-1", META_PLAN_DETAILS, "{}")
+        .unwrap();
+    assert_eq!(listed(&h, "ag-1").await["plan_details"], Value::Null);
+    db.set_account_meta("ag-1", META_PLAN_DETAILS, "not json")
+        .unwrap();
+    assert_eq!(listed(&h, "ag-1").await["plan_details"], Value::Null);
+    db.set_account_meta("cc-1", META_PLAN_DETAILS, r#"{"workspace_user":true}"#)
+        .unwrap();
+    assert_eq!(listed(&h, "cc-1").await["plan_details"], Value::Null);
+}

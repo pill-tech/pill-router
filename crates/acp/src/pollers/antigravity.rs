@@ -78,6 +78,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
+use super::antigravity_plan::{PlanDetails, parse_plan_details, redacted_dump};
 use super::{
     PollError, PollResult, QuotaPoller, antigravity_client_version, antigravity_user_agent,
     error_summary,
@@ -722,6 +723,25 @@ fn stored_plan_stand_in<'a>(
     stored.map(str::trim).filter(|t| unnamed && !t.is_empty())
 }
 
+/// The endpoint (index) plan details are read from: the first whose
+/// `loadCodeAssist` named the account's plan, else the primary one unless it
+/// named another plan. An endpoint answering for another plan (Workspace's
+/// free-tier twin) is never read.
+fn plan_endpoint(
+    tiers: &[Option<String>],
+    primary: Option<usize>,
+    plan: Option<&str>,
+) -> Option<usize> {
+    let norm = |s: &str| s.trim().to_ascii_lowercase().replace('-', "_");
+    let Some(p) = plan else {
+        return primary;
+    };
+    tiers
+        .iter()
+        .position(|t| t.as_deref().is_some_and(|t| norm(t) == norm(p)))
+        .or_else(|| primary.filter(|&i| tiers.get(i).is_none_or(|t| t.is_none())))
+}
+
 fn merge_endpoint_summaries(
     plan_tier: Option<&str>,
     stored: Option<&str>,
@@ -1304,13 +1324,16 @@ impl AntigravityPoller {
     /// here (after a 401) replaces `credential`, so the fallback uses it.
     ///
     /// `stored` is the account's stored Cloud Code project; `seen` gets the
-    /// last `loadCodeAssist` answer (reused to resolve the project).
+    /// last `loadCodeAssist` answer (reused to resolve the project) and
+    /// `details` the plan details read from the answers (kept even when the
+    /// summary itself gives nothing usable).
     async fn quota_summary(
         &self,
         account: &AccountConfig,
         credential: &mut OAuthCredential,
         stored: Option<&str>,
         seen: &mut Option<CodeAssist>,
+        details: &mut Option<PlanDetails>,
     ) -> Result<SummaryPoll, String> {
         let endpoints = self.quota_endpoints();
         if endpoints.is_empty() {
@@ -1416,6 +1439,10 @@ impl AntigravityPoller {
                     Err(e) => return Err(format!("token renewal failed: {e}")),
                 }
             }
+            let raw_summaries: BTreeMap<usize, Value> = answers
+                .iter()
+                .map(|(i, s)| (*i, s.answer.clone()))
+                .collect();
             let merged = merge_endpoint_summaries(
                 plan_tier.as_deref(),
                 stored_plan_stand_in(&tiers, endpoints.len(), Some(account.plan_tier.as_str())),
@@ -1430,6 +1457,29 @@ impl AntigravityPoller {
             // A paid plan the answers stand for wins over a free plan the
             // primary endpoint named (its paid twin may have failed to answer).
             let plan_tier = merged.plan.or(plan_tier).or(merged.tier);
+            let from = plan_endpoint(&tiers, primary, plan_tier.as_deref());
+            let assist_at = |i: usize| match assists.get(i) {
+                Some(CloudCodeAnswer::Ok(v)) => Some(v),
+                _ => None,
+            };
+            if let Some(i) = from {
+                let d = parse_plan_details(assist_at(i), raw_summaries.get(&i));
+                *details = (assist_at(i).is_some() || raw_summaries.contains_key(&i)).then_some(d);
+            }
+            if plan_tier.as_deref().is_some_and(is_workspace_plan_tier) {
+                // Workspace plans report little quota: log what Google sent
+                // (redacted) so its shape can be read on the next poll.
+                for (i, endpoint) in endpoints.iter().enumerate() {
+                    tracing::debug!(
+                        account = %account.id,
+                        endpoint = %endpoint,
+                        endpoint_plan = ?tiers.get(i).cloned().flatten(),
+                        load_code_assist = %assist_at(i).map(redacted_dump).unwrap_or_default(),
+                        quota_summary = %raw_summaries.get(&i).map(redacted_dump).unwrap_or_default(),
+                        "antigravity workspace plan answers (redacted)"
+                    );
+                }
+            }
             if buckets.is_empty() {
                 if validation_required {
                     return Ok(SummaryPoll {
@@ -2795,7 +2845,8 @@ impl QuotaPoller for AntigravityPoller {
         };
         let stored = self.stored_project(account);
         let mut seen = None;
-        let r = if !antigravity_cloud_code_enabled(&self.config) {
+        let mut details = None;
+        let mut r = if !antigravity_cloud_code_enabled(&self.config) {
             self.acp_probe(account, &effective).await?
         } else {
             let mut summary = None;
@@ -2803,7 +2854,13 @@ impl QuotaPoller for AntigravityPoller {
                 tracing::debug!(account = %account.id, "antigravity quota summary paused after it refused a renewed token; using the ACP probe");
             } else {
                 match self
-                    .quota_summary(account, &mut effective, stored.as_deref(), &mut seen)
+                    .quota_summary(
+                        account,
+                        &mut effective,
+                        stored.as_deref(),
+                        &mut seen,
+                        &mut details,
+                    )
                     .await
                 {
                     // An unmetered Gemini group is Google's own answer:
@@ -2828,6 +2885,9 @@ impl QuotaPoller for AntigravityPoller {
                 }
             }
         };
+        if r.plan_details.is_none() && !r.needs_signin {
+            r.plan_details = details;
+        }
         Ok(self
             .resolve_project(account, &effective, stored, seen, r)
             .await)

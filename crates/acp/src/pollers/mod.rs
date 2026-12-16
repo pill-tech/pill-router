@@ -7,6 +7,7 @@
 
 mod anthropic;
 mod antigravity;
+mod antigravity_plan;
 mod muse;
 mod openai;
 mod poll_loop;
@@ -21,6 +22,10 @@ pub use antigravity::{
     ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
     antigravity_cloud_code_endpoints, discover_antigravity_project, merge_antigravity_buckets,
     merge_antigravity_buckets_at, parse_antigravity_models, parse_antigravity_quota,
+};
+pub use antigravity_plan::{
+    BankedResetInfo, Credit, META_PLAN_DETAILS, ModelAvailability, PlanDetails, QuotaOverride,
+    parse_plan_details, redacted_dump, stored_plan_details,
 };
 pub use muse::{MusePoller, parse_muse_usage_json, parse_muse_usage_text};
 pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
@@ -132,6 +137,11 @@ pub struct PollResult {
     /// this account. `None`: the poll saw no model list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<pill_router_core::catalog::DiscoveredEntry>>,
+    /// Antigravity: what Google said about the plan beyond its quota windows
+    /// (display only, stored in account meta as [`META_PLAN_DETAILS`]).
+    /// `None`: the poll did not read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_details: Option<PlanDetails>,
 }
 
 /// Account meta key holding the provider organization / workspace id.

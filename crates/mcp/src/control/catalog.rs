@@ -196,6 +196,11 @@ impl ControlPlane {
             "active_sessions": self.router.active_sessions(&account_key(id)),
             "harness": self.harness.account_metrics(id),
             "grants": grants,
+            // What Google says about an Antigravity plan beyond its quota
+            // (display only; `null` when none was read).
+            "plan_details": (acct.provider == SubscriptionProvider::Antigravity)
+                .then(|| pill_router_acp::pollers::stored_plan_details(&self.db, id))
+                .flatten(),
         }))
     }
 
