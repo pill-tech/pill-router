@@ -3906,3 +3906,57 @@ async fn late_usage_from_a_restricted_key_is_kept_and_plausible_intervals_only()
     assert_eq!(fb.usage.unwrap().input, None);
     assert_eq!(fb.usage.unwrap().output, Some(1));
 }
+
+#[tokio::test]
+async fn invalid_argument_cooldowns_are_ledgered_but_never_limit_episodes() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    for sess in ["thr-1", "thr-2"] {
+        let r = h.grant(json!({"model": MODEL, "session": sess})).await;
+        assert_eq!(r.body["account_id"], "ag-a", "{sess}");
+        let r = h
+            .feedback(
+                json!({"account_id": "ag-a", "model": MODEL, "session": sess,
+                             "outcome": "invalid_argument",
+                             "reason": "Request contains an invalid argument.",
+                             "usage": {"input": 4, "requests": 1}}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    let rows = ledger(&h, "ag-a");
+    let fb: Vec<_> = rows
+        .iter()
+        .filter(|r| r.entry.kind.as_str() == "feedback")
+        .collect();
+    assert_eq!(fb.len(), 2);
+    assert!(
+        fb.iter()
+            .all(|r| r.entry.outcome.as_deref() == Some("invalid_argument")
+                && r.entry.usage.and_then(|u| u.input) == Some(4))
+    );
+    // The cooldown is a transient lock on (ag-a, model): recorded, but no
+    // limit and no episode.
+    let lock = rows
+        .iter()
+        .find(|r| r.entry.kind.as_str() == "lock")
+        .expect("cooldown lock row");
+    assert_eq!(lock.entry.lock_kind.as_deref(), Some("transient"));
+    assert_eq!(lock.entry.model.as_deref(), Some(MODEL));
+    assert!(!kinds(&rows).contains(&"limit"));
+    let r = send(&h.app, common::get("/api/usage-study/summary", &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let acct = r.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["account_id"] == "ag-a")
+        .unwrap()
+        .clone();
+    for d in acct["days"].as_array().unwrap() {
+        assert_eq!(d["limit_events"], 0);
+        assert!(d["recoveries"].as_array().unwrap().is_empty());
+        assert_eq!(d["tokens"]["grant"]["input"], 8);
+    }
+}

@@ -661,6 +661,24 @@ fn study_fields(req: &FeedbackRequest, now: DateTime<Utc>) -> StudyFields {
     }
 }
 
+/// The feedback answer's `locked`: the account, or this account for the
+/// reported route model, is locked now.
+fn feedback_locked(
+    s: &GrantState,
+    cfg: &RouterConfig,
+    account_id: &str,
+    model: Option<&str>,
+) -> bool {
+    let now = s.pool.now();
+    s.pool.locks().get(&account_key(account_id), now).is_some()
+        || antigravity_route(cfg, model).is_some_and(|r| {
+            s.pool
+                .locks()
+                .get(&account_model_key(account_id, &r.model), now)
+                .is_some()
+        })
+}
+
 /// Append a usage study row; a failure is logged, never returned. `false`
 /// only when the row repeats a `report_id` already recorded.
 fn ledger_write(s: &GrantState, e: &NewLedgerEntry) -> bool {
@@ -2171,7 +2189,7 @@ async fn feedback(
         if !fresh {
             tracing::debug!(account = %account_id, "repeated feedback report_id ignored");
         }
-        let locked = s.pool.locks().get(&key, s.pool.now()).is_some();
+        let locked = feedback_locked(&s, &cfg, &account_id, model.as_deref());
         return (
             StatusCode::OK,
             axum::Json(json!({"ok": true, "account_id": account_id, "locked": locked})),
@@ -2454,15 +2472,7 @@ async fn feedback(
             }
         }
     }
-    // The account, or this account for the reported route model.
-    let now = s.pool.now();
-    let locked = s.pool.locks().get(&key, now).is_some()
-        || antigravity_route(&cfg, model.as_deref()).is_some_and(|r| {
-            s.pool
-                .locks()
-                .get(&account_model_key(&account_id, &r.model), now)
-                .is_some()
-        });
+    let locked = feedback_locked(&s, &cfg, &account_id, model.as_deref());
     let mut body = json!({"ok": true, "account_id": account_id, "locked": locked});
     if validation {
         body["validation_required"] = json!(true);
