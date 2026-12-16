@@ -697,7 +697,9 @@ fn answer_kind(a: &CloudCodeAnswer) -> String {
 /// said ([`workspace_gemini_windows`] writes no other kind), kept while it
 /// can't be read. A weekly Gemini window on a Workspace plan never came from
 /// the per-model quota (it is the free-tier Starter Quota an older router
-/// stored), so it is never brought back.
+/// stored), so a failed per-model read never brings it back. (While the
+/// whole summary is out, [`preserve_summary_layout`]'s weekly rule may keep
+/// one until it resets, as on `main`; the first summary answer clears it.)
 fn unreset_gemini_windows(
     prior: &[QuotaBucket],
     now: chrono::DateTime<chrono::Utc>,
@@ -919,7 +921,9 @@ fn unstarted_window(
 /// The free-tier Starter Quota Google shows a Workspace account is never
 /// the plan's quota (as on the summary path, [`hydrogen_only_group`]): an
 /// answer whose only Gemini model is Hydrogen gives no window, and neither
-/// does a window nobody has started ([`unstarted_window`]).
+/// does one where every window is unstarted ([`unstarted_window`]). Next to
+/// a started family an unstarted one is kept at 0%, so each family's models
+/// are judged by their own window.
 fn workspace_gemini_windows(v: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<QuotaBucket> {
     let Some(items) = first(v, &["buckets", "quotas"]).and_then(Value::as_array) else {
         return Vec::new();
@@ -952,9 +956,18 @@ fn workspace_gemini_windows(v: &Value, now: chrono::DateTime<chrono::Utc>) -> Ve
             *e = (used, resets);
         }
     }
+    // Only an answer where every window is unstarted is skipped (as
+    // `only_unstarted_weekly_gemini`): next to a started family, an
+    // unstarted one is an honest 0% window, never left to the other
+    // family's.
+    if best
+        .values()
+        .all(|(used, resets)| unstarted_window(*used, *resets, now))
+    {
+        return Vec::new();
+    }
     let windows: Vec<QuotaBucket> = best
         .into_iter()
-        .filter(|(_, (used, resets))| !unstarted_window(*used, *resets, now))
         .map(|(family, (used, resets))| {
             QuotaBucket::new(
                 BucketKey::scoped(BucketKind::FamilyFiveHour, &family),
@@ -4384,25 +4397,82 @@ mod tests {
             ]});
             assert!(workspace_gemini_windows(&v, now).is_empty(), "{v}");
         }
-        // A window nobody has started (0% used, its reset a full week
-        // ahead) is skipped; its started sibling family still counts.
+        // Every window unstarted (0% used, its reset a full week ahead):
+        // the Starter Quota or an idle account, so nothing.
+        let v = json!({"buckets": [
+            {"modelId": "gemini-4-carbon", "remainingFraction": 1.0,
+             "resetTime": "2030-01-07T23:30:00Z"},
+            {"modelId": "gemini-4-neon-high", "remainingFraction": 1.0,
+             "resetTime": week}
+        ]});
+        assert!(workspace_gemini_windows(&v, now).is_empty(), "{v}");
+        // Next to a started family, an unstarted one stays at 0%: Neon never
+        // folds into `gemini`, so Carbon is never judged by Neon's window.
         let v = json!({"buckets": [
             {"modelId": "gemini-4-carbon", "remainingFraction": 1.0,
              "resetTime": "2030-01-07T23:30:00Z"},
             {"modelId": "gemini-4-neon-high", "remainingFraction": 0.5,
              "resetTime": "2030-01-01T04:00:00Z"}
         ]});
-        let keys: Vec<String> = workspace_gemini_windows(&v, now)
-            .iter()
-            .map(|b| b.key.to_string())
-            .collect();
-        assert_eq!(keys, vec!["family_five_hour:gemini"], "neon folds in");
+        let b = workspace_gemini_windows(&v, now);
+        let got: Vec<(String, f64)> = b.iter().map(|b| (b.key.to_string(), b.used_pct)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("family_five_hour:gemini".to_string(), 0.0),
+                ("family_five_hour:gemini_argon".to_string(), 50.0)
+            ],
+            "{v}"
+        );
         // Unspent with a nearer reset, or spent a week out: a real window.
         for (fraction, reset) in [(1.0, "2030-01-07T22:00:00Z"), (0.9, week)] {
             let v = json!({"buckets": [
                 {"modelId": "gemini-4-carbon", "remainingFraction": fraction, "resetTime": reset}
             ]});
             assert_eq!(workspace_gemini_windows(&v, now).len(), 1, "{v}");
+        }
+    }
+
+    #[test]
+    fn one_spent_family_never_blocks_the_untouched_one() {
+        let now = time("2030-01-01T00:00:00Z");
+        let week = "2030-01-07T23:30:00Z";
+        let soon = "2030-01-01T04:00:00Z";
+        // (spent family's model, untouched family's model, spent models, untouched models)
+        let cases = [
+            (
+                "gemini-4-neon-high",
+                "gemini-4-carbon",
+                vec!["gemini-4-neon-high"],
+                vec!["gemini-4-carbon", "gemini-4-flash"],
+            ),
+            (
+                "gemini-4-carbon",
+                "gemini-4-neon-high",
+                vec!["gemini-4-carbon", "gemini-4-flash"],
+                vec!["gemini-4-neon-high"],
+            ),
+        ];
+        for (spent, untouched, refused, eligible) in cases {
+            let v = json!({"buckets": [
+                {"modelId": spent, "resetTime": soon},
+                {"modelId": untouched, "remainingFraction": 1.0, "resetTime": week}
+            ]});
+            let mut q = pill_router_core::quota::AccountQuota::new(
+                "ws1",
+                SubscriptionProvider::Antigravity,
+                now,
+            );
+            q.buckets = workspace_gemini_windows(&v, now);
+            q.buckets
+                .push(plan_not_included_marker(ANTIGRAVITY_CLAUDE_GPT));
+            for m in refused {
+                assert!(!q.eligibility(m, now).eligible, "{spent} spent: {m}");
+            }
+            for m in eligible {
+                let e = q.eligibility(m, now);
+                assert!(e.eligible, "{spent} spent: {m}: {e:?}");
+            }
         }
     }
 

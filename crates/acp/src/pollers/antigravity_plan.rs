@@ -269,8 +269,16 @@ const REDACTED: &str = "<redacted>";
 
 /// Keys shown although they match [`REDACTED_KEYS`] (compared without case
 /// or `_`): a per-model window's `tokenType` names a unit (`REQUESTS`), never
-/// a credential. Its value still goes through the string rules.
+/// a credential. Only an enum-shaped value ([`enum_shaped`]) is shown, and it
+/// still goes through the string rules; anything else stays hidden.
 const SHOWN_KEYS: &[&str] = &["tokentype"];
+
+/// A non-empty string of upper-case letters and `_` only, as a protobuf enum
+/// name (`REQUESTS`): never an opaque token.
+fn enum_shaped(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_uppercase() || c == b'_'))
+}
 
 /// `v` with identifying values replaced: the string or number value of any
 /// key naming a project, email, token, account, organization, user or URL
@@ -314,7 +322,12 @@ pub fn redacted(v: &Value, known: &[&str]) -> Value {
                 for (k, e) in m {
                     let l = k.to_ascii_lowercase();
                     let shown = SHOWN_KEYS.contains(&l.replace('_', "").as_str());
-                    let hide = hidden || (!shown && REDACTED_KEYS.iter().any(|r| l.contains(r)));
+                    let hide = hidden
+                        || if shown {
+                            !enum_shaped(e)
+                        } else {
+                            REDACTED_KEYS.iter().any(|r| l.contains(r))
+                        };
                     out.insert(k.clone(), walk(e, hide, string, known));
                 }
                 Value::Object(out)
@@ -525,18 +538,21 @@ mod tests {
         assert!(!summary.contains("r-1"), "{summary}");
         assert!(summary.contains("PLAN_MANAGER_ONLY"));
         // A per-model window's unit stays readable; credentials beside it
-        // (and a token-type value shaped like an address) do not.
+        // (and a token-type value that is not enum-shaped) do not.
         let quota = redacted_dump(
             &json!({"buckets": [
                 {"modelId": "gemini-4-carbon", "tokenType": "REQUESTS",
                  "token_type": "WTUS", "idToken": "eyJ-secret"},
-                {"tokenType": "someone@example.invalid"}
+                {"tokenType": "someone@example.invalid"},
+                {"tokenType": "ya29.opaque-Value_1"},
+                {"tokenType": {"value": "NESTED"}},
+                {"tokenType": 7}
             ]}),
             &[],
         );
         assert!(quota.contains("\"tokenType\":\"REQUESTS\""), "{quota}");
         assert!(quota.contains("\"token_type\":\"WTUS\""), "{quota}");
-        for leak in ["eyJ-secret", "@example.invalid"] {
+        for leak in ["eyJ-secret", "@example.invalid", "ya29", "NESTED", ":7"] {
             assert!(!quota.contains(leak), "{leak} leaked: {quota}");
         }
     }

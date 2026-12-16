@@ -482,8 +482,8 @@ pub struct PollerConfig {
     pub antigravity_quota_summary: bool,
     /// Also read per-model quota (`/v1internal:retrieveUserQuota`) for
     /// accounts on a Google Workspace plan (`ws-*`), whose quota summary
-    /// reports no Gemini window. Read-only, on the normal poll, only from the
-    /// endpoint that named the Workspace plan, and only while
+    /// reports no Gemini window. Read-only, on the normal poll, only from
+    /// each endpoint whose `loadCodeAssist` named the Workspace plan, and only while
     /// `antigravity_quota_summary` is on. Gemini windows it reports become the
     /// account's real usage and reset; third-party models stay off the plan.
     /// On by default; `false` keeps Workspace plans unmetered.
