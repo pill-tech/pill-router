@@ -1027,7 +1027,9 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
   // Like the router: a group narrows the simulated pool to the accounts reporting it. Without a provider only
   // providers with such an account are charted; a provider asked for by name is charted even with none (0%).
   const inPool = caps.filter((c) => inGroup(c, famGroup))
-  const providers = PROVIDERS.filter((p) => (!provider || p === provider) && caps.some((c) => c.provider === p && c.quota_known) && (!famGroup || !!provider || inPool.some((c) => c.provider === p && c.enabled)))
+  // Like the router, an Antigravity pool of only unmetered (Workspace) accounts is still forecast: its demand is real.
+  const unmetered = (c: AccountCapacity) => c.provider === "antigravity" && c.enabled && !c.quota_known && !!c.updated_at && c.state !== "needs_signin"
+  const providers = PROVIDERS.filter((p) => (!provider || p === provider) && caps.some((c) => c.provider === p && (c.quota_known || unmetered(c))) && (!famGroup || !!provider || inPool.some((c) => c.provider === p && c.enabled)))
   // What is simulated: each provider, Antigravity as its lanes on an unfiltered request.
   const units = providers.flatMap((p): Array<{ p: Provider; lane: string | null }> =>
     laneReq ? [{ p, lane: laneReq }] : !provider && !group && p === "antigravity" ? lanesOf(p, caps).map((l) => ({ p, lane: l.group ?? null })) : [{ p, lane: null }],

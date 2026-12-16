@@ -3743,7 +3743,7 @@ mod tests {
         // Daily's loadCodeAssist failed (or named nothing): the stored plan
         // stands in, so prod's `free-tier` is never persisted over it.
         assert_eq!(stored_plan_stand_in(&[None, free.clone()], 2, ws), ws);
-        assert_eq!(stored_plan_stand_in(&[free.clone()], 2, ws), ws);
+        assert_eq!(stored_plan_stand_in(std::slice::from_ref(&free), 2, ws), ws);
         // Every endpoint named a plan: theirs is the answer.
         assert_eq!(
             stored_plan_stand_in(&[free.clone(), free.clone()], 2, ws),
