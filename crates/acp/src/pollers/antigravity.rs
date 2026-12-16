@@ -478,8 +478,8 @@ fn fill_missing_families(
 /// On a Workspace plan (`workspace`) Gemini is read from the summary and the
 /// per-model quota only, never from the probe (its Gemini reading is not the
 /// plan's quota): the probe's Gemini windows are dropped, and the stored
-/// weekly windows and per-model windows ([`unreset_gemini_windows`]) are
-/// kept until they reset.
+/// weekly windows are kept until they reset, and the per-model windows
+/// ([`unreset_gemini_windows`]) too while at least one of them shows any use.
 fn preserve_summary_layout(
     prior: &[QuotaBucket],
     probe: Vec<QuotaBucket>,
@@ -702,7 +702,9 @@ fn answer_kind(a: &CloudCodeAnswer) -> String {
 /// one until it resets, as on `main`; the first summary answer clears it.)
 ///
 /// The fallback only exists so a failed read never frees a spent window:
-/// when no kept window is spent (every one at 0%) nothing is kept, and the
+/// when no kept window shows any use (every one at 0%) nothing is kept, but
+/// a 0% window marked ineligible (a family-level `VALIDATION_REQUIRED` whose
+/// reset is still ahead) still keeps them, so its block is not lost; the
 /// windows are never thinned one at a time (that could leave an untouched
 /// `gemini_argon` window alone). A `gemini_argon` window kept without a
 /// `gemini` one counts as `gemini`, as [`workspace_gemini_windows`] folds
@@ -720,7 +722,7 @@ fn unreset_gemini_windows(
         })
         .cloned()
         .collect();
-    if kept.iter().all(|b| b.used_pct <= 0.0) {
+    if kept.iter().all(|b| b.used_pct <= 0.0 && b.eligible) {
         return Vec::new();
     }
     if kept
@@ -1707,8 +1709,9 @@ impl AntigravityPoller {
                 let gemini = match self.workspace_user_quota(account, &asked, &token).await {
                     Some(gemini) => gemini,
                     // No endpoint answered the per-model read: the windows
-                    // already known stay until they reset (a failed read
-                    // never frees a spent window).
+                    // already known stay until they reset while at least one
+                    // shows any use (a failed read never frees a spent
+                    // window).
                     None if answered => self.stored_gemini_windows(account),
                     None => Vec::new(),
                 };
@@ -4681,6 +4684,30 @@ mod tests {
             ]),
             vec![("family_five_hour:gemini".to_string(), 60.0)]
         );
+    }
+
+    #[test]
+    fn unreset_gemini_windows_keep_an_ineligible_unspent_window() {
+        let now = time("2030-06-01T00:00:00Z");
+        // A family-level `VALIDATION_REQUIRED` at 0% whose reset is still
+        // ahead: a failed per-model read keeps it, block and all.
+        let mut blocked = bucket("family_five_hour:gemini", 0.0, Some("2030-06-01T03:00:00Z"));
+        blocked.eligible = false;
+        blocked.ineligible_reason = Some(VALIDATION_REQUIRED.into());
+        let kept = unreset_gemini_windows(&[blocked.clone()], now);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].key.to_string(), "family_five_hour:gemini");
+        assert_eq!(kept[0].used_pct, 0.0);
+        assert!(!kept[0].eligible);
+        assert_eq!(
+            kept[0].ineligible_reason.as_deref(),
+            Some(VALIDATION_REQUIRED)
+        );
+
+        // The same window, eligible: nothing is kept.
+        blocked.eligible = true;
+        blocked.ineligible_reason = None;
+        assert!(unreset_gemini_windows(&[blocked], now).is_empty());
     }
 
     #[test]
