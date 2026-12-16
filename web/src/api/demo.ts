@@ -1294,22 +1294,37 @@ function summary() {
   }
 }
 
-/** Truthful per-model pool: ready members of its subscription tiers, weighted by plan; skipped members count as 0. */
+/**
+ * Truthful per-model pool, as the router's `model_capacity` reads it: ready members of its subscription tiers,
+ * weighted by plan; skipped members count as 0. On a third-party model an Antigravity account whose plan excludes
+ * those models (Workspace, or marked not included) is not a member at all. An Antigravity account with no quota known
+ * is left out of the weight; on a Gemini model the polled, signed-in ones among them count as unmetered.
+ */
 function modelPool(m: ModelRoute, caps: AccountCapacity[]) {
+  const lane = laneOfModel(m.model)
+  const excluded = (c: AccountCapacity) =>
+    c.provider === "antigravity" &&
+    lane === "claude_gpt" &&
+    (isWorkspacePlan(c.plan_tier) || c.families.some((f) => f.ineligible_reason === PLAN_NOT_INCLUDED && laneOfFamily("antigravity", f.family) === "claude_gpt"))
   const members = caps.filter((c) =>
     c.enabled &&
+    !excluded(c) &&
     m.tiers.some((t) => t.target.kind === "subscription_pool" && t.target.provider === c.provider && (t.target.accounts.length === 0 || t.target.accounts.includes(c.account_id))),
   )
-  const total = members.reduce((x, c) => x + c.tier_weight, 0)
+  const leftOut = (c: AccountCapacity) => c.provider === "antigravity" && !c.quota_known
+  const metered = members.filter((c) => !leftOut(c))
+  const total = metered.reduce((x, c) => x + c.tier_weight, 0)
   const ready = members.filter((c) => c.state === "ready")
   const next = preview(m.model, caps).next
   return {
     model: m.model,
     subscription_accounts_available: ready.length,
-    pooled_remaining_pct: total > 0 ? Math.round((ready.reduce((x, c) => x + c.tier_weight * c.usable_now_pct, 0) / total) * 10) / 10 : 0,
+    pooled_remaining_pct: total > 0 ? Math.round((metered.filter((c) => c.state === "ready").reduce((x, c) => x + c.tier_weight * c.usable_now_pct, 0) / total) * 10) / 10 : 0,
+    unmetered_accounts: lane === "gemini" ? members.filter((c) => leftOut(c) && !!c.updated_at && c.state !== "needs_signin").length : 0,
+    quota_known: members.length === 0 || metered.length > 0,
     api_fallback_providers: m.tiers.filter((t) => t.target.kind === "api_provider_pool").reduce((x, t) => x + (t.target.kind === "api_provider_pool" ? t.target.providers.length : 0), 0),
     ready_accounts: ready.length,
-    waiting_accounts: members.filter((c) => c.state === "waiting_5h").length,
+    waiting_accounts: members.filter((c) => c.state === "waiting_5h" && !isResting(c)).length,
     next_account_id: next?.kind === "subscription" ? next.account_id : null,
     next_account_label: next?.kind === "subscription" ? next.label : null,
   }

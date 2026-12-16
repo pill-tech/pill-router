@@ -365,6 +365,16 @@ describe("Forecast lanes", () => {
     await act(async () => {})
   })
 
+  test("demo summary models drop a plan-excluded Workspace account from a Claude model only", async () => {
+    const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const model = (id: string) => ov.summary.models.find((m) => m.model === id)!
+    const unmetered = ov.capacity!.accounts.filter(
+      (a) => a.provider === "antigravity" && a.enabled && !a.quota_known && !!a.updated_at && a.state !== "needs_signin",
+    )
+    expect(model("claude-opus-5-5")).toMatchObject({ unmetered_accounts: 0, quota_known: true })
+    expect(model("gemini-4-neon")).toMatchObject({ unmetered_accounts: unmetered.length, quota_known: true })
+  })
+
   describe("the ?demo=workspace QA scenario", () => {
     afterEach(() => {
       window.history.replaceState(null, "", "/")
@@ -397,6 +407,20 @@ describe("Forecast lanes", () => {
       expect(within(figs).getAllByText("—").length).toBeGreaterThanOrEqual(2)
       expect(figs).not.toHaveTextContent(/\d%/)
       await act(async () => {})
+    })
+
+    test("summary models follow the lane rule: no unmetered capacity behind Claude, an unmetered Gemini pool", async () => {
+      const demo = await workspaceDemo()
+      const ov = await demo.demoFetch<OverviewResponse>("GET", "/api/overview")
+      const model = (id: string) => ov.summary.models.find((m) => m.model === id)!
+      // Claude: every Antigravity account is plan-excluded, so the Claude Code members alone are the pool.
+      expect(model("claude-opus-5-5")).toMatchObject({ unmetered_accounts: 0, quota_known: true })
+      // Gemini: only unmetered Workspace accounts, so the pooled share is no reading.
+      const gemini = model("gemini-4-neon")
+      expect(gemini).toMatchObject({ pooled_remaining_pct: 0, quota_known: false })
+      const polled = ov.capacity!.accounts.filter((a) => a.provider === "antigravity" && a.enabled && !!a.updated_at && a.state !== "needs_signin")
+      expect(polled.length).toBeGreaterThan(0)
+      expect(gemini.unmetered_accounts).toBe(polled.length)
     })
 
     test("Antigravity (Gemini) leads the forecast, and the default chart shows that lane only", async () => {
