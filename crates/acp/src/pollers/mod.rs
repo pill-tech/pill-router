@@ -152,6 +152,11 @@ pub struct PollResult {
     /// routed on (the routed windows are in `buckets`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quota_samples: Vec<QuotaSample>,
+    /// Keys of `buckets` kept from an earlier poll rather than read now
+    /// (stored windows after a failed read, a probe's preserved layout):
+    /// routed on as usual, but never written to the quota history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried: Vec<String>,
 }
 
 /// Account meta key holding the provider organization / workspace id.

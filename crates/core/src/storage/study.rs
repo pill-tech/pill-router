@@ -7,12 +7,13 @@ use rusqlite::{OptionalExtension, Row, params};
 use super::Database;
 use super::migrations::{USAGE_STUDY_DOWN, USAGE_STUDY_VERSION};
 use crate::error::CoreResult;
+use crate::usage::{UsageRollup, floor_hour};
 use crate::usage_study::{
     LEASE_LEDGER_MAX_ROWS, LEDGER_FIELD_MAX, LEDGER_TEXT_MAX, LedgerKind, LedgerRow,
     MAX_SAMPLES_PER_POLL, NewLedgerEntry, QUOTA_HISTORY_COMPACT_AFTER_DAYS,
     QUOTA_HISTORY_HEARTBEAT_SECS, QUOTA_HISTORY_MAX_ROWS, QuotaHistoryRow, QuotaSample,
     QuotaSource, ReportedUsage, USAGE_STUDY_RETENTION_DAYS, parse_ts_text, sanitize_field,
-    sanitize_text, ts_text,
+    sanitize_text_known, truncate_chars, ts_text,
 };
 
 /// What one compaction pass removed.
@@ -73,7 +74,13 @@ fn quota_row(r: &Row<'_>) -> rusqlite::Result<QuotaHistoryRow> {
 const LEDGER_COLS: &str = "id, ts, kind, source, account_id, lease_id, model, session, node, \
      expires_at, outcome, retry_after_secs, reason, quota_reset_delay, quota_reset_timestamp, \
      message, lock_kind, lock_until, input_tokens, output_tokens, cache_read_tokens, \
-     cache_write_tokens, requests, interval_start, interval_end";
+     cache_write_tokens, reasoning_tokens, requests, interval_start, interval_end, \
+     attributed_at, api_key_id, report_id, lease_known";
+
+/// Account meta key of an account's Cloud Code project (written by the
+/// Antigravity poller and grant broker); its value is scrubbed from every
+/// ledger text.
+const META_PROJECT_ID: &str = "project_id";
 
 fn ledger_row(r: &Row<'_>) -> rusqlite::Result<LedgerRow> {
     let usage = ReportedUsage {
@@ -81,7 +88,8 @@ fn ledger_row(r: &Row<'_>) -> rusqlite::Result<LedgerRow> {
         output: u64_col(r.get(19)?),
         cache_read: u64_col(r.get(20)?),
         cache_write: u64_col(r.get(21)?),
-        requests: u64_col(r.get(22)?),
+        reasoning: u64_col(r.get(22)?),
+        requests: u64_col(r.get(23)?),
     };
     Ok(LedgerRow {
         id: r.get(0)?,
@@ -104,8 +112,11 @@ fn ledger_row(r: &Row<'_>) -> rusqlite::Result<LedgerRow> {
             lock_kind: r.get(16)?,
             lock_until: opt_ts(r.get(17)?),
             usage: (!usage.is_empty()).then_some(usage),
-            interval_start: opt_ts(r.get(23)?),
-            interval_end: opt_ts(r.get(24)?),
+            interval_start: opt_ts(r.get(24)?),
+            interval_end: opt_ts(r.get(25)?),
+            api_key_id: r.get(27)?,
+            report_id: r.get(28)?,
+            lease_known: r.get::<_, Option<i64>>(29)?.map(|v| v != 0),
         },
     })
 }
@@ -130,7 +141,8 @@ impl Database {
             let mut written = 0;
             let mut last = tx.prepare_cached(&format!(
                 "SELECT {QUOTA_COLS} FROM quota_history
-                 WHERE account_id=?1 AND source=?2 AND bucket=?3 ORDER BY id DESC LIMIT 1"
+                 WHERE account_id=?1 AND source=?2 AND bucket=?3 AND token_type IS ?4
+                 ORDER BY id DESC LIMIT 1"
             ))?;
             let mut insert = tx.prepare_cached(
                 "INSERT INTO quota_history(ts, account_id, provider, plan_tier, source, bucket,
@@ -148,7 +160,10 @@ impl Database {
                     ..s.clone()
                 };
                 let prior = last
-                    .query_row(params![account_id, s.source.as_str(), bucket], quota_row)
+                    .query_row(
+                        params![account_id, s.source.as_str(), bucket, token_type],
+                        quota_row,
+                    )
                     .optional()?;
                 let heartbeat = match &prior {
                     Some(p) if p.sample.same_reading(&sample) && p.plan_tier == plan_tier => {
@@ -181,16 +196,32 @@ impl Database {
     }
 
     /// Append one `lease_ledger` row, sanitizing every text field first
-    /// (see [`sanitize_text`]). Returns the row id.
-    pub fn insert_ledger_entry(&self, e: &NewLedgerEntry) -> CoreResult<i64> {
-        let field = |v: &Option<String>| v.as_deref().and_then(sanitize_field);
-        let text =
-            |v: &Option<String>| v.as_deref().and_then(|s| sanitize_text(s, LEDGER_TEXT_MAX));
+    /// (see [`sanitize_text_known`]; the account's stored Cloud Code project
+    /// id is removed by value too). Returns the row id, or `None` when the
+    /// row repeats a `report_id` already recorded for the account (nothing
+    /// is written).
+    pub fn insert_ledger_entry(&self, e: &NewLedgerEntry) -> CoreResult<Option<i64>> {
         let u = e.usage.unwrap_or_default();
         self.with(|c| {
-            c.execute(
+            let project: Option<String> = c
+                .query_row(
+                    "SELECT meta_value FROM account_meta WHERE account_id=?1 AND meta_key=?2",
+                    params![e.account_id, META_PROJECT_ID],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let known: Vec<&str> = project.as_deref().into_iter().collect();
+            let field = |v: &Option<String>| {
+                v.as_deref()
+                    .and_then(|s| sanitize_text_known(s, LEDGER_FIELD_MAX, &known))
+            };
+            let text = |v: &Option<String>| {
+                v.as_deref()
+                    .and_then(|s| sanitize_text_known(s, LEDGER_TEXT_MAX, &known))
+            };
+            let n = c.execute(
                 &format!(
-                    "INSERT INTO lease_ledger({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+                    "INSERT OR IGNORE INTO lease_ledger({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)",
                     LEDGER_COLS.trim_start_matches("id, ")
                 ),
                 params![
@@ -198,16 +229,17 @@ impl Database {
                     e.kind.as_str(),
                     e.source,
                     e.account_id,
-                    field(&e.lease_id),
+                    // Our own digests: kept exactly (never scrubbed).
+                    e.lease_id.as_deref().map(|v| truncate_chars(v, 64)),
                     field(&e.model),
-                    field(&e.session),
+                    e.session.as_deref().map(|v| truncate_chars(v, 64)),
                     field(&e.node),
                     e.expires_at.map(ts_text),
                     field(&e.outcome),
                     i64_of(e.retry_after_secs),
                     text(&e.reason),
-                    e.quota_reset_delay.as_deref().and_then(|s| sanitize_text(s, LEDGER_FIELD_MAX)),
-                    e.quota_reset_timestamp.as_deref().and_then(|s| sanitize_text(s, LEDGER_FIELD_MAX)),
+                    field(&e.quota_reset_delay),
+                    field(&e.quota_reset_timestamp),
                     text(&e.message),
                     field(&e.lock_kind),
                     e.lock_until.map(ts_text),
@@ -215,12 +247,52 @@ impl Database {
                     i64_of(u.output),
                     i64_of(u.cache_read),
                     i64_of(u.cache_write),
+                    i64_of(u.reasoning),
                     i64_of(u.requests),
                     e.interval_start.map(ts_text),
                     e.interval_end.map(ts_text),
+                    ts_text(e.attributed_at()),
+                    field(&e.api_key_id),
+                    e.report_id.as_deref().map(|r| truncate_chars(r, 64)),
+                    e.lease_known.map(i64::from),
                 ],
             )?;
-            Ok(c.last_insert_rowid())
+            Ok((n > 0).then(|| c.last_insert_rowid()))
+        })
+    }
+
+    /// Data-plane usage rollups with an hour in `[floor_hour(from), to)`.
+    pub fn usage_between(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> CoreResult<Vec<UsageRollup>> {
+        // `usage_rollups.hour` is plain RFC 3339 of a whole UTC hour.
+        let lo = floor_hour(from).to_rfc3339();
+        let hi = to.to_rfc3339();
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT hour, model, target, requests, input_tokens, output_tokens, reasoning_tokens,
+                   cache_read_tokens, cache_write_tokens, api_equiv_usd, actual_api_usd, bucket_delta_pct
+                 FROM usage_rollups WHERE hour >= ?1 AND hour < ?2 ORDER BY hour, model, target",
+            )?;
+            let it = st.query_map(params![lo, hi], |r| {
+                Ok(UsageRollup {
+                    hour: parse_ts_text(&r.get::<_, String>(0)?).unwrap_or(DateTime::UNIX_EPOCH),
+                    model: r.get(1)?,
+                    target: r.get(2)?,
+                    requests: r.get::<_, i64>(3)?.max(0) as u64,
+                    input_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                    output_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                    reasoning_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                    cache_read_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                    cache_write_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                    api_equiv_usd: r.get(9)?,
+                    actual_api_usd: r.get(10)?,
+                    bucket_delta_pct: r.get(11)?,
+                })
+            })?;
+            it.collect()
         })
     }
 
@@ -241,7 +313,9 @@ impl Database {
         })
     }
 
-    /// Ledger rows in `[from, to)` (of one account, or all), in id order.
+    /// Ledger rows that happened, or whose tokens count ([`NewLedgerEntry::
+    /// attributed_at`]), in `[from, to)` (of one account, or all), in id
+    /// order.
     pub fn ledger_entries(
         &self,
         account_id: Option<&str>,
@@ -251,7 +325,8 @@ impl Database {
         self.with(|c| {
             let mut st = c.prepare(&format!(
                 "SELECT {LEDGER_COLS} FROM lease_ledger
-                 WHERE ts >= ?1 AND ts < ?2 AND (?3 IS NULL OR account_id = ?3) ORDER BY id"
+                 WHERE ((ts >= ?1 AND ts < ?2) OR (attributed_at >= ?1 AND attributed_at < ?2))
+                   AND (?3 IS NULL OR account_id = ?3) ORDER BY id"
             ))?;
             let rows = st.query_map(params![ts_text(from), ts_text(to), account_id], ledger_row)?;
             rows.collect()
@@ -443,21 +518,39 @@ mod tests {
                 output: Some(20),
                 cache_read: None,
                 cache_write: Some(5),
+                reasoning: Some(7),
                 requests: Some(2),
             }),
         );
-        e.reason = Some("RESOURCE_EXHAUSTED for a@b.co projects/p-123".into());
+        db.ensure_account("ws-1", crate::SubscriptionProvider::Antigravity, "ws")
+            .unwrap();
+        db.set_account_meta("ws-1", "project_id", "quiet-fox-zz9")
+            .unwrap();
+        e.reason = Some("RESOURCE_EXHAUSTED for a@b.co projects/p-123 (quiet-fox-zz9)".into());
+        e.report_id = Some("rep-1".into());
+        e.api_key_id = Some("key-1".into());
+        e.lease_known = Some(false);
         e.quota_reset_delay = Some("3600s".into());
         e.quota_reset_timestamp = Some("2026-12-16T15:00:00Z".into());
         e.message = Some("y".repeat(1000));
         e.retry_after_secs = Some(60);
         e.interval_start = Some(at - Duration::minutes(5));
         e.interval_end = Some(at);
-        db.insert_ledger_entry(&e).unwrap();
+        assert!(db.insert_ledger_entry(&e).unwrap().is_some());
+        // A repeated report id for the account is dropped; another
+        // account may use the same id.
+        assert_eq!(db.insert_ledger_entry(&e).unwrap(), None);
+        let mut other = e.clone();
+        other.account_id = "ws-2".into();
+        assert!(db.insert_ledger_entry(&other).unwrap().is_some());
         let got = db
             .ledger_entries(Some("ws-1"), at, at + Duration::seconds(1))
             .unwrap();
         assert_eq!(got.len(), 1);
+        assert_eq!(got[0].entry.report_id.as_deref(), Some("rep-1"));
+        assert_eq!(got[0].entry.api_key_id.as_deref(), Some("key-1"));
+        assert_eq!(got[0].entry.lease_known, Some(false));
+        assert_eq!(got[0].entry.lease_id, e.lease_id);
         let g = &got[0].entry;
         assert_eq!(g.kind, LedgerKind::Feedback);
         assert_eq!(g.usage, e.usage);
@@ -471,7 +564,9 @@ mod tests {
         let reason = g.reason.as_deref().unwrap();
         assert!(reason.starts_with("RESOURCE_EXHAUSTED"), "{reason}");
         assert!(
-            !reason.contains("a@b.co") && !reason.contains("p-123"),
+            !reason.contains("a@b.co")
+                && !reason.contains("p-123")
+                && !reason.contains("quiet-fox-zz9"),
             "{reason}"
         );
         assert_eq!(g.interval_start, e.interval_start);
@@ -576,68 +671,82 @@ mod tests {
         assert!(rows(&db).is_empty());
     }
 
-    /// A fixture day: two leases, usage reported by feedback, a limit at
-    /// 11:00 recovered by an unlock at 16:00, a second limit at 18:00 not
-    /// recovered, data-plane usage, and a falling Gemini window.
+    /// A fixture day of one Workspace seat (ws-1), every time UTC:
+    /// - 09:00 lease; 10:00 `ok` report with usage (the Gemini worked
+    ///   example: 1000 prompt, 800 cached, 150 + 50 thinking).
+    /// - 11:00 limit (grant) with the broker's hard lock until 16:00; 12:00
+    ///   a data-plane limit joins it; a `usage` report at 13:00 and an `ok`
+    ///   about an older lease change nothing.
+    /// - 16:00 the lock runs out; the 16:00:30 re-lease is limited again at
+    ///   16:01 (no recovery); the 17:00 lease is the true recovery.
+    /// - 18:00 a new limit, not recovered.
+    /// - 23:59-00:04 a usage interval reported at 00:04 the next day counts
+    ///   on this day.
     #[test]
     fn summary_rolls_up_a_fixture_day() {
         let db = Database::open_in_memory().unwrap();
         let day = t("2026-12-16T00:00:00Z");
         let h = |n: i64| day + Duration::hours(n);
         let ws = "ws-1";
-        let mut lease = NewLedgerEntry::new(h(9), LedgerKind::Lease, SOURCE_GRANT, ws);
-        lease.lease_id = Some(lease_id("tok-1"));
-        lease.model = Some("gemini-4-carbon".into());
-        lease.expires_at = Some(h(10));
-        db.insert_ledger_entry(&lease).unwrap();
-        let usage = |i, o, cr, cw, r| ReportedUsage {
-            input: Some(i),
-            output: Some(o),
-            cache_read: Some(cr),
-            cache_write: Some(cw),
-            requests: Some(r),
+        let carbon = Some("gemini-4-carbon".to_string());
+        let ins = |e: &NewLedgerEntry| db.insert_ledger_entry(e).unwrap();
+        let lease = |at: DateTime<Utc>, tok: &str| {
+            let mut e = NewLedgerEntry::new(at, LedgerKind::Lease, SOURCE_GRANT, ws);
+            e.lease_id = Some(lease_id(tok));
+            e.model = carbon.clone();
+            e.expires_at = Some(at + Duration::hours(1));
+            e
         };
-        db.insert_ledger_entry(&feedback(h(10), "ok", Some(usage(1000, 200, 3000, 50, 4))))
-            .unwrap();
-        let mut limit = NewLedgerEntry::new(h(11), LedgerKind::Limit, SOURCE_GRANT, ws);
-        limit.model = Some("gemini-4-carbon".into());
-        db.insert_ledger_entry(&limit).unwrap();
-        // A second limit inside the episode joins it.
-        let mut dp = NewLedgerEntry::new(h(12), LedgerKind::Limit, SOURCE_DATA_PLANE, ws);
-        dp.model = Some("gemini-4-carbon".into());
-        db.insert_ledger_entry(&dp).unwrap();
-        let mut lock = NewLedgerEntry::new(h(11), LedgerKind::Lock, SOURCE_ROUTER, ws);
-        lock.lock_kind = Some("hard".into());
-        lock.lock_until = Some(h(16));
-        db.insert_ledger_entry(&lock).unwrap();
-        db.insert_ledger_entry(&NewLedgerEntry::new(
-            h(16),
-            LedgerKind::Unlock,
+        let limit = |at: DateTime<Utc>, source: &str| {
+            let mut e = NewLedgerEntry::new(at, LedgerKind::Limit, source, ws);
+            e.model = carbon.clone();
+            e
+        };
+        let gemini_call = ReportedUsage {
+            input: Some(200),
+            output: Some(200),
+            cache_read: Some(800),
+            cache_write: Some(0),
+            reasoning: Some(50),
+            requests: Some(1),
+        };
+        ins(&lease(h(9), "tok"));
+        ins(&feedback(h(10), "ok", Some(gemini_call)));
+        let mut lock = NewLedgerEntry::new(
+            h(11) - Duration::seconds(1),
+            LedgerKind::Lock,
             SOURCE_ROUTER,
             ws,
-        ))
-        .unwrap();
-        let mut lease2 = lease.clone();
-        lease2.ts = h(17);
-        db.insert_ledger_entry(&lease2).unwrap();
-        db.insert_ledger_entry(&feedback(
-            h(17) + Duration::minutes(30),
-            "quota_exhausted",
-            Some(usage(10, 1, 0, 0, 1)),
-        ))
-        .unwrap();
-        let mut limit2 = limit.clone();
-        limit2.ts = h(18);
-        db.insert_ledger_entry(&limit2).unwrap();
+        );
+        lock.lock_kind = Some("hard".into());
+        lock.lock_until = Some(h(16));
+        ins(&lock);
+        ins(&limit(h(11), SOURCE_GRANT));
+        ins(&limit(h(12), SOURCE_DATA_PLANE));
+        // Record-only usage and an `ok` about the 09:00 lease: no recovery.
+        ins(&feedback(h(13), "usage", Some(gemini_call)));
+        ins(&feedback(h(14), "ok", None));
+        // A transient unlock is no recovery either.
+        let mut unlock = NewLedgerEntry::new(h(15), LedgerKind::Unlock, SOURCE_ROUTER, ws);
+        unlock.lock_kind = Some("transient".into());
+        ins(&unlock);
+        ins(&lease(h(16) + Duration::seconds(30), "tok-2"));
+        ins(&limit(h(16) + Duration::seconds(60), SOURCE_GRANT));
+        ins(&lease(h(17), "tok-3"));
+        ins(&limit(h(18), SOURCE_GRANT));
+        // A report sent after midnight for an interval that began before.
+        let mut late = feedback(h(24) + Duration::minutes(4), "usage", Some(gemini_call));
+        late.interval_start = Some(h(23) + Duration::minutes(59));
+        late.interval_end = Some(h(24) + Duration::minutes(4));
+        ins(&late);
         // Another account's rows stay out of ws-1's day.
-        db.insert_ledger_entry(&NewLedgerEntry::new(
+        ins(&NewLedgerEntry::new(
             h(11),
             LedgerKind::Limit,
             SOURCE_GRANT,
             "ultra-1",
-        ))
-        .unwrap();
-        for (n, used) in [(8, 0.0), (10, 40.0), (11, 100.0), (16, 0.0)] {
+        ));
+        for (n, used) in [(8, 0.0), (10, 40.0), (11, 100.0), (17, 0.0)] {
             db.record_quota_samples(ws, "antigravity", Some("ws-tier"), &[gemini(used)], h(n))
                 .unwrap();
         }
@@ -648,16 +757,20 @@ mod tests {
             requests: 3,
             input_tokens: 500,
             output_tokens: 50,
+            reasoning_tokens: 10,
             cache_read_tokens: 100,
             cache_write_tokens: 0,
             ..Default::default()
         })
         .unwrap();
+        let summary = |from: DateTime<Utc>, to: DateTime<Utc>| {
+            let q = db.quota_history(None, from, to).unwrap();
+            let l = db.ledger_entries(None, from, to).unwrap();
+            let u: Vec<UsageRollup> = db.usage_between(from, to).unwrap();
+            (build_study_summary(from, to, &q, &l, &u), q, l, u)
+        };
         let (from, to) = (day, day + Duration::days(1));
-        let q = db.quota_history(None, from, to).unwrap();
-        let l = db.ledger_entries(None, from, to).unwrap();
-        let u: Vec<UsageRollup> = db.usage_since(from).unwrap();
-        let s = build_study_summary(from, to, &q, &l, &u);
+        let (s, q, l, u) = summary(from, to);
         assert_eq!(
             s.accounts
                 .iter()
@@ -670,33 +783,57 @@ mod tests {
         assert_eq!(a.days.len(), 1);
         let d = &a.days[0];
         assert_eq!(d.date.to_string(), "2026-12-16");
-        assert_eq!(d.leases, 2);
-        assert_eq!(d.limit_events, 3);
-        assert_eq!(d.tokens.grant.input, 1010);
-        assert_eq!(d.tokens.grant.requests, 5);
+        assert_eq!(d.leases, 3);
+        assert_eq!(d.limit_events, 4);
+        // Three Gemini calls reported (10:00, 13:00, the 23:59 interval)
+        // plus the data plane; nothing is counted twice.
+        assert_eq!(d.tokens.grant.input, 600);
+        assert_eq!(d.tokens.grant.cache_read, 2400);
+        assert_eq!(d.tokens.grant.output, 600);
+        assert_eq!(d.tokens.grant.reasoning, 150);
+        assert_eq!(d.tokens.grant.requests, 3);
+        assert_eq!(d.tokens.grant.total_tokens(), 3600);
         assert_eq!(d.tokens.data_plane.input, 500);
-        assert_eq!(d.tokens.data_plane.requests, 3);
-        assert_eq!(d.tokens.total.input, 1510);
-        assert_eq!(d.tokens.total.cache_read, 3100);
-        assert_eq!(d.requests, 8);
+        assert_eq!(d.tokens.data_plane.reasoning, 10);
+        assert_eq!(d.tokens.total.input, 1100);
+        assert_eq!(d.tokens.total_tokens, 3600 + 650);
+        assert_eq!(d.requests, 6);
+        assert_eq!(d.tokens_by_model["gemini-4-carbon"].total_tokens(), 4250);
+        // Episode 1: 11:00, joined at 12:00 and 16:01; the lock ran out at
+        // 16:00; the 16:00:30 re-lease failed; 17:00 recovered.
         assert_eq!(d.recoveries.len(), 2);
         let first = &d.recoveries[0];
+        assert_eq!(first.model, carbon);
         assert_eq!(first.limited_at, h(11));
-        assert_eq!(first.recovered_at, Some(h(16)));
-        assert_eq!(first.recovery_secs, Some(5 * 3600));
-        assert_eq!(first.recovered_by, Some("unlock"));
+        assert_eq!(first.limits, 3);
+        assert_eq!(first.lock_released_at, Some(h(16)));
+        assert_eq!(first.lock_secs, Some(5 * 3600));
+        assert_eq!(first.recovered_at, Some(h(17)));
+        assert_eq!(first.recovery_secs, Some(6 * 3600));
+        assert_eq!(first.recovered_by, Some("lease"));
+        assert_eq!(d.recoveries[1].limited_at, h(18));
         assert_eq!(d.recoveries[1].recovered_at, None);
-        // From the 16:00 recovery to the 18:00 limit.
-        assert_eq!(d.first_limit_after_recovery_secs, [2 * 3600]);
+        // From the 17:00 recovery to the 18:00 limit.
+        assert_eq!(d.first_limit_after_recovery_secs, [3600]);
         assert_eq!(d.remaining_fraction.len(), 1);
         let pts: Vec<f64> = d.remaining_fraction[0].points.iter().map(|p| p.1).collect();
         assert_eq!(pts, [1.0, 0.6, 0.0, 1.0]);
 
+        // The next day holds no tokens of the 23:59 interval.
+        let (next, ..) = summary(to, to + Duration::days(1));
+        let ws_next = next.accounts.iter().find(|a| a.account_id == ws);
+        assert!(
+            ws_next.is_none_or(|a| a.days.iter().all(|d| d.tokens.grant.is_zero())),
+            "{ws_next:?}"
+        );
+
         // The history of the same day at an hourly grain.
         let hist = build_usage_history(ws, from, to, Grain::Hour, &q, &l, &u);
-        assert_eq!(hist.leases.len(), 2);
-        assert_eq!(hist.feedback.len(), 2);
-        assert_eq!(hist.limit_events.len(), 5);
+        assert_eq!(hist.leases.len(), 3);
+        // The 00:04 report happened the next day: not among this day's
+        // events, though its tokens count here.
+        assert_eq!(hist.feedback.len(), 3);
+        assert_eq!(hist.limit_events.len(), 6);
         assert_eq!(hist.quota.len(), 1);
         assert_eq!(hist.quota[0].points.len(), 4);
         let tok: Vec<(i64, u64, u64)> = hist
@@ -704,6 +841,76 @@ mod tests {
             .iter()
             .map(|s| ((s.t - day).num_hours(), s.grant.input, s.data_plane.input))
             .collect();
-        assert_eq!(tok, [(10, 1000, 0), (13, 0, 500), (17, 10, 0)]);
+        assert_eq!(tok, [(10, 200, 0), (13, 200, 500), (23, 200, 0)]);
+    }
+
+    #[test]
+    fn hourly_thinning_keeps_the_last_reading_per_series() {
+        let db = Database::open_in_memory().unwrap();
+        let t0 = t("2026-12-16T10:00:00Z");
+        for i in 0..6 {
+            db.record_quota_samples(
+                "a",
+                "antigravity",
+                None,
+                &[gemini(10.0 + i as f64)],
+                t0 + Duration::minutes(i * 10),
+            )
+            .unwrap();
+        }
+        let rows = db.quota_history(None, t0, t0 + Duration::hours(2)).unwrap();
+        assert_eq!(rows.len(), 6);
+        let thin = crate::usage_study::thin_quota_rows(rows, Grain::Hour);
+        assert_eq!(thin.len(), 1);
+        assert_eq!(thin[0].sample.used_pct, Some(15.0));
+    }
+
+    #[test]
+    fn an_unused_windows_floating_reset_writes_no_row() {
+        let db = Database::open_in_memory().unwrap();
+        let t0 = t("2026-12-16T10:00:00Z");
+        let unstarted = |at: DateTime<Utc>| {
+            QuotaSample::from_bucket(
+                &QuotaBucket::new(
+                    BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+                    0.0,
+                    Some(at + Duration::days(7)),
+                ),
+                QuotaSource::Summary,
+            )
+        };
+        for m in 0..5 {
+            let at = t0 + Duration::minutes(m);
+            db.record_quota_samples("a", "antigravity", None, &[unstarted(at)], at)
+                .unwrap();
+        }
+        assert_eq!(rows(&db).len(), 1);
+    }
+
+    #[test]
+    fn per_model_series_are_told_apart_by_token_type() {
+        let db = Database::open_in_memory().unwrap();
+        let t0 = t("2026-12-16T10:00:00Z");
+        let s = |tt: &str| QuotaSample {
+            source: QuotaSource::PerModel,
+            bucket: "gemini-4-carbon".into(),
+            used_pct: Some(10.0),
+            remaining_fraction: Some(0.9),
+            remaining_amount: Some(9),
+            token_type: Some(tt.into()),
+            resets_at: None,
+            eligible: true,
+        };
+        let both = [s("REQUESTS"), s("TOKENS")];
+        assert_eq!(
+            db.record_quota_samples("a", "antigravity", None, &both, t0)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.record_quota_samples("a", "antigravity", None, &both, t0 + Duration::minutes(1))
+                .unwrap(),
+            0
+        );
     }
 }

@@ -9,7 +9,9 @@
 //!   the hourly remaining-fraction trajectory of every window.
 //!
 //! `from` / `to` are RFC 3339 times or unix milliseconds (`to` defaults to
-//! now, `from` to a day before `to`; at most 62 days). See
+//! now, `from` to a day before `to`; at most 62 days). Rows are read a day
+//! at a time ([`read_chunked`]), so a long range never holds the single
+//! database connection for long. See
 //! [`pill_router_core::usage_study`] for what the rows mean.
 
 use axum::extract::{Path, Query, State};
@@ -17,11 +19,16 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use chrono::{DateTime, Duration, Utc};
+use std::collections::BTreeMap;
+
 use pill_router_core::config::validate_resource_id;
 use pill_router_core::usage::UsageRollup;
 use pill_router_core::usage_study::{
-    Grain, MAX_HISTORY_SLOTS, build_study_summary, build_usage_history, parse_range,
+    Grain, LedgerRow, MAX_HISTORY_SLOTS, QuotaHistoryRow, build_study_summary, build_usage_history,
+    parse_range, thin_quota_rows,
 };
+use pill_router_core::{CoreResult, Database};
 use pill_router_mcp::ControlError;
 
 use crate::admin::{AdminState, err, ok};
@@ -37,6 +44,47 @@ pub struct HistoryQ {
 pub struct SummaryQ {
     from: Option<String>,
     to: Option<String>,
+}
+
+/// Rows of `[from, to)` (of one account, or all), read a day at a time so
+/// the single database connection is never held for a long read; quota rows
+/// are thinned to `grain` as they come (the last reading per series per
+/// slot), so a long range stays small in memory.
+fn read_chunked(
+    db: &Database,
+    account: Option<&str>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    grain: Grain,
+) -> CoreResult<(Vec<QuotaHistoryRow>, Vec<LedgerRow>, Vec<UsageRollup>)> {
+    let mut quota: Vec<QuotaHistoryRow> = Vec::new();
+    let mut ledger: BTreeMap<i64, LedgerRow> = BTreeMap::new();
+    let mut rollups: BTreeMap<(DateTime<Utc>, String, String), UsageRollup> = BTreeMap::new();
+    let mut start = from;
+    while start < to {
+        let end = (start + Duration::days(1)).min(to);
+        quota.extend(thin_quota_rows(
+            db.quota_history(account, start, end)?,
+            grain,
+        ));
+        // A row is read again when it happened in one chunk and counts in
+        // another: kept once.
+        for r in db.ledger_entries(account, start, end)? {
+            ledger.insert(r.id, r);
+        }
+        let target = account.map(|a| format!("acct:{a}"));
+        for r in db.usage_between(start, end)? {
+            if target.as_ref().is_none_or(|t| *t == r.target) {
+                rollups.insert((r.hour, r.model.clone(), r.target.clone()), r);
+            }
+        }
+        start = end;
+    }
+    Ok((
+        quota,
+        ledger.into_values().collect(),
+        rollups.into_values().collect(),
+    ))
 }
 
 fn invalid(msg: impl Into<String>) -> Response {
@@ -75,9 +123,7 @@ pub async fn usage_history(
     }
     let db = s.control.db.clone();
     let built = tokio::task::spawn_blocking(move || {
-        let quota = db.quota_history(Some(&id), from, to)?;
-        let ledger = db.ledger_entries(Some(&id), from, to)?;
-        let rollups: Vec<UsageRollup> = db.usage_since(from)?;
+        let (quota, ledger, rollups) = read_chunked(&db, Some(&id), from, to, grain)?;
         Ok::<_, pill_router_core::CoreError>(build_usage_history(
             &id, from, to, grain, &quota, &ledger, &rollups,
         ))
@@ -98,9 +144,7 @@ pub async fn study_summary(State(s): State<AdminState>, Query(q): Query<SummaryQ
     };
     let db = s.control.db.clone();
     let built = tokio::task::spawn_blocking(move || {
-        let quota = db.quota_history(None, from, to)?;
-        let ledger = db.ledger_entries(None, from, to)?;
-        let rollups: Vec<UsageRollup> = db.usage_since(from)?;
+        let (quota, ledger, rollups) = read_chunked(&db, None, from, to, Grain::Hour)?;
         Ok::<_, pill_router_core::CoreError>(build_study_summary(
             from, to, &quota, &ledger, &rollups,
         ))

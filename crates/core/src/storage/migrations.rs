@@ -320,8 +320,8 @@ CREATE INDEX idx_quota_history_ts ON quota_history(ts);
 
 -- Grant leases and everything that happened to them: `kind` is `lease` (a
 -- token went out), `feedback` (the lessee reported back, with any token
--- usage), `limit` (a quota limit was reported, by grant feedback or a data
--- plane turn), `lock` / `unlock` (the router locked or released the account
+-- usage), `limit` (a quota limit began: grant feedback or a data-plane turn
+-- that found the account not yet hard locked), `lock` / `unlock` (the router locked or released the account
 -- or one of its models). `lease_id` is a one-way digest, never the token.
 CREATE TABLE lease_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -346,12 +346,22 @@ CREATE TABLE lease_ledger (
     output_tokens INTEGER,
     cache_read_tokens INTEGER,
     cache_write_tokens INTEGER,
+    reasoning_tokens INTEGER,
     requests INTEGER,
     interval_start TEXT,
-    interval_end TEXT
+    interval_end TEXT,
+    -- When the row's tokens count: `interval_start`, else `ts`.
+    attributed_at TEXT NOT NULL,
+    api_key_id TEXT,
+    report_id TEXT,
+    lease_known INTEGER
 );
 CREATE INDEX idx_lease_ledger_account_ts ON lease_ledger(account_id, ts);
 CREATE INDEX idx_lease_ledger_ts ON lease_ledger(ts);
+CREATE INDEX idx_lease_ledger_attributed ON lease_ledger(attributed_at);
+-- A reporter's `report_id` counts once per account (retries are dropped).
+CREATE UNIQUE INDEX idx_lease_ledger_report ON lease_ledger(account_id, report_id)
+    WHERE report_id IS NOT NULL;
 "#,
     ),
 ];

@@ -3498,7 +3498,7 @@ async fn leases_and_feedback_are_ledgered_with_usage_and_raw_reason_fields() {
             "account_id": "ag-a", "outcome": "ok", "model": MODEL, "access_token": tok,
             "session": "sess-1",
             "usage": {"input": 1000, "output": 200, "cache_read": 3000, "cache_write": 50,
-                      "requests": 4, "reasoning": 7},
+                      "requests": 4, "reasoning": 7, "audio": 9},
             "interval_start": start.timestamp_millis(),
             "interval_end": end.timestamp_millis()
         }))
@@ -3521,6 +3521,7 @@ async fn leases_and_feedback_are_ledgered_with_usage_and_raw_reason_fields() {
             output: Some(200),
             cache_read: Some(3000),
             cache_write: Some(50),
+            reasoning: Some(7),
             requests: Some(4),
         })
     );
@@ -3715,4 +3716,168 @@ async fn usage_study_read_api_reports_leases_tokens_and_limits() {
         let r = send(&h.app, common::get(uri, &[])).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text);
     }
+}
+
+#[tokio::test]
+async fn record_only_usage_reports_change_nothing_but_the_ledger() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let r = h.grant(json!({"model": MODEL, "session": "s-1"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let tok = r.body["access_token"].as_str().unwrap().to_string();
+    let bound_before = h.bound(MODEL, "s-1");
+    assert!(bound_before.is_some());
+    let untouched = |h: &H| {
+        assert!(
+            h.s.pool
+                .locks()
+                .get(&account_key("ag-a"), Utc::now())
+                .is_none()
+        );
+        assert!(
+            h.s.pool
+                .quotas()
+                .get("ag-a")
+                .is_none_or(|q| !q.validation_required && !q.needs_signin)
+        );
+        assert_eq!(h.bound(MODEL, "s-1"), bound_before);
+    };
+    // Banners in the text of a usage report change nothing.
+    for body in [
+        json!({"account_id": "ag-a", "outcome": "usage", "model": MODEL, "session": "s-1",
+               "access_token": tok, "reason": BANNER_31M, "message": VERIFY_BANNER,
+               "usage": {"input": 1, "requests": 1}}),
+        // No outcome, with usage: the same.
+        json!({"account_id": "ag-a", "model": MODEL, "session": "s-1", "access_token": tok,
+               "reason": VERIFY_BANNER, "usage": {"output": 2}}),
+    ] {
+        let r = h.feedback(body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.text, r#"{"ok":true,"account_id":"ag-a","locked":false}"#);
+        untouched(&h);
+    }
+    let fb: Vec<_> = ledger(&h, "ag-a")
+        .into_iter()
+        .filter(|r| r.entry.kind.as_str() == "feedback")
+        .collect();
+    assert_eq!(fb.len(), 2);
+    assert!(
+        fb.iter()
+            .all(|r| r.entry.outcome.as_deref() == Some("usage"))
+    );
+    assert!(!kinds(&ledger(&h, "ag-a")).contains(&"limit"));
+    // No outcome and no usage is still refused.
+    let r = h.feedback(json!({"account_id": "ag-a"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_repeated_report_id_changes_nothing_the_second_time() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let quota = json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+                       "retry_after_secs": 900, "report_id": "rep-quota-1",
+                       "usage": {"input": 10, "requests": 1}});
+    let r = h.feedback(quota.clone()).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+    // The lock is lifted; the retried report must not install it again.
+    h.s.pool.locks().clear(&account_key("ag-a"));
+    let r = h.feedback(quota).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": false})
+    );
+    // Retried usage reports count once; the same id on another account is
+    // its own report.
+    for _ in 0..3 {
+        h.feedback(
+            json!({"account_id": "ag-a", "outcome": "usage", "report_id": "rep-u-1",
+                          "usage": {"input": 100}}),
+        )
+        .await;
+    }
+    h.feedback(
+        json!({"account_id": "ag-b", "outcome": "usage", "report_id": "rep-u-1",
+                      "usage": {"input": 100}}),
+    )
+    .await;
+    let input = |id: &str| -> u64 {
+        ledger(&h, id)
+            .iter()
+            .filter_map(|r| r.entry.usage.and_then(|u| u.input))
+            .sum()
+    };
+    assert_eq!(input("ag-a"), 110);
+    assert_eq!(input("ag-b"), 100);
+    assert_eq!(
+        kinds(&ledger(&h, "ag-a"))
+            .iter()
+            .filter(|k| **k == "limit")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn late_usage_from_a_restricted_key_is_kept_and_plausible_intervals_only() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    let key = api_key(&h, "hub", &[MODEL], None);
+    // A token this router never leased (pruned, or before a restart).
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-a", "outcome": "usage", "model": MODEL,
+               "access_token": "expired-token-from-before-restart",
+               "usage": {"input": 5, "output": 7, "reasoning": 3},
+               // Seconds sent as milliseconds: dropped, counted at report time.
+               "interval_start": 1_797_452_076i64, "interval_end": 1_797_452_376i64}),
+        &key,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let fb = ledger(&h, "ag-a").pop().unwrap().entry;
+    assert_eq!(fb.outcome.as_deref(), Some("usage"));
+    assert_eq!(fb.lease_known, Some(false));
+    assert!(fb.api_key_id.is_some());
+    assert_eq!(fb.interval_start, None);
+    assert_eq!(fb.interval_end, None);
+    let u = fb.usage.unwrap();
+    assert_eq!(
+        (u.input, u.output, u.reasoning),
+        (Some(5), Some(7), Some(3))
+    );
+    // Anything that acts still needs a token the key leased.
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-a", "outcome": "ok", "model": MODEL,
+               "access_token": "expired-token-from-before-restart"}),
+        &key,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    // A plausible interval is kept; values beyond i64 are dropped.
+    let start = Utc::now() - Duration::minutes(5);
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-a", "outcome": "usage", "model": MODEL,
+               "usage": {"input": 18_446_744_073_709_551_615u64, "output": 1},
+               "interval_start": start.timestamp_millis(),
+               "interval_end": Utc::now().timestamp_millis()}),
+        &key,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let fb = ledger(&h, "ag-a").pop().unwrap().entry;
+    assert_eq!(
+        fb.interval_start.map(|t| t.timestamp_millis()),
+        Some(start.timestamp_millis())
+    );
+    assert_eq!(fb.usage.unwrap().input, None);
+    assert_eq!(fb.usage.unwrap().output, Some(1));
 }

@@ -1052,8 +1052,9 @@ fn per_model_samples(v: &Value) -> Vec<QuotaSample> {
             })
         })
         .collect();
-    out.sort_by(|a, b| a.bucket.cmp(&b.bucket));
-    out.dedup_by(|a, b| a.bucket == b.bucket);
+    // One series per model and token type: the first entry speaks for it.
+    out.sort_by(|a, b| (&a.bucket, &a.token_type).cmp(&(&b.bucket, &b.token_type)));
+    out.dedup_by(|a, b| a.bucket == b.bucket && a.token_type == b.token_type);
     out.truncate(MAX_SAMPLES_PER_POLL);
     out
 }
@@ -1733,8 +1734,10 @@ impl AntigravityPoller {
                 }) => Some(p.as_str()),
                 _ => stored,
             };
-            // Per-model windows as Google reported them (usage study only).
+            // Per-model windows as Google reported them, and windows kept
+            // from earlier polls (usage study only).
             let mut quota_samples: Vec<QuotaSample> = Vec::new();
+            let mut carried: Vec<String> = Vec::new();
             if let Some(plan) = workspace_plan
                 && !validation_required
                 && !has_gemini(&buckets)
@@ -1766,7 +1769,12 @@ impl AntigravityPoller {
                     // No endpoint answered the per-model read: the windows
                     // already known stay until they reset (a failed read
                     // never frees a spent window).
-                    None if answered => self.stored_gemini_windows(account),
+                    None if answered => {
+                        // Known windows kept, not read now: never history.
+                        let kept = self.stored_gemini_windows(account);
+                        carried.extend(kept.iter().map(|b| b.key.to_string()));
+                        kept
+                    }
                     None => Vec::new(),
                 };
                 if !gemini.is_empty() {
@@ -1812,6 +1820,7 @@ impl AntigravityPoller {
                     validation_required,
                     plan_tier,
                     quota_samples,
+                    carried,
                     ..Default::default()
                 },
                 unmetered: merged.unmetered,
@@ -1870,7 +1879,10 @@ impl AntigravityPoller {
                 CloudCodeAnswer::Ok(v) => {
                     // The first endpoint to report a model speaks for it.
                     for s in per_model_samples(&v) {
-                        if !samples.iter().any(|x| x.bucket == s.bucket) {
+                        if !samples
+                            .iter()
+                            .any(|x| x.bucket == s.bucket && x.token_type == s.token_type)
+                        {
                             samples.push(s);
                         }
                     }
@@ -3516,6 +3528,13 @@ impl AntigravityPoller {
                     workspace,
                     chrono::Utc::now(),
                 );
+                // Windows kept exactly as stored were not read by this probe.
+                r.carried = r
+                    .buckets
+                    .iter()
+                    .filter(|b| prior.contains(b))
+                    .map(|b| b.key.to_string())
+                    .collect();
             }
             Err(e) => {
                 tracing::debug!(account = %account.id, error = %e, "cannot read stored antigravity buckets");
@@ -4433,7 +4452,7 @@ mod tests {
             {"modelId": "gemini-4-hydrogen", "resetTime": "2030-01-01T05:00:00Z"},
             {"modelId": "claude-opus-5-5", "remainingFraction": 1.0},
             {"modelId": "tab_gemini-4-flash", "remainingFraction": 0.0},
-            {"modelId": "gemini-4-neon-high", "remainingFraction": 0.9},
+            {"modelId": "gemini-4-neon-high", "remainingFraction": 0.9, "tokenType": "REQUESTS"},
             {"remainingFraction": 0.1}
         ]});
         let s = per_model_samples(&v);
@@ -4459,6 +4478,12 @@ mod tests {
         // A reset without a fraction is a spent window (proto3 omits zero).
         assert_eq!(s[2].remaining_fraction, Some(0.0));
         assert!(per_model_samples(&json!({})).is_empty());
+        // One model metered in two token types is two series.
+        let two = per_model_samples(&json!({"buckets": [
+            {"modelId": "gemini-4-carbon", "remainingFraction": 0.5, "tokenType": "REQUESTS"},
+            {"modelId": "gemini-4-carbon", "remainingFraction": 0.7, "tokenType": "TOKENS"}
+        ]}));
+        assert_eq!(two.len(), 2);
     }
 
     #[test]
