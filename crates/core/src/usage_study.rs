@@ -1055,7 +1055,8 @@ pub fn limit_episodes(rows: &[&LedgerRow]) -> Vec<Recovery> {
         }
         let unlocked = hard_rows(LedgerKind::Unlock)
             .map(|r| r.entry.ts)
-            .filter(|t| *t >= limited_at && first_end.is_none_or(|e| *t < e))
+            // Between the limit and the recovery, never after it.
+            .filter(|t| *t >= limited_at && during(*t) && first_end.is_none_or(|e| *t < e))
             .min();
         ep.lock_released_at = unlocked.or(first_end);
         ep.lock_secs = ep
@@ -1097,7 +1098,8 @@ pub struct StudyDay {
     pub tokens_by_model: BTreeMap<String, TokenCounts>,
     pub requests: u64,
     pub leases: u32,
-    /// Limits that began (one per limit, not per report).
+    /// Limit episodes that began this day: one per limit, however many
+    /// `limit` rows (or reports) it collected (see [`Recovery::limits`]).
     pub limit_events: u32,
     /// Limit episodes that started this day.
     pub recoveries: Vec<Recovery>,
@@ -1224,12 +1226,10 @@ fn account_study(
         days.entry(d).or_insert_with(|| empty_day(d))
     }
 
-    for r in &events {
-        match r.entry.kind {
-            LedgerKind::Lease => day(&mut days, r.entry.ts).leases += 1,
-            LedgerKind::Limit => day(&mut days, r.entry.ts).limit_events += 1,
-            _ => {}
-        }
+    // Limit rows are counted per episode below: a seat that keeps
+    // reporting one limit writes several rows for it.
+    for r in events.iter().filter(|r| r.entry.kind == LedgerKind::Lease) {
+        day(&mut days, r.entry.ts).leases += 1;
     }
     for r in &mine {
         let Some((t, c)) = grant_tokens(r).filter(|(t, _)| in_range(*t, from, to)) else {
@@ -1278,6 +1278,7 @@ fn account_study(
             continue;
         }
         let sd = day(&mut days, ep.limited_at);
+        sd.limit_events += 1;
         if let Some(rec) = recovered_before {
             sd.first_limit_after_recovery_secs
                 .push((ep.limited_at - rec).num_seconds());

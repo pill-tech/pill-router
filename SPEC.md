@@ -40,14 +40,14 @@
   - So the failure report sent when the failure happens is that lease's final report, and it carries the lease's remaining `usage` (`usage` is accepted with every outcome).
   - Never repeat a failure outcome later or in a batch. Any later or delayed report about the same lease must use `usage`.
 
-**What each acting outcome does** (§2 lists the same effects). Two banners in `reason` override the outcome:
-- Antigravity's "Verify your account" banner makes any outcome but `ok` a `validation_required` report.
+**What each acting outcome does** (§2 points here; its `invalid_argument` sentence is the same). Two banners in `reason` override the outcome:
+- Antigravity's "Verify your account" banner makes any acting outcome but `ok` a `validation_required` report.
 - Its "Usage Limit Reached" banner makes `rate_limited` a `quota_exhausted` report.
 
 | Outcome | Effects |
 | --- | --- |
-| `quota_exhausted` | Hard-locks the account from the time of the report until the reset: `retry_after_secs`, else the reset named in `reason`, else 1 hour; at most 7 days. Marks the model's quota window spent and unbinds the session. Opens a limit episode unless that account and model's last limit is still open (§10). This is the only outcome that marks a window spent or opens an episode. |
-| `rate_limited` | A transient lock on the account for `retry_after_secs` (default 60 s, at most 24 h), and unbinds the session. Marks nothing spent and opens no episode. |
+| `quota_exhausted` | Hard-locks the account from the time of the report until the reset: `retry_after_secs`, else the reset named in `reason`, else 1 hour; at most 7 days. Marks the model's quota window spent and unbinds the session. Writes a `limit` row unless that account and model's last limit is still open (§10); the row opens a limit episode, or joins the one still open for that scope. This is the only outcome that marks a window spent or writes a `limit` row. |
+| `rate_limited` | A transient lock on the account for `retry_after_secs`, else a reset named in `reason` ("resets in 2 hours"), else 60 s; at most 24 h (repeated failures stretch a shorter lock to at least 30 s). Unbinds the session. Marks nothing spent and opens no episode. |
 | `unauthorized` | Renews the account's token. When renewal is refused, the account is locked until it is signed in again; when renewal fails for now, it gets a short transient lock. Either way the session is unbound. |
 | `validation_required` | Flags the account as needing verification (out of every grant and route until verified) and unbinds the session. The answer carries `"validation_required": true`. |
 | `invalid_argument` | `invalid_argument` (Google's `400 INVALID_ARGUMENT`) locks nothing on its own: once 2 distinct sessions report it for the same account and `model` within 10 minutes, that (account, model) pair is paused (a transient lock: 10 minutes, doubling per repeat up to 1 hour; never a quota statement). Reports while the pause runs are dropped. |
@@ -345,11 +345,11 @@ Rows age out after 60 days. Quota rows older than 14 days are thinned to the las
   - `tokens`: per slot, `grant`, `data_plane` and `total` counts (`input`, `output`, `cache_read`, `cache_write`, `reasoning`, `requests`) plus `total_tokens`. Reported tokens count at their interval start. Data-plane usage is hourly, so at a 5-minute grain it falls in the slot that starts the hour.
 - `GET /api/usage-study/summary?from&to` returns, per account and UTC day:
   - `tokens`: grant, data plane and total, plus `total_tokens = input + cache_read + cache_write + output`; reasoning is part of output and is never added again;
-  - `tokens_by_model`, `requests`, `leases`, `limit_events` (limits that began), `recoveries`, `first_limit_after_recovery_secs` and `remaining_fraction` (an hourly trajectory per window).
+  - `tokens_by_model`, `requests`, `leases`, `limit_events` (limit episodes that began, however many `limit` rows each collected), `recoveries`, `first_limit_after_recovery_secs` and `remaining_fraction` (an hourly trajectory per window).
 
   Each entry in `recoveries` is one **limit episode** of one scope: a model on the account, or the whole account.
   - It opens at a `limit` row. Further limits of the scope join it (`limits`).
-  - `lock_released_at` / `lock_secs` report when the episode's **first** hard lock ended: its first hard `unlock`, else when it ran out (extensions while it was on count as the same lock). `relocks` counts the hard locks installed again after that, before recovery; each is a re-lease that failed again.
+  - `lock_released_at` / `lock_secs` report when the episode's **first** hard lock ended: its first hard `unlock` between the limit and the recovery, else when it ran out (extensions while it was on count as the same lock). `relocks` counts the hard locks installed again after that, before recovery; each is a re-lease that failed again.
   - `recovered_at` / `recovery_secs` / `recovered_by` report the first true recovery:
     - a lease of the scope that no limit of the scope follows within 120 s; the re-lease when a lock runs out on a still-spent window is limited again within seconds and does not count;
     - or an `ok` feedback about a lease issued (or an interval begun) after the limit.

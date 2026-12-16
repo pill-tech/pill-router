@@ -825,7 +825,9 @@ mod tests {
         let d = &a.days[0];
         assert_eq!(d.date.to_string(), "2026-12-16");
         assert_eq!(d.leases, 3);
-        assert_eq!(d.limit_events, 4);
+        // Four `limit` rows, two limits (11:00 joined by 12:00 and 16:01;
+        // 18:00).
+        assert_eq!(d.limit_events, 2);
         // Three Gemini calls reported (10:00, 13:00, the 23:59 interval)
         // plus the data plane; nothing is counted twice.
         assert_eq!(d.tokens.grant.input, 600);
@@ -965,6 +967,59 @@ mod tests {
         assert_eq!((lo, hi), (h(0), h(48)));
         let (_, hi) = crate::usage_study::ledger_read_window(d1, h(24), h(30));
         assert_eq!(hi, h(30));
+    }
+
+    /// A dead seat keeps reporting one limit: a new `limit` row each time
+    /// the last one's lock ends, all joining one unrecovered episode. The
+    /// day counts one limit. An unlock after the recovery is never the
+    /// episode's lock release; one between the limit and the recovery is.
+    #[test]
+    fn repeated_limit_rows_count_once_and_late_unlocks_are_ignored() {
+        let db = Database::open_in_memory().unwrap();
+        let day = t("2026-12-16T00:00:00Z");
+        let h = |n: i64| day + Duration::hours(n);
+        let ins = |e: &NewLedgerEntry| db.insert_ledger_entry(e).unwrap();
+        let ev = |at, kind, account: &str| NewLedgerEntry::new(at, kind, SOURCE_GRANT, account);
+        // Dead seat: limits at 01:00, 02:00, 03:00, never recovered.
+        for n in 1..=3 {
+            ins(&ev(h(n), LedgerKind::Limit, "dead"));
+        }
+        // Another seat: limited at 05:00 with no lock row, recovered by a
+        // lease at 07:00; a hard unlock at 08:00 is after the recovery.
+        ins(&ev(h(5), LedgerKind::Limit, "live"));
+        ins(&ev(h(7), LedgerKind::Lease, "live"));
+        let mut late = NewLedgerEntry::new(h(8), LedgerKind::Unlock, SOURCE_ROUTER, "live");
+        late.lock_kind = Some("hard".into());
+        ins(&late);
+        // A third seat: a hard unlock at 10:30 between its 10:00 limit and
+        // its 12:00 recovery.
+        ins(&ev(h(10), LedgerKind::Limit, "third"));
+        let mut early = NewLedgerEntry::new(
+            h(10) + Duration::minutes(30),
+            LedgerKind::Unlock,
+            SOURCE_ROUTER,
+            "third",
+        );
+        early.lock_kind = Some("hard".into());
+        ins(&early);
+        ins(&ev(h(12), LedgerKind::Lease, "third"));
+        let (from, to) = (day, day + Duration::days(1));
+        let l = db.ledger_entries(None, from, to).unwrap();
+        let s = build_study_summary(from, to, &[], &l, &[]);
+        let acct = |id: &str| &s.accounts.iter().find(|a| a.account_id == id).unwrap().days[0];
+        let dead = acct("dead");
+        assert_eq!(dead.limit_events, 1);
+        assert_eq!(dead.recoveries.len(), 1);
+        assert_eq!(dead.recoveries[0].limits, 3);
+        assert_eq!(dead.recoveries[0].recovered_at, None);
+        let live = &acct("live").recoveries[0];
+        assert_eq!(live.recovered_at, Some(h(7)));
+        assert_eq!(live.lock_released_at, None);
+        assert_eq!(live.lock_secs, None);
+        let third = &acct("third").recoveries[0];
+        assert_eq!(third.lock_released_at, Some(h(10) + Duration::minutes(30)));
+        assert_eq!(third.lock_secs, Some(1800));
+        assert_eq!(third.recovered_at, Some(h(12)));
     }
 
     #[test]
