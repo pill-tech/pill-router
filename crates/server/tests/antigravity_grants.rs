@@ -3766,9 +3766,34 @@ async fn record_only_usage_reports_change_nothing_but_the_ledger() {
             .all(|r| r.entry.outcome.as_deref() == Some("usage"))
     );
     assert!(!kinds(&ledger(&h, "ag-a")).contains(&"limit"));
-    // No outcome and no usage is still refused.
-    let r = h.feedback(json!({"account_id": "ag-a"})).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    // A usage report with no outcome is record-only even when none of its
+    // counts is valid (an idle interval, unknown keys, bad values).
+    for usage in [
+        json!({}),
+        json!({"audio": 3}),
+        json!({"input": -1}),
+        json!("x"),
+    ] {
+        let r = h
+            .feedback(json!({"account_id": "ag-a", "usage": usage, "reason": BANNER_31M}))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{usage}: {}", r.text);
+        assert_eq!(r.text, r#"{"ok":true,"account_id":"ag-a","locked":false}"#);
+        untouched(&h);
+    }
+    let usage_rows = ledger(&h, "ag-a")
+        .into_iter()
+        .filter(|r| r.entry.outcome.as_deref() == Some("usage"))
+        .count();
+    assert_eq!(usage_rows, 6);
+    // No outcome and no usage (or a null one) is still refused.
+    for body in [
+        json!({"account_id": "ag-a"}),
+        json!({"account_id": "ag-a", "usage": null}),
+    ] {
+        let r = h.feedback(body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    }
 }
 
 #[tokio::test]

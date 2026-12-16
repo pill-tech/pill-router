@@ -732,6 +732,16 @@ mod tests {
         ins(&unlock);
         ins(&lease(h(16) + Duration::seconds(30), "tok-2"));
         ins(&limit(h(16) + Duration::seconds(60), SOURCE_GRANT));
+        // The broker's fresh 1 h lock for that re-limit.
+        let mut relock = NewLedgerEntry::new(
+            h(16) + Duration::seconds(59),
+            LedgerKind::Lock,
+            SOURCE_ROUTER,
+            ws,
+        );
+        relock.lock_kind = Some("hard".into());
+        relock.lock_until = Some(h(17) + Duration::seconds(60));
+        ins(&relock);
         ins(&lease(h(17), "tok-3"));
         ins(&limit(h(18), SOURCE_GRANT));
         // A report sent after midnight for an interval that began before.
@@ -806,8 +816,11 @@ mod tests {
         assert_eq!(first.model, carbon);
         assert_eq!(first.limited_at, h(11));
         assert_eq!(first.limits, 3);
+        // The first lock's end, not the re-lock's: the gap to the true
+        // recovery stays visible.
         assert_eq!(first.lock_released_at, Some(h(16)));
         assert_eq!(first.lock_secs, Some(5 * 3600));
+        assert_eq!(first.relocks, 1);
         assert_eq!(first.recovered_at, Some(h(17)));
         assert_eq!(first.recovery_secs, Some(6 * 3600));
         assert_eq!(first.recovered_by, Some("lease"));
@@ -833,7 +846,7 @@ mod tests {
         // The 00:04 report happened the next day: not among this day's
         // events, though its tokens count here.
         assert_eq!(hist.feedback.len(), 3);
-        assert_eq!(hist.limit_events.len(), 6);
+        assert_eq!(hist.limit_events.len(), 7);
         assert_eq!(hist.quota.len(), 1);
         assert_eq!(hist.quota[0].points.len(), 4);
         let tok: Vec<(i64, u64, u64)> = hist
@@ -842,6 +855,85 @@ mod tests {
             .map(|s| ((s.t - day).num_hours(), s.grant.input, s.data_plane.input))
             .collect();
         assert_eq!(tok, [(10, 200, 0), (13, 200, 500), (23, 200, 0)]);
+    }
+
+    /// An episode that begins at 22:00 and recovers at 03:00 the next day:
+    /// the first day reports it whole (read with a margin), the second day
+    /// does not repeat it but measures its next limit from that recovery.
+    /// An `ok` naming no model speaks for its lease's model only.
+    #[test]
+    fn episodes_crossing_midnight_are_seen_whole_and_reported_once() {
+        let db = Database::open_in_memory().unwrap();
+        let d1 = t("2026-12-16T00:00:00Z");
+        let h = |n: i64| d1 + Duration::hours(n);
+        let ws = "ws-1";
+        let ins = |e: &NewLedgerEntry| db.insert_ledger_entry(e).unwrap();
+        let with_model = |mut e: NewLedgerEntry, m: &str| {
+            e.model = Some(m.into());
+            e
+        };
+        ins(&with_model(
+            NewLedgerEntry::new(h(22), LedgerKind::Limit, SOURCE_GRANT, ws),
+            "gemini-4-carbon",
+        ));
+        // Another model's limit stays open: the carbon `ok` below must not
+        // close it.
+        ins(&with_model(
+            NewLedgerEntry::new(h(22), LedgerKind::Limit, SOURCE_GRANT, ws),
+            "gemini-4-neon",
+        ));
+        let mut lease = NewLedgerEntry::new(h(27), LedgerKind::Lease, SOURCE_GRANT, ws);
+        lease.lease_id = Some(lease_id("tok-x"));
+        lease.model = Some("gemini-4-carbon".into());
+        ins(&lease);
+        let mut ok = NewLedgerEntry::new(
+            h(27) + Duration::minutes(10),
+            LedgerKind::Feedback,
+            SOURCE_GRANT,
+            ws,
+        );
+        ok.outcome = Some("ok".into());
+        ok.lease_id = Some(lease_id("tok-x"));
+        ins(&ok);
+        ins(&with_model(
+            NewLedgerEntry::new(h(34), LedgerKind::Limit, SOURCE_GRANT, ws),
+            "gemini-4-carbon",
+        ));
+        let now = h(48);
+        let summary = |from: DateTime<Utc>, to: DateTime<Utc>| {
+            let (lo, hi) = crate::usage_study::ledger_read_window(from, to, now);
+            let l = db.ledger_entries(None, lo, hi).unwrap();
+            build_study_summary(from, to, &[], &l, &[])
+        };
+        let day1 = summary(d1, h(24));
+        let eps = &day1.accounts[0].days[0].recoveries;
+        assert_eq!(eps.len(), 2);
+        let carbon = eps
+            .iter()
+            .find(|e| e.model.as_deref() == Some("gemini-4-carbon"))
+            .unwrap();
+        assert_eq!(carbon.recovered_at, Some(h(27)));
+        assert_eq!(carbon.recovery_secs, Some(5 * 3600));
+        let neon = eps
+            .iter()
+            .find(|e| e.model.as_deref() == Some("gemini-4-neon"))
+            .unwrap();
+        assert_eq!(neon.recovered_at, None);
+        let day2 = summary(h(24), h(48));
+        let d = &day2.accounts[0].days;
+        let recs: Vec<_> = d.iter().flat_map(|d| d.recoveries.iter()).collect();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].limited_at, h(34));
+        let gaps: Vec<i64> = d
+            .iter()
+            .flat_map(|d| d.first_limit_after_recovery_secs.iter().copied())
+            .collect();
+        assert_eq!(gaps, [7 * 3600]);
+        // The read window never reaches past now.
+        let (lo, hi) = crate::usage_study::ledger_read_window(h(24), h(48), h(30));
+        assert_eq!((lo, hi), (h(0), h(48)));
+        let (_, hi) = crate::usage_study::ledger_read_window(d1, h(24), h(30));
+        assert_eq!(hi, h(30));
     }
 
     #[test]

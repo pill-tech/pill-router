@@ -795,6 +795,25 @@ pub fn build_usage_history(
 /// it within this long (the study's "ok lease" rule): the re-lease when a
 /// lock simply runs out on a still-spent window fails within seconds.
 pub const RECOVERY_QUIET_SECS: i64 = 120;
+/// How far before a summary's range the ledger is read, so an episode
+/// opened before it, and the recovery before its first limit, are seen.
+pub const EPISODE_LOOKBACK_HOURS: i64 = 24;
+/// How far after a summary's range the ledger is read (never past now), so
+/// an episode that crosses the range's end still finds its recovery and a
+/// lease near the end its 120 s quiet period.
+pub const EPISODE_LOOKAHEAD_HOURS: i64 = 24;
+
+/// The span of ledger rows a summary of `[from, to)` reads:
+/// [`EPISODE_LOOKBACK_HOURS`] before `from` to [`EPISODE_LOOKAHEAD_HOURS`]
+/// after `to`, but not past `now` (nor before `to`).
+pub fn ledger_read_window(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let ahead = (to + Duration::hours(EPISODE_LOOKAHEAD_HOURS)).min(now.max(to));
+    (from - Duration::hours(EPISODE_LOOKBACK_HOURS), ahead)
+}
 /// Lock rows written this long before a limit row still belong to it (the
 /// grant broker installs its lock just before it records the limit).
 const LOCK_LEAD_SECS: i64 = 5;
@@ -807,10 +826,14 @@ pub struct Recovery {
     pub limited_at: DateTime<Utc>,
     /// Limit reports that joined the episode (the first included).
     pub limits: u32,
-    /// When the router's hard lock for it ended: released early, else ran
-    /// out (`None`: no hard lock was recorded).
+    /// When the episode's first hard lock ended (released early, else ran
+    /// out; extensions while it was on count as the same lock). `None`: no
+    /// hard lock was recorded.
     pub lock_released_at: Option<DateTime<Utc>>,
     pub lock_secs: Option<i64>,
+    /// Hard locks installed again after that first one ended, before the
+    /// recovery (each re-lease that failed again).
+    pub relocks: u32,
     /// When the account demonstrably served the scope again (`None`: not
     /// within the range).
     pub recovered_at: Option<DateTime<Utc>>,
@@ -841,14 +864,24 @@ fn same_scope(scope: Option<&str>, signal: Option<&str>) -> bool {
 ///   limit. A lock running out, a re-lease that fails again, a transient
 ///   unlock, `usage` reports and every other outcome (`invalid_argument`
 ///   included) never end an episode.
-/// - The hard lock's end is reported apart (`lock_released_at`): the first
-///   hard `unlock` of the scope, else the latest `lock_until` of a hard lock
-///   of the scope installed around or during the episode.
+/// - The first hard lock's end is reported apart (`lock_released_at`): its
+///   first hard `unlock`, else when it ran out (extensions while it was on
+///   included); later locks count as `relocks`.
+/// - An `ok` or lease that names no model speaks for its lease's model.
+///
+/// Rows outside the reported range should be passed too (see
+/// [`ledger_read_window`]): an episode is seen whole only with the rows
+/// around it.
 pub fn limit_episodes(rows: &[&LedgerRow]) -> Vec<Recovery> {
     let issued: BTreeMap<&str, DateTime<Utc>> = rows
         .iter()
         .filter(|r| r.entry.kind == LedgerKind::Lease)
         .filter_map(|r| Some((r.entry.lease_id.as_deref()?, r.entry.ts)))
+        .collect();
+    let lease_models: BTreeMap<&str, &str> = rows
+        .iter()
+        .filter(|r| r.entry.kind == LedgerKind::Lease)
+        .filter_map(|r| Some((r.entry.lease_id.as_deref()?, r.entry.model.as_deref()?)))
         .collect();
     let limits: Vec<(DateTime<Utc>, Option<&str>)> = rows
         .iter()
@@ -860,7 +893,12 @@ pub fn limit_episodes(rows: &[&LedgerRow]) -> Vec<Recovery> {
     let mut open: BTreeMap<Option<String>, usize> = BTreeMap::new();
     for r in rows {
         let e = &r.entry;
-        let model = e.model.as_deref();
+        // A report naming no model speaks for its lease's model.
+        let model = e.model.as_deref().or_else(|| {
+            e.lease_id
+                .as_deref()
+                .and_then(|l| lease_models.get(l).copied())
+        });
         match e.kind {
             LedgerKind::Limit => {
                 if let Some(&i) = open.get(&e.model) {
@@ -872,6 +910,7 @@ pub fn limit_episodes(rows: &[&LedgerRow]) -> Vec<Recovery> {
                         limits: 1,
                         lock_released_at: None,
                         lock_secs: None,
+                        relocks: 0,
                         recovered_at: None,
                         recovery_secs: None,
                         recovered_by: None,
@@ -921,32 +960,52 @@ pub fn limit_episodes(rows: &[&LedgerRow]) -> Vec<Recovery> {
     }
     let lead = Duration::seconds(LOCK_LEAD_SECS);
     for ep in &mut out {
-        let during =
-            |t: DateTime<Utc>| t >= ep.limited_at - lead && ep.recovered_at.is_none_or(|r| t <= r);
-        let hard = |r: &&&LedgerRow| r.entry.lock_kind.as_deref() == Some("hard");
-        let unlocked = rows
-            .iter()
-            .filter(|r| r.entry.kind == LedgerKind::Unlock)
-            .filter(hard)
-            .filter(|r| r.entry.ts >= ep.limited_at && during(r.entry.ts))
-            .filter(|r| same_scope(ep.model.as_deref(), r.entry.model.as_deref()))
-            .map(|r| r.entry.ts)
-            .min();
-        let runs_out = rows
-            .iter()
-            .filter(|r| r.entry.kind == LedgerKind::Lock)
-            .filter(hard)
-            .filter(|r| during(r.entry.ts))
-            .filter(|r| same_scope(ep.model.as_deref(), r.entry.model.as_deref()))
-            .filter_map(|r| r.entry.lock_until)
-            .max();
-        ep.lock_released_at = match (unlocked, runs_out) {
-            (Some(u), Some(o)) => Some(u.min(o)),
-            (u, o) => u.or(o),
+        let owned_scope = ep.model.clone();
+        let scope = owned_scope.as_deref();
+        let hard_rows = |kind: LedgerKind| {
+            rows.iter().filter(move |r| {
+                r.entry.kind == kind
+                    && r.entry.lock_kind.as_deref() == Some("hard")
+                    && same_scope(scope, r.entry.model.as_deref())
+            })
         };
+        let end = ep.recovered_at;
+        let during = |t: DateTime<Utc>| end.is_none_or(|r| t <= r);
+        // The episode's first hard lock: installed with the limit (or
+        // just before it), extended while it was still on, ended by the
+        // first hard unlock or by running out.
+        let limited_at = ep.limited_at;
+        let mut first_end: Option<DateTime<Utc>> = None;
+        let mut current: Option<DateTime<Utc>> = None;
+        let mut relocks = 0u32;
+        for r in hard_rows(LedgerKind::Lock)
+            .filter(|r| r.entry.ts >= limited_at - lead && during(r.entry.ts))
+        {
+            let Some(until) = r.entry.lock_until else {
+                continue;
+            };
+            current = match current {
+                // Installed while the lock was on: the same lock, extended.
+                Some(c) if r.entry.ts < c => Some(c.max(until)),
+                Some(_) => {
+                    relocks += 1;
+                    Some(until)
+                }
+                None => Some(until),
+            };
+            if relocks == 0 {
+                first_end = current;
+            }
+        }
+        let unlocked = hard_rows(LedgerKind::Unlock)
+            .map(|r| r.entry.ts)
+            .filter(|t| *t >= limited_at && first_end.is_none_or(|e| *t < e))
+            .min();
+        ep.lock_released_at = unlocked.or(first_end);
         ep.lock_secs = ep
             .lock_released_at
             .map(|t| (t - ep.limited_at).num_seconds());
+        ep.relocks = relocks;
     }
     out.sort_by_key(|ep| ep.limited_at);
     out
@@ -1146,14 +1205,11 @@ fn account_study(
             .add(&c);
     }
 
-    let episodes = limit_episodes(&events);
+    // Episodes are built from every row passed (the reader adds a margin
+    // around the range) and reported when they began inside it.
     let mut prev_recovered: BTreeMap<Option<String>, DateTime<Utc>> = BTreeMap::new();
-    for ep in episodes {
-        let sd = day(&mut days, ep.limited_at);
-        if let Some(rec) = prev_recovered.get(&ep.model) {
-            sd.first_limit_after_recovery_secs
-                .push((ep.limited_at - *rec).num_seconds());
-        }
+    for ep in limit_episodes(&mine) {
+        let recovered_before = prev_recovered.get(&ep.model).copied();
         match ep.recovered_at {
             Some(t) => {
                 prev_recovered.insert(ep.model.clone(), t);
@@ -1161,6 +1217,14 @@ fn account_study(
             None => {
                 prev_recovered.remove(&ep.model);
             }
+        }
+        if !in_range(ep.limited_at, from, to) {
+            continue;
+        }
+        let sd = day(&mut days, ep.limited_at);
+        if let Some(rec) = recovered_before {
+            sd.first_limit_after_recovery_secs
+                .push((ep.limited_at - rec).num_seconds());
         }
         sd.recoveries.push(ep);
     }

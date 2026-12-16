@@ -26,7 +26,7 @@ use pill_router_core::config::validate_resource_id;
 use pill_router_core::usage::UsageRollup;
 use pill_router_core::usage_study::{
     Grain, LedgerRow, MAX_HISTORY_SLOTS, QuotaHistoryRow, build_study_summary, build_usage_history,
-    parse_range, thin_quota_rows,
+    ledger_read_window, parse_range, thin_quota_rows,
 };
 use pill_router_core::{CoreResult, Database};
 use pill_router_mcp::ControlError;
@@ -50,41 +50,56 @@ pub struct SummaryQ {
 /// the single database connection is never held for a long read; quota rows
 /// are thinned to `grain` as they come (the last reading per series per
 /// slot), so a long range stays small in memory.
+///
+/// Ledger rows are read over `ledger_span` (at least `[from, to)`; the
+/// summary passes [`ledger_read_window`] so limit episodes are seen whole).
 fn read_chunked(
     db: &Database,
     account: Option<&str>,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    (from, to): (DateTime<Utc>, DateTime<Utc>),
+    ledger_span: (DateTime<Utc>, DateTime<Utc>),
     grain: Grain,
 ) -> CoreResult<(Vec<QuotaHistoryRow>, Vec<LedgerRow>, Vec<UsageRollup>)> {
     let mut quota: Vec<QuotaHistoryRow> = Vec::new();
     let mut ledger: BTreeMap<i64, LedgerRow> = BTreeMap::new();
     let mut rollups: BTreeMap<(DateTime<Utc>, String, String), UsageRollup> = BTreeMap::new();
-    let mut start = from;
-    while start < to {
-        let end = (start + Duration::days(1)).min(to);
+    let target = account.map(|a| format!("acct:{a}"));
+    for (start, end) in day_chunks(from, to) {
         quota.extend(thin_quota_rows(
             db.quota_history(account, start, end)?,
             grain,
         ));
-        // A row is read again when it happened in one chunk and counts in
-        // another: kept once.
-        for r in db.ledger_entries(account, start, end)? {
-            ledger.insert(r.id, r);
-        }
-        let target = account.map(|a| format!("acct:{a}"));
         for r in db.usage_between(start, end)? {
             if target.as_ref().is_none_or(|t| *t == r.target) {
                 rollups.insert((r.hour, r.model.clone(), r.target.clone()), r);
             }
         }
-        start = end;
+    }
+    let (lo, hi) = (ledger_span.0.min(from), ledger_span.1.max(to));
+    for (start, end) in day_chunks(lo, hi) {
+        // A row is read again when it happened in one chunk and counts in
+        // another: kept once.
+        for r in db.ledger_entries(account, start, end)? {
+            ledger.insert(r.id, r);
+        }
     }
     Ok((
         quota,
         ledger.into_values().collect(),
         rollups.into_values().collect(),
     ))
+}
+
+/// `[from, to)` cut into consecutive spans of at most a day.
+fn day_chunks(from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut out = Vec::new();
+    let mut start = from;
+    while start < to {
+        let end = (start + Duration::days(1)).min(to);
+        out.push((start, end));
+        start = end;
+    }
+    out
 }
 
 fn invalid(msg: impl Into<String>) -> Response {
@@ -123,7 +138,7 @@ pub async fn usage_history(
     }
     let db = s.control.db.clone();
     let built = tokio::task::spawn_blocking(move || {
-        let (quota, ledger, rollups) = read_chunked(&db, Some(&id), from, to, grain)?;
+        let (quota, ledger, rollups) = read_chunked(&db, Some(&id), (from, to), (from, to), grain)?;
         Ok::<_, pill_router_core::CoreError>(build_usage_history(
             &id, from, to, grain, &quota, &ledger, &rollups,
         ))
@@ -144,7 +159,8 @@ pub async fn study_summary(State(s): State<AdminState>, Query(q): Query<SummaryQ
     };
     let db = s.control.db.clone();
     let built = tokio::task::spawn_blocking(move || {
-        let (quota, ledger, rollups) = read_chunked(&db, None, from, to, Grain::Hour)?;
+        let span = ledger_read_window(from, to, now);
+        let (quota, ledger, rollups) = read_chunked(&db, None, (from, to), span, Grain::Hour)?;
         Ok::<_, pill_router_core::CoreError>(build_study_summary(
             from, to, &quota, &ledger, &rollups,
         ))

@@ -2075,9 +2075,11 @@ async fn feedback(
             "`account_id` is required",
         );
     };
-    // A body with `usage` and no outcome is a record-only usage report.
+    // A body with `usage` (any value but null) and no outcome is a
+    // record-only usage report, even when none of its counts is valid.
+    let sent_usage = req.usage.as_ref().is_some_and(|u| !u.is_null());
     let outcome = non_empty(req.outcome)
-        .or_else(|| study.usage.map(|_| OUTCOME_USAGE.to_string()))
+        .or_else(|| sent_usage.then(|| OUTCOME_USAGE.to_string()))
         .unwrap_or_default();
     if !matches!(
         outcome.as_str(),

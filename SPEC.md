@@ -331,11 +331,13 @@ Rows age out after 60 days. Quota rows older than 14 days are thinned to the las
 
   Each entry in `recoveries` is one **limit episode** of one scope: a model on the account, or the whole account.
   - It opens at a `limit` row. Further limits of the scope join it (`limits`).
-  - `lock_released_at` / `lock_secs` report when the router's hard lock for it ended: the first hard `unlock`, else when the lock ran out.
+  - `lock_released_at` / `lock_secs` report when the episode's **first** hard lock ended: its first hard `unlock`, else when it ran out (extensions while it was on count as the same lock). `relocks` counts the hard locks installed again after that, before recovery; each is a re-lease that failed again.
   - `recovered_at` / `recovery_secs` / `recovered_by` report the first true recovery:
     - a lease of the scope that no limit of the scope follows within 120 s; the re-lease when a lock runs out on a still-spent window is limited again within seconds and does not count;
     - or an `ok` feedback about a lease issued (or an interval begun) after the limit.
+  - An `ok` or lease that names no model speaks for its lease's model.
   - Lock expiry, transient unlocks, `usage` reports and every other outcome (`invalid_argument` included) neither start nor end an episode.
   - `first_limit_after_recovery_secs` is the time from one recovery of a scope to its next limit.
+  - The ledger is read from 24 h before `from` to 24 h after `to` (never past now). Episodes are built from all of it, so one crossing either end of the range is seen whole. Each episode is reported on the day it began, and only when it began inside the range.
 
 `from` and `to` are RFC 3339 times or unix milliseconds. `to` defaults to now and `from` to one day before `to`. A range may span at most 62 days, and at most 10,000 slots per series.
