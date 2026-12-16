@@ -547,7 +547,7 @@ function NextUnlocks({ unlocks, now }: { unlocks: ForecastUnlock[]; now: number 
   return (
     <div className="rows">
       {list.map((u) => (
-        <UnlockRow key={`${u.account_id}-${u.at}-${u.kind}`} u={u} now={now} />
+        <UnlockRow key={`${u.account_id}-${u.at}-${u.kind}-${u.group ?? ""}`} u={u} now={now} />
       ))}
     </div>
   )
