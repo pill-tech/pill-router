@@ -2163,7 +2163,7 @@ mod tests {
         // A served model of no known family never makes the spent account
         // look leasable.
         let v = overall_verdict(&q, &["gemini-4-hydrogen-high", "mystery-model"], now);
-        assert!(!v.eligible, "{v:?}");
+        assert!(!v.eligible, "a spent Gemini week stays spent");
         assert!(v.exhausted);
         assert_eq!(v.available_at, Some(soon));
         // Without metered Gemini, a Gemini model is still served unmetered.
