@@ -573,6 +573,8 @@ impl LockObserver for LedgerLockRecorder {
         let (kind, target, lock) = match change {
             LockChange::Installed { target, lock } => (LedgerKind::Lock, target, lock),
             LockChange::Cleared { target, lock } => (LedgerKind::Unlock, target, lock),
+            // Its removed locks each came as a `Cleared` already.
+            LockChange::PrefixCleared { .. } => return,
         };
         if kind == LedgerKind::Unlock && lock.until <= now {
             return;
@@ -1556,7 +1558,7 @@ mod tests {
         let now = t("2026-12-16T10:00:00Z");
         let clock = Arc::new(ManualClock::new(now));
         let table = QuotaLockTable::new();
-        table.set_observer(Arc::new(LedgerLockRecorder::new(db.clone(), clock.clone())));
+        table.add_observer(Arc::new(LedgerLockRecorder::new(db.clone(), clock.clone())));
         table.observe_rejection(
             "acct:ws-1:gemini-4-carbon",
             LockKind::Hard,

@@ -29,6 +29,14 @@
 //! feedback naming a leased token can only come from the caller it was leased
 //! to.
 //!
+//! Every lease also remembers a non-reversible, in-memory stamp of the
+//! credential its token came from ([`CredentialStamp`]). Feedback naming a
+//! token leased from a credential the account no longer holds (signed in
+//! again, or removed and re-added under the same id) acts only for `ok` and
+//! `usage`: anything else is answered `locked: false` and changes nothing.
+//! Feedback with no leased token (older clients) has no stamp to compare and
+//! acts as before.
+//!
 //! The feedback response's `locked` is true while any lock holds the account,
 //! or the account for the reported `model`, whatever the outcome reported and
 //! whichever feedback installed it: an `ok` from a session that is still
@@ -78,8 +86,8 @@ use pill_router_core::events::{
 };
 use pill_router_core::quota::{AccountQuota, Eligibility, PLAN_NOT_INCLUDED, is_plan_not_included};
 use pill_router_core::routing::{
-    LockKind, ModelPoolRouter, PlannedTierKind, SessionKey, SessionKeySource,
-    TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key, account_model_key,
+    LockChange, LockKind, LockObserver, ModelPoolRouter, PlannedTierKind, QuotaLock, SessionKey,
+    SessionKeySource, TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key, account_model_key,
 };
 use pill_router_core::usage_study::{
     LedgerKind, NewLedgerEntry, ReportedUsage, SOURCE_GRANT, lease_id, quoted_error_field,
@@ -169,6 +177,27 @@ pub struct LeaseRecord {
     /// API key of the caller (`None` when the data plane is open).
     pub api_key_id: Option<String>,
     pub expires_at: DateTime<Utc>,
+    /// The credential the token was issued from: feedback on it is only
+    /// acted on while the account still holds that credential.
+    pub credential: CredentialStamp,
+}
+
+/// A non-reversible, in-memory fingerprint of the credential a lease was
+/// issued from ([`grant_fingerprint`]). Never logged, stored or returned:
+/// its `Debug` shows nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CredentialStamp(u64);
+
+impl CredentialStamp {
+    pub fn of(cred: &OAuthCredential) -> Self {
+        Self(grant_fingerprint(cred))
+    }
+}
+
+impl std::fmt::Debug for CredentialStamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CredentialStamp(..)")
+    }
 }
 
 /// Bounded in-memory map `sha256(access_token) -> lease`. Plaintext tokens
@@ -267,9 +296,9 @@ struct InvalidArgumentEntry {
     last_cooldown: Option<DateTime<Utc>>,
     /// When the cooldown last installed ends. Reports before then are
     /// dropped: they come from sessions leased on the account before the
-    /// pause, and must not escalate the same incident. Forgotten, with the
-    /// strikes, when a report finds the pause lifted before it would have
-    /// ended (a sign-in or the account's removal clears its locks).
+    /// pause, and must not escalate the same incident. The whole entry is
+    /// forgotten the moment the pair's lock is cleared (a sign-in or the
+    /// account's removal; see [`InvalidArgumentLockObserver`]).
     cooling_until: Option<DateTime<Utc>>,
 }
 
@@ -287,11 +316,11 @@ struct InvalidArgumentEntry {
 ///
 /// While a cooldown runs, further reports on that pair are dropped (no
 /// escalation inside one incident); only reports after it ends count toward
-/// the next, doubled one. When a report finds the pause lifted before it
-/// would have ended (a sign-in or the account's removal clears the
-/// account's locks), the cooldown is forgotten with its strikes and that
-/// report counts from scratch. Memory is bounded: at most
-/// [`INVALID_ARGUMENT_SESSIONS`] reports per pair and
+/// the next, doubled one. Clearing the pair's lock (a sign-in or the
+/// account's removal) forgets the pair at once: its reports, cooldown and
+/// strikes, even when the pause had already ended, so the next burst starts
+/// over at the first step ([`InvalidArgumentLockObserver`]). Memory is
+/// bounded: at most [`INVALID_ARGUMENT_SESSIONS`] reports per pair and
 /// `INVALID_ARGUMENT_TRACKER_CAP` pairs.
 #[derive(Debug, Default)]
 pub struct InvalidArgumentTracker {
@@ -308,16 +337,11 @@ impl InvalidArgumentTracker {
     /// [`INVALID_ARGUMENT_SESSIONS`] distinct sessions inside the window
     /// (the counted reports are then spent), else `None`. A report while the
     /// pair's last cooldown still runs is dropped and returns `None`.
-    ///
-    /// `paused` says whether the pair's `invalid_argument` lock still holds:
-    /// when the last cooldown should still run but its lock is gone, the
-    /// entry is reset (cooldown and strikes) before this report counts.
     pub fn record(
         &mut self,
         account_id: &str,
         model: &str,
         session: &str,
-        paused: bool,
         now: DateTime<Utc>,
     ) -> Option<Duration> {
         let window = Duration::seconds(INVALID_ARGUMENT_WINDOW_SECS);
@@ -345,10 +369,7 @@ impl InvalidArgumentTracker {
         }
         let e = self.entries.entry(key).or_default();
         if e.cooling_until.is_some_and(|u| now < u) {
-            if paused {
-                return None;
-            }
-            *e = InvalidArgumentEntry::default();
+            return None;
         }
         match e.reports.iter_mut().find(|(_, s)| s == session) {
             Some(r) => r.0 = now,
@@ -371,6 +392,79 @@ impl InvalidArgumentTracker {
         let d = Duration::seconds(secs);
         e.cooling_until = Some(now + d);
         Some(d)
+    }
+
+    /// `lock` was just cleared off lock key `target`: forget the pair whose
+    /// per-model key (`acct:{id}:{model}`) it is, unless that pair's last
+    /// cooldown was counted after the lock was installed (a cooldown being
+    /// installed while the clear ran: its own lock is not the one cleared).
+    pub fn lock_cleared(&mut self, target: &str, lock: &QuotaLock) {
+        self.entries.retain(|(account, model), e| {
+            account_model_key(account, model) != target
+                || e.last_cooldown.is_some_and(|c| c > lock.rejected_at)
+        });
+    }
+
+    /// Every lock key starting with `prefix` was just cleared (such as all
+    /// of one account's, `acct:{id}:`): forget each pair under it, whether
+    /// it holds reports only or a cooldown that has ended, so an account
+    /// signed in again or re-added under the same id starts clean. A pair
+    /// still cooling down at `now` is kept: its lock was cleared (and the
+    /// pair forgotten) by [`Self::lock_cleared`] first, so one still here is
+    /// a cooldown installed while the clear ran.
+    pub fn forget_prefix(&mut self, prefix: &str, now: DateTime<Utc>) {
+        self.entries.retain(|(account, model), e| {
+            !account_model_key(account, model).starts_with(prefix)
+                || e.cooling_until.is_some_and(|u| now < u)
+        });
+    }
+}
+
+/// Keeps an [`InvalidArgumentTracker`] in step with the lock table: a pair is
+/// forgotten the moment its lock is cleared (see
+/// [`InvalidArgumentTracker::lock_cleared`] and
+/// [`InvalidArgumentTracker::forget_prefix`]). Installs are ignored: the
+/// tracker installs its own pauses.
+///
+/// Deadlock-free: the table calls observers only after releasing its own
+/// locks, and this takes only the tracker's mutex, never calling back into
+/// the table while holding it. The feedback path ([`count_invalid_argument`])
+/// takes the tracker and the table one after the other, never one inside
+/// the other, so no thread ever waits on one while holding the other. Only
+/// clears take the tracker here: an install (which a pause made under the
+/// tracker would send) returns before touching it.
+pub struct InvalidArgumentLockObserver {
+    tracker: Arc<Mutex<InvalidArgumentTracker>>,
+    clock: pill_router_core::SharedClock,
+}
+
+impl InvalidArgumentLockObserver {
+    pub fn new(
+        tracker: Arc<Mutex<InvalidArgumentTracker>>,
+        clock: pill_router_core::SharedClock,
+    ) -> Self {
+        Self { tracker, clock }
+    }
+}
+
+impl LockObserver for InvalidArgumentLockObserver {
+    fn on_change(&self, change: LockChange<'_>) {
+        match change {
+            LockChange::Installed { .. } => {}
+            // Per-model keys only: an account-wide key (`acct:{id}`) never
+            // names a pair, and the tracker holds nothing for other keys.
+            LockChange::Cleared { target, lock } => {
+                if target.starts_with("acct:") {
+                    self.tracker.lock().lock_cleared(target, lock);
+                }
+            }
+            LockChange::PrefixCleared { prefix } => {
+                if prefix.starts_with("acct:") {
+                    let now = self.clock.now();
+                    self.tracker.lock().forget_prefix(prefix, now);
+                }
+            }
+        }
     }
 }
 
@@ -677,6 +771,20 @@ fn study_fields(req: &FeedbackRequest, now: DateTime<Utc>) -> StudyFields {
             .filter(|n| !n.is_empty())
             .map(str::to_string),
         report_id: report_id_of(req.report_id.as_ref()),
+    }
+}
+
+/// Whether `account_id` no longer holds the credential `stamp` was taken
+/// from: replaced, or gone. A vault read that fails counts as not replaced,
+/// so the report is acted on as it would have been without a stamp.
+fn credential_replaced(s: &GrantState, account_id: &str, stamp: CredentialStamp) -> bool {
+    match load_vault_credential(&s.db, &s.vault, AG, account_id) {
+        Ok(Some(cred)) => CredentialStamp::of(&cred) != stamp,
+        Ok(None) => true,
+        Err(e) => {
+            tracing::warn!(account = %account_id, error = %e, "feedback: could not read the account's credential");
+            false
+        }
     }
 }
 
@@ -1626,12 +1734,13 @@ fn lock_reporting(s: &GrantState, l: GrantLock<'_>) {
 /// when it completes the pair, cool the pair down with [`pause_model`]:
 /// returns the cooldown installed, if any. Quota is left as it is.
 ///
-/// The tracker guard is held across the read of the pair's lock, the count
-/// and the pause, so a report racing a fire sees that fire's lock and is
-/// dropped, never taken for a pause lifted early (which would reset the
-/// entry the fire just set). Lock order: tracker, then lock table; nothing
-/// takes them the other way. The caller reports the pause with
-/// [`report_model_paused`] once this has returned.
+/// The tracker is released before the pause is installed: the count marks
+/// the pair cooling under the tracker, so a report racing the fire is
+/// dropped, and a clear racing it keeps the new cooldown (see
+/// [`InvalidArgumentTracker::lock_cleared`]). Lock order: tracker, then
+/// lock table, and never both at once (see [`InvalidArgumentLockObserver`]).
+/// The caller reports the pause with [`report_model_paused`] once this has
+/// returned.
 fn count_invalid_argument(
     tracker: &Mutex<InvalidArgumentTracker>,
     pool: &ModelPoolRouter,
@@ -1641,14 +1750,7 @@ fn count_invalid_argument(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Option<Duration> {
-    let mut t = tracker.lock();
-    // A sign-in or the account's removal clears its locks but not the
-    // tracker: tell it whether the pause holds.
-    let paused = pool
-        .locks()
-        .get(&account_model_key(account_id, model), now)
-        .is_some_and(|l| l.reason.starts_with(REASON_INVALID_ARGUMENT));
-    let d = t.record(account_id, model, session, paused, now)?;
+    let d = tracker.lock().record(account_id, model, session, now)?;
     pause_model(pool, account_id, model, now + d, reason);
     Some(d)
 }
@@ -1868,6 +1970,7 @@ async fn grant(
                 account_id: acct.id.clone(),
                 api_key_id: caller.api_key_id.clone(),
                 expires_at,
+                credential: CredentialStamp::of(&cred),
             },
             now,
         );
@@ -2211,6 +2314,22 @@ async fn feedback(
             "not_found",
             "unknown Antigravity account",
         );
+    }
+    // A token leased from a credential the account no longer holds (signed
+    // in again, or removed and re-added under the same id) says nothing
+    // about the account now: only `ok` and `usage` reports still land. The
+    // answer is the same whatever the account's state.
+    if !matches!(outcome.as_str(), "ok" | OUTCOME_USAGE)
+        && lease
+            .as_ref()
+            .is_some_and(|l| credential_replaced(&s, &account_id, l.credential))
+    {
+        tracing::debug!(account = %account_id, "feedback on a replaced credential ignored");
+        return (
+            StatusCode::OK,
+            axum::Json(json!({"ok": true, "account_id": account_id, "locked": false})),
+        )
+            .into_response();
     }
     let key = account_key(&account_id);
     // The report is recorded before it acts, so a retried `report_id` is
@@ -2961,6 +3080,7 @@ mod tests {
             account_id: account.into(),
             api_key_id: key.map(str::to_string),
             expires_at,
+            credential: CredentialStamp(0),
         }
     }
 
@@ -3019,35 +3139,35 @@ mod tests {
     fn one_invalid_argument_or_one_session_retrying_never_cools_down() {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
-        assert_eq!(t.record("a", "m", "session:1", true, now), None);
+        assert_eq!(t.record("a", "m", "session:1", now), None);
         // The same session failing again (a retry) still counts once.
-        assert_eq!(t.record("a", "m", "session:1", true, at(now, 40)), None);
-        assert_eq!(t.record("a", "m", "session:1", true, at(now, 90)), None);
+        assert_eq!(t.record("a", "m", "session:1", at(now, 40)), None);
+        assert_eq!(t.record("a", "m", "session:1", at(now, 90)), None);
         // Another account, or another model, is a different pair.
-        assert_eq!(t.record("b", "m", "session:2", true, at(now, 100)), None);
-        assert_eq!(t.record("a", "m2", "session:2", true, at(now, 100)), None);
+        assert_eq!(t.record("b", "m", "session:2", at(now, 100)), None);
+        assert_eq!(t.record("a", "m2", "session:2", at(now, 100)), None);
     }
 
     #[test]
     fn distinct_sessions_inside_the_window_cool_the_pair_down() {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
-        assert_eq!(t.record("a", "m", "session:1", true, now), None);
+        assert_eq!(t.record("a", "m", "session:1", now), None);
         assert_eq!(
-            t.record("a", "m", "session:2", true, at(now, 120)),
+            t.record("a", "m", "session:2", at(now, 120)),
             Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
         );
         // The counted reports are spent: the next one starts over.
-        assert_eq!(t.record("a", "m", "session:3", true, at(now, 130)), None);
+        assert_eq!(t.record("a", "m", "session:3", at(now, 130)), None);
     }
 
     #[test]
     fn reports_outside_the_window_do_not_add_up() {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
-        assert_eq!(t.record("a", "m", "session:1", true, now), None);
+        assert_eq!(t.record("a", "m", "session:1", now), None);
         let late = at(now, INVALID_ARGUMENT_WINDOW_SECS + 1);
-        assert_eq!(t.record("a", "m", "session:2", true, late), None);
+        assert_eq!(t.record("a", "m", "session:2", late), None);
     }
 
     #[test]
@@ -3055,8 +3175,8 @@ mod tests {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
         let fire = |t: &mut InvalidArgumentTracker, base: i64| {
-            assert_eq!(t.record("a", "m", "session:x", true, at(now, base)), None);
-            t.record("a", "m", "session:y", true, at(now, base + 1))
+            assert_eq!(t.record("a", "m", "session:x", at(now, base)), None);
+            t.record("a", "m", "session:y", at(now, base + 1))
         };
         let secs = |d: Option<Duration>| d.map(|d| d.num_seconds());
         assert_eq!(secs(fire(&mut t, 0)), Some(600));
@@ -3073,9 +3193,9 @@ mod tests {
     fn reports_during_a_cooldown_never_escalate_it() {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
-        assert_eq!(t.record("a", "m", "session:1", true, now), None);
+        assert_eq!(t.record("a", "m", "session:1", now), None);
         assert_eq!(
-            t.record("a", "m", "session:2", true, at(now, 1)),
+            t.record("a", "m", "session:2", at(now, 1)),
             Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
         );
         // Sessions leased on the account before the pause report during it:
@@ -3084,7 +3204,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            assert_eq!(t.record("a", "m", sess, true, at(now, 10 + i as i64)), None);
+            assert_eq!(t.record("a", "m", sess, at(now, 10 + i as i64)), None);
         }
         let key = ("a".to_string(), "m".to_string());
         assert!(t.entries[&key].reports.is_empty());
@@ -3092,83 +3212,210 @@ mod tests {
         // Once it has ended, two distinct reports install the next, doubled
         // one.
         let end = 1 + INVALID_ARGUMENT_COOLDOWN_SECS;
-        assert_eq!(t.record("a", "m", "session:3", true, at(now, end)), None);
+        assert_eq!(t.record("a", "m", "session:3", at(now, end)), None);
         assert_eq!(
-            t.record("a", "m", "session:4", true, at(now, end + 1)),
+            t.record("a", "m", "session:4", at(now, end + 1)),
             Some(Duration::seconds(2 * INVALID_ARGUMENT_COOLDOWN_SECS))
         );
     }
 
-    #[test]
-    fn a_cooldown_lifted_early_is_forgotten_with_its_strikes() {
-        let now = Utc::now();
-        let mut t = InvalidArgumentTracker::default();
-        let fire = |t: &mut InvalidArgumentTracker, base: i64, paused: bool| {
-            assert_eq!(t.record("a", "m", "session:x", paused, at(now, base)), None);
-            t.record("a", "m", "session:y", true, at(now, base + 1))
+    /// A pool whose lock table keeps `tracker` in step, as `app` wires it.
+    fn observed_pool(
+        now: DateTime<Utc>,
+    ) -> (
+        Arc<pill_router_core::ManualClock>,
+        ModelPoolRouter,
+        Arc<Mutex<InvalidArgumentTracker>>,
+    ) {
+        let clock = Arc::new(pill_router_core::ManualClock::new(now));
+        let pool = ModelPoolRouter::new(clock.clone());
+        let tracker = InvalidArgumentTracker::shared();
+        pool.locks()
+            .add_observer(Arc::new(InvalidArgumentLockObserver::new(
+                tracker.clone(),
+                clock.clone(),
+            )));
+        (clock, pool, tracker)
+    }
+
+    /// Two distinct sessions reporting at `now`: the cooldown installed.
+    fn burst(
+        tracker: &Mutex<InvalidArgumentTracker>,
+        pool: &ModelPoolRouter,
+        account: &str,
+        model: &str,
+    ) -> Option<i64> {
+        let now = pool.now();
+        let count = |sess: &str| {
+            count_invalid_argument(
+                tracker,
+                pool,
+                account,
+                model,
+                sess,
+                REASON_INVALID_ARGUMENT,
+                now,
+            )
         };
-        let secs = |d: Option<Duration>| d.map(|d| d.num_seconds());
-        assert_eq!(secs(fire(&mut t, 0, true)), Some(600));
-        assert_eq!(secs(fire(&mut t, 700, true)), Some(1200));
-        // Inside the 1200 s cooldown, but its lock was cleared (a sign-in):
-        // the report counts, and the next cooldown starts over at 600 s.
-        assert_eq!(secs(fire(&mut t, 800, false)), Some(600));
-        let key = ("a".to_string(), "m".to_string());
-        assert_eq!(t.entries[&key].strikes, 1);
-        // While the lock holds, reports during the cooldown stay dropped.
-        assert_eq!(t.record("a", "m", "session:z", true, at(now, 900)), None);
-        assert!(t.entries[&key].reports.is_empty());
+        assert_eq!(count("session:x"), None);
+        count("session:y").map(|d| d.num_seconds())
     }
 
     #[test]
-    fn a_report_racing_a_fire_sees_its_pause() {
+    fn a_re_sign_in_mid_pause_then_quiet_then_a_burst_starts_at_the_base() {
         let now = Utc::now();
-        let pool =
-            ModelPoolRouter::new(std::sync::Arc::new(pill_router_core::ManualClock::new(now)));
-        let tracker = Mutex::new(InvalidArgumentTracker::default());
-        let (t, p) = (&tracker, &pool);
-        let count = move |sess: &str, secs: i64| {
-            count_invalid_argument(t, p, "a", "m", sess, REASON_INVALID_ARGUMENT, at(now, secs))
-        };
-        assert_eq!(count("session:x", 0), None);
+        let (clock, pool, tracker) = observed_pool(now);
+        assert_eq!(burst(&tracker, &pool, "a", "m"), Some(600));
+        // A sign-in mid-pause clears the account's per-model locks (as
+        // `SigninManager` does): the pair is forgotten at once.
+        clock.advance(Duration::seconds(100));
+        pool.locks().clear_prefix(&format!("{}:", account_key("a")));
+        assert!(tracker.lock().entries.is_empty());
+        // Quiet past where the old pause would have ended, well inside the
+        // strike memory: the next burst starts over at the base cooldown,
+        // not the doubled one.
+        clock.advance(Duration::seconds(600));
+        assert_eq!(
+            burst(&tracker, &pool, "a", "m"),
+            Some(INVALID_ARGUMENT_COOLDOWN_SECS)
+        );
+        // Without a clear the strike is remembered: the next one doubles.
+        clock.advance(Duration::seconds(700));
+        assert_eq!(
+            burst(&tracker, &pool, "a", "m"),
+            Some(2 * INVALID_ARGUMENT_COOLDOWN_SECS)
+        );
+    }
+
+    #[test]
+    fn clearing_one_pair_lock_forgets_only_that_pair() {
+        let now = Utc::now();
+        let (_clock, pool, tracker) = observed_pool(now);
+        assert_eq!(burst(&tracker, &pool, "a", "m"), Some(600));
+        assert_eq!(burst(&tracker, &pool, "a", "n"), Some(600));
+        assert_eq!(burst(&tracker, &pool, "b", "m"), Some(600));
+        // The account-wide key names no pair.
+        pool.observe_rejection(&account_key("a"), LockKind::Hard, None, None, "x");
+        pool.locks().clear(&account_key("a"));
+        assert_eq!(tracker.lock().entries.len(), 3);
+        pool.locks().clear(&account_model_key("a", "m"));
+        let g = tracker.lock();
+        let mut left: Vec<_> = g.entries.keys().cloned().collect();
+        left.sort();
+        let pair = |a: &str, m: &str| (a.to_string(), m.to_string());
+        assert_eq!(left, [pair("a", "n"), pair("b", "m")]);
+    }
+
+    #[test]
+    fn a_prefix_clear_forgets_reports_and_ended_cooldowns_too() {
+        let now = Utc::now();
+        let (clock, pool, tracker) = observed_pool(now);
+        // m: a cooldown that has ended (its lock ran out but is still in the
+        // table). n: one report and no lock at all. b: another account.
+        assert_eq!(burst(&tracker, &pool, "a", "m"), Some(600));
+        clock.advance(Duration::seconds(700));
+        let at = pool.now();
+        assert_eq!(
+            count_invalid_argument(
+                &tracker,
+                &pool,
+                "a",
+                "n",
+                "session:x",
+                REASON_INVALID_ARGUMENT,
+                at
+            ),
+            None
+        );
+        assert_eq!(
+            count_invalid_argument(
+                &tracker,
+                &pool,
+                "b",
+                "n",
+                "session:x",
+                REASON_INVALID_ARGUMENT,
+                at
+            ),
+            None
+        );
+        assert_eq!(tracker.lock().entries.len(), 3);
+        // Removing `a` (or signing it in again) forgets both of its pairs.
+        pool.locks().clear_prefix(&format!("{}:", account_key("a")));
+        let g = tracker.lock();
+        let left: Vec<_> = g.entries.keys().cloned().collect();
+        assert_eq!(left, [("b".to_string(), "n".to_string())]);
+    }
+
+    #[test]
+    fn a_clear_racing_a_fire_keeps_the_new_cooldown() {
+        let now = Utc::now();
+        let mut t = InvalidArgumentTracker::default();
+        assert_eq!(t.record("a", "m", "session:x", at(now, 0)), None);
+        assert_eq!(
+            t.record("a", "m", "session:y", at(now, 10)),
+            Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
+        );
         let key = ("a".to_string(), "m".to_string());
-        let fired = std::thread::scope(|sc| {
-            // session:y is mid-fire: it holds the tracker while it reads the
-            // pair's lock, counts and pauses the pair, as
-            // `count_invalid_argument` does.
-            let mut g = tracker.lock();
-            // session:z reports meanwhile. Given time to run, it waits for
-            // the tracker before reading the lock, so it reads y's pause:
-            // were the lock read outside the tracker, it would read none
-            // and then reset the entry y just fired.
-            let racer = sc.spawn(move || count("session:z", 2));
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let d = g
-                .record("a", "m", "session:y", false, at(now, 1))
-                .expect("y completes the pair");
-            pause_model(p, "a", "m", at(now, 1) + d, REASON_INVALID_ARGUMENT);
-            drop(g);
-            assert_eq!(racer.join().unwrap(), None, "z is dropped");
-            d
-        });
-        assert_eq!(fired.num_seconds(), INVALID_ARGUMENT_COOLDOWN_SECS);
-        {
-            let g = tracker.lock();
-            let e = &g.entries[&key];
-            assert_eq!(e.strikes, 1);
-            assert_eq!(e.cooling_until, Some(at(now, 1) + fired));
-            assert!(e.reports.is_empty());
+        // A clear removing an older lock on the pair (installed before this
+        // cooldown was counted) leaves the pair, as does a prefix clear
+        // while the cooldown runs: its own lock is still to come.
+        let older = QuotaLock {
+            kind: LockKind::Hard,
+            rejected_at: at(now, 5),
+            until: at(now, 3600),
+            reason: "plan".into(),
+        };
+        t.lock_cleared(&account_model_key("a", "m"), &older);
+        t.forget_prefix("acct:a:", at(now, 11));
+        assert_eq!(t.entries[&key].strikes, 1);
+        // Its own lock (installed at or after the count) going forgets it.
+        let own = QuotaLock {
+            rejected_at: at(now, 10),
+            ..older
+        };
+        t.lock_cleared(&account_model_key("a", "m"), &own);
+        assert!(t.entries.is_empty());
+    }
+
+    #[test]
+    fn concurrent_feedback_and_prefix_clears_never_deadlock() {
+        let (_clock, pool, tracker) = observed_pool(Utc::now());
+        let pool = Arc::new(pool);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Detached threads, so a deadlock fails the test instead of hanging it.
+        for w in 0..4 {
+            let (tx, pool, tracker) = (tx.clone(), pool.clone(), tracker.clone());
+            std::thread::spawn(move || {
+                for i in 0..500 {
+                    let sess = format!("session:{w}:{i}");
+                    count_invalid_argument(
+                        &tracker,
+                        &pool,
+                        "a",
+                        "m",
+                        &sess,
+                        REASON_INVALID_ARGUMENT,
+                        pool.now(),
+                    );
+                }
+                tx.send(()).unwrap();
+            });
         }
-        // Later reports in the same pause neither fire again nor reset it.
-        for (i, sess) in ["session:v", "session:w"].into_iter().enumerate() {
-            assert_eq!(count(sess, 3 + i as i64), None);
+        for _ in 0..2 {
+            let (tx, pool) = (tx.clone(), pool.clone());
+            std::thread::spawn(move || {
+                for _ in 0..500 {
+                    pool.locks().clear_prefix("acct:a:");
+                    pool.locks().clear(&account_model_key("a", "m"));
+                }
+                tx.send(()).unwrap();
+            });
         }
-        assert_eq!(tracker.lock().entries[&key].strikes, 1);
-        let lock = pool
-            .locks()
-            .get(&account_model_key("a", "m"), at(now, 5))
-            .expect("pair paused");
-        assert_eq!(lock.until, at(now, 1) + fired);
+        for _ in 0..6 {
+            rx.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("a worker is stuck: deadlock");
+        }
     }
 
     #[test]
@@ -3176,7 +3423,7 @@ mod tests {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
         for i in 0..500 {
-            assert_eq!(t.record("a", "m", "session:1", true, at(now, i / 2)), None);
+            assert_eq!(t.record("a", "m", "session:1", at(now, i / 2)), None);
         }
         let key = ("a".to_string(), "m".to_string());
         assert_eq!(t.entries[&key].reports.len(), 1);
@@ -3188,7 +3435,6 @@ mod tests {
                 "a",
                 "m",
                 "session:2",
-                true,
                 at(now, last + INVALID_ARGUMENT_WINDOW_SECS - 1)
             ),
             Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
@@ -3201,13 +3447,7 @@ mod tests {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
         for i in 0..(INVALID_ARGUMENT_TRACKER_CAP + 50) {
-            t.record(
-                &format!("a{i}"),
-                "m",
-                "session:1",
-                true,
-                at(now, i as i64 % 60),
-            );
+            t.record(&format!("a{i}"), "m", "session:1", at(now, i as i64 % 60));
         }
         assert!(t.entries.len() <= INVALID_ARGUMENT_TRACKER_CAP);
     }

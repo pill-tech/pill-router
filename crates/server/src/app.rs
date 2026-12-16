@@ -56,6 +56,9 @@ pub struct Services {
     /// The shared upstream client (no redirects, no ambient proxy env), also
     /// used for the grant endpoint's Cloud Code project lookups.
     pub http: reqwest::Client,
+    /// The grant feedback's `invalid_argument` counts, kept in step with the
+    /// lock table (a cleared pair lock forgets its pair).
+    pub invalid_argument: Arc<parking_lot::Mutex<crate::grants::InvalidArgumentTracker>>,
 }
 
 /// Re-polls one account's grants (without the post-poll planner hook, which
@@ -250,9 +253,17 @@ pub fn bootstrap(
     let pool = Arc::new(ModelPoolRouter::new(clock.clone()));
     // Usage study: every lock install and early release on an account is
     // written to the lease ledger (observational only).
-    pool.locks().set_observer(Arc::new(
+    pool.locks().add_observer(Arc::new(
         pill_router_core::usage_study::LedgerLockRecorder::new(db.clone(), clock.clone()),
     ));
+    // Grant feedback: a sign-in or removal that clears an account's locks
+    // forgets its `invalid_argument` counts at once.
+    let invalid_argument = crate::grants::InvalidArgumentTracker::shared();
+    pool.locks()
+        .add_observer(Arc::new(crate::grants::InvalidArgumentLockObserver::new(
+            invalid_argument.clone(),
+            clock.clone(),
+        )));
     restore_quotas(&cfg, &db, &pool, &clock)?;
     restore_affinity(&cfg, &db, &pool, &clock);
     restore_catalog(&cfg, &db, &pool, &clock);
@@ -418,6 +429,7 @@ pub fn bootstrap(
         scheduler,
         auth,
         http,
+        invalid_argument,
     })
 }
 
@@ -434,7 +446,7 @@ pub fn build_router(s: &Services) -> Router {
         leases: crate::grants::LeaseLedger::shared(),
         http: s.http.clone(),
         project_retry: crate::grants::ProjectRetry::shared(),
-        invalid_argument: crate::grants::InvalidArgumentTracker::shared(),
+        invalid_argument: s.invalid_argument.clone(),
     });
     let data_plane = pill_router_proxy::router(s.proxy.clone())
         .merge(http_router(s.acp.clone()))

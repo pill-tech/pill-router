@@ -4239,3 +4239,163 @@ async fn a_limit_after_an_early_heal_is_recorded_and_the_re_lease_is_no_recovery
     assert_eq!(recoveries[0]["limits"], 2);
     assert!(recoveries[0]["recovered_at"].is_null(), "{recoveries:?}");
 }
+
+/// Re-add `id` (labelled "Alpha") as a new sign-in would: back in the
+/// config and the store, holding a different credential.
+fn re_add(h: &H, id: &str, access: &str, refresh: &str) {
+    let acct = pill_router_core::AccountConfig {
+        id: id.to_string(),
+        provider: AG,
+        label: "Alpha".into(),
+        enabled: true,
+        http_oauth_enabled: false,
+        plan_tier: String::new(),
+        priority: 0,
+        weight: 1,
+    };
+    h.s.config
+        .update(move |c| {
+            if c.account(&acct.id).is_none() {
+                c.accounts.push(acct);
+            }
+            Ok(())
+        })
+        .unwrap();
+    h.s.db.upsert_account(id, AG, "Alpha", "active").unwrap();
+    h.store_cred(
+        id,
+        &OAuthCredential {
+            access_token: access.into(),
+            refresh_token: Some(refresh.into()),
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            ..Default::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn a_removed_accounts_reports_and_tokens_never_reach_the_account_re_added_under_its_id() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let r = h.grant(json!({"model": MODEL, "session": "thr-1"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-a");
+    let old = r.body["access_token"].as_str().unwrap().to_string();
+    // One session's report: counted, nothing paused yet.
+    let r = h.feedback(invalid_argument("ag-a", Some("thr-1"))).await;
+    assert_eq!(r.body["locked"], false, "{}", r.text);
+
+    h.s.control
+        .account_remove(json!({"account_id": "ag-a"}))
+        .await
+        .unwrap();
+    re_add(&h, "ag-a", "access-ag-a-2", "refresh-ag-a-2");
+
+    // The old report is forgotten: one new session alone pauses nothing.
+    let r = h.feedback(invalid_argument("ag-a", Some("thr-2"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], false, "{}", r.text);
+    assert!(model_lock(&h, "ag-a").is_none());
+
+    // Sessions still on the removed account's token: every outcome but `ok`
+    // and `usage` is dropped, with the same answer whatever the state.
+    for outcome in [
+        "quota_exhausted",
+        "rate_limited",
+        "invalid_argument",
+        "validation_required",
+        "unauthorized",
+    ] {
+        let r = h
+            .feedback(
+                json!({"account_id": "ag-a", "outcome": outcome, "model": MODEL,
+                             "access_token": old, "session": "thr-3",
+                             "retry_after_secs": 3600,
+                             "reason": "Usage Limit Reached"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{outcome}: {}", r.text);
+        assert_eq!(
+            r.body,
+            json!({"ok": true, "account_id": "ag-a", "locked": false}),
+            "{outcome}"
+        );
+    }
+    let now = Utc::now();
+    assert!(h.s.pool.locks().get(&account_key("ag-a"), now).is_none());
+    assert!(model_lock(&h, "ag-a").is_none());
+    assert!(
+        h.s.pool
+            .quotas()
+            .get("ag-a")
+            .is_none_or(|q| !q.validation_required),
+    );
+    assert!(quota_locks(&h, "ag-a").is_empty());
+    // An `ok` on the old token still lands (as it always did).
+    let r = h
+        .feedback(
+            json!({"account_id": "ag-a", "outcome": "ok", "model": MODEL,
+                         "access_token": old}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // The re-added account is granted, and its own token's reports land.
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-a");
+    let new = r.body["access_token"].as_str().unwrap().to_string();
+    assert_eq!(new, "access-ag-a-2");
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "quota_exhausted",
+                         "model": MODEL, "access_token": new}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_renewed_access_token_keeps_its_leases_reports_landing() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+    let leased = r.body["access_token"].as_str().unwrap().to_string();
+    // The access token renews under the same grant (same refresh token).
+    h.store(
+        "ag-a",
+        &fresh_of("ag-a"),
+        Some(Utc::now() + Duration::hours(1)),
+    );
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "quota_exhausted",
+                         "model": MODEL, "access_token": leased}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+}
+
+#[tokio::test]
+async fn feedback_without_a_leased_token_acts_as_before_a_re_sign_in() {
+    // Old clients name no token: there is no stamp to compare, so their
+    // reports keep acting on the account as they always have.
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    h.store_cred(
+        "ag-a",
+        &OAuthCredential {
+            access_token: "access-ag-a-2".into(),
+            refresh_token: Some("refresh-ag-a-2".into()),
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            ..Default::default()
+        },
+    );
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+}
