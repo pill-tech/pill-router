@@ -125,9 +125,9 @@ export interface ModelPool {
   subscription_accounts_available: number
   /** Tier-weighted share the model can draw now, 0..100 (skipped accounts count as 0; unmetered ones are left out). */
   pooled_remaining_pct: number
-  /** Accounts left out of the pooled share: no quota known for them (an unmetered Workspace plan). */
+  /** Accounts serving the model unmetered (a Gemini model on a polled, signed-in Workspace plan), left out of the pooled share. Always 0 on a third-party model. */
   unmetered_accounts?: number
-  /** False when every account behind the model is unmetered: the pooled share is no reading. */
+  /** False when every account behind the model was left out of the pooled share (unmetered, or not polled yet): the pooled share is no reading. */
   quota_known?: boolean
   api_fallback_providers: number
   ready_accounts?: number
