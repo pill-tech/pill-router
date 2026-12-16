@@ -264,8 +264,8 @@ struct InvalidArgumentEntry {
     /// When the cooldown last installed ends. Reports before then are
     /// dropped: they come from sessions leased on the account before the
     /// pause, and must not escalate the same incident. Forgotten, with the
-    /// strikes, once the pause itself is gone early (a sign-in or the
-    /// account's removal clears its locks).
+    /// strikes, when a report finds the pause lifted before it would have
+    /// ended (a sign-in or the account's removal clears its locks).
     cooling_until: Option<DateTime<Utc>>,
 }
 
@@ -283,10 +283,11 @@ struct InvalidArgumentEntry {
 ///
 /// While a cooldown runs, further reports on that pair are dropped (no
 /// escalation inside one incident); only reports after it ends count toward
-/// the next, doubled one. A cooldown whose pause was lifted early (a
-/// sign-in or the account's removal clears the account's locks) is
-/// forgotten with its strikes, so reports count again from scratch. Memory
-/// is bounded: at most [`INVALID_ARGUMENT_SESSIONS`] reports per pair and
+/// the next, doubled one. When a report finds the pause lifted before it
+/// would have ended (a sign-in or the account's removal clears the
+/// account's locks), the cooldown is forgotten with its strikes and that
+/// report counts from scratch. Memory is bounded: at most
+/// [`INVALID_ARGUMENT_SESSIONS`] reports per pair and
 /// `INVALID_ARGUMENT_TRACKER_CAP` pairs.
 #[derive(Debug, Default)]
 pub struct InvalidArgumentTracker {
@@ -1427,20 +1428,42 @@ fn lock_reporting(s: &GrantState, l: GrantLock<'_>) {
     pill_router_core::events::record(&s.db, ev);
 }
 
-/// Cool one (account, model) pair down until `until` after repeated
-/// `invalid_argument` feedback: a transient lock on that pair only, so the
-/// account keeps serving its other models and other accounts keep serving
-/// this one. Quota is left as it is. Records a `quota_lock` activity event
-/// (`repeated_failures`) each time, as the tracker fires once per cooldown.
-fn lock_invalid_argument(
-    s: &GrantState,
+/// Count one `invalid_argument` report on an (account, model) pair and,
+/// when it completes the pair, cool the pair down with [`pause_model`]:
+/// returns the cooldown installed, if any. Quota is left as it is.
+///
+/// The tracker guard is held across the read of the pair's lock, the count
+/// and the pause, so a report racing a fire sees that fire's lock and is
+/// dropped, never taken for a pause lifted early (which would reset the
+/// entry the fire just set). Lock order: tracker, then lock table; nothing
+/// takes them the other way. The caller reports the pause with
+/// [`report_model_paused`] once this has returned.
+fn count_invalid_argument(
+    tracker: &Mutex<InvalidArgumentTracker>,
+    pool: &ModelPoolRouter,
     account_id: &str,
     model: &str,
-    until: DateTime<Utc>,
+    session: &str,
     reason: &str,
-) {
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    let mut t = tracker.lock();
+    // A sign-in or the account's removal clears its locks but not the
+    // tracker: tell it whether the pause holds.
+    let paused = pool
+        .locks()
+        .get(&account_model_key(account_id, model), now)
+        .is_some_and(|l| l.reason.starts_with(REASON_INVALID_ARGUMENT));
+    let d = t.record(account_id, model, session, paused, now)?;
+    pause_model(pool, account_id, model, now + d, reason);
+    Some(d)
+}
+
+/// Record the `quota_lock` activity event (`repeated_failures`) of a pair
+/// [`count_invalid_argument`] just paused until `until`: once per cooldown,
+/// as the tracker fires once per cooldown.
+fn report_model_paused(s: &GrantState, account_id: &str, model: &str, until: DateTime<Utc>) {
     let now = s.pool.now();
-    pause_model(&s.pool, account_id, model, until, reason);
     let cfg = s.config.current();
     let label = cfg
         .account(account_id)
@@ -1462,7 +1485,7 @@ fn lock_invalid_argument(
     pill_router_core::events::record(&s.db, ev);
 }
 
-/// The transient lock behind [`lock_invalid_argument`]: on the (account,
+/// The transient lock behind [`count_invalid_argument`]: on the (account,
 /// model) pair only, ending at `until` on its own.
 fn pause_model(
     pool: &ModelPoolRouter,
@@ -1731,6 +1754,11 @@ async fn grant(
             if v.exhausted {
                 account_limited = true;
                 until = v.available_at;
+            } else if !v.eligible {
+                // Not on its plan, or not for this family: the account can't
+                // serve the model even once its cooldown ends, so it gives
+                // no hint.
+                continue;
             }
         }
         if account_limited {
@@ -2129,28 +2157,21 @@ async fn feedback(
                 });
             let now = s.pool.now();
             let cooldown = match (route_model.as_deref(), fingerprint.as_deref()) {
-                (Some(m), Some(fp)) => {
-                    // A sign-in or the account's removal clears its locks
-                    // but not the tracker: tell it whether the pause holds.
-                    let paused = s
-                        .pool
-                        .locks()
-                        .get(&account_model_key(&account_id, m), now)
-                        .is_some_and(|l| l.reason.starts_with(REASON_INVALID_ARGUMENT));
-                    s.invalid_argument
-                        .lock()
-                        .record(&account_id, m, fp, paused, now)
-                }
+                (Some(m), Some(fp)) => count_invalid_argument(
+                    &s.invalid_argument,
+                    &s.pool,
+                    &account_id,
+                    m,
+                    fp,
+                    &reason(REASON_INVALID_ARGUMENT),
+                    now,
+                ),
                 _ => None,
             };
             if let (Some(m), Some(d)) = (route_model.as_deref(), cooldown) {
-                lock_invalid_argument(
-                    &s,
-                    &account_id,
-                    m,
-                    now + d,
-                    &reason(REASON_INVALID_ARGUMENT),
-                );
+                // Reported with the tracker released (see
+                // `count_invalid_argument`).
+                report_model_paused(&s, &account_id, m, now + d);
                 unbind();
                 tracing::info!(
                     account = %account_id,
@@ -2815,6 +2836,57 @@ mod tests {
         // While the lock holds, reports during the cooldown stay dropped.
         assert_eq!(t.record("a", "m", "session:z", true, at(now, 900)), None);
         assert!(t.entries[&key].reports.is_empty());
+    }
+
+    #[test]
+    fn a_report_racing_a_fire_sees_its_pause() {
+        let now = Utc::now();
+        let pool =
+            ModelPoolRouter::new(std::sync::Arc::new(pill_router_core::ManualClock::new(now)));
+        let tracker = Mutex::new(InvalidArgumentTracker::default());
+        let (t, p) = (&tracker, &pool);
+        let count = move |sess: &str, secs: i64| {
+            count_invalid_argument(t, p, "a", "m", sess, REASON_INVALID_ARGUMENT, at(now, secs))
+        };
+        assert_eq!(count("session:x", 0), None);
+        let key = ("a".to_string(), "m".to_string());
+        let fired = std::thread::scope(|sc| {
+            // session:y is mid-fire: it holds the tracker while it reads the
+            // pair's lock, counts and pauses the pair, as
+            // `count_invalid_argument` does.
+            let mut g = tracker.lock();
+            // session:z reports meanwhile. Given time to run, it waits for
+            // the tracker before reading the lock, so it reads y's pause:
+            // were the lock read outside the tracker, it would read none
+            // and then reset the entry y just fired.
+            let racer = sc.spawn(move || count("session:z", 2));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let d = g
+                .record("a", "m", "session:y", false, at(now, 1))
+                .expect("y completes the pair");
+            pause_model(p, "a", "m", at(now, 1) + d, REASON_INVALID_ARGUMENT);
+            drop(g);
+            assert_eq!(racer.join().unwrap(), None, "z is dropped");
+            d
+        });
+        assert_eq!(fired.num_seconds(), INVALID_ARGUMENT_COOLDOWN_SECS);
+        {
+            let g = tracker.lock();
+            let e = &g.entries[&key];
+            assert_eq!(e.strikes, 1);
+            assert_eq!(e.cooling_until, Some(at(now, 1) + fired));
+            assert!(e.reports.is_empty());
+        }
+        // Later reports in the same pause neither fire again nor reset it.
+        for (i, sess) in ["session:v", "session:w"].into_iter().enumerate() {
+            assert_eq!(count(sess, 3 + i as i64), None);
+        }
+        assert_eq!(tracker.lock().entries[&key].strikes, 1);
+        let lock = pool
+            .locks()
+            .get(&account_model_key("a", "m"), at(now, 5))
+            .expect("pair paused");
+        assert_eq!(lock.until, at(now, 1) + fired);
     }
 
     #[test]
