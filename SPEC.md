@@ -22,16 +22,26 @@
 
 ### Grant Feedback Usage Contract (pinned, version 1)
 
-`POST /v1/grants/antigravity/feedback` takes the optional fields below. Send them only to a router whose `GET /v1/capabilities` answers `"grant_feedback_usage": 1` (older routers reject the `usage` outcome with a 400). Every field sits at the top level of the JSON body, next to `account_id` and `outcome`. A body with none of them is handled, and answered, exactly as before: `{"ok": true, "account_id": "...", "locked": <bool>}`.
+`POST /v1/grants/antigravity/feedback` takes the optional fields below. Send them only to a router whose `GET /v1/capabilities` answers `"grant_feedback_usage"` with 1 or higher (older routers reject the `usage` outcome with a 400). Every field sits at the top level of the JSON body, next to `account_id` and `outcome`. A body with none of them is handled, and answered, exactly as before: `{"ok": true, "account_id": "...", "locked": <bool>}`, plus `"validation_required": true` when the report flagged the account for verification.
+
+**Rules that apply to every report**, `usage` reports included:
+
+- A model-restricted API key must name one of its allowed models in `model`, or it gets a 403.
+- `model` decides which model the report's tokens count under. Without it, they count under the model the lease was granted for.
+- An account the router no longer has answers 404. Drop that report; don't retry it.
 
 **Outcomes.** These are the existing `ok`, `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required` and `invalid_argument`, plus:
 
-- `usage`: **record-only**. The report is written to the usage study ledger and nothing else happens. It installs or lifts no lock, latch or verification flag, binds or unbinds no session affinity, renews no token, and never starts or ends a limit episode. A body that carries `usage` but no `outcome` is read as `outcome: "usage"`.
+- `usage`: **record-only**. The report is written to the usage study ledger and nothing else happens. It installs or lifts no lock, latch or verification flag, binds or unbinds no session affinity, renews no token, and never starts or ends a limit episode.
+  - A body that carries `usage` (any JSON value but `null`) and no `outcome` is read as `outcome: "usage"`. It is answered 200 even when `usage` is `{}` or none of its counts is valid.
 - Interval reports (usage while a lease is still in use) must use `usage`.
-- A lease's final report uses `usage` when the lease ended normally. When it ended in a failure, it uses that failure outcome, which may carry `usage` too: `usage` is accepted with every outcome.
+- A lease that ends normally gets a final report with `usage`.
+- **A failure report acts every time it is sent:** it locks the account again from the time of the report, unbinds the session, marks the window spent, and may open a new limit episode.
+  - So the failure report sent when the failure happens is that lease's final report, and it carries the lease's remaining `usage` (`usage` is accepted with every outcome).
+  - Never repeat a failure outcome later or in a batch. Any later or delayed report about the same lease must use `usage`.
 - `ok` is a health statement about a call that just succeeded. It may lift a verification latch and keeps the session's affinity, so never send it on a delayed batch.
 
-**`usage`**: an object whose keys are each an optional integer from 0 to 2^63−1. Unknown keys are ignored. Any other value (negative, fractional, too large, or not a number) is dropped, and the report's `outcome` still applies. The counts follow the router's own data-plane convention:
+**`usage`**: an object whose keys are each optional. A key's value is an integer from 0 to 2^63−1: a JSON integer, or a string of decimal digits (`"1500"`). Unknown keys are ignored. Any other value (negative, fractional, too large, or anything else) is dropped, and the report's `outcome` still applies. The counts follow the router's own data-plane convention:
 
 | Key | Counts |
 | --- | --- |
@@ -53,7 +63,7 @@ The total is `input + cache_read + cache_write + output`; `reasoning` is never a
 
 For one call this gives `{"input": 200, "cache_read": 800, "cache_write": 0, "output": 200, "reasoning": 50, "requests": 1}`, a total of 1200.
 
-**`report_id`**: a string of 1 to 64 printable characters (a UUID per report is fine), unique per report. A retry reuses the same `report_id`. A repeated `report_id` for the same account is answered 200 and changes nothing: no row, no lock, no latch. Without `report_id` every report is counted, so retries double-count.
+**`report_id`**: a string of 1 to 64 printable characters (a UUID per report is fine), unique per report, compared after trimming surrounding whitespace. A retry reuses the same `report_id`. A repeated `report_id` for the same account is answered 200 and changes nothing: no row, no lock, no latch. Without a valid `report_id` every report is counted, so retries double-count. An invalid one (not a string, empty after trimming, over 64 characters, or holding control characters) is ignored as if it were absent.
 
 **`interval_start`, `interval_end`**: unix milliseconds. Send both when `usage` covers one report interval rather than the whole lease. Usage counts toward the time (and UTC day) of `interval_start`, else the time of the report. An interval is used only when start ≤ end, end ≤ now + 5 min and start ≥ now − 7 days; otherwise it is dropped and the usage counts at report time. Send per-interval reports or one whole-lease report for a lease, never both: the router adds up every distinct report.
 
@@ -64,7 +74,7 @@ For one call this gives `{"input": 200, "cache_read": 800, "cache_write": 0, "ou
 - A token leased to another caller or account is refused (403), as before.
 - Without `access_token`, the report is tied to `account_id` only.
 
-**`quotaResetDelay`, `quotaResetTimeStamp`**: exactly these camelCase names, Google's raw error fields as the lessee received them. On a failure outcome, send them and `message` even when there is no `usage`. A string is kept as is and any other JSON value as compact JSON, cleaned like `message` and cut to 128 characters. When absent, they are read from `reason` or `message` if quoted there.
+**`quotaResetDelay`, `quotaResetTimeStamp`**: exactly these camelCase names, Google's raw error fields as the lessee received them. Send Google's own string forms (`"3h12m5s"`, an RFC 3339 time); unix seconds or milliseconds would be lost to the cleaning. On a failure outcome, send them and `message` even when there is no `usage`. A string is kept as is and any other JSON value as compact JSON, cleaned like `message` (any run of 10 or more digits becomes `[number]`) and cut to 128 characters. When absent, they are read from `reason` or `message` if quoted there.
 
 **`message`**: Google's raw error text. Stored after removing credentials, email addresses, Cloud Code project ids and numbers, and URL query strings and fragments. Whitespace is collapsed, and only the first 300 characters are kept.
 
