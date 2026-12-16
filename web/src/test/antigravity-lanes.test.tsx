@@ -384,7 +384,7 @@ describe("Forecast lanes", () => {
     test("the Gemini lane is all unmetered: no third-party lane, no figures, no 0% alarm", async () => {
       const demo = await workspaceDemo()
       const ov = await demo.demoFetch<OverviewResponse>("GET", "/api/overview")
-      const ag = ov.capacity.providers.filter((p) => p.provider === "antigravity")
+      const ag = ov.capacity!.providers.filter((p) => p.provider === "antigravity")
       expect(ag.map(providerKey)).toEqual(["antigravity:gemini"])
       expect(ag[0]).toMatchObject({ quota_known: false })
       expect(ag[0]!.unmetered_accounts).toBeGreaterThan(0)
