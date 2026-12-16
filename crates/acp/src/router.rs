@@ -1469,8 +1469,10 @@ impl AcpRouter {
     /// Usage study: a data-plane turn hit a quota limit (`QUOTA_EXHAUSTED`
     /// or Antigravity's "Usage Limit Reached" banner). Written once per
     /// limit and model: not again while that limit is still open
-    /// ([`Database::limit_open`]) and the account (or this model on it)
-    /// still hard-locked. Called under `lock_notes`, before the lock is installed.
+    /// ([`Database::limit_open`]) and still held: the account is hard-locked,
+    /// or (a Claude Code model-group limit) the scoped weekly bucket this
+    /// model draws on is still spent. Called under `lock_notes`, before the
+    /// lock is installed.
     fn record_limit_event(
         &self,
         model: &str,
@@ -1480,14 +1482,19 @@ impl AcpRouter {
         now: DateTime<Utc>,
     ) {
         // One row per limit and model: none while this account and model's
-        // last limit is still open (as grant feedback dedupes).
-        let hard = |k: &str| {
-            self.pool
-                .locks()
-                .get(k, now)
-                .is_some_and(|l| l.kind == LockKind::Hard)
-        };
-        if (hard(&account_key(account_id)) || hard(&account_model_key(account_id, model)))
+        // last limit is still open (as grant feedback dedupes). A model-group
+        // limit installs no lock (see [`Self::pause_scoped_weekly`]): its
+        // spent scoped weekly bucket is what holds it.
+        let held = self
+            .pool
+            .locks()
+            .get(&account_key(account_id), now)
+            .is_some_and(|l| l.kind == LockKind::Hard)
+            || self
+                .scoped_weekly_scope(model, account_id, now)
+                .and_then(|scope| self.scoped_weekly_state(account_id, &scope, now))
+                .is_some_and(|(spent, _)| spent);
+        if held
             && self
                 .db
                 .limit_open(account_id, Some(model), now)
@@ -1738,6 +1745,47 @@ impl AcpRouter {
         );
     }
 
+    /// The scope of the scoped weekly bucket `model` draws on at a Claude
+    /// Code account whose general windows have room; `None` otherwise (a
+    /// quota limit then may be account-wide).
+    fn scoped_weekly_scope(
+        &self,
+        model: &str,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let quotas = self.pool.quotas();
+        if !quotas
+            .get(account_id)
+            .is_some_and(|q| q.provider == SubscriptionProvider::ClaudeCode)
+        {
+            return None;
+        }
+        quotas.scoped_weekly_for_model(account_id, model, now, SCOPED_FALLBACK_GENERAL_FULL_PCT)
+    }
+
+    /// The account's `scope` scoped weekly bucket as `(still spent at
+    /// `now`, reset)`.
+    fn scoped_weekly_state(
+        &self,
+        account_id: &str,
+        scope: &str,
+        now: DateTime<Utc>,
+    ) -> Option<(bool, Option<DateTime<Utc>>)> {
+        self.pool.quotas().get(account_id).and_then(|q| {
+            q.buckets
+                .iter()
+                .find(|b| {
+                    b.key.kind == BucketKind::ScopedWeekly
+                        && b.key
+                            .scope
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(scope))
+                })
+                .map(|b| (b.used_at(now) >= 100.0, b.resets_at))
+        })
+    }
+
     /// A Claude Code quota limit for `model`, when `model` draws on one of the
     /// account's scoped weekly buckets and the account's general windows have
     /// room: mark only that bucket exhausted (no account lock), so the
@@ -1751,36 +1799,10 @@ impl AcpRouter {
         now: DateTime<Utc>,
         resets_at: Option<DateTime<Utc>>,
     ) -> Option<bool> {
-        let quotas = self.pool.quotas();
-        if !quotas
-            .get(account_id)
-            .is_some_and(|q| q.provider == SubscriptionProvider::ClaudeCode)
-        {
-            return None;
-        }
-        let scope = quotas.scoped_weekly_for_model(
-            account_id,
-            model,
-            now,
-            SCOPED_FALLBACK_GENERAL_FULL_PCT,
-        )?;
-        // The scoped bucket as `(still spent, reset)`.
-        let bucket = || {
-            quotas.get(account_id).and_then(|q| {
-                q.buckets
-                    .iter()
-                    .find(|b| {
-                        b.key.kind == BucketKind::ScopedWeekly
-                            && b.key
-                                .scope
-                                .as_deref()
-                                .is_some_and(|s| s.eq_ignore_ascii_case(&scope))
-                    })
-                    .map(|b| (b.used_at(now) >= 100.0, b.resets_at))
-            })
-        };
+        let scope = self.scoped_weekly_scope(model, account_id, now)?;
+        let bucket = || self.scoped_weekly_state(account_id, &scope, now);
         let before = bucket();
-        quotas.mark_scoped_weekly_exhausted(
+        self.pool.quotas().mark_scoped_weekly_exhausted(
             account_id,
             SubscriptionProvider::ClaudeCode,
             &scope,

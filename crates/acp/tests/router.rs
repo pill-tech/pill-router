@@ -349,6 +349,23 @@ async fn sessions_hitting_one_model_group_limit_log_one_pause() {
             .count(),
         2
     );
+    // One limit, one usage-study row: the second hit finds the family still
+    // paused.
+    assert_eq!(limit_rows(&e, "a1"), 1);
+}
+
+/// The usage ledger's `limit` rows for `id`.
+fn limit_rows(e: &common::Env, id: &str) -> usize {
+    let now = e.pool.now();
+    e.db.ledger_entries(
+        Some(id),
+        now - chrono::Duration::hours(1),
+        now + chrono::Duration::hours(1),
+    )
+    .unwrap()
+    .iter()
+    .filter(|r| r.entry.kind.as_str() == "limit")
+    .count()
 }
 
 #[tokio::test]
@@ -492,6 +509,25 @@ async fn antigravity_quota_banner_is_withheld_and_fails_over() {
     assert!(texts.iter().any(|t| t.ends_with("/a2")), "{texts:?}");
     assert_banner_lock(&e, "a1");
     assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+}
+
+#[tokio::test]
+async fn a_limit_hit_again_after_its_lock_healed_is_a_new_limit_row() {
+    let e = ag_env();
+    set_ag_mode(&e, "a1", "antigravity_quota_banner");
+    let mut c = Client::new(e.router.clone());
+    let (s1, _) = c.new_session().await;
+    c.prompt(&s1, "one").await.unwrap();
+    assert_banner_lock(&e, "a1");
+    assert_eq!(limit_rows(&e, "a1"), 1);
+    // A poll found room: the lock heals early, and the next banner is a new
+    // limit even though the first one's reset still lies ahead.
+    assert!(e.pool.clear_hard_lock("acct:a1", e.pool.now()));
+    let (s2, meta) = c.new_session().await;
+    assert_eq!(meta["_meta"]["pillRouter"]["accountId"], "a1");
+    c.prompt(&s2, "two").await.unwrap();
+    assert_banner_lock(&e, "a1");
+    assert_eq!(limit_rows(&e, "a1"), 2);
 }
 
 /// Seed `id` with polled, mostly unused Gemini and Claude/GPT windows.
