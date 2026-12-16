@@ -20,19 +20,57 @@
 | `crates/mcp` | Hosted Streamable HTTP MCP server (`/mcp`) + local stdio bridge (`pill-router mcp-stdio`) exposing full control-plane parity with strict secret redaction. |
 | `crates/server` | `pill-router` binary, Axum server, three independent optional auth gates, hot config reload, graceful drain, embedded Web Portal (`rust-embed`), CLI (`serve`, `mcp-stdio`, `doctor`, `version`). |
 
-### Grant Feedback Usage Contract (pinned)
+### Grant Feedback Usage Contract (pinned, version 1)
 
-Callers of `POST /v1/grants/antigravity/feedback` may report the token usage of a leased token. Every field below is optional and additive; a request without them behaves, and is answered, exactly as before. Field names are fixed:
+`POST /v1/grants/antigravity/feedback` takes the optional fields below. Send them only to a router whose `GET /v1/capabilities` answers `"grant_feedback_usage": 1` (older routers reject the `usage` outcome with a 400). Every field sits at the top level of the JSON body, next to `account_id` and `outcome`. A body with none of them is handled, and answered, exactly as before: `{"ok": true, "account_id": "...", "locked": <bool>}`.
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `usage` | object | Token usage for the lease, or for one report interval of it. Keys, each an optional non-negative integer (u64), snake_case: `input`, `output`, `cache_read`, `cache_write`, `requests`. Unknown keys are ignored. |
-| `interval_start`, `interval_end` | integer, unix ms | Set both when `usage` covers a report interval rather than the whole lease. |
-| `quotaResetDelay`, `quotaResetTimeStamp` | as sent | Google's raw error fields, camelCase as in Google's error payload. Kept as given (a string as is, anything else as compact JSON, at most 128 characters). When absent, they are read from `reason` or `message` if quoted there. |
-| `message` | string | Raw error text. The router keeps its first 300 characters. |
-| `node` | string | Optional caller node name. It is also accepted on `POST /v1/grants/antigravity`. |
+**Outcomes.** These are the existing `ok`, `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required` and `invalid_argument`, plus:
 
-The router adds up every report it receives, so a caller sends each interval once, and sends either per-interval reports or one whole-lease report, never both. A malformed usage field (negative, fractional, or not a number) is dropped and never fails the report: the `outcome` always applies. The lease is identified by the `access_token` the caller already sends, stored only as a one-way digest. Reports land in the usage study ledger (§10).
+- `usage`: **record-only**. The report is written to the usage study ledger and nothing else happens. It installs or lifts no lock, latch or verification flag, binds or unbinds no session affinity, renews no token, and never starts or ends a limit episode. A body that carries `usage` but no `outcome` is read as `outcome: "usage"`.
+- Interval reports (usage while a lease is still in use) must use `usage`.
+- A lease's final report uses `usage` when the lease ended normally. When it ended in a failure, it uses that failure outcome, which may carry `usage` too: `usage` is accepted with every outcome.
+- `ok` is a health statement about a call that just succeeded. It may lift a verification latch and keeps the session's affinity, so never send it on a delayed batch.
+
+**`usage`**: an object whose keys are each an optional integer from 0 to 2^63−1. Unknown keys are ignored. Any other value (negative, fractional, too large, or not a number) is dropped, and the report's `outcome` still applies. The counts follow the router's own data-plane convention:
+
+| Key | Counts |
+| --- | --- |
+| `input` | Fresh prompt tokens only: prompt tokens **not** served from cache. |
+| `cache_read` | Prompt tokens served from cache. |
+| `cache_write` | Tokens written to cache, summed over every cache-write tier. |
+| `output` | Every generated token, **reasoning included**. |
+| `reasoning` | Reasoning ("thinking") tokens. Informational: already part of `output`. |
+| `requests` | Upstream model calls. |
+
+The total is `input + cache_read + cache_write + output`; `reasoning` is never added on top. Worked example, from Gemini's `usageMetadata`:
+
+| Gemini field | Value |
+| --- | --- |
+| `promptTokenCount` | 1000 |
+| `cachedContentTokenCount` | 800 |
+| `candidatesTokenCount` | 150 |
+| `thoughtsTokenCount` | 50 |
+
+For one call this gives `{"input": 200, "cache_read": 800, "cache_write": 0, "output": 200, "reasoning": 50, "requests": 1}`, a total of 1200.
+
+**`report_id`**: a string of 1 to 64 printable characters (a UUID per report is fine), unique per report. A retry reuses the same `report_id`. A repeated `report_id` for the same account is answered 200 and changes nothing: no row, no lock, no latch. Without `report_id` every report is counted, so retries double-count.
+
+**`interval_start`, `interval_end`**: unix milliseconds. Send both when `usage` covers one report interval rather than the whole lease. Usage counts toward the time (and UTC day) of `interval_start`, else the time of the report. An interval is used only when start ≤ end, end ≤ now + 5 min and start ≥ now − 7 days; otherwise it is dropped and the usage counts at report time. Send per-interval reports or one whole-lease report for a lease, never both: the router adds up every distinct report.
+
+**`access_token`**: the access token the usage was served with. An expired or rotated one is fine. It ties the report to its lease, which is stored only as a one-way digest, never the token.
+
+- An unknown token is no error for an unrestricted API key.
+- A model-restricted key may send an unknown token (for example, a lease pruned after expiry or a router restart) on `usage` reports only. The report is then tied to `account_id` and the key.
+- A token leased to another caller or account is refused (403), as before.
+- Without `access_token`, the report is tied to `account_id` only.
+
+**`quotaResetDelay`, `quotaResetTimeStamp`**: exactly these camelCase names, Google's raw error fields as the lessee received them. On a failure outcome, send them and `message` even when there is no `usage`. A string is kept as is and any other JSON value as compact JSON, cleaned like `message` and cut to 128 characters. When absent, they are read from `reason` or `message` if quoted there.
+
+**`message`**: Google's raw error text. Stored after removing credentials, email addresses, Cloud Code project ids and numbers, and URL query strings and fragments. Whitespace is collapsed, and only the first 300 characters are kept.
+
+**`node`**: the caller's node name, at most 128 characters. It is also accepted on `POST /v1/grants/antigravity`.
+
+Rows record the account id, lease digest, API key id, session digest, node, model and the fields above (§10).
 
 ---
 
