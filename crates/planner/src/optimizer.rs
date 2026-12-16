@@ -1334,7 +1334,7 @@ fn recommendations(
 const SCOPE_NAMES: &[(&str, &str)] = &[
     ("fable", "Fable"),
     ("omelette", "Opus"),
-    ("claude_gpt", "Claude + GPT"),
+    ("claude_gpt", "Third-party models"),
     ("gemini_argon", "Gemini Argon"),
     ("gemini", "Gemini"),
 ];
@@ -1932,7 +1932,7 @@ mod tests {
             ("FABLE", "Fable"),
             ("omelette", "Opus"),
             ("Omelette", "Opus"),
-            ("claude_gpt", "Claude + GPT"),
+            ("claude_gpt", "Third-party models"),
             ("gemini_argon", "Gemini Argon"),
             ("gemini", "Gemini"),
             ("claude_omelette", "Claude Opus"),

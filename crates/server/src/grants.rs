@@ -655,6 +655,14 @@ fn model_verdict(q: &AccountQuota, model: &str, now: DateTime<Utc>) -> QuotaVerd
     }
 }
 
+/// Whether `model` draws from an Antigravity Gemini family (`gemini`,
+/// `gemini_argon`).
+fn is_gemini_model(model: &str) -> bool {
+    pill_router_core::quota::antigravity_lane_of(&pill_router_core::provider::antigravity_family(
+        model,
+    )) == Some(pill_router_core::quota::ANTIGRAVITY_GEMINI)
+}
+
 /// Model-independent verdict over the families Antigravity routes serve on
 /// this account (`served`, its route models), among those metered here. A
 /// family no route serves (e.g. an unused, never-drained `claude_gpt`) must
@@ -701,7 +709,9 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
         if keys.is_empty() {
             match q.missing_family(m) {
                 Some(_) => missing = true,
-                None => unmetered |= authoritative,
+                // Only Gemini is unmetered on such a plan: a served model of
+                // no known family never vouches for the account.
+                None => unmetered |= authoritative && is_gemini_model(m),
             }
             continue;
         }
@@ -1577,13 +1587,25 @@ fn sole_served_family_model(
     account_id: &str,
 ) -> Option<String> {
     let q = s.pool.quotas().get(account_id)?;
+    sole_family_model(&q, &served_models(cfg, account_id))
+}
+
+/// The model of `served` standing for the one family they draw from on `q`
+/// (see [`sole_served_family_model`]). A family the plan excludes
+/// ([`PLAN_NOT_INCLUDED`]) is skipped: a request never drained it.
+fn sole_family_model(q: &AccountQuota, served: &[&str]) -> Option<String> {
     let mut pick: Option<(&str, Vec<Option<String>>)> = None;
-    for m in served_models(cfg, account_id) {
-        let mut scopes: Vec<Option<String>> =
-            q.buckets_for(m).into_iter().map(|k| k.scope).collect();
-        if scopes.is_empty() {
+    for &m in served {
+        let keys = q.buckets_for(m);
+        let excluded = keys.iter().any(|k| {
+            q.buckets
+                .iter()
+                .any(|b| &b.key == k && is_plan_not_included(b))
+        });
+        if keys.is_empty() || excluded {
             continue;
         }
+        let mut scopes: Vec<Option<String>> = keys.into_iter().map(|k| k.scope).collect();
         scopes.sort();
         scopes.dedup();
         match &pick {
@@ -2122,6 +2144,61 @@ mod tests {
         assert!(
             v.eligible && !v.lacks_family,
             "no served model: Gemini is unmetered"
+        );
+    }
+
+    #[test]
+    fn only_gemini_is_unmetered_next_to_a_plan_exclusion() {
+        let now = Utc::now();
+        let soon = now + Duration::hours(3);
+        // A plan exclusion next to a metered, spent Gemini week.
+        let q = quota(vec![
+            pill_router_core::quota::plan_not_included_marker("claude_gpt"),
+            QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+                100.0,
+                Some(soon),
+            ),
+        ]);
+        // A served model of no known family never makes the spent account
+        // look leasable.
+        let v = overall_verdict(&q, &["gemini-4-hydrogen-high", "mystery-model"], now);
+        assert!(!v.eligible, "{v:?}");
+        assert!(v.exhausted);
+        assert_eq!(v.available_at, Some(soon));
+        // Without metered Gemini, a Gemini model is still served unmetered.
+        let unmetered = quota(vec![pill_router_core::quota::plan_not_included_marker(
+            "claude_gpt",
+        )]);
+        let v = overall_verdict(
+            &unmetered,
+            &["gemini-4-hydrogen-high", "mystery-model"],
+            now,
+        );
+        assert!(v.eligible && !v.lacks_family);
+    }
+
+    #[test]
+    fn model_less_feedback_never_picks_a_family_the_plan_excludes() {
+        let marker = pill_router_core::quota::plan_not_included_marker("claude_gpt");
+        // Unmetered Workspace: the only bucketed family is the excluded one.
+        let q = quota(vec![marker.clone()]);
+        assert_eq!(
+            sole_family_model(&q, &["claude-opus-5-5", "gemini-4-hydrogen-high"]),
+            None
+        );
+        // A metered Gemini family next to it is the one a request drained.
+        let q = quota(vec![
+            marker,
+            QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+                40.0,
+                None,
+            ),
+        ]);
+        assert_eq!(
+            sole_family_model(&q, &["claude-opus-5-5", "gemini-4-hydrogen-high"]).as_deref(),
+            Some("gemini-4-hydrogen-high")
         );
     }
 

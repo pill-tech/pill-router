@@ -87,7 +87,7 @@ describe("Accounts", () => {
   test("Antigravity accounts show their family quota", async () => {
     render(<Accounts />)
     const drawer = await openDrawer("Antigravity Ultra #1")
-    const labels = ["Claude + GPT 5h", "Claude + GPT weekly", "Gemini 5h", "Gemini weekly"]
+    const labels = ["Third-party models 5h", "Third-party models weekly", "Gemini 5h", "Gemini weekly"]
     const rows = labels.map((l) => within(drawer).getByText(l))
     // Each family's 5h window sits right above its weekly one.
     rows.slice(1).forEach((row, i) => expect(rows[i]!.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy())

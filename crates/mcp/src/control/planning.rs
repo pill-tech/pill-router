@@ -43,8 +43,6 @@ fn provider_has_api_fallback(
     })
 }
 
-/// `demand_multiplier`: a number (MCP) or its text (HTTP query), finite and
-/// within `0.25..=4`. Absent, `null` or empty text is no multiplier.
 /// The forecast's `provider` argument: a provider (`antigravity`), or an
 /// Antigravity lane shown as its own provider (`antigravity:gemini`,
 /// `antigravity:claude_gpt`), which narrows to that lane as `group` would.
@@ -88,6 +86,8 @@ fn forecast_provider_arg(
     }
 }
 
+/// `demand_multiplier`: a number (MCP) or its text (HTTP query), finite and
+/// within `0.25..=4`. Absent, `null` or empty text is no multiplier.
 fn demand_multiplier_arg(args: &Value) -> Result<Option<f64>, ControlError> {
     let invalid = || {
         ControlError::Invalid(format!(
@@ -251,6 +251,8 @@ impl ControlPlane {
                 "source": resolved.source.label(),
                 "subscription_accounts_available": remaining.len(),
                 "pooled_remaining_pct": truthful["pooled_remaining_pct"],
+                "unmetered_accounts": truthful["unmetered_accounts"],
+                "quota_known": truthful["quota_known"],
                 "api_fallback_providers": api_tiers,
                 "ready_accounts": truthful["ready_accounts"],
                 "waiting_accounts": truthful["waiting_accounts"],

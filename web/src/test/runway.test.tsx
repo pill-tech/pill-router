@@ -119,7 +119,7 @@ describe("Overview lead", () => {
     const behind = leadSentence({ ...snap, providers: [{ ...cap("codex", 40) }, { ...ag, usable_now_pct: 70 }] }, [depleting], 0)!
     expect(behind.others).toEqual([{ provider: "antigravity", label: "Antigravity (Gemini)", text: "70%" }])
     expect(providerLabel(cap("antigravity", 5))).toBe("Antigravity")
-    expect(providerLabel({ provider: "antigravity", active_group: "claude_gpt" })).toBe("Antigravity (Claude + GPT)")
+    expect(providerLabel({ provider: "antigravity", active_group: "claude_gpt" })).toBe("Antigravity (Third-party models)")
   })
 
   test("the overview strip names the active group beside usable now", async () => {

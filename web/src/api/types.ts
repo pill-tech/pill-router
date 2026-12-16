@@ -123,8 +123,12 @@ export type Attention =
 export interface ModelPool {
   model: string
   subscription_accounts_available: number
-  /** Tier-weighted share the model can draw now, 0..100 (skipped accounts count as 0). */
+  /** Tier-weighted share the model can draw now, 0..100 (skipped accounts count as 0; unmetered ones are left out). */
   pooled_remaining_pct: number
+  /** Accounts left out of the pooled share: no quota known for them (an unmetered Workspace plan). */
+  unmetered_accounts?: number
+  /** False when every account behind the model is unmetered: the pooled share is no reading. */
+  quota_known?: boolean
   api_fallback_providers: number
   ready_accounts?: number
   waiting_accounts?: number

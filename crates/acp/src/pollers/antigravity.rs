@@ -470,12 +470,24 @@ fn fill_missing_families(
 /// stored weekly windows that have not reset yet and that the probe does not
 /// report are kept, and when the stored layout has `gemini` but no
 /// `gemini_argon`, the probe's `gemini_argon` windows count as `gemini`.
+/// A stored layout with a plan exclusion and no Gemini window is the
+/// unmetered summary's: the probe's Gemini windows are dropped too, so an
+/// outage never shows a metered-looking Gemini reading.
 fn preserve_summary_layout(
     prior: &[QuotaBucket],
     probe: Vec<QuotaBucket>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<QuotaBucket> {
     let stored = |f: &str| prior.iter().any(|b| b.key.scope.as_deref() == Some(f));
+    let unmetered = prior.iter().any(is_plan_not_included) && !has_gemini(prior);
+    let probe: Vec<QuotaBucket> = if unmetered {
+        probe
+            .into_iter()
+            .filter(|b| !is_gemini_family(b.key.scope.as_deref()))
+            .collect()
+    } else {
+        probe
+    };
     let probe = if stored("gemini") && !stored("gemini_argon") {
         fold_argon_into_gemini(probe, now)
     } else {
@@ -576,17 +588,35 @@ fn has_unmetered_gemini_group(v: &Value) -> bool {
         .any(|g| is_gemini_group(g) && group_has_no_buckets(g))
 }
 
-/// A non-Gemini group with no bucket whose text says it is outside the base
-/// quota and billed pay-as-you-go (a Workspace plan's third-party models).
+/// A non-Gemini group with no bucket that names the third-party models
+/// (third-party, Claude or GPT) and says they are outside the base quota and
+/// billed pay-as-you-go (a Workspace plan's third-party models). An
+/// overages note on any other group is not one.
 fn has_pay_as_you_go_group(v: &Value) -> bool {
     summary_groups(v).into_iter().any(|g| {
         let t = group_text(g);
+        let third_party = t.contains("third-party")
+            || t.contains("third party")
+            || words(&t).iter().any(|w| {
+                w == "3p"
+                    || w.contains("claude")
+                    || w.contains("gpt")
+                    || w == "anthropic"
+                    || w == "openai"
+            });
         !is_gemini_group(g)
             && group_has_no_buckets(g)
+            && third_party
             && (t.contains("pay-as-you-go")
                 || t.contains("pay as you go")
                 || t.contains("not included in base quota"))
     })
+}
+
+/// A summary shaped like a Workspace plan's own answer: an unmetered Gemini
+/// group next to a pay-as-you-go third-party group. No free plan answers so.
+fn is_workspace_summary(v: &Value) -> bool {
+    has_unmetered_gemini_group(v) && has_pay_as_you_go_group(v)
 }
 
 /// Whether a group's text names Gemini 4 Hydrogen as its only Gemini model:
@@ -645,43 +675,73 @@ struct MergedSummary {
     unmetered: bool,
     /// Answers dropped because they answer for another plan.
     dropped: usize,
+    /// The paid plan the answers stand for, when one does (see
+    /// [`merge_endpoint_summaries`]); it wins over a free plan the primary
+    /// endpoint named.
+    plan: Option<String>,
 }
 
 /// Merge the endpoints' quota summaries (endpoint order; `primary` is the
-/// index of the endpoint whose `loadCodeAssist` named `plan_tier`).
+/// index of the endpoint whose `loadCodeAssist` named `plan_tier`; `stored`
+/// is the plan the account last had).
 ///
 /// Google's two endpoints disagree on Google Workspace plans: the endpoint
 /// Antigravity really uses names the paid plan and reports a Gemini group
 /// with no bucket, while the prod endpoint names `free-tier` and reports the
 /// Starter Quota's Hydrogen-only weekly bucket, which is not this plan's
 /// quota. So:
+/// - the plan is paid when any endpoint names a paid plan, when an endpoint
+///   that named no plan answers with the Workspace shape (an unmetered Gemini
+///   group next to a pay-as-you-go third-party group), or, while an endpoint
+///   named no plan, when the stored plan is paid ([`MergedSummary::plan`]);
 /// - an endpoint naming a free plan while the plan is paid is dropped;
-/// - on a Workspace plan (`ws-*`) only endpoints that confirmed that plan
-///   count, and Hydrogen-only groups never do;
-/// - once the primary endpoint reports an unmetered Gemini group, no other
-///   endpoint's Gemini buckets count.
+/// - on a Workspace plan (`ws-*`) an endpoint naming another plan is
+///   dropped, and Hydrogen-only groups never count;
+/// - once an endpoint reports an unmetered Gemini group, no endpoint that
+///   did not confirm a paid plan (nor, when the primary endpoint is the
+///   unmetered one, any other endpoint) adds Gemini buckets.
 ///
 /// An unmetered Gemini group on a Workspace plan (or next to a third-party
 /// group billed pay-as-you-go) makes the summary authoritative: no Gemini
-/// bucket, and the third-party family marked [`PLAN_NOT_INCLUDED`]. A
-/// pay-as-you-go third-party group alone marks that family too.
+/// bucket. The third-party family is marked [`PLAN_NOT_INCLUDED`] on a
+/// Workspace plan with that summary or a pay-as-you-go third-party group,
+/// and on any other plan only when a pay-as-you-go third-party group stands
+/// in for it (no endpoint reported a third-party bucket).
 fn merge_endpoint_summaries(
     plan_tier: Option<&str>,
+    stored: Option<&str>,
     primary: Option<usize>,
     answers: Vec<(usize, EndpointSummary)>,
 ) -> MergedSummary {
     use crate::account_identity::is_unpaid_plan;
-    let paid = plan_tier.is_some_and(|t| !is_unpaid_plan(Some(t)));
-    let workspace = plan_tier.is_some_and(is_workspace_plan_tier);
-    let same_plan = |t: Option<&str>| {
+    let is_paid = |t: &str| !is_unpaid_plan(Some(t));
+    let unnamed = answers.iter().any(|(_, s)| s.tier.is_none());
+    let named_paid = plan_tier
+        .into_iter()
+        .chain(answers.iter().filter_map(|(_, s)| s.tier.as_deref()))
+        .find(|t| is_paid(t));
+    let plan = named_paid
+        .or(stored.filter(|t| unnamed && is_paid(t)))
+        .map(str::to_string);
+    let workspace_shape = answers
+        .iter()
+        .any(|(_, s)| s.tier.is_none() && is_workspace_summary(&s.answer));
+    let paid = plan.is_some() || workspace_shape;
+    let workspace = plan.as_deref().is_some_and(is_workspace_plan_tier);
+    let same_plan = |t: &str| {
         let norm = |s: &str| s.trim().to_ascii_lowercase().replace('-', "_");
-        matches!((t, plan_tier), (Some(a), Some(b)) if norm(a) == norm(b))
+        plan.as_deref().is_some_and(|p| norm(p) == norm(t))
     };
-    let mut out = MergedSummary::default();
-    let mut kept: Vec<(usize, Value)> = Vec::new();
+    let mut out = MergedSummary {
+        plan: plan.clone(),
+        ..Default::default()
+    };
+    // Each kept answer, and whether its own endpoint confirmed a paid plan.
+    let mut kept: Vec<(usize, bool, Value)> = Vec::new();
     for (i, s) in answers {
-        let other_plan = paid && s.tier.as_deref().is_some_and(|t| is_unpaid_plan(Some(t)));
-        let unconfirmed = workspace && !same_plan(s.tier.as_deref());
+        let tier = s.tier.as_deref();
+        let other_plan = paid && tier.is_some_and(|t| !is_paid(t));
+        let unconfirmed = workspace && tier.is_some_and(|t| !same_plan(t));
         if other_plan || unconfirmed {
             out.dropped += 1;
             continue;
@@ -691,20 +751,26 @@ fn merge_endpoint_summaries(
         } else {
             s.answer
         };
-        kept.push((i, v));
+        kept.push((i, tier.is_some_and(is_paid), v));
     }
-    let primary_unmetered = kept
+    let unmetered_at: Vec<usize> = kept
         .iter()
-        .any(|(i, v)| Some(*i) == primary && has_unmetered_gemini_group(v));
-    let gemini_unmetered = paid && kept.iter().any(|(_, v)| has_unmetered_gemini_group(v));
-    let payg = kept.iter().any(|(_, v)| has_pay_as_you_go_group(v));
+        .filter(|(_, _, v)| has_unmetered_gemini_group(v))
+        .map(|(i, _, _)| *i)
+        .collect();
+    let primary_unmetered = primary.is_some_and(|p| unmetered_at.contains(&p));
+    let gemini_unmetered = paid && !unmetered_at.is_empty();
+    let payg = kept.iter().any(|(_, _, v)| has_pay_as_you_go_group(v));
     let lists: Vec<Vec<QuotaBucket>> = kept
         .iter()
-        .map(|(i, v)| {
+        .map(|(i, confirmed, v)| {
             let r = parse_antigravity_quota(v);
             out.validation_required |= r.validation_required;
             out.tier = out.tier.take().or(r.plan_tier);
-            if primary_unmetered && Some(*i) != primary {
+            let unmetered_elsewhere = unmetered_at.iter().any(|u| u != i);
+            let drop_gemini =
+                (primary_unmetered && Some(*i) != primary) || (unmetered_elsewhere && !confirmed);
+            if drop_gemini {
                 r.buckets
                     .into_iter()
                     .filter(|b| !is_gemini_family(b.key.scope.as_deref()))
@@ -717,7 +783,11 @@ fn merge_endpoint_summaries(
     let mut buckets = merge_antigravity_buckets(lists);
     let gemini_metered = has_gemini(&buckets);
     out.unmetered = gemini_unmetered && !gemini_metered && (workspace || payg);
-    if out.unmetered || payg {
+    let third_party_metered = buckets.iter().any(|b| {
+        b.key.scope.as_deref() == Some(ANTIGRAVITY_CLAUDE_GPT) && !is_plan_not_included(b)
+    });
+    let excluded = (workspace && (out.unmetered || payg)) || (payg && !third_party_metered);
+    if excluded {
         buckets.retain(|b| b.key.scope.as_deref() != Some(ANTIGRAVITY_CLAUDE_GPT));
         buckets.push(plan_not_included_marker(ANTIGRAVITY_CLAUDE_GPT));
         buckets.sort_by(|a, b| a.key.cmp(&b.key));
@@ -1332,13 +1402,20 @@ impl AntigravityPoller {
                     Err(e) => return Err(format!("token renewal failed: {e}")),
                 }
             }
-            let merged = merge_endpoint_summaries(plan_tier.as_deref(), primary, answers);
+            let merged = merge_endpoint_summaries(
+                plan_tier.as_deref(),
+                Some(account.plan_tier.as_str()).filter(|t| !t.trim().is_empty()),
+                primary,
+                answers,
+            );
             if merged.dropped > 0 {
                 tracing::debug!(account = %account.id, plan = ?plan_tier, dropped = merged.dropped, "antigravity quota summaries answering for another plan were ignored");
             }
             let buckets = merged.buckets;
             let validation_required = validation || merged.validation_required;
-            let plan_tier = plan_tier.or(merged.tier);
+            // A paid plan the answers stand for wins over a free plan the
+            // primary endpoint named (its paid twin may have failed to answer).
+            let plan_tier = merged.plan.or(plan_tier).or(merged.tier);
             if buckets.is_empty() {
                 if validation_required {
                     return Ok(SummaryPoll {
@@ -3462,6 +3539,7 @@ mod tests {
         let ws = "ws-gemini-teams-premium-tier";
         let m = merge_endpoint_summaries(
             Some(ws),
+            None,
             Some(0),
             vec![
                 (0, ep(Some(ws), workspace_daily())),
@@ -3483,6 +3561,7 @@ mod tests {
         // Workspace plan only counts endpoints that confirmed it.
         let m = merge_endpoint_summaries(
             Some(ws),
+            None,
             Some(0),
             vec![
                 (0, ep(Some(ws), workspace_daily())),
@@ -3495,6 +3574,7 @@ mod tests {
         // Even confirmed, a Hydrogen-only group is the Starter Quota.
         let m = merge_endpoint_summaries(
             Some(ws),
+            None,
             Some(0),
             vec![
                 (0, ep(Some(ws), workspace_daily())),
@@ -3517,6 +3597,7 @@ mod tests {
         ]});
         let m = merge_endpoint_summaries(
             Some("g1-ultra-tier"),
+            None,
             Some(0),
             vec![
                 (0, ep(Some("g1-ultra-tier"), ultra.clone())),
@@ -3535,6 +3616,7 @@ mod tests {
         // Both endpoints on the same plan still merge as before.
         let m = merge_endpoint_summaries(
             Some("g1-ultra-tier"),
+            None,
             Some(0),
             vec![
                 (0, ep(Some("g1-ultra-tier"), ultra.clone())),
@@ -3550,6 +3632,7 @@ mod tests {
         // unmetered next to pay-as-you-go third-party models.
         let m = merge_endpoint_summaries(
             Some("g1-pro-tier"),
+            None,
             Some(0),
             vec![
                 (0, ep(Some("g1-pro-tier"), workspace_daily())),
@@ -3569,13 +3652,139 @@ mod tests {
             bucket("family_five_hour:claude_gpt", 0.0, None),
             bucket("family_five_hour:gemini", 10.0, None),
         ];
-        let m = preserve_summary_layout(&prior, probe, now);
+        // The stored layout is the unmetered summary's (an exclusion, no
+        // Gemini window): the probe's Gemini reading is dropped too.
+        let m = preserve_summary_layout(&prior, probe.clone(), now);
+        let keys: Vec<String> = m.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(keys, vec!["family_seven_day:claude_gpt"]);
+        assert!(is_plan_not_included(&m[0]));
+
+        // A metered Gemini layout next to the exclusion keeps the probe's
+        // Gemini windows.
+        let mut metered = prior.clone();
+        metered.push(bucket("family_five_hour:gemini", 0.0, None));
+        let m = preserve_summary_layout(&metered, probe, now);
         let keys: Vec<String> = m.iter().map(|b| b.key.to_string()).collect();
         assert_eq!(
             keys,
             vec!["family_five_hour:gemini", "family_seven_day:claude_gpt"]
         );
         assert!(is_plan_not_included(&m[1]));
+    }
+
+    #[test]
+    fn an_overages_group_never_wipes_a_paid_plans_third_party_quota() {
+        // An Ultra summary with real Claude/GPT buckets plus an extra
+        // bucketless group billed pay-as-you-go.
+        let ultra = json!({"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.5,
+                 "resetTime": "2099-01-03T00:00:00Z"}]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.8,
+                 "resetTime": "2099-01-03T00:00:00Z"}]},
+            {"displayName": "Third-Party Overages",
+             "description": "Claude and GPT usage beyond your quota is billed pay-as-you-go."}
+        ]});
+        let tier = Some("g1-ultra-tier");
+        let m = merge_endpoint_summaries(tier, None, Some(0), vec![(0, ep(tier, ultra.clone()))]);
+        assert!(!m.unmetered);
+        let third = m
+            .buckets
+            .iter()
+            .find(|b| b.key.to_string() == "family_seven_day:claude_gpt")
+            .unwrap();
+        assert!(!is_plan_not_included(third));
+        assert!(third.eligible);
+        assert!((third.used_pct - 20.0).abs() < 1e-9);
+        assert!(has_gemini(&m.buckets));
+
+        // An overages note that names no third-party model is not one.
+        let gemini_overages = json!({"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.5,
+                 "resetTime": "2099-01-03T00:00:00Z"}]},
+            {"displayName": "Overages", "description": "Billed pay-as-you-go."}
+        ]});
+        let m = merge_endpoint_summaries(tier, None, Some(0), vec![(0, ep(tier, gemini_overages))]);
+        assert!(m.buckets.iter().all(|b| !is_plan_not_included(b)));
+
+        // On a Workspace plan the pay-as-you-go group still excludes the
+        // third-party models, whatever else is reported.
+        let ws = Some("ws-gemini-teams-premium-tier");
+        let m = merge_endpoint_summaries(ws, None, Some(0), vec![(0, ep(ws, ultra))]);
+        let third = m
+            .buckets
+            .iter()
+            .find(|b| b.key.scope.as_deref() == Some(ANTIGRAVITY_CLAUDE_GPT))
+            .unwrap();
+        assert!(is_plan_not_included(third));
+    }
+
+    #[test]
+    fn a_failed_daily_plan_lookup_never_brings_back_the_starter_quota() {
+        // Daily's loadCodeAssist failed while its summary answered; prod
+        // named `free-tier` (and won the plan) with the Starter Quota.
+        let m = merge_endpoint_summaries(
+            Some("free-tier"),
+            None,
+            Some(1),
+            vec![
+                (0, ep(None, workspace_daily())),
+                (1, ep(Some("free-tier"), starter_quota())),
+            ],
+        );
+        assert!(!has_gemini(&m.buckets), "{:?}", m.buckets);
+        assert!(m.unmetered);
+        assert_eq!(m.dropped, 1);
+        let keys: Vec<String> = m.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(keys, vec!["family_seven_day:claude_gpt"]);
+
+        // The stored Workspace plan stands while daily names none, and wins
+        // over prod's `free-tier`.
+        let ws = "ws-gemini-teams-premium-tier";
+        let m = merge_endpoint_summaries(
+            Some("free-tier"),
+            Some(ws),
+            Some(1),
+            vec![
+                (0, ep(None, workspace_daily())),
+                (1, ep(Some("free-tier"), starter_quota())),
+            ],
+        );
+        assert!(!has_gemini(&m.buckets));
+        assert!(m.unmetered);
+        assert_eq!(m.plan.as_deref(), Some(ws));
+
+        // Daily named the Workspace plan while prod's loadCodeAssist won
+        // with `free-tier`: any endpoint's paid plan counts.
+        let m = merge_endpoint_summaries(
+            Some("free-tier"),
+            None,
+            Some(1),
+            vec![
+                (0, ep(Some(ws), workspace_daily())),
+                (1, ep(Some("free-tier"), starter_quota())),
+            ],
+        );
+        assert!(!has_gemini(&m.buckets));
+        assert!(m.unmetered);
+        assert_eq!(m.plan.as_deref(), Some(ws));
+
+        // A really free account (both endpoints say so) keeps its Starter
+        // Quota, whatever plan was stored.
+        let m = merge_endpoint_summaries(
+            Some("free-tier"),
+            Some(ws),
+            Some(0),
+            vec![
+                (0, ep(Some("free-tier"), starter_quota())),
+                (1, ep(Some("free-tier"), starter_quota())),
+            ],
+        );
+        assert!(has_gemini(&m.buckets));
+        assert!(!m.unmetered);
+        assert_eq!(m.plan, None);
     }
 
     #[test]

@@ -600,7 +600,7 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
       ineligible_reason: eligible ? null : "EXHAUSTED:5h",
     })
     const waiting: AccountCapacity = { ...base, provider: "antigravity", families: [fam("gemini", 60, false), fam("claude_gpt", 70, true)], exhausted_scopes: ["gemini"] }
-    expect(scopeDivergence(waiting)).toBe("Gemini waiting · Claude + GPT ready")
+    expect(scopeDivergence(waiting)).toBe("Gemini waiting · Third-party models ready")
     const gone: AccountCapacity = { ...waiting, families: [fam("gemini", 0, false), fam("claude_gpt", 70, true)] }
     expect(scopeDivergence(gone)).toMatch(/^Gemini spent · /)
   })

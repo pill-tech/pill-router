@@ -9,8 +9,8 @@ describe("format", () => {
     expect(bucketLabel("scoped_weekly:fable")).toBe("Fable weekly")
     expect(bucketLabel("family_seven_day:gemini_argon")).toBe("Gemini Argon weekly")
     expect(bucketLabel("family_seven_day:gemini")).toBe("Gemini weekly")
-    expect(bucketLabel("family_seven_day:claude_gpt")).toBe("Claude + GPT weekly")
-    expect(bucketLabel("family_five_hour:claude_gpt")).toBe("Claude + GPT 5h")
+    expect(bucketLabel("family_seven_day:claude_gpt")).toBe("Third-party models weekly")
+    expect(bucketLabel("family_five_hour:claude_gpt")).toBe("Third-party models 5h")
     expect(bucketLabel("family_seven_day:imagen_pro")).toBe("Imagen pro weekly")
     expect(bucketLabel("scoped_weekly:omelette")).toBe("Opus weekly")
     expect(bucketLabel("scoped_weekly:Omelette")).toBe("Opus weekly")
@@ -22,7 +22,7 @@ describe("format", () => {
     expect(scopeName("Omelette")).toBe("Opus")
     expect(scopeName("Fable")).toBe("Fable")
     expect(scopeName("fable")).toBe("Fable")
-    expect(scopeName("Claude_GPT")).toBe("Claude + GPT")
+    expect(scopeName("Claude_GPT")).toBe("Third-party models")
     expect(scopeName("omelette_4.6")).toBe("Opus 4.6")
     expect(scopeName("imagen_pro")).toBe("Imagen pro")
     expect(scopeName("constructor")).toBe("Constructor")
@@ -84,9 +84,9 @@ describe("format", () => {
   })
 
   test("a plan refusal reads in plain English, with or without its detail", () => {
-    expect(skipReason("MODEL_UNSUPPORTED")).toBe("Plan doesn't include this model")
+    expect(skipReason("MODEL_UNSUPPORTED")).toBe("Model not on this plan")
     expect(skipReason("MODEL_UNSUPPORTED:plan does not include this model (model_not_in_accessible_catalog)")).toBe(
-      "Plan doesn't include this model"
+      "Model not on this plan"
     )
   })
 
@@ -111,7 +111,7 @@ describe("format", () => {
   })
 
   test("a quota family the account lacks reads as its family name", () => {
-    expect(skipReason("INELIGIBLE:claude_gpt")).toBe("Not eligible (Claude + GPT)")
+    expect(skipReason("INELIGIBLE:claude_gpt")).toBe("Not eligible (Third-party models)")
     expect(skipReason("INELIGIBLE:gemini")).toBe("Not eligible (Gemini)")
     expect(skipReason("INELIGIBLE:gemini_argon")).toBe("Not eligible (Gemini)")
   })

@@ -62,7 +62,7 @@ pub fn plain_skip_reason(code: &str) -> &'static str {
         }
         // A plan without the model's family at all (a Workspace plan
         // without Claude + GPT), as the portal words it.
-        "INELIGIBLE" if rest == "CLAUDE_GPT" => "Not eligible (Claude + GPT)",
+        "INELIGIBLE" if rest == "CLAUDE_GPT" => "Not eligible (Third-party models)",
         "INELIGIBLE" if rest == "GEMINI" || rest == "GEMINI_ARGON" => "Not eligible (Gemini)",
         _ if upper.starts_with("INELIGIBLE") => "Not available right now",
         _ => "Unavailable",
@@ -554,23 +554,7 @@ impl ControlPlane {
                 }
             }
         }
-        let weight: f64 = members.iter().map(|a| a.tier_weight).sum();
-        let pooled = if weight > 0.0 {
-            members
-                .iter()
-                .map(|a| {
-                    // Only a ready account the router would pick counts.
-                    let usable = match remaining.get(&a.account_id) {
-                        Some(r) if a.state == AccountState::Ready => *r,
-                        _ => 0.0,
-                    };
-                    a.tier_weight * usable.clamp(0.0, 100.0)
-                })
-                .sum::<f64>()
-                / weight
-        } else {
-            0.0
-        };
+        let (pooled, unmetered) = pooled_share(&members, &remaining);
         let ready = members
             .iter()
             .filter(|a| remaining.contains_key(&a.account_id) && a.state == AccountState::Ready)
@@ -583,6 +567,8 @@ impl ControlPlane {
             .count();
         json!({
             "pooled_remaining_pct": (pooled * 10.0).round() / 10.0,
+            "unmetered_accounts": unmetered,
+            "quota_known": unmetered == 0 || unmetered < members.len(),
             "ready_accounts": ready,
             "waiting_accounts": waiting,
             "next_account_id": next,
@@ -833,9 +819,90 @@ impl ControlPlane {
     }
 }
 
+/// The tier-weighted share `members` can draw now (`remaining`, each
+/// candidate's router share; only a ready account the router would pick
+/// counts), and how many members it leaves out: an Antigravity account with
+/// no quota known (an unmetered Workspace plan, or one not polled yet) has
+/// no share to pool, so it neither inflates a spent pool nor dilutes a full
+/// one, as in the capacity lanes.
+fn pooled_share(members: &[&AccountCapacity], remaining: &HashMap<String, f64>) -> (f64, usize) {
+    let metered: Vec<&AccountCapacity> = members
+        .iter()
+        .copied()
+        .filter(|a| a.provider != SubscriptionProvider::Antigravity || a.quota_known)
+        .collect();
+    let unmetered = members.len() - metered.len();
+    let weight: f64 = metered.iter().map(|a| a.tier_weight).sum();
+    if weight <= 0.0 {
+        return (0.0, unmetered);
+    }
+    let pooled = metered
+        .iter()
+        .map(|a| {
+            let usable = match remaining.get(&a.account_id) {
+                Some(r) if a.state == AccountState::Ready => *r,
+                _ => 0.0,
+            };
+            a.tier_weight * usable.clamp(0.0, 100.0)
+        })
+        .sum::<f64>()
+        / weight;
+    (pooled, unmetered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn member(id: &str, provider: &str, quota_known: bool, state: &str) -> AccountCapacity {
+        serde_json::from_value(json!({
+            "account_id": id, "label": id, "provider": provider, "plan_tier": "",
+            "enabled": true, "tier_weight": 1.0, "calibrated": false,
+            "calibration_source": "nominal", "quota_known": quota_known,
+            "state": state, "low": false, "usable_now_pct": 0.0,
+            "trapped_week_pct": 0.0, "unlock_adds_pct": 0.0,
+            "scoped_caps": [], "families": [], "exhausted_scopes": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn pooled_share_leaves_unmetered_antigravity_accounts_out() {
+        // Ten spent Ultra accounts and five unmetered Workspace accounts:
+        // the router gives the Workspace ones 100% for Gemini.
+        let mut accounts = Vec::new();
+        let mut remaining = HashMap::new();
+        for i in 0..10 {
+            accounts.push(member(
+                &format!("ultra-{i}"),
+                "antigravity",
+                true,
+                "week_spent",
+            ));
+        }
+        for i in 0..5 {
+            let id = format!("ws-{i}");
+            remaining.insert(id.clone(), 100.0);
+            accounts.push(member(&id, "antigravity", false, "ready"));
+        }
+        let members: Vec<&AccountCapacity> = accounts.iter().collect();
+        let (pooled, unmetered) = pooled_share(&members, &remaining);
+        assert_eq!(pooled, 0.0, "never the 33.3% an unmetered plan made up");
+        assert_eq!(unmetered, 5);
+
+        // A full metered account is not diluted by them either.
+        remaining.insert("ultra-0".into(), 100.0);
+        accounts[0] = member("ultra-0", "antigravity", true, "ready");
+        let members: Vec<&AccountCapacity> = accounts.iter().collect();
+        let (pooled, _) = pooled_share(&members, &remaining);
+        assert!((pooled - 10.0).abs() < 1e-9, "{pooled}");
+
+        // Other providers pool as before, quota known or not.
+        let cc = [member("cc", "claude_code", false, "ready")];
+        let remaining = HashMap::from([("cc".to_string(), 70.0)]);
+        let members: Vec<&AccountCapacity> = cc.iter().collect();
+        assert_eq!(pooled_share(&members, &remaining), (70.0, 0));
+    }
 
     #[test]
     fn plain_reasons_cover_router_and_pool_codes() {
@@ -858,7 +925,7 @@ mod tests {
             ("NO_KEYS", "No API key"),
             ("MODEL_UNSUPPORTED:not on plan", "Model not on this plan"),
             ("INELIGIBLE:five_hour", "Not available right now"),
-            ("INELIGIBLE:claude_gpt", "Not eligible (Claude + GPT)"),
+            ("INELIGIBLE:claude_gpt", "Not eligible (Third-party models)"),
             ("PLAN_NOT_INCLUDED", "Model not on this plan"),
             ("INELIGIBLE:gemini", "Not eligible (Gemini)"),
             ("INELIGIBLE:gemini_argon", "Not eligible (Gemini)"),

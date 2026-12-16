@@ -2,7 +2,7 @@ import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, 
 import { Toggle } from "@ui-sdk/react/toggle"
 import { del, patch, post } from "../api/client"
 import type { Account, AccountCapacity, QuotaBucket, RoutingPriority, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
-import { PRIORITY_WORD, isResting, isStale, shortFill, weekFill, type BarFill } from "../lib/capacity"
+import { PLAN_NOT_INCLUDED, PRIORITY_WORD, isResting, isStale, shortFill, weekFill, type BarFill } from "../lib/capacity"
 import { ago, bucketLabel, clamp, compact, compareBuckets, httpOauthAllowed, pct, plural, ratioPct, scopeName, skipReason, until, when } from "../lib/format"
 import { resetEffect, spendReset } from "../lib/resets"
 import { invalidate, useResource } from "../lib/resource"
@@ -154,6 +154,16 @@ export function AccountDrawer({
               ) : (
                 buckets.map((b) => {
                   const kind = b.key.split(":")[0] ?? ""
+                  if (b.eligible === false && b.ineligible_reason === PLAN_NOT_INCLUDED) {
+                    // A family the plan leaves out is no quota: no share, no bar, only why.
+                    const scope = b.key.split(":")[1]
+                    return (
+                      <div className="drw-bucket" key={b.key}>
+                        <span className="n">{scope ? scopeName(scope) : bucketLabel(b.key, a.provider)}</span>
+                        <span className="sub">{skipReason(PLAN_NOT_INCLUDED)}</span>
+                      </div>
+                    )
+                  }
                   const f = bucketFill(b, cap, now)
                   const expired = b.resets_at ? Date.parse(b.resets_at) <= now : false
                   const left = expired ? 100 : clamp(100 - b.used_pct)

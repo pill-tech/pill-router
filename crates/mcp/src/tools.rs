@@ -29,8 +29,38 @@ fn empty() -> Value {
     json!({"type": "object", "properties": {}, "additionalProperties": false})
 }
 
+fn provider_names() -> Vec<String> {
+    pill_router_core::SubscriptionProvider::ALL
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect()
+}
+
 fn provider_enum() -> Value {
-    json!({"type": "string", "enum": ["claude_code", "codex", "antigravity", "muse"]})
+    json!({"type": "string", "enum": provider_names()})
+}
+
+/// [`provider_enum`] plus each Antigravity lane shown as its own provider
+/// (`antigravity:gemini`, `antigravity:claude_gpt`), next to `antigravity`.
+fn forecast_provider_enum() -> Value {
+    let ag = pill_router_core::SubscriptionProvider::Antigravity.as_str();
+    let mut names = Vec::new();
+    for p in provider_names() {
+        let lanes = p == ag;
+        names.push(p);
+        if lanes {
+            names.extend(
+                pill_router_core::quota::ANTIGRAVITY_LANES
+                    .iter()
+                    .map(|l| format!("{ag}:{l}")),
+            );
+        }
+    }
+    json!({
+        "type": "string",
+        "enum": names,
+        "description": "A provider, or one Antigravity lane (antigravity:gemini, antigravity:claude_gpt) as its own provider."
+    })
 }
 
 fn strategy_enum() -> Value {
@@ -139,7 +169,7 @@ pub const TOOLS: &[ToolDef] = &[
             json!({"type": "object", "properties": {
                 "horizon_hours": {"type": "integer", "minimum": 1, "maximum": 720, "description": "Exact horizon in hours (e.g. 24, 48, 168, 336); wins over days."},
                 "days": {"type": "integer", "minimum": 1, "maximum": 30},
-                "provider": {"type": "string", "enum": ["claude_code", "codex", "antigravity", "antigravity:gemini", "antigravity:claude_gpt", "muse"], "description": "A provider, or one Antigravity lane (antigravity:gemini, antigravity:claude_gpt) as its own provider."},
+                "provider": forecast_provider_enum(),
                 "group": {"type": "string", "description": "Model group: a scoped weekly allowance (e.g. opus) or an Antigravity family (e.g. gemini)."},
                 "demand_multiplier": {"type": "number", "minimum": 0.25, "maximum": 4.0, "description": "What-if: scale forecast demand (e.g. 1.5 for 50% more work)."},
                 "offline_accounts": {"type": "array", "items": {"type": "string"}, "description": "What-if: account ids to simulate as offline."},
@@ -346,4 +376,39 @@ pub const TOOLS: &[ToolDef] = &[
 
 pub fn find(name: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|t| t.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forecast_providers_extend_the_provider_enum_with_antigravity_lanes() {
+        let base = provider_enum()["enum"].clone();
+        let forecast = forecast_provider_enum()["enum"].clone();
+        let base: Vec<&str> = base
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let forecast: Vec<&str> = forecast
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(base, ["claude_code", "codex", "antigravity", "muse"]);
+        assert_eq!(
+            forecast,
+            [
+                "claude_code",
+                "codex",
+                "antigravity",
+                "antigravity:gemini",
+                "antigravity:claude_gpt",
+                "muse"
+            ]
+        );
+    }
 }

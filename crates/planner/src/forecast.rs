@@ -1572,10 +1572,13 @@ pub fn build_detailed_forecast(
         };
         let wasted = (e.recovered_usd - e.usable_usd).max(0.0);
         for si in swims {
+            // Tagged with the swimlane's lane, so an account with one
+            // swimlane per Antigravity lane lists each once, in its lane.
+            let group = swimlanes[si].group.clone();
             swimlanes[si].events.push(SwimlaneEvent {
                 at: e.at,
                 kind: ForecastEventKind::GrantRedeem,
-                group: None,
+                group,
                 adds_pct: pct(e.recovered_usd).min(100.0),
                 wasted_pct: pct(wasted).min(100.0),
                 wasted_usd: r2(wasted),
@@ -1611,10 +1614,11 @@ pub fn build_detailed_forecast(
         let (wasted, _) = recoverable(at_exp, &g.grant);
         let cap = world.accounts[ai].cap_7d_usd;
         for si in swims {
+            let group = swimlanes[si].group.clone();
             swimlanes[si].events.push(SwimlaneEvent {
                 at: exp,
                 kind: ForecastEventKind::GrantExpire,
-                group: None,
+                group,
                 adds_pct: 0.0,
                 wasted_pct: if cap > 0.0 {
                     r1((100.0 * wasted / cap).min(100.0))

@@ -91,7 +91,7 @@ describe("lane keys and names", () => {
     expect(laneName("antigravity", "claude_gpt")).toBe("Antigravity (Third-party models)")
     expect(providerLabel({ provider: "antigravity", group: "claude_gpt", active_group: "claude_gpt" })).toBe("Antigravity (Third-party models)")
     // Older routers: one Antigravity pool named after the group carrying its demand.
-    expect(providerLabel({ provider: "antigravity", active_group: "claude_gpt" })).toBe("Antigravity (Claude + GPT)")
+    expect(providerLabel({ provider: "antigravity", active_group: "claude_gpt" })).toBe("Antigravity (Third-party models)")
     expect(providerLabel({ provider: "claude_code" }, true)).toBe("Claude Code")
   })
 

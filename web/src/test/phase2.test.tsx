@@ -417,11 +417,11 @@ describe("model-group wording and the strip's next unlock", () => {
   test("a group behind a full 5h window is waiting; a provider flag is unavailable; a gone week is spent", () => {
     const open = fam("claude_gpt", {})
     const five = fam("gemini", { short_left_pct: 0, usable_now_pct: 0, trapped_week_pct: 60, week_left_pct: 60, eligible: false, ineligible_reason: "EXHAUSTED:5h" })
-    expect(scopeDivergence({ ...base, families: [five, open], exhausted_scopes: ["gemini"] })).toBe("Gemini waiting · Claude + GPT ready")
+    expect(scopeDivergence({ ...base, families: [five, open], exhausted_scopes: ["gemini"] })).toBe("Gemini waiting · Third-party models ready")
     const flagged = fam("gemini", { usable_now_pct: 0, eligible: false, ineligible_reason: "PLAN_BLOCKED" })
-    expect(scopeDivergence({ ...base, families: [flagged, open], exhausted_scopes: ["gemini"] })).toBe("Gemini unavailable · Claude + GPT ready")
+    expect(scopeDivergence({ ...base, families: [flagged, open], exhausted_scopes: ["gemini"] })).toBe("Gemini unavailable · Third-party models ready")
     const gone = fam("gemini", { week_left_pct: 0, usable_now_pct: 0, eligible: false, ineligible_reason: "EXHAUSTED:week" })
-    expect(scopeDivergence({ ...base, families: [gone, open], exhausted_scopes: ["gemini"] })).toBe("Gemini spent · Claude + GPT ready")
+    expect(scopeDivergence({ ...base, families: [gone, open], exhausted_scopes: ["gemini"] })).toBe("Gemini spent · Third-party models ready")
     expect(scopeDivergence({ ...base, families: [gone, five, flagged, open].slice(0, 2), exhausted_scopes: ["gemini"] })).toMatch(/^Gemini spent/)
   })
 

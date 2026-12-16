@@ -57,7 +57,7 @@ export const STRATEGIES = Object.keys(strategyName) as Strategy[]
 const SCOPE_NAMES = new Map<string, string>([
   ["fable", "Fable"],
   ["omelette", "Opus"],
-  ["claude_gpt", "Claude + GPT"],
+  ["claude_gpt", "Third-party models"],
   ["gemini_argon", "Gemini Argon"],
   ["gemini", "Gemini"],
 ])
@@ -264,8 +264,8 @@ function ineligibleLabel(detail: string): string {
 
 export function skipReason(code: string): string {
   // Lock details can hold raw upstream bodies: never shown here.
-  if (codeDetail(code, "MODEL_UNSUPPORTED") !== null) return "Plan doesn't include this model"
-  if (codeDetail(code, "PLAN_NOT_INCLUDED") !== null) return "Model not on this plan"
+  // One wording for a model the plan leaves out, however the router says so.
+  if (codeDetail(code, "MODEL_UNSUPPORTED") !== null || codeDetail(code, "PLAN_NOT_INCLUDED") !== null) return "Model not on this plan"
   if (codeDetail(code, "LOCKED:Hard") !== null) return "Out of quota"
   if (codeDetail(code, "LOCKED:Transient") !== null) return "Cooling down"
   const exhausted = codeDetail(code, "EXHAUSTED")

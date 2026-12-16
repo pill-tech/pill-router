@@ -607,6 +607,44 @@ fn inactive_account_emits_no_natural_reset_unlocks() {
 }
 
 #[test]
+fn antigravity_grant_events_follow_each_swimlanes_lane() {
+    let ag = SubscriptionProvider::Antigravity;
+    let mut q = AccountQuota::new("g1", ag, now());
+    for fam in ["gemini", "claude_gpt"] {
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, fam),
+            60.0,
+            Some(now() + Duration::hours(120)),
+        ));
+    }
+    let mut g = grant("g", "g1");
+    g.provider = ag;
+    g.clears = vec![GrantClears::SevenDay];
+    g.expires_at = Some(now() + Duration::hours(30));
+    let mut i = input(vec![account("g1", ag, "")], vec![q], vec![g], vec![]);
+    i.policy.per_grant.insert("g".into(), ConsumeMode::Hold);
+    i.horizon_hours = Some(48);
+    let f = detailed(&i);
+    assert_eq!(f.swimlanes.len(), 2, "{:?}", f.swimlanes);
+    for s in &f.swimlanes {
+        let grant_events: Vec<_> = s
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    ForecastEventKind::GrantExpire | ForecastEventKind::GrantRedeem
+                )
+            })
+            .collect();
+        assert!(!grant_events.is_empty(), "{s:?}");
+        for e in grant_events {
+            assert_eq!(e.group, s.group, "{e:?} in the {:?} swimlane", s.group);
+        }
+    }
+}
+
+#[test]
 fn antigravity_waste_risk_reads_the_account_share() {
     let ag = SubscriptionProvider::Antigravity;
     let mut q = AccountQuota::new("g1", ag, now());

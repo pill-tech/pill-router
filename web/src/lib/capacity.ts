@@ -297,7 +297,12 @@ export function laneOfFamily(provider: Provider, family: string | null | undefin
   return Object.keys(LANE_FAMILIES).find((lane) => LANE_FAMILIES[lane]!.includes(f)) ?? null
 }
 
-/** The Antigravity lane a model is served from: Gemini models on `gemini`, Claude and GPT on `claude_gpt`. */
+/**
+ * The Antigravity lane a model is served from: Gemini models on `gemini`, every other model on `claude_gpt`.
+ * Antigravity serves only Gemini, Claude and GPT models today, so "not Gemini" is the third-party lane. The
+ * router's own runways count demand of no known family in neither lane (`antigravity_lane_of` in
+ * `crates/core/src/quota.rs`); if Antigravity ever serves another family, give it a lane there and here.
+ */
 export function laneOfModel(model: string): string {
   return /gemini/i.test(model) ? "gemini" : "claude_gpt"
 }
