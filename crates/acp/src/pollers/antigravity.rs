@@ -477,8 +477,9 @@ fn fill_missing_families(
 ///
 /// On a Workspace plan (`workspace`) Gemini is read from the summary and the
 /// per-model quota only, never from the probe (its Gemini reading is not the
-/// plan's quota): the probe's Gemini windows are dropped and the stored
-/// ones of either kind are kept until they reset.
+/// plan's quota): the probe's Gemini windows are dropped, and the stored
+/// weekly windows and per-model windows ([`unreset_gemini_windows`]) are
+/// kept until they reset.
 fn preserve_summary_layout(
     prior: &[QuotaBucket],
     probe: Vec<QuotaBucket>,
@@ -510,11 +511,7 @@ fn preserve_summary_layout(
         .cloned()
         .collect();
     if workspace {
-        weekly.extend(
-            unreset_gemini_windows(prior, now)
-                .into_iter()
-                .filter(|b| b.key.kind != BucketKind::FamilySevenDay),
-        );
+        weekly.extend(unreset_gemini_windows(prior, now));
     }
     let excluded: Vec<QuotaBucket> = prior
         .iter()
@@ -695,8 +692,12 @@ fn answer_kind(a: &CloudCodeAnswer) -> String {
     }
 }
 
-/// Stored Gemini windows (either kind) whose reset is still ahead: what a
-/// Workspace plan's per-model quota last said, kept while it can't be read.
+/// Stored current-window ([`BucketKind::FamilyFiveHour`]) Gemini windows
+/// whose reset is still ahead: what a Workspace plan's per-model quota last
+/// said ([`workspace_gemini_windows`] writes no other kind), kept while it
+/// can't be read. A weekly Gemini window on a Workspace plan never came from
+/// the per-model quota (it is the free-tier Starter Quota an older router
+/// stored), so it is never brought back.
 fn unreset_gemini_windows(
     prior: &[QuotaBucket],
     now: chrono::DateTime<chrono::Utc>,
@@ -704,7 +705,9 @@ fn unreset_gemini_windows(
     prior
         .iter()
         .filter(|b| {
-            is_gemini_family(b.key.scope.as_deref()) && b.resets_at.is_some_and(|r| r > now)
+            b.key.kind == BucketKind::FamilyFiveHour
+                && is_gemini_family(b.key.scope.as_deref())
+                && b.resets_at.is_some_and(|r| r > now)
         })
         .cloned()
         .collect()
@@ -886,6 +889,19 @@ fn merge_endpoint_summaries(
 /// A window's used percentage and reset.
 type UseAndReset = (f64, Option<chrono::DateTime<chrono::Utc>>);
 
+/// A window nobody has started: 0% used with its reset floating a full week
+/// ahead (the Starter Quota's shape, see `only_unstarted_weekly_gemini`).
+fn unstarted_window(
+    used: f64,
+    resets: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    used <= 0.0
+        && resets.is_some_and(|r| {
+            r >= now + chrono::Duration::hours(super::poll_loop::UNSTARTED_WEEK_MIN_AHEAD_HOURS)
+        })
+}
+
 /// Gemini windows from a `retrieveUserQuota` answer
 /// (`buckets[]{modelId, remainingFraction, remainingAmount, resetTime,
 /// tokenType}`), one per family. Every per-model window is the family's
@@ -899,23 +915,29 @@ type UseAndReset = (f64, Option<chrono::DateTime<chrono::Utc>>);
 /// Workspace plan. Flagship windows (`gemini_argon`) stay their own only
 /// next to a `gemini` window; alone they count as `gemini`, so the other
 /// Gemini models are never judged as having no quota.
+///
+/// The free-tier Starter Quota Google shows a Workspace account is never
+/// the plan's quota (as on the summary path, [`hydrogen_only_group`]): an
+/// answer whose only Gemini model is Hydrogen gives no window, and neither
+/// does a window nobody has started ([`unstarted_window`]).
 fn workspace_gemini_windows(v: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<QuotaBucket> {
     let Some(items) = first(v, &["buckets", "quotas"]).and_then(Value::as_array) else {
         return Vec::new();
     };
+    let gemini_models: Vec<(String, &Value)> = items
+        .iter()
+        .filter_map(|b| {
+            let model = first(b, &["modelId", "model_id", "model"]).and_then(Value::as_str)?;
+            (!internal_model(model, b, None) && is_gemini_family(Some(&antigravity_family(model))))
+                .then(|| (model.to_ascii_lowercase(), b))
+        })
+        .collect();
+    if gemini_models.iter().all(|(m, _)| m.contains("hydrogen")) {
+        return Vec::new();
+    }
     let mut best: BTreeMap<String, UseAndReset> = BTreeMap::new();
-    for b in items {
-        let Some(model) = first(b, &["modelId", "model_id", "model"]).and_then(Value::as_str)
-        else {
-            continue;
-        };
-        if internal_model(model, b, None) {
-            continue;
-        }
-        let family = antigravity_family(model);
-        if !is_gemini_family(Some(&family)) {
-            continue;
-        }
+    for (model, b) in gemini_models {
+        let family = antigravity_family(&model);
         let resets = resets_of(b);
         let Some(used) = used_of(b).or_else(|| resets.map(|_| 100.0)) else {
             continue;
@@ -932,6 +954,7 @@ fn workspace_gemini_windows(v: &Value, now: chrono::DateTime<chrono::Utc>) -> Ve
     }
     let windows: Vec<QuotaBucket> = best
         .into_iter()
+        .filter(|(_, (used, resets))| !unstarted_window(*used, *resets, now))
         .map(|(family, (used, resets))| {
             QuotaBucket::new(
                 BucketKey::scoped(BucketKind::FamilyFiveHour, &family),
@@ -1644,12 +1667,19 @@ impl AntigravityPoller {
                     fallback_project,
                     known: &known,
                 };
+                // Whether any Cloud Code call of this poll answered: with
+                // none, the poll fails and the ACP probe path keeps the
+                // stored windows instead (`keep_summary_layout`), so a total
+                // outage never reads as a successful poll.
+                let answered = !raw_summaries.is_empty()
+                    || assists.iter().any(|a| matches!(a, CloudCodeAnswer::Ok(_)));
                 let gemini = match self.workspace_user_quota(account, &asked, &token).await {
                     Some(gemini) => gemini,
-                    // No endpoint answered: the windows already known stay
-                    // until they reset (a failed read never frees a spent
-                    // window).
-                    None => self.stored_gemini_windows(account),
+                    // No endpoint answered the per-model read: the windows
+                    // already known stay until they reset (a failed read
+                    // never frees a spent window).
+                    None if answered => self.stored_gemini_windows(account),
+                    None => Vec::new(),
                 };
                 if !gemini.is_empty() {
                     buckets.extend(gemini);
@@ -3331,11 +3361,24 @@ impl AntigravityPoller {
              pollers.antigravity_user_agent may need a newer antigravity/hub/<version>); \
              filling the missing families from the ACP probe"
         );
+        // A Workspace plan's Gemini quota never comes from the probe (its
+        // Gemini reading is not the plan's quota): only its other families
+        // and its model list are used.
+        let workspace =
+            is_workspace_plan_tier(r.plan_tier.as_deref().unwrap_or(&account.plan_tier));
         match self.acp_probe(account, effective).await {
             Ok(p) if !p.needs_signin => {
+                let probe = if workspace {
+                    p.buckets
+                        .into_iter()
+                        .filter(|b| !is_gemini_family(b.key.scope.as_deref()))
+                        .collect()
+                } else {
+                    p.buckets
+                };
                 r.buckets = fill_missing_families(
                     std::mem::take(&mut r.buckets),
-                    p.buckets,
+                    probe,
                     chrono::Utc::now(),
                 );
                 // The probe's model list feeds the catalog too.
@@ -4324,6 +4367,46 @@ mod tests {
     }
 
     #[test]
+    fn a_hydrogen_only_or_unstarted_per_model_answer_gives_no_window() {
+        let now = time("2030-01-01T00:00:00Z");
+        let week = "2030-01-08T00:00:00Z";
+        // The Starter Quota: Hydrogen is the only Gemini model, unspent or
+        // spent, whatever third-party or internal models sit beside it.
+        for hydrogen in [
+            json!({"modelId": "gemini-4-hydrogen", "remainingFraction": 1.0, "resetTime": week}),
+            json!({"modelId": "gemini-4-hydrogen", "resetTime": "2030-01-01T03:00:00Z"}),
+            json!({"modelId": "gemini-4-hydrogen", "remainingFraction": 0.4}),
+        ] {
+            let v = json!({"buckets": [
+                hydrogen,
+                {"modelId": "claude-opus-5-5", "remainingFraction": 0.0, "resetTime": week},
+                {"modelId": "tab_gemini-4-flash", "remainingFraction": 0.0, "resetTime": week}
+            ]});
+            assert!(workspace_gemini_windows(&v, now).is_empty(), "{v}");
+        }
+        // A window nobody has started (0% used, its reset a full week
+        // ahead) is skipped; its started sibling family still counts.
+        let v = json!({"buckets": [
+            {"modelId": "gemini-4-carbon", "remainingFraction": 1.0,
+             "resetTime": "2030-01-07T23:30:00Z"},
+            {"modelId": "gemini-4-neon-high", "remainingFraction": 0.5,
+             "resetTime": "2030-01-01T04:00:00Z"}
+        ]});
+        let keys: Vec<String> = workspace_gemini_windows(&v, now)
+            .iter()
+            .map(|b| b.key.to_string())
+            .collect();
+        assert_eq!(keys, vec!["family_five_hour:gemini"], "neon folds in");
+        // Unspent with a nearer reset, or spent a week out: a real window.
+        for (fraction, reset) in [(1.0, "2030-01-07T22:00:00Z"), (0.9, week)] {
+            let v = json!({"buckets": [
+                {"modelId": "gemini-4-carbon", "remainingFraction": fraction, "resetTime": reset}
+            ]});
+            assert_eq!(workspace_gemini_windows(&v, now).len(), 1, "{v}");
+        }
+    }
+
+    #[test]
     fn flagship_windows_alone_count_as_gemini() {
         let now = time("2030-01-01T00:00:00Z");
         let v = json!({"buckets": [
@@ -4422,10 +4505,10 @@ mod tests {
             .iter()
             .map(|b| b.key.to_string())
             .collect();
-        assert_eq!(
-            kept,
-            vec!["family_five_hour:gemini", "family_seven_day:gemini"]
-        );
+        // Only per-model (current) windows come back: a weekly Gemini window
+        // on a Workspace plan is an older router's Starter Quota, never the
+        // per-model quota's.
+        assert_eq!(kept, vec!["family_five_hour:gemini"]);
         let kind = |a: CloudCodeAnswer| answer_kind(&a);
         assert_eq!(
             kind(CloudCodeAnswer::Rejected(

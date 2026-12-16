@@ -392,7 +392,7 @@ fn clear_stale_quota_lock(
 /// How close to a full week ahead (in hours) a weekly reset must float for
 /// its window to count as not started (a fresh window resets a week after
 /// it starts).
-const UNSTARTED_WEEK_MIN_AHEAD_HOURS: i64 = 7 * 24 - 1;
+pub(super) const UNSTARTED_WEEK_MIN_AHEAD_HOURS: i64 = 7 * 24 - 1;
 
 /// Whether every Gemini window in `windows` is a weekly-only window (no 5h
 /// window for its family) at 0% used whose reset is a full week ahead, or

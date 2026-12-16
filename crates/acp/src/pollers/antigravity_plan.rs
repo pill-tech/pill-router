@@ -267,6 +267,11 @@ const REDACTED_KEYS: &[&str] = &[
 ];
 const REDACTED: &str = "<redacted>";
 
+/// Keys shown although they match [`REDACTED_KEYS`] (compared without case
+/// or `_`): a per-model window's `tokenType` names a unit (`REQUESTS`), never
+/// a credential. Its value still goes through the string rules.
+const SHOWN_KEYS: &[&str] = &["tokentype"];
+
 /// `v` with identifying values replaced: the string or number value of any
 /// key naming a project, email, token, account, organization, user or URL
 /// (a project number is a number), any string that holds an `@`, a URL or a
@@ -308,7 +313,8 @@ pub fn redacted(v: &Value, known: &[&str]) -> Value {
                 let mut out = Map::new();
                 for (k, e) in m {
                     let l = k.to_ascii_lowercase();
-                    let hide = hidden || REDACTED_KEYS.iter().any(|r| l.contains(r));
+                    let shown = SHOWN_KEYS.contains(&l.replace('_', "").as_str());
+                    let hide = hidden || (!shown && REDACTED_KEYS.iter().any(|r| l.contains(r)));
                     out.insert(k.clone(), walk(e, hide, string, known));
                 }
                 Value::Object(out)
@@ -518,6 +524,21 @@ mod tests {
         let summary = redacted_dump(&workspace_summary(), &[]);
         assert!(!summary.contains("r-1"), "{summary}");
         assert!(summary.contains("PLAN_MANAGER_ONLY"));
+        // A per-model window's unit stays readable; credentials beside it
+        // (and a token-type value shaped like an address) do not.
+        let quota = redacted_dump(
+            &json!({"buckets": [
+                {"modelId": "gemini-4-carbon", "tokenType": "REQUESTS",
+                 "token_type": "WTUS", "idToken": "eyJ-secret"},
+                {"tokenType": "someone@example.invalid"}
+            ]}),
+            &[],
+        );
+        assert!(quota.contains("\"tokenType\":\"REQUESTS\""), "{quota}");
+        assert!(quota.contains("\"token_type\":\"WTUS\""), "{quota}");
+        for leak in ["eyJ-secret", "@example.invalid"] {
+            assert!(!quota.contains(leak), "{leak} leaked: {quota}");
+        }
     }
 
     #[test]
