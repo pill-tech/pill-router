@@ -480,6 +480,15 @@ pub struct PollerConfig {
     /// account without a stored project shows an error and gets no grants.
     #[serde(default = "default_true")]
     pub antigravity_quota_summary: bool,
+    /// Also read per-model quota (`/v1internal:retrieveUserQuota`) for
+    /// accounts on a Google Workspace plan (`ws-*`), whose quota summary
+    /// reports no Gemini window. Read-only, on the normal poll, only from the
+    /// endpoint that named the Workspace plan, and only while
+    /// `antigravity_quota_summary` is on. Gemini windows it reports become the
+    /// account's real usage and reset; third-party models stay off the plan.
+    /// Off by default.
+    #[serde(default)]
+    pub antigravity_workspace_user_quota: bool,
     /// Base URL of the Cloud Code endpoint Antigravity quota and projects are
     /// read from (`/v1internal:retrieveUserQuotaSummary`,
     /// `/v1internal:loadCodeAssist`, `/v1internal:onboardUser`).
@@ -518,6 +527,7 @@ impl Default for PollerConfig {
             openai_base_url: "https://chatgpt.com".to_string(),
             antigravity_status_command: None,
             antigravity_quota_summary: true,
+            antigravity_workspace_user_quota: false,
             anthropic_user_agent: None,
             codex_client_version: None,
             antigravity_quota_base_url: None,
@@ -1551,6 +1561,18 @@ mod tests {
             !toml::from_str::<PollerConfig>("antigravity_quota_summary = false")
                 .unwrap()
                 .antigravity_quota_summary
+        );
+        // Workspace per-model quota is off unless asked for.
+        assert!(!PollerConfig::default().antigravity_workspace_user_quota);
+        assert!(
+            !toml::from_str::<PollerConfig>("")
+                .unwrap()
+                .antigravity_workspace_user_quota
+        );
+        assert!(
+            toml::from_str::<PollerConfig>("antigravity_workspace_user_quota = true")
+                .unwrap()
+                .antigravity_workspace_user_quota
         );
     }
 

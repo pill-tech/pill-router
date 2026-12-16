@@ -830,6 +830,73 @@ fn merge_endpoint_summaries(
     out
 }
 
+/// Longest time to reset a per-model window may have and still count as a
+/// 5-hour window; anything longer (or with no reset) counts as weekly.
+const SHORT_WINDOW_MAX: chrono::TimeDelta = chrono::TimeDelta::hours(6);
+
+/// A window's used percentage and reset.
+type UseAndReset = (f64, Option<chrono::DateTime<chrono::Utc>>);
+
+/// Gemini windows from a `retrieveUserQuota` answer
+/// (`buckets[]{modelId, remainingFraction, remainingAmount, resetTime,
+/// tokenType}`), one per family and window: a model whose reset is at most
+/// [`SHORT_WINDOW_MAX`] away is a 5-hour window, any other a weekly one.
+/// Per family and window the most-used model wins (the earlier reset on a
+/// tie). A model with a reset but no remaining fraction is spent (proto3
+/// JSON leaves a zero out). Third-party models are skipped: they stay off a
+/// Workspace plan. Flagship windows (`gemini_argon`) stay their own only
+/// next to a `gemini` window; alone they count as `gemini`, so the other
+/// Gemini models are never judged as having no quota.
+fn workspace_gemini_windows(v: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<QuotaBucket> {
+    let Some(items) = first(v, &["buckets", "quotas"]).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut best: BTreeMap<(String, BucketKind), UseAndReset> = BTreeMap::new();
+    for b in items {
+        let Some(model) = first(b, &["modelId", "model_id", "model"]).and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let family = antigravity_family(model);
+        if !is_gemini_family(Some(&family)) {
+            continue;
+        }
+        let resets = resets_of(b);
+        let Some(used) = used_of(b).or_else(|| resets.map(|_| 100.0)) else {
+            continue;
+        };
+        let kind = match resets {
+            Some(r) if r - now <= SHORT_WINDOW_MAX => BucketKind::FamilyFiveHour,
+            _ => BucketKind::FamilySevenDay,
+        };
+        let e = best.entry((family, kind)).or_insert((used, resets));
+        let earlier = match (resets, e.1) {
+            (Some(a), Some(b)) => a < b,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if used > e.0 || (used == e.0 && earlier) {
+            *e = (used, resets);
+        }
+    }
+    let windows: Vec<QuotaBucket> = best
+        .into_iter()
+        .map(|((family, kind), (used, resets))| {
+            QuotaBucket::new(BucketKey::scoped(kind, &family), used, resets)
+        })
+        .collect();
+    let mut windows = if windows
+        .iter()
+        .any(|b| b.key.scope.as_deref() == Some("gemini"))
+    {
+        windows
+    } else {
+        fold_argon_into_gemini(windows, now)
+    };
+    windows.sort_by(|a, b| a.key.cmp(&b.key));
+    windows
+}
+
 #[derive(Default)]
 struct Agg {
     used: f64,
@@ -1007,6 +1074,9 @@ pub const ANTIGRAVITY_QUOTA_ENDPOINTS: &[&str] = &[
 ];
 const QUOTA_SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
 const LOAD_CODE_ASSIST_PATH: &str = "/v1internal:loadCodeAssist";
+/// Per-model quota (read-only), asked only for Workspace plans and only with
+/// `pollers.antigravity_workspace_user_quota` on.
+const USER_QUOTA_PATH: &str = "/v1internal:retrieveUserQuota";
 /// Sets up the project of an account on a managed tier: changes the Google
 /// account (see [`onboard_user`]).
 const ONBOARD_USER_PATH: &str = "/v1internal:onboardUser";
@@ -1452,7 +1522,7 @@ impl AntigravityPoller {
             if merged.dropped > 0 {
                 tracing::debug!(account = %account.id, plan = ?plan_tier, dropped = merged.dropped, "antigravity quota summaries answering for another plan were ignored");
             }
-            let buckets = merged.buckets;
+            let mut buckets = merged.buckets;
             let validation_required = validation || merged.validation_required;
             // A paid plan the answers stand for wins over a free plan the
             // primary endpoint named (its paid twin may have failed to answer).
@@ -1478,6 +1548,33 @@ impl AntigravityPoller {
                         quota_summary = %raw_summaries.get(&i).map(redacted_dump).unwrap_or_default(),
                         "antigravity workspace plan answers (redacted)"
                     );
+                }
+            }
+            // A Workspace plan's summary has no Gemini window: its per-model
+            // quota may (opt-in, read-only, see
+            // `pollers.antigravity_workspace_user_quota`).
+            let workspace_plan = plan_tier.as_deref().filter(|t| is_workspace_plan_tier(t));
+            let project = match &*seen {
+                Some(CodeAssist::Loaded {
+                    project: Some(p), ..
+                }) => Some(p.as_str()),
+                _ => stored,
+            };
+            if let (Some(plan), Some(project)) = (workspace_plan, project)
+                && !validation_required
+                && !has_gemini(&buckets)
+                && self
+                    .config
+                    .current()
+                    .pollers
+                    .antigravity_workspace_user_quota
+            {
+                let gemini = self
+                    .workspace_user_quota(account, &endpoints, &tiers, plan, &token, project)
+                    .await;
+                if !gemini.is_empty() {
+                    buckets.extend(gemini);
+                    buckets.sort_by(|a, b| a.key.cmp(&b.key));
                 }
             }
             if buckets.is_empty() {
@@ -1511,6 +1608,59 @@ impl AntigravityPoller {
                 unmetered: merged.unmetered,
             });
         }
+    }
+
+    /// Gemini windows from per-model quota (`retrieveUserQuota {project}`),
+    /// asked only of the endpoints whose `loadCodeAssist` named the Workspace
+    /// `plan` (never its free-tier twin). Read-only; a failure or an answer
+    /// with no Gemini model gives nothing (the plan stays unmetered).
+    async fn workspace_user_quota(
+        &self,
+        account: &AccountConfig,
+        endpoints: &[String],
+        tiers: &[Option<String>],
+        plan: &str,
+        token: &str,
+        project: &str,
+    ) -> Vec<QuotaBucket> {
+        let norm = |s: &str| s.trim().to_ascii_lowercase().replace('-', "_");
+        let confirming: Vec<&String> = endpoints
+            .iter()
+            .zip(tiers.iter().chain(std::iter::repeat(&None)))
+            .filter(|(_, t)| t.as_deref().is_some_and(|t| norm(t) == norm(plan)))
+            .map(|(e, _)| e)
+            .collect();
+        if confirming.is_empty() {
+            return Vec::new();
+        }
+        let body = json!({"project": project});
+        let answers = futures::future::join_all(
+            confirming
+                .iter()
+                .map(|e| self.cloud_code_post(e, USER_QUOTA_PATH, token, &body)),
+        )
+        .await;
+        let now = chrono::Utc::now();
+        let mut lists = Vec::new();
+        for (endpoint, a) in confirming.iter().zip(answers) {
+            match a {
+                CloudCodeAnswer::Ok(v) => {
+                    let gemini = workspace_gemini_windows(&v, now);
+                    tracing::debug!(
+                        account = %account.id,
+                        endpoint = %endpoint,
+                        windows = gemini.len(),
+                        user_quota = %redacted_dump(&v),
+                        "antigravity workspace per-model quota (redacted)"
+                    );
+                    lists.push(gemini);
+                }
+                other => {
+                    tracing::debug!(account = %account.id, endpoint = %endpoint, answer = ?other, "antigravity workspace per-model quota unavailable");
+                }
+            }
+        }
+        merge_antigravity_buckets_at(lists, now)
     }
 
     /// `retrieveUserQuotaSummary` on every endpoint at once (answers in
@@ -3966,6 +4116,66 @@ mod tests {
             m.iter()
                 .any(|b| b.key.to_string() == "family_five_hour:gemini_argon")
         );
+    }
+
+    #[test]
+    fn workspace_per_model_quota_gives_gemini_windows_only() {
+        let now = time("2030-01-01T00:00:00Z");
+        let v = json!({"buckets": [
+            {"modelId": "gemini-4-neon-high", "remainingFraction": 0.25,
+             "resetTime": "2030-01-01T04:00:00Z", "tokenType": "REQUESTS"},
+            {"modelId": "gemini-4-neon-low", "remainingFraction": 0.25,
+             "resetTime": "2030-01-01T02:00:00Z"},
+            {"modelId": "gemini-4-hydrogen", "resetTime": "2030-01-01T05:00:00Z"},
+            {"modelId": "gemini-4-carbon", "remainingFraction": 0.6,
+             "resetTime": "2030-01-06T00:00:00Z", "tokenType": "WTUS"},
+            {"modelId": "gemini-4-flash", "remainingFraction": 0.9},
+            {"modelId": "claude-opus-5-5", "remainingFraction": 0.0,
+             "resetTime": "2030-01-01T01:00:00Z"},
+            {"modelId": "gemini-4-mystery"},
+            {"remainingFraction": 0.1}
+        ]});
+        let b = workspace_gemini_windows(&v, now);
+        let keys: Vec<String> = b.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "family_five_hour:gemini",
+                "family_five_hour:gemini_argon",
+                "family_seven_day:gemini"
+            ],
+            "{b:?}"
+        );
+        // A reset with no fraction left out is spent (proto3 omits zero).
+        assert_eq!(b[0].used_pct, 100.0);
+        assert_eq!(b[0].resets_at, Some(time("2030-01-01T05:00:00Z")));
+        // Equal use: the earlier reset.
+        assert!((b[1].used_pct - 75.0).abs() < 1e-9);
+        assert_eq!(b[1].resets_at, Some(time("2030-01-01T02:00:00Z")));
+        // The weekly window: the most-used of carbon (40%) and flash (10%, no reset).
+        assert!((b[2].used_pct - 40.0).abs() < 1e-9);
+        assert_eq!(b[2].resets_at, Some(time("2030-01-06T00:00:00Z")));
+        assert!(workspace_gemini_windows(&json!({}), now).is_empty());
+        assert!(workspace_gemini_windows(&json!({"buckets": "x"}), now).is_empty());
+    }
+
+    #[test]
+    fn flagship_windows_alone_count_as_gemini() {
+        let now = time("2030-01-01T00:00:00Z");
+        let v = json!({"buckets": [
+            {"modelId": "gemini-4-neon-high", "remainingFraction": 0.5,
+             "resetTime": "2030-01-01T04:00:00Z"},
+            {"modelId": "gemini-4-neon-low", "remainingFraction": 0.8,
+             "resetTime": "2030-01-05T00:00:00Z"}
+        ]});
+        let b = workspace_gemini_windows(&v, now);
+        let keys: Vec<String> = b.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec!["family_five_hour:gemini", "family_seven_day:gemini"]
+        );
+        assert!((b[0].used_pct - 50.0).abs() < 1e-9);
+        assert!((b[1].used_pct - 20.0).abs() < 1e-9);
     }
 
     #[test]
