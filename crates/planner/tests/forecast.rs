@@ -645,6 +645,49 @@ fn antigravity_grant_events_follow_each_swimlanes_lane() {
 }
 
 #[test]
+fn antigravity_auto_redeem_inside_the_horizon_follows_each_swimlanes_lane() {
+    // Both lanes' weeks are spent for 96h under busy demand, so Auto redeems
+    // the grant inside the horizon: each lane's swimlane lists the
+    // redemption once, tagged with its own lane.
+    let ag = SubscriptionProvider::Antigravity;
+    let mut q = AccountQuota::new("g1", ag, now());
+    for fam in ["gemini", "claude_gpt"] {
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, fam),
+            100.0,
+            Some(now() + Duration::hours(96)),
+        ));
+    }
+    let mut g = grant("g", "g1");
+    g.provider = ag;
+    g.clears = vec![GrantClears::SevenDay];
+    let mut usage = flat_usage("acct:g1", "gemini-3-flash", 5.0);
+    usage.extend(flat_usage("acct:g1", "claude-opus-5-5", 5.0));
+    let mut i = input(vec![account("g1", ag, "")], vec![q], vec![g], usage);
+    i.policy.per_grant.insert("g".into(), ConsumeMode::Auto);
+    i.horizon_hours = Some(48);
+    let f = detailed(&i);
+    assert_eq!(f.swimlanes.len(), 2, "{:?}", f.swimlanes);
+    for s in &f.swimlanes {
+        let redeems: Vec<_> = s
+            .events
+            .iter()
+            .filter(|e| e.kind == ForecastEventKind::GrantRedeem)
+            .collect();
+        assert_eq!(redeems.len(), 1, "{s:?}");
+        let e = redeems[0];
+        assert!(e.at < now() + Duration::hours(48), "{e:?}");
+        assert_eq!(e.group, s.group, "{e:?} in the {:?} swimlane", s.group);
+        assert!(
+            s.events
+                .iter()
+                .all(|e| e.kind != ForecastEventKind::GrantExpire),
+            "{s:?}"
+        );
+    }
+}
+
+#[test]
 fn antigravity_waste_risk_reads_the_account_share() {
     let ag = SubscriptionProvider::Antigravity;
     let mut q = AccountQuota::new("g1", ag, now());
