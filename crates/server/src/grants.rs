@@ -9,7 +9,11 @@
 //!
 //! `POST /v1/grants/antigravity/feedback` reports how a leased token fared
 //! (`rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required`,
-//! `ok`), so the next grant rotates away from a limited account. A
+//! `invalid_argument`, `ok`), so the next grant rotates away from a limited
+//! account. An `invalid_argument` outcome (Google's `400 INVALID_ARGUMENT`)
+//! locks nothing on its own: only once distinct sessions report it on the
+//! same account and model within a few minutes does that pair cool down
+//! briefly (see [`InvalidArgumentTracker`]); it never marks quota spent. A
 //! `quota_exhausted` outcome, or a `reason` carrying Antigravity's "Usage
 //! Limit Reached" banner, hard-locks the account until the reported reset (at
 //! most 7 days) and marks the model's quota window spent. A
@@ -66,7 +70,7 @@ use pill_router_core::events::{
 use pill_router_core::quota::{AccountQuota, Eligibility, PLAN_NOT_INCLUDED, is_plan_not_included};
 use pill_router_core::routing::{
     LockKind, ModelPoolRouter, PlannedTierKind, SessionKey, SessionKeySource,
-    TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key,
+    TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key, account_model_key,
 };
 use pill_router_core::{
     CallerIdentity, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider,
@@ -107,6 +111,21 @@ const MAX_RATE_LIMIT_SECS: u64 = 24 * 3600;
 const DEFAULT_QUOTA_EXHAUSTED_SECS: u64 = 3600;
 /// Longest lock quota-exhaustion feedback may install (a weekly window).
 const MAX_QUOTA_RESET_SECS: u64 = 7 * 24 * 3600;
+/// Distinct sessions that must report `invalid_argument` on one (account,
+/// model) inside [`INVALID_ARGUMENT_WINDOW_SECS`] before that pair cools down.
+pub const INVALID_ARGUMENT_SESSIONS: usize = 2;
+/// How far back `invalid_argument` reports count toward a cooldown.
+pub const INVALID_ARGUMENT_WINDOW_SECS: i64 = 600;
+/// The first cooldown of an (account, model) pair; each further one within
+/// [`INVALID_ARGUMENT_STRIKE_MEMORY_SECS`] of the last doubles it, up to
+/// [`INVALID_ARGUMENT_MAX_COOLDOWN_SECS`].
+pub const INVALID_ARGUMENT_COOLDOWN_SECS: i64 = 600;
+/// Longest cooldown repeated `invalid_argument` reports may install.
+pub const INVALID_ARGUMENT_MAX_COOLDOWN_SECS: i64 = 3600;
+/// How long a cooldown is remembered for doubling the next one.
+pub const INVALID_ARGUMENT_STRIKE_MEMORY_SECS: i64 = 2 * 3600;
+/// Most (account, model) pairs the tracker remembers.
+const INVALID_ARGUMENT_TRACKER_CAP: usize = 1024;
 /// Affinity namespace of grants requested without a model.
 const DEFAULT_AFFINITY_MODEL: &str = "antigravity";
 
@@ -123,6 +142,9 @@ const REASON_TOKEN_UNAVAILABLE: &str = "grant:token_unavailable";
 const REASON_UNAUTHORIZED: &str = "grant:unauthorized";
 /// Lock reason of `rate_limited` feedback.
 const REASON_RATE_LIMITED: &str = "grant:rate_limited";
+/// Lock reason of an (account, model) pair cooling down after repeated
+/// `invalid_argument` feedback (transient: never a quota statement).
+const REASON_INVALID_ARGUMENT: &str = "grant:invalid_argument";
 // Lock reason of quota-exhaustion feedback (a rate limit: grants answer 429).
 // Shared with the quota poller, which may clear it once a poll shows headroom.
 use pill_router_acp::pollers::LOCK_REASON_GRANT_QUOTA_EXHAUSTED as REASON_QUOTA_EXHAUSTED;
@@ -214,6 +236,90 @@ pub struct GrantState {
     /// Accounts whose project could not be resolved for now (see
     /// [`PROJECT_RETRY_SECS`]).
     pub project_retry: Arc<Mutex<ProjectRetry>>,
+    /// Recent `invalid_argument` feedback per (account, model).
+    pub invalid_argument: Arc<Mutex<InvalidArgumentTracker>>,
+}
+
+/// Recent `invalid_argument` feedback of one (account, model) pair.
+#[derive(Debug, Default)]
+struct InvalidArgumentEntry {
+    /// (when, session fingerprint) of each report inside the window.
+    reports: Vec<(DateTime<Utc>, String)>,
+    /// Cooldowns installed in a row (each within the strike memory of the
+    /// last), and when the last one was installed.
+    strikes: u32,
+    last_cooldown: Option<DateTime<Utc>>,
+}
+
+/// Counts `invalid_argument` feedback per (account, model) so a single
+/// `400 INVALID_ARGUMENT` never locks anything, while one that keeps coming
+/// back from unrelated sessions on the same account (Google answering an
+/// account near the end of its allocation with a 400 instead of a 429) moves
+/// new grants elsewhere for a while. Reports are told apart by session (or,
+/// without one, by the leased token), so one session retrying counts once.
+#[derive(Debug, Default)]
+pub struct InvalidArgumentTracker {
+    entries: HashMap<(String, String), InvalidArgumentEntry>,
+}
+
+impl InvalidArgumentTracker {
+    pub fn shared() -> Arc<Mutex<InvalidArgumentTracker>> {
+        Arc::new(Mutex::new(Self::default()))
+    }
+
+    /// Record a report of `session` on (`account_id`, `model`) at `now`.
+    /// Returns the cooldown to install when this report completes
+    /// [`INVALID_ARGUMENT_SESSIONS`] distinct sessions inside the window
+    /// (the counted reports are then spent), else `None`.
+    pub fn record(
+        &mut self,
+        account_id: &str,
+        model: &str,
+        session: &str,
+        now: DateTime<Utc>,
+    ) -> Option<Duration> {
+        let window = Duration::seconds(INVALID_ARGUMENT_WINDOW_SECS);
+        let memory = Duration::seconds(INVALID_ARGUMENT_STRIKE_MEMORY_SECS);
+        self.entries.retain(|_, e| {
+            e.reports.retain(|(t, _)| *t + window > now);
+            !e.reports.is_empty() || e.last_cooldown.is_some_and(|t| t + memory > now)
+        });
+        let key = (account_id.to_string(), model.to_string());
+        if !self.entries.contains_key(&key) && self.entries.len() >= INVALID_ARGUMENT_TRACKER_CAP {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| {
+                    e.reports
+                        .iter()
+                        .map(|(t, _)| *t)
+                        .chain(e.last_cooldown)
+                        .max()
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                self.entries.remove(&k);
+            }
+        }
+        let e = self.entries.entry(key).or_default();
+        e.reports.push((now, session.to_string()));
+        let distinct: HashSet<&str> = e.reports.iter().map(|(_, s)| s.as_str()).collect();
+        if distinct.len() < INVALID_ARGUMENT_SESSIONS {
+            return None;
+        }
+        e.reports.clear();
+        let repeat = e.last_cooldown.is_some_and(|t| t + memory > now);
+        e.strikes = if repeat {
+            e.strikes.saturating_add(1)
+        } else {
+            1
+        };
+        e.last_cooldown = Some(now);
+        let secs = INVALID_ARGUMENT_COOLDOWN_SECS
+            .saturating_mul(1i64 << (e.strikes - 1).min(16))
+            .min(INVALID_ARGUMENT_MAX_COOLDOWN_SECS);
+        Some(Duration::seconds(secs))
+    }
 }
 
 /// Per account: until when grants skip project discovery, and a fingerprint
@@ -1269,6 +1375,64 @@ fn lock_reporting(s: &GrantState, l: GrantLock<'_>) {
     pill_router_core::events::record(&s.db, ev);
 }
 
+/// Cool one (account, model) pair down until `until` after repeated
+/// `invalid_argument` feedback: a transient lock on that pair only, so the
+/// account keeps serving its other models and other accounts keep serving
+/// this one. Quota is left as it is. Records a `quota_lock` activity event
+/// (`repeated_failures`) each time, as the tracker fires once per cooldown.
+fn lock_invalid_argument(
+    s: &GrantState,
+    account_id: &str,
+    model: &str,
+    until: DateTime<Utc>,
+    reason: &str,
+) {
+    let now = s.pool.now();
+    pause_model(&s.pool, account_id, model, until, reason);
+    let cfg = s.config.current();
+    let label = cfg
+        .account(account_id)
+        .map(|a| a.label.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| account_id.to_string());
+    let mut ev = NewActivityEvent::new(
+        ActivityEventKind::QuotaLock,
+        ActivitySeverity::Warn,
+        summary_repeated_failures(&label, model),
+    )
+    .at(now)
+    .account(account_id)
+    .model(model)
+    .detail(json!({ "why": "repeated_failures", "until": until }));
+    if let Some(a) = cfg.account(account_id) {
+        ev = ev.provider(a.provider.as_str());
+    }
+    pill_router_core::events::record(&s.db, ev);
+}
+
+/// The transient lock behind [`lock_invalid_argument`]: on the (account,
+/// model) pair only, ending at `until` on its own.
+fn pause_model(
+    pool: &ModelPoolRouter,
+    account_id: &str,
+    model: &str,
+    until: DateTime<Utc>,
+    reason: &str,
+) {
+    pool.observe_rejection(
+        &account_model_key(account_id, model),
+        LockKind::Transient,
+        None,
+        Some(until),
+        reason,
+    );
+}
+
+/// The first 8 bytes of a digest, in hex (a fingerprint, never the token).
+fn hex_prefix(d: &[u8; 32]) -> String {
+    d[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// `POST /v1/grants/antigravity`.
 async fn grant(
     State(s): State<GrantState>,
@@ -1481,6 +1645,9 @@ async fn grant(
         .or(model.clone());
     let mut limited = false;
     let mut soonest: Option<DateTime<Utc>> = None;
+    // The soonest end of a cooldown on the requested model (repeated
+    // `invalid_argument` feedback): not a rate limit, but worth a retry hint.
+    let mut cooling: Option<DateTime<Utc>> = None;
     // Every account in scope provably lacks the family the request needs.
     let family_gap = !scope.is_empty()
         && scope
@@ -1490,6 +1657,16 @@ async fn grant(
         // A resting account is out by choice, not rate limited.
         if signin_blocked(&s, &a.id) || s.pool.priorities().get(&a.id).is_rest() {
             continue;
+        }
+        if let Some(m) = verdict_model.as_deref() {
+            if let Some(lock) = s
+                .pool
+                .locks()
+                .get(&account_model_key(&a.id, m), now)
+                .filter(|l| l.reason.starts_with(REASON_INVALID_ARGUMENT))
+            {
+                cooling = Some(cooling.map_or(lock.until, |x| x.min(lock.until)));
+            }
         }
         let mut until = None;
         if let Some(lock) = s.pool.locks().get(&account_key(&a.id), now) {
@@ -1519,6 +1696,17 @@ async fn grant(
             if let Ok(v) = HeaderValue::from_str(&retry_after_secs(t, now).to_string()) {
                 r.headers_mut().insert(header::RETRY_AFTER, v);
             }
+        }
+        return r;
+    }
+    if let Some(t) = cooling {
+        let mut r = json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_eligible_account",
+            "every eligible Antigravity account is paused for this model after repeated rejections",
+        );
+        if let Ok(v) = HeaderValue::from_str(&retry_after_secs(t, now).to_string()) {
+            r.headers_mut().insert(header::RETRY_AFTER, v);
         }
         return r;
     }
@@ -1659,12 +1847,17 @@ async fn feedback(
     let outcome = non_empty(req.outcome).unwrap_or_default();
     if !matches!(
         outcome.as_str(),
-        "rate_limited" | "quota_exhausted" | "unauthorized" | "validation_required" | "ok"
+        "rate_limited"
+            | "quota_exhausted"
+            | "unauthorized"
+            | "validation_required"
+            | "invalid_argument"
+            | "ok"
     ) {
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required`, `ok`",
+            "`outcome` must be one of `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required`, `invalid_argument`, `ok`",
         );
     }
     if let Err(r) = admit_allowlist(&caller, model.as_deref()) {
@@ -1855,6 +2048,46 @@ async fn feedback(
                 "Antigravity grant reported limited"
             );
         }
+        "invalid_argument" => {
+            // Counted per (account, route model): one report, or one session
+            // retrying, never locks; distinct sessions inside the window cool
+            // the pair down. Never a quota statement. Without a route there
+            // is no pair to cool down, and without a session or leased token
+            // reports cannot be told apart, so neither counts.
+            let route_model = antigravity_route(&cfg, model.as_deref()).map(|r| r.model.clone());
+            let fingerprint = session
+                .as_deref()
+                .map(|s| format!("session:{s}"))
+                .or_else(|| {
+                    lease.as_ref().and(access_token.as_deref()).map(|t| {
+                        let d = LeaseLedger::digest(t);
+                        format!("lease:{}", hex_prefix(&d))
+                    })
+                });
+            let now = s.pool.now();
+            let cooldown = match (route_model.as_deref(), fingerprint.as_deref()) {
+                (Some(m), Some(fp)) => s.invalid_argument.lock().record(&account_id, m, fp, now),
+                _ => None,
+            };
+            if let (Some(m), Some(d)) = (route_model.as_deref(), cooldown) {
+                lock_invalid_argument(
+                    &s,
+                    &account_id,
+                    m,
+                    now + d,
+                    &reason(REASON_INVALID_ARGUMENT),
+                );
+                unbind();
+                tracing::info!(
+                    account = %account_id,
+                    model = %m,
+                    cooldown_secs = d.num_seconds(),
+                    "Antigravity grant: repeated invalid-argument rejections; model paused on this account"
+                );
+            } else {
+                tracing::debug!(account = %account_id, "Antigravity grant reported an invalid argument");
+            }
+        }
         "unauthorized" => {
             let renewed = match access_token.as_deref() {
                 Some(tok) => renew_after_rejection(&s, &account_id, tok).await,
@@ -1917,7 +2150,15 @@ async fn feedback(
             }
         }
     }
-    let locked = s.pool.locks().get(&key, s.pool.now()).is_some();
+    // The account, or this account for the reported route model.
+    let now = s.pool.now();
+    let locked = s.pool.locks().get(&key, now).is_some()
+        || antigravity_route(&cfg, model.as_deref()).is_some_and(|r| {
+            s.pool
+                .locks()
+                .get(&account_model_key(&account_id, &r.model), now)
+                .is_some()
+        });
     let mut body = json!({"ok": true, "account_id": account_id, "locked": locked});
     if validation {
         body["validation_required"] = json!(true);
@@ -2391,5 +2632,152 @@ mod tests {
         l.record("t3", lease("ag", None, now + Duration::minutes(45)), now);
         assert_eq!(l.len(), 3);
         assert!(l.lookup("t0", now).is_some());
+    }
+
+    fn at(now: DateTime<Utc>, secs: i64) -> DateTime<Utc> {
+        now + Duration::seconds(secs)
+    }
+
+    #[test]
+    fn one_invalid_argument_or_one_session_retrying_never_cools_down() {
+        let now = Utc::now();
+        let mut t = InvalidArgumentTracker::default();
+        assert_eq!(t.record("a", "m", "session:1", now), None);
+        // The same session failing again (a retry) still counts once.
+        assert_eq!(t.record("a", "m", "session:1", at(now, 40)), None);
+        assert_eq!(t.record("a", "m", "session:1", at(now, 90)), None);
+        // Another account, or another model, is a different pair.
+        assert_eq!(t.record("b", "m", "session:2", at(now, 100)), None);
+        assert_eq!(t.record("a", "m2", "session:2", at(now, 100)), None);
+    }
+
+    #[test]
+    fn distinct_sessions_inside_the_window_cool_the_pair_down() {
+        let now = Utc::now();
+        let mut t = InvalidArgumentTracker::default();
+        assert_eq!(t.record("a", "m", "session:1", now), None);
+        assert_eq!(
+            t.record("a", "m", "session:2", at(now, 120)),
+            Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
+        );
+        // The counted reports are spent: the next one starts over.
+        assert_eq!(t.record("a", "m", "session:3", at(now, 130)), None);
+    }
+
+    #[test]
+    fn reports_outside_the_window_do_not_add_up() {
+        let now = Utc::now();
+        let mut t = InvalidArgumentTracker::default();
+        assert_eq!(t.record("a", "m", "session:1", now), None);
+        let late = at(now, INVALID_ARGUMENT_WINDOW_SECS + 1);
+        assert_eq!(t.record("a", "m", "session:2", late), None);
+    }
+
+    #[test]
+    fn repeated_cooldowns_double_up_to_the_cap_then_reset_after_quiet() {
+        let now = Utc::now();
+        let mut t = InvalidArgumentTracker::default();
+        let fire = |t: &mut InvalidArgumentTracker, base: i64| {
+            assert_eq!(t.record("a", "m", "session:x", at(now, base)), None);
+            t.record("a", "m", "session:y", at(now, base + 1))
+        };
+        let secs = |d: Option<Duration>| d.map(|d| d.num_seconds());
+        assert_eq!(secs(fire(&mut t, 0)), Some(600));
+        assert_eq!(secs(fire(&mut t, 700)), Some(1200));
+        assert_eq!(secs(fire(&mut t, 2000)), Some(2400));
+        assert_eq!(secs(fire(&mut t, 4500)), Some(3600));
+        assert_eq!(secs(fire(&mut t, 8200)), Some(3600));
+        // Quiet for longer than the strike memory: back to the first step.
+        let quiet = 8201 + INVALID_ARGUMENT_STRIKE_MEMORY_SECS + 1;
+        assert_eq!(secs(fire(&mut t, quiet)), Some(600));
+    }
+
+    #[test]
+    fn the_tracker_stays_bounded() {
+        let now = Utc::now();
+        let mut t = InvalidArgumentTracker::default();
+        for i in 0..(INVALID_ARGUMENT_TRACKER_CAP + 50) {
+            t.record(&format!("a{i}"), "m", "session:1", at(now, i as i64 % 60));
+        }
+        assert!(t.entries.len() <= INVALID_ARGUMENT_TRACKER_CAP);
+    }
+
+    #[test]
+    fn a_model_pause_moves_the_model_elsewhere_and_heals_on_expiry() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "a"
+            provider = "antigravity"
+            [[accounts]]
+            id = "b"
+            provider = "antigravity"
+            [[accounts]]
+            id = "cc"
+            provider = "claude_code"
+
+            [[models]]
+            model = "gemini-4-neon-high"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "antigravity" }
+
+            [[models]]
+            model = "gemini-4-argon-high"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "antigravity" }
+            "#,
+        )
+        .unwrap();
+        let now = Utc::now();
+        let clock = std::sync::Arc::new(pill_router_core::ManualClock::new(now));
+        let pool = ModelPoolRouter::new(clock.clone());
+        let ready = |pool: &ModelPoolRouter, model: &str| -> Vec<String> {
+            let plan = pool.plan(&cfg, model, None).unwrap();
+            plan.tiers
+                .iter()
+                .flat_map(|t| match &t.kind {
+                    PlannedTierKind::Subscription { candidates, .. } => candidates
+                        .iter()
+                        .filter(|c| c.wait_ms.is_none_or(|w| w == 0))
+                        .map(|c| c.account_id.clone())
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
+        assert_eq!(
+            ready(&pool, "gemini-4-neon-high")
+                .first()
+                .map(String::as_str),
+            Some("a")
+        );
+
+        let until = now + Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS);
+        pause_model(
+            &pool,
+            "a",
+            "gemini-4-neon-high",
+            until,
+            REASON_INVALID_ARGUMENT,
+        );
+        assert_eq!(ready(&pool, "gemini-4-neon-high"), vec!["b".to_string()]);
+        // The account keeps serving its other models, and is not locked.
+        assert_eq!(
+            ready(&pool, "gemini-4-argon-high")
+                .first()
+                .map(String::as_str),
+            Some("a")
+        );
+        assert!(pool.locks().get(&account_key("a"), now).is_none());
+        // Never a quota statement.
+        assert!(pool.quotas().get("a").is_none());
+
+        clock.advance(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS + 1));
+        assert_eq!(
+            ready(&pool, "gemini-4-neon-high")
+                .first()
+                .map(String::as_str),
+            Some("a")
+        );
     }
 }

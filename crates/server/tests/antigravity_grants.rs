@@ -23,6 +23,7 @@ use pill_router_core::config::ApiAuthMode;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{
     LockKind, ModelRoute, RouteTier, RoutingPriority, RoutingStrategy, TierTarget, account_key,
+    account_model_key,
 };
 use pill_router_core::storage::NewApiKey;
 use pill_router_core::{
@@ -3132,4 +3133,139 @@ async fn a_grant_that_finds_the_account_signed_out_logs_the_pause() {
     let r = h.grant(json!({"model": MODEL})).await;
     assert_eq!(r.body["account_id"], "ag-b");
     assert_eq!(quota_locks(&h, "ag-a").len(), 1);
+}
+
+#[tokio::test]
+async fn a_single_invalid_argument_or_one_session_retrying_never_locks() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let r = h.grant(json!({"model": MODEL, "session": "thr-1"})).await;
+    assert_eq!(r.body["account_id"], "ag-a");
+
+    for _ in 0..3 {
+        let r = h
+            .feedback(
+                json!({"account_id": "ag-a", "model": MODEL, "session": "thr-1",
+                             "outcome": "invalid_argument",
+                             "reason": "Request contains an invalid argument."}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["locked"], false, "{}", r.text);
+    }
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_model_key("ag-a", MODEL), Utc::now())
+            .is_none()
+    );
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .is_none()
+    );
+    assert!(quota_locks(&h, "ag-a").is_empty());
+    // The session stays where it was.
+    let r = h.grant(json!({"model": MODEL, "session": "thr-1"})).await;
+    assert_eq!(r.body["account_id"], "ag-a");
+    let r = h.grant(json!({"model": MODEL, "session": "thr-9"})).await;
+    assert_eq!(r.body["account_id"], "ag-a");
+}
+
+#[tokio::test]
+async fn repeated_invalid_argument_from_distinct_sessions_moves_the_model_elsewhere() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    for sess in ["thr-1", "thr-2"] {
+        let r = h.grant(json!({"model": MODEL, "session": sess})).await;
+        assert_eq!(r.body["account_id"], "ag-a", "{sess}");
+    }
+
+    let report = |sess: &str| {
+        json!({"account_id": "ag-a", "model": MODEL, "session": sess,
+               "outcome": "invalid_argument",
+               "reason": "Request contains an invalid argument."})
+    };
+    let r = h.feedback(report("thr-1")).await;
+    assert_eq!(r.body["locked"], false, "{}", r.text);
+    let r = h.feedback(report("thr-2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+
+    // A short transient lock on (ag-a, model) only: no account lock, no
+    // quota marked spent.
+    let lock =
+        h.s.pool
+            .locks()
+            .get(&account_model_key("ag-a", MODEL), Utc::now())
+            .expect("model paused on ag-a");
+    assert_eq!(lock.kind, LockKind::Transient);
+    assert!(
+        lock.reason.starts_with("grant:invalid_argument"),
+        "{}",
+        lock.reason
+    );
+    let left = (lock.until - Utc::now()).num_seconds();
+    assert!((590..=600).contains(&left), "{left}");
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .is_none()
+    );
+    assert!(
+        h.s.pool
+            .quotas()
+            .get("ag-a")
+            .is_none_or(|q| q.buckets.is_empty())
+    );
+
+    // The next grant for the model, sticky session or new, goes to ag-b.
+    for sess in ["thr-1", "thr-3"] {
+        let r = h.grant(json!({"model": MODEL, "session": sess})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["account_id"], "ag-b", "{sess}");
+    }
+    // One plain-English activity event, tagged with the model.
+    let evs = quota_locks(&h, "ag-a");
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].model.as_deref(), Some(MODEL));
+    assert_eq!(evs[0].detail.as_ref().unwrap()["why"], "repeated_failures");
+}
+
+#[tokio::test]
+async fn a_paused_model_on_the_only_account_answers_503_with_a_retry_hint() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    for sess in ["thr-1", "thr-2"] {
+        let r = h
+            .feedback(
+                json!({"account_id": "ag-a", "model": MODEL, "session": sess,
+                             "outcome": "invalid_argument"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "no_eligible_account", "{}", r.text);
+    let retry: i64 = r.headers[axum::http::header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=600).contains(&retry), "{retry}");
+}
+
+#[tokio::test]
+async fn an_unknown_feedback_outcome_lists_invalid_argument() {
+    let h = harness(&["ag-a"]).await;
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "bogus"}))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.text.contains("`invalid_argument`"), "{}", r.text);
 }
