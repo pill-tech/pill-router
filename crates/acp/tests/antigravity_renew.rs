@@ -1756,6 +1756,104 @@ async fn paid_plan_ignores_a_free_tier_endpoint() {
     assert!(r.buckets.iter().all(|b| b.eligible), "{r:?}");
 }
 
+/// Plan details Google already sends: read from the endpoint that named the
+/// Workspace plan (never its free-tier twin) and attached to the poll; the
+/// quota itself is unchanged.
+#[tokio::test]
+async fn workspace_plan_details_come_from_the_endpoint_naming_the_plan() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    daily.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-ws",
+               "isWorkspaceUser": true,
+               "paidTier": {"id": "ws-gemini-teams-premium-tier",
+                            "availableCredits": [{"creditType": "GOOGLE_ONE_AI", "creditAmount": "300"}],
+                            "quotaAccessOverride": {"label": "Managed by your admin",
+                                                    "description": "Your admin sets Gemini usage."}}}),
+    );
+    let mut summary = workspace_daily_summary();
+    summary["modelAvailabilities"] = json!({
+        "gemini-4-neon": {"state": "QUOTA_EXHAUSTED", "explanation": "Usage Limit Reached"}
+    });
+    summary["bankedResets"] = json!([{"displayLabel": "Weekly reset", "remainingCount": 1}]);
+    daily.reply(SUMMARY_PATH, 200, summary);
+    prod.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-ws",
+               "paidTier": {"id": "free-tier",
+                            "quotaAccessOverride": {"label": "Starter Quota"}}}),
+    );
+    let mut starter = starter_quota_summary();
+    starter["bankedResets"] = json!([{"displayLabel": "Starter reset", "remainingCount": 9}]);
+    prod.reply(SUMMARY_PATH, 200, starter);
+
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "{r:?}"
+    );
+    let d = r.plan_details.clone().expect("plan details");
+    assert_eq!(d.workspace_user, Some(true));
+    assert_eq!(
+        d.quota_override.and_then(|o| o.label).as_deref(),
+        Some("Managed by your admin")
+    );
+    assert_eq!(d.credits[0].amount, Some(300.0));
+    assert_eq!(
+        d.model_availability["gemini-4-neon"].state.as_deref(),
+        Some("QUOTA_EXHAUSTED")
+    );
+    assert_eq!(d.banked_resets.len(), 1);
+    assert_eq!(d.banked_resets[0].label.as_deref(), Some("Weekly reset"));
+
+    // Stored in account meta for the portal, and replaced by the next read.
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    let stored = pill_router_acp::pollers::stored_plan_details(&e.db, "ag1").expect("stored");
+    assert_eq!(stored.credits[0].amount, Some(300.0));
+    let mut next = r.clone();
+    next.plan_details = Some(Default::default());
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &next).unwrap();
+    assert_eq!(
+        pill_router_acp::pollers::stored_plan_details(&e.db, "ag1"),
+        None
+    );
+}
+
+/// An Ultra plan's quota is exactly what it was; answers without the new
+/// fields give empty plan details.
+#[tokio::test]
+async fn ultra_quota_is_unchanged_by_plan_details() {
+    let (base, _token) = token_mock().await;
+    let (a_base, a) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-1");
+    a.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-1", "paidTier": {"id": "g1-ultra-tier"}}),
+    );
+    a.reply(SUMMARY_PATH, 200, weekly_spent_summary(0.5));
+    let p = summary_poller(&e, &[&a_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.plan_tier.as_deref(), Some("g1-ultra-tier"));
+    assert_eq!(r.buckets.len(), 4, "{r:?}");
+    assert_eq!(used(&r, "family_seven_day:gemini"), 100.0);
+    assert!((used(&r, "family_seven_day:claude_gpt") - 50.0).abs() < 1e-9);
+    assert!(r.plan_details.expect("read").is_empty());
+}
+
 #[tokio::test]
 async fn quota_summary_unauthorized_renews_once_and_retries() {
     let (base, token) = token_mock().await;

@@ -25,8 +25,8 @@ use tokio::task::JoinHandle;
 
 use super::antigravity::{ANTIGRAVITY_PROBE_CONCURRENCY, is_gemini_family};
 use super::{
-    AnthropicPoller, AntigravityPoller, META_ORG_REF, MusePoller, OpenAiPoller, PollError,
-    PollResult, PollerRegistry, QuotaPoller,
+    AnthropicPoller, AntigravityPoller, META_ORG_REF, META_PLAN_DETAILS, MusePoller, OpenAiPoller,
+    PollError, PollResult, PollerRegistry, QuotaPoller,
 };
 use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID, NO_PROJECT_PROBLEM};
 
@@ -182,6 +182,14 @@ pub fn apply_poll_result_at(
             {
                 pool.locks().clear(&key);
             }
+        }
+    }
+    // Plan details are display only: stored as the poll read them (written
+    // only when they changed).
+    if let Some(d) = &r.plan_details {
+        let json = serde_json::to_string(d).unwrap_or_else(|_| "{}".into());
+        if db.account_meta(&account.id, META_PLAN_DETAILS)?.as_deref() != Some(json.as_str()) {
+            db.set_account_meta(&account.id, META_PLAN_DETAILS, &json)?;
         }
     }
     // Verification seen live (a streamed banner or grant feedback) outlasts
