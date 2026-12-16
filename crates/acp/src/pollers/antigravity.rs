@@ -836,10 +836,16 @@ const FIVE_HOUR_WINDOW_SLACK: chrono::Duration = chrono::Duration::minutes(5 * 6
 /// `s` with every word that could name a person or a secret (an email, a
 /// token) replaced by `[redacted]`.
 fn scrub_text(s: &str) -> String {
-    s.split(' ')
-        .map(|w| if sensitive_text(w) { "[redacted]" } else { w })
-        .collect::<Vec<_>>()
-        .join(" ")
+    s.split_inclusive(char::is_whitespace)
+        .map(|w| {
+            let word = w.trim_end_matches(char::is_whitespace);
+            if sensitive_text(word) {
+                format!("[redacted]{}", &w[word.len()..])
+            } else {
+                w.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Whether a string value may carry an email, a token or a project path.
@@ -1043,7 +1049,6 @@ fn redact_dump(v: &Value) -> Value {
                 .collect(),
         ),
         Value::Array(items) => Value::Array(items.iter().map(redact_dump).collect()),
-        Value::String(s) if sensitive_text(s) => redacted(),
         Value::String(s) => Value::String(scrub_text(s)),
         _ => v.clone(),
     }
@@ -5002,6 +5007,12 @@ mod tests {
         }
         assert_eq!(d["cloudaicompanionProject"], json!("[redacted]"));
         assert_eq!(d["note"], json!("contact [redacted] today"));
+        assert_eq!(d["auth"], json!("Bearer [redacted]"));
+        assert_eq!(d["manageSubscriptionUri"], json!("[redacted]"));
+        assert_eq!(
+            scrub_text("mail\tperson@example.invalid\nnow"),
+            "mail\t[redacted]\nnow"
+        );
         // The shape and the plain labels stay readable.
         assert_eq!(
             d["currentTier"]["id"],
