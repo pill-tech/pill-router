@@ -2919,6 +2919,55 @@ mod tests {
         assert_eq!(ws.exhausted_scopes, vec!["claude_gpt".to_string()]);
     }
 
+    /// A Workspace plan whose per-model quota reported Gemini windows (one
+    /// current window per family, next to its third-party exclusion): real
+    /// usage and resets, still never in the third-party lane.
+    #[test]
+    fn a_workspace_plan_with_per_model_windows_shows_real_usage() {
+        let ag = SubscriptionProvider::Antigravity;
+        let ws = vec![
+            bucket(BucketKind::FamilyFiveHour, Some("gemini"), 40.0, Some(3)),
+            bucket(
+                BucketKind::FamilyFiveHour,
+                Some("gemini_argon"),
+                75.0,
+                Some(20),
+            ),
+            pill_router_core::quota::plan_not_included_marker("claude_gpt"),
+        ];
+        let mut i = ultra_and_workspace();
+        i.quotas[1] = quota("ws", ag, ws);
+        let snap = run(&i);
+        let a = snap.account("ws").unwrap();
+        assert!(a.quota_known, "{a:?}");
+        assert_eq!(a.state, AccountState::Ready);
+        assert!(a.usable_now_pct > 0.0, "{a:?}");
+        let fam = |f: &str| a.families.iter().find(|x| x.family == f).unwrap();
+        assert_eq!(fam("gemini").short_left_pct, Some(60.0));
+        assert_eq!(
+            fam("gemini").short_resets_at,
+            Some(t0() + Duration::hours(3))
+        );
+        assert_eq!(fam("gemini_argon").short_left_pct, Some(25.0));
+        assert_eq!(
+            fam("claude_gpt").ineligible_reason.as_deref(),
+            Some(PLAN_NOT_INCLUDED)
+        );
+        assert_eq!(a.exhausted_scopes, vec!["claude_gpt".to_string()]);
+
+        let lanes: Vec<_> = snap.providers.iter().filter(|p| p.provider == ag).collect();
+        let gem = lanes
+            .iter()
+            .find(|p| p.group.as_deref() == Some("gemini"))
+            .unwrap();
+        assert_eq!(gem.unmetered_accounts, 0, "the plan is metered now");
+        let third = lanes
+            .iter()
+            .find(|p| p.group.as_deref() == Some("claude_gpt"))
+            .unwrap();
+        assert_eq!(third.counts.total, 1, "never the Workspace plan");
+    }
+
     #[test]
     fn an_all_unmetered_fleet_reports_nothing_known_and_no_third_party_lane() {
         let ag = SubscriptionProvider::Antigravity;

@@ -174,7 +174,7 @@ fn model_availability(v: &Value) -> BTreeMap<String, ModelAvailability> {
     let pairs: Vec<(String, ModelAvailability)> = match v {
         Value::Object(m) => m
             .iter()
-            .map(|(k, e)| (k.trim().to_string(), availability(e)))
+            .map(|(k, e)| (k.trim().chars().take(MAX_TEXT).collect(), availability(e)))
             .collect(),
         Value::Array(items) => items
             .iter()
@@ -267,43 +267,62 @@ const REDACTED_KEYS: &[&str] = &[
 ];
 const REDACTED: &str = "<redacted>";
 
-/// `v` with identifying strings replaced: the string value of any key naming
-/// a project, email, token, account, organization, user or URL, and any
-/// string that holds an `@`, a URL or a `projects/` path. Booleans, numbers
-/// and the shape stay as they are.
-pub fn redacted(v: &Value) -> Value {
-    fn string(s: &str) -> Value {
+/// `v` with identifying values replaced: the string or number value of any
+/// key naming a project, email, token, account, organization, user or URL
+/// (a project number is a number), any string that holds an `@`, a URL or a
+/// `projects/` path, and any string or number holding one of `known` (ids
+/// the caller knows, such as the account's project id, wherever they turn
+/// up). Booleans, other numbers and the shape stay as they are.
+pub fn redacted(v: &Value, known: &[&str]) -> Value {
+    let known: Vec<String> = known
+        .iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let holds_known = |l: &str| known.iter().any(|k| l.contains(k.as_str()));
+    let walk_string = |s: &str| {
         let l = s.to_ascii_lowercase();
-        if s.contains('@') || l.contains("://") || l.contains("projects/") {
+        if s.contains('@') || l.contains("://") || l.contains("projects/") || holds_known(&l) {
             Value::String(REDACTED.into())
         } else {
             Value::String(s.to_string())
         }
-    }
-    fn walk(v: &Value, hidden: bool) -> Value {
+    };
+    fn walk(
+        v: &Value,
+        hidden: bool,
+        string: &dyn Fn(&str) -> Value,
+        known: &dyn Fn(&str) -> bool,
+    ) -> Value {
         match v {
-            Value::String(_) if hidden => Value::String(REDACTED.into()),
+            Value::String(_) | Value::Number(_) if hidden => Value::String(REDACTED.into()),
             Value::String(s) => string(s),
-            Value::Array(items) => Value::Array(items.iter().map(|i| walk(i, hidden)).collect()),
+            Value::Number(n) if known(&n.to_string()) => Value::String(REDACTED.into()),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|i| walk(i, hidden, string, known))
+                    .collect(),
+            ),
             Value::Object(m) => {
                 let mut out = Map::new();
                 for (k, e) in m {
                     let l = k.to_ascii_lowercase();
                     let hide = hidden || REDACTED_KEYS.iter().any(|r| l.contains(r));
-                    out.insert(k.clone(), walk(e, hide));
+                    out.insert(k.clone(), walk(e, hide, string, known));
                 }
                 Value::Object(out)
             }
             other => other.clone(),
         }
     }
-    walk(v, false)
+    walk(v, false, &walk_string, &holds_known)
 }
 
 /// [`redacted`] `v` as one line of JSON for the debug log, capped at
 /// [`MAX_DUMP`] bytes.
-pub fn redacted_dump(v: &Value) -> String {
-    let mut s = redacted(v).to_string();
+pub fn redacted_dump(v: &Value, known: &[&str]) -> String {
+    let mut s = redacted(v, known).to_string();
     if s.len() > MAX_DUMP {
         let mut end = MAX_DUMP;
         while !s.is_char_boundary(end) {
@@ -444,19 +463,45 @@ mod tests {
     }
 
     #[test]
+    fn model_ids_from_keys_are_capped() {
+        let long = "m".repeat(MAX_TEXT * 3);
+        let one = json!({"modelAvailabilities": {long.clone(): {"state": "AVAILABLE"}}});
+        let d = parse_plan_details(None, Some(&one));
+        let keys: Vec<&String> = d.model_availability.keys().collect();
+        assert_eq!(keys, vec![&long[..MAX_TEXT].to_string()]);
+
+        let mut models = serde_json::Map::new();
+        for i in 0..MAX_MODELS * 2 {
+            models.insert(format!("gemini-{i}"), json!({"state": "AVAILABLE"}));
+        }
+        let summary = json!({"modelAvailabilities": models});
+        let d = parse_plan_details(None, Some(&summary));
+        assert_eq!(d.model_availability.len(), MAX_MODELS);
+    }
+
+    #[test]
     fn the_debug_dump_holds_no_project_email_token_or_url() {
         let mut assist = workspace_assist();
         assist["access_token"] = json!("ya29.secret");
         assist["userEmail"] = json!("person@example.invalid");
         assist["note"] = json!("contact admin@example.invalid");
         assist["parent"] = json!("projects/123/locations/us");
-        let dump = redacted_dump(&assist);
+        assist["projectNumber"] = json!(987654321012_u64);
+        assist["userCount"] = json!(31337);
+        // The project id where no key names it, and as a bare number.
+        assist["notice"] = json!("quota for known-proj-77 changed");
+        assist["ids"] = json!([555000111]);
+        let dump = redacted_dump(&assist, &["known-proj-77", "555000111", " "]);
         for leak in [
             "proj-secret-123",
             "ya29",
             "@example.invalid",
             "https://",
             "projects/123",
+            "987654321012",
+            "31337",
+            "known-proj-77",
+            "555000111",
         ] {
             assert!(!dump.contains(leak), "{leak} leaked: {dump}");
         }
@@ -470,7 +515,7 @@ mod tests {
         ] {
             assert!(dump.contains(kept), "{kept} missing: {dump}");
         }
-        let summary = redacted_dump(&workspace_summary());
+        let summary = redacted_dump(&workspace_summary(), &[]);
         assert!(!summary.contains("r-1"), "{summary}");
         assert!(summary.contains("PLAN_MANAGER_ONLY"));
     }
@@ -478,7 +523,7 @@ mod tests {
     #[test]
     fn a_huge_dump_is_capped() {
         let v = json!({"groups": [{"description": "é".repeat(MAX_DUMP)}]});
-        let dump = redacted_dump(&v);
+        let dump = redacted_dump(&v, &[]);
         assert!(dump.len() <= MAX_DUMP + "…(truncated)".len());
         assert!(dump.ends_with("…(truncated)"));
     }
