@@ -18,8 +18,6 @@ import { runwayLabel, runwayState } from "./runway"
 
 /** A snapshot older than this reads as stale. */
 export const STALE_MS = 15 * 60_000
-/** Above this many accounts a provider opens in Wall mode. */
-export const WALL_AT = 12
 /** Mirrors `LOW_USABLE_PCT` in the planner. */
 export const LOW_USABLE_PCT = 5
 
@@ -531,7 +529,7 @@ export function capacityFor(accounts: Account[], snapshot: PoolCapacitySnapshot 
 
 // ------------------------------------------------------------------ wall mode
 
-export type WallKey = "ready" | "waiting" | "spent" | "resting" | "blocked"
+export type WallKey = "ready" | "waiting" | "spent" | "resting" | "blocked" | "disabled"
 
 export interface WallSection {
   key: WallKey
@@ -543,19 +541,31 @@ export interface WallSection {
   open: boolean
 }
 
-const WALL_TITLE: Record<WallKey, string> = { ready: "Ready", waiting: "Waiting", spent: "Week spent", resting: "Resting", blocked: "Needs sign-in or locked" }
+const WALL_TITLE: Record<WallKey, string> = {
+  ready: "Ready",
+  waiting: "Waiting",
+  spent: "Week spent",
+  resting: "Resting",
+  blocked: "Needs sign-in or locked",
+  disabled: "Disabled",
+}
 
 export function wallSections(accounts: AccountCapacity[], now: number): WallSection[] {
+  // Disabled accounts are switched off, not failing: they get their own group, never "Needs sign-in or locked".
   // Resting accounts never sit under Ready: they take no requests.
-  const keyOf = (a: AccountCapacity): WallKey => (isResting(a) ? "resting" : STATE_TONE[a.state])
-  return (["ready", "waiting", "spent", "resting", "blocked"] as WallKey[])
+  const keyOf = (a: AccountCapacity): WallKey => (a.state === "disabled" ? "disabled" : isResting(a) ? "resting" : STATE_TONE[a.state])
+  return (["ready", "waiting", "spent", "resting", "blocked", "disabled"] as WallKey[])
     .map((key) => {
       const list = accounts.filter((a) => keyOf(a) === key)
-      const soon = list
-        .map((a) => a.unlock_at)
-        .filter((t): t is string => !!t && Date.parse(t) > now)
-        .sort()[0]
-      return { key, title: WALL_TITLE[key], accounts: list, soonest: soon ?? null, open: false }
+      // A disabled account stays off until someone turns it on: it never comes back on a timer.
+      const soon =
+        key === "disabled"
+          ? null
+          : (list
+              .map((a) => a.unlock_at)
+              .filter((t): t is string => !!t && Date.parse(t) > now)
+              .sort()[0] ?? null)
+      return { key, title: WALL_TITLE[key], accounts: list, soonest: soon, open: false }
     })
     .filter((s) => s.accounts.length > 0)
 }

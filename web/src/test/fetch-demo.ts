@@ -59,11 +59,19 @@ export async function openGroups() {
   }
 }
 
-/** Open every collapsed Wall group (a provider over 12 accounts): they all start closed. */
+const wallTriggers = () => screen.queryAllByRole("heading", { level: 4 }).flatMap((h) => within(h).queryAllByRole("button"))
+
+/** Open every collapsed Wall group: every provider opens as a Wall with all groups closed. */
 export async function openWallGroups() {
   const user = userEvent.setup()
-  const triggers = screen.queryAllByRole("heading", { level: 4 }).flatMap((h) => within(h).queryAllByRole("button"))
-  for (const b of triggers) {
+  await waitFor(() => expect(wallTriggers().length).toBeGreaterThan(0))
+  for (const b of wallTriggers()) {
     if (b.getAttribute("aria-expanded") === "false") await user.click(b)
   }
+}
+
+/** Switch one provider (by display name) from its Wall to the flat List: every row on screen. */
+export async function showList(name: string) {
+  const layout = await screen.findByRole("radiogroup", { name: `${name} layout` })
+  await userEvent.setup().click(within(layout).getByRole("radio", { name: "List" }))
 }

@@ -100,7 +100,7 @@ const fam = (used: { cg5: number; cg7: number; g5: number; g7: number }, h: { cg
   bucket("family_seven_day:gemini", used.g7, h.g7),
 ]
 
-/** A large Antigravity fleet (over 12 accounts) so the portal opens it in Wall mode. */
+/** A large Antigravity fleet (14 accounts) with every Wall state in it. */
 const AG_FLEET: Seed[] = Array.from({ length: 14 }, (_, i): Seed => {
   const n = i + 3
   const id = `ag-ultra-${n}`

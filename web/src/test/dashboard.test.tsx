@@ -5,7 +5,7 @@ import { App } from "../App"
 import { demoFetch } from "../api/demo"
 import type { Account, AccountCapacity, AccountGrant, DetailedForecast, ModelGroupCapacity, OverviewResponse, QuotaBucket, Recommendation, ResetsResponse, Runway } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
-import { AccountRow } from "../components/Capacity"
+import { AccountList, AccountRow, ProviderHead } from "../components/Capacity"
 import { LANE_WORD, Swimlanes } from "../components/ForecastChart"
 import {
   deriveAccountCapacity,
@@ -25,7 +25,7 @@ import { Accounts } from "../views/Accounts"
 import { Forecast, forecastPath, groupAfterProvider, groupsFor, mergeCatalog, wasteDollars } from "../views/Forecast"
 import { Overview, overviewAlerts } from "../views/Overview"
 import { Usage } from "../views/Usage"
-import { stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openWallGroups, showList, stubFetchWithDemo, type Call } from "./fetch-demo"
 import { readFileSync } from "node:fs"
 
 // Held in a variable so Vite leaves `new URL(…, import.meta.url)` alone (see brand-assets.test.tsx).
@@ -105,6 +105,9 @@ describe("AC-1: trapped capacity is never averaged away", () => {
     const lead = await screen.findByRole("heading", { level: 2, name: /^0% Claude usable until \S+/ })
     expect(lead).not.toHaveTextContent(/\d+\.\d+ days/)
     const block = screen.getByRole("region", { name: "Claude Code" })
+    // Both account rows on screen, so the check covers their bars as well as the pool strips.
+    await showList("Claude Code")
+    expect(block.querySelectorAll(".arow2")).toHaveLength(2)
     expect(block.querySelectorAll(".cap-s")).toHaveLength(0)
     const week = block.querySelector(".strip-week")!
     const segs = [...week.querySelectorAll<HTMLElement>(".seg")]
@@ -352,6 +355,7 @@ describe("AC-2: Direction C and clean copy", () => {
   test("the four state glyphs carry plain words", async () => {
     render(<Overview />)
     await screen.findByRole("region", { name: "Codex" })
+    await openWallGroups()
     const words = [...document.querySelectorAll(".st")].map((e) => e.textContent)
     expect(words).toEqual(expect.arrayContaining(["●Ready", "◐Waiting on 5h", "○Week spent", "⊘Needs sign-in"]))
     expect(words.some((w) => w === "●ReadyLow")).toBe(true)
@@ -362,6 +366,7 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
   test("flat rows show scoped divergence only where a model group is spent", async () => {
     render(<Overview />)
     const claude = await screen.findByRole("region", { name: "Claude Code" })
+    await showList("Claude Code")
     const row = (id: string) => claude.querySelector<HTMLElement>(`.arow2[data-account="${id}"]`)!
     expect(row("cc-max-5")).toHaveTextContent("Opus spent · Sonnet, Fable ready")
     expect(row("cc-max-1")).not.toHaveTextContent(/spent/)
@@ -376,7 +381,7 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     expect(within(row("cc-max-1")).getAllByRole("button")).toHaveLength(2)
   })
 
-  test("a provider over 12 accounts opens as a Wall grouped by state, with a List toggle", async () => {
+  test("a large provider opens as a Wall grouped by state, with a List toggle", async () => {
     const user = userEvent.setup()
     render(<Overview />)
     const ag = await screen.findByRole("region", { name: "Antigravity" })
@@ -389,13 +394,86 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     const waiting = within(ag).getByRole("button", { name: /^Antigravity Waiting/ })
     expect(waiting).toHaveAttribute("aria-expanded", "false")
     expect(waiting).toHaveTextContent(/first back/)
+    // The label replaces the visible text for screen readers, so it carries the return time too.
+    expect(waiting.getAttribute("aria-label")).toMatch(/^Antigravity Waiting, \d+ accounts?, first back \S/)
+    expect(waiting.getAttribute("aria-label")).toContain(waiting.querySelector(".wgroup-soon")!.textContent!)
     expect(within(ag).getByRole("button", { name: /^Antigravity Week spent/ })).toHaveAttribute("aria-expanded", "false")
     await user.click(ready)
     expect(ready).toHaveAttribute("aria-expanded", "true")
     await user.click(within(layout).getByRole("radio", { name: "List" }))
     expect(ag.querySelectorAll(".arow2")).toHaveLength(16)
-    // Small providers stay as plain lists.
-    expect(within(screen.getByRole("region", { name: "Claude Code" })).queryByRole("radiogroup")).toBeNull()
+  })
+
+  /** A provider's Wall group triggers, with the account count each one names. */
+  const wallGroups = (block: HTMLElement) =>
+    within(block)
+      .queryAllByRole("heading", { level: 4 })
+      .flatMap((h) => within(h).queryAllByRole("button"))
+      .map((b) => ({ b, n: Number(/, (\d+) accounts?(?:, first back .+)?$/.exec(b.getAttribute("aria-label") ?? "")?.[1]) }))
+
+  /** Wall by default, every group collapsed; a group opens to its rows; List and back switch cleanly. */
+  async function checkWall(name: string, total: number) {
+    const user = userEvent.setup()
+    const block = await screen.findByRole("region", { name })
+    const layout = within(block).getByRole("radiogroup", { name: `${name} layout` })
+    expect(within(layout).getByRole("radio", { name: "Wall" })).toBeChecked()
+    expect(within(layout).getByRole("radio", { name: "List" })).not.toBeChecked()
+    expect(block.querySelector(".alist-ctl")).toContainElement(layout)
+    expect(block.querySelector(".wall")).not.toBeNull()
+    // Every group starts collapsed, with no rows on screen; the counts cover every account.
+    const groups = wallGroups(block)
+    expect(groups.length).toBeGreaterThan(0)
+    for (const g of groups) expect(g.b).toHaveAttribute("aria-expanded", "false")
+    expect(groups.reduce((t, g) => t + g.n, 0)).toBe(total)
+    expect(block.querySelectorAll(".arow2")).toHaveLength(0)
+    // Opening a group shows exactly its rows.
+    const first = groups[0]!
+    await user.click(first.b)
+    expect(first.b).toHaveAttribute("aria-expanded", "true")
+    expect(block.querySelectorAll(".arow2")).toHaveLength(first.n)
+    // List: every account as a flat row, no groups.
+    await user.click(within(layout).getByRole("radio", { name: "List" }))
+    expect(within(layout).getByRole("radio", { name: "List" })).toBeChecked()
+    expect(block.querySelector(".wall")).toBeNull()
+    expect(wallGroups(block)).toHaveLength(0)
+    expect(block.querySelectorAll(".arows .arow2")).toHaveLength(total)
+    // Back to Wall: grouped again, every group collapsed.
+    await user.click(within(layout).getByRole("radio", { name: "Wall" }))
+    expect(block.querySelector(".wall")).not.toBeNull()
+    expect(wallGroups(block)).toHaveLength(groups.length)
+    for (const g of wallGroups(block)) expect(g.b).toHaveAttribute("aria-expanded", "false")
+    expect(block.querySelectorAll(".arow2")).toHaveLength(0)
+  }
+
+  const demoCount = async (provider: string) => {
+    const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    return ov.capacity!.accounts.filter((a) => a.provider === provider).length
+  }
+
+  test("small providers (12 accounts or fewer) open as a collapsed Wall with a Wall | List toggle", async () => {
+    const claude = await demoCount("claude_code")
+    const codex = await demoCount("codex")
+    expect(claude).toBeGreaterThan(1)
+    expect(claude).toBeLessThanOrEqual(12)
+    expect(codex).toBeGreaterThan(1)
+    expect(codex).toBeLessThanOrEqual(12)
+    render(<Overview />)
+    await checkWall("Claude Code", claude)
+    await checkWall("Codex", codex)
+  })
+
+  test("a 1-account provider opens as a collapsed Wall with a Wall | List toggle", async () => {
+    expect(await demoCount("muse")).toBe(1)
+    render(<Overview />)
+    await checkWall("Muse", 1)
+    expect(wallGroups(screen.getByRole("region", { name: "Muse" }))).toHaveLength(1)
+  })
+
+  test("the Accounts page opens every provider as a collapsed Wall too", async () => {
+    const claude = await demoCount("claude_code")
+    render(<Accounts />)
+    await checkWall("Claude Code", claude)
+    await checkWall("Muse", 1)
   })
 
   test("wall sections follow the four states and all start collapsed", () => {
@@ -417,9 +495,39 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     expect(s[1]!.soonest).toBe(inH(1))
   })
 
+  test("disabled accounts get their own collapsed Disabled group, never Needs sign-in or locked, with no return time", () => {
+    const caps = [
+      { account_id: "b", state: "needs_signin", unlock_at: null },
+      // Disabled wins over rest, and an unlock time never makes it "first back".
+      { account_id: "d", state: "disabled", unlock_at: inH(3), binding: "rest", routing_priority: "rest" },
+      { account_id: "d2", state: "disabled", unlock_at: inH(1) },
+      { account_id: "r", state: "ready", unlock_at: null },
+    ] as AccountCapacity[]
+    expect(wallSections(caps, NOW).map((x) => [x.key, x.title, x.accounts.map((a) => a.account_id), x.soonest, x.open])).toEqual([
+      ["ready", "Ready", ["r"], null, false],
+      ["blocked", "Needs sign-in or locked", ["b"], null, false],
+      ["disabled", "Disabled", ["d", "d2"], null, false],
+    ])
+  })
+
+  test("a disabled account is counted in the provider header and walled as Disabled", () => {
+    const on = deriveAccountCapacity(acct("on", "On", [bucket("five_hour", 10, 1), bucket("seven_day", 10, 50)]), NOW)
+    const off = deriveAccountCapacity(acct("off", "Off", [bucket("five_hour", 10, 1), bucket("seven_day", 10, 50)], { enabled: false }), NOW)
+    expect(off.state).toBe("disabled")
+    const p = deriveProviderCapacity("claude_code", [on, off])
+    expect(p.counts).toMatchObject({ ready: 1, disabled: 1, needs_signin: 0, locked: 0 })
+    render(<ProviderHead cap={p} accounts={[on, off]} />)
+    expect(screen.getByText("1 ready · 1 disabled")).toBeInTheDocument()
+    render(<AccountList provider="claude_code" caps={[on, off]} now={NOW} onOpen={() => {}} actionFor={() => null} />)
+    const group = screen.getByRole("button", { name: "Claude Code Disabled, 1 account" })
+    expect(group).toHaveAttribute("aria-expanded", "false")
+    expect(screen.queryByRole("button", { name: /Needs sign-in or locked/ })).toBeNull()
+  })
+
   test("the drawer shows every bucket, poll age, capacity source, grants and actions", async () => {
     const user = userEvent.setup()
     render(<Overview />)
+    await openWallGroups()
     await user.click(await screen.findByRole("button", { name: "Claude Max #5 details" }))
     const drawer = await screen.findByRole("dialog", { name: "Claude Max #5" })
     expect(drawer).toHaveClass("acct-drawer")
@@ -780,6 +888,7 @@ describe("Overview alerts", () => {
     // The Next up section is gone; the account rows keep their quiet Next badge.
     expect(screen.queryByRole("region", { name: "Next up" })).toBeNull()
     expect(screen.queryByRole("heading", { name: "Next up" })).toBeNull()
+    await openWallGroups()
     await waitFor(() => expect(document.querySelector(".a-next")).not.toBeNull())
     expect(screen.getByText("Paid API, 24h").nextElementSibling).toHaveTextContent("$25.35")
   })

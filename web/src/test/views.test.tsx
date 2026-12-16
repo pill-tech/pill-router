@@ -6,7 +6,7 @@ import { demoFetch } from "../api/demo"
 import type { Account, Provider, Recommendation } from "../api/types"
 import { Accounts, criticalBadge } from "../views/Accounts"
 import { Resets, plannedAt } from "../views/Resets"
-import { openGroups, openWallGroups, reply, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openGroups, openWallGroups, reply, showList, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 let calls: Call[]
 beforeEach(() => {
@@ -19,7 +19,6 @@ afterEach(() => vi.unstubAllGlobals())
 async function openDrawer(name: string) {
   const user = userEvent.setup()
   // Rows in a collapsed Wall group are not on screen until it opens.
-  await screen.findAllByRole("button", { name: / details$/ })
   await openWallGroups()
   await user.click(await screen.findByRole("button", { name: `${name} details` }))
   return await screen.findByRole("dialog", { name })
@@ -53,15 +52,24 @@ describe("Accounts", () => {
     expect(call.headers["X-Pill-Router-CSRF"]).toBe("1")
   })
 
-  test("providers are always open as flat rows, with no nested accordions", async () => {
+  test("every provider opens as a collapsed Wall; List shows its flat rows", async () => {
     render(<Accounts />)
     const claude = await screen.findByRole("region", { name: "Claude Code" })
+    for (const name of ["Claude Code", "Codex", "Antigravity", "Muse"]) {
+      const block = screen.getByRole("region", { name })
+      expect(within(within(block).getByRole("radiogroup", { name: `${name} layout` })).getByRole("radio", { name: "Wall" })).toBeChecked()
+      expect(block.querySelector(".wall")).not.toBeNull()
+      expect(block.querySelectorAll(".arow2")).toHaveLength(0)
+    }
+    expect(within(claude).queryByText("Claude Max #1")).toBeNull()
+    await showList("Claude Code")
     expect(within(claude).getByText("Claude Max #1")).toBeInTheDocument()
     expect(within(claude).queryAllByRole("button", { expanded: false })).toHaveLength(0)
-    expect(screen.getByRole("region", { name: "Codex" })).toHaveTextContent("OpenAI Pro #1")
     // Row actions sit outside the name button.
     const open = within(claude).getByRole("button", { name: "Claude Max #1 details" })
     expect(within(open).queryByRole("switch")).toBeNull()
+    // The other providers keep their own Wall.
+    expect(screen.getByRole("region", { name: "Codex" }).querySelectorAll(".arow2")).toHaveLength(0)
   })
 
   test("an account opens to its quota, 24h usage and banked resets", async () => {
@@ -335,6 +343,7 @@ describe("Accounts edge cases", () => {
     calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: list } })
     render(<Accounts />)
     const codexGroup = await screen.findByRole("region", { name: "Codex" })
+    await openWallGroups()
     expect(within(codexGroup).getByText("1 needs sign-in")).toHaveClass("tag-crit")
     expect(within(codexGroup).getByRole("button", { name: "Sign in OpenAI Pro #1" })).toBeInTheDocument()
     const agGroup = screen.getByRole("region", { name: "Antigravity" })
@@ -348,6 +357,7 @@ describe("Accounts edge cases", () => {
     const extra = { ...list[0], id: "zeta-1", label: "Zeta #1", provider: "zeta" as Provider, grants: [], buckets: [] }
     calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: [...list, extra] } })
     render(<Accounts />)
+    await openWallGroups()
     await screen.findByText("Zeta #1")
     const groups = screen.getAllByRole("heading", { level: 3 })
     expect(groups[groups.length - 1]).toHaveTextContent(/^zeta/)

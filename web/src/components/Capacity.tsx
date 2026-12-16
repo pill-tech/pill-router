@@ -4,7 +4,6 @@ import type { Account, AccountCapacity, AccountState, Provider, ProviderCapacity
 import {
   STATE_TONE,
   STATE_WORD,
-  WALL_AT,
   backAt,
   glyphOf,
   isResting,
@@ -194,10 +193,9 @@ export interface AccountListProps {
   actionFor: (cap: AccountCapacity) => RowAction | null
 }
 
-/** A provider's accounts: flat rows, or grouped by state (Wall) above 12 accounts. */
+/** A provider's accounts: grouped by state (Wall, every group collapsed) or flat rows (List). */
 export function AccountList({ provider, caps, accounts, now, nextId, onOpen, actionFor }: AccountListProps) {
-  const big = caps.length > WALL_AT
-  const [mode, setMode] = useState<"wall" | "list">(big ? "wall" : "list")
+  const [mode, setMode] = useState<"wall" | "list">("wall")
   const row = (c: AccountCapacity) => (
     <AccountRow
       key={c.account_id}
@@ -212,21 +210,19 @@ export function AccountList({ provider, caps, accounts, now, nextId, onOpen, act
   const name = providerName[provider] ?? provider
   return (
     <div className="alist">
-      {big ? (
-        <div className="alist-ctl">
-          <Seg
-            label={`${name} layout`}
-            size="sm"
-            value={mode}
-            onChange={setMode}
-            items={[
-              { value: "wall", label: "Wall" },
-              { value: "list", label: "List" },
-            ]}
-          />
-        </div>
-      ) : null}
-      {big && mode === "wall" ? (
+      <div className="alist-ctl">
+        <Seg
+          label={`${name} layout`}
+          size="sm"
+          value={mode}
+          onChange={setMode}
+          items={[
+            { value: "wall", label: "Wall" },
+            { value: "list", label: "List" },
+          ]}
+        />
+      </div>
+      {mode === "wall" ? (
         <div className="wall">
           {wallSections(caps, now).map((s) => (
             <WallGroup key={s.key} title={s.title} count={s.accounts.length} soonest={s.soonest ? backAt(s.soonest, now) : null} defaultOpen={s.open} label={`${name} ${s.title}`}>
@@ -259,7 +255,7 @@ function WallGroup({
   return (
     <Collapsible className="wgroup" defaultOpen={defaultOpen}>
       <h4 className="wgroup-h">
-        <CollapsibleTrigger className="disc" aria-label={`${label}, ${plural(count, "account")}`}>
+        <CollapsibleTrigger className="disc" aria-label={`${label}, ${plural(count, "account")}${soonest ? `, first back ${soonest}` : ""}`}>
           <Icon name="down" size="sm" />
           <span className="nm">{title}</span>
           <span className="mu num">{count}</span>
@@ -280,6 +276,7 @@ function countsLine(p: ProviderCapacity): string {
   if (c.week_spent + c.group_spent) parts.push(`${c.week_spent + c.group_spent} spent`)
   if (c.resting) parts.push(`${c.resting} resting`)
   if (c.needs_signin + c.locked) parts.push(`${c.needs_signin + c.locked} blocked`)
+  if (c.disabled) parts.push(`${c.disabled} disabled`)
   return parts.join(" · ")
 }
 

@@ -4,7 +4,7 @@ import { demoFetch } from "../api/demo"
 import type { Account, OverviewResponse, PoolCapacitySnapshot, QuotaBucket } from "../api/types"
 import { Accounts } from "../views/Accounts"
 import { Overview } from "../views/Overview"
-import { stubFetchWithDemo } from "./fetch-demo"
+import { openWallGroups, showList, stubFetchWithDemo } from "./fetch-demo"
 
 /*
  * The capacity snapshot exactly as the router serialises it, not worked out by the portal: the Claude pair is
@@ -138,6 +138,9 @@ describe("the portal reads the router's own snapshot", () => {
     render(<Overview />)
     await screen.findByRole("heading", { level: 2, name: /^0% Claude usable until \S+/ })
     const block = screen.getByRole("region", { name: "Claude Code" })
+    // Both account rows on screen, so the check covers their bars as well as the pool strips.
+    await showList("Claude Code")
+    expect(block.querySelectorAll(".arow2")).toHaveLength(2)
     expect(block.querySelectorAll(".cap-s")).toHaveLength(0)
     expect(within(block).getByText("Week left").nextElementSibling).toHaveTextContent("25%")
     expect(within(block).getByText("Trapped").nextElementSibling).toHaveTextContent("25%")
@@ -150,14 +153,19 @@ describe("the portal reads the router's own snapshot", () => {
     const ov = await overviewFromRouter()
     stubFetchWithDemo({ "GET /api/overview": ov, "GET /api/accounts": { accounts: ACCOUNTS }, "GET /api/providers": { providers: [] } })
     const { unmount } = render(<Overview />)
-    expect(nextBadges(await screen.findByRole("region", { name: "Codex" }))).toEqual(["x2"])
+    const codex = await screen.findByRole("region", { name: "Codex" })
+    // Rows sit in collapsed Wall groups until opened.
+    await openWallGroups()
+    expect(nextBadges(codex)).toEqual(["x2"])
     // Not ranked, so no Next among Claude's accounts.
     expect(nextBadges(screen.getByRole("region", { name: "Claude Code" }))).toEqual([])
     await act(async () => {})
     unmount()
 
     render(<Accounts />)
-    expect(nextBadges(await screen.findByRole("region", { name: "Codex" }))).toEqual(["x2"])
+    const codexAccounts = await screen.findByRole("region", { name: "Codex" })
+    await openWallGroups()
+    expect(nextBadges(codexAccounts)).toEqual(["x2"])
     await act(async () => {})
   })
 })

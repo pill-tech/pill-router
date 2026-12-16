@@ -39,7 +39,7 @@ import { skipReason } from "../lib/format"
 import { invalidate } from "../lib/resource"
 import { Forecast, coveredDelta, coveredHeadline, firstShort, forecastPath, paidDelta, previewHeadline, span, whatIfActive } from "../views/Forecast"
 import { Overview } from "../views/Overview"
-import { openGroups, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openGroups, openWallGroups, showList, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() }))
 vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toast: toastMock }))
@@ -330,6 +330,8 @@ describe("routing priority and resting", () => {
   test("the drawer sets the priority, says how it applies, and the row follows", async () => {
     const user = userEvent.setup()
     render(<Overview />)
+    // The row changes state in place: on the flat List it stays on screen when it moves to Resting.
+    await showList("Claude Code")
     await user.click(await screen.findByRole("button", { name: "Claude Max #1 details" }))
     const drawer = await screen.findByRole("dialog", { name: "Claude Max #1" })
     const group = within(drawer).getByRole("group", { name: "Routing priority for Claude Max #1" })
@@ -362,6 +364,7 @@ describe("routing priority and resting", () => {
   test("arrow keys never change the priority: nothing is sent until a click, Space or Enter", async () => {
     const user = userEvent.setup()
     render(<Overview />)
+    await openWallGroups()
     await user.click(await screen.findByRole("button", { name: "Claude Max #1 details" }))
     const drawer = await screen.findByRole("dialog", { name: "Claude Max #1" })
     const group = within(drawer).getByRole("group", { name: "Routing priority for Claude Max #1" })
@@ -509,6 +512,7 @@ describe("activity log", () => {
   test("the drawer shows one account's activity", async () => {
     const user = userEvent.setup()
     render(<Overview />)
+    await openWallGroups()
     await user.click(await screen.findByRole("button", { name: "Claude Max #2 details" }))
     const drawer = await screen.findByRole("dialog", { name: "Claude Max #2" })
     const list = await within(drawer).findByRole("list", { name: "Activity on Claude Max #2" })

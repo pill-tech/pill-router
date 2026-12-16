@@ -26,7 +26,7 @@ describe("demo data adds up", () => {
     expect(acct("codex-pro-1")).toMatchObject({ state: "waiting_5h", usable_now_pct: 0, trapped_week_pct: 50 })
     expect(acct("codex-pro-2")).toMatchObject({ state: "week_spent", usable_now_pct: 0 })
     expect(cap.providers.find((p) => p.provider === "codex")).toMatchObject({ usable_now_pct: 0, trapped_week_pct: 25 })
-    // A fleet big enough for Wall mode, with every state in it.
+    // A large fleet with every Wall state in it.
     const ag = cap.accounts.filter((a) => a.provider === "antigravity")
     expect(ag.length).toBeGreaterThan(12)
     expect(new Set(ag.map((a) => a.state))).toEqual(new Set(["ready", "waiting_5h", "week_spent", "needs_signin", "locked"]))

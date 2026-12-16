@@ -7,7 +7,7 @@ import { Access, mcpState, spentThisMonth, utcMonth } from "../views/Access"
 import { Accounts, PROVIDER_ID, configKey, providerSlug, signinBody } from "../views/Accounts"
 import { Resets, policyScope } from "../views/Resets"
 import { deleteRoute } from "../views/Routes"
-import { openGroups, reply, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openGroups, openWallGroups, reply, showList, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 const toastMock = vi.hoisted(() => {
   const fn = Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() })
@@ -166,6 +166,7 @@ describe("Re-sign-in", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Accounts />)
+    await showList("Claude Code")
     await screen.findByText("Claude Max #4")
     const before = calls.length
     await user.click(screen.getByRole("button", { name: "Sign in Claude Max #4" }))
@@ -228,6 +229,7 @@ describe("Sign-in readiness", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Accounts />)
+    await openWallGroups()
     await screen.findByText("Claude Max #4")
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
     await user.click(screen.getByRole("button", { name: "Add account" }))
@@ -243,6 +245,7 @@ describe("Sign-in readiness", () => {
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Accounts />)
+    await openWallGroups()
     await screen.findByText("Claude Max #4")
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
     await user.click(screen.getByRole("button", { name: "Add account" }))
@@ -289,6 +292,7 @@ describe("Sign-in readiness", () => {
       },
     })
     render(<Accounts />)
+    await openWallGroups()
     await screen.findByText("Claude Max #4")
     await waitFor(() => expect(calls.some((c) => c.url === "/api/accounts/signin/providers")).toBe(true))
     await user.click(screen.getByRole("button", { name: "Add account" }))

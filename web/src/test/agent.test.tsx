@@ -8,7 +8,7 @@ import { portalAgent } from "../lib/agent"
 import { Access } from "../views/Access"
 import { Accounts } from "../views/Accounts"
 import { Resets } from "../views/Resets"
-import { openGroups, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openGroups, openWallGroups, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 let approve = false
 const agent = createAgent({ allow: (step) => !step.confirm || approve })
@@ -119,6 +119,7 @@ test("an agent can't change access switches without the person", async () => {
 test("the HTTP OAuth switch needs the person", async () => {
   window.history.replaceState(null, "", "/accounts")
   render(<Accounts />)
+  await openWallGroups()
   await userEvent.setup().click(await screen.findByRole("button", { name: "Claude Max #1 details" }))
   await screen.findByRole("switch", { name: "HTTP OAuth for Claude Max #1" })
   const e = agent.snapshot().find((x) => !x.offPage && x.label === "HTTP OAuth for Claude Max #1")
