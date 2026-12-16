@@ -3269,3 +3269,186 @@ async fn an_unknown_feedback_outcome_lists_invalid_argument() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.text.contains("`invalid_argument`"), "{}", r.text);
 }
+
+fn invalid_argument(account: &str, session: Option<&str>) -> Value {
+    let mut b = json!({"account_id": account, "model": MODEL,
+                       "outcome": "invalid_argument",
+                       "reason": "Request contains an invalid argument."});
+    if let Some(s) = session {
+        b["session"] = json!(s);
+    }
+    b
+}
+
+fn model_lock(h: &H, account: &str) -> Option<pill_router_core::routing::QuotaLock> {
+    h.s.pool
+        .locks()
+        .get(&account_model_key(account, MODEL), Utc::now())
+}
+
+#[tokio::test]
+async fn reports_during_a_cooldown_neither_extend_it_nor_log_again() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    for sess in ["thr-1", "thr-2"] {
+        h.feedback(invalid_argument("ag-a", Some(sess))).await;
+    }
+    let until = model_lock(&h, "ag-a").expect("model paused on ag-a").until;
+    assert_eq!(quota_locks(&h, "ag-a").len(), 1);
+
+    // Sessions still running on tokens leased before the pause report too.
+    for sess in ["thr-3", "thr-4", "thr-5", "thr-6"] {
+        let r = h.feedback(invalid_argument("ag-a", Some(sess))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["locked"], true, "{}", r.text);
+    }
+    assert_eq!(model_lock(&h, "ag-a").unwrap().until, until);
+    assert_eq!(quota_locks(&h, "ag-a").len(), 1);
+}
+
+#[tokio::test]
+async fn the_activity_log_names_when_the_pause_ends() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    for sess in ["thr-1", "thr-2"] {
+        h.feedback(invalid_argument("ag-a", Some(sess))).await;
+    }
+    let evs = quota_locks(&h, "ag-a");
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    let s = &evs[0].summary;
+    assert!(s.contains("kept failing for"), "{s}");
+    assert!(s.contains("paused until "), "{s}");
+    assert!(s.ends_with(" UTC"), "{s}");
+    for wrong in ["limit", "quota", "few minutes"] {
+        assert!(!s.contains(wrong), "{wrong} in {s}");
+    }
+}
+
+#[tokio::test]
+async fn a_cooldown_that_ends_sooner_shortens_a_429_retry_hint() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    // ag-a cools down for 10 minutes; ag-b is out of quota for 5 hours.
+    for sess in ["thr-1", "thr-2"] {
+        h.feedback(invalid_argument("ag-a", Some(sess))).await;
+    }
+    let r = h
+        .feedback(
+            json!({"account_id": "ag-b", "outcome": "quota_exhausted", "model": MODEL,
+                         "retry_after_secs": 5 * 3600}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    let ra = retry_after(&r);
+    assert!((1..=600).contains(&ra), "{ra}");
+}
+
+#[tokio::test]
+async fn without_a_session_a_leased_token_tells_reports_apart() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+    let token = r.body["access_token"].as_str().unwrap().to_string();
+
+    let leased = || {
+        let mut b = invalid_argument("ag-a", None);
+        b["access_token"] = json!(token);
+        b
+    };
+    // The same leased token counts once, however often it reports.
+    for _ in 0..3 {
+        let r = h.feedback(leased()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["locked"], false, "{}", r.text);
+    }
+    // A token that was never leased tells nothing apart: not counted.
+    let mut b = invalid_argument("ag-a", None);
+    b["access_token"] = json!("never-leased");
+    let r = h.feedback(b).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], false, "{}", r.text);
+    assert!(model_lock(&h, "ag-a").is_none());
+    // A session is a second, distinct report.
+    let r = h.feedback(invalid_argument("ag-a", Some("thr-1"))).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+    assert!(model_lock(&h, "ag-a").is_some());
+}
+
+#[tokio::test]
+async fn reports_without_a_model_or_without_a_session_or_lease_never_count() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    // No model: there is no pair to cool down.
+    for sess in ["thr-1", "thr-2", "thr-3"] {
+        let r = h
+            .feedback(json!({"account_id": "ag-a", "session": sess,
+                             "outcome": "invalid_argument"}))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["locked"], false, "{}", r.text);
+    }
+    // No session and no access token: reports cannot be told apart.
+    for _ in 0..3 {
+        let r = h.feedback(invalid_argument("ag-a", None)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["locked"], false, "{}", r.text);
+    }
+    // None of those counted: one session alone still does not lock.
+    let r = h.feedback(invalid_argument("ag-a", Some("thr-9"))).await;
+    assert_eq!(r.body["locked"], false, "{}", r.text);
+    assert!(model_lock(&h, "ag-a").is_none());
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .is_none()
+    );
+    assert!(quota_locks(&h, "ag-a").is_empty());
+}
+
+#[tokio::test]
+async fn a_healthy_poll_leaves_the_cooldown_in_place() {
+    use pill_router_acp::pollers::{PollResult, apply_poll_result};
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    for sess in ["thr-1", "thr-2"] {
+        h.feedback(invalid_argument("ag-a", Some(sess))).await;
+    }
+    let until = model_lock(&h, "ag-a").expect("model paused on ag-a").until;
+
+    // A clean poll showing plenty of headroom in every window.
+    let reset = Some(Utc::now() + Duration::hours(3));
+    let buckets = [
+        (BucketKind::FamilyFiveHour, "gemini"),
+        (BucketKind::FamilySevenDay, "gemini"),
+        (BucketKind::FamilyFiveHour, "claude_gpt"),
+        (BucketKind::FamilySevenDay, "claude_gpt"),
+    ]
+    .into_iter()
+    .map(|(kind, fam)| QuotaBucket::new(BucketKey::scoped(kind, fam), 5.0, reset))
+    .collect();
+    let poll = PollResult {
+        buckets,
+        ..Default::default()
+    };
+    let acct = h.s.config.current().account("ag-a").unwrap().clone();
+    assert_eq!(
+        apply_poll_result(&h.s.pool, &h.s.db, &acct, &poll).unwrap(),
+        "active"
+    );
+
+    let lock = model_lock(&h, "ag-a").expect("still paused after the poll");
+    assert_eq!(lock.until, until);
+    assert_eq!(lock.kind, LockKind::Transient);
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+}

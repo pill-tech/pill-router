@@ -13,7 +13,11 @@
 //! account. An `invalid_argument` outcome (Google's `400 INVALID_ARGUMENT`)
 //! locks nothing on its own: only once distinct sessions report it on the
 //! same account and model within a few minutes does that pair cool down
-//! briefly (see [`InvalidArgumentTracker`]); it never marks quota spent. A
+//! briefly (see [`InvalidArgumentTracker`]); it never marks quota spent.
+//! Such reports must name the `model` and carry the caller's stable
+//! per-thread `session` to be counted correctly: without a session they fall
+//! back, best effort, to the leased token (shared by every session on the
+//! account's current token), and with neither they do not count. A
 //! `quota_exhausted` outcome, or a `reason` carrying Antigravity's "Usage
 //! Limit Reached" banner, hard-locks the account until the reported reset (at
 //! most 7 days) and marks the model's quota window spent. A
@@ -24,6 +28,11 @@
 //! digest, never in plaintext) in a bounded in-memory [`LeaseLedger`], so
 //! feedback naming a leased token can only come from the caller it was leased
 //! to.
+//!
+//! The feedback response's `locked` is true while any lock holds the account,
+//! or the account for the reported `model`, whatever the outcome reported and
+//! whichever feedback installed it: an `ok` from a session that is still
+//! running during a cooldown answers `locked: true` too.
 //!
 //! Every grant carries the account's Cloud Code `project_id`, which callers
 //! need to run Antigravity: the stored one (account home token file, else
@@ -64,8 +73,8 @@ use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, is_duplicate_hard_lock,
-    set_account_status_noting_signin, summary_quota_lock, summary_repeated_failures,
-    summary_signin_lock,
+    set_account_status_noting_signin, summary_model_paused, summary_quota_lock,
+    summary_repeated_failures, summary_signin_lock,
 };
 use pill_router_core::quota::{AccountQuota, Eligibility, PLAN_NOT_INCLUDED, is_plan_not_included};
 use pill_router_core::routing::{
@@ -243,20 +252,38 @@ pub struct GrantState {
 /// Recent `invalid_argument` feedback of one (account, model) pair.
 #[derive(Debug, Default)]
 struct InvalidArgumentEntry {
-    /// (when, session fingerprint) of each report inside the window.
+    /// (when, session fingerprint) of the latest report of each distinct
+    /// fingerprint inside the window: a fingerprint reporting again replaces
+    /// its earlier report, so this never holds more than
+    /// [`INVALID_ARGUMENT_SESSIONS`] entries.
     reports: Vec<(DateTime<Utc>, String)>,
     /// Cooldowns installed in a row (each within the strike memory of the
     /// last), and when the last one was installed.
     strikes: u32,
     last_cooldown: Option<DateTime<Utc>>,
+    /// When the cooldown last installed ends. Reports before then are
+    /// dropped: they come from sessions leased on the account before the
+    /// pause, and must not escalate the same incident.
+    cooling_until: Option<DateTime<Utc>>,
 }
 
 /// Counts `invalid_argument` feedback per (account, model) so a single
 /// `400 INVALID_ARGUMENT` never locks anything, while one that keeps coming
 /// back from unrelated sessions on the same account (Google answering an
 /// account near the end of its allocation with a 400 instead of a 429) moves
-/// new grants elsewhere for a while. Reports are told apart by session (or,
-/// without one, by the leased token), so one session retrying counts once.
+/// new grants elsewhere for a while.
+///
+/// Reports are told apart by `session`, which callers must send for correct
+/// counting: one session retrying then counts once. Without one, reports fall
+/// back (best effort) to the digest of the leased token, which every session
+/// sharing the account's current token has in common and which changes when
+/// the token rotates; with neither, a report does not count.
+///
+/// While a cooldown runs, further reports on that pair are dropped (no
+/// escalation inside one incident); only reports after it ends count toward
+/// the next, doubled one. Memory is bounded: at most
+/// [`INVALID_ARGUMENT_SESSIONS`] reports per pair and
+/// `INVALID_ARGUMENT_TRACKER_CAP` pairs.
 #[derive(Debug, Default)]
 pub struct InvalidArgumentTracker {
     entries: HashMap<(String, String), InvalidArgumentEntry>,
@@ -270,7 +297,8 @@ impl InvalidArgumentTracker {
     /// Record a report of `session` on (`account_id`, `model`) at `now`.
     /// Returns the cooldown to install when this report completes
     /// [`INVALID_ARGUMENT_SESSIONS`] distinct sessions inside the window
-    /// (the counted reports are then spent), else `None`.
+    /// (the counted reports are then spent), else `None`. A report while the
+    /// pair's last cooldown still runs is dropped and returns `None`.
     pub fn record(
         &mut self,
         account_id: &str,
@@ -302,9 +330,14 @@ impl InvalidArgumentTracker {
             }
         }
         let e = self.entries.entry(key).or_default();
-        e.reports.push((now, session.to_string()));
-        let distinct: HashSet<&str> = e.reports.iter().map(|(_, s)| s.as_str()).collect();
-        if distinct.len() < INVALID_ARGUMENT_SESSIONS {
+        if e.cooling_until.is_some_and(|u| now < u) {
+            return None;
+        }
+        match e.reports.iter_mut().find(|(_, s)| s == session) {
+            Some(r) => r.0 = now,
+            None => e.reports.push((now, session.to_string())),
+        }
+        if e.reports.len() < INVALID_ARGUMENT_SESSIONS {
             return None;
         }
         e.reports.clear();
@@ -318,7 +351,9 @@ impl InvalidArgumentTracker {
         let secs = INVALID_ARGUMENT_COOLDOWN_SECS
             .saturating_mul(1i64 << (e.strikes - 1).min(16))
             .min(INVALID_ARGUMENT_MAX_COOLDOWN_SECS);
-        Some(Duration::seconds(secs))
+        let d = Duration::seconds(secs);
+        e.cooling_until = Some(now + d);
+        Some(d)
     }
 }
 
@@ -456,7 +491,12 @@ struct GrantRequest {
 struct FeedbackRequest {
     account_id: Option<String>,
     outcome: Option<String>,
+    /// The model the token was used for; `invalid_argument` without one does
+    /// not count.
     model: Option<String>,
+    /// The caller's stable per-thread session (the one its grants use for
+    /// affinity). Required for `invalid_argument` to count correctly; see
+    /// [`InvalidArgumentTracker`].
     session: Option<String>,
     retry_after_secs: Option<u64>,
     reason: Option<String>,
@@ -1398,7 +1438,7 @@ fn lock_invalid_argument(
     let mut ev = NewActivityEvent::new(
         ActivityEventKind::QuotaLock,
         ActivitySeverity::Warn,
-        summary_repeated_failures(&label, model),
+        summary_model_paused(&label, model, until, now),
     )
     .at(now)
     .account(account_id)
@@ -1687,6 +1727,8 @@ async fn grant(
         }
     }
     if limited {
+        // A cooldown elsewhere in scope that ends sooner is the better hint.
+        soonest = soonest.into_iter().chain(cooling).min();
         let mut r = json_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
@@ -2690,6 +2732,60 @@ mod tests {
         // Quiet for longer than the strike memory: back to the first step.
         let quiet = 8201 + INVALID_ARGUMENT_STRIKE_MEMORY_SECS + 1;
         assert_eq!(secs(fire(&mut t, quiet)), Some(600));
+    }
+
+    #[test]
+    fn reports_during_a_cooldown_never_escalate_it() {
+        let now = Utc::now();
+        let mut t = InvalidArgumentTracker::default();
+        assert_eq!(t.record("a", "m", "session:1", now), None);
+        assert_eq!(
+            t.record("a", "m", "session:2", at(now, 1)),
+            Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
+        );
+        // Sessions leased on the account before the pause report during it:
+        // dropped, not counted toward the next cooldown.
+        for (i, sess) in ["session:3", "session:4", "session:5", "session:6"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(t.record("a", "m", sess, at(now, 10 + i as i64)), None);
+        }
+        let key = ("a".to_string(), "m".to_string());
+        assert!(t.entries[&key].reports.is_empty());
+        assert_eq!(t.entries[&key].strikes, 1);
+        // Once it has ended, two distinct reports install the next, doubled
+        // one.
+        let end = 1 + INVALID_ARGUMENT_COOLDOWN_SECS;
+        assert_eq!(t.record("a", "m", "session:3", at(now, end)), None);
+        assert_eq!(
+            t.record("a", "m", "session:4", at(now, end + 1)),
+            Some(Duration::seconds(2 * INVALID_ARGUMENT_COOLDOWN_SECS))
+        );
+    }
+
+    #[test]
+    fn one_session_repeating_keeps_one_report() {
+        let now = Utc::now();
+        let mut t = InvalidArgumentTracker::default();
+        for i in 0..500 {
+            assert_eq!(t.record("a", "m", "session:1", at(now, i / 2)), None);
+        }
+        let key = ("a".to_string(), "m".to_string());
+        assert_eq!(t.entries[&key].reports.len(), 1);
+        // The repeat replaced the earlier report: the window runs from the
+        // latest one (at 249 s), not the first.
+        let last = 249;
+        assert_eq!(
+            t.record(
+                "a",
+                "m",
+                "session:2",
+                at(now, last + INVALID_ARGUMENT_WINDOW_SECS - 1)
+            ),
+            Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
+        );
+        assert!(t.entries[&key].reports.len() <= INVALID_ARGUMENT_SESSIONS);
     }
 
     #[test]

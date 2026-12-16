@@ -422,6 +422,23 @@ pub fn summary_repeated_failures(label: &str, model: &str) -> String {
     )
 }
 
+/// One model paused on an account until `until` after it kept failing there
+/// (worded for a reader at `now`). Not a quota statement: the account keeps
+/// serving its other models.
+pub fn summary_model_paused(
+    label: &str,
+    model: &str,
+    until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> String {
+    format!(
+        "{} kept failing for {}; paused until {}",
+        trimmed(label),
+        trimmed(model),
+        when(until, now)
+    )
+}
+
 /// An account paused for a few minutes after the provider refused its
 /// sign-in for `model`.
 pub fn summary_signin_pause(label: &str, model: &str) -> String {
@@ -680,6 +697,7 @@ mod tests {
             summary_quota_lock("Work", "claude-opus-5-5", Some(t(3600)), t(0)),
             summary_quota_lock("Work", "claude-opus-5-5", None, t(0)),
             summary_repeated_failures("Work", "gpt-5"),
+            summary_model_paused("Work", "gemini-4-neon-high", t(1200), t(0)),
             summary_signin_pause("Work", "gpt-5"),
             summary_reset_redeemed("Work", ResetOutcome::Confirmed, true),
             summary_reset_redeemed("Work", ResetOutcome::Rejected, false),
@@ -711,6 +729,18 @@ mod tests {
             summary_quota_lock("Work", "m", Some(t(86_400 * 40)), t(0)),
             "Work reached its limit for m; paused until Jan 10 2027 00:00 UTC"
         );
+        assert_eq!(
+            summary_model_paused("Work", "m", t(75 * 60 + 300), t(0)),
+            "Work kept failing for m; paused until 01:20 UTC"
+        );
+        assert_eq!(
+            summary_model_paused("Work", "m", t(86_400 + 3600), t(0)),
+            "Work kept failing for m; paused until Dec 2 01:00 UTC"
+        );
+        for quota in ["limit", "quota", "few minutes"] {
+            let s = summary_model_paused("Work", "m", t(1200), t(0));
+            assert!(!s.contains(quota), "{quota} in {s}");
+        }
         assert_eq!(
             summary_reset_redeemed("Work", ResetOutcome::Confirmed, true),
             "Used a banked reset on Work automatically"
