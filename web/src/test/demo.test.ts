@@ -1,21 +1,28 @@
 import { describe, expect, test } from "vitest"
 import { demoFetch } from "../api/demo"
 import { runwayLabel } from "../lib/runway"
+import { laneAccounts } from "../lib/capacity"
 import type { DetailedForecast, OverviewResponse, ResetsResponse, UsageResponse, UsageSeries } from "../api/types"
 
 describe("demo data adds up", () => {
   test("the capacity snapshot covers every account and pools them by plan weight", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
-    expect(ov.accounts).toHaveLength(24)
+    expect(ov.accounts).toHaveLength(25)
     const cap = ov.capacity!
     expect(cap.accounts.map((a) => a.account_id).sort()).toEqual(ov.accounts.map((a) => a.id).sort())
+    // Antigravity comes as two lanes, each pooled over the accounts that report quota for it.
+    expect(cap.providers.map((p) => (p.group ? `${p.provider}:${p.group}` : p.provider))).toEqual(["claude_code", "codex", "antigravity:gemini", "antigravity:claude_gpt", "muse"])
     for (const p of cap.providers) {
-      const mine = cap.accounts.filter((a) => a.provider === p.provider && a.enabled)
+      const lane = laneAccounts(cap.accounts, p)
+      const mine = lane.filter((a) => a.enabled && (!p.group || a.quota_known))
       const w = mine.reduce((s, a) => s + a.tier_weight, 0)
       const usable = mine.reduce((s, a) => s + a.tier_weight * a.usable_now_pct, 0) / w
       expect(p.usable_now_pct).toBeCloseTo(usable, 0)
-      expect(p.counts.total).toBe(cap.accounts.filter((a) => a.provider === p.provider).length)
+      expect(p.counts.total).toBe(lane.length)
     }
+    // The Workspace account is unmetered under Gemini and has no third-party lane at all.
+    expect(cap.providers.find((p) => p.group === "gemini")).toMatchObject({ unmetered_accounts: 1, quota_known: true })
+    expect(cap.providers.find((p) => p.group === "claude_gpt")!.counts.total).toBe(cap.accounts.filter((a) => a.provider === "antigravity").length - 1)
   })
 
   test("the showcase cases are all there", async () => {
@@ -46,7 +53,8 @@ describe("demo data adds up", () => {
     expect(claude.has_demand).toBe(true)
     expect(ov.summary.headline).toContain(`${runwayLabel(claude)} Claude Code`)
     expect(Math.round(ov.summary.cache_hit_rate_24h * 100)).toBe(87)
-    expect(ov.summary.headline).toContain("14+ days Antigravity")
+    expect(ov.summary.headline).toContain("Antigravity (Gemini)")
+    expect(ov.summary.headline).toContain("Antigravity (Third-party models)")
     expect(ov.summary.headline).toContain("No recent usage: Muse")
     expect(ov.summary.headline).not.toContain("14.0 days")
     expect(ov.summary.attention.map((a) => a.kind).sort()).toEqual(["needs_signin", "needs_signin", "needs_signin", "validation_required"])

@@ -45,6 +45,59 @@ pub const SCOPED_FALLBACK_GENERAL_FULL_PCT: f64 = 99.0;
 pub const ANTIGRAVITY_GEMINI_ARGON: &str = "gemini_argon";
 /// Antigravity's general Gemini quota family (the `gemini_argon` fallback).
 pub const ANTIGRAVITY_GEMINI: &str = "gemini";
+/// Antigravity's third-party (Claude + GPT) quota family.
+pub const ANTIGRAVITY_CLAUDE_GPT: &str = "claude_gpt";
+/// Reason code of a quota family the account's plan does not include at all
+/// (a Google Workspace plan's third-party models, billed pay-as-you-go): the
+/// account never serves it. Never a sign-in or validation problem.
+pub const PLAN_NOT_INCLUDED: &str = "PLAN_NOT_INCLUDED";
+
+/// The two Antigravity lanes the planner and the portal show as separate
+/// providers: Gemini (`gemini`, `gemini_argon`) and third-party models
+/// (`claude_gpt`).
+pub const ANTIGRAVITY_LANES: [&str; 2] = [ANTIGRAVITY_GEMINI, ANTIGRAVITY_CLAUDE_GPT];
+
+/// The Antigravity lane ([`ANTIGRAVITY_LANES`]) a quota family belongs to:
+/// `gemini` / `gemini_argon` to `gemini`, `claude_gpt` (or any Claude / GPT
+/// family name) to `claude_gpt`. `None` for anything else.
+pub fn antigravity_lane_of(family: &str) -> Option<&'static str> {
+    let f = family.trim().to_ascii_lowercase();
+    if f == ANTIGRAVITY_GEMINI || f == ANTIGRAVITY_GEMINI_ARGON || f.starts_with("gemini") {
+        Some(ANTIGRAVITY_GEMINI)
+    } else if f == ANTIGRAVITY_CLAUDE_GPT || f.contains("claude") || f.contains("gpt") {
+        Some(ANTIGRAVITY_CLAUDE_GPT)
+    } else {
+        None
+    }
+}
+
+/// Whether `tier` is a Google Workspace Antigravity plan (`ws-*`, e.g.
+/// `ws-gemini-teams-premium-tier`): Gemini without reported quota, and no
+/// third-party models in its base quota.
+pub fn is_workspace_plan_tier(tier: &str) -> bool {
+    tier.trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+        .starts_with("ws_")
+}
+
+/// Whether `b` is a [`PLAN_NOT_INCLUDED`] marker: a family the plan excludes.
+pub fn is_plan_not_included(b: &QuotaBucket) -> bool {
+    !b.eligible && b.ineligible_reason.as_deref() == Some(PLAN_NOT_INCLUDED)
+}
+
+/// The marker for a family the plan excludes (see [`PLAN_NOT_INCLUDED`]): a
+/// weekly window for `family`, fully used with no reset, ineligible.
+pub fn plan_not_included_marker(family: &str) -> QuotaBucket {
+    let mut b = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, family),
+        100.0,
+        None,
+    );
+    b.eligible = false;
+    b.ineligible_reason = Some(PLAN_NOT_INCLUDED.to_string());
+    b
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -1883,6 +1936,36 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// An unmetered Workspace account (Gemini with no reported quota, third-
+    /// party models not in its plan) refuses Claude and GPT for the plan and
+    /// keeps serving Gemini.
+    #[test]
+    fn plan_not_included_refuses_claude_gpt_and_keeps_gemini() {
+        let mut q = AccountQuota::new("ws", SubscriptionProvider::Antigravity, now());
+        q.upsert_bucket(plan_not_included_marker(ANTIGRAVITY_CLAUDE_GPT));
+        assert!(is_plan_not_included(&q.buckets[0]));
+        for model in ["claude-opus-5-5", "gpt-6"] {
+            let e = q.eligibility(model, now());
+            assert!(!e.eligible, "{model}");
+            assert_eq!(e.reason.as_deref(), Some(PLAN_NOT_INCLUDED), "{model}");
+        }
+        for model in [
+            "gemini-4-neon-high",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen-high",
+        ] {
+            let e = q.eligibility(model, now());
+            assert!(e.eligible, "{model}: {:?}", e.reason);
+            assert!(q.missing_family(model).is_none(), "{model}");
+        }
+        assert!(is_workspace_plan_tier("ws-gemini-teams-premium-tier"));
+        assert!(is_workspace_plan_tier("WS_gemini_teams_standard"));
+        assert!(!is_workspace_plan_tier("g1-ultra-tier"));
+        assert_eq!(antigravity_lane_of("gemini_argon"), Some("gemini"));
+        assert_eq!(antigravity_lane_of("claude_gpt"), Some("claude_gpt"));
+        assert_eq!(antigravity_lane_of("other"), None);
     }
 
     /// A Google Workspace Antigravity account reports only a weekly

@@ -1224,7 +1224,11 @@ fn grant_leased_antigravity_gets_runway_from_live_quota() {
         vec![],
         vec![],
     ));
-    let rw = heavy.runway.iter().find(|r| r.provider == ag).unwrap();
+    let rw = heavy
+        .runway
+        .iter()
+        .find(|r| r.provider == ag && r.group.as_deref() == Some("claude_gpt"))
+        .unwrap();
     assert!(rw.has_demand, "{}", rw.reason);
     assert!(rw.runs_dry_at.is_some(), "{}", rw.reason);
     assert!(
@@ -1240,7 +1244,11 @@ fn grant_leased_antigravity_gets_runway_from_live_quota() {
         vec![],
         vec![],
     ));
-    let rw = light.runway.iter().find(|r| r.provider == ag).unwrap();
+    let rw = light
+        .runway
+        .iter()
+        .find(|r| r.provider == ag && r.group.as_deref() == Some("claude_gpt"))
+        .unwrap();
     assert!(rw.has_demand, "{}", rw.reason);
     assert!(rw.runs_dry_at.is_none(), "{}", rw.reason);
     assert_eq!(rw.runway_label(false).as_deref(), Some("14+ days"));
@@ -1252,7 +1260,11 @@ fn grant_leased_antigravity_gets_runway_from_live_quota() {
         vec![],
         vec![],
     ));
-    let rw = none.runway.iter().find(|r| r.provider == ag).unwrap();
+    let rw = none
+        .runway
+        .iter()
+        .find(|r| r.provider == ag && r.group.as_deref() == Some("claude_gpt"))
+        .unwrap();
     assert!(!rw.has_demand);
 }
 
@@ -1315,7 +1327,11 @@ fn a_stray_prompt_on_a_leased_account_keeps_the_quota_runway() {
     }
     cal.augment(&mut i, now());
     let plan = plan(&i);
-    let rw = plan.runway.iter().find(|r| r.provider == ag).unwrap();
+    let rw = plan
+        .runway
+        .iter()
+        .find(|r| r.provider == ag && r.group.as_deref() == Some("claude_gpt"))
+        .unwrap();
     assert!(rw.has_demand, "{}", rw.reason);
     assert!(rw.runs_dry_at.is_some(), "{}", rw.reason);
     assert!(rw.days_runway < 2.0, "{}", rw.days_runway);
@@ -1377,7 +1393,11 @@ fn early_small_readings_do_not_let_a_dollar_hide_a_leased_window() {
     let mut i = input(accounts, quotas, vec![], early);
     i.calibration_samples = history;
     let plan = plan(&i);
-    let rw = plan.runway.iter().find(|r| r.provider == ag).unwrap();
+    let rw = plan
+        .runway
+        .iter()
+        .find(|r| r.provider == ag && r.group.as_deref() == Some("claude_gpt"))
+        .unwrap();
     assert!(rw.has_demand, "{}", rw.reason);
     assert!(rw.runs_dry_at.is_some(), "{}", rw.reason);
     assert!(
@@ -1488,7 +1508,11 @@ fn early_window_spend_cannot_hide_a_later_leased_rise() {
         "{}",
         c.usd_per_window
     );
-    let rw = plan.runway.iter().find(|r| r.provider == ag).unwrap();
+    let rw = plan
+        .runway
+        .iter()
+        .find(|r| r.provider == ag && r.group.as_deref() == Some("claude_gpt"))
+        .unwrap();
     assert!(rw.has_demand, "{}", rw.reason);
     assert!(rw.runs_dry_at.is_some(), "{}", rw.reason);
     assert!(

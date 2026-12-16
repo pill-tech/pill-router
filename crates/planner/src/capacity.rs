@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::provider::{ModelFamily, SubscriptionProvider};
 use pill_router_core::quota::{
-    ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON, AccountQuota, BucketKind, QuotaBucket,
-    antigravity_family_missing,
+    ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON, ANTIGRAVITY_LANES,
+    AccountQuota, BucketKind, PLAN_NOT_INCLUDED, QuotaBucket, antigravity_family_missing,
+    antigravity_lane_of, is_plan_not_included, is_workspace_plan_tier,
 };
 use pill_router_core::routing::RoutingPriority;
 
@@ -241,6 +242,25 @@ pub struct ProviderCapacity {
     /// that demand; this names the group they are about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_group: Option<String>,
+    /// The Antigravity lane this entry is (`gemini` or `claude_gpt`): the
+    /// snapshot shows Antigravity as one provider per lane, each read only
+    /// on that lane's windows and demand. `None` on other providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Enabled accounts polled without any quota reported for this lane (an
+    /// unmetered Workspace plan's Gemini). They are left out of the usable,
+    /// weekly and unlock figures, which never guess for them.
+    #[serde(default)]
+    pub unmetered_accounts: usize,
+    /// Any enabled account's quota is known here. `false` when every
+    /// enabled account is unmetered or not polled yet: the figures then say
+    /// nothing (never a real 0%).
+    #[serde(default = "default_true")]
+    pub quota_known: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -324,7 +344,9 @@ fn gate_state(gate: &Gate) -> Option<AccountState> {
 /// account is still routable, but it contributes nothing usable or trapped
 /// to capacity: no share is ever shown above an empty quota strip.
 fn quota_known(q: Option<&AccountQuota>) -> bool {
-    q.is_some_and(|q| !q.buckets.is_empty())
+    // A family the plan excludes is no quota known: an unmetered Workspace
+    // plan reporting only that marker has nothing measured.
+    q.is_some_and(|q| q.buckets.iter().any(|b| !is_plan_not_included(b)))
 }
 
 fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) -> Evaluated {
@@ -524,6 +546,9 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
     }
     let mut families = Vec::new();
     let mut exhausted_scopes = Vec::new();
+    // Families the plan excludes: listed, never part of the account's
+    // figures or state.
+    let mut excluded = Vec::new();
     // (family usable, bucket key bounding it)
     let mut tightest: Option<(f64, String)> = None;
     for name in &names {
@@ -536,6 +561,21 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
         };
         let five = find(BucketKind::FamilyFiveHour);
         let week = find(BucketKind::FamilySevenDay);
+        if [five, week].into_iter().flatten().any(is_plan_not_included) {
+            exhausted_scopes.push(name.clone());
+            excluded.push(FamilyCapacity {
+                family: name.clone(),
+                short_left_pct: None,
+                short_resets_at: None,
+                week_left_pct: None,
+                week_resets_at: None,
+                usable_now_pct: 0.0,
+                trapped_week_pct: 0.0,
+                eligible: false,
+                ineligible_reason: Some(PLAN_NOT_INCLUDED.to_string()),
+            });
+            continue;
+        }
         let (short_left, short_resets) = match five.map(|b| read_bucket(b, now)) {
             Some((l, r)) => (Some(l), r),
             None => (None, None),
@@ -603,7 +643,7 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
     };
     let short_resets = families.iter().filter_map(|f| f.short_resets_at).min();
     let week_resets = families.iter().filter_map(|f| f.week_resets_at).min();
-    let mut e = Evaluated {
+    let e = Evaluated {
         state: AccountState::Ready,
         binding: tightest.map(|(_, k)| k),
         short_left,
@@ -618,6 +658,19 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
         families,
         exhausted_scopes,
     };
+    let mut e = evaluate_antigravity_state(e, gate, n, week_left);
+    e.families.extend(excluded);
+    e
+}
+
+/// The state of an Antigravity account evaluated over its metered families
+/// (`e.families`, `n` of them; `week_left` their mean weekly room).
+fn evaluate_antigravity_state(
+    mut e: Evaluated,
+    gate: &Gate,
+    n: f64,
+    week_left: Option<f64>,
+) -> Evaluated {
     let fams = &e.families;
     if let Some(state) = gate_state(gate) {
         let open = e.usable;
@@ -770,15 +823,20 @@ pub fn compute_capacity_with_demand(
             let priority = priorities.get(&a.id).copied().unwrap_or_default();
             let gate = Gate {
                 enabled: a.enabled,
-                needs_signin: input
-                    .quotas
-                    .iter()
-                    .find(|q| q.account_id == a.id)
+                needs_signin: q_of(input, &a.id)
                     .is_some_and(|q| q.needs_signin || q.validation_required),
                 lock_until: locks.get(&a.id).copied().filter(|u| *u > now),
                 plan_excluded: excluded.contains(&a.id),
             };
-            account_capacity(a, input, calibration, gate, route_ranks, priority)
+            account_capacity(
+                a,
+                input,
+                q_of(input, &a.id),
+                calibration,
+                gate,
+                route_ranks,
+                priority,
+            )
         })
         .collect();
     let mut providers_seen: Vec<SubscriptionProvider> = Vec::new();
@@ -787,10 +845,85 @@ pub fn compute_capacity_with_demand(
             providers_seen.push(p);
         }
     }
-    let providers = providers_seen
-        .into_iter()
-        .map(|p| provider_capacity(p, &accounts, runway, now, family_demand.get(&p)))
-        .collect();
+    let mut providers = Vec::new();
+    for p in providers_seen {
+        if p != SubscriptionProvider::Antigravity {
+            let r = runway.iter().find(|r| r.provider == p && r.group.is_none());
+            let r = r.or_else(|| runway.iter().find(|r| r.provider == p));
+            providers.push(provider_capacity(
+                p,
+                &accounts,
+                r,
+                now,
+                family_demand.get(&p),
+                false,
+            ));
+            continue;
+        }
+        // Antigravity: one provider per lane, each read on its own windows
+        // and demand alone.
+        let shares = family_demand.get(&p);
+        for lane in ANTIGRAVITY_LANES {
+            let members: Vec<&AccountConfig> = input
+                .accounts
+                .iter()
+                .filter(|a| a.provider == p && in_antigravity_lane(a, q_of(input, &a.id), lane))
+                .collect();
+            let lane_shares = shares.map(|s| lane_family_shares(s, lane));
+            let demanded = lane_shares
+                .as_ref()
+                .is_some_and(|s| s.values().any(|v| *v > 0.0));
+            let r = runway
+                .iter()
+                .find(|r| r.provider == p && r.group.as_deref() == Some(lane))
+                .or_else(|| {
+                    (lane == ANTIGRAVITY_GEMINI)
+                        .then(|| runway.iter().find(|r| r.provider == p && r.group.is_none()))
+                        .flatten()
+                });
+            if lane != ANTIGRAVITY_GEMINI
+                && members.is_empty()
+                && !demanded
+                && !r.is_some_and(|r| r.has_demand)
+            {
+                continue;
+            }
+            let lane_accounts: Vec<AccountCapacity> = members
+                .iter()
+                .map(|a| {
+                    let priority = priorities.get(&a.id).copied().unwrap_or_default();
+                    let full = q_of(input, &a.id);
+                    let q = full.map(|q| lane_quota(q, lane));
+                    let gate = Gate {
+                        enabled: a.enabled,
+                        needs_signin: full.is_some_and(|q| q.needs_signin || q.validation_required),
+                        lock_until: locks.get(&a.id).copied().filter(|u| *u > now),
+                        plan_excluded: excluded.contains(&a.id),
+                    };
+                    account_capacity(
+                        a,
+                        input,
+                        q.as_ref(),
+                        calibration,
+                        gate,
+                        route_ranks,
+                        priority,
+                    )
+                })
+                .collect();
+            let mut cap = provider_capacity(
+                p,
+                &lane_accounts,
+                r,
+                now,
+                lane_shares.as_ref().filter(|_| demanded),
+                true,
+            );
+            cap.group = Some(lane.to_string());
+            cap.active_group = Some(lane.to_string());
+            providers.push(cap);
+        }
+    }
     PoolCapacitySnapshot {
         generated_at: now,
         providers,
@@ -798,16 +931,79 @@ pub fn compute_capacity_with_demand(
     }
 }
 
+/// The account's quota in `input`, if any.
+fn q_of<'a>(input: &'a PlannerInput, id: &str) -> Option<&'a AccountQuota> {
+    input.quotas.iter().find(|q| q.account_id == id)
+}
+
+/// Whether Antigravity account `a` (quota `q`) belongs to `lane`: every
+/// account to `gemini`; to `claude_gpt` only an account whose plan includes
+/// third-party models: never a Workspace plan, never one whose summary
+/// marks them [`PLAN_NOT_INCLUDED`], and never a polled one reporting no
+/// `claude_gpt` window.
+pub fn in_antigravity_lane(a: &AccountConfig, q: Option<&AccountQuota>, lane: &str) -> bool {
+    if a.provider != SubscriptionProvider::Antigravity {
+        return false;
+    }
+    if lane != ANTIGRAVITY_CLAUDE_GPT {
+        return lane == ANTIGRAVITY_GEMINI;
+    }
+    if is_workspace_plan_tier(&a.plan_tier) {
+        return false;
+    }
+    let Some(q) = q else { return true };
+    if q.buckets.iter().any(is_plan_not_included) {
+        return false;
+    }
+    let families: Vec<&str> = q.reported_families().collect();
+    families.is_empty()
+        || families
+            .iter()
+            .any(|f| antigravity_lane_of(f) == Some(ANTIGRAVITY_CLAUDE_GPT))
+}
+
+/// `q` with only the windows of `lane`'s families, without any family the
+/// plan excludes: the account as that lane reads it.
+fn lane_quota(q: &AccountQuota, lane: &str) -> AccountQuota {
+    let mut out = q.clone();
+    out.buckets.retain(|b| {
+        b.key.kind.is_family()
+            && !is_plan_not_included(b)
+            && b.key
+                .scope
+                .as_deref()
+                .is_some_and(|s| antigravity_lane_of(s) == Some(lane))
+    });
+    out
+}
+
+/// A provider's family demand shares (`shares`) restricted to `lane`'s
+/// families and renormalized to sum to 1 (empty when the lane has none).
+fn lane_family_shares(shares: &BTreeMap<String, f64>, lane: &str) -> BTreeMap<String, f64> {
+    let mut out: BTreeMap<String, f64> = shares
+        .iter()
+        .filter(|(k, v)| v.is_finite() && **v > 0.0 && antigravity_lane_of(k) == Some(lane))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let sum: f64 = out.values().sum();
+    if sum > 0.0 {
+        for v in out.values_mut() {
+            *v /= sum;
+        }
+    }
+    out
+}
+
 fn account_capacity(
     a: &AccountConfig,
     input: &PlannerInput,
+    q: Option<&AccountQuota>,
     calibration: &Calibration,
     gate: Gate,
     route_ranks: &BTreeMap<String, usize>,
     routing_priority: RoutingPriority,
 ) -> AccountCapacity {
     let now = input.now;
-    let q = input.quotas.iter().find(|q| q.account_id == a.id);
     let mut e = if a.provider == SubscriptionProvider::Antigravity {
         evaluate_antigravity(q, &gate, now)
     } else {
@@ -1118,12 +1314,17 @@ fn demand_unlock(
     Some((first, adds, kind))
 }
 
+/// One provider's pool over `accounts` (its runway `r`). With
+/// `metered_only` (an Antigravity lane), accounts with no quota known for
+/// it stay out of the usable, weekly and unlock figures: an unmetered plan
+/// neither inflates a spent pool nor dilutes a full one.
 fn provider_capacity(
     p: SubscriptionProvider,
     accounts: &[AccountCapacity],
-    runway: &[RunwaySummary],
+    r: Option<&RunwaySummary>,
     now: DateTime<Utc>,
     family_demand: Option<&BTreeMap<String, f64>>,
+    metered_only: bool,
 ) -> ProviderCapacity {
     let mine: Vec<&AccountCapacity> = accounts.iter().filter(|a| a.provider == p).collect();
     let enabled: Vec<&AccountCapacity> = mine.iter().copied().filter(|a| a.enabled).collect();
@@ -1160,9 +1361,12 @@ fn provider_capacity(
     // families and provably lacking one cannot serve it: it stays out of the
     // pool's usable and weekly figures instead of lending them its other
     // families' quota.
-    let in_pool = |a: &AccountCapacity| match shares {
-        Some(s) => !serves_no_demand(a, s),
-        None => true,
+    let in_pool = |a: &AccountCapacity| {
+        (!metered_only || a.quota_known)
+            && match shares {
+                Some(s) => !serves_no_demand(a, s),
+                None => true,
+            }
     };
     let pool: Vec<&AccountCapacity> = enabled.iter().copied().filter(|a| in_pool(a)).collect();
     let pool_weight: f64 = pool.iter().map(|a| a.tier_weight).sum();
@@ -1186,6 +1390,7 @@ fn provider_capacity(
     };
     let next_unlock = enabled
         .iter()
+        .filter(|a| !metered_only || a.quota_known)
         .filter_map(|a| unlock_of(a).filter(|(t, _, _)| *t > now).map(|u| (u, *a)))
         .min_by(|((ta, ..), a), ((tb, ..), b)| ta.cmp(tb).then(a.account_id.cmp(&b.account_id)))
         .map(|((at, adds, kind), a)| NextUnlock {
@@ -1226,7 +1431,17 @@ fn provider_capacity(
         .map(|a| a.calibration_source)
         .max_by_key(|s| source_rank(*s))
         .unwrap_or(CalibrationSource::Nominal);
-    let r = runway.iter().find(|r| r.provider == p);
+    let unmetered_accounts = if metered_only {
+        enabled
+            .iter()
+            .filter(|a| {
+                !a.quota_known && a.updated_at.is_some() && a.state != AccountState::NeedsSignin
+            })
+            .count()
+    } else {
+        0
+    };
+    let quota_known = enabled.is_empty() || enabled.iter().any(|a| a.quota_known);
     ProviderCapacity {
         provider: p,
         total_weight,
@@ -1244,6 +1459,9 @@ fn provider_capacity(
         has_demand: r.is_some_and(|r| r.has_demand),
         model_groups: model_groups(p, &enabled),
         active_group,
+        group: None,
+        unmetered_accounts,
+        quota_known,
     }
 }
 
@@ -1604,8 +1822,10 @@ mod tests {
         assert_eq!(a.unlock_at, Some(t0() + Duration::hours(1)));
         assert_eq!(a.unlock_adds_pct, 40.0);
         assert_eq!(a.exhausted_scopes.len(), 2);
+        // One model group per lane.
         let p = snap.provider(ag).unwrap();
-        assert_eq!(p.model_groups.len(), 2);
+        assert_eq!(p.model_groups.len(), 1);
+        assert_eq!(snap.providers[1].model_groups.len(), 1);
 
         // One spent family keeps the account ready.
         let mut b = fam("claude_gpt", 0.0, 3, 100.0);
@@ -1719,6 +1939,7 @@ mod tests {
             reason: String::new(),
             has_demand: true,
             horizon_days: 14.0,
+            group: None,
         }];
         let snap = compute_capacity(
             &i,
@@ -1947,9 +2168,10 @@ mod tests {
         assert_eq!(a.state, AccountState::WeekSpent);
         assert_eq!(a.unlock_at, Some(t0() + Duration::hours(120)));
         assert_eq!(a.unlock_adds_pct, 50.0);
+        // The Gemini lane gets all of Gemini's week back.
         let next = snap.provider(ag).unwrap().next_unlock.clone().unwrap();
         assert_eq!(next.at, t0() + Duration::hours(120));
-        assert_eq!(next.adds_account_pct, 50.0);
+        assert_eq!(next.adds_account_pct, 100.0);
 
         // Every family flagged: nothing comes back on its own.
         let b = vec![
@@ -2260,66 +2482,72 @@ mod tests {
         let ag = SubscriptionProvider::Antigravity;
         let i = gemini_heavy_pool();
 
-        // Without family demand every family weighs the same.
+        // Antigravity reads as two providers: Gemini never averages with
+        // the idle, full Claude + GPT room, with or without demand.
+        let lane = |snap: &PoolCapacitySnapshot, g: &str| {
+            snap.providers
+                .iter()
+                .find(|p| p.provider == ag && p.group.as_deref() == Some(g))
+                .unwrap()
+                .clone()
+        };
         let plain = run(&i);
-        let p = plain.provider(ag).unwrap();
-        assert_eq!(p.total_weight, 30.0);
-        assert_eq!(p.usable_now_pct, 35.2);
-        assert_eq!(p.active_group, None);
-        let u = p.next_unlock.as_ref().unwrap();
+        assert_eq!(plain.providers.len(), 2);
+        let gem = lane(&plain, "gemini");
+        assert_eq!(gem.total_weight, 30.0);
+        assert_eq!(gem.active_group.as_deref(), Some("gemini"));
+        assert_eq!(gem.usable_now_pct, 3.7);
+        assert_eq!(gem.week_left_pct, 7.3);
+        assert_eq!(gem.trapped_week_pct, 3.7);
+        // Counts follow Gemini: A waits on its 5h window, C's week is spent.
         assert_eq!(
-            (u.account_id.as_str(), u.at),
-            ("c", t0() + Duration::hours(1))
-        );
-        assert_eq!(
-            run_with_demand(&i, &FamilyShares::new()).providers,
-            plain.providers
-        );
-
-        // All demand on gemini: only gemini counts.
-        let shares = FamilyShares::from([(ag, BTreeMap::from([("gemini".to_string(), 1.0)]))]);
-        let snap = run_with_demand(&i, &shares);
-        let p = snap.provider(ag).unwrap();
-        assert_eq!(p.usable_now_pct, 3.7);
-        assert_eq!(p.week_left_pct, 7.3);
-        assert_eq!(p.trapped_week_pct, 3.7);
-        assert!(p.usable_now_pct <= p.week_left_pct);
-        assert_eq!(p.active_group.as_deref(), Some("gemini"));
-        // Counts follow gemini: A waits on its 5h window, C's week is spent.
-        assert_eq!(
-            (p.counts.ready, p.counts.waiting_5h, p.counts.week_spent),
+            (
+                gem.counts.ready,
+                gem.counts.waiting_5h,
+                gem.counts.week_spent
+            ),
             (1, 1, 1)
         );
-        let pc = plain.provider(ag).unwrap().counts;
-        assert_eq!((pc.ready, pc.waiting_5h, pc.week_spent), (2, 1, 0));
-        assert_eq!((p.counts.total, p.counts.enabled), (pc.total, pc.enabled));
-        // The next gemini unlock (A's 5h window), never C's claude_gpt one.
-        let u = p.next_unlock.as_ref().unwrap();
+        // The next Gemini unlock (A's 5h window), never C's claude_gpt one.
+        let u = gem.next_unlock.as_ref().unwrap();
         assert_eq!(u.account_id, "a");
         assert_eq!(u.at, t0() + Duration::hours(2));
         assert_eq!(u.kind, AccountState::Waiting5h);
         assert_eq!(u.adds_account_pct, 11.0);
         assert_eq!(u.adds_pool_pct, 3.7);
-        // Per-account figures and every model group stay as they were.
-        assert_eq!(snap.accounts, plain.accounts);
-        assert_eq!(p.model_groups, plain.provider(ag).unwrap().model_groups);
-        assert_eq!(p.model_groups.len(), 2);
-        let json = serde_json::to_value(p).unwrap();
+        assert_eq!(gem.model_groups.len(), 1);
+        assert_eq!(gem.model_groups[0].group, "gemini");
+        let json = serde_json::to_value(&gem).unwrap();
+        assert_eq!(json["group"], "gemini");
         assert_eq!(json["active_group"], "gemini");
-        assert!(
-            serde_json::to_value(plain.provider(ag).unwrap()).unwrap()["active_group"].is_null()
-        );
 
-        // Split demand: weighed by share, no single active group.
-        let split = FamilyShares::from([(
-            ag,
-            BTreeMap::from([("gemini".to_string(), 0.5), ("claude_gpt".to_string(), 0.5)]),
-        )]);
-        let p = run_with_demand(&i, &split).providers[0].clone();
-        assert_eq!(p.active_group, None);
-        assert!(p.usable_now_pct <= p.week_left_pct);
-        // A: (100 + 0) / 2, B: (100 + 11) / 2, C: nothing ready.
-        assert_eq!(p.usable_now_pct, 35.2);
+        let third = lane(&plain, "claude_gpt");
+        // A and B full, C waiting on its 5h window with half its week.
+        assert_eq!(third.usable_now_pct, 66.7);
+        assert_eq!(third.week_left_pct, 83.3);
+        assert_eq!((third.counts.ready, third.counts.waiting_5h), (2, 1));
+        let u = third.next_unlock.as_ref().unwrap();
+        assert_eq!(
+            (u.account_id.as_str(), u.at),
+            ("c", t0() + Duration::hours(1))
+        );
+        assert_eq!(third.model_groups.len(), 1);
+
+        // Family demand changes neither lane's own reading, nor accounts.
+        for shares in [
+            FamilyShares::from([(ag, BTreeMap::from([("gemini".to_string(), 1.0)]))]),
+            FamilyShares::from([(
+                ag,
+                BTreeMap::from([("gemini".to_string(), 0.5), ("claude_gpt".to_string(), 0.5)]),
+            )]),
+        ] {
+            let snap = run_with_demand(&i, &shares);
+            assert_eq!(snap.accounts, plain.accounts);
+            let g = lane(&snap, "gemini");
+            assert_eq!((g.usable_now_pct, g.week_left_pct), (3.7, 7.3));
+            assert_eq!(g.next_unlock, gem.next_unlock);
+            assert_eq!(lane(&snap, "claude_gpt").usable_now_pct, 66.7);
+        }
 
         // Demand on a provider without families changes nothing.
         let cc = SubscriptionProvider::ClaudeCode;
@@ -2362,8 +2590,9 @@ mod tests {
         );
         assert_eq!(u.adds_account_pct, 60.0);
         assert_eq!(u.adds_pool_pct, 30.0);
-        // Equal weights would call half of it usable now.
-        assert_eq!(run(&i).providers[0].usable_now_pct, 50.0);
+        // Without demand the Gemini lane reads the same: never half of it
+        // usable from the idle Claude + GPT room.
+        assert_eq!(run(&i).providers[0].usable_now_pct, 0.0);
     }
 
     #[test]
@@ -2458,11 +2687,17 @@ mod tests {
             ag,
             BTreeMap::from([("claude_gpt".to_string(), 0.5), ("gemini".to_string(), 0.5)]),
         )]);
-        // U reads 30, W reads 50 (its Gemini half only): 40, not 65.
-        let p = run_with_demand(&i, &half).providers[0].clone();
-        assert_eq!(p.usable_now_pct, 40.0);
-        assert_eq!(p.week_left_pct, 40.0);
+        // Each lane reads its own family: Gemini U 50 and W 100; the
+        // Workspace plan has no third-party lane, so that is U's 10 alone.
+        let snap = run_with_demand(&i, &half);
+        let p = &snap.providers[0];
+        assert_eq!(p.usable_now_pct, 75.0);
+        assert_eq!(p.week_left_pct, 75.0);
         assert_eq!(p.counts.ready, 2);
+        let p = &snap.providers[1];
+        assert_eq!(p.group.as_deref(), Some("claude_gpt"));
+        assert_eq!(p.usable_now_pct, 10.0);
+        assert_eq!(p.counts.total, 1);
     }
 
     #[test]
@@ -2481,15 +2716,22 @@ mod tests {
         let i = input(vec![acct("d", ag, "ultra")], vec![quota("d", ag, d)]);
         let gem = FamilyShares::from([(ag, BTreeMap::from([("gemini".to_string(), 1.0)]))]);
         let p = run_with_demand(&i, &gem).providers[0].clone();
+        assert_eq!(p.group.as_deref(), Some("gemini"));
         assert_eq!(p.counts.group_spent, 0);
         assert_eq!(p.counts.ready, 1);
-        assert!(p.usable_now_pct > 0.0, "{p:?}");
-        // Under even demand its unknown Gemini is not counted as missing.
+        // Its Gemini is unknown: reported as such, never a real 0%.
+        assert!(!p.quota_known, "{p:?}");
+        assert_eq!(p.unmetered_accounts, 1);
+        // Under even demand its unknown Gemini is not counted as missing,
+        // and its third-party lane reads its own room.
         let half = FamilyShares::from([(
             ag,
             BTreeMap::from([("claude_gpt".to_string(), 0.5), ("gemini".to_string(), 0.5)]),
         )]);
-        let p = run_with_demand(&i, &half).providers[0].clone();
+        let snap = run_with_demand(&i, &half);
+        assert_eq!(snap.providers[0].counts.group_spent, 0);
+        let p = snap.providers[1].clone();
+        assert_eq!(p.group.as_deref(), Some("claude_gpt"));
         assert_eq!(p.usable_now_pct, 80.0);
         assert_eq!(p.week_left_pct, 80.0);
     }
@@ -2512,31 +2754,36 @@ mod tests {
         );
         let one = |k: &str| FamilyShares::from([(ag, BTreeMap::from([(k.to_string(), 1.0)]))]);
 
-        // Only U's claude_gpt counts; W serves none of it.
-        let p = run_with_demand(&i, &one("claude_gpt")).providers[0].clone();
+        // Only U's claude_gpt counts: W is not in that lane at all.
+        let snap = run_with_demand(&i, &one("claude_gpt"));
+        let p = snap.providers[1].clone();
+        assert_eq!(p.group.as_deref(), Some("claude_gpt"));
         assert_eq!(p.usable_now_pct, 20.0);
         assert_eq!(p.week_left_pct, 20.0);
         assert_eq!(p.trapped_week_pct, 0.0);
-        assert_eq!((p.counts.ready, p.counts.group_spent), (1, 1));
-        assert_eq!(p.counts.total, 2);
+        assert_eq!((p.counts.ready, p.counts.group_spent), (1, 0));
+        assert_eq!(p.counts.total, 1);
         assert_eq!(p.active_group.as_deref(), Some("claude_gpt"));
-
-        // Gemini demand: both serve it (U 100 / 100, W 90 / 90).
-        let p = run_with_demand(&i, &one("gemini")).providers[0].clone();
-        assert_eq!(p.usable_now_pct, 95.0);
-        assert_eq!(p.week_left_pct, 95.0);
-        assert_eq!((p.counts.ready, p.counts.group_spent), (2, 0));
+        // The Gemini lane reads Gemini whatever the demand: both serve it
+        // (U 100 / 100, W 90 / 90).
+        for demand in ["claude_gpt", "gemini"] {
+            let p = run_with_demand(&i, &one(demand)).providers[0].clone();
+            assert_eq!(p.group.as_deref(), Some("gemini"));
+            assert_eq!(p.usable_now_pct, 95.0);
+            assert_eq!(p.week_left_pct, 95.0);
+            assert_eq!((p.counts.ready, p.counts.group_spent), (2, 0));
+        }
 
         // Workspace accounts alone have nothing for claude_gpt.
         let i = input(
             vec![acct("w", ag, "ultra")],
             vec![workspace_quota("w", 10.0)],
         );
-        let p = run_with_demand(&i, &one("claude_gpt")).providers[0].clone();
+        let p = run_with_demand(&i, &one("claude_gpt")).providers[1].clone();
         assert_eq!(p.usable_now_pct, 0.0);
         assert_eq!(p.week_left_pct, 0.0);
         assert_eq!(p.trapped_week_pct, 0.0);
-        assert_eq!((p.counts.ready, p.counts.group_spent), (0, 1));
+        assert_eq!(p.counts.total, 0);
         assert_eq!(p.next_unlock, None);
         // The heading still names the family asked for.
         assert_eq!(p.active_group.as_deref(), Some("claude_gpt"));
@@ -2588,8 +2835,164 @@ mod tests {
             ("m", t0() + Duration::hours(2))
         );
 
-        // Demand for models of no known family names no group.
+        // Demand for models of no known family belongs to no lane: each
+        // lane still names its own group.
         let other = FamilyShares::from([(ag, BTreeMap::from([("other".to_string(), 1.0)]))]);
-        assert_eq!(run_with_demand(&i, &other).providers[0].active_group, None);
+        let snap = run_with_demand(&i, &other);
+        assert_eq!(snap.providers[0].active_group.as_deref(), Some("gemini"));
+    }
+
+    /// A personal Ultra with Gemini spent and Claude + GPT full, next to an
+    /// unmetered Workspace plan (only its excluded third-party marker).
+    fn ultra_and_workspace() -> PlannerInput {
+        let ag = SubscriptionProvider::Antigravity;
+        let ultra = vec![
+            bucket(BucketKind::FamilyFiveHour, Some("gemini"), 0.0, Some(2)),
+            bucket(BucketKind::FamilySevenDay, Some("gemini"), 100.0, Some(30)),
+            bucket(BucketKind::FamilyFiveHour, Some("claude_gpt"), 0.0, Some(2)),
+            bucket(
+                BucketKind::FamilySevenDay,
+                Some("claude_gpt"),
+                0.0,
+                Some(100),
+            ),
+        ];
+        let ws = vec![pill_router_core::quota::plan_not_included_marker(
+            "claude_gpt",
+        )];
+        input(
+            vec![
+                acct("ultra", ag, "g1-ultra-tier"),
+                acct("ws", ag, "ws-gemini-teams-premium-tier"),
+            ],
+            vec![quota("ultra", ag, ultra), quota("ws", ag, ws)],
+        )
+    }
+
+    #[test]
+    fn antigravity_splits_into_a_gemini_and_a_third_party_provider() {
+        let ag = SubscriptionProvider::Antigravity;
+        let snap = run(&ultra_and_workspace());
+        // One account entry each, as before.
+        assert_eq!(snap.accounts.len(), 2);
+        let lanes: Vec<_> = snap.providers.iter().filter(|p| p.provider == ag).collect();
+        assert_eq!(lanes.len(), 2);
+        let gem = lanes[0];
+        assert_eq!(gem.group.as_deref(), Some("gemini"));
+        assert_eq!(gem.active_group.as_deref(), Some("gemini"));
+        // Ultra's Gemini is spent and is the only metered account: 0%,
+        // never averaged with its full Claude + GPT, never lifted by the
+        // unmetered Workspace plan.
+        assert_eq!(gem.usable_now_pct, 0.0);
+        assert_eq!(gem.week_left_pct, 0.0);
+        assert_eq!(gem.unmetered_accounts, 1);
+        assert!(gem.quota_known);
+        assert_eq!(gem.counts.total, 2);
+        assert_eq!(gem.counts.week_spent, 1);
+        assert_eq!(gem.counts.ready, 1, "the unmetered plan stays ready");
+        let next = gem.next_unlock.clone().unwrap();
+        assert_eq!(next.account_id, "ultra");
+        assert_eq!(next.at, t0() + Duration::hours(30));
+        assert_eq!(next.adds_pool_pct, 100.0);
+        assert!(gem.model_groups.iter().all(|g| g.group == "gemini"));
+
+        let third = lanes[1];
+        assert_eq!(third.group.as_deref(), Some("claude_gpt"));
+        assert_eq!(third.counts.total, 1, "never the Workspace plan");
+        assert_eq!(third.usable_now_pct, 100.0);
+        assert_eq!(third.unmetered_accounts, 0);
+        assert!(third.model_groups.iter().all(|g| g.group == "claude_gpt"));
+
+        // The Workspace account: nothing known, ready, nothing usable shown,
+        // its excluded family listed but never in its figures.
+        let ws = snap.account("ws").unwrap();
+        assert!(!ws.quota_known);
+        assert_eq!(ws.state, AccountState::Ready);
+        assert_eq!(ws.usable_now_pct, 0.0);
+        assert_eq!(ws.trapped_week_pct, 0.0);
+        assert_eq!(ws.week_left_pct, None);
+        assert_eq!(ws.families.len(), 1);
+        assert_eq!(
+            ws.families[0].ineligible_reason.as_deref(),
+            Some(PLAN_NOT_INCLUDED)
+        );
+        assert_eq!(ws.exhausted_scopes, vec!["claude_gpt".to_string()]);
+    }
+
+    #[test]
+    fn an_all_unmetered_fleet_reports_nothing_known_and_no_third_party_lane() {
+        let ag = SubscriptionProvider::Antigravity;
+        let ws = || {
+            vec![pill_router_core::quota::plan_not_included_marker(
+                "claude_gpt",
+            )]
+        };
+        let i = input(
+            vec![
+                acct("ws1", ag, "ws-gemini-teams-premium-tier"),
+                acct("ws2", ag, "ws-gemini-teams-premium-tier"),
+            ],
+            vec![quota("ws1", ag, ws()), quota("ws2", ag, ws())],
+        );
+        let snap = run(&i);
+        let lanes: Vec<_> = snap.providers.iter().filter(|p| p.provider == ag).collect();
+        assert_eq!(
+            lanes.len(),
+            1,
+            "no third-party lane without accounts or demand"
+        );
+        let gem = lanes[0];
+        assert_eq!(gem.group.as_deref(), Some("gemini"));
+        assert!(!gem.quota_known);
+        assert_eq!(gem.unmetered_accounts, 2);
+        assert_eq!(gem.usable_now_pct, 0.0);
+        assert!(gem.next_unlock.is_none());
+        assert_eq!(gem.counts.ready, 2);
+        // Never a made-up runway or 100% for unmetered plans.
+        assert_eq!(gem.days_runway, None);
+
+        // Third-party demand with no account for it still shows the lane.
+        let shares = FamilyShares::from([(ag, BTreeMap::from([("claude_gpt".to_string(), 1.0)]))]);
+        let snap = run_with_demand(&i, &shares);
+        let third = snap
+            .providers
+            .iter()
+            .find(|p| p.group.as_deref() == Some("claude_gpt"))
+            .unwrap();
+        assert_eq!(third.counts.total, 0);
+        assert_eq!(third.usable_now_pct, 0.0);
+    }
+
+    #[test]
+    fn third_party_lane_membership() {
+        let ag = SubscriptionProvider::Antigravity;
+        let ultra = acct("u", ag, "g1-ultra-tier");
+        let ws = acct("w", ag, "ws-gemini-teams-premium-tier");
+        assert!(in_antigravity_lane(&ultra, None, "claude_gpt"));
+        assert!(in_antigravity_lane(&ultra, None, "gemini"));
+        assert!(!in_antigravity_lane(&ws, None, "claude_gpt"));
+        assert!(in_antigravity_lane(&ws, None, "gemini"));
+        // Polled without any third-party window: not in that lane.
+        let gem_only = quota(
+            "u",
+            ag,
+            vec![bucket(
+                BucketKind::FamilySevenDay,
+                Some("gemini"),
+                10.0,
+                Some(9),
+            )],
+        );
+        assert!(!in_antigravity_lane(&ultra, Some(&gem_only), "claude_gpt"));
+        let marked = quota(
+            "u",
+            ag,
+            vec![pill_router_core::quota::plan_not_included_marker(
+                "claude_gpt",
+            )],
+        );
+        assert!(!in_antigravity_lane(&ultra, Some(&marked), "claude_gpt"));
+        let cc = acct("c", SubscriptionProvider::ClaudeCode, "pro");
+        assert!(!in_antigravity_lane(&cc, None, "gemini"));
     }
 }

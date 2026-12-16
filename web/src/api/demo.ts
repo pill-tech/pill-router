@@ -1,5 +1,19 @@
-import { deriveAccountCapacity, deriveProviderCapacity, isResting, priorityOf, tierWeight } from "../lib/capacity"
-import { PROVIDERS, providerName } from "../lib/format"
+import {
+  PLAN_NOT_INCLUDED,
+  deriveAccountCapacity,
+  deriveProviderCapacity,
+  isResting,
+  isWorkspacePlan,
+  laneAccounts,
+  laneOfFamily,
+  laneOfModel,
+  lanesOf,
+  priorityOf,
+  providerKey,
+  runwayFor,
+  tierWeight,
+} from "../lib/capacity"
+import { PROVIDERS, laneName, providerName } from "../lib/format"
 import { runwayLabel, sortRunway } from "../lib/runway"
 import { ApiError } from "./errors"
 import type {
@@ -133,6 +147,8 @@ const SEEDS: Seed[] = [
   { id: "codex-pro-2", provider: "codex", label: "OpenAI Pro #2", plan: "pro", buckets: [bucket("five_hour", 0, 4.5), bucket("seven_day", 100, 30)] },
   { id: "ag-ultra-1", provider: "antigravity", label: "Antigravity Ultra #1", plan: "ultra", buckets: [bucket("family_seven_day:gemini", 48, 130), bucket("family_five_hour:claude_gpt", 60, 2.67), bucket("family_seven_day:claude_gpt", 35, 96), bucket("family_five_hour:gemini", 4, 4.9)] },
   { id: "ag-ultra-2", provider: "antigravity", label: "Antigravity Ultra #2", plan: "ultra", verify: true },
+  // Google Workspace: Google reports no Gemini quota for it, and its plan has no third-party models.
+  { id: "ag-team-1", provider: "antigravity", label: "Antigravity Team #1", plan: "ws-gemini-teams-premium-tier" },
   ...AG_FLEET,
   // Weekly-only allowance.
   { id: "muse-1", provider: "muse", label: "Muse #1", plan: "standard", buckets: [bucket("seven_day", 24, 98)] },
@@ -609,10 +625,20 @@ const FIVE_SHARE = 0.18
 /** Providers whose tiers are measured from use; the rest are estimated from the plan. */
 const MEASURED = new Set<Provider>(["claude_code", "codex"])
 
+/** Like the router: a Workspace Antigravity account carries a `claude_gpt` marker its plan does not include. */
+function withPlanMarker(c: AccountCapacity): AccountCapacity {
+  if (c.provider !== "antigravity" || !isWorkspacePlan(c.plan_tier) || c.families.some((f) => f.family === "claude_gpt")) return c
+  const marker = { family: "claude_gpt", short_left_pct: null, short_resets_at: null, week_left_pct: null, week_resets_at: null, usable_now_pct: 0, trapped_week_pct: 0, eligible: false, ineligible_reason: PLAN_NOT_INCLUDED }
+  return { ...c, families: [...c.families, marker], exhausted_scopes: [...c.exhausted_scopes, "claude_gpt"] }
+}
+
+/** Families an account reports quota for (never a plan-not-included marker). */
+const quotaFamilies = (c: AccountCapacity) => c.families.filter((f) => f.ineligible_reason !== PLAN_NOT_INCLUDED)
+
 /** Capacity of every account as the router would report it, with calibration and route order. */
 function demoCaps(): AccountCapacity[] {
   const caps = accountsView().map((a) => {
-    const c = deriveAccountCapacity(a, NOW)
+    const c = withPlanMarker(deriveAccountCapacity(a, NOW))
     const measured = MEASURED.has(a.provider)
     return { ...c, calibrated: measured, calibration_source: measured ? ("measured" as const) : ("nominal" as const) }
   })
@@ -626,10 +652,11 @@ function demoCaps(): AccountCapacity[] {
   return caps
 }
 
-/** Average daily dollars each provider's subscriptions serve, from the usage seeds. */
-function dailyUsd(p: Provider): number {
+/** Average daily dollars each provider's subscriptions (or one Antigravity lane) serve, from the usage seeds. */
+function dailyUsd(p: Provider, lane: string | null = null): number {
   let total = 0
   for (const u of USAGE) {
+    if (lane && laneOfModel(u.model) !== lane) continue
     for (const [target, req] of Object.entries(u.targets)) {
       if (!target.startsWith("acct:")) continue
       const acct = state.accounts.find((a) => a.id === target.slice(5))
@@ -694,10 +721,10 @@ interface SimOpts {
   preview?: string | null
 }
 
-/** Hour-by-hour run of one provider's pool against forecast demand, with or without planned resets. */
-function simulate(p: Provider, horizon: number, withResets: boolean, caps: AccountCapacity[], o: SimOpts = {}): SimRun {
-  const accts: SimAcct[] = caps
-    .filter((c) => c.provider === p && c.enabled)
+/** Hour-by-hour run of one provider's pool (or one Antigravity lane) against forecast demand, with or without planned resets. */
+function simulate(p: Provider, horizon: number, withResets: boolean, caps: AccountCapacity[], o: SimOpts = {}, lane: string | null = null): SimRun {
+  const accts: SimAcct[] = laneAccounts(caps, { provider: p, group: lane })
+    .filter((c) => c.enabled)
     .map((c) => {
       // Only hard locks reach the hourly simulation, as in the router; a transient lock stays in the snapshot.
       const lock = state.accounts.find((x) => x.id === c.account_id)?.lock
@@ -725,7 +752,7 @@ function simulate(p: Provider, horizon: number, withResets: boolean, caps: Accou
         return t !== null && g ? [{ t, account: r.account_id, restarts: g.restarts_week }] : []
       })
     : []
-  const rate = (dailyUsd(p) / 24 / AVG_SHAPE) * (o.mult ?? 1)
+  const rate = (dailyUsd(p, lane) / 24 / AVG_SHAPE) * (o.mult ?? 1)
   const t0 = floorHour(NOW)
   const hours: SimHour[] = []
   const events: SimRun["events"] = []
@@ -838,7 +865,7 @@ function hourPoints(p: Provider, without: SimRun, withR: SimRun): HourPoint[] {
   })
 }
 
-function swimlanes(run: SimRun): AccountSwimlane[] {
+function swimlanes(run: SimRun, lane: string | null = null): AccountSwimlane[] {
   return run.accts.map((a, ai) => {
     const segments: SwimlaneSegment[] = []
     run.hours.forEach((h) => {
@@ -859,17 +886,19 @@ function swimlanes(run: SimRun): AccountSwimlane[] {
       calibrated: a.cap.calibrated,
       segments,
       events: run.events.filter((e) => e.account === a.cap.account_id).map(({ account: _a, before: _b, after: _c, ...e }) => e),
+      ...(lane ? { group: lane } : {}),
     }
   })
 }
 
-/** Runway of each provider over the planning horizon, from the same simulation the chart draws. */
+/** Runway of each provider (each Antigravity lane) over the planning horizon, from the same simulation the chart draws. */
 function runway(): Runway[] {
   const caps = demoCaps()
-  return PROVIDERS.filter((p) => state.accounts.some((a) => a.provider === p)).map((p) => {
+  return PROVIDERS.filter((p) => state.accounts.some((a) => a.provider === p)).flatMap((p) => lanesOf(p, caps).map((l) => {
+    const lane = l.group ?? null
     const horizon = HORIZON_DAYS * 24
-    const wo = simulate(p, horizon, false, caps)
-    const wi = simulate(p, horizon, true, caps)
+    const wo = simulate(p, horizon, false, caps, {}, lane)
+    const wi = simulate(p, horizon, true, caps, {}, lane)
     const dry = (run: SimRun) => run.hours.find((h) => h.unmet > 0.01)?.t ?? null
     const d0 = dry(wo)
     const d1 = dry(wi)
@@ -888,8 +917,9 @@ function runway(): Runway[] {
       reason: !hasDemand ? "No recent usage" : d0 === null ? "Covers the whole forecast" : "Runs dry before the next natural refill",
       has_demand: hasDemand,
       horizon_days: HORIZON_DAYS,
+      ...(lane ? { group: lane } : {}),
     }
-  })
+  }))
 }
 
 /** Model groups with their own limits: Claude's scoped weeklies and Antigravity's families. */
@@ -898,9 +928,9 @@ function modelGroups(caps: AccountCapacity[], provider?: Provider | null): Model
   for (const p of PROVIDERS) {
     if (provider && p !== provider) continue
     const mine = caps.filter((c) => c.provider === p && c.enabled)
-    const names = [...new Set(mine.flatMap((c) => [...c.scoped_caps.map((x) => x.scope), ...c.families.map((f) => f.family)]))]
+    const names = [...new Set(mine.flatMap((c) => [...c.scoped_caps.map((x) => x.scope), ...quotaFamilies(c).map((f) => f.family)]))]
     for (const g of names) {
-      const members = mine.filter((c) => c.scoped_caps.some((x) => x.scope === g) || c.families.some((f) => f.family === g))
+      const members = mine.filter((c) => c.scoped_caps.some((x) => x.scope === g) || quotaFamilies(c).some((f) => f.family === g))
       const total = members.reduce((x, c) => x + c.tier_weight, 0)
       const share = (c: AccountCapacity) => {
         const sc = c.scoped_caps.find((x) => x.scope === g)
@@ -928,7 +958,7 @@ function modelGroups(caps: AccountCapacity[], provider?: Provider | null): Model
 
 function inGroup(c: AccountCapacity | undefined, group: string | null): boolean {
   if (!group) return true
-  return !!c && (c.scoped_caps.some((x) => x.scope === group) || c.families.some((f) => f.family === group))
+  return !!c && (c.scoped_caps.some((x) => x.scope === group) || quotaFamilies(c).some((f) => f.family === group))
 }
 
 /** Runway and paid-API figures of two runs, worded like the router's what-if delta. */
@@ -974,11 +1004,20 @@ function deltaOf(before: SimRun[], after: SimRun[], api: boolean[]): Omit<WhatIf
 
 function detailedForecast(horizon: number, provider: Provider | null, group: string | null, w: SimOpts | null = null): DetailedForecast {
   const caps = demoCaps()
+  // An Antigravity lane asked for by name (`antigravity:gemini`, or the provider with the lane as its group) is
+  // simulated on that lane's accounts alone, read on its families; it narrows nothing by family.
+  const laneReq = provider === "antigravity" && (group === "gemini" || group === "claude_gpt") ? group : null
+  const famGroup = laneReq ? null : group
   // Like the router: a group narrows the simulated pool to the accounts reporting it. Without a provider only
   // providers with such an account are charted; a provider asked for by name is charted even with none (0%).
-  const inPool = caps.filter((c) => inGroup(c, group))
-  const providers = PROVIDERS.filter((p) => (!provider || p === provider) && caps.some((c) => c.provider === p && c.quota_known) && (!group || !!provider || inPool.some((c) => c.provider === p && c.enabled)))
+  const inPool = caps.filter((c) => inGroup(c, famGroup))
+  const providers = PROVIDERS.filter((p) => (!provider || p === provider) && caps.some((c) => c.provider === p && c.quota_known) && (!famGroup || !!provider || inPool.some((c) => c.provider === p && c.enabled)))
+  // What is simulated: each provider, Antigravity as its lanes on an unfiltered request.
+  const units = providers.flatMap((p): Array<{ p: Provider; lane: string | null }> =>
+    laneReq ? [{ p, lane: laneReq }] : !provider && !group && p === "antigravity" ? lanesOf(p, caps).map((l) => ({ p, lane: l.group ?? null })) : [{ p, lane: null }],
+  )
   const series: DetailedForecast["series"] = {}
+  const laneSeries: Record<string, HourPoint[]> = {}
   const lanes: AccountSwimlane[] = []
   const unlocks: ForecastUnlock[] = []
   const waste: WasteRisk[] = []
@@ -989,24 +1028,26 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
   const wiBefore: SimRun[] = []
   const wiAfter: SimRun[] = []
   const wiApi: boolean[] = []
-  for (const p of providers) {
+  const byId = new Map(caps.map((c) => [c.account_id, c]))
+  for (const { p, lane } of units) {
     // A what-if: one pass with no planned resets. With a previewed reset, against the same what-if without it;
     // without one, against the live forecast, and both chart lines are the what-if.
-    const base = w ? simulate(p, horizon, false, inPool, { ...w, preview: null }) : null
-    const wo = w ? base! : simulate(p, horizon, false, inPool)
-    const wi = w ? (w.preview ? simulate(p, horizon, false, inPool, w) : base!) : simulate(p, horizon, true, inPool)
+    const base = w ? simulate(p, horizon, false, inPool, { ...w, preview: null }, lane) : null
+    const wo = w ? base! : simulate(p, horizon, false, inPool, {}, lane)
+    const wi = w ? (w.preview ? simulate(p, horizon, false, inPool, w, lane) : base!) : simulate(p, horizon, true, inPool, {}, lane)
     if (w) {
-      wiBefore.push(w.preview ? base! : simulate(p, horizon, false, inPool))
+      wiBefore.push(w.preview ? base! : simulate(p, horizon, false, inPool, {}, lane))
       wiAfter.push(wi)
       wiApi.push(apiFallback(p))
     }
-    series[p] = hourPoints(p, wo, wi)
+    const points = hourPoints(p, wo, wi)
+    if (lane && !laneReq) laneSeries[providerKey({ provider: p, group: lane })] = points
+    else series[p] = points
     const total = wi.accts.reduce((x, a) => x + a.cap.tier_weight, 0)
-    const byId = new Map(caps.map((c) => [c.account_id, c]))
-    lanes.push(...swimlanes(wi).filter((l) => inGroup(byId.get(l.account_id), group)))
+    lanes.push(...swimlanes(wi, lane).filter((l) => inGroup(byId.get(l.account_id), famGroup)))
     for (const e of wi.events) {
       const c = byId.get(e.account)
-      if (!c || !inGroup(c, group)) continue
+      if (!c || !inGroup(c, famGroup)) continue
       if ((e.kind === "reset_5h" || e.kind === "reset_7d" || e.kind === "grant_redeem") && e.adds_pct > 0) {
         unlocks.push({
           at: e.at,
@@ -1014,7 +1055,7 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
           account_id: c.account_id,
           account_label: c.label,
           kind: e.kind,
-          group: null,
+          group: lane,
           adds_account_pct: r1(e.adds_pct),
           adds_pool_pct: total > 0 ? r1((e.adds_pct * c.tier_weight) / total) : 0,
           wasted_pct: r1(e.wasted_pct),
@@ -1023,12 +1064,20 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
         })
       }
       if (e.kind === "reset_7d" && e.wasted_pct >= 1) {
-        waste.push({ account_id: c.account_id, account_label: c.label, provider: p, group: null, resets_at: e.at, predicted_unused_pct: r1(e.wasted_pct), predicted_unused_usd: r2(e.wasted_usd), calibrated: c.calibrated })
+        waste.push({ account_id: c.account_id, account_label: c.label, provider: p, group: lane, resets_at: e.at, predicted_unused_pct: r1(e.wasted_pct), predicted_unused_usd: r2(e.wasted_usd), calibrated: c.calibrated })
       }
     }
+  }
+  for (const p of providers) {
+    // The blended provider line stays beside its lanes, for older portals.
+    if (!series[p]) {
+      const bo = w ? simulate(p, horizon, false, inPool, { ...w, preview: null }) : simulate(p, horizon, false, inPool)
+      const bi = w ? (w.preview ? simulate(p, horizon, false, inPool, w) : bo) : simulate(p, horizon, true, inPool)
+      series[p] = hourPoints(p, bo, bi)
+    }
     // Paid API spill counts provider-wide, as the router does.
-    const sw = group ? simulate(p, horizon, false, caps, w ? { ...w, preview: null } : {}) : wo
-    const sb = group ? (w ? simulate(p, horizon, false, caps, w) : simulate(p, horizon, true, caps)) : wi
+    const sw = simulate(p, horizon, false, caps, w ? { ...w, preview: null } : {})
+    const sb = w ? simulate(p, horizon, false, caps, w) : simulate(p, horizon, true, caps)
     const f0 = sw.hours.find((h) => h.unmet > 0.01)?.t ?? null
     const f1 = sb.hours.find((h) => h.unmet > 0.01)?.t ?? null
     if (f0 !== null && (first0 === null || f0 < first0)) first0 = f0
@@ -1044,9 +1093,10 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
     horizon_hours: horizon,
     provider,
     group,
-    runway: runway().filter((r) => !provider || r.provider === provider),
+    runway: runway().filter((r) => !provider || (r.provider === provider && (!laneReq || r.group === laneReq))),
     value: VALUE,
     series,
+    ...(Object.keys(laneSeries).length > 0 ? { lane_series: laneSeries } : {}),
     swimlanes: lanes,
     unlocks,
     waste_risks: waste,
@@ -1070,7 +1120,7 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
           spent_month_usd: x.health?.spend_month_usd ?? 0,
         })),
     },
-    model_groups: modelGroups(caps, provider).filter((g) => !group || g.group === group),
+    model_groups: modelGroups(caps, provider).filter((g) => (laneReq ? laneOfFamily(g.provider, g.group) === laneReq : !group || g.group === group)),
     calibration: [
       { tier_key: "claude_code:max_20x", kind: "seven_day", usd_per_window: 20 * USD_WEEK.claude_code, source: "measured", accounts: 4 },
       { tier_key: "codex:pro", kind: "seven_day", usd_per_window: USD_WEEK.codex, source: "measured", accounts: 2 },
@@ -1176,8 +1226,8 @@ function runwayParts(rw: Runway[]): string[] {
   const idle: string[] = []
   for (const x of sortRunway(rw)) {
     const label = runwayLabel(x)
-    if (label) parts.push(`${label} ${providerName[x.provider]}`)
-    else idle.push(providerName[x.provider])
+    if (label) parts.push(`${label} ${laneName(x.provider, x.group)}`)
+    else idle.push(laneName(x.provider, x.group))
   }
   if (idle.length) parts.push(`No recent usage: ${idle.join(", ")}`)
   return parts
@@ -1272,12 +1322,13 @@ function snapshot(): PoolCapacitySnapshot {
   const caps = demoCaps()
   const rw = runway()
   const groups = modelGroups(caps)
-  const providers = PROVIDERS.filter((p) => caps.some((c) => c.provider === p)).map((p) => {
-    const pc = deriveProviderCapacity(p, caps, rw.find((r) => r.provider === p))
-    const on = caps.filter((c) => c.provider === p && c.enabled)
-    const measured = on.length > 0 && on.every((c) => c.calibrated)
-    return { ...pc, calibrated: measured, calibration_source: measured ? ("measured" as const) : ("nominal" as const), model_groups: groups.filter((g) => g.provider === p) }
-  })
+  // Antigravity as its two lanes, each pooled over its own accounts and read on its own families.
+  const providers = PROVIDERS.filter((p) => caps.some((c) => c.provider === p)).flatMap((p) =>
+    lanesOf(p, caps, rw).map((l) => ({
+      ...deriveProviderCapacity(p, caps, runwayFor(rw, l), l.group),
+      model_groups: groups.filter((g) => g.provider === p && (!l.group || laneOfFamily(p, g.group) === l.group)),
+    })),
+  )
   return { generated_at: at(0), providers, accounts: caps }
 }
 
@@ -1306,6 +1357,7 @@ function plainSkip(code: string): string {
     case "RESTING":
       return "Resting"
     case "MODEL_UNSUPPORTED":
+    case "PLAN_NOT_INCLUDED":
       return "Model not on this plan"
     case "EXHAUSTED":
       if (tail.startsWith("FIVE_HOUR") || tail.startsWith("FAMILY_FIVE_HOUR")) return "5h window full"
@@ -1711,6 +1763,8 @@ function routeTest(model: string, session?: string): RouteTestReport {
         else if (a.needs_signin) tierSkipped.push([`acct:${a.id}`, "NEEDS_SIGNIN"])
         else if (a.validation_required) tierSkipped.push([`acct:${a.id}`, "VALIDATION_REQUIRED"])
         else if (priorityOf(a) === "rest") tierSkipped.push([`acct:${a.id}`, "RESTING"])
+        // A Workspace plan has no third-party models: the router skips it for them.
+        else if (a.provider === "antigravity" && isWorkspacePlan(a.plan_tier) && laneOfModel(route.model) === "claude_gpt") tierSkipped.push([`acct:${a.id}`, "PLAN_NOT_INCLUDED"])
         else {
           const weekly = a.buckets.find((b) => b.key === "seven_day" || b.key.startsWith("family_seven_day")) ?? a.buckets[0]
           cands.push({ a, rem: 100 - (weekly?.used_pct ?? 0), resetsAt: Date.parse(weekly?.resets_at ?? at(999)) })
@@ -1844,8 +1898,11 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
   if (path === "/api/forecast") {
     const hh = q.get("horizon_hours")
     const horizon = hh ? Math.max(1, Math.min(720, Number(hh))) : Math.min(30, Math.max(1, Number(q.get("days") ?? 7))) * 24
-    const provider = (q.get("provider") as Provider | null) || null
+    // `antigravity:gemini` names a lane: the same as the provider with the lane as its group.
+    const [pv = "", lanePart] = (q.get("provider") ?? "").split(":")
+    const provider = (pv as Provider) || null
     if (provider && !PROVIDERS.includes(provider)) throw invalid(`unknown provider \`${provider}\``)
+    if (lanePart !== undefined && (provider !== "antigravity" || (lanePart !== "gemini" && lanePart !== "claude_gpt"))) throw invalid(`unknown provider \`${q.get("provider")}\``)
     const dm = q.get("demand_multiplier")
     const mult = dm == null || dm === "" ? 1 : Number(dm)
     if (!Number.isFinite(mult) || mult < 0.25 || mult > 4) throw invalid("`demand_multiplier` must be between 0.25 and 4")
@@ -1854,7 +1911,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     const pg = q.get("preview_grant_id") || null
     if (pg && !state.accounts.some((a) => a.grants.some((g) => g.id === pg))) throw notFound(`grant \`${pg}\``)
     const what = mult !== 1 || offline.size > 0 || pg !== null ? { mult, offline, preview: pg } : null
-    return detailedForecast(horizon, provider, q.get("group") || null, what)
+    return detailedForecast(horizon, provider, lanePart ?? (q.get("group") || null), what)
   }
   if (path === "/api/resets" && method === "GET") {
     return {

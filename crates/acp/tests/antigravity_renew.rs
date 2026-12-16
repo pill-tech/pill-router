@@ -1631,6 +1631,131 @@ async fn quota_summary_merges_endpoints_and_survives_one_failing() {
     assert!((used(&r, "family_seven_day:claude_gpt") - 30.0).abs() < 1e-9);
 }
 
+/// `daily-cloudcode-pa`'s answer on a Google Workspace plan: a Gemini group
+/// with no bucket and a third-party group billed pay-as-you-go.
+fn workspace_daily_summary() -> Value {
+    json!({"groups": [
+        {"displayName": "Gemini Models",
+         "description": "Gemini usage counts against your plan's quota, plus optional admin-managed pay-as-you-go overages.",
+         "buckets": []},
+        {"displayName": "Third-Party Models",
+         "description": "Not included in base quota. Usage is billed pay-as-you-go."}
+    ]})
+}
+
+/// `cloudcode-pa`'s answer for the same account: the Starter Quota's
+/// Hydrogen-only weekly bucket, never this plan's quota.
+fn starter_quota_summary() -> Value {
+    json!({"groups": [
+        {"displayName": "Gemini Models",
+         "description": "Models within this group: Gemini 4 Hydrogen",
+         "buckets": [
+            {"bucketId": "gemini-weekly", "window": "weekly",
+             "resetTime": "2030-12-08T07:11:18Z", "remainingFraction": 1.0}
+         ]}
+    ]})
+}
+
+#[tokio::test]
+async fn workspace_plan_is_unmetered_and_excludes_third_party_models() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    // A probe must never run for an unmetered plan: it would write here.
+    let env_file = e.data_dir().join("probe-env");
+    use_probe_log(
+        &e,
+        QUOTA_LOG,
+        &["--mock-ag-env".into(), env_file.display().to_string()],
+    );
+    daily.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-ws",
+               "currentTier": {"id": "standard-tier"},
+               "paidTier": {"id": "ws-gemini-teams-premium-tier", "name": "Gemini Teams Premium"}}),
+    );
+    daily.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    prod.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-ws",
+               "paidTier": {"id": "free-tier", "name": "Antigravity Starter Quota"}}),
+    );
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(
+        !r.passive && !r.needs_signin && !r.validation_required,
+        "{r:?}"
+    );
+    assert_eq!(r.plan_tier.as_deref(), Some("ws-gemini-teams-premium-tier"));
+    // No Gemini bucket (unmetered, never the Starter Quota's 0% used), and
+    // third-party models marked as not on the plan.
+    assert_eq!(bucket_keys(&r), vec!["family_seven_day:claude_gpt"]);
+    let marker = &r.buckets[0];
+    assert!(!marker.eligible);
+    assert_eq!(
+        marker.ineligible_reason.as_deref(),
+        Some(pill_router_core::quota::PLAN_NOT_INCLUDED)
+    );
+    assert!(!env_file.exists(), "no ACP probe for an unmetered plan");
+
+    // The prod endpoint alone confirming the Workspace plan still never
+    // brings back a Hydrogen-only group.
+    prod.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-ws",
+               "paidTier": {"id": "ws-gemini-teams-premium-tier"}}),
+    );
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "{r:?}"
+    );
+    assert!(!env_file.exists());
+}
+
+#[tokio::test]
+async fn paid_plan_ignores_a_free_tier_endpoint() {
+    let (base, _token) = token_mock().await;
+    let (a_base, a) = cloud_code_mock().await;
+    let (b_base, b) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-1");
+    a.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-1", "paidTier": {"id": "g1-ultra-tier"}}),
+    );
+    a.reply(SUMMARY_PATH, 200, weekly_spent_summary(0.5));
+    b.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-1", "currentTier": {"id": "free-tier"}}),
+    );
+    // Fresher-looking but another plan's quota: never merged.
+    b.reply(SUMMARY_PATH, 200, weekly_spent_summary(0.1));
+    let p = summary_poller(&e, &[&a_base, &b_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(r.plan_tier.as_deref(), Some("g1-ultra-tier"));
+    assert!(
+        (used(&r, "family_seven_day:claude_gpt") - 50.0).abs() < 1e-9,
+        "{r:?}"
+    );
+    assert_eq!(used(&r, "family_seven_day:gemini"), 100.0);
+    assert!(r.buckets.iter().all(|b| b.eligible), "{r:?}");
+}
+
 #[tokio::test]
 async fn quota_summary_unauthorized_renews_once_and_retries() {
     let (base, token) = token_mock().await;

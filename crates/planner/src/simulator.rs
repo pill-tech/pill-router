@@ -17,8 +17,8 @@ use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{BankedGrant, GrantClears, GrantScope};
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{
-    ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON, AccountQuota, BucketKind, QuotaBucket,
-    scoped_weekly_matches_scope,
+    ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON, AccountQuota, BucketKind,
+    QuotaBucket, is_workspace_plan_tier, scoped_weekly_matches_scope,
 };
 use pill_router_core::routing::RoutingPriority;
 
@@ -1224,10 +1224,18 @@ pub fn build_accounts_with_locks_and_priorities(
                 // window gets no 5h window and no `claude_gpt` lane, so it
                 // never serves demand it has no quota for. An account never
                 // polled assumes every family with both windows fresh.
+                //
+                // A polled unmetered Workspace plan reports only its
+                // excluded `claude_gpt` family: it gets that lane alone,
+                // never serving, and no Gemini lane (nothing to forecast
+                // from, so never a made-up fresh week). An unpolled
+                // Workspace plan never gets a `claude_gpt` lane.
                 let polled_families = !families.is_empty();
                 if !polled_families {
+                    let workspace = is_workspace_plan_tier(&a.plan_tier);
                     families = ANTIGRAVITY_DEFAULT_FAMILIES
                         .iter()
+                        .filter(|f| !(workspace && **f == ANTIGRAVITY_CLAUDE_GPT))
                         .map(|s| s.to_string())
                         .collect();
                 }
@@ -1728,6 +1736,34 @@ pub(crate) mod tests {
             assert!(l.five.is_some() && l.week.is_some());
         }
         assert!(fresh.lane_for(&Some("claude_gpt".into())).is_some());
+    }
+
+    #[test]
+    fn unmetered_workspace_accounts_get_no_made_up_gemini_lane() {
+        let cal = Calibration::default();
+        let mut polled = AccountQuota::new("ws", SubscriptionProvider::Antigravity, t0());
+        polled.upsert_bucket(pill_router_core::quota::plan_not_included_marker(
+            "claude_gpt",
+        ));
+        let mut ws_unpolled = ag_config("ws-new");
+        ws_unpolled.plan_tier = "ws-gemini-teams-premium-tier".into();
+        let built = build_accounts(&[ag_config("ws"), ws_unpolled], &[polled], &cal, t0());
+        // Polled and unmetered: only the excluded third-party lane, which
+        // never serves; no fresh Gemini week to forecast from.
+        let ws = &built[0];
+        assert_eq!(ws.lanes.len(), 1);
+        assert_eq!(ws.lanes[0].scope.as_deref(), Some("claude_gpt"));
+        assert_eq!(ws.lanes[0].week.as_ref().unwrap().avail(), 0.0);
+        assert_eq!(ws.lane_for(&Some("gemini".into())), None);
+        // Never polled on a Workspace plan: no third-party lane at all.
+        let fresh = &built[1];
+        assert!(
+            fresh
+                .lanes
+                .iter()
+                .all(|l| l.scope.as_deref() != Some("claude_gpt"))
+        );
+        assert!(fresh.lane_for(&Some("gemini".into())).is_some());
     }
 
     #[test]

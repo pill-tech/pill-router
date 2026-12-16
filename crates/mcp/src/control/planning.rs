@@ -45,6 +45,49 @@ fn provider_has_api_fallback(
 
 /// `demand_multiplier`: a number (MCP) or its text (HTTP query), finite and
 /// within `0.25..=4`. Absent, `null` or empty text is no multiplier.
+/// The forecast's `provider` argument: a provider (`antigravity`), or an
+/// Antigravity lane shown as its own provider (`antigravity:gemini`,
+/// `antigravity:claude_gpt`), which narrows to that lane as `group` would.
+fn forecast_provider_arg(
+    args: &Value,
+) -> Result<(Option<SubscriptionProvider>, Option<String>), ControlError> {
+    let Some(raw) = opt_arg::<String>(args, "provider")? else {
+        return Ok((None, None));
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok((None, None));
+    }
+    let invalid = || {
+        ControlError::Invalid(format!(
+            "`provider` must be one of {}, antigravity:gemini, antigravity:claude_gpt",
+            SubscriptionProvider::ALL
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    };
+    let (name, lane) = match raw.split_once(':') {
+        Some((p, l)) => (p, Some(l.trim().to_ascii_lowercase())),
+        None => (raw, None),
+    };
+    let provider = name
+        .trim()
+        .parse::<SubscriptionProvider>()
+        .map_err(|_| invalid())?;
+    match lane {
+        None => Ok((Some(provider), None)),
+        Some(l)
+            if provider == SubscriptionProvider::Antigravity
+                && pill_router_core::quota::ANTIGRAVITY_LANES.contains(&l.as_str()) =>
+        {
+            Ok((Some(provider), Some(l)))
+        }
+        Some(_) => Err(invalid()),
+    }
+}
+
 fn demand_multiplier_arg(args: &Value) -> Result<Option<f64>, ControlError> {
     let invalid = || {
         ControlError::Invalid(format!(
@@ -343,8 +386,10 @@ impl ControlPlane {
     pub async fn quotas_forecast(&self, args: Value) -> Result<Value, ControlError> {
         let days: Option<u32> = opt_arg(&args, "days")?;
         let horizon_hours: Option<usize> = opt_arg(&args, "horizon_hours")?;
-        let provider: Option<SubscriptionProvider> = opt_arg(&args, "provider")?;
-        let group: Option<String> = opt_arg(&args, "group")?;
+        let (provider, lane) = forecast_provider_arg(&args)?;
+        let group: Option<String> = opt_arg::<String>(&args, "group")?
+            .filter(|g| !g.trim().is_empty())
+            .or(lane);
         let demand_multiplier = demand_multiplier_arg(&args)?;
         let offline_accounts = offline_accounts_arg(&args)?;
         let preview_grant_id: Option<String> = opt_arg::<String>(&args, "preview_grant_id")?
@@ -509,5 +554,25 @@ mod tests {
             },
         ]];
         assert!(provider_has_api_fallback(&cfg, &routes, cc));
+    }
+
+    #[test]
+    fn forecast_provider_accepts_antigravity_lanes() {
+        let ag = SubscriptionProvider::Antigravity;
+        let parse = |v: Value| forecast_provider_arg(&json!({ "provider": v }));
+        assert_eq!(parse(json!("antigravity")).unwrap(), (Some(ag), None));
+        assert_eq!(
+            parse(json!("antigravity:gemini")).unwrap(),
+            (Some(ag), Some("gemini".into()))
+        );
+        assert_eq!(
+            parse(json!("antigravity:claude_gpt")).unwrap(),
+            (Some(ag), Some("claude_gpt".into()))
+        );
+        assert_eq!(parse(json!(null)).unwrap(), (None, None));
+        assert_eq!(parse(json!("")).unwrap(), (None, None));
+        for bad in ["antigravity:other", "codex:gemini", "nope"] {
+            assert!(parse(json!(bad)).is_err(), "{bad}");
+        }
     }
 }

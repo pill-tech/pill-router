@@ -65,7 +65,10 @@ use async_trait::async_trait;
 use pill_router_core::catalog::DiscoveredEntry;
 use pill_router_core::config::{AccountConfig, find_on_path};
 use pill_router_core::provider::antigravity_family;
-use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED};
+use pill_router_core::quota::{
+    ANTIGRAVITY_CLAUDE_GPT, BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED,
+    is_plan_not_included, is_workspace_plan_tier, plan_not_included_marker,
+};
 use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider, Vault};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -487,7 +490,240 @@ fn preserve_summary_layout(
         })
         .cloned()
         .collect();
-    merge_antigravity_buckets_at([probe, weekly], now)
+    let excluded: Vec<QuotaBucket> = prior
+        .iter()
+        .filter(|b| is_plan_not_included(b))
+        .cloned()
+        .collect();
+    let mut out = merge_antigravity_buckets_at([probe, weekly], now);
+    // A family the plan excludes stays excluded while the summary is out:
+    // an ACP probe never turns pay-as-you-go models into quota.
+    for m in excluded {
+        out.retain(|b| b.key.scope != m.key.scope);
+        out.push(m);
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+/// Every group object of a quota-summary payload (`groups[]`, or a bare
+/// array of groups), with or without buckets.
+fn summary_groups(v: &Value) -> Vec<&Value> {
+    let list = match v {
+        Value::Array(items) => Some(items),
+        _ => match v.get("groups") {
+            Some(Value::Array(gs)) => Some(gs),
+            _ => None,
+        },
+    };
+    list.into_iter()
+        .flatten()
+        .filter(|g| g.is_object() && (g.get("buckets").is_some() || group_name(g).is_some()))
+        .collect()
+}
+
+/// A quota-summary group's name (`displayName`, `name`, `groupId`).
+fn group_name(g: &Value) -> Option<&str> {
+    first(
+        g,
+        &["displayName", "display_name", "name", "groupId", "group_id"],
+    )
+    .and_then(Value::as_str)
+}
+
+/// A quota-summary group's whole text (name and description), lowercase.
+fn group_text(g: &Value) -> String {
+    [
+        "displayName",
+        "display_name",
+        "name",
+        "groupId",
+        "group_id",
+        "description",
+    ]
+    .iter()
+    .filter_map(|k| g.get(*k).and_then(Value::as_str))
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_ascii_lowercase()
+}
+
+/// Whether a quota-summary group is the Gemini group (by its name, else its
+/// description).
+fn is_gemini_group(g: &Value) -> bool {
+    let fam = group_name(g).and_then(known_family).or_else(|| {
+        g.get("description")
+            .and_then(Value::as_str)
+            .and_then(known_family)
+    });
+    is_gemini_family(fam)
+}
+
+/// Whether a quota-summary group carries no bucket at all.
+fn group_has_no_buckets(g: &Value) -> bool {
+    match g.get("buckets") {
+        Some(Value::Array(bs)) => bs.is_empty(),
+        Some(Value::Null) | None => true,
+        Some(_) => false,
+    }
+}
+
+/// A Gemini group that answers with no bucket: Google meters none of the
+/// plan's Gemini use (a Workspace plan's Gemini).
+fn has_unmetered_gemini_group(v: &Value) -> bool {
+    summary_groups(v)
+        .into_iter()
+        .any(|g| is_gemini_group(g) && group_has_no_buckets(g))
+}
+
+/// A non-Gemini group with no bucket whose text says it is outside the base
+/// quota and billed pay-as-you-go (a Workspace plan's third-party models).
+fn has_pay_as_you_go_group(v: &Value) -> bool {
+    summary_groups(v).into_iter().any(|g| {
+        let t = group_text(g);
+        !is_gemini_group(g)
+            && group_has_no_buckets(g)
+            && (t.contains("pay-as-you-go")
+                || t.contains("pay as you go")
+                || t.contains("not included in base quota"))
+    })
+}
+
+/// Whether a group's text names Gemini 4 Hydrogen as its only Gemini model:
+/// the Starter Quota Google's prod endpoint shows a Workspace account, never
+/// its own plan's quota.
+fn hydrogen_only_group(g: &Value) -> bool {
+    let t = group_text(g);
+    t.contains("hydrogen") && !["neon", "carbon", "argon"].iter().any(|m| t.contains(m))
+}
+
+/// `v` without its Hydrogen-only groups ([`hydrogen_only_group`]).
+fn without_hydrogen_only_groups(v: &Value) -> Value {
+    let keep = |gs: &Vec<Value>| -> Vec<Value> {
+        gs.iter()
+            .filter(|g| !hydrogen_only_group(g))
+            .cloned()
+            .collect()
+    };
+    match v {
+        Value::Array(items) => Value::Array(keep(items)),
+        Value::Object(_) => {
+            let mut out = v.clone();
+            if let Some(Value::Array(gs)) = v.get("groups") {
+                out["groups"] = Value::Array(keep(gs));
+            }
+            out
+        }
+        _ => v.clone(),
+    }
+}
+
+/// A quota-summary poll: its result, and whether Gemini is unmetered on the
+/// account's plan (the summary is then authoritative, see
+/// [`merge_endpoint_summaries`]).
+struct SummaryPoll {
+    result: PollResult,
+    unmetered: bool,
+}
+
+/// One endpoint's quota summary with the plan that endpoint's own
+/// `loadCodeAssist` named (`None` when it did not answer).
+struct EndpointSummary {
+    tier: Option<String>,
+    answer: Value,
+}
+
+/// Quota-summary answers of every endpoint, merged for the account's plan.
+#[derive(Debug, Default)]
+struct MergedSummary {
+    buckets: Vec<QuotaBucket>,
+    validation_required: bool,
+    /// A plan tier a summary itself named.
+    tier: Option<String>,
+    /// Gemini is unmetered on this plan (Google reports a Gemini group with
+    /// no bucket): authoritative, never filled from an ACP probe.
+    unmetered: bool,
+    /// Answers dropped because they answer for another plan.
+    dropped: usize,
+}
+
+/// Merge the endpoints' quota summaries (endpoint order; `primary` is the
+/// index of the endpoint whose `loadCodeAssist` named `plan_tier`).
+///
+/// Google's two endpoints disagree on Google Workspace plans: the endpoint
+/// Antigravity really uses names the paid plan and reports a Gemini group
+/// with no bucket, while the prod endpoint names `free-tier` and reports the
+/// Starter Quota's Hydrogen-only weekly bucket, which is not this plan's
+/// quota. So:
+/// - an endpoint naming a free plan while the plan is paid is dropped;
+/// - on a Workspace plan (`ws-*`) only endpoints that confirmed that plan
+///   count, and Hydrogen-only groups never do;
+/// - once the primary endpoint reports an unmetered Gemini group, no other
+///   endpoint's Gemini buckets count.
+///
+/// An unmetered Gemini group on a Workspace plan (or next to a third-party
+/// group billed pay-as-you-go) makes the summary authoritative: no Gemini
+/// bucket, and the third-party family marked [`PLAN_NOT_INCLUDED`]. A
+/// pay-as-you-go third-party group alone marks that family too.
+fn merge_endpoint_summaries(
+    plan_tier: Option<&str>,
+    primary: Option<usize>,
+    answers: Vec<(usize, EndpointSummary)>,
+) -> MergedSummary {
+    use crate::account_identity::is_unpaid_plan;
+    let paid = plan_tier.is_some_and(|t| !is_unpaid_plan(Some(t)));
+    let workspace = plan_tier.is_some_and(is_workspace_plan_tier);
+    let same_plan = |t: Option<&str>| {
+        let norm = |s: &str| s.trim().to_ascii_lowercase().replace('-', "_");
+        matches!((t, plan_tier), (Some(a), Some(b)) if norm(a) == norm(b))
+    };
+    let mut out = MergedSummary::default();
+    let mut kept: Vec<(usize, Value)> = Vec::new();
+    for (i, s) in answers {
+        let other_plan = paid && s.tier.as_deref().is_some_and(|t| is_unpaid_plan(Some(t)));
+        let unconfirmed = workspace && !same_plan(s.tier.as_deref());
+        if other_plan || unconfirmed {
+            out.dropped += 1;
+            continue;
+        }
+        let v = if workspace {
+            without_hydrogen_only_groups(&s.answer)
+        } else {
+            s.answer
+        };
+        kept.push((i, v));
+    }
+    let primary_unmetered = kept
+        .iter()
+        .any(|(i, v)| Some(*i) == primary && has_unmetered_gemini_group(v));
+    let gemini_unmetered = paid && kept.iter().any(|(_, v)| has_unmetered_gemini_group(v));
+    let payg = kept.iter().any(|(_, v)| has_pay_as_you_go_group(v));
+    let lists: Vec<Vec<QuotaBucket>> = kept
+        .iter()
+        .map(|(i, v)| {
+            let r = parse_antigravity_quota(v);
+            out.validation_required |= r.validation_required;
+            out.tier = out.tier.take().or(r.plan_tier);
+            if primary_unmetered && Some(*i) != primary {
+                r.buckets
+                    .into_iter()
+                    .filter(|b| !is_gemini_family(b.key.scope.as_deref()))
+                    .collect()
+            } else {
+                r.buckets
+            }
+        })
+        .collect();
+    let mut buckets = merge_antigravity_buckets(lists);
+    let gemini_metered = has_gemini(&buckets);
+    out.unmetered = gemini_unmetered && !gemini_metered && (workspace || payg);
+    if out.unmetered || payg {
+        buckets.retain(|b| b.key.scope.as_deref() != Some(ANTIGRAVITY_CLAUDE_GPT));
+        buckets.push(plan_not_included_marker(ANTIGRAVITY_CLAUDE_GPT));
+        buckets.sort_by(|a, b| a.key.cmp(&b.key));
+    }
+    out.buckets = buckets;
+    out
 }
 
 #[derive(Default)]
@@ -991,7 +1227,7 @@ impl AntigravityPoller {
         credential: &mut OAuthCredential,
         stored: Option<&str>,
         seen: &mut Option<CodeAssist>,
-    ) -> Result<PollResult, String> {
+    ) -> Result<SummaryPoll, String> {
         let endpoints = self.quota_endpoints();
         if endpoints.is_empty() {
             return Err("no quota endpoint configured".into());
@@ -1001,16 +1237,16 @@ impl AntigravityPoller {
             let token = credential.access_token.expose().to_string();
             // `loadCodeAssist` runs on every poll (plan changes, validation).
             // With the project already known both calls go out at once.
-            let (assist, summary) = match stored {
+            let (assists, summary) = match stored {
                 Some(p) => {
                     tokio::join!(
-                        self.load_code_assist(&endpoints, &token),
+                        self.load_code_assist_answers(&endpoints, &token),
                         self.summary_calls(&endpoints, &token, Some(p)),
                     )
                 }
                 None => {
-                    let assist = self.load_code_assist(&endpoints, &token).await;
-                    let summary = match &assist {
+                    let assists = self.load_code_assist_answers(&endpoints, &token).await;
+                    let summary = match code_assist_from(&endpoints, &assists) {
                         CodeAssist::Unauthorized => Vec::new(),
                         CodeAssist::Loaded { project, .. } => {
                             self.summary_calls(&endpoints, &token, project.as_deref())
@@ -1018,9 +1254,14 @@ impl AntigravityPoller {
                         }
                         _ => self.summary_calls(&endpoints, &token, None).await,
                     };
-                    (assist, summary)
+                    (assists, summary)
                 }
             };
+            let assist = code_assist_from(&endpoints, &assists);
+            // Each endpoint's summary is read with the plan that endpoint
+            // itself named (see [`merge_endpoint_summaries`]).
+            let tiers = code_assist_tiers(&assists);
+            let primary = code_assist_primary(&assists);
             let mut validation = false;
             let mut unauthorized = false;
             let mut plan_tier = None;
@@ -1035,9 +1276,15 @@ impl AntigravityPoller {
             }
             let mut answers = Vec::new();
             let mut failures = Vec::new();
-            for (endpoint, res) in endpoints.iter().zip(summary) {
+            for (i, (endpoint, res)) in endpoints.iter().zip(summary).enumerate() {
                 match res {
-                    CloudCodeAnswer::Ok(v) => answers.push(v),
+                    CloudCodeAnswer::Ok(v) => answers.push((
+                        i,
+                        EndpointSummary {
+                            tier: tiers.get(i).cloned().flatten(),
+                            answer: v,
+                        },
+                    )),
                     CloudCodeAnswer::ValidationRequired => validation = true,
                     CloudCodeAnswer::Unauthorized => unauthorized = true,
                     CloudCodeAnswer::Rejected(why) | CloudCodeAnswer::Failed(why) => {
@@ -1077,32 +1324,31 @@ impl AntigravityPoller {
                         );
                     }
                     Ok(None) | Err(AcpError::NeedsSignin { .. }) => {
-                        return Ok(PollResult::signin_required());
+                        return Ok(SummaryPoll {
+                            result: PollResult::signin_required(),
+                            unmetered: false,
+                        });
                     }
                     Err(e) => return Err(format!("token renewal failed: {e}")),
                 }
             }
-            let mut blocked = false;
-            let mut tier = None;
-            let lists: Vec<Vec<QuotaBucket>> = answers
-                .iter()
-                .map(|v| {
-                    let r = parse_antigravity_quota(v);
-                    blocked |= r.validation_required;
-                    tier = tier.take().or(r.plan_tier);
-                    r.buckets
-                })
-                .collect();
-            let buckets = merge_antigravity_buckets(lists);
-            let validation_required = validation || blocked;
-            let plan_tier = plan_tier.or(tier);
+            let merged = merge_endpoint_summaries(plan_tier.as_deref(), primary, answers);
+            if merged.dropped > 0 {
+                tracing::debug!(account = %account.id, plan = ?plan_tier, dropped = merged.dropped, "antigravity quota summaries answering for another plan were ignored");
+            }
+            let buckets = merged.buckets;
+            let validation_required = validation || merged.validation_required;
+            let plan_tier = plan_tier.or(merged.tier);
             if buckets.is_empty() {
                 if validation_required {
-                    return Ok(PollResult {
-                        validation_required,
-                        plan_tier,
-                        passive: true,
-                        ..Default::default()
+                    return Ok(SummaryPoll {
+                        result: PollResult {
+                            validation_required,
+                            plan_tier,
+                            passive: true,
+                            ..Default::default()
+                        },
+                        unmetered: false,
                     });
                 }
                 return Err(if failures.is_empty() {
@@ -1114,11 +1360,14 @@ impl AntigravityPoller {
             if !failures.is_empty() {
                 tracing::debug!(account = %account.id, failures = %failures.join("; "), "an antigravity quota endpoint failed; using the others");
             }
-            return Ok(PollResult {
-                buckets,
-                validation_required,
-                plan_tier,
-                ..Default::default()
+            return Ok(SummaryPoll {
+                result: PollResult {
+                    buckets,
+                    validation_required,
+                    plan_tier,
+                    ..Default::default()
+                },
+                unmetered: merged.unmetered,
             });
         }
     }
@@ -1145,6 +1394,14 @@ impl AntigravityPoller {
 
     async fn load_code_assist(&self, endpoints: &[String], token: &str) -> CodeAssist {
         load_code_assist(&self.http, &self.config, endpoints, token).await
+    }
+
+    async fn load_code_assist_answers(
+        &self,
+        endpoints: &[String],
+        token: &str,
+    ) -> Vec<CloudCodeAnswer> {
+        load_code_assist_answers(&self.http, &self.config, endpoints, token).await
     }
 
     async fn cloud_code_post(
@@ -1564,18 +1821,64 @@ async fn load_code_assist(
     endpoints: &[String],
     token: &str,
 ) -> CodeAssist {
+    let answers = load_code_assist_answers(http, config, endpoints, token).await;
+    code_assist_from(endpoints, &answers)
+}
+
+/// `loadCodeAssist` asked of every endpoint at once (answers in endpoint
+/// order).
+async fn load_code_assist_answers(
+    http: &reqwest::Client,
+    config: &ConfigStore,
+    endpoints: &[String],
+    token: &str,
+) -> Vec<CloudCodeAnswer> {
     let body = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
-    let answers = futures::future::join_all(
+    futures::future::join_all(
         endpoints
             .iter()
             .map(|e| cloud_code_post(http, config, e, LOAD_CODE_ASSIST_PATH, token, &body)),
     )
-    .await;
+    .await
+}
+
+/// The plan each endpoint's `loadCodeAssist` answer names (`None` where it
+/// did not answer or named none), in endpoint order.
+fn code_assist_tiers(answers: &[CloudCodeAnswer]) -> Vec<Option<String>> {
+    answers
+        .iter()
+        .map(|a| match a {
+            CloudCodeAnswer::Ok(v) => match code_assist_of(v) {
+                CodeAssist::Loaded { tier, .. } => tier,
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The endpoint (index) whose `loadCodeAssist` answer [`code_assist_from`]
+/// takes: the first that answers.
+fn code_assist_primary(answers: &[CloudCodeAnswer]) -> Option<usize> {
+    answers
+        .iter()
+        .position(|a| matches!(a, CloudCodeAnswer::Ok(_)))
+        .filter(|i| {
+            !answers[..*i]
+                .iter()
+                .any(|a| matches!(a, CloudCodeAnswer::ValidationRequired))
+        })
+}
+
+/// The project and plan from every endpoint's `loadCodeAssist` answer: the
+/// first endpoint (in order) that answers or flags validation wins;
+/// otherwise a 401 anywhere means the token was refused.
+fn code_assist_from(endpoints: &[String], answers: &[CloudCodeAnswer]) -> CodeAssist {
     let mut unauthorized = false;
     let mut failures = Vec::new();
     for (endpoint, answer) in endpoints.iter().zip(answers) {
         match answer {
-            CloudCodeAnswer::Ok(v) => return code_assist_of(&v),
+            CloudCodeAnswer::Ok(v) => return code_assist_of(v),
             CloudCodeAnswer::ValidationRequired => return CodeAssist::ValidationRequired,
             CloudCodeAnswer::Unauthorized => unauthorized = true,
             CloudCodeAnswer::Rejected(why) | CloudCodeAnswer::Failed(why) => {
@@ -2412,7 +2715,15 @@ impl QuotaPoller for AntigravityPoller {
                     .quota_summary(account, &mut effective, stored.as_deref(), &mut seen)
                     .await
                 {
-                    Ok(r) => summary = Some(self.fill_missing_gemini(account, &effective, r).await),
+                    // An unmetered Gemini group is Google's own answer:
+                    // nothing to fill from a probe.
+                    Ok(SummaryPoll {
+                        result,
+                        unmetered: true,
+                    }) => summary = Some(result),
+                    Ok(SummaryPoll { result, .. }) => {
+                        summary = Some(self.fill_missing_gemini(account, &effective, result).await)
+                    }
                     Err(why) => {
                         tracing::warn!(account = %account.id, %why, "antigravity quota summary unavailable; falling back to the ACP probe");
                     }
@@ -3118,6 +3429,153 @@ mod tests {
                 .used_pct,
             30.0
         );
+    }
+
+    fn ep(tier: Option<&str>, answer: Value) -> EndpointSummary {
+        EndpointSummary {
+            tier: tier.map(str::to_string),
+            answer,
+        }
+    }
+
+    fn workspace_daily() -> Value {
+        json!({"groups": [
+            {"displayName": "Gemini Models",
+             "description": "Gemini quota plus optional admin-managed pay-as-you-go overages",
+             "buckets": []},
+            {"displayName": "Third-Party Models",
+             "description": "Not included in base quota. Usage is billed pay-as-you-go."}
+        ]})
+    }
+
+    fn starter_quota() -> Value {
+        json!({"groups": [
+            {"displayName": "Gemini Models",
+             "description": "Models within this group: Gemini 4 Hydrogen",
+             "buckets": [{"bucketId": "gemini-weekly", "window": "weekly",
+                          "resetTime": "2099-01-08T00:00:00Z", "remainingFraction": 1.0}]}
+        ]})
+    }
+
+    #[test]
+    fn workspace_summary_is_unmetered_and_never_takes_the_starter_quota() {
+        let ws = "ws-gemini-teams-premium-tier";
+        let m = merge_endpoint_summaries(
+            Some(ws),
+            Some(0),
+            vec![
+                (0, ep(Some(ws), workspace_daily())),
+                (1, ep(Some("free-tier"), starter_quota())),
+            ],
+        );
+        assert!(m.unmetered);
+        assert_eq!(m.dropped, 1);
+        let keys: Vec<String> = m.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(keys, vec!["family_seven_day:claude_gpt"]);
+        assert!(is_plan_not_included(&m.buckets[0]));
+        assert_ne!(
+            m.buckets[0].ineligible_reason.as_deref(),
+            Some(VALIDATION_REQUIRED)
+        );
+        assert!(!m.validation_required);
+
+        // The prod endpoint's plan unknown (its loadCodeAssist failed): a
+        // Workspace plan only counts endpoints that confirmed it.
+        let m = merge_endpoint_summaries(
+            Some(ws),
+            Some(0),
+            vec![
+                (0, ep(Some(ws), workspace_daily())),
+                (1, ep(None, starter_quota())),
+            ],
+        );
+        assert!(m.unmetered);
+        assert!(!has_gemini(&m.buckets));
+
+        // Even confirmed, a Hydrogen-only group is the Starter Quota.
+        let m = merge_endpoint_summaries(
+            Some(ws),
+            Some(0),
+            vec![
+                (0, ep(Some(ws), workspace_daily())),
+                (1, ep(Some(ws), starter_quota())),
+            ],
+        );
+        assert!(m.unmetered);
+        assert!(!has_gemini(&m.buckets));
+    }
+
+    #[test]
+    fn a_paid_plan_drops_free_tier_answers_and_keeps_its_own() {
+        let ultra = json!({"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.0,
+                 "resetTime": "2099-01-03T00:00:00Z"}]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0,
+                 "resetTime": "2099-01-03T00:00:00Z"}]}
+        ]});
+        let m = merge_endpoint_summaries(
+            Some("g1-ultra-tier"),
+            Some(0),
+            vec![
+                (0, ep(Some("g1-ultra-tier"), ultra.clone())),
+                (1, ep(Some("free-tier"), starter_quota())),
+            ],
+        );
+        assert!(!m.unmetered);
+        assert_eq!(m.dropped, 1);
+        let gem = m
+            .buckets
+            .iter()
+            .find(|b| b.key.to_string() == "family_seven_day:gemini")
+            .unwrap();
+        assert_eq!(gem.used_pct, 100.0);
+        assert!(m.buckets.iter().all(|b| b.eligible));
+        // Both endpoints on the same plan still merge as before.
+        let m = merge_endpoint_summaries(
+            Some("g1-ultra-tier"),
+            Some(0),
+            vec![
+                (0, ep(Some("g1-ultra-tier"), ultra.clone())),
+                (1, ep(Some("g1-ultra-tier"), ultra)),
+            ],
+        );
+        assert_eq!((m.dropped, m.buckets.len()), (0, 2));
+    }
+
+    #[test]
+    fn primary_unmetered_gemini_drops_other_endpoints_gemini_buckets() {
+        // A paid, non-Workspace plan whose primary endpoint reports Gemini
+        // unmetered next to pay-as-you-go third-party models.
+        let m = merge_endpoint_summaries(
+            Some("g1-pro-tier"),
+            Some(0),
+            vec![
+                (0, ep(Some("g1-pro-tier"), workspace_daily())),
+                (1, ep(None, starter_quota())),
+            ],
+        );
+        assert!(m.unmetered);
+        let keys: Vec<String> = m.buckets.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(keys, vec!["family_seven_day:claude_gpt"]);
+    }
+
+    #[test]
+    fn probe_fallback_keeps_a_plan_exclusion() {
+        let now = time("2030-06-01T00:00:00Z");
+        let prior = vec![plan_not_included_marker(ANTIGRAVITY_CLAUDE_GPT)];
+        let probe = vec![
+            bucket("family_five_hour:claude_gpt", 0.0, None),
+            bucket("family_five_hour:gemini", 10.0, None),
+        ];
+        let m = preserve_summary_layout(&prior, probe, now);
+        let keys: Vec<String> = m.iter().map(|b| b.key.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec!["family_five_hour:gemini", "family_seven_day:claude_gpt"]
+        );
+        assert!(is_plan_not_included(&m[1]));
     }
 
     #[test]

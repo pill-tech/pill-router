@@ -19,13 +19,15 @@ import type {
   SigninStart,
   SigninStartBody,
   OverviewResponse,
+  PoolCapacitySnapshot,
   ProviderCapacity,
+  Runway,
 } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
 import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
-import { capacityFor, deriveProviderCapacity } from "../lib/capacity"
+import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
 import { PROVIDERS, dialectName, plural, providerName, skipReason, statusLabel, usd } from "../lib/format"
 import { invalidate, useNow, useResource } from "../lib/resource"
@@ -347,6 +349,7 @@ export function accountsRowAction(cap: AccountCapacity, account: Account | undef
   return { label: "Details", aria: `Details for ${name}`, onClick: () => onOpen(cap.account_id) }
 }
 
+/** One pool's accounts: a provider, or one Antigravity lane with its rows read on that lane's quota alone. */
 function SubscriptionGroup({
   provider,
   accounts,
@@ -358,6 +361,7 @@ function SubscriptionGroup({
 }: {
   provider: Provider
   accounts: Account[]
+  /** The pool's rows, already read for it. */
   caps: AccountCapacity[]
   pool: ProviderCapacity
   now: number
@@ -367,15 +371,32 @@ function SubscriptionGroup({
   const alert = criticalBadge(accounts)
   const byId = new Map(accounts.map((a) => [a.id, a]))
   return (
-    <section className="pblock" aria-labelledby={`prov-${provider}`}>
+    <section className="pblock" aria-labelledby={providerDomId(pool)}>
       <ProviderHead
         cap={pool}
         accounts={caps}
         end={alert ? <span className="tag tag-crit">{alert}</span> : null}
       />
-      <AccountList provider={provider} caps={caps} accounts={byId} now={now} onOpen={onOpen} actionFor={(c) => accountsRowAction(c, byId.get(c.account_id), onSignin, onOpen)} />
+      <AccountList
+        provider={provider}
+        name={pool.group ? providerLabel(pool, true) : undefined}
+        caps={caps}
+        accounts={byId}
+        now={now}
+        onOpen={onOpen}
+        actionFor={(c) => accountsRowAction(c, byId.get(c.account_id), onSignin, onOpen)}
+      />
     </section>
   )
+}
+
+/**
+ * The pools a provider is shown as on Accounts: the router's own while its snapshot lists the provider, otherwise
+ * worked out here (Antigravity split into its Gemini and third-party lanes).
+ */
+export function accountPools(provider: Provider, caps: AccountCapacity[], snapshot: PoolCapacitySnapshot | null | undefined, runway: Runway[] = []): Lane[] {
+  const fromRouter = (snapshot?.providers ?? []).filter((x) => x.provider === provider)
+  return fromRouter.length > 0 ? fromRouter.map((x) => ({ provider, group: x.group ?? null })) : lanesOf(provider, caps, runway)
 }
 
 // ------------------------------------------------------------------ API providers
@@ -802,14 +823,30 @@ export function Accounts() {
           <Empty>No subscription accounts yet.</Empty>
         ) : (
           <div className="pblocks">
-            {groups.map((p) => {
+            {groups.flatMap((p) => {
               const mine = list.filter((a) => a.provider === p)
               const mineCaps = mine.map((a) => caps.get(a.id)!)
-              const runway = overview.data?.summary.runway.find((r) => r.provider === p)
+              const runways = overview.data?.summary.runway ?? []
               // The router's pool figures hold while every row is the router's own; otherwise work them out from the rows.
-              const routerPool = mine.every((a) => snapshot?.accounts.includes(caps.get(a.id)!)) ? snapshot?.providers.find((x) => x.provider === p) : undefined
-              const pool = routerPool ?? deriveProviderCapacity(p, mineCaps, runway)
-              return <SubscriptionGroup key={p} provider={p} accounts={mine} caps={mineCaps} pool={pool} now={now} onSignin={startSignin} onOpen={setOpenId} />
+              const routerOwn = mine.every((a) => snapshot?.accounts.includes(caps.get(a.id)!))
+              return accountPools(p, mineCaps, snapshot, runways).map((lane) => {
+                const members = mine.filter((a) => inProviderLane(caps.get(a.id)!, lane))
+                if (lane.group && members.length === 0) return null
+                const routerPool = routerOwn ? snapshot?.providers.find((x) => providerKey(x) === providerKey(lane)) : undefined
+                const pool = routerPool ?? deriveProviderCapacity(p, mineCaps, runwayFor(runways, lane), lane.group)
+                return (
+                  <SubscriptionGroup
+                    key={providerKey(lane)}
+                    provider={p}
+                    accounts={members}
+                    caps={laneAccounts(mineCaps, lane)}
+                    pool={pool}
+                    now={now}
+                    onSignin={startSignin}
+                    onOpen={setOpenId}
+                  />
+                )
+              })
             })}
           </div>
         )}

@@ -20,7 +20,8 @@ async function openDrawer(name: string) {
   const user = userEvent.setup()
   // Rows in a collapsed Wall group are not on screen until it opens.
   await openWallGroups()
-  await user.click(await screen.findByRole("button", { name: `${name} details` }))
+  // An Antigravity account sits in both lanes: either row opens the same drawer.
+  await user.click((await screen.findAllByRole("button", { name: `${name} details` }))[0]!)
   return await screen.findByRole("dialog", { name })
 }
 
@@ -55,7 +56,7 @@ describe("Accounts", () => {
   test("every provider opens as a collapsed Wall; List shows its flat rows", async () => {
     render(<Accounts />)
     const claude = await screen.findByRole("region", { name: "Claude Code" })
-    for (const name of ["Claude Code", "Codex", "Antigravity", "Muse"]) {
+    for (const name of ["Claude Code", "Codex", "Antigravity (Gemini)", "Antigravity (Third-party models)", "Muse"]) {
       const block = screen.getByRole("region", { name })
       expect(within(within(block).getByRole("radiogroup", { name: `${name} layout` })).getByRole("radio", { name: "Wall" })).toBeChecked()
       expect(block.querySelector(".wall")).not.toBeNull()
@@ -346,7 +347,7 @@ describe("Accounts edge cases", () => {
     await openWallGroups()
     expect(within(codexGroup).getByText("1 needs sign-in")).toHaveClass("tag-crit")
     expect(within(codexGroup).getByRole("button", { name: "Sign in OpenAI Pro #1" })).toBeInTheDocument()
-    const agGroup = screen.getByRole("region", { name: "Antigravity" })
+    const agGroup = screen.getByRole("region", { name: "Antigravity (Gemini)" })
     expect(within(agGroup).getByText("1 to verify")).toHaveClass("tag-crit")
     const muse = screen.getByRole("region", { name: "Muse" })
     expect(within(muse).queryByText(/sign-in|verify|need action/)).toBeNull()

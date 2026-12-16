@@ -8,15 +8,19 @@ import {
   glyphOf,
   isResting,
   isStale,
+  laneSegments,
+  poolQuotaKnown,
   poolSegments,
   priorityTag,
+  providerDomId,
+  providerLabel,
   scopeDivergence,
   shortFill,
   wallSections,
   weekFill,
   type BarFill,
 } from "../lib/capacity"
-import { ago, pct, plural, providerName, scopeName } from "../lib/format"
+import { ago, pct, plural, providerName } from "../lib/format"
 import { Icon } from "./Icon"
 import { Button, Seg } from "./ui"
 
@@ -43,9 +47,12 @@ function fillLabel(what: string, f: BarFill): string {
   return `${what}: ${parts.join(", ")}`
 }
 
-/** Both pool strips of a provider: one segment per enabled account, sized by plan weight, so account N lines up across both. */
-export function PoolStrips({ accounts, provider, activeGroup }: { accounts: AccountCapacity[]; provider: Provider; activeGroup?: string | null }) {
-  const segs = poolSegments(accounts, activeGroup)
+/**
+ * Both pool strips of a provider: one segment per enabled account, sized by plan weight, so account N lines up
+ * across both. A lane draws only the accounts that report quota for it, read for it, as its pool figures count them.
+ */
+export function PoolStrips({ accounts, provider, activeGroup, group }: { accounts: AccountCapacity[]; provider: Provider; activeGroup?: string | null; group?: string | null }) {
+  const segs = group ? laneSegments(accounts, { provider, group }) : poolSegments(accounts, activeGroup)
   if (segs.length === 0) return null
   const weeklyOnly = segs.every((s) => s.account.short_left_pct == null)
   const strip = (kind: "now" | "week") => (
@@ -58,7 +65,7 @@ export function PoolStrips({ accounts, provider, activeGroup }: { accounts: Acco
     </div>
   )
   return (
-    <div className="pool" role="group" aria-label={`${headName(provider, activeGroup)} pool by account`}>
+    <div className="pool" role="group" aria-label={`${providerLabel({ provider, active_group: activeGroup, group }, true)} pool by account`}>
       {weeklyOnly ? null : (
         <div className="pool-row">
           <span className="pool-k">Now</span>
@@ -151,7 +158,7 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
         ) : null}
         <span className="a-bar">
           <span className="a-k">Week</span>
-          <CapBar fill={week} size="week" label={cap.quota_known ? fillLabel(`${name} week`, week) : `${name} week: not checked yet`} />
+          <CapBar fill={week} size="week" label={cap.quota_known ? fillLabel(`${name} week`, week) : `${name} week: ${cap.updated_at ? "quota not reported" : "not checked yet"}`} />
           <span className="a-v num">{!cap.quota_known ? "—" : cap.week_left_pct == null ? pct(cap.usable_now_pct) : pct(cap.week_left_pct)}</span>
         </span>
       </div>
@@ -159,7 +166,7 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
         <StateMark state={cap.state} low={cap.low} resting={resting} />
         {back && tone !== "ready" && !resting ? <span className="a-sub num">back {back}</span> : null}
         {split ? <span className="a-sub">{split}</span> : null}
-        {!cap.quota_known && tone !== "blocked" ? <span className="a-sub">Not checked yet</span> : null}
+        {!cap.quota_known && (tone !== "blocked" || (cap.state === "locked" && !!cap.updated_at)) ? <span className="a-sub">{cap.updated_at ? "Quota not reported" : "Not checked yet"}</span> : null}
         {stale ? <span className="a-sub a-stale">Checked {ago(cap.updated_at, now)}</span> : null}
       </div>
       <div className="a-act">
@@ -211,6 +218,8 @@ export function planName(tier: string | null | undefined, pending = false): stri
 
 export interface AccountListProps {
   provider: Provider
+  /** The pool's display name, when it is not the provider's (an Antigravity lane). */
+  name?: string
   caps: AccountCapacity[]
   accounts?: Map<string, Account>
   now: number
@@ -220,7 +229,7 @@ export interface AccountListProps {
 }
 
 /** A provider's accounts: grouped by state (Wall, every group collapsed) or flat rows (List). */
-export function AccountList({ provider, caps, accounts, now, nextId, onOpen, actionFor }: AccountListProps) {
+export function AccountList({ provider, name: poolName, caps, accounts, now, nextId, onOpen, actionFor }: AccountListProps) {
   const [mode, setMode] = useState<"wall" | "list">("wall")
   const row = (c: AccountCapacity) => (
     <AccountRow
@@ -233,7 +242,7 @@ export function AccountList({ provider, caps, accounts, now, nextId, onOpen, act
       action={actionFor(c)}
     />
   )
-  const name = providerName[provider] ?? provider
+  const name = poolName ?? providerName[provider] ?? provider
   return (
     <div className="alist">
       <div className="alist-ctl">
@@ -303,43 +312,41 @@ function countsLine(p: ProviderCapacity): string {
   if (c.resting) parts.push(`${c.resting} resting`)
   if (c.needs_signin + c.locked) parts.push(`${c.needs_signin + c.locked} blocked`)
   if (c.disabled) parts.push(`${c.disabled} disabled`)
+  if (p.unmetered_accounts) parts.push(`${p.unmetered_accounts} unmetered`)
   return parts.join(" · ")
 }
 
-/** "Antigravity", or "Antigravity (Gemini)" when one model group carries the provider's demand. */
-function headName(provider: Provider, activeGroup?: string | null): string {
-  const name = providerName[provider] ?? provider
-  return activeGroup ? `${name} (${scopeName(activeGroup)})` : name
-}
-
-/** Provider header: truthful pool figures, state counts and both aligned pool strips (read for the active group). */
+/**
+ * Provider header: truthful pool figures, state counts and both aligned pool strips (read for the lane, or the active
+ * group on older routers). A lane with no quota reported shows no figures.
+ */
 export function ProviderHead({ cap, accounts, headingLevel = 3, end }: { cap: ProviderCapacity; accounts: AccountCapacity[]; headingLevel?: 2 | 3; end?: ReactNode }) {
   const H = headingLevel === 2 ? "h2" : "h3"
-  const id = `prov-${cap.provider}`
+  const known = poolQuotaKnown(cap)
   return (
     <div className="phead">
       <div className="phead-t">
-        <H id={id}>{headName(cap.provider, cap.active_group)}</H>
+        <H id={providerDomId(cap)}>{providerLabel(cap, true)}</H>
         <span className="mu num">{countsLine(cap)}</span>
         {end ? <span className="phead-end">{end}</span> : null}
       </div>
       <dl className="phead-figs num">
         <div>
           <dt>Usable now</dt>
-          <dd>{pct(cap.usable_now_pct)}</dd>
+          <dd>{known ? pct(cap.usable_now_pct) : "—"}</dd>
         </div>
         <div>
           <dt>Week left</dt>
-          <dd>{pct(cap.week_left_pct)}</dd>
+          <dd>{known ? pct(cap.week_left_pct) : "—"}</dd>
         </div>
-        {cap.trapped_week_pct > 0 ? (
+        {known && cap.trapped_week_pct > 0 ? (
           <div>
             <dt>Trapped</dt>
             <dd>{pct(cap.trapped_week_pct)}</dd>
           </div>
         ) : null}
       </dl>
-      <PoolStrips accounts={accounts} provider={cap.provider} activeGroup={cap.active_group} />
+      <PoolStrips accounts={accounts} provider={cap.provider} activeGroup={cap.active_group} group={cap.group} />
     </div>
   )
 }

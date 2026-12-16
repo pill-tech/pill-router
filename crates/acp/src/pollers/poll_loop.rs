@@ -322,6 +322,17 @@ fn clear_stale_quota_lock(
         || windows
             .iter()
             .any(|b| is_gemini_family(b.key.scope.as_deref()));
+    // A grant broker quota lock on Antigravity is never vouched for by a
+    // Gemini week that has not started: a weekly-only window at 0% whose
+    // reset floats a full week ahead is what Google shows for quota that
+    // does not meter this plan (the Starter Quota of a Workspace account),
+    // never proof that the limit the request hit has lifted.
+    if account.provider == SubscriptionProvider::Antigravity
+        && is_grant_quota_exhausted_lock(&lock.reason)
+        && only_unstarted_weekly_gemini(&windows, now)
+    {
+        return;
+    }
     let healthy = !windows.is_empty()
         && covers_gemini
         && windows
@@ -351,6 +362,32 @@ fn clear_stale_quota_lock(
             "quota poll shows headroom; cleared the stale account-wide quota lock"
         );
     }
+}
+
+/// How close to a full week ahead (in hours) a weekly reset must float for
+/// its window to count as not started (a fresh window resets a week after
+/// it starts).
+const UNSTARTED_WEEK_MIN_AHEAD_HOURS: i64 = 7 * 24 - 1;
+
+/// Whether every Gemini window in `windows` is a weekly-only window (no 5h
+/// window for its family) at 0% used whose reset is a full week ahead, or
+/// none: a week nobody has started. `false` without any Gemini window.
+fn only_unstarted_weekly_gemini(windows: &[&QuotaBucket], now: DateTime<Utc>) -> bool {
+    let gemini: Vec<&&QuotaBucket> = windows
+        .iter()
+        .filter(|b| is_gemini_family(b.key.scope.as_deref()))
+        .collect();
+    !gemini.is_empty()
+        && gemini.iter().all(|b| {
+            b.key.kind == BucketKind::FamilySevenDay
+                && !windows
+                    .iter()
+                    .any(|o| o.key.kind == BucketKind::FamilyFiveHour && o.key.scope == b.key.scope)
+                && b.used_pct <= 0.0
+                && b.resets_at.is_none_or(|r| {
+                    r >= now + chrono::Duration::hours(UNSTARTED_WEEK_MIN_AHEAD_HOURS)
+                })
+        })
 }
 
 /// Whether the account's sign-in block was set only because Google had no

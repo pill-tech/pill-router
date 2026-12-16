@@ -16,6 +16,20 @@ export const providerShort: Record<Provider, string> = {
   muse: "Muse",
 }
 
+/** What each Antigravity model lane is called: Gemini, and the Claude and GPT models it also serves. */
+const LANE_NAMES: Record<string, string> = { gemini: "Gemini", claude_gpt: "Third-party models" }
+
+/**
+ * A provider, or one of its model lanes: `Antigravity (Gemini)`, `Antigravity (Third-party models)`. `short` uses
+ * the short provider name (`Claude` for Claude Code).
+ */
+export function laneName(provider: Provider, group?: string | null, short = false): string {
+  const name = (short ? providerShort : providerName)[provider] ?? provider
+  if (!group) return name
+  const lane = provider === "antigravity" && Object.hasOwn(LANE_NAMES, group) ? LANE_NAMES[group] : undefined
+  return `${name} (${lane ?? scopeName(group)})`
+}
+
 export const httpOauthAllowed = (p: Provider) => p === "claude_code" || p === "codex"
 
 export const dialectName: Record<Dialect, string> = {
@@ -251,6 +265,7 @@ function ineligibleLabel(detail: string): string {
 export function skipReason(code: string): string {
   // Lock details can hold raw upstream bodies: never shown here.
   if (codeDetail(code, "MODEL_UNSUPPORTED") !== null) return "Plan doesn't include this model"
+  if (codeDetail(code, "PLAN_NOT_INCLUDED") !== null) return "Model not on this plan"
   if (codeDetail(code, "LOCKED:Hard") !== null) return "Out of quota"
   if (codeDetail(code, "LOCKED:Transient") !== null) return "Cooling down"
   const exhausted = codeDetail(code, "EXHAUSTED")

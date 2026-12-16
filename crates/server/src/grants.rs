@@ -63,7 +63,7 @@ use pill_router_core::events::{
     set_account_status_noting_signin, summary_quota_lock, summary_repeated_failures,
     summary_signin_lock,
 };
-use pill_router_core::quota::{AccountQuota, Eligibility};
+use pill_router_core::quota::{AccountQuota, Eligibility, PLAN_NOT_INCLUDED, is_plan_not_included};
 use pill_router_core::routing::{
     LockKind, ModelPoolRouter, PlannedTierKind, SessionKey, SessionKeySource,
     TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key,
@@ -649,7 +649,9 @@ fn model_verdict(q: &AccountQuota, model: &str, now: DateTime<Utc>) -> QuotaVerd
         available_at: exhausted
             .then(|| exhausted_until(q, &e.buckets, now))
             .flatten(),
-        lacks_family: !e.eligible && q.missing_family(model).is_some(),
+        lacks_family: !e.eligible
+            && (q.missing_family(model).is_some()
+                || e.reason.as_deref() == Some(PLAN_NOT_INCLUDED)),
     }
 }
 
@@ -686,12 +688,26 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
     }
     let mut seen: Vec<Vec<pill_router_core::quota::BucketKey>> = Vec::new();
     let mut verdicts: Vec<QuotaVerdict> = Vec::new();
-    // Some served model's family has no window on this account at all.
+    // Some served model's family has no window on this account at all, or
+    // is not on its plan.
     let mut missing = false;
+    // A plan whose quota summary says what it excludes (a Workspace plan's
+    // third-party models) meters nothing else it reports no window for:
+    // Gemini there is unmetered, served without a window to read.
+    let authoritative = q.buckets.iter().any(is_plan_not_included);
+    let mut unmetered = false;
     for m in served {
         let mut keys = q.buckets_for(m);
         if keys.is_empty() {
-            missing |= q.missing_family(m).is_some();
+            match q.missing_family(m) {
+                Some(_) => missing = true,
+                None => unmetered |= authoritative,
+            }
+            continue;
+        }
+        let v = model_verdict(q, m, now);
+        if !v.eligible && v.lacks_family {
+            missing = true;
             continue;
         }
         keys.sort();
@@ -699,7 +715,16 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
             continue;
         }
         seen.push(keys);
-        verdicts.push(model_verdict(q, m, now));
+        verdicts.push(v);
+    }
+    if unmetered {
+        verdicts.push(QuotaVerdict {
+            eligible: true,
+            exhausted: false,
+            remaining_pct: 100.0,
+            available_at: None,
+            lacks_family: false,
+        });
     }
     if verdicts.is_empty() {
         // Never lease through a family no served route draws from.
@@ -710,6 +735,17 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
                 remaining_pct: 0.0,
                 available_at: None,
                 lacks_family: true,
+            };
+        }
+        // Nothing served is metered here and the plan's summary only names
+        // what it excludes: what it serves (Gemini) is unmetered.
+        if authoritative {
+            return QuotaVerdict {
+                eligible: true,
+                exhausted: false,
+                remaining_pct: 100.0,
+                available_at: None,
+                lacks_family: false,
             };
         }
         return scope_verdict(q, now);
@@ -2052,6 +2088,41 @@ mod tests {
         let v = model_verdict(&q, "gemini-4-neon-high", now);
         assert!(v.eligible);
         assert!(!v.lacks_family);
+    }
+
+    /// An unmetered Workspace plan (the quota summary reports Gemini with no
+    /// bucket and third-party models outside the plan): Gemini leases,
+    /// Claude and GPT never do, also for a model-less grant.
+    #[test]
+    fn unmetered_workspace_plan_serves_gemini_and_refuses_claude_gpt() {
+        let now = Utc::now();
+        let q = quota(vec![pill_router_core::quota::plan_not_included_marker(
+            "claude_gpt",
+        )]);
+        let v = model_verdict(&q, "gemini-4-neon-high", now);
+        assert!(v.eligible);
+        assert!(!v.lacks_family);
+        for m in ["claude-opus-5-5", "gpt-6"] {
+            let v = model_verdict(&q, m, now);
+            assert!(!v.eligible, "{m}");
+            assert!(!v.exhausted, "{m}: never a rate limit");
+            assert!(v.lacks_family, "{m}");
+        }
+        // Model-less grants: Gemini routes keep the account leasable (ranked
+        // after accounts covering every served family when Claude is served
+        // too); Claude-only routes never lease it.
+        let v = overall_verdict(&q, &["gemini-4-neon-high"], now);
+        assert!(v.eligible && !v.lacks_family);
+        let v = overall_verdict(&q, &["gemini-4-neon-high", "claude-opus-5-5"], now);
+        assert!(v.eligible);
+        assert!(v.lacks_family);
+        let v = overall_verdict(&q, &["claude-opus-5-5"], now);
+        assert!(!v.eligible && !v.exhausted && v.lacks_family);
+        let v = overall_verdict(&q, &[], now);
+        assert!(
+            v.eligible && !v.lacks_family,
+            "no served model: Gemini is unmetered"
+        );
     }
 
     /// A Google Workspace Antigravity account: one weekly `gemini` window,

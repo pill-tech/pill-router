@@ -62,14 +62,18 @@ use std::collections::BTreeSet;
 use pill_router_core::config::PlannerConfig;
 use pill_router_core::grants::{EffectiveConsume, GrantScope, ResetPolicyConfig};
 use pill_router_core::provider::SubscriptionProvider;
-use pill_router_core::quota::scoped_weekly_codename_family;
+use pill_router_core::quota::{
+    ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, ANTIGRAVITY_LANES, scoped_weekly_codename_family,
+};
 use pill_router_core::routing::{RoutingHint, RoutingHintKind};
 
 use crate::calibration::{
     Calibration, CalibrationSample, WindowKind, active_segment_readings, derive_samples,
     repeats_in_active_segment, tier_key,
 };
+use crate::capacity::in_antigravity_lane;
 use crate::demand::{DemandProfile, quota_observed_rates_with_history};
+use crate::forecast::{antigravity_lane_streams, group_series};
 use crate::model_locks::{model_lockouts, plan_excluded_accounts, with_model_lockouts};
 use crate::simulator::{
     DRY_FRAC, ProviderSeries, RedemptionEvent, Schedule, SimResult, WindowSel, World,
@@ -1076,7 +1080,15 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
         &candidates,
     );
     let routing_hints = routing_hints(input, &world, &baseline, &best, &modes);
-    let runway = runway(&world, &baseline, &best_sim);
+    // Antigravity's lane runways read the chosen schedule's stream series.
+    let streamed = (best_sim.stream_series.is_empty() && has_antigravity_demand(&world))
+        .then(|| world.simulate_with(&best, false, true));
+    let runway = runway(
+        &world,
+        input,
+        &baseline,
+        streamed.as_ref().unwrap_or(&best_sim),
+    );
     let forecast = forecast(&world, &baseline, &best_sim);
     let calibration_out = tier_calibration(input, &calibration);
     let summary = summary(&runway, &recommendations, &value);
@@ -1485,15 +1497,64 @@ fn routing_hints(
     hints
 }
 
-pub(crate) fn runway(world: &World, baseline: &SimResult, best: &SimResult) -> Vec<RunwaySummary> {
-    baseline
-        .providers
-        .iter()
-        .map(|(p, base)| {
-            let with = best.providers.get(p).cloned().unwrap_or_default();
-            runway_summary(world, *p, base, &with)
-        })
-        .collect()
+/// Runway of every provider; Antigravity gets one per lane
+/// ([`ANTIGRAVITY_LANES`]), each read from that lane's demand alone (both
+/// runs must have recorded their stream series). The third-party lane is
+/// left out when no account belongs to it and nothing asks for it.
+pub(crate) fn runway(
+    world: &World,
+    input: &PlannerInput,
+    baseline: &SimResult,
+    best: &SimResult,
+) -> Vec<RunwaySummary> {
+    let mut out = Vec::new();
+    for (p, base) in &baseline.providers {
+        if *p == SubscriptionProvider::Antigravity {
+            for lane in ANTIGRAVITY_LANES {
+                let streams = antigravity_lane_streams(world, lane);
+                let b = group_series(baseline, *p, &streams, world.hours);
+                let w = group_series(best, *p, &streams, world.hours);
+                let members = input.accounts.iter().any(|a| {
+                    in_antigravity_lane(a, input.quotas.iter().find(|q| q.account_id == a.id), lane)
+                });
+                let demand = b.demand_usd.iter().any(|d| *d > 0.0);
+                if lane != ANTIGRAVITY_GEMINI && !members && !demand {
+                    continue;
+                }
+                let mut r =
+                    runway_summary_named(world, *p, &lane_display_name(*p, Some(lane)), &b, &w);
+                r.group = Some(lane.to_string());
+                out.push(r);
+            }
+            continue;
+        }
+        let with = best.providers.get(p).cloned().unwrap_or_default();
+        out.push(runway_summary(world, *p, base, &with));
+    }
+    out
+}
+
+/// A provider's display name, or an Antigravity lane's:
+/// `Antigravity (Gemini)`, `Antigravity (Third-party models)`.
+pub fn lane_display_name(p: SubscriptionProvider, group: Option<&str>) -> String {
+    let name = provider_name(p);
+    match group.filter(|_| p == SubscriptionProvider::Antigravity) {
+        Some(g) if g.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI) => format!("{name} (Gemini)"),
+        Some(g) if g.eq_ignore_ascii_case(ANTIGRAVITY_CLAUDE_GPT) => {
+            format!("{name} (Third-party models)")
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// Whether any Antigravity demand stream exists in `world` (the lane
+/// runways then need the smart-reset run's stream series).
+pub(crate) fn has_antigravity_demand(world: &World) -> bool {
+    world
+        .demand
+        .streams
+        .keys()
+        .any(|k| k.provider == SubscriptionProvider::Antigravity)
 }
 
 /// The runway of provider `p` read from its do-nothing series (`base`) and
@@ -1501,6 +1562,17 @@ pub(crate) fn runway(world: &World, baseline: &SimResult, best: &SimResult) -> V
 pub(crate) fn runway_summary(
     world: &World,
     p: SubscriptionProvider,
+    base: &ProviderSeries,
+    with: &ProviderSeries,
+) -> RunwaySummary {
+    runway_summary_named(world, p, provider_name(p), base, with)
+}
+
+/// [`runway_summary`] with `name` in its reason.
+fn runway_summary_named(
+    world: &World,
+    p: SubscriptionProvider,
+    name: &str,
     base: &ProviderSeries,
     with: &ProviderSeries,
 ) -> RunwaySummary {
@@ -1515,7 +1587,6 @@ pub(crate) fn runway_summary(
     } else {
         0.0
     };
-    let name = provider_name(p);
     let total_demand: f64 = base.demand_usd.iter().sum();
     let has_demand = total_demand > 0.0;
     let reason = if !has_demand {
@@ -1554,6 +1625,7 @@ pub(crate) fn runway_summary(
         reason,
         has_demand,
         horizon_days,
+        group: None,
     }
 }
 
@@ -1572,8 +1644,11 @@ pub fn runway_parts(runway: &[RunwaySummary], with_resets: bool) -> Vec<String> 
     let mut idle = Vec::new();
     for r in sorted {
         match r.runway_label(with_resets) {
-            Some(label) => parts.push(format!("{label} {}", provider_name(r.provider))),
-            None => idle.push(provider_name(r.provider)),
+            Some(label) => parts.push(format!(
+                "{label} {}",
+                lane_display_name(r.provider, r.group.as_deref())
+            )),
+            None => idle.push(lane_display_name(r.provider, r.group.as_deref())),
         }
     }
     if !idle.is_empty() {

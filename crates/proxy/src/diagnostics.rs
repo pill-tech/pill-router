@@ -192,7 +192,10 @@ pub fn target_org_cohort(
 
 /// Reason class of a router `AffinityDecision::Failover` skip reason.
 pub fn failover_reason(reason: &str) -> RouteSwitchReason {
-    if reason.starts_with("LOCKED:Hard") || reason.starts_with(MODEL_UNSUPPORTED) {
+    if reason.starts_with("LOCKED:Hard")
+        || reason.starts_with(MODEL_UNSUPPORTED)
+        || reason == pill_router_core::quota::PLAN_NOT_INCLUDED
+    {
         RouteSwitchReason::FailoverHardLock
     } else if reason.starts_with("LOCKED:Transient") {
         RouteSwitchReason::FailoverTransientLock

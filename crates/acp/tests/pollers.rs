@@ -1890,6 +1890,50 @@ async fn grant_quota_exhausted_lock_waits_out_the_settle_window_then_clears() {
 }
 
 #[tokio::test]
+async fn grant_quota_exhausted_lock_ignores_an_unstarted_weekly_only_gemini_window() {
+    use pill_router_acp::pollers::{GRANT_QUOTA_SETTLE_SECS, apply_poll_result_at};
+    use pill_router_core::quota::{BucketKey, QuotaBucket, plan_not_included_marker};
+    let weekly = |used: f64, ahead: chrono::Duration, now: chrono::DateTime<chrono::Utc>| {
+        QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            used,
+            Some(now + ahead),
+        )
+    };
+    let week = chrono::Duration::days(7);
+    for (what, floating) in [
+        ("an unstarted weekly-only Gemini window", true),
+        ("an unmetered Workspace plan", true),
+        ("a started weekly-only Gemini window", false),
+    ] {
+        let (e, _) = setup().await;
+        let a = account("ag1", SubscriptionProvider::Antigravity);
+        let locked_at = hard_lock(&e, "ag1", "grant:quota_exhausted: Usage Limit Reached");
+        let after = Some(locked_at + chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS + 1));
+        let now = e.pool.now();
+        let buckets = match what {
+            "an unstarted weekly-only Gemini window" => vec![weekly(0.0, week, now)],
+            "an unmetered Workspace plan" => vec![plan_not_included_marker("claude_gpt")],
+            _ => vec![weekly(0.0, chrono::Duration::days(3), now)],
+        };
+        let r = pill_router_acp::PollResult {
+            buckets,
+            ..Default::default()
+        };
+        apply_poll_result_at(&e.pool, &e.db, &a, &r, after).unwrap();
+        let held = e.pool.locks().get("acct:ag1", e.pool.now()).is_some();
+        assert_eq!(held, floating, "{what}");
+    }
+    // A Claude Code account's quota lock is untouched by this rule.
+    let (e, _) = setup().await;
+    let a = account("c1", SubscriptionProvider::ClaudeCode);
+    let locked_at = hard_lock(&e, "c1", "grant:quota_exhausted");
+    let after = Some(locked_at + chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS + 1));
+    apply_poll_result_at(&e.pool, &e.db, &a, &claude_poll(Some(10.0), 10.0), after).unwrap();
+    assert!(e.pool.locks().get("acct:c1", e.pool.now()).is_none());
+}
+
+#[tokio::test]
 async fn grant_quota_exhausted_lock_stays_while_any_family_window_is_out() {
     use pill_router_acp::pollers::{GRANT_QUOTA_SETTLE_SECS, apply_poll_result_at};
     use pill_router_core::quota::{BucketKey, QuotaBucket};

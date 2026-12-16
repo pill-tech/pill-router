@@ -5,11 +5,13 @@ import { Toggle } from "@ui-sdk/react/toggle"
 import { errorMessage, get, isDemo, post } from "../api/client"
 import type {
   Account,
+  AccountCapacity,
   AccountGrant,
   ConsumeMode,
   DetailedForecast,
   EffectiveConsume,
   ForecastUnlock,
+  HourPoint,
   ModelGroupCapacity,
   Provider,
   Recommendation,
@@ -24,7 +26,17 @@ import { CapBar } from "../components/Capacity"
 import { EVENT_WORD, ForecastChart, Swimlanes, type ChartCompare, type ChartMark } from "../components/ForecastChart"
 import { Icon } from "../components/Icon"
 import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, notifyError, run } from "../components/ui"
-import { accountName, ago, hours, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
+import {
+  deriveAccountCapacity,
+  inProviderLane,
+  laneOfFamily,
+  lanesOf,
+  parseProviderKey,
+  providerKey,
+  providerLabel,
+  type Lane,
+} from "../lib/capacity"
+import { accountName, ago, hours, laneName, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
 import { givesBackWeekly, reportSpend, resetEffect, resetOutlook, scheduledAt, spendReset } from "../lib/resets"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
@@ -116,9 +128,16 @@ export const NO_WHAT_IF: WhatIf = { demand: "1", offline: [], preview: null }
 
 export const whatIfActive = (w: WhatIf): boolean => w.demand !== "1" || w.offline.length > 0 || w.preview !== null
 
+/**
+ * The forecast request. `provider` is a provider or a lane (`antigravity:gemini`, sent as is); a model group picked
+ * within a lane is sent as the provider and that group, which the router reads the same way.
+ */
 export function forecastPath(horizon: string, provider: string, group: string, w: WhatIf = NO_WHAT_IF): string {
   const q = new URLSearchParams({ horizon_hours: horizon })
-  if (provider !== "all") q.set("provider", provider)
+  if (provider !== "all") {
+    const pick = parseProviderKey(provider)
+    q.set("provider", pick.group && group !== "all" ? pick.provider : provider)
+  }
   if (group !== "all") q.set("group", group)
   if (w.demand !== "1") q.set("demand_multiplier", w.demand)
   if (w.offline.length > 0) q.set("offline_accounts", [...w.offline].sort().join(","))
@@ -250,9 +269,52 @@ export async function previewReset(grantId: string): Promise<ResetPreview> {
   return res
 }
 
-/** Groups the catalog lists for a provider choice (`all` for every provider), each once. */
+/** Whether a model group belongs to a provider choice: `all`, a provider, or a lane (its families only). */
+function inPick(g: Pick<ModelGroupCapacity, "provider" | "group">, provider: string): boolean {
+  if (provider === "all") return true
+  const pick = parseProviderKey(provider)
+  return g.provider === pick.provider && (!pick.group || laneOfFamily(g.provider, g.group) === pick.group)
+}
+
+/** Groups the catalog lists for a provider choice (`all` for every provider, or a lane), each once. */
 export function groupsFor(catalog: ModelGroupCapacity[], provider: string): string[] {
-  return [...new Set(catalog.filter((g) => provider === "all" || g.provider === provider).map((g) => g.group))]
+  return [...new Set(catalog.filter((g) => inPick(g, provider)).map((g) => g.group))]
+}
+
+/** The provider picker: every provider, each Antigravity lane as a provider of its own (`antigravity:gemini`). */
+export function providerChoices(accounts: Account[], caps: AccountCapacity[]): Array<{ value: string; label: string }> {
+  return [
+    { value: "all", label: "All providers" },
+    ...providerGroups(accounts).flatMap((p) => lanesOf(p, caps).map((l) => ({ value: providerKey(l), label: providerLabel(l, true) }))),
+  ]
+}
+
+/** A lane's own name echoed back as the reply's group: the whole lane, not a model group within it. */
+const isLaneGroup = (provider: Provider, group: string | null | undefined) => provider === "antigravity" && (group === "gemini" || group === "claude_gpt")
+
+/**
+ * The pool a forecast reply charts. A filtered reply charts what it was asked for (a group within an Antigravity lane
+ * charts that lane). With every provider, the pool that runs dry first among those with a series, each Antigravity
+ * lane on its own series: never the blended Antigravity line while the router sends lanes.
+ */
+export function chartPool(fc: Pick<DetailedForecast, "provider" | "group" | "runway" | "series" | "lane_series">): Lane | null {
+  if (fc.provider) return { provider: fc.provider, group: laneOfFamily(fc.provider, fc.group) }
+  // Lane series only come with an unfiltered reply; a model group charts its own series.
+  const lanes = fc.group ? {} : (fc.lane_series ?? {})
+  const laned = new Set(Object.keys(lanes).map((k) => parseProviderKey(k).provider))
+  const has = (k: string) => {
+    const l = parseProviderKey(k)
+    return l.group ? (lanes[k]?.length ?? 0) > 0 : !laned.has(l.provider) && (fc.series[l.provider]?.length ?? 0) > 0
+  }
+  const first = sortRunway(fc.runway).map(providerKey).find(has) ?? Object.keys(lanes).find(has) ?? (Object.keys(fc.series) as Provider[]).find(has)
+  return first ? parseProviderKey(first) : null
+}
+
+/** The hourly series of the pool a reply charts. */
+export function chartPoints(fc: Pick<DetailedForecast, "provider" | "group" | "series" | "lane_series">, pool: Lane | null): HourPoint[] {
+  if (!pool) return []
+  if (pool.group && !fc.provider && !fc.group) return fc.lane_series?.[providerKey(pool)] ?? []
+  return fc.series[pool.provider] ?? []
 }
 
 /**
@@ -662,29 +724,50 @@ export function Forecast() {
     if (fc) setCatalog((prev) => mergeCatalog(prev, fc))
   }, [fc])
   const accts = accounts.data?.accounts ?? []
-  // A group stays picked only while the new provider still reports it; offline accounts only on that provider.
+  // Each account read as the router reads it, to place it in its Antigravity lanes.
+  const acctCaps = accts.map((a) => deriveAccountCapacity(a, now))
+  const capOf = new Map(acctCaps.map((c) => [c.account_id, c]))
+  /** Whether an account is in a provider choice: every account for `all`, a lane's own accounts for a lane. */
+  const accountIn = (a: Account, choice: string) => {
+    if (choice === "all") return true
+    const pick = parseProviderKey(choice)
+    const c = capOf.get(a.id)
+    return a.provider === pick.provider && (!pick.group || !c || inProviderLane(c, pick))
+  }
+  // A group stays picked only while the new provider still reports it; offline accounts only in that pool.
   const pickProvider = (p: string) => {
     setProvider(p)
     setGroup(groupAfterProvider(catalog, p, group))
-    if (p !== "all") setWhatIf((w) => ({ ...w, offline: w.offline.filter((id) => accts.find((a) => a.id === id)?.provider === p) }))
+    if (p !== "all") setWhatIf((w) => ({ ...w, offline: w.offline.filter((id) => accts.some((a) => a.id === id && accountIn(a, p))) }))
+  }
+  /** The pool a reset on this account charts in: its grant's lane when it has one, else the account's first pool. */
+  const poolFor = (r: GrantRow): string => {
+    const lane = r.grant.scope.type === "scoped" ? laneOfFamily(r.account.provider, r.grant.scope.value) : null
+    const pools = lanesOf(r.account.provider, acctCaps).filter((l) => !l.group || accountIn(r.account, providerKey(l)))
+    return providerKey(pools.find((l) => l.group === lane) ?? pools[0] ?? { provider: r.account.provider })
   }
   const toggleOffline = (id: string, off: boolean) => setWhatIf((w) => ({ ...w, offline: off ? [...new Set([...w.offline, id])] : w.offline.filter((x) => x !== id) }))
   // A previewed reset charts its own provider.
   const chartGrant = (r: GrantRow, on: boolean) => {
     setWhatIf((w) => ({ ...w, preview: on ? r.grant.id : w.preview === r.grant.id ? null : w.preview }))
-    if (on && provider !== r.account.provider) pickProvider(r.account.provider)
+    if (on && (provider === "all" || !accountIn(r.account, provider))) pickProvider(poolFor(r))
   }
-  // A group card is one provider's group: chart exactly that.
+  // A group card is one provider's group: chart exactly that, in its Antigravity lane.
   const pickGroupCard = (g: ModelGroupCapacity) => {
-    setProvider(g.provider)
+    const lane = laneOfFamily(g.provider, g.group)
+    setProvider(lane ? providerKey({ provider: g.provider, group: lane }) : g.provider)
     setGroup(g.group)
   }
   const runway = sortRunway(plan?.runway ?? fc?.runway ?? [])
   const lead = runway[0]
   // Everything under the chart heading follows the reply on screen, not the selection still loading.
-  const chartProvider: Provider | null = fc?.provider ? fc.provider : (sortRunway(fc?.runway ?? []).find((r) => (fc?.series[r.provider]?.length ?? 0) > 0)?.provider ?? (Object.keys(fc?.series ?? {})[0] as Provider | undefined) ?? null)
-  const points = chartProvider ? (fc?.series[chartProvider] ?? []) : []
-  const lanes = (fc?.swimlanes ?? []).filter((l) => !chartProvider || l.provider === chartProvider)
+  const pool = fc ? chartPool(fc) : null
+  const chartProvider: Provider | null = pool?.provider ?? null
+  const chartLane = pool?.group ?? null
+  const points = fc ? chartPoints(fc, pool) : []
+  // Only the charted pool's accounts: on a lane, each account's swimlane for that lane.
+  const lanes = (fc?.swimlanes ?? []).filter((l) => !chartProvider || (l.provider === chartProvider && (!chartLane || (l.group ?? chartLane) === chartLane)))
+  const inChart = (provider: Provider, group: string | null) => !chartProvider || (provider === chartProvider && (!chartLane || !group || (laneOfFamily(provider, group) ?? group) === chartLane))
   const autoConsume = resets.data?.auto_consume_enabled ?? true
 
   const recs = plan?.recommendations ?? []
@@ -714,16 +797,20 @@ export function Forecast() {
         })
     : []
   const grantProviders = providerGroups(accts.filter((a) => a.grants.length > 0))
-  const providerItems = [{ value: "all", label: "All providers" }, ...providerGroups(accts).map((p) => ({ value: p, label: providerName[p] ?? p }))]
-  const groupCards = catalog.filter((g) => provider === "all" || g.provider === provider)
+  const providerItems = providerChoices(accts, acctCaps)
+  // Cards offer every group of the picked provider: one in the other Antigravity lane switches to that lane.
+  const groupCards = catalog.filter((g) => provider === "all" || g.provider === parseProviderKey(provider).provider)
   const groupItems = [{ value: "all", label: "All models" }, ...[...new Set([...groupsFor(catalog, provider), ...(group !== "all" ? [group] : [])])].map((g) => ({ value: g, label: scopeName(g) }))]
   const hLabel = fc ? horizonLabel(fc.horizon_hours) : HORIZONS.find((h) => h.value === horizon)!.label
-  const shownGroup = fc?.group ?? null
+  // A model group within the charted pool; a lane's own name is the pool itself.
+  const shownGroup = fc?.group && !(fc.provider && isLaneGroup(fc.provider, fc.group)) ? fc.group : null
+  const poolName = chartProvider ? laneName(chartProvider, chartLane) : null
+  const poolShort = chartProvider ? laneName(chartProvider, chartLane, true) : null
   // The router still charts a provider for a group none of its accounts report: that line is 0% by construction.
   // With every provider and no account reporting the group, nothing is charted at all: the same empty state.
   const groupUnreported =
     !!fc && shownGroup != null && ((!!chartProvider && !fc.model_groups.some((g) => g.provider === chartProvider && g.group === shownGroup)) || points.length === 0)
-  const offlineChoices = accts.filter((a) => a.enabled && (provider === "all" || a.provider === provider))
+  const offlineChoices = accts.filter((a) => a.enabled && accountIn(a, provider))
 
   return (
     <>
@@ -763,7 +850,7 @@ export function Forecast() {
                 <>
                   <span className="hit">{runwayLabel(lead)}</span>{" "}
                   <span className="rest">
-                    of {providerShort[lead.provider]}
+                    of {laneName(lead.provider, lead.group, true)}
                     {runwayState(lead) === "depletes" ? " left" : ""}
                   </span>
                 </>
@@ -788,7 +875,7 @@ export function Forecast() {
 
       <section className="sec" aria-labelledby="fc-h" style={{ marginTop: 8 }}>
         <div className="sec-h">
-          <h2 id="fc-h">{chartProvider ? `${providerShort[chartProvider] ?? chartProvider}${shownGroup ? ` ${scopeName(shownGroup)}` : ""}, next ${hLabel}` : `Next ${hLabel}`}</h2>
+          <h2 id="fc-h">{poolShort ? `${poolShort}${shownGroup ? ` ${scopeName(shownGroup)}` : ""}, next ${hLabel}` : `Next ${hLabel}`}</h2>
           <Stamp at={forecast.updatedAt} loading={forecast.loading && !!fc} />
         </div>
         <div className="ctrl-row">
@@ -859,7 +946,7 @@ export function Forecast() {
               </Button>
             }
           >
-            {chartProvider ? `No ${providerName[chartProvider] ?? chartProvider} account has a ${scopeName(shownGroup!)} limit.` : `No account has a ${scopeName(shownGroup!)} limit.`}
+            {poolName ? `No ${poolName} account has a ${scopeName(shownGroup!)} limit.` : `No account has a ${scopeName(shownGroup!)} limit.`}
           </Empty>
         ) : points.length === 0 ? (
           <Empty>No usage history yet. The forecast appears after the first requests.</Empty>
@@ -871,7 +958,7 @@ export function Forecast() {
               marks={marks}
               now={now}
               compare={compare}
-              title={`${providerName[chartProvider!] ?? chartProvider}${shownGroup ? ` ${scopeName(shownGroup)}` : ""} usable capacity over the next ${hLabel}`}
+              title={`${poolName ?? ""}${shownGroup ? ` ${scopeName(shownGroup)}` : ""} usable capacity over the next ${hLabel}`}
             />
             {lanes.length > 0 ? (
               <div className="hide-phone">
@@ -880,7 +967,7 @@ export function Forecast() {
             ) : null}
             <div className="show-phone">
               <h3 className="sub-h">Next unlocks</h3>
-              <NextUnlocks unlocks={fc.unlocks.filter((u) => !chartProvider || u.provider === chartProvider)} now={now} />
+              <NextUnlocks unlocks={fc.unlocks.filter((u) => inChart(u.provider, u.group))} now={now} />
             </div>
             <ForecastTabs data={fc} groups={groupCards} now={now} onGroup={pickGroupCard} />
           </>

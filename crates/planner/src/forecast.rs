@@ -15,7 +15,8 @@ use crate::calibration::{
     Calibration, CalibrationSource, TierCalibration, WindowKind, nominal_tier_weight, tier_key,
 };
 use crate::capacity::{
-    ModelGroupCapacity, compute_capacity_with_priorities, family_share, missing_demand_share,
+    ModelGroupCapacity, compute_capacity_with_priorities, family_share, in_antigravity_lane,
+    missing_demand_share,
 };
 use crate::demand::{FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, StreamKey};
 use crate::optimizer::{
@@ -26,7 +27,10 @@ use crate::simulator::{
     ProviderSeries, SimAccount, SimResult, Window, WindowSel, World, recoverable,
 };
 use crate::types::{PlannerInput, RunwaySummary, ValueBreakdown};
-use pill_router_core::quota::{ANTIGRAVITY_GEMINI_ARGON, BucketKind};
+use pill_router_core::quota::{
+    ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON, ANTIGRAVITY_LANES,
+    BucketKind, antigravity_lane_of,
+};
 
 /// Demand at or below this (USD per hour) counts as idle.
 const EPS_USD: f64 = 1e-6;
@@ -284,6 +288,11 @@ pub struct AccountSwimlane {
     pub calibrated: bool,
     pub segments: Vec<SwimlaneSegment>,
     pub events: Vec<SwimlaneEvent>,
+    /// The Antigravity lane this swimlane follows (`gemini` or
+    /// `claude_gpt`): without a group asked for, an Antigravity account has
+    /// one swimlane per lane it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -333,6 +342,12 @@ pub struct DetailedForecast {
     pub runway: Vec<RunwaySummary>,
     pub value: ValueBreakdown,
     pub series: BTreeMap<SubscriptionProvider, Vec<HourPoint>>,
+    /// Hourly series of each Antigravity lane (`antigravity:gemini`,
+    /// `antigravity:claude_gpt`), read from that lane's demand and windows
+    /// alone; only without a group asked for. `series` keeps Antigravity
+    /// as one provider.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lane_series: BTreeMap<String, Vec<HourPoint>>,
     pub swimlanes: Vec<AccountSwimlane>,
     pub unlocks: Vec<ForecastUnlock>,
     pub waste_risks: Vec<WasteRisk>,
@@ -553,7 +568,7 @@ fn scenario(input: &PlannerInput, opts: &ForecastOptions) -> Scenario {
             (baseline.clone(), ValueBreakdown::default(), delta)
         }
     };
-    let runway = runway(&world, &baseline, &best);
+    let runway = runway(&world, input, &baseline, &best);
     Scenario {
         tier_calibration: tier_calibration(input, &calibration),
         world,
@@ -702,6 +717,25 @@ struct AcctMeta {
     backed: bool,
     /// It reports its own flagship Gemini (`gemini_argon`) window.
     argon: bool,
+    /// An Antigravity account whose plan includes third-party models
+    /// ([`in_antigravity_lane`]); always true on other providers.
+    third_party: bool,
+}
+
+/// Whether a lane scope belongs to group `g`: the same name, or (for the
+/// Gemini lane) the flagship `gemini_argon` under `gemini`.
+fn group_matches(g: &str, scope: &str) -> bool {
+    scope.eq_ignore_ascii_case(g)
+        || (g.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI)
+            && scope.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI_ARGON))
+}
+
+/// Whether account `a` (`m`) is left out of group `g`: an Antigravity
+/// account whose plan has no third-party models, under that lane.
+fn outside_group(a: &SimAccount, m: &AcctMeta, g: Option<&str>) -> bool {
+    a.provider == SubscriptionProvider::Antigravity
+        && !m.third_party
+        && g.and_then(antigravity_lane_of) == Some(ANTIGRAVITY_CLAUDE_GPT)
 }
 
 /// Share left (0..=100) of a window, honoring ineligibility.
@@ -745,6 +779,13 @@ fn lane_reads(a: &SimAccount, group: Option<&str>) -> Option<Vec<LaneRead>> {
     let picked: Vec<usize> = match group {
         None if ag => (0..a.lanes.len()).collect(),
         None => base.into_iter().collect(),
+        Some(g) if ag => a
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.scope.as_deref().is_some_and(|s| group_matches(g, s)))
+            .map(|(i, _)| i)
+            .collect(),
         Some(g) => a
             .lanes
             .iter()
@@ -875,7 +916,7 @@ fn tally(
 ) -> HourTally {
     let mut t = HourTally::default();
     for (a, m) in trace.iter().zip(meta) {
-        if a.provider != p || !m.enabled {
+        if a.provider != p || !m.enabled || outside_group(a, m, group) {
             continue;
         }
         // Only quota-backed lanes weigh by demand: an account not polled yet
@@ -961,17 +1002,39 @@ fn quota_backed(a: &SimAccount, input: &PlannerInput) -> bool {
     a.provider != SubscriptionProvider::Antigravity || !reported_families(input, &a.id).is_empty()
 }
 
+/// The demand streams of Antigravity lane `lane` (its families' streams).
+pub(crate) fn antigravity_lane_streams(world: &World, lane: &str) -> BTreeSet<StreamKey> {
+    world
+        .demand
+        .streams
+        .keys()
+        .filter(|k| {
+            k.provider == SubscriptionProvider::Antigravity
+                && k.scope.as_deref().and_then(antigravity_lane_of) == Some(lane)
+        })
+        .cloned()
+        .collect()
+}
+
 /// The demand streams of group `g`: those a quota-backed account of their
 /// provider serves from a lane named `g`, as the simulator routes them
 /// ([`SimAccount::lane_for`]: codenames such as `omelette` / `opus`,
 /// versions, flagship Gemini on `gemini` without a `gemini_argon` window).
 /// A provider without such an account matches streams named `g`.
 fn group_streams(world: &World, input: &PlannerInput, g: &str) -> BTreeSet<StreamKey> {
+    let lane = ANTIGRAVITY_LANES
+        .into_iter()
+        .find(|l| l.eq_ignore_ascii_case(g));
     world
         .demand
         .streams
         .keys()
         .filter(|k| {
+            // An Antigravity lane is its families' demand, whichever account
+            // could serve it (an unmetered plan has no lane to route it to).
+            if let Some(lane) = lane.filter(|_| k.provider == SubscriptionProvider::Antigravity) {
+                return k.scope.as_deref().and_then(antigravity_lane_of) == Some(lane);
+            }
             let backed: Vec<&SimAccount> = world
                 .accounts
                 .iter()
@@ -986,7 +1049,13 @@ fn group_streams(world: &World, input: &PlannerInput, g: &str) -> BTreeSet<Strea
             backed.iter().any(|a| {
                 a.lane_for(&k.scope)
                     .and_then(|i| a.lanes[i].scope.as_deref())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(g))
+                    .is_some_and(|s| {
+                        if a.provider == SubscriptionProvider::Antigravity {
+                            group_matches(g, s)
+                        } else {
+                            s.eq_ignore_ascii_case(g)
+                        }
+                    })
             })
         })
         .cloned()
@@ -995,7 +1064,7 @@ fn group_streams(world: &World, input: &PlannerInput, g: &str) -> BTreeSet<Strea
 
 /// `p`'s hourly demand, spill and dry hours in `r`, from `streams` alone (a
 /// run that recorded its stream series).
-fn group_series(
+pub(crate) fn group_series(
     r: &SimResult,
     p: SubscriptionProvider,
     streams: &BTreeSet<StreamKey>,
@@ -1109,9 +1178,18 @@ pub fn build_detailed_forecast(
                 None => (sa.id.clone(), false, "", sa.provider),
             };
             let families = reported_families(input, &sa.id);
+            let third_party = sa.provider != SubscriptionProvider::Antigravity
+                || cfg.is_some_and(|a| {
+                    in_antigravity_lane(
+                        a,
+                        input.quotas.iter().find(|q| q.account_id == a.id),
+                        ANTIGRAVITY_CLAUDE_GPT,
+                    )
+                });
             AcctMeta {
                 backed: sa.provider != SubscriptionProvider::Antigravity || !families.is_empty(),
                 argon: families.contains(ANTIGRAVITY_GEMINI_ARGON),
+                third_party,
                 label,
                 enabled,
                 weight: nominal_tier_weight(tier),
@@ -1165,33 +1243,14 @@ pub fn build_detailed_forecast(
                 .zip(&meta)
                 .any(|(a, m)| a.provider == p && m.enabled && lane_reads(a, group).is_some())
     };
-    for (p, base) in &baseline.providers {
-        if !keep(*p) {
-            continue;
-        }
-        let with = best.providers.get(p).cloned().unwrap_or_default();
-        let has_api = world.has_api_fallback(*p);
-        if has_api {
-            for h in 0..world.hours {
-                let spill_wo = base.spill_usd.get(h).copied().unwrap_or(0.0);
-                let spill_w = with.spill_usd.get(h).copied().unwrap_or(0.0);
-                for (k, s) in [spill_wo, spill_w].into_iter().enumerate() {
-                    spill_total[k] += s;
-                    if s > EPS_USD {
-                        first_spill[k] = Some(first_spill[k].map_or(h, |f| f.min(h)));
-                    }
-                }
-            }
-        }
-        if !charted(*p) {
-            continue;
-        }
-        // Paid-API spill above counts provider-wide; the chart reads the
-        // group's own demand and spill when one is asked for.
-        let (base, with) = match scoped.get(p) {
-            Some((b, w)) => (b, w.clone()),
-            None => (base, with),
-        };
+    // One provider's (or lane's) hourly points from its do-nothing and
+    // smart-reset series, its accounts read for group `g`.
+    let hour_points = |p: SubscriptionProvider,
+                       base: &ProviderSeries,
+                       with: &ProviderSeries,
+                       g: Option<&str>|
+     -> Vec<HourPoint> {
+        let has_api = world.has_api_fallback(p);
         let mut pts = Vec::with_capacity(world.hours);
         for h in 0..world.hours {
             let demand = base.demand_usd.get(h).copied().unwrap_or(0.0);
@@ -1204,11 +1263,11 @@ pub fn build_detailed_forecast(
             };
             let tw = base_trace
                 .get(h)
-                .map(|t| tally(t, &meta, *p, group, shares(*p)))
+                .map(|t| tally(t, &meta, p, g, shares(p)))
                 .unwrap_or_default();
             let tb = best_trace
                 .get(h)
-                .map(|t| tally(t, &meta, *p, group, shares(*p)))
+                .map(|t| tally(t, &meta, p, g, shares(p)))
                 .unwrap_or_default();
             pts.push(HourPoint {
                 t: world.t(h),
@@ -1248,56 +1307,139 @@ pub fn build_detailed_forecast(
                 spent_count_with: tb.spent,
             });
         }
-        series.insert(*p, pts);
-    }
-
-    // Swimlanes (smart-reset scenario).
-    let mut swimlanes = Vec::new();
-    let mut lane_index: BTreeMap<usize, usize> = BTreeMap::new();
-    for (ai, sa) in world.accounts.iter().enumerate() {
-        let m = &meta[ai];
-        if !keep(sa.provider) || !m.enabled || lane_reads(sa, group).is_none() {
+        pts
+    };
+    for (p, base) in &baseline.providers {
+        if !keep(*p) {
             continue;
         }
-        let mut segments: Vec<SwimlaneSegment> = Vec::new();
-        for (h, hour) in best_trace.iter().enumerate() {
-            let Some((state, usable, week)) = account_read(&hour[ai], group, None) else {
-                continue;
-            };
-            let (t, end) = (world.t(h), world.t(h + 1));
-            match segments.last_mut() {
-                Some(s) if s.state == state => {
-                    s.end_t = end;
-                    s.end_usable_pct = r1(usable);
-                    s.week_left_pct = r1(week);
+        let with = best.providers.get(p).cloned().unwrap_or_default();
+        let has_api = world.has_api_fallback(*p);
+        if has_api {
+            for h in 0..world.hours {
+                let spill_wo = base.spill_usd.get(h).copied().unwrap_or(0.0);
+                let spill_w = with.spill_usd.get(h).copied().unwrap_or(0.0);
+                for (k, s) in [spill_wo, spill_w].into_iter().enumerate() {
+                    spill_total[k] += s;
+                    if s > EPS_USD {
+                        first_spill[k] = Some(first_spill[k].map_or(h, |f| f.min(h)));
+                    }
                 }
-                _ => segments.push(SwimlaneSegment {
-                    start_t: t,
-                    end_t: end,
-                    state,
-                    start_usable_pct: r1(usable),
-                    end_usable_pct: r1(usable),
-                    week_left_pct: r1(week),
-                }),
             }
         }
-        lane_index.insert(ai, swimlanes.len());
-        swimlanes.push(AccountSwimlane {
-            account_id: sa.id.clone(),
-            account_label: m.label.clone(),
-            provider: sa.provider,
-            tier_weight: m.weight,
-            calibrated: m.calibrated,
-            segments,
-            events: Vec::new(),
-        });
+        if !charted(*p) {
+            continue;
+        }
+        // Paid-API spill above counts provider-wide; the chart reads the
+        // group's own demand and spill when one is asked for.
+        let (base, with) = match scoped.get(p) {
+            Some((b, w)) => (b, w.clone()),
+            None => (base, with),
+        };
+        series.insert(*p, hour_points(*p, base, &with, group));
+    }
+    // Without a group, each Antigravity lane also gets its own series.
+    let mut lane_series: BTreeMap<String, Vec<HourPoint>> = BTreeMap::new();
+    let ag = SubscriptionProvider::Antigravity;
+    if group.is_none() && series.contains_key(&ag) {
+        for lane in ANTIGRAVITY_LANES {
+            if !sc
+                .runway
+                .iter()
+                .any(|r| r.provider == ag && r.group.as_deref() == Some(lane))
+            {
+                continue;
+            }
+            let streams = antigravity_lane_streams(world, lane);
+            let b = group_series(baseline, ag, &streams, world.hours);
+            let w = group_series(best, ag, &streams, world.hours);
+            lane_series.insert(
+                format!("{}:{lane}", ag.as_str()),
+                hour_points(ag, &b, &w, Some(lane)),
+            );
+        }
     }
 
-    // Lanes each swimlane follows (for events), and how many it averages.
-    let followed = |ai: usize| -> Vec<usize> {
-        lane_reads(&world.accounts[ai], group)
-            .map(|r| r.into_iter().map(|x| x.0).collect())
-            .unwrap_or_default()
+    // Swimlanes (smart-reset scenario). Without a group, an Antigravity
+    // account gets one per lane it belongs to (`tag`); otherwise one, read
+    // for the group.
+    let mut swimlanes = Vec::new();
+    // Per swimlane: (account, lanes it follows).
+    let mut swim_of: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (ai, sa) in world.accounts.iter().enumerate() {
+        let m = &meta[ai];
+        if !keep(sa.provider) || !m.enabled {
+            continue;
+        }
+        let tags: Vec<Option<&str>> =
+            if group.is_none() && sa.provider == SubscriptionProvider::Antigravity {
+                ANTIGRAVITY_LANES
+                    .into_iter()
+                    .filter(|l| !outside_group(sa, m, Some(l)) && lane_reads(sa, Some(l)).is_some())
+                    .map(Some)
+                    .collect()
+            } else if outside_group(sa, m, group) || lane_reads(sa, group).is_none() {
+                Vec::new()
+            } else {
+                vec![None]
+            };
+        for tag in tags {
+            let g = tag.or(group);
+            let mut segments: Vec<SwimlaneSegment> = Vec::new();
+            for (h, hour) in best_trace.iter().enumerate() {
+                let Some((state, usable, week)) = account_read(&hour[ai], g, None) else {
+                    continue;
+                };
+                let (t, end) = (world.t(h), world.t(h + 1));
+                match segments.last_mut() {
+                    Some(s) if s.state == state => {
+                        s.end_t = end;
+                        s.end_usable_pct = r1(usable);
+                        s.week_left_pct = r1(week);
+                    }
+                    _ => segments.push(SwimlaneSegment {
+                        start_t: t,
+                        end_t: end,
+                        state,
+                        start_usable_pct: r1(usable),
+                        end_usable_pct: r1(usable),
+                        week_left_pct: r1(week),
+                    }),
+                }
+            }
+            let followed: Vec<usize> = lane_reads(sa, g)
+                .map(|r| r.into_iter().map(|x| x.0).collect())
+                .unwrap_or_default();
+            swim_of.push((ai, followed));
+            swimlanes.push(AccountSwimlane {
+                account_id: sa.id.clone(),
+                account_label: m.label.clone(),
+                provider: sa.provider,
+                tier_weight: m.weight,
+                calibrated: m.calibrated,
+                segments,
+                events: Vec::new(),
+                group: if sa.provider == SubscriptionProvider::Antigravity {
+                    g.map(str::to_string)
+                } else {
+                    None
+                },
+            });
+        }
+    }
+    // The swimlanes of an account, and the one following one of its lanes.
+    let swims_of = |ai: usize| -> Vec<usize> {
+        swim_of
+            .iter()
+            .enumerate()
+            .filter(|(_, (a, _))| *a == ai)
+            .map(|(si, _)| si)
+            .collect()
+    };
+    let swim_for_lane = |ai: usize, li: usize| -> Option<usize> {
+        swim_of
+            .iter()
+            .position(|(a, lanes)| *a == ai && lanes.contains(&li))
     };
     let lane_group =
         |ai: usize, li: usize| -> Option<String> { world.accounts[ai].lanes[li].scope.clone() };
@@ -1320,14 +1462,13 @@ pub fn build_detailed_forecast(
     // Natural resets.
     let mut waste_risks = Vec::new();
     for r in &best.natural_resets {
-        let Some(&si) = lane_index.get(&r.account) else {
+        let Some(si) = swim_for_lane(r.account, r.lane) else {
             continue;
         };
-        let lanes = followed(r.account);
-        if !lanes.contains(&r.lane) || r.cap_usd <= 0.0 {
+        if r.cap_usd <= 0.0 {
             continue;
         }
-        let n = lanes.len() as f64;
+        let n = swim_of[si].1.len() as f64;
         let used_pct = 100.0 * r.used_usd / r.cap_usd;
         let unused_usd = (r.cap_usd - r.used_usd).max(0.0);
         let unused_pct = 100.0 - used_pct;
@@ -1407,9 +1548,10 @@ pub fn build_detailed_forecast(
         let g = &world.grants[e.grant_index];
         *applied_uses.entry(g.grant.id.clone()).or_default() += 1;
         let ai = g.account_index;
-        let Some(&si) = lane_index.get(&ai) else {
+        let swims = swims_of(ai);
+        if swims.is_empty() {
             continue;
-        };
+        }
         let sa = &world.accounts[ai];
         let cap = if g
             .grant
@@ -1429,15 +1571,17 @@ pub fn build_detailed_forecast(
             }
         };
         let wasted = (e.recovered_usd - e.usable_usd).max(0.0);
-        swimlanes[si].events.push(SwimlaneEvent {
-            at: e.at,
-            kind: ForecastEventKind::GrantRedeem,
-            group: None,
-            adds_pct: pct(e.recovered_usd).min(100.0),
-            wasted_pct: pct(wasted).min(100.0),
-            wasted_usd: r2(wasted),
-            calibrated: meta[ai].calibrated,
-        });
+        for si in swims {
+            swimlanes[si].events.push(SwimlaneEvent {
+                at: e.at,
+                kind: ForecastEventKind::GrantRedeem,
+                group: None,
+                adds_pct: pct(e.recovered_usd).min(100.0),
+                wasted_pct: pct(wasted).min(100.0),
+                wasted_usd: r2(wasted),
+                calibrated: meta[ai].calibrated,
+            });
+        }
     }
     // Grants lapsing inside the horizon with uses left.
     let end = world.t(world.hours);
@@ -1454,9 +1598,10 @@ pub fn build_detailed_forecast(
             continue;
         }
         let ai = g.account_index;
-        let Some(&si) = lane_index.get(&ai) else {
+        let swims = swims_of(ai);
+        if swims.is_empty() {
             continue;
-        };
+        }
         let h =
             ((exp - world.start).num_hours().max(0) as usize).min(world.hours.saturating_sub(1));
         let at_exp = best_trace
@@ -1465,30 +1610,32 @@ pub fn build_detailed_forecast(
             .unwrap_or(&world.accounts[ai]);
         let (wasted, _) = recoverable(at_exp, &g.grant);
         let cap = world.accounts[ai].cap_7d_usd;
-        swimlanes[si].events.push(SwimlaneEvent {
-            at: exp,
-            kind: ForecastEventKind::GrantExpire,
-            group: None,
-            adds_pct: 0.0,
-            wasted_pct: if cap > 0.0 {
-                r1((100.0 * wasted / cap).min(100.0))
-            } else {
-                0.0
-            },
-            wasted_usd: r2(wasted),
-            calibrated: meta[ai].calibrated,
-        });
+        for si in swims {
+            swimlanes[si].events.push(SwimlaneEvent {
+                at: exp,
+                kind: ForecastEventKind::GrantExpire,
+                group: None,
+                adds_pct: 0.0,
+                wasted_pct: if cap > 0.0 {
+                    r1((100.0 * wasted / cap).min(100.0))
+                } else {
+                    0.0
+                },
+                wasted_usd: r2(wasted),
+                calibrated: meta[ai].calibrated,
+            });
+        }
     }
     // Windows running out.
-    for (&ai, &si) in &lane_index {
-        let lanes = followed(ai);
+    for (si, (ai, lanes)) in swim_of.iter().enumerate() {
+        let ai = *ai;
         for (h0, pair) in best_trace.windows(2).enumerate() {
             let h = h0 + 1;
             let (prev, cur) = (&pair[0][ai], &pair[1][ai]);
             if !cur.active {
                 continue;
             }
-            for &li in &lanes {
+            for &li in lanes {
                 for sel in [WindowSel::Five, WindowSel::Week] {
                     let get = |a: &SimAccount| match sel {
                         WindowSel::Five => a.lanes[li].five.as_ref().map(left),
@@ -1520,14 +1667,20 @@ pub fn build_detailed_forecast(
     }
 
     // Unlocks across the pool.
-    let mut pool_weight: BTreeMap<SubscriptionProvider, f64> = BTreeMap::new();
+    // Pools per provider and Antigravity lane.
+    let mut pool_weight: BTreeMap<(SubscriptionProvider, Option<String>), f64> = BTreeMap::new();
     for s in &swimlanes {
-        *pool_weight.entry(s.provider).or_default() += s.tier_weight;
+        *pool_weight
+            .entry((s.provider, s.group.clone()))
+            .or_default() += s.tier_weight;
     }
     let mut unlocks: Vec<ForecastUnlock> = swimlanes
         .iter()
         .flat_map(|s| {
-            let total = pool_weight.get(&s.provider).copied().unwrap_or(0.0);
+            let total = pool_weight
+                .get(&(s.provider, s.group.clone()))
+                .copied()
+                .unwrap_or(0.0);
             s.events
                 .iter()
                 .filter(|e| {
@@ -1626,15 +1779,43 @@ pub fn build_detailed_forecast(
         })
         .cloned()
         .collect();
-    let runway = sc
-        .runway
-        .iter()
-        .filter(|r| keep(r.provider))
-        .map(|r| match scoped.get(&r.provider) {
-            Some((b, w)) => runway_summary(world, r.provider, b, w),
-            None => r.clone(),
-        })
-        .collect();
+    // Antigravity's lane runways are already their lanes' own: under a
+    // group naming a lane only that lane's stays; under any other group one
+    // runway reads the group's demand.
+    let req_lane = group.and_then(|g| {
+        ANTIGRAVITY_LANES
+            .into_iter()
+            .find(|l| l.eq_ignore_ascii_case(g))
+    });
+    let mut runway: Vec<RunwaySummary> = Vec::new();
+    let mut ag_scoped = false;
+    for r in sc.runway.iter().filter(|r| keep(r.provider)) {
+        let lane = r.group.as_deref().filter(|_| r.provider == ag);
+        match (lane, group, req_lane) {
+            (Some(_), None, _) => runway.push(r.clone()),
+            (Some(l), Some(_), Some(req)) => {
+                if l == req {
+                    runway.push(r.clone());
+                }
+            }
+            (Some(_), Some(_), None) => {
+                if !ag_scoped {
+                    ag_scoped = true;
+                    runway.push(match scoped.get(&r.provider) {
+                        Some((b, w)) => runway_summary(world, r.provider, b, w),
+                        None => RunwaySummary {
+                            group: None,
+                            ..r.clone()
+                        },
+                    });
+                }
+            }
+            (None, _, _) => runway.push(match scoped.get(&r.provider) {
+                Some((b, w)) => runway_summary(world, r.provider, b, w),
+                None => r.clone(),
+            }),
+        }
+    }
 
     DetailedForecast {
         generated_at: input.now,
@@ -1644,6 +1825,7 @@ pub fn build_detailed_forecast(
         runway,
         value: sc.value,
         series,
+        lane_series,
         swimlanes,
         unlocks,
         waste_risks,

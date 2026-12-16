@@ -6,7 +6,7 @@ import { ActivityLog } from "../components/ActivityLog"
 import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
 import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
-import { backAt, isResting, leadSentence, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
+import { backAt, isResting, laneAccounts, laneOfModel, leadSentence, poolQuotaKnown, providerDomId, providerKey, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
 import { accountName, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
 import { focusRecommendation, scheduledAt } from "../lib/resets"
 import { useNow, useResource } from "../lib/resource"
@@ -134,7 +134,7 @@ export function Overview() {
             {lead && lead.others.length > 0 ? (
               <p className="also">
                 {lead.others.map((o) => (
-                  <span key={o.provider}>
+                  <span key={o.label}>
                     {o.label} <b>{o.text}</b>
                   </span>
                 ))}
@@ -145,15 +145,15 @@ export function Overview() {
           <div className="strip">
             <div>
               <span className="lbl">{leadCap ? `${providerLabel(leadCap)} usable now` : "Usable now"}</span>
-              <span className="v">{leadCap ? pct(leadCap.usable_now_pct) : "—"}</span>
-              {leadCap && leadCap.trapped_week_pct > 0 ? <span className="sub">{pct(leadCap.trapped_week_pct)} trapped this week</span> : null}
+              <span className="v">{leadCap && poolQuotaKnown(leadCap) ? pct(leadCap.usable_now_pct) : "—"}</span>
+              {leadCap && poolQuotaKnown(leadCap) && leadCap.trapped_week_pct > 0 ? <span className="sub">{pct(leadCap.trapped_week_pct)} trapped this week</span> : null}
             </div>
             <div>
               <span className="lbl">{unlock && leadCap && !unlock.other ? `${providerLabel(leadCap)} next unlock` : "Next unlock"}</span>
               <span className="v">{unlock ? backAt(unlock.at, now) : "None soon"}</span>
               {unlock ? (
                 <span className="sub">
-                  {unlock.other ? `${providerLabel(snapshot.providers.find((p) => p.provider === unlock.provider) ?? { provider: unlock.provider })} · ` : ""}
+                  {unlock.other ? `${providerLabel(snapshot.providers.find((p) => providerKey(p) === unlock.key) ?? { provider: unlock.provider, group: unlock.group })} · ` : ""}
                   {unlock.account_label}
                   {unlock.adds_pool_pct > 0 ? ` · +${pct(unlock.adds_pool_pct)} pool` : ""}
                 </span>
@@ -222,15 +222,20 @@ export function Overview() {
           ) : (
             <div className="pblocks">
               {snapshot.providers.map((p) => {
-                const caps = snapshot.accounts.filter((a) => a.provider === p.provider)
+                // Each Antigravity lane is a pool of its own: its accounts, read on its families alone.
+                const caps = laneAccounts(snapshot.accounts, p)
                 if (caps.length === 0) return null
-                const next = (data.next_up ?? []).find((n) => n.next?.kind === "subscription" && n.next.provider === p.provider)
+                // The next account for a model this pool serves (a Gemini model for the Gemini lane).
+                const next = (data.next_up ?? []).find(
+                  (n) => n.next?.kind === "subscription" && n.next.provider === p.provider && (!p.group || laneOfModel(n.resolved || n.model) === p.group),
+                )
                 const nextId = next?.next?.kind === "subscription" ? next.next.account_id : null
                 return (
-                  <section className="pblock" key={p.provider} aria-labelledby={`prov-${p.provider}`}>
+                  <section className="pblock" key={providerKey(p)} aria-labelledby={providerDomId(p)}>
                     <ProviderHead cap={p} accounts={caps} />
                     <AccountList
                       provider={p.provider}
+                      name={p.group ? providerLabel(p, true) : undefined}
                       caps={caps}
                       accounts={byId}
                       now={now}

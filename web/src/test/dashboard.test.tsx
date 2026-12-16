@@ -384,24 +384,26 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
   test("a large provider opens as a Wall grouped by state, with a List toggle", async () => {
     const user = userEvent.setup()
     render(<Overview />)
-    const ag = await screen.findByRole("region", { name: "Antigravity" })
-    const layout = within(ag).getByRole("radiogroup", { name: "Antigravity layout" })
+    // Antigravity is two pools: its Gemini lane holds every Antigravity account.
+    const ag = await screen.findByRole("region", { name: "Antigravity (Gemini)" })
+    const layout = within(ag).getByRole("radiogroup", { name: "Antigravity (Gemini) layout" })
     expect(within(layout).getByRole("radio", { name: "Wall" })).toBeChecked()
     // Every section starts collapsed, showing its title, count and soonest return.
-    const ready = within(ag).getByRole("button", { name: /^Antigravity Ready, \d+ accounts/ })
+    const ready = within(ag).getByRole("button", { name: /^Antigravity \(Gemini\) Ready, \d+ accounts/ })
     expect(ready).toHaveAttribute("aria-expanded", "false")
-    expect(within(ag).getByRole("button", { name: /^Antigravity Needs sign-in or locked/ })).toHaveAttribute("aria-expanded", "false")
-    const waiting = within(ag).getByRole("button", { name: /^Antigravity Waiting/ })
+    expect(within(ag).getByRole("button", { name: /^Antigravity \(Gemini\) Needs sign-in or locked/ })).toHaveAttribute("aria-expanded", "false")
+    const waiting = within(ag).getByRole("button", { name: /^Antigravity \(Gemini\) Waiting/ })
     expect(waiting).toHaveAttribute("aria-expanded", "false")
     expect(waiting).toHaveTextContent(/first back/)
     // The label replaces the visible text for screen readers, so it carries the return time too.
-    expect(waiting.getAttribute("aria-label")).toMatch(/^Antigravity Waiting, \d+ accounts?, first back \S/)
+    expect(waiting.getAttribute("aria-label")).toMatch(/^Antigravity \(Gemini\) Waiting, \d+ accounts?, first back \S/)
     expect(waiting.getAttribute("aria-label")).toContain(waiting.querySelector(".wgroup-soon")!.textContent!)
-    expect(within(ag).getByRole("button", { name: /^Antigravity Week spent/ })).toHaveAttribute("aria-expanded", "false")
+    expect(within(ag).getByRole("button", { name: /^Antigravity \(Gemini\) Week spent/ })).toHaveAttribute("aria-expanded", "false")
     await user.click(ready)
     expect(ready).toHaveAttribute("aria-expanded", "true")
     await user.click(within(layout).getByRole("radio", { name: "List" }))
-    expect(ag.querySelectorAll(".arow2")).toHaveLength(16)
+    // 16 Ultra accounts and one Workspace account.
+    expect(ag.querySelectorAll(".arow2")).toHaveLength(17)
   })
 
   /** A provider's Wall group triggers, with the account count each one names. */
@@ -544,8 +546,9 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
     const user = userEvent.setup()
     render(<Accounts />)
     // Wall groups start collapsed: open the one holding the account first.
-    await user.click(await screen.findByRole("button", { name: /^Antigravity Needs sign-in or locked/ }))
-    await user.click(await screen.findByRole("button", { name: "Antigravity Ultra #2 details" }))
+    // The account sits in both Antigravity lanes: open its group in the first.
+    await user.click((await screen.findAllByRole("button", { name: /^Antigravity \(Gemini\) Needs sign-in or locked/ }))[0]!)
+    await user.click((await screen.findAllByRole("button", { name: "Antigravity Ultra #2 details" }))[0]!)
     const drawer = await screen.findByRole("dialog", { name: "Antigravity Ultra #2" })
     expect(within(drawer).getByText("Needs verification with the provider")).toBeInTheDocument()
     expect(within(drawer).queryByText("VALIDATION_REQUIRED")).toBeNull()
@@ -573,7 +576,7 @@ describe("AC-3: rows, Wall mode and the account drawer", () => {
 
   test("a never-polled account draws no ink and says it is not checked yet", () => {
     // The router reports a never-polled account as fully usable; nothing is known about it yet.
-    const blank = deriveAccountCapacity(acct("n", "New", []), NOW)
+    const blank = deriveAccountCapacity(acct("n", "New", [], { last_checked_at: null }), NOW)
     const cap: AccountCapacity = { ...blank, quota_known: false, usable_now_pct: 100, short_left_pct: null, week_left_pct: null }
     expect(weekFill(cap)).toEqual({ solid: 0, hatched: 0 })
     expect(poolSegments([cap])[0]!.now).toEqual({ solid: 0, hatched: 0 })
@@ -782,7 +785,8 @@ describe("AC-4: Forecast and the /resets alias", () => {
     await user.click(await screen.findByRole("button", { name: "Chart Gemini on Antigravity" }))
     // A group card is one provider's group: the provider filter follows it.
     await waitFor(() => expect(calls.some((c) => c.url === "/api/forecast?horizon_hours=168&provider=antigravity&group=gemini")).toBe(true))
-    await screen.findByRole("heading", { level: 2, name: /^Antigravity Gemini, next 7d$/ })
+    // Gemini is a whole Antigravity lane: the chart is named after the lane.
+    await screen.findByRole("heading", { level: 2, name: /^Antigravity \(Gemini\), next 7d$/ })
     // The narrowed reply lists only Gemini, but the cards still offer the provider's other groups.
     const cards = await screen.findAllByRole("button", { name: /^Chart .+ on Antigravity$/ })
     expect(cards.length).toBeGreaterThan(1)

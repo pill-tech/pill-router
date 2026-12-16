@@ -139,7 +139,7 @@ pub const TOOLS: &[ToolDef] = &[
             json!({"type": "object", "properties": {
                 "horizon_hours": {"type": "integer", "minimum": 1, "maximum": 720, "description": "Exact horizon in hours (e.g. 24, 48, 168, 336); wins over days."},
                 "days": {"type": "integer", "minimum": 1, "maximum": 30},
-                "provider": provider_enum(),
+                "provider": {"type": "string", "enum": ["claude_code", "codex", "antigravity", "antigravity:gemini", "antigravity:claude_gpt", "muse"], "description": "A provider, or one Antigravity lane (antigravity:gemini, antigravity:claude_gpt) as its own provider."},
                 "group": {"type": "string", "description": "Model group: a scoped weekly allowance (e.g. opus) or an Antigravity family (e.g. gemini)."},
                 "demand_multiplier": {"type": "number", "minimum": 0.25, "maximum": 4.0, "description": "What-if: scale forecast demand (e.g. 1.5 for 50% more work)."},
                 "offline_accounts": {"type": "array", "items": {"type": "string"}, "description": "What-if: account ids to simulate as offline."},

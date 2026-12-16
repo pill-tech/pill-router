@@ -99,6 +99,8 @@ export interface Runway {
   has_demand?: boolean
   /** Length of the planning horizon in days. Missing on older routers. */
   horizon_days?: number
+  /** The model lane this runway is for (`gemini` or `claude_gpt` on Antigravity); missing for single-lane providers. */
+  group?: string | null
 }
 
 export type AccountAttention = { kind: "needs_signin" | "validation_required" | "locked"; account_id: string; provider: Provider }
@@ -269,6 +271,15 @@ export interface ProviderCapacity {
   model_groups: ModelGroupCapacity[]
   /** The one model group carrying (nearly) all of a multi-family provider's demand; its figures follow that group. */
   active_group?: string | null
+  /**
+   * The model lane this entry covers: Antigravity comes as two entries, `gemini` and `claude_gpt`, each pooled over
+   * its own accounts. Missing for single-lane providers and on older routers.
+   */
+  group?: string | null
+  /** Enabled accounts in the lane that were polled but report no quota for it. Missing reads as 0. */
+  unmetered_accounts?: number
+  /** False when no enabled account in the lane reports quota for it. Missing reads as true. */
+  quota_known?: boolean
 }
 
 export interface PoolCapacitySnapshot {
@@ -401,6 +412,8 @@ export interface AccountSwimlane {
   calibrated: boolean
   segments: SwimlaneSegment[]
   events: SwimlaneEvent[]
+  /** The model lane this swimlane is for: an Antigravity account appears once per lane it belongs to. */
+  group?: string | null
 }
 
 export interface ForecastUnlock {
@@ -459,7 +472,10 @@ export interface TierCalibration {
   accounts: number
 }
 
-/** `GET /api/forecast?horizon_hours=&provider=&group=[&demand_multiplier=&offline_accounts=&preview_grant_id=]`. */
+/**
+ * `GET /api/forecast?horizon_hours=&provider=&group=[&demand_multiplier=&offline_accounts=&preview_grant_id=]`.
+ * `provider` may name a lane (`antigravity:gemini`), the same as `provider=antigravity&group=gemini`.
+ */
 export interface DetailedForecast {
   generated_at: Iso
   horizon_hours: number
@@ -467,7 +483,10 @@ export interface DetailedForecast {
   group: string | null
   runway: Runway[]
   value: ValueBreakdown
+  /** Blended per provider; for a lane-filtered request, that lane's series. */
   series: Partial<Record<Provider, HourPoint[]>>
+  /** Per model lane, keyed `antigravity:gemini` / `antigravity:claude_gpt`. Only on unfiltered requests of newer routers. */
+  lane_series?: Record<string, HourPoint[]>
   swimlanes: AccountSwimlane[]
   unlocks: ForecastUnlock[]
   waste_risks: WasteRisk[]

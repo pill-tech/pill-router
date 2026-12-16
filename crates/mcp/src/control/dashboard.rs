@@ -45,7 +45,7 @@ pub fn plain_skip_reason(code: &str) -> &'static str {
         "BREAKER_OPEN" => "Circuit open",
         "DAILY_SPEND_CAP" | "MONTHLY_SPEND_CAP" => "Spend cap reached",
         "NO_KEYS" => "No API key",
-        "MODEL_UNSUPPORTED" => "Model not on this plan",
+        "MODEL_UNSUPPORTED" | "PLAN_NOT_INCLUDED" => "Model not on this plan",
         "UNKNOWN" => "Not configured",
         "EXHAUSTED" => {
             if rest.starts_with("FIVE_HOUR") || rest.starts_with("FAMILY_FIVE_HOUR") {
@@ -859,6 +859,7 @@ mod tests {
             ("MODEL_UNSUPPORTED:not on plan", "Model not on this plan"),
             ("INELIGIBLE:five_hour", "Not available right now"),
             ("INELIGIBLE:claude_gpt", "Not eligible (Claude + GPT)"),
+            ("PLAN_NOT_INCLUDED", "Model not on this plan"),
             ("INELIGIBLE:gemini", "Not eligible (Gemini)"),
             ("INELIGIBLE:gemini_argon", "Not eligible (Gemini)"),
             ("PLAN_BLOCKED", "Unavailable"),

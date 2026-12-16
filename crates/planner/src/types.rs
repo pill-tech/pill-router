@@ -173,6 +173,11 @@ pub struct RunwaySummary {
     /// Length of the simulated horizon, in days.
     #[serde(default)]
     pub horizon_days: f64,
+    /// The Antigravity lane this runway is about (`gemini` or `claude_gpt`,
+    /// see [`pill_router_core::quota::ANTIGRAVITY_LANES`]): Antigravity
+    /// gets one runway per lane, read from that lane's demand alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// How a provider's runway reads.
@@ -297,6 +302,7 @@ mod tests {
             reason: String::new(),
             has_demand: true,
             horizon_days: 14.0,
+            group: None,
         }
     }
 

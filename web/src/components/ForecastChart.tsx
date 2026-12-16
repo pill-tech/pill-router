@@ -329,7 +329,7 @@ export function Swimlanes({ lanes, points, horizonHours, now }: { lanes: Account
         {lanes.map((l, i) => {
           const top = i * ROW
           return (
-            <g key={l.account_id}>
+            <g key={`${l.account_id}:${l.group ?? ""}`}>
               <text className="lane-lbl" x={M.l} y={top + 11}>
                 {l.account_label}
               </text>

@@ -23,7 +23,7 @@ pub use calibration::{
 pub use capacity::{
     AccountCapacity, AccountState, FamilyCapacity, ModelGroupCapacity, NextUnlock,
     PoolCapacitySnapshot, ProviderCapacity, ScopedCapCapacity, StateCounts, compute_capacity,
-    compute_capacity_with_demand, compute_capacity_with_priorities,
+    compute_capacity_with_demand, compute_capacity_with_priorities, in_antigravity_lane,
 };
 pub use demand::{
     DemandProfile, FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, StreamKey,
@@ -40,7 +40,8 @@ pub use model_locks::{
     LOCKOUT_DEMAND_COVERAGE, ModelLockout, demanded_model_weights, model_lockouts,
 };
 pub use optimizer::{
-    PlanRun, auto_due, build_world, evaluate_schedule, plan, plan_run, provider_name, runway_parts,
+    PlanRun, auto_due, build_world, evaluate_schedule, lane_display_name, plan, plan_run,
+    provider_name, runway_parts,
 };
 pub use scheduler::{AutoConsumeScheduler, PlannerInputSource, SchedulerRun, SharedCalibration};
 pub use types::*;

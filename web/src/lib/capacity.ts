@@ -13,7 +13,7 @@ import type {
   ScopedCapCapacity,
   StateCounts,
 } from "../api/types"
-import { PROVIDERS, clamp, clock, pct, providerShort, scopeName, when } from "./format"
+import { PROVIDERS, clamp, clock, laneName, pct, scopeName, when } from "./format"
 import { runwayLabel, runwayState } from "./runway"
 
 /** A snapshot older than this reads as stale. */
@@ -200,9 +200,12 @@ export function familyMissing(reported: string[], family: string): boolean {
   return true
 }
 
+/** Families an account reports quota for: a plan-not-included marker reports none. */
+const reportedFamilies = (a: Pick<AccountCapacity, "families">) => a.families.filter((f) => !notIncluded(f)).map((f) => f.family)
+
 /** Whether `a` is a polled Antigravity account with no quota for `group` at all. */
 function lacksGroup(a: AccountCapacity, group: string): boolean {
-  return a.provider === "antigravity" && familyMissing(a.families.map((f) => f.family), group)
+  return a.provider === "antigravity" && familyMissing(reportedFamilies(a), group)
 }
 
 /**
@@ -213,9 +216,9 @@ function lacksGroup(a: AccountCapacity, group: string): boolean {
  */
 export function groupView(a: AccountCapacity, group: string): AccountCapacity {
   const g = group.toLowerCase()
-  const reported = a.families.map((x) => x.family.toLowerCase())
+  const reported = reportedFamilies(a).map((x) => x.toLowerCase())
   const key = g === "gemini_argon" && !reported.includes(g) ? "gemini" : g
-  const f = a.families.find((x) => x.family.toLowerCase() === key)
+  const f = a.families.find((x) => x.family.toLowerCase() === key && !notIncluded(x))
   if (!f) {
     if (!lacksGroup(a, g)) return a
     return { ...a, short_left_pct: null, short_resets_at: null, week_left_pct: 0, week_resets_at: null, usable_now_pct: 0, trapped_week_pct: 0 }
@@ -250,6 +253,230 @@ export function poolSegments(accounts: AccountCapacity[], activeGroup?: string |
     now: shortFill(a) ?? (!a.quota_known ? NO_FILL : isResting(a) ? { solid: 0, hatched: clamp(a.week_left_pct ?? a.trapped_week_pct) } : { solid: clamp(a.usable_now_pct), hatched: 0 }),
     week: weekFill(a),
   }))
+}
+
+// ------------------------------------------------------------------ model lanes
+
+/**
+ * A provider's pool, or one model lane of it. Antigravity is two pools with their own quota: Gemini (`gemini`) and
+ * the Claude and GPT models it also serves (`claude_gpt`). Every other provider is one pool (no group).
+ */
+export interface Lane {
+  provider: Provider
+  group?: string | null
+}
+
+/** The quota families each Antigravity lane reads, as the router splits them. */
+export const LANE_FAMILIES: Readonly<Record<string, readonly string[]>> = { gemini: ["gemini", "gemini_argon"], claude_gpt: ["claude_gpt"] }
+
+/** The router's skip code and family flag for a model the account's plan does not include. */
+export const PLAN_NOT_INCLUDED = "PLAN_NOT_INCLUDED"
+
+const notIncluded = (f: Pick<FamilyCapacity, "ineligible_reason">) => f.ineligible_reason === PLAN_NOT_INCLUDED
+
+/** `antigravity:gemini` for a lane, the provider alone otherwise: unique per pool, for React keys and matching. */
+export function providerKey(p: Lane): string {
+  return p.group ? `${p.provider}:${p.group}` : p.provider
+}
+
+/** `prov-antigravity-gemini`: the DOM id of a pool's heading. */
+export function providerDomId(p: Lane): string {
+  return `prov-${providerKey(p).replace(/:/g, "-")}`
+}
+
+/** `antigravity:gemini` back to its provider and lane; a plain provider has no group. */
+export function parseProviderKey(key: string): { provider: Provider; group: string | null } {
+  const i = key.indexOf(":")
+  return i < 0 ? { provider: key as Provider, group: null } : { provider: key.slice(0, i) as Provider, group: key.slice(i + 1) || null }
+}
+
+/** The lane an Antigravity quota family belongs to (`gemini_argon` → `gemini`); null elsewhere or when unknown. */
+export function laneOfFamily(provider: Provider, family: string | null | undefined): string | null {
+  if (provider !== "antigravity" || !family) return null
+  const f = family.toLowerCase()
+  return Object.keys(LANE_FAMILIES).find((lane) => LANE_FAMILIES[lane]!.includes(f)) ?? null
+}
+
+/** The Antigravity lane a model is served from: Gemini models on `gemini`, Claude and GPT on `claude_gpt`. */
+export function laneOfModel(model: string): string {
+  return /gemini/i.test(model) ? "gemini" : "claude_gpt"
+}
+
+/** A Google Workspace plan (`ws-gemini-teams-premium-tier`). */
+export function isWorkspacePlan(tier: string | null | undefined): boolean {
+  return (tier ?? "").trim().toLowerCase().replace(/-/g, "_").startsWith("ws_")
+}
+
+/**
+ * Whether an account belongs to a pool, as the router assigns them. Every Antigravity account is in the Gemini
+ * lane. The third-party lane leaves out Workspace plans, accounts whose plan does not include those models, and
+ * polled accounts that report no `claude_gpt` quota.
+ */
+export function inProviderLane(cap: Pick<AccountCapacity, "provider" | "plan_tier" | "families">, lane: Lane): boolean {
+  if (cap.provider !== lane.provider) return false
+  if (lane.provider !== "antigravity" || lane.group !== "claude_gpt") return true
+  if (isWorkspacePlan(cap.plan_tier)) return false
+  if (cap.families.some(notIncluded)) return false
+  return cap.families.length === 0 || cap.families.some((f) => f.family.toLowerCase() === "claude_gpt")
+}
+
+/**
+ * An account read only on its lane's families, as the router's `evaluate_antigravity` reads it with just those
+ * families: windows averaged over the families that have them, usable and trapped averaged over the families. A
+ * gate (disabled, sign-in, lock) or a rest is kept; otherwise the state follows the lane's families alone. An
+ * account with no quota for the lane reads as quota not known, nothing usable.
+ */
+export function laneAccountView(cap: AccountCapacity, group: string): AccountCapacity {
+  const names = LANE_FAMILIES[group] ?? [group]
+  const fams = cap.families.filter((f) => names.includes(f.family.toLowerCase()) && !notIncluded(f))
+  const gate: AccountState | null = GATED.has(cap.state) ? cap.state : null
+  const resting = isResting(cap)
+  if (fams.length === 0) {
+    return {
+      ...cap,
+      quota_known: false,
+      state: gate ?? "ready",
+      low: false,
+      binding: gate ? cap.binding : resting ? "rest" : null,
+      short_left_pct: null,
+      short_resets_at: null,
+      week_left_pct: null,
+      week_resets_at: null,
+      usable_now_pct: 0,
+      trapped_week_pct: 0,
+      unlock_at: gate === "locked" ? cap.unlock_at : null,
+      unlock_adds_pct: 0,
+      families: [],
+      exhausted_scopes: [],
+    }
+  }
+  const n = fams.length
+  const mean = (xs: Array<number | null>) => {
+    const v = xs.filter((x): x is number => x != null)
+    return v.length ? v.reduce((t, x) => t + x, 0) / v.length : null
+  }
+  const ms = (iso: string | null) => (iso ? Date.parse(iso) : null)
+  const earliest = (xs: Array<string | null>) =>
+    xs.filter((x): x is string => !!x).sort((x, y) => Date.parse(x) - Date.parse(y))[0] ?? null
+  // Held back by the provider, not merely out of quota.
+  const flagged = (f: FamilyCapacity) => !!f.ineligible_reason && !f.ineligible_reason.startsWith("EXHAUSTED")
+  const fUsable = (f: FamilyCapacity) => (flagged(f) ? 0 : clamp(f.usable_now_pct))
+  const fTrapped = (f: FamilyCapacity) => (f.week_left_pct == null ? 0 : Math.max(0, f.week_left_pct - fUsable(f)))
+  const room = (f: FamilyCapacity) => f.week_left_pct == null || f.week_left_pct > 0
+  const shortLeft = mean(fams.map((f) => f.short_left_pct))
+  const weekLeft = mean(fams.map((f) => f.week_left_pct))
+  const open = fams.reduce((t, f) => t + fUsable(f), 0) / n
+  let usable = open
+  let trapped = fams.reduce((t, f) => t + fTrapped(f), 0) / n
+  // The window bounding the tightest family, families in name order, the 5h window only when it holds less.
+  let binding: string | null = null
+  let tight = Infinity
+  for (const f of [...fams].sort((x, y) => (x.family < y.family ? -1 : x.family > y.family ? 1 : 0))) {
+    if (fUsable(f) < tight) {
+      tight = fUsable(f)
+      binding = `${(f.short_left_pct ?? 100) < (f.week_left_pct ?? 100) ? "family_five_hour" : "family_seven_day"}:${f.family}`
+    }
+  }
+  let state: AccountState = "ready"
+  let unlockAt: string | null = null
+  let unlockAdds = 0
+  if (gate) {
+    state = gate
+    usable = 0
+    trapped = cap.enabled ? (weekLeft ?? 0) : 0
+    binding = cap.binding
+    if (gate === "locked") {
+      unlockAt = cap.unlock_at
+      unlockAdds = open
+    }
+  } else {
+    if (fams.every((f) => !room(f))) {
+      state = "week_spent"
+      // The first weekly refill of a family the provider still serves, with what each refilled family holds then.
+      unlockAt = earliest(fams.filter((f) => !flagged(f)).map((f) => f.week_resets_at))
+      const t = ms(unlockAt)
+      if (t !== null)
+        unlockAdds =
+          fams
+            .filter((f) => !flagged(f) && f.week_resets_at && Date.parse(f.week_resets_at) <= t)
+            .reduce((x, f) => x + (f.short_resets_at && Date.parse(f.short_resets_at) <= t ? 100 : clamp(f.short_left_pct ?? 100)), 0) / n
+    } else if (fams.every((f) => flagged(f) || !room(f)) && fams.some((f) => flagged(f) && room(f))) {
+      state = "group_spent"
+    } else if (fams.every((f) => fUsable(f) <= 0)) {
+      state = "waiting_5h"
+      const next = fams
+        .filter((f) => !flagged(f) && room(f) && f.short_resets_at)
+        .sort((x, y) => Date.parse(x.short_resets_at!) - Date.parse(y.short_resets_at!))[0]
+      if (next) {
+        unlockAt = next.short_resets_at
+        unlockAdds = (next.week_left_pct ?? 100) / n
+      }
+    }
+    if (resting) {
+      usable = 0
+      trapped = weekLeft ?? 0
+      binding = "rest"
+      unlockAt = null
+      unlockAdds = 0
+    }
+  }
+  const u = round1(clamp(usable))
+  return {
+    ...cap,
+    quota_known: true,
+    state,
+    low: !resting && state === "ready" && u > 0 && u <= LOW_USABLE_PCT,
+    binding,
+    short_left_pct: shortLeft == null ? null : round1(shortLeft),
+    short_resets_at: earliest(fams.map((f) => f.short_resets_at)),
+    week_left_pct: weekLeft == null ? null : round1(weekLeft),
+    week_resets_at: earliest(fams.map((f) => f.week_resets_at)),
+    usable_now_pct: u,
+    trapped_week_pct: round1(clamp(trapped)),
+    unlock_at: unlockAt,
+    unlock_adds_pct: unlockAt ? round1(clamp(unlockAdds)) : 0,
+    families: fams,
+    exhausted_scopes: cap.exhausted_scopes.filter((x) => fams.some((f) => f.family === x)),
+  }
+}
+
+/** Checked, signed in, and still no quota reported for what it is read on (a Workspace plan under Gemini). */
+export function isUnmetered(a: Pick<AccountCapacity, "quota_known" | "updated_at" | "state">): boolean {
+  return !a.quota_known && !!a.updated_at && a.state !== "needs_signin" && a.state !== "disabled"
+}
+
+/** The accounts of one pool, each read for that pool (its lane's families on a lane). */
+export function laneAccounts(accounts: AccountCapacity[], lane: Lane): AccountCapacity[] {
+  const g = lane.group
+  return accounts.filter((a) => inProviderLane(a, lane)).map((a) => (g ? laneAccountView(a, g) : a))
+}
+
+/**
+ * Segments of one lane's pool strips: only the enabled accounts that report quota for the lane, read for it, so
+ * the strip matches the lane's pool figures one to one (an unmetered account neither fills nor dilutes it).
+ */
+export function laneSegments(accounts: AccountCapacity[], lane: Lane): Segment[] {
+  const mine = laneAccounts(accounts, lane)
+  return poolSegments(lane.group ? mine.filter((a) => a.quota_known) : mine)
+}
+
+/** The lanes Antigravity is split into: Gemini always, third-party models while an account or a runway is in it. */
+export function antigravityLanes(caps: AccountCapacity[], runway: Runway[] = []): string[] {
+  const third =
+    caps.some((c) => inProviderLane(c, { provider: "antigravity", group: "claude_gpt" })) ||
+    runway.some((r) => r.provider === "antigravity" && r.group === "claude_gpt")
+  return third ? ["gemini", "claude_gpt"] : ["gemini"]
+}
+
+/** The pools a provider is shown as: Antigravity's lanes, or the provider alone. */
+export function lanesOf(provider: Provider, caps: AccountCapacity[], runway: Runway[] = []): Lane[] {
+  if (provider !== "antigravity") return [{ provider }]
+  return antigravityLanes(caps.filter((c) => c.provider === provider), runway).map((group) => ({ provider, group }))
+}
+
+/** A pool's runway: the same provider and the same lane. */
+export function runwayFor(runway: readonly Runway[], p: Lane): Runway | undefined {
+  return runway.find((r) => r.provider === p.provider && (r.group ?? null) === (p.group ?? null))
 }
 
 // ------------------------------------------------------------------ client-side capacity (older routers, demo)
@@ -317,6 +544,9 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     }
   }
   const families: FamilyCapacity[] = [...fams.entries()].map(([family, f]) => {
+    // A family the plan does not include has no quota at all: a marker, as the router sends it.
+    if ([f.five, f.week].some((b) => b && b.eligible === false && b.ineligible_reason === PLAN_NOT_INCLUDED))
+      return { family, short_left_pct: null, short_resets_at: null, week_left_pct: null, week_resets_at: null, usable_now_pct: 0, trapped_week_pct: 0, eligible: false, ineligible_reason: PLAN_NOT_INCLUDED }
     const s = readBucket(f.five, now)
     const w = readBucket(f.week, now)
     const usable = Math.min(s.left ?? 100, w.left ?? 100)
@@ -361,7 +591,10 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
   let unlockAt: string | null = null
   let unlockAdds = 0
   let binding: string | null = null
-  if (families.length > 0) {
+  // Account-level figures leave out families the plan does not include, as the router's do.
+  const live = families.filter((f) => !notIncluded(f))
+  if (live.length > 0) {
+    const families = live
     const mean = (xs: Array<number | null>) => {
       const v = xs.filter((x): x is number => x != null)
       return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null
@@ -445,7 +678,7 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     unlockAt = null
     unlockAdds = 0
   }
-  const quotaKnown = a.buckets.length > 0
+  const quotaKnown = a.buckets.some((b) => !(b.eligible === false && b.ineligible_reason === PLAN_NOT_INCLUDED))
   if (!quotaKnown && !gate) {
     usable = 0
     trapped = 0
@@ -495,14 +728,19 @@ export function stateCounts(accounts: AccountCapacity[]): StateCounts {
   return c
 }
 
-/** Tier-weighted pool of one provider, as the router computes it. */
-export function deriveProviderCapacity(provider: Provider, accounts: AccountCapacity[], runway?: Runway): ProviderCapacity {
-  const mine = accounts.filter((a) => a.provider === provider)
+/**
+ * Tier-weighted pool of one provider, or of one of its lanes, as the router computes it. A lane is pooled over the
+ * enabled accounts that report quota for it, each read on the lane's families; accounts polled without any count
+ * as unmetered and neither add to nor dilute its figures.
+ */
+export function deriveProviderCapacity(provider: Provider, accounts: AccountCapacity[], runway?: Runway, group?: string | null): ProviderCapacity {
+  const mine = laneAccounts(accounts, { provider, group })
   const on = mine.filter((a) => a.enabled)
-  const total = on.reduce((s, a) => s + a.tier_weight, 0)
-  const usable = total > 0 ? on.reduce((s, a) => s + a.tier_weight * a.usable_now_pct, 0) / total : 0
-  const week = total > 0 ? on.reduce((s, a) => s + a.tier_weight * (a.week_left_pct ?? a.usable_now_pct), 0) / total : 0
-  const next = on
+  const pool = group ? on.filter((a) => a.quota_known) : on
+  const total = pool.reduce((s, a) => s + a.tier_weight, 0)
+  const usable = total > 0 ? pool.reduce((s, a) => s + a.tier_weight * a.usable_now_pct, 0) / total : 0
+  const week = total > 0 ? pool.reduce((s, a) => s + a.tier_weight * (a.week_left_pct ?? a.usable_now_pct), 0) / total : 0
+  const next = pool
     .filter((a) => a.unlock_at && a.unlock_adds_pct > 0)
     .sort((x, y) => Date.parse(x.unlock_at!) - Date.parse(y.unlock_at!))[0]
   return {
@@ -522,25 +760,26 @@ export function deriveProviderCapacity(provider: Provider, accounts: AccountCapa
           adds_pool_pct: total > 0 ? round1((next.unlock_adds_pct * next.tier_weight) / total) : 0,
         }
       : null,
-    calibrated: on.length > 0 && on.every((a) => a.calibrated),
-    calibration_source: on.every((a) => a.calibration_source === "measured") && on.length > 0 ? "measured" : "nominal",
+    calibrated: pool.length > 0 && pool.every((a) => a.calibrated),
+    calibration_source: pool.every((a) => a.calibration_source === "measured") && pool.length > 0 ? "measured" : "nominal",
     dry_at: runway?.runs_dry_at ?? null,
     dry_at_with_resets: runway?.runs_dry_at_with_resets ?? null,
     days_runway: runway ? runway.days_runway : null,
     days_runway_with_resets: runway ? runway.days_runway_with_resets : null,
     has_demand: runway?.has_demand ?? false,
     model_groups: [],
+    // As the router: false when no enabled account has quota known; unmetered accounts only on a lane.
+    quota_known: pool.some((a) => a.quota_known),
+    unmetered_accounts: group ? on.filter(isUnmetered).length : 0,
+    ...(group ? { group, active_group: group } : {}),
   }
 }
 
+/** The router's snapshot worked out here: one pool per provider, Antigravity split into its lanes. */
 export function deriveSnapshot(accounts: Account[], runway: Runway[], now: number): PoolCapacitySnapshot {
   const caps = accounts.map((a) => deriveAccountCapacity(a, now))
-  const providers = providerOrder(caps.map((a) => a.provider)).map((p) =>
-    deriveProviderCapacity(
-      p,
-      caps,
-      runway.find((r) => r.provider === p),
-    ),
+  const providers = providerOrder(caps.map((a) => a.provider)).flatMap((p) =>
+    lanesOf(p, caps, runway).map((l) => deriveProviderCapacity(p, caps, runwayFor(runway, l), l.group)),
   )
   return { generated_at: new Date(now).toISOString(), providers, accounts: caps }
 }
@@ -636,11 +875,18 @@ export interface Lead {
   others: Array<{ provider: Provider; label: string; text: string }>
 }
 
-/** "Claude", or "Antigravity (Gemini)" when one model group carries the provider's demand. */
-export function providerLabel(p: Pick<ProviderCapacity, "provider" | "active_group">): string {
-  const name = providerShort[p.provider] ?? p.provider
+/**
+ * "Claude"; a lane by its name, "Antigravity (Gemini)" or "Antigravity (Third-party models)"; on older routers,
+ * "Antigravity (Gemini)" when one model group carries the provider's demand. `long` uses the full provider name.
+ */
+export function providerLabel(p: Pick<ProviderCapacity, "provider" | "active_group" | "group">, long = false): string {
+  if (p.group) return laneName(p.provider, p.group, !long)
+  const name = laneName(p.provider, null, !long)
   return p.active_group ? `${name} (${scopeName(p.active_group)})` : name
 }
+
+/** False only for a lane none of whose enabled accounts reports quota: its figures are not a reading. */
+export const poolQuotaKnown = (p: Pick<ProviderCapacity, "quota_known">) => p.quota_known !== false
 
 function runwayTail(r: Runway | undefined): string {
   if (!r) return ""
@@ -655,6 +901,7 @@ function runwayTail(r: Runway | undefined): string {
 }
 
 function providerFigure(p: ProviderCapacity, runway: Runway | undefined, now: number): string {
+  if (!poolQuotaKnown(p)) return "—"
   if (showsZero(p.usable_now_pct)) {
     const back = p.next_unlock ? backAt(p.next_unlock.at, now) : null
     return back ? `0% until ${back}` : "0% usable"
@@ -664,14 +911,15 @@ function providerFigure(p: ProviderCapacity, runway: Runway | undefined, now: nu
 }
 
 /**
- * The overview's one-line answer. A provider with nothing spendable leads with `0% Claude usable until 14:20`
- * (never an average); otherwise the provider that runs dry first leads with what is usable now and its runway.
+ * The overview's one-line answer. A pool with nothing spendable leads with `0% Claude usable until 14:20`
+ * (never an average); otherwise the pool that runs dry first leads with what is usable now and its runway. Each
+ * Antigravity lane is a pool of its own; a lane with no quota reported never raises the 0% alarm.
  */
 export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], now: number): Lead | null {
   const live = snapshot.providers.filter((p) => p.counts.enabled > 0)
   if (live.length === 0) return null
-  const zero = live.filter((p) => showsZero(p.usable_now_pct))
-  const rw = (p: Provider) => runway.find((r) => r.provider === p)
+  const zero = live.filter((p) => poolQuotaKnown(p) && showsZero(p.usable_now_pct))
+  const rw = (p: ProviderCapacity) => runwayFor(runway, p)
   let lead: ProviderCapacity
   let hit: string
   let rest: string
@@ -683,7 +931,9 @@ export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], n
     rest = back ? `${providerLabel(lead)} usable until ${back}` : `${providerLabel(lead)} usable, nothing unlocks soon`
   } else {
     const order = (p: ProviderCapacity) => {
-      const r = rw(p.provider)
+      // A pool with no quota reported has no reading to lead with.
+      if (!poolQuotaKnown(p)) return [3, 0] as const
+      const r = rw(p)
       if (!r) return [2, 0] as const
       const s = runwayState(r)
       return [s === "depletes" ? 0 : s === "covers" ? 1 : 2, r.days_runway] as const
@@ -693,28 +943,28 @@ export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], n
       const [sb, db] = order(b)
       return sa - sb || da - db || a.usable_now_pct - b.usable_now_pct
     })[0]!
-    hit = pct(lead.usable_now_pct)
-    rest = `of ${providerLabel(lead)} usable now${runwayTail(rw(lead.provider))}`
+    hit = poolQuotaKnown(lead) ? pct(lead.usable_now_pct) : "—"
+    rest = `of ${providerLabel(lead)} usable now${runwayTail(rw(lead))}`
   }
-  const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, label: providerLabel(p), text: providerFigure(p, rw(p.provider), now) }))
+  const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, label: providerLabel(p), text: providerFigure(p, rw(p), now) }))
   return { provider: lead, hit, rest, others }
 }
 
 export function soonestUnlock(snapshot: PoolCapacitySnapshot, now: number) {
   return (
     snapshot.providers
-      .flatMap((p) => (p.next_unlock && Date.parse(p.next_unlock.at) > now ? [{ ...p.next_unlock, provider: p.provider }] : []))
+      .flatMap((p) => (p.next_unlock && Date.parse(p.next_unlock.at) > now ? [{ ...p.next_unlock, provider: p.provider, group: p.group ?? null, key: providerKey(p) }] : []))
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0] ?? null
   )
 }
 
 /**
- * The unlock the overview's strip shows beside the lead's "usable now": the lead provider's own next unlock while
- * it has nothing usable (that is the answer to "when can I work again"), else the soonest across providers.
- * `other` is true when the unlock belongs to another provider than the lead, so its scope must be named.
+ * The unlock the overview's strip shows beside the lead's "usable now": the lead pool's own next unlock while
+ * it has nothing usable (that is the answer to "when can I work again"), else the soonest across pools.
+ * `other` is true when the unlock belongs to another pool than the lead (another lane counts), so it must be named.
  */
 export function stripUnlock(snapshot: PoolCapacitySnapshot, lead: ProviderCapacity | null, now: number) {
-  const own = lead?.next_unlock && Date.parse(lead.next_unlock.at) > now ? { ...lead.next_unlock, provider: lead.provider } : null
-  const u = lead && showsZero(lead.usable_now_pct) && own ? own : soonestUnlock(snapshot, now)
-  return u ? { ...u, other: !!lead && u.provider !== lead.provider } : null
+  const own = lead?.next_unlock && Date.parse(lead.next_unlock.at) > now ? { ...lead.next_unlock, provider: lead.provider, group: lead.group ?? null, key: providerKey(lead) } : null
+  const u = lead && showsZero(lead.usable_now_pct) && poolQuotaKnown(lead) && own ? own : soonestUnlock(snapshot, now)
+  return u ? { ...u, other: !!lead && u.key !== providerKey(lead) } : null
 }

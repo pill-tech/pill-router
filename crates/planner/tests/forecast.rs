@@ -425,7 +425,28 @@ fn provider_and_group_filters() {
     assert!(all.paid_api.total_spill_usd_without > 0.0);
     assert!(all.series.contains_key(&CC));
     assert!(all.series.contains_key(&ag));
-    assert_eq!(all.swimlanes.len(), 2);
+    // The Antigravity account gets one swimlane per lane.
+    let lanes: Vec<(SubscriptionProvider, Option<&str>)> = all
+        .swimlanes
+        .iter()
+        .map(|s| (s.provider, s.group.as_deref()))
+        .collect();
+    assert_eq!(
+        lanes,
+        vec![(CC, None), (ag, Some("gemini")), (ag, Some("claude_gpt"))]
+    );
+    assert_eq!(
+        all.lane_series.keys().collect::<Vec<_>>(),
+        vec!["antigravity:claude_gpt", "antigravity:gemini"]
+    );
+    assert_eq!(
+        all.lane_series["antigravity:gemini"][0].usable_pct_without,
+        90.0
+    );
+    assert_eq!(
+        all.lane_series["antigravity:claude_gpt"][0].usable_pct_without,
+        10.0
+    );
 
     let only_ag = build_detailed_forecast(
         &i,
@@ -608,11 +629,15 @@ fn antigravity_waste_risk_reads_the_account_share() {
         .iter()
         .find(|e| e.kind == ForecastEventKind::Reset7d)
         .expect("gemini weekly reset");
-    assert!(
-        ev.wasted_pct <= pill_router_planner::forecast::WASTE_RISK_PCT,
-        "{ev:?}"
-    );
-    assert!(f.waste_risks.is_empty(), "{:?}", f.waste_risks);
+    // Antigravity (Gemini) is its own provider: the 8% expiring is 8% of
+    // that lane's week, never halved over the idle Claude + GPT lane.
+    assert_eq!(f.swimlanes[0].group.as_deref(), Some("gemini"));
+    // (A little of it is still used in the hour before the reset.)
+    assert!((7.0..=8.0).contains(&ev.wasted_pct), "{ev:?}");
+    assert!(ev.wasted_pct > pill_router_planner::forecast::WASTE_RISK_PCT);
+    assert_eq!(f.waste_risks.len(), 1, "{:?}", f.waste_risks);
+    assert_eq!(f.waste_risks[0].group.as_deref(), Some("gemini"));
+    assert_eq!(f.waste_risks[0].predicted_unused_pct, ev.wasted_pct);
 }
 
 #[test]
@@ -710,9 +735,10 @@ fn flagged_family_refill_matches_capacity_next_unlock() {
         &Default::default(),
         &Default::default(),
     );
+    // The Gemini lane: its 5h refill brings back its 40% weekly room.
     let next = cap.provider(ag).unwrap().next_unlock.clone().unwrap();
     assert_eq!(next.at, now() + Duration::hours(3));
-    assert_eq!(next.adds_account_pct, 20.0);
+    assert_eq!(next.adds_account_pct, 40.0);
     // The flagged family's refill at +1h makes nothing usable.
     assert!(
         f.unlocks.iter().all(|u| u.at != now() + Duration::hours(1)),
@@ -1808,9 +1834,29 @@ fn claude_demand_never_reads_a_workspace_accounts_gemini_week() {
         &Default::default(),
         &shares,
     );
-    let cap = snap.provider(AG).unwrap();
-    assert_eq!(cap.usable_now_pct, pts[0].usable_pct_without);
-    assert_eq!(cap.week_left_pct, pts[0].without_resets);
+    // Each lane's hour 0 reads what that lane's snapshot reads.
+    assert_lanes_match_the_snapshot(&f, &snap);
+    let third = lane_cap(&snap, "claude_gpt");
+    // Only the full account's Claude + GPT room: the Workspace account is
+    // not in that lane at all.
+    assert_eq!(third.counts.total, 1);
+    assert_eq!(third.usable_now_pct, 70.0);
+}
+
+fn lane_cap<'a>(snap: &'a PoolCapacitySnapshot, lane: &str) -> &'a ProviderCapacity {
+    snap.providers
+        .iter()
+        .find(|p| p.provider == AG && p.group.as_deref() == Some(lane))
+        .unwrap_or_else(|| panic!("no {lane} lane"))
+}
+
+fn assert_lanes_match_the_snapshot(f: &DetailedForecast, snap: &PoolCapacitySnapshot) {
+    for lane in ["gemini", "claude_gpt"] {
+        let cap = lane_cap(snap, lane);
+        let p0 = &f.lane_series[&format!("antigravity:{lane}")][0];
+        assert_eq!(cap.usable_now_pct, p0.usable_pct_without, "{lane}: {p0:?}");
+        assert_eq!(cap.week_left_pct, p0.without_resets, "{lane}: {p0:?}");
+    }
 }
 
 #[test]
@@ -1840,11 +1886,120 @@ fn mixed_demand_never_lends_a_workspace_accounts_gemini_to_claude() {
         &Default::default(),
         &shares,
     );
-    let cap = snap.provider(AG).unwrap();
-    // Hour 0 reads what the snapshot reads.
-    assert_eq!(cap.usable_now_pct, pts[0].usable_pct_without);
-    assert_eq!(cap.week_left_pct, pts[0].without_resets);
-    // The Workspace account counts only its Gemini share: well under the
-    // ~92% that lending its Gemini week to the Claude half would read.
-    assert!(cap.usable_now_pct < 80.0, "{cap:?}");
+    assert!(pts[0].usable_pct_without < 100.0, "{:?}", pts[0]);
+    // Each lane's hour 0 reads what that lane's snapshot reads, and the
+    // Workspace account's Gemini week never reaches the Claude + GPT lane.
+    assert_lanes_match_the_snapshot(&f, &snap);
+    assert_eq!(lane_cap(&snap, "claude_gpt").usable_now_pct, 70.0);
+    assert_eq!(lane_cap(&snap, "claude_gpt").counts.total, 1);
+}
+
+/// A personal Ultra with Gemini spent and Claude + GPT full, beside an
+/// unmetered Google Workspace plan (only its excluded third-party marker).
+fn ultra_beside_unmetered_workspace() -> PlannerInput {
+    let mut ultra = AccountQuota::new("ultra", AG, now());
+    for (kind, fam, used, h) in [
+        (BucketKind::FamilyFiveHour, "gemini", 0.0, 2),
+        (BucketKind::FamilySevenDay, "gemini", 100.0, 30),
+        (BucketKind::FamilyFiveHour, "claude_gpt", 0.0, 2),
+        (BucketKind::FamilySevenDay, "claude_gpt", 0.0, 100),
+    ] {
+        ultra.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(kind, fam),
+            used,
+            Some(now() + Duration::hours(h)),
+        ));
+    }
+    let mut ws = AccountQuota::new("ws", AG, now());
+    ws.upsert_bucket(pill_router_core::quota::plan_not_included_marker(
+        "claude_gpt",
+    ));
+    let mut usage = flat_usage("acct:ultra", "gemini-4-neon", 1.0);
+    usage.extend(flat_usage("acct:ultra", "claude-opus-5-5", 1.0));
+    let mut i = input(
+        vec![
+            account("ultra", AG, "g1-ultra-tier"),
+            account("ws", AG, "ws-gemini-teams-premium-tier"),
+        ],
+        vec![ultra, ws],
+        vec![],
+        usage,
+    );
+    i.horizon_hours = Some(48);
+    i
+}
+
+#[test]
+fn antigravity_lanes_get_their_own_runway_series_and_swimlanes() {
+    let i = ultra_beside_unmetered_workspace();
+    let f = ag_only(&i, None);
+    // Two runways, one per lane; never a made-up covered Gemini week from
+    // the unmetered plan.
+    let lanes: Vec<Option<&str>> = f.runway.iter().map(|r| r.group.as_deref()).collect();
+    assert_eq!(lanes, vec![Some("gemini"), Some("claude_gpt")]);
+    let gem = &f.runway[0];
+    assert!(gem.has_demand);
+    assert_eq!(gem.runs_dry_at, Some(now()), "{gem:?}");
+    assert!(
+        gem.reason.starts_with("Antigravity (Gemini)"),
+        "{}",
+        gem.reason
+    );
+    let third = &f.runway[1];
+    assert!(third.has_demand);
+    assert_eq!(third.runs_dry_at, None, "{third:?}");
+    assert!(third.reason.starts_with("Antigravity (Third-party models)"));
+
+    // Lane series: Gemini reads 0% usable, third-party 100%.
+    let g = &f.lane_series["antigravity:gemini"];
+    let t = &f.lane_series["antigravity:claude_gpt"];
+    assert_eq!(g[0].usable_pct_without, 0.0, "{:?}", g[0]);
+    assert_eq!(t[0].usable_pct_without, 100.0, "{:?}", t[0]);
+    assert!(g[0].demand_usd > 0.0 && t[0].demand_usd > 0.0);
+
+    // Swimlanes: the Ultra once per lane; the Workspace plan never under
+    // third-party models (and has no Gemini window to chart).
+    let lanes: Vec<(&str, Option<&str>)> = f
+        .swimlanes
+        .iter()
+        .map(|s| (s.account_id.as_str(), s.group.as_deref()))
+        .collect();
+    assert!(lanes.contains(&("ultra", Some("gemini"))), "{lanes:?}");
+    assert!(lanes.contains(&("ultra", Some("claude_gpt"))), "{lanes:?}");
+    assert!(!lanes.contains(&("ws", Some("claude_gpt"))), "{lanes:?}");
+
+    // A lane asked for: its runway alone, no Workspace swimlane under
+    // third-party models.
+    let only = ag_only(&i, Some("claude_gpt"));
+    assert_eq!(only.runway.len(), 1);
+    assert_eq!(only.runway[0].group.as_deref(), Some("claude_gpt"));
+    assert!(only.lane_series.is_empty());
+    assert!(only.swimlanes.iter().all(|s| s.account_id != "ws"));
+
+    // The overview's lanes from the same runway.
+    let (world, calibration) = build_world(&i);
+    let snap = compute_capacity_with_demand(
+        &i,
+        &calibration,
+        &f.runway,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &world.demand.family_shares(),
+    );
+    let gem_cap = snap
+        .providers
+        .iter()
+        .find(|p| p.group.as_deref() == Some("gemini"))
+        .unwrap();
+    assert_eq!(gem_cap.usable_now_pct, 0.0);
+    assert_eq!(gem_cap.unmetered_accounts, 1);
+    assert_eq!(gem_cap.dry_at, Some(now()));
+    let third_cap = snap
+        .providers
+        .iter()
+        .find(|p| p.group.as_deref() == Some("claude_gpt"))
+        .unwrap();
+    assert_eq!(third_cap.usable_now_pct, 100.0);
+    assert_eq!(third_cap.counts.total, 1);
 }
