@@ -479,7 +479,8 @@ fn fill_missing_families(
 /// per-model quota only, never from the probe (its Gemini reading is not the
 /// plan's quota): the probe's Gemini windows are dropped, and the stored
 /// weekly windows are kept until they reset, and the per-model windows
-/// ([`unreset_gemini_windows`]) too while at least one of them shows any use.
+/// ([`unreset_gemini_windows`]) too while at least one of them shows any use
+/// or is blocked by `VALIDATION_REQUIRED`.
 fn preserve_summary_layout(
     prior: &[QuotaBucket],
     probe: Vec<QuotaBucket>,
@@ -1710,8 +1711,8 @@ impl AntigravityPoller {
                     Some(gemini) => gemini,
                     // No endpoint answered the per-model read: the windows
                     // already known stay until they reset while at least one
-                    // shows any use (a failed read never frees a spent
-                    // window).
+                    // shows any use or is blocked by `VALIDATION_REQUIRED`
+                    // (a failed read never frees a spent or blocked window).
                     None if answered => self.stored_gemini_windows(account),
                     None => Vec::new(),
                 };
@@ -4615,7 +4616,7 @@ mod tests {
     }
 
     #[test]
-    fn unreset_gemini_windows_keep_nothing_unless_one_is_spent() {
+    fn unreset_gemini_windows_keep_nothing_unless_one_is_spent_or_blocked() {
         let now = time("2030-06-01T00:00:00Z");
         let keys = |prior: Vec<QuotaBucket>| -> Vec<(String, f64)> {
             unreset_gemini_windows(&prior, now)
