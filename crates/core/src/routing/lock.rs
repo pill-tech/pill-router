@@ -66,6 +66,12 @@ pub enum LockChange<'a> {
         target: &'a str,
         lock: &'a QuotaLock,
     },
+    /// Every lock and streak whose key starts with `prefix` was just dropped
+    /// ([`QuotaLockTable::clear_prefix`]). Sent once per call, after the
+    /// [`LockChange::Cleared`] of each lock it removed, and also when it
+    /// removed none: state kept beside the table under those keys (such as
+    /// counters of a lock not installed yet) can be dropped with them.
+    PrefixCleared { prefix: &'a str },
 }
 
 /// Told about every lock install and early release (never about a lock
@@ -75,16 +81,21 @@ pub trait LockObserver: Send + Sync {
     fn on_change(&self, change: LockChange<'_>);
 }
 
+/// The table's observers, told in the order they were added.
 #[derive(Default)]
-struct ObserverSlot(RwLock<Option<Arc<dyn LockObserver>>>);
+struct Observers(RwLock<Vec<Arc<dyn LockObserver>>>);
 
-impl std::fmt::Debug for ObserverSlot {
+impl Observers {
+    /// A copy of the list, so no observer runs under the list's lock (an
+    /// observer may then add another without deadlocking).
+    fn current(&self) -> Vec<Arc<dyn LockObserver>> {
+        self.0.read().clone()
+    }
+}
+
+impl std::fmt::Debug for Observers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.read().is_some() {
-            "Some(LockObserver)"
-        } else {
-            "None"
-        })
+        write!(f, "{} LockObserver(s)", self.0.read().len())
     }
 }
 
@@ -92,7 +103,7 @@ impl std::fmt::Debug for ObserverSlot {
 pub struct QuotaLockTable {
     locks: RwLock<HashMap<String, QuotaLock>>,
     streaks: RwLock<HashMap<String, TransientStreak>>,
-    observer: ObserverSlot,
+    observers: Observers,
 }
 
 impl QuotaLockTable {
@@ -100,29 +111,29 @@ impl QuotaLockTable {
         Self::default()
     }
 
-    /// Report every later lock install and early release to `observer`
-    /// (replacing any earlier one).
-    pub fn set_observer(&self, observer: Arc<dyn LockObserver>) {
-        *self.observer.0.write() = Some(observer);
+    /// Report every later lock change to `observer` too, after the
+    /// observers added before it. Each change reaches every observer in that
+    /// order, always with the table's own locks released.
+    pub fn add_observer(&self, observer: Arc<dyn LockObserver>) {
+        self.observers.0.write().push(observer);
+    }
+
+    /// Tell every observer each of `changes`, in order: one change reaches
+    /// all observers (in the order they were added) before the next.
+    fn notify(&self, changes: &[LockChange<'_>]) {
+        if changes.is_empty() {
+            return;
+        }
+        let observers = self.observers.current();
+        for c in changes {
+            for o in &observers {
+                o.on_change(*c);
+            }
+        }
     }
 
     fn notify_installed(&self, target: &str, lock: &QuotaLock) {
-        let o = self.observer.0.read().clone();
-        if let Some(o) = o {
-            o.on_change(LockChange::Installed { target, lock });
-        }
-    }
-
-    fn notify_cleared(&self, removed: &[(String, QuotaLock)]) {
-        if removed.is_empty() {
-            return;
-        }
-        let o = self.observer.0.read().clone();
-        if let Some(o) = o {
-            for (target, lock) in removed {
-                o.on_change(LockChange::Cleared { target, lock });
-            }
-        }
+        self.notify(&[LockChange::Installed { target, lock }]);
     }
 
     /// Install (or extend) a lock. A newer rejection never shortens a lock, and
@@ -245,7 +256,10 @@ impl QuotaLockTable {
         let Some(lock) = removed else {
             return false;
         };
-        self.notify_cleared(&[(target.to_string(), lock)]);
+        self.notify(&[LockChange::Cleared {
+            target,
+            lock: &lock,
+        }]);
         true
     }
 
@@ -304,7 +318,9 @@ impl QuotaLockTable {
     }
 
     /// Clear every lock and streak whose key starts with `prefix`, such as
-    /// all of one account's per-model locks (`acct:{id}:`).
+    /// all of one account's per-model locks (`acct:{id}:`). Observers see a
+    /// [`LockChange::Cleared`] per lock removed, then one
+    /// [`LockChange::PrefixCleared`].
     pub fn clear_prefix(&self, prefix: &str) {
         let mut removed = Vec::new();
         self.locks.write().retain(|k, l| {
@@ -316,7 +332,12 @@ impl QuotaLockTable {
         });
         self.streaks.write().retain(|k, _| !k.starts_with(prefix));
         removed.sort_by(|a, b| a.0.cmp(&b.0));
-        self.notify_cleared(&removed);
+        let mut changes: Vec<LockChange<'_>> = removed
+            .iter()
+            .map(|(target, lock)| LockChange::Cleared { target, lock })
+            .collect();
+        changes.push(LockChange::PrefixCleared { prefix });
+        self.notify(&changes);
     }
 }
 
@@ -557,6 +578,7 @@ mod tests {
                     format!("+{target} {:?} {}", lock.kind, lock.reason)
                 }
                 LockChange::Cleared { target, lock } => format!("-{target} {}", lock.reason),
+                LockChange::PrefixCleared { prefix } => format!("-{prefix}*"),
             };
             self.0.lock().push(line);
         }
@@ -566,7 +588,7 @@ mod tests {
     fn the_observer_sees_installs_changes_and_releases_once_each() {
         let table = QuotaLockTable::new();
         let seen = Arc::new(Seen::default());
-        table.set_observer(seen.clone());
+        table.add_observer(seen.clone());
         table.observe_rejection("acct:a", LockKind::Transient, t(0), t(30), "429");
         // The same lock again changes nothing: not reported.
         table.observe_rejection("acct:a", LockKind::Transient, t(1), t(30), "429");
@@ -592,9 +614,75 @@ mod tests {
                 "+acct:a:n Hard plan",
                 "-acct:a:m plan",
                 "-acct:a:n plan",
+                "-acct:a:*",
                 "+acct:b Hard q",
                 "-acct:b q",
             ]
         );
+    }
+
+    /// Logs every change it sees under its name into a shared journal.
+    struct Named(&'static str, Arc<parking_lot::Mutex<Vec<String>>>);
+
+    impl LockObserver for Named {
+        fn on_change(&self, change: LockChange<'_>) {
+            let what = match change {
+                LockChange::Installed { target, .. } => format!("+{target}"),
+                LockChange::Cleared { target, .. } => format!("-{target}"),
+                LockChange::PrefixCleared { prefix } => format!("-{prefix}*"),
+            };
+            self.1.lock().push(format!("{} {what}", self.0));
+        }
+    }
+
+    #[test]
+    fn every_observer_sees_every_change_in_the_order_they_were_added() {
+        let table = QuotaLockTable::new();
+        let journal = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        table.add_observer(Arc::new(Named("one", journal.clone())));
+        table.add_observer(Arc::new(Named("two", journal.clone())));
+        table.observe_rejection("acct:a:m", LockKind::Transient, t(0), t(30), "x");
+        table.observe_rejection("acct:a:n", LockKind::Hard, t(0), t(60), "y");
+        table.clear("acct:a:m");
+        table.clear_prefix("acct:a:");
+        // A prefix clear that removes nothing is still reported once.
+        table.clear_prefix("acct:z:");
+        assert_eq!(
+            *journal.lock(),
+            [
+                "one +acct:a:m",
+                "two +acct:a:m",
+                "one +acct:a:n",
+                "two +acct:a:n",
+                "one -acct:a:m",
+                "two -acct:a:m",
+                "one -acct:a:n",
+                "two -acct:a:n",
+                "one -acct:a:*",
+                "two -acct:a:*",
+                "one -acct:z:*",
+                "two -acct:z:*",
+            ]
+        );
+    }
+
+    /// Reads the table from inside `on_change`, as the contract allows.
+    struct Reader(Arc<QuotaLockTable>, parking_lot::Mutex<usize>);
+
+    impl LockObserver for Reader {
+        fn on_change(&self, _: LockChange<'_>) {
+            let _ = self.0.snapshot(t(0));
+            *self.1.lock() += 1;
+        }
+    }
+
+    #[test]
+    fn observers_run_with_the_tables_locks_released() {
+        let table = Arc::new(QuotaLockTable::new());
+        let reader = Arc::new(Reader(table.clone(), parking_lot::Mutex::new(0)));
+        table.add_observer(reader.clone());
+        table.observe_rejection("acct:a:m", LockKind::Hard, t(0), t(60), "x");
+        table.clear_prefix("acct:a:");
+        assert_eq!(*reader.1.lock(), 3);
     }
 }
