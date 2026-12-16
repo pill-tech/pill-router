@@ -3021,6 +3021,11 @@ pre.snippet {
   font-size: 13px;
   color: var(--mu);
 }
+.drw-email {
+  margin: 2px 0 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
 .drw-state {
   display: flex;
   flex-wrap: wrap;

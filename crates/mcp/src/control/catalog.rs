@@ -170,6 +170,15 @@ impl ControlPlane {
             "provider": acct.provider,
             "label": acct.label,
             "plan_tier": acct.plan_tier.trim(),
+            // A just-signed-in Workspace account whose plan still reads as free.
+            "plan_tier_pending": pill_router_acp::account_identity::workspace_tier_pending(
+                &self.db,
+                id,
+                &acct.plan_tier,
+                now,
+            ),
+            // Operator metadata for the portal only (never on the data plane).
+            "email": pill_router_acp::account_identity::account_email(&self.db, id),
             "enabled": acct.enabled,
             "routing_priority": self.router.priorities().get(id),
             "http_oauth_enabled": acct.http_oauth_enabled,

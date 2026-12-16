@@ -1739,3 +1739,112 @@ fn a_group_reads_demand_filed_under_its_codename() {
         assert!(f.runway[0].has_demand, "{g}");
     }
 }
+
+/// A full Antigravity account doing Claude work, and a Google Workspace
+/// account with only a fresh weekly `gemini` window (no 5h window, no
+/// `claude_gpt` family at all).
+fn workspace_beside_ultra_input() -> PlannerInput {
+    let mut full = AccountQuota::new("full", AG, now());
+    for (kind, fam, used, h) in [
+        (BucketKind::FamilyFiveHour, "claude_gpt", 20.0, 3),
+        (BucketKind::FamilySevenDay, "claude_gpt", 30.0, 100),
+        (BucketKind::FamilyFiveHour, "gemini", 0.0, 3),
+        (BucketKind::FamilySevenDay, "gemini", 0.0, 100),
+    ] {
+        full.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(kind, fam),
+            used,
+            Some(now() + Duration::hours(h)),
+        ));
+    }
+    let mut ws = AccountQuota::new("ws", AG, now());
+    ws.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+        0.0,
+        Some(now() + Duration::hours(100)),
+    ));
+    let mut i = input(
+        vec![
+            account("full", AG, "g1-ultra-tier"),
+            account("ws", AG, "ws-gemini-teams-premium-tier"),
+        ],
+        vec![full, ws],
+        vec![],
+        flat_usage("acct:full", "claude-opus-5-5", 1.0),
+    );
+    i.horizon_hours = Some(24);
+    i
+}
+
+#[test]
+fn claude_demand_never_reads_a_workspace_accounts_gemini_week() {
+    let i = workspace_beside_ultra_input();
+    let f = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            provider: Some(AG),
+            ..Default::default()
+        },
+    );
+    let pts = &f.series[&AG];
+    for p in pts {
+        assert!(p.usable_pct_without.is_finite(), "{p:?}");
+        assert!(p.without_resets.is_finite(), "{p:?}");
+    }
+    // Only the full account's Claude + GPT room counts.
+    assert!(pts[0].usable_pct_without < 100.0, "{:?}", pts[0]);
+    assert!(pts[0].without_resets < 100.0, "{:?}", pts[0]);
+
+    // Hour 0 reads what the overview's snapshot reads.
+    let (world, calibration) = build_world(&i);
+    let shares = world.demand.family_shares();
+    let snap = compute_capacity_with_demand(
+        &i,
+        &calibration,
+        &f.runway,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &shares,
+    );
+    let cap = snap.provider(AG).unwrap();
+    assert_eq!(cap.usable_now_pct, pts[0].usable_pct_without);
+    assert_eq!(cap.week_left_pct, pts[0].without_resets);
+}
+
+#[test]
+fn mixed_demand_never_lends_a_workspace_accounts_gemini_to_claude() {
+    let mut i = workspace_beside_ultra_input();
+    // Even Claude + GPT and Gemini work on the full account.
+    i.usage
+        .extend(flat_usage("acct:full", "gemini-4-flash", 1.0));
+    let f = build_detailed_forecast(
+        &i,
+        &[],
+        &ForecastOptions {
+            provider: Some(AG),
+            ..Default::default()
+        },
+    );
+    let pts = &f.series[&AG];
+    let (world, calibration) = build_world(&i);
+    let shares = world.demand.family_shares();
+    assert!(shares[&AG].len() >= 2, "{shares:?}");
+    let snap = compute_capacity_with_demand(
+        &i,
+        &calibration,
+        &f.runway,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &shares,
+    );
+    let cap = snap.provider(AG).unwrap();
+    // Hour 0 reads what the snapshot reads.
+    assert_eq!(cap.usable_now_pct, pts[0].usable_pct_without);
+    assert_eq!(cap.week_left_pct, pts[0].without_resets);
+    // The Workspace account counts only its Gemini share: well under the
+    // ~92% that lending its Gemini week to the Claude half would read.
+    assert!(cap.usable_now_pct < 80.0, "{cap:?}");
+}

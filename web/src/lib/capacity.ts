@@ -183,14 +183,43 @@ export interface Segment {
   week: BarFill
 }
 
+const isGeminiFamily = (f: string) => f === "gemini" || f === "gemini_argon"
+
+/**
+ * Whether a polled Antigravity account reporting the families `reported` provably has no quota for `family`.
+ * Mirrors the router's `antigravity_family_missing`: nothing is missing before the first poll, flagship Gemini
+ * (`gemini_argon`) draws on a reported `gemini` window, and Gemini is never missing on an account that reports
+ * no Gemini window at all (a quota summary that hid the group says nothing about it).
+ */
+export function familyMissing(reported: string[], family: string): boolean {
+  const rep = reported.map((r) => r.toLowerCase())
+  const fam = family.toLowerCase()
+  if (rep.length === 0 || rep.includes(fam)) return false
+  if (fam === "gemini_argon" && rep.includes("gemini")) return false
+  if (isGeminiFamily(fam) && !rep.some(isGeminiFamily)) return false
+  return true
+}
+
+/** Whether `a` is a polled Antigravity account with no quota for `group` at all. */
+function lacksGroup(a: AccountCapacity, group: string): boolean {
+  return a.provider === "antigravity" && familyMissing(a.families.map((f) => f.family), group)
+}
+
 /**
  * An account read for one model group (Antigravity family): that family's windows and usable share, as the
- * provider figures read it when the group carries the demand. A disabled, signed-out, locked or resting account
- * keeps nothing usable. An account that does not report the group stays as it is.
+ * provider figures read it when the group carries the demand (flagship Gemini read from `gemini` when the account
+ * reports no `gemini_argon` window). A disabled, signed-out, locked or resting account keeps nothing usable. An
+ * account that provably lacks the group has nothing for it; one that merely does not report it stays as it is.
  */
 export function groupView(a: AccountCapacity, group: string): AccountCapacity {
-  const f = a.families.find((x) => x.family.toLowerCase() === group.toLowerCase())
-  if (!f) return a
+  const g = group.toLowerCase()
+  const reported = a.families.map((x) => x.family.toLowerCase())
+  const key = g === "gemini_argon" && !reported.includes(g) ? "gemini" : g
+  const f = a.families.find((x) => x.family.toLowerCase() === key)
+  if (!f) {
+    if (!lacksGroup(a, g)) return a
+    return { ...a, short_left_pct: null, short_resets_at: null, week_left_pct: 0, week_resets_at: null, usable_now_pct: 0, trapped_week_pct: 0 }
+  }
   const gated = isResting(a) || a.state === "disabled" || a.state === "needs_signin" || a.state === "locked"
   const usable = gated ? 0 : clamp(f.usable_now_pct)
   return {
@@ -206,10 +235,13 @@ export function groupView(a: AccountCapacity, group: string): AccountCapacity {
 
 /**
  * Segments of a provider's pool strips: every enabled account, sized by plan weight, in the same order for both
- * strips. With an active group, each account is read for that group ({@link groupView}).
+ * strips. With an active group, each account is read for that group ({@link groupView}), and an account that
+ * provably lacks it (a Workspace plan under Claude + GPT demand) is left out, as the router's pool figures leave it.
  */
 export function poolSegments(accounts: AccountCapacity[], activeGroup?: string | null): Segment[] {
-  const on = accounts.filter((a) => a.enabled).map((a) => (activeGroup ? groupView(a, activeGroup) : a))
+  const on = accounts
+    .filter((a) => a.enabled && !(activeGroup && lacksGroup(a, activeGroup)))
+    .map((a) => (activeGroup ? groupView(a, activeGroup) : a))
   const total = on.reduce((s, a) => s + a.tier_weight, 0)
   if (total <= 0) return []
   return on.map((a) => ({
@@ -236,22 +268,34 @@ export function tierWeight(tier: string): number {
   const t = tier.trim().toLowerCase().replace(/-/g, "_")
   const known: Record<string, number> = {
     free: 0.2,
+    free_tier: 0.2,
     "": 1,
     pro: 1,
     plus: 1,
     standard: 1,
     individual: 1,
+    g1_pro_tier: 1,
+    g1_pro: 1,
+    ws_gemini_teams_standard_tier: 1,
+    ws_gemini_teams_standard: 1,
     team: 1.5,
     business: 2,
     enterprise: 2,
     max_5x: 5,
     max5x: 5,
     max: 5,
+    promax: 5,
+    pro_max: 5,
     max_20x: 20,
     max20x: 20,
     ultra: 10,
+    g1_ultra_tier: 10,
+    g1_ultra: 10,
+    ai_ultra: 10,
+    ws_gemini_teams_premium_tier: 10,
+    ws_gemini_teams_premium: 10,
   }
-  if (t in known) return known[t]!
+  if (Object.hasOwn(known, t)) return known[t]!
   const n = Number(t.replace(/x$/, "").split("_").pop())
   return Number.isFinite(n) && n > 0 ? n : 1
 }
@@ -328,6 +372,16 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     shortResets = soonest(families.map((f) => f.short_resets_at))
     weekResets = soonest(families.map((f) => f.week_resets_at))
     usable = families.reduce((s, f) => s + (f.eligible ? f.usable_now_pct : 0), 0) / families.length
+    // The window bounding the tightest family, named as the router names it (families in name order, the 5h
+    // window only when it holds less than the week): a weekly-only family is bound by its week.
+    const familyUsable = (f: FamilyCapacity) => (f.eligible ? f.usable_now_pct : 0)
+    const tightest = [...families]
+      .sort((x, y) => (x.family < y.family ? -1 : x.family > y.family ? 1 : 0))
+      .reduce<FamilyCapacity | null>((t, f) => (t && familyUsable(t) <= familyUsable(f) ? t : f), null)
+    if (tightest) {
+      const five = (tightest.short_left_pct ?? 100) < (tightest.week_left_pct ?? 100)
+      binding = `${five ? "family_five_hour" : "family_seven_day"}:${tightest.family}`
+    }
     const room = (f: FamilyCapacity) => (f.week_left_pct ?? 100) > 0
     if (families.every((f) => !room(f))) {
       state = "week_spent"

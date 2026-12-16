@@ -14,7 +14,9 @@ use pill_router_core::routing::RoutingPriority;
 use crate::calibration::{
     Calibration, CalibrationSource, TierCalibration, WindowKind, nominal_tier_weight, tier_key,
 };
-use crate::capacity::{ModelGroupCapacity, compute_capacity_with_priorities, family_share};
+use crate::capacity::{
+    ModelGroupCapacity, compute_capacity_with_priorities, family_share, missing_demand_share,
+};
 use crate::demand::{FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, StreamKey};
 use crate::optimizer::{
     Objective, build_world, enabled_and_signed_in, plan_run, runway, runway_summary,
@@ -757,6 +759,33 @@ fn lane_reads(a: &SimAccount, group: Option<&str>) -> Option<Vec<LaneRead>> {
     (!picked.is_empty()).then(|| picked.into_iter().map(read).collect())
 }
 
+/// The families a quota-backed Antigravity account's lanes name.
+fn lane_families(a: &SimAccount) -> impl Iterator<Item = &str> + Clone {
+    a.lanes.iter().filter_map(|l| l.scope.as_deref())
+}
+
+/// [`missing_demand_share`] of an Antigravity account's lanes.
+fn lane_missing_share(a: &SimAccount, shares: &BTreeMap<String, f64>) -> f64 {
+    if a.provider != SubscriptionProvider::Antigravity {
+        return 0.0;
+    }
+    missing_demand_share(lane_families(a), shares)
+}
+
+/// Whether an Antigravity account's lanes all name families that carry none
+/// of the provider's demand (`shares`) while it provably lacks a demanded
+/// one: it serves none of that demand (the capacity snapshot's rule).
+fn serves_no_demand(a: &SimAccount, shares: &BTreeMap<String, f64>, argon: bool) -> bool {
+    a.provider == SubscriptionProvider::Antigravity
+        && !a.lanes.is_empty()
+        && a.lanes.iter().all(|l| {
+            l.scope
+                .as_deref()
+                .is_some_and(|s| family_share(shares, s, argon) <= 0.0)
+        })
+        && lane_missing_share(a, shares) > 0.0
+}
+
 /// `(state, usable_pct, week_left_pct)` of an account at one traced hour.
 ///
 /// Without a group, an Antigravity account reads every family; with
@@ -774,6 +803,7 @@ fn account_read(
         .into_iter()
         .map(|r| (r, 1.0))
         .collect();
+    let mut missing = 0.0;
     if let Some((shares, argon)) = shares.filter(|_| group.is_none()) {
         let share = |r: &LaneRead| {
             a.lanes[r.0]
@@ -787,9 +817,11 @@ fn account_read(
                 .into_iter()
                 .filter_map(|(r, _)| share(&r).map(|w| (r, w)))
                 .collect();
+            // Demand on families it provably lacks is room it does not have.
+            missing = lane_missing_share(a, shares);
         }
     }
-    let n: f64 = reads.iter().map(|(_, w)| w).sum();
+    let n: f64 = reads.iter().map(|(_, w)| w).sum::<f64>() + missing;
     let usable_of = |r: &LaneRead| r.1.unwrap_or(100.0).min(r.2.unwrap_or(100.0));
     let usable = reads.iter().map(|(r, w)| w * usable_of(r)).sum::<f64>() / n;
     let week = reads
@@ -849,6 +881,16 @@ fn tally(
         // Only quota-backed lanes weigh by demand: an account not polled yet
         // carries the simulator's default families, not its own.
         let shares = shares.filter(|_| m.backed).map(|s| (s, m.argon));
+        // Like the capacity snapshot: a polled account reporting none of the
+        // demanded families (a weekly-only Workspace plan under `claude_gpt`
+        // demand) serves none of it and stays out of the pool's figures.
+        if group.is_none() && shares.is_some_and(|(s, argon)| serves_no_demand(a, s, argon)) {
+            // Enabled and signed in, but nothing it can serve right now.
+            if a.active {
+                t.active += 1;
+            }
+            continue;
+        }
         let Some((state, usable, week)) = account_read(a, group, shares) else {
             continue;
         };

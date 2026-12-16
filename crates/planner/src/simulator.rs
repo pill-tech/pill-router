@@ -1219,16 +1219,32 @@ pub fn build_accounts_with_locks_and_priorities(
                     .unwrap_or_default();
                 families.sort();
                 families.dedup();
-                if families.is_empty() {
+                // A polled account models exactly the windows it reports: a
+                // Google Workspace plan reporting only a weekly `gemini`
+                // window gets no 5h window and no `claude_gpt` lane, so it
+                // never serves demand it has no quota for. An account never
+                // polled assumes every family with both windows fresh.
+                let polled_families = !families.is_empty();
+                if !polled_families {
                     families = ANTIGRAVITY_DEFAULT_FAMILIES
                         .iter()
                         .map(|s| s.to_string())
                         .collect();
                 }
                 for f in families {
+                    let five = find(BucketKind::FamilyFiveHour, Some(&f));
+                    let week = find(BucketKind::FamilySevenDay, Some(&f));
+                    let (five, week) = if polled_families {
+                        (
+                            five.map(|b| Window::from_bucket(b, cap5, now, 5)),
+                            week.map(|b| Window::from_bucket(b, cap7, now, 168)),
+                        )
+                    } else {
+                        (Some(win(five, cap5, 5)), Some(win(week, cap7, 168)))
+                    };
                     lanes.push(Lane {
-                        five: Some(win(find(BucketKind::FamilyFiveHour, Some(&f)), cap5, 5)),
-                        week: Some(win(find(BucketKind::FamilySevenDay, Some(&f)), cap7, 168)),
+                        five,
+                        week,
                         scope: Some(f),
                         draws_base: false,
                     });
@@ -1656,6 +1672,105 @@ pub(crate) mod tests {
         // Only Antigravity falls back between families.
         let codex = account("cx", SubscriptionProvider::Codex, 100.0, 0.0, 100);
         assert_eq!(codex.lane_for(&Some("gemini_argon".into())), Some(0));
+    }
+
+    fn ag_config(id: &str) -> AccountConfig {
+        AccountConfig {
+            id: id.into(),
+            provider: SubscriptionProvider::Antigravity,
+            label: String::new(),
+            enabled: true,
+            http_oauth_enabled: false,
+            plan_tier: "pro".into(),
+            priority: 0,
+            weight: 1,
+        }
+    }
+
+    /// A Google Workspace Antigravity account: one weekly `gemini` window,
+    /// no 5h window and no `claude_gpt` family at all.
+    fn workspace_quota(id: &str, used: f64) -> AccountQuota {
+        let mut q = AccountQuota::new(id, SubscriptionProvider::Antigravity, t0());
+        q.upsert_bucket(QuotaBucket::new(
+            pill_router_core::quota::BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            used,
+            Some(t0() + Duration::hours(72)),
+        ));
+        q
+    }
+
+    #[test]
+    fn polled_antigravity_accounts_model_only_the_windows_they_report() {
+        let cal = Calibration::default();
+        let built = build_accounts(
+            &[ag_config("ws"), ag_config("new")],
+            &[workspace_quota("ws", 40.0)],
+            &cal,
+            t0(),
+        );
+        let ws = &built[0];
+        assert_eq!(ws.lanes.len(), 1, "no fabricated family");
+        let lane = &ws.lanes[0];
+        assert_eq!(lane.scope.as_deref(), Some("gemini"));
+        assert!(lane.five.is_none(), "no fabricated 5h window");
+        let week = lane.week.as_ref().unwrap();
+        assert!((week.used_frac() - 0.4).abs() < 1e-9);
+        assert_eq!(week.resets_at, t0() + Duration::hours(72));
+        assert_eq!(week.period_hours, 168);
+        assert_eq!(ws.lane_for(&Some("claude_gpt".into())), None);
+        assert_eq!(ws.lane_for(&Some("gemini".into())), Some(0));
+        assert_eq!(ws.lane_for(&Some("gemini_argon".into())), Some(0));
+        assert_eq!(ws.week_reset(), Some(t0() + Duration::hours(72)));
+        // A never-polled account still assumes every family, both windows fresh.
+        let fresh = &built[1];
+        assert_eq!(fresh.lanes.len(), ANTIGRAVITY_DEFAULT_FAMILIES.len());
+        for l in &fresh.lanes {
+            assert!(l.five.is_some() && l.week.is_some());
+        }
+        assert!(fresh.lane_for(&Some("claude_gpt".into())).is_some());
+    }
+
+    #[test]
+    fn a_weekly_only_gemini_account_serves_gemini_and_never_claude_gpt() {
+        let ag = SubscriptionProvider::Antigravity;
+        let accounts = build_accounts(
+            &[ag_config("ws")],
+            &[workspace_quota("ws", 40.0)],
+            &Calibration::default(),
+            t0(),
+        );
+        let gemini = StreamKey {
+            provider: ag,
+            scope: Some("gemini".into()),
+        };
+        let claude = StreamKey {
+            provider: ag,
+            scope: Some("claude_gpt".into()),
+        };
+        let world = World {
+            start: t0(),
+            hours: 3,
+            accounts,
+            grants: vec![],
+            demand: flat_demand(&[(gemini, 1.0), (claude, 2.0)], 3),
+            api_fallback_available: true,
+            api_fallback_by_provider: BTreeMap::new(),
+            dry_spill_threshold_usd: 0.0,
+        };
+        let r = world.simulate(&world.empty_schedule(), true);
+        // Every `claude_gpt` dollar spills; Gemini is served from the week.
+        assert!(
+            (r.api_fallback_usd - 6.0).abs() < 1e-6,
+            "{}",
+            r.api_fallback_usd
+        );
+        let s = &r.providers[&ag];
+        assert!(s.remaining_pct.iter().all(|p| p.is_finite()));
+        let at2 = &r.trace.unwrap()[2][0];
+        assert!(at2.lanes[0].five.is_none());
+        let week = at2.lanes[0].week.as_ref().unwrap();
+        let cap = week.cap_usd;
+        assert!((week.used_usd - (0.4 * cap + 2.0)).abs() < 1e-6);
     }
 
     /// A Claude-shaped account: shared 5h + base week, plus `opus` and

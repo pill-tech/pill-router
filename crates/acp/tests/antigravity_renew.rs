@@ -2986,3 +2986,568 @@ async fn status_command_mode_stops_at_a_credential_whose_renewal_was_rejected() 
     assert!(mock.posts.lock().is_empty(), "no renewal");
     assert!(cc.calls.lock().is_empty(), "no Cloud Code call");
 }
+
+// ---- Google Workspace plans, pending plan reads and account email ----
+
+use pill_router_acp::account_identity::{
+    META_EMAIL, META_WORKSPACE_DOMAIN, META_WORKSPACE_TIER_PENDING,
+};
+use pill_router_acp::signin::WorkspaceTierRetry;
+
+const PREMIUM: &str = "ws-gemini-teams-premium-tier";
+const WS_DOMAIN: &str = "workspace.example.invalid";
+/// The callback Google redirects a Workspace account to (`hd=` names its domain).
+const WS_CALLBACK: &str =
+    "http://localhost:51121/oauth-callback?code=agcode&hd=workspace.example.invalid";
+/// An id token payload `{"email": "person@workspace.example.invalid",
+/// "hd": "workspace.example.invalid", "sub": "sub-ws-1"}` (unsigned: only
+/// non-secret claims are read).
+const WS_ID_TOKEN: &str = "h.eyJlbWFpbCI6InBlcnNvbkB3b3Jrc3BhY2UuZXhhbXBsZS5pbnZhbGlkIiwiaGQiOiJ3b3Jrc3BhY2UuZXhhbXBsZS5pbnZhbGlkIiwic3ViIjoic3ViLXdzLTEifQ.s";
+
+fn ms(n: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(n)
+}
+
+fn assist(tier: &str) -> Value {
+    json!({"cloudaicompanionProject": "p-ws", "currentTier": {"id": tier}})
+}
+
+fn meta(e: &Env, id: &str, key: &str) -> Option<String> {
+    e.db.account_meta(id, key).unwrap()
+}
+
+fn plan_of(e: &Env, id: &str) -> String {
+    e.config.current().account(id).unwrap().plan_tier.clone()
+}
+
+/// Wait (at most five seconds) until `done` holds.
+async fn eventually(mut done: impl FnMut() -> bool) {
+    for _ in 0..250 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(ms(20)).await;
+    }
+    assert!(done(), "condition never held");
+}
+
+#[tokio::test]
+async fn onboarding_rereads_the_plan_the_new_project_shows() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    // Before onboarding Google offers only the managed tier and names no plan.
+    cc.queue(
+        LOAD_PATH,
+        200,
+        json!({"allowedTiers": [{"id": "free-tier", "isDefault": true}]}),
+    );
+    cc.reply(
+        ONBOARD_PATH,
+        200,
+        json!({"done": true, "response": {"cloudaicompanionProject": {"id": "p-ws"}}}),
+    );
+    // Once the project exists, the paid Workspace plan shows.
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-ws", "currentTier": {"id": "free-tier"},
+               "paidTier": {"id": PREMIUM}}),
+    );
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    sign_in_reply(&mock, "new-at", "rt-new");
+
+    let m = signin_manager(&e, &base);
+    let s = m.start_signin(AG, "Fresh").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(r.plan_tier.as_deref(), Some(PREMIUM), "{r:?}");
+    assert!(!r.plan_tier_pending);
+    assert_eq!(plan_of(&e, "ag-fresh"), PREMIUM);
+    assert_eq!(cc.calls_to(ONBOARD_PATH).len(), 1);
+    // One read before onboarding, one after it.
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 2);
+    assert_eq!(meta_project(&e, "ag-fresh").as_deref(), Some("p-ws"));
+
+    // A later poll with the project known asks only once again.
+    let lp = poll_loop(&e);
+    let h = lp.account_health_check("ag-fresh").await.unwrap();
+    assert_eq!(h.status, "active", "{h:?}");
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 3);
+    assert_eq!(cc.calls_to(ONBOARD_PATH).len(), 1);
+}
+
+#[tokio::test]
+async fn a_workspace_signin_rereads_a_free_plan_once_before_answering() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.queue(LOAD_PATH, 200, assist("free-tier"));
+    cc.reply(LOAD_PATH, 200, assist(PREMIUM));
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    sign_in_reply(&mock, "new-at", "rt-new");
+
+    let m = signin_manager(&e, &base).with_workspace_tier_retry(WorkspaceTierRetry {
+        inline: std::time::Duration::ZERO,
+        background: vec![],
+    });
+    let s = m.start_signin(AG, "Workspace").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, WS_CALLBACK).await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(r.plan_tier.as_deref(), Some(PREMIUM), "{r:?}");
+    assert!(!r.plan_tier_pending, "{r:?}");
+    assert_eq!(plan_of(&e, "ag-workspace"), PREMIUM);
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 2);
+    assert_eq!(
+        meta(&e, "ag-workspace", META_WORKSPACE_DOMAIN).as_deref(),
+        Some(WS_DOMAIN)
+    );
+    assert_eq!(meta(&e, "ag-workspace", META_WORKSPACE_TIER_PENDING), None);
+}
+
+#[tokio::test]
+async fn a_workspace_plan_still_free_is_pending_until_a_background_poll_reads_it() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    // The first probe and the re-read inside the sign-in both say free.
+    cc.queue(LOAD_PATH, 200, assist("free-tier"));
+    cc.queue(LOAD_PATH, 200, assist("free-tier"));
+    cc.reply(LOAD_PATH, 200, assist(PREMIUM));
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    sign_in_reply(&mock, "new-at", "rt-new");
+
+    let m = signin_manager(&e, &base).with_workspace_tier_retry(WorkspaceTierRetry {
+        inline: std::time::Duration::ZERO,
+        background: vec![ms(300), ms(600)],
+    });
+    let s = m.start_signin(AG, "Workspace").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, WS_CALLBACK).await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(r.plan_tier.as_deref(), Some("free-tier"), "{r:?}");
+    assert!(r.plan_tier_pending, "{r:?}");
+    assert!(meta(&e, "ag-workspace", META_WORKSPACE_TIER_PENDING).is_some());
+    assert_eq!(plan_of(&e, "ag-workspace"), "free-tier");
+
+    // The first background poll reads the paid plan: written, pending over,
+    // and no further poll.
+    eventually(|| plan_of(&e, "ag-workspace") == PREMIUM).await;
+    eventually(|| meta(&e, "ag-workspace", META_WORKSPACE_TIER_PENDING).is_none()).await;
+    tokio::time::sleep(ms(500)).await;
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 3);
+}
+
+#[tokio::test]
+async fn a_workspace_pending_plan_ends_after_the_last_background_poll() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(LOAD_PATH, 200, assist("free-tier"));
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    sign_in_reply(&mock, "new-at", "rt-new");
+
+    let m = signin_manager(&e, &base).with_workspace_tier_retry(WorkspaceTierRetry {
+        inline: std::time::Duration::ZERO,
+        background: vec![ms(100), ms(200)],
+    });
+    let s = m.start_signin(AG, "Workspace").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, WS_CALLBACK).await.unwrap();
+    assert!(r.plan_tier_pending, "{r:?}");
+    eventually(|| meta(&e, "ag-workspace", META_WORKSPACE_TIER_PENDING).is_none()).await;
+    // First probe, the re-read, then the two background polls.
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 4);
+    assert_eq!(plan_of(&e, "ag-workspace"), "free-tier");
+}
+
+#[tokio::test]
+async fn a_background_plan_poll_stops_for_a_disabled_account() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(LOAD_PATH, 200, assist("free-tier"));
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    sign_in_reply(&mock, "new-at", "rt-new");
+
+    let m = signin_manager(&e, &base).with_workspace_tier_retry(WorkspaceTierRetry {
+        inline: std::time::Duration::ZERO,
+        background: vec![ms(300), ms(400)],
+    });
+    let s = m.start_signin(AG, "Workspace").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, WS_CALLBACK).await.unwrap();
+    assert!(r.plan_tier_pending, "{r:?}");
+    e.config
+        .update(|c| {
+            for a in c.accounts.iter_mut().filter(|a| a.id == "ag-workspace") {
+                a.enabled = false;
+            }
+            Ok(())
+        })
+        .unwrap();
+    eventually(|| meta(&e, "ag-workspace", META_WORKSPACE_TIER_PENDING).is_none()).await;
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 2, "no background poll");
+}
+
+#[tokio::test]
+async fn a_signin_without_a_workspace_domain_never_rereads_or_waits() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(LOAD_PATH, 200, assist("free-tier"));
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    sign_in_reply(&mock, "new-at", "rt-new");
+    let m = signin_manager(&e, &base);
+    let s = m.start_signin(AG, "Personal").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.plan_tier.as_deref(), Some("free-tier"));
+    assert!(!r.plan_tier_pending);
+    assert_eq!(cc.calls_to(LOAD_PATH).len(), 1);
+    assert_eq!(meta(&e, "ag-personal", META_WORKSPACE_DOMAIN), None);
+    assert_eq!(meta(&e, "ag-personal", META_EMAIL), None);
+    assert_eq!(r.email, None);
+}
+
+#[tokio::test]
+async fn the_id_token_names_the_workspace_domain_and_email() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(LOAD_PATH, 200, assist(PREMIUM));
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": "new-at", "refresh_token": "rt-new", "expires_in": 3599,
+               "id_token": WS_ID_TOKEN}),
+    );
+    let m = signin_manager(&e, &base);
+    let s = m.start_signin(AG, "Workspace").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(r.email.as_deref(), Some("person@workspace.example.invalid"));
+    assert_eq!(
+        meta(&e, "ag-workspace", META_EMAIL).as_deref(),
+        Some("person@workspace.example.invalid")
+    );
+    assert_eq!(
+        meta(&e, "ag-workspace", META_WORKSPACE_DOMAIN).as_deref(),
+        Some(WS_DOMAIN)
+    );
+    // The email rides along in the vault copy too (for the boot backfill).
+    let cred = load_vault_credential(&e.db, &e.vault, AG, "ag-workspace")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cred.email.as_deref(),
+        Some("person@workspace.example.invalid")
+    );
+    assert!(!r.plan_tier_pending);
+}
+
+/// A userinfo endpoint answering `GET /userinfo` with `reply`, recording the
+/// `authorization` header of each call.
+async fn userinfo_mock(status: u16, reply: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s = seen.clone();
+    let app = axum::Router::new().route(
+        "/userinfo",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let s = s.clone();
+            let reply = reply.clone();
+            async move {
+                s.lock().push(
+                    headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                (StatusCode::from_u16(status).unwrap(), Json(reply))
+            }
+        }),
+    );
+    (format!("{}/userinfo", serve(app).await), seen)
+}
+
+const EMAIL_SCOPE: &str =
+    "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email";
+
+#[tokio::test]
+async fn userinfo_fills_the_email_and_domain_the_token_lacks() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(LOAD_PATH, 200, assist(PREMIUM));
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": "new-at", "refresh_token": "rt-new", "expires_in": 3599,
+               "scope": EMAIL_SCOPE}),
+    );
+    let (url, seen) = userinfo_mock(
+        200,
+        json!({"email": "person@workspace.example.invalid", "hd": WS_DOMAIN}),
+    )
+    .await;
+    let m = signin_manager(&e, &base).with_userinfo_url(url);
+    let s = m.start_signin(AG, "Workspace").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(*seen.lock(), ["Bearer new-at"]);
+    assert_eq!(r.email.as_deref(), Some("person@workspace.example.invalid"));
+    assert_eq!(
+        meta(&e, "ag-workspace", META_WORKSPACE_DOMAIN).as_deref(),
+        Some(WS_DOMAIN)
+    );
+}
+
+#[tokio::test]
+async fn a_failing_userinfo_never_fails_the_signin() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(LOAD_PATH, 200, assist(PREMIUM));
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": "new-at", "refresh_token": "rt-new", "expires_in": 3599,
+               "scope": EMAIL_SCOPE}),
+    );
+    let (url, seen) = userinfo_mock(500, json!({"error": "backend"})).await;
+    let m = signin_manager(&e, &base).with_userinfo_url(url);
+    let s = m.start_signin(AG, "Personal").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(seen.lock().len(), 1);
+    assert_eq!(r.email, None);
+    assert_eq!(meta(&e, "ag-personal", META_EMAIL), None);
+
+    // Unreachable: the same.
+    let m = signin_manager(&e, &base)
+        .with_userinfo_url(format!("{}/userinfo", common::CLOSED_PORT_URL));
+    let s = m.start_signin(AG, "Other").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    assert_eq!(r.email, None);
+}
+
+#[tokio::test]
+async fn a_resignin_as_another_identity_replaces_or_clears_the_stored_email() {
+    let (base, mock) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    use_cloud_code(&e, &cc_base);
+    cc.reply(LOAD_PATH, 200, assist(PREMIUM));
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(1.0));
+    store(&e, "old-at", "rt-1", expiring_in(3600));
+    e.db.set_account_meta("ag1", META_EMAIL, "old@example.invalid")
+        .unwrap();
+    e.db.set_account_meta("ag1", META_WORKSPACE_DOMAIN, "old.example.invalid")
+        .unwrap();
+    let m = signin_manager(&e, &base);
+
+    // A new identity with an email: replaced; no Workspace domain: cleared.
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": "new-at", "refresh_token": "rt-2", "expires_in": 3599,
+               "id_token": WS_ID_TOKEN}),
+    );
+    let s = m.start(AG, "", Some("ag1")).await.unwrap();
+    m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(
+        meta(&e, "ag1", META_EMAIL).as_deref(),
+        Some("person@workspace.example.invalid")
+    );
+    assert_eq!(
+        meta(&e, "ag1", META_WORKSPACE_DOMAIN).as_deref(),
+        Some(WS_DOMAIN)
+    );
+
+    // An identity that cannot be shown to be the same, without an email:
+    // the stale email and domain go.
+    sign_in_reply(&mock, "third-at", "rt-3");
+    let s = m.start(AG, "", Some("ag1")).await.unwrap();
+    m.complete_signin(&s.flow_id, "agcode").await.unwrap();
+    assert_eq!(meta(&e, "ag1", META_EMAIL), None);
+    assert_eq!(meta(&e, "ag1", META_WORKSPACE_DOMAIN), None);
+}
+
+#[tokio::test]
+async fn boot_backfills_emails_from_stored_credentials_without_the_network() {
+    let e = ag_env(common::CLOSED_PORT_URL);
+    e.config
+        .update(|c| {
+            for (id, provider) in [
+                ("cx1", SubscriptionProvider::Codex),
+                ("cc1", SubscriptionProvider::ClaudeCode),
+                ("cc2", SubscriptionProvider::ClaudeCode),
+            ] {
+                c.accounts.push(AccountConfig {
+                    id: id.into(),
+                    provider,
+                    label: id.into(),
+                    enabled: true,
+                    http_oauth_enabled: false,
+                    plan_tier: String::new(),
+                    priority: 0,
+                    weight: 1,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    for (id, provider) in [
+        ("cx1", SubscriptionProvider::Codex),
+        ("cc1", SubscriptionProvider::ClaudeCode),
+        ("cc2", SubscriptionProvider::ClaudeCode),
+    ] {
+        e.db.upsert_account(id, provider, id, "active").unwrap();
+    }
+    // An email address as the account reference.
+    let ag = OAuthCredential {
+        access_token: "a".into(),
+        account_ref: Some("person@example.invalid".into()),
+        ..Default::default()
+    };
+    store_vault_credential(&e.db, &e.vault, "ag1", &ag).unwrap();
+    // The credential's own email.
+    let cx = OAuthCredential {
+        access_token: "b".into(),
+        account_ref: Some("org-1".into()),
+        email: Some("coder@example.invalid".into()),
+        ..Default::default()
+    };
+    store_vault_credential(&e.db, &e.vault, "cx1", &cx).unwrap();
+    // Nothing that names an email.
+    let cc = OAuthCredential {
+        access_token: "c".into(),
+        account_ref: Some("uuid-1".into()),
+        ..Default::default()
+    };
+    store_vault_credential(&e.db, &e.vault, "cc1", &cc).unwrap();
+    // Already known: kept.
+    store_vault_credential(&e.db, &e.vault, "cc2", &cx).unwrap();
+    e.db.set_account_meta("cc2", META_EMAIL, "kept@example.invalid")
+        .unwrap();
+
+    let n = pill_router_acp::backfill_emails_from_vault(&e.config, &e.db, &e.vault);
+    assert_eq!(n, 2);
+    assert_eq!(
+        meta(&e, "ag1", META_EMAIL).as_deref(),
+        Some("person@example.invalid")
+    );
+    assert_eq!(
+        meta(&e, "cx1", META_EMAIL).as_deref(),
+        Some("coder@example.invalid")
+    );
+    assert_eq!(meta(&e, "cc1", META_EMAIL), None);
+    assert_eq!(
+        meta(&e, "cc2", META_EMAIL).as_deref(),
+        Some("kept@example.invalid")
+    );
+    // Idempotent.
+    assert_eq!(
+        pill_router_acp::backfill_emails_from_vault(&e.config, &e.db, &e.vault),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_poll_with_a_paid_plan_ends_a_pending_plan() {
+    use pill_router_acp::pollers::apply_poll_result;
+    let e = ag_env(common::CLOSED_PORT_URL);
+    let now = chrono::Utc::now();
+    pill_router_acp::account_identity::mark_workspace_tier_pending(&e.db, "ag1", now).unwrap();
+    assert!(pill_router_acp::account_identity::workspace_tier_pending(
+        &e.db,
+        "ag1",
+        "free-tier",
+        now
+    ));
+    assert!(!pill_router_acp::account_identity::workspace_tier_pending(
+        &e.db, "ag1", PREMIUM, now
+    ));
+    let free = pill_router_acp::PollResult {
+        plan_tier: Some("free-tier".into()),
+        ..Default::default()
+    };
+    apply_poll_result(&e.pool, &e.db, &account(&e), &free).unwrap();
+    assert!(meta(&e, "ag1", META_WORKSPACE_TIER_PENDING).is_some());
+    let paid = pill_router_acp::PollResult {
+        plan_tier: Some(PREMIUM.into()),
+        ..Default::default()
+    };
+    apply_poll_result(&e.pool, &e.db, &account(&e), &paid).unwrap();
+    assert_eq!(meta(&e, "ag1", META_WORKSPACE_TIER_PENDING), None);
+    // A mark that ran out goes on the next poll, whatever it read.
+    e.db.set_account_meta(
+        "ag1",
+        META_WORKSPACE_TIER_PENDING,
+        &(now - chrono::Duration::seconds(1)).to_rfc3339(),
+    )
+    .unwrap();
+    assert!(!pill_router_acp::account_identity::workspace_tier_pending(
+        &e.db,
+        "ag1",
+        "free-tier",
+        now
+    ));
+    apply_poll_result(&e.pool, &e.db, &account(&e), &free).unwrap();
+    assert_eq!(meta(&e, "ag1", META_WORKSPACE_TIER_PENDING), None);
+}
+
+#[tokio::test]
+async fn a_summary_without_gemini_and_no_probe_keeps_gemini_models_eligible() {
+    use pill_router_acp::pollers::apply_poll_result;
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-1");
+    // The ACP probe cannot fill the gap: its binary is missing.
+    e.config
+        .update(|c| {
+            c.harness.binaries.insert(
+                AG,
+                HarnessBinary {
+                    path: "pill-router-test-missing-antigravity-binary".into(),
+                    args: vec![],
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    // Google hid the "Gemini Models" group.
+    cc.reply(
+        SUMMARY_PATH,
+        200,
+        json!({"groups": [{"displayName": "Claude and GPT models", "buckets": [
+            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.8},
+            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}
+        ]}]}),
+    );
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(
+        bucket_keys(&r).iter().all(|k| k.ends_with(":claude_gpt")),
+        "{r:?}"
+    );
+    apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    let q = e.pool.quotas().get("ag1").expect("quota applied");
+    let now = chrono::Utc::now();
+    // Nothing says Gemini is missing: it stays routable.
+    for model in ["gemini-4-flash", "gemini-4-neon-high"] {
+        let el = q.eligibility(model, now);
+        assert!(el.eligible, "{model}: {el:?}");
+        assert_eq!(q.missing_family(model), None, "{model}");
+    }
+    assert!(q.eligibility("claude-opus-5-5", now).eligible);
+}

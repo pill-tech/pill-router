@@ -25,6 +25,9 @@ pub struct OAuthCredential {
     /// space-separated `scope`), when known. Harness credential files that
     /// carry scopes are written from this.
     pub scopes: Option<Vec<String>>,
+    /// The signed-in identity's email (non-secret operator metadata), when
+    /// the provider shared it at sign-in. Absent in older vault entries.
+    pub email: Option<String>,
 }
 
 impl OAuthCredential {
@@ -44,6 +47,9 @@ impl OAuthCredential {
         });
         if let Some(scopes) = &self.scopes {
             v["scopes"] = json!(scopes);
+        }
+        if let Some(email) = &self.email {
+            v["email"] = json!(email);
         }
         SecretString::new(v.to_string())
     }
@@ -70,6 +76,7 @@ impl OAuthCredential {
                     .map(str::to_string)
                     .collect()
             }),
+            email: s("email").filter(|e| !e.trim().is_empty()),
         })
     }
 
@@ -147,6 +154,7 @@ mod tests {
             account_ref: Some("org-1".into()),
             plan_tier: Some("max_20x".into()),
             scopes: Some(vec!["user:inference".into(), "user:profile".into()]),
+            email: None,
         };
         let dbg = format!("{c:?}");
         assert!(!dbg.contains("at-secret-1") && !dbg.contains("rt-secret-2"));
@@ -170,6 +178,26 @@ mod tests {
                 .scopes,
             None
         );
+    }
+
+    #[test]
+    fn email_roundtrips_and_older_entries_have_none() {
+        let c = OAuthCredential {
+            access_token: "a".into(),
+            email: Some("person@example.invalid".into()),
+            ..Default::default()
+        };
+        let back = OAuthCredential::from_secret(&c.to_secret()).unwrap();
+        assert_eq!(back.email.as_deref(), Some("person@example.invalid"));
+        let none = OAuthCredential {
+            access_token: "a".into(),
+            ..Default::default()
+        };
+        assert!(!none.to_secret().expose().contains("email"));
+        let old = SecretString::new(r#"{"access_token":"a","account_ref":"r"}"#.to_string());
+        assert_eq!(OAuthCredential::from_secret(&old).unwrap().email, None);
+        let blank = SecretString::new(r#"{"access_token":"a","email":"  "}"#.to_string());
+        assert_eq!(OAuthCredential::from_secret(&blank).unwrap().email, None);
     }
 
     #[test]

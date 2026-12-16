@@ -8,7 +8,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::error::CoreError;
-use crate::provider::{SubscriptionProvider, antigravity_family};
+use crate::provider::{ModelFamily, SubscriptionProvider, antigravity_family};
 
 /// Reason code used when the provider demands account re-validation.
 pub const VALIDATION_REQUIRED: &str = "VALIDATION_REQUIRED";
@@ -86,6 +86,14 @@ impl BucketKind {
         matches!(
             self,
             BucketKind::SevenDay | BucketKind::ScopedWeekly | BucketKind::FamilySevenDay
+        )
+    }
+
+    /// An Antigravity per-family window (`family_five_hour`, `family_seven_day`).
+    pub const fn is_family(&self) -> bool {
+        matches!(
+            self,
+            BucketKind::FamilyFiveHour | BucketKind::FamilySevenDay
         )
     }
 }
@@ -253,6 +261,37 @@ impl AccountQuota {
         resolve_buckets(self.provider, model, &self.buckets)
     }
 
+    /// The Antigravity quota family `model` would draw from when this
+    /// account has been polled yet provably has no quota for it
+    /// ([`antigravity_family_missing`]): a Google Workspace plan reporting
+    /// only a weekly `gemini` window has no `claude_gpt` quota, so it cannot
+    /// serve Claude or GPT models without paying per use. `None` for other
+    /// providers, for unpolled accounts (no family window yet), for models of
+    /// no known family, for models the account meters, and for Gemini models
+    /// on an account that reports no Gemini window at all (a quota summary
+    /// that hid the Gemini group says nothing about it).
+    pub fn missing_family(&self, model: &str) -> Option<String> {
+        if self.provider != SubscriptionProvider::Antigravity || !self.buckets_for(model).is_empty()
+        {
+            return None;
+        }
+        let raw = antigravity_family(model);
+        if raw == ModelFamily::Other.as_str()
+            || !antigravity_family_missing(self.reported_families(), &raw)
+        {
+            return None;
+        }
+        Some(antigravity_resolved_family(model, &self.buckets))
+    }
+
+    /// The Antigravity families this account reports a window for.
+    pub fn reported_families(&self) -> impl Iterator<Item = &str> + Clone {
+        self.buckets
+            .iter()
+            .filter(|b| b.key.kind.is_family())
+            .filter_map(|b| b.key.scope.as_deref())
+    }
+
     /// Eligibility of this account for `model` at `now`.
     pub fn eligibility(&self, model: &str, now: DateTime<Utc>) -> Eligibility {
         let keys = self.buckets_for(model);
@@ -317,6 +356,20 @@ impl AccountQuota {
             }
         }
         e.exhausted_short_window_only = short_exhausted && !long_exhausted;
+        // No window serves the model on an account that reports others: it
+        // has no quota for it at all (see `missing_family`).
+        let missing = if keys.is_empty() {
+            self.missing_family(model)
+        } else {
+            None
+        };
+        if let Some(fam) = missing {
+            e.remaining_pct = 0.0;
+            if e.eligible {
+                e.eligible = false;
+                e.reason = Some(format!("INELIGIBLE:{fam}"));
+            }
+        }
         e
     }
 }
@@ -349,6 +402,61 @@ pub struct Eligibility {
     pub buckets: Vec<BucketKey>,
 }
 
+/// Whether a polled Antigravity account whose windows name the families
+/// `reported` provably has no quota for `family`. The one rule the router,
+/// the grant broker, the capacity snapshot and the forecast share:
+///
+/// - nothing is missing on an account that reports no family yet (unpolled);
+/// - a reported family is never missing, and flagship Gemini
+///   (`gemini_argon`) draws on a reported `gemini` window;
+/// - a Gemini family (`gemini`, `gemini_argon`) is never missing on an
+///   account that reports no Gemini window at all: Google hides the Gemini
+///   group from some quota summaries, which proves nothing about it;
+/// - any other family the account does not report is missing (a Workspace
+///   plan with only a `gemini` window has no `claude_gpt` quota).
+pub fn antigravity_family_missing<'a>(
+    reported: impl IntoIterator<Item = &'a str>,
+    family: &str,
+) -> bool {
+    // A model of no known family is never judged by family windows.
+    if family.eq_ignore_ascii_case(ModelFamily::Other.as_str()) {
+        return false;
+    }
+    let is_gemini = |f: &str| {
+        f.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI)
+            || f.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI_ARGON)
+    };
+    let mut any = false;
+    let mut gemini_seen = false;
+    for r in reported {
+        any = true;
+        gemini_seen |= is_gemini(r);
+        if r.eq_ignore_ascii_case(family)
+            || (family.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI_ARGON)
+                && r.eq_ignore_ascii_case(ANTIGRAVITY_GEMINI))
+        {
+            return false;
+        }
+    }
+    any && (gemini_seen || !is_gemini(family))
+}
+
+/// The Antigravity quota family serving `model` draws from on an account
+/// reporting `available`: [`antigravity_family`], except that Google currently
+/// meters every Gemini model in one `gemini` group, so an account that reports
+/// no `gemini_argon` window draws flagship Gemini models from `gemini` instead.
+pub fn antigravity_resolved_family(model: &str, available: &[QuotaBucket]) -> String {
+    let fam = antigravity_family(model);
+    if fam == ANTIGRAVITY_GEMINI_ARGON
+        && !available.iter().any(|b| {
+            b.key.kind.is_family() && b.key.scope.as_deref() == Some(ANTIGRAVITY_GEMINI_ARGON)
+        })
+    {
+        return ANTIGRAVITY_GEMINI.to_string();
+    }
+    fam
+}
+
 /// `(provider, model, available buckets) -> buckets drawn`.
 pub fn resolve_buckets(
     provider: SubscriptionProvider,
@@ -364,20 +472,7 @@ pub fn resolve_buckets(
     };
     match provider {
         SubscriptionProvider::Antigravity => {
-            let mut fam = antigravity_family(model);
-            // Google currently meters every Gemini model in one `gemini` group;
-            // an account that reports no `gemini_argon` window draws flagship
-            // Gemini models from `gemini` instead.
-            if fam == ANTIGRAVITY_GEMINI_ARGON
-                && !available.iter().any(|b| {
-                    matches!(
-                        b.key.kind,
-                        BucketKind::FamilyFiveHour | BucketKind::FamilySevenDay
-                    ) && b.key.scope.as_deref() == Some(ANTIGRAVITY_GEMINI_ARGON)
-                })
-            {
-                fam = ANTIGRAVITY_GEMINI.to_string();
-            }
+            let fam = antigravity_resolved_family(model, available);
             push(BucketKey::scoped(BucketKind::FamilyFiveHour, fam.clone()));
             push(BucketKey::scoped(BucketKind::FamilySevenDay, fam));
         }
@@ -1788,6 +1883,149 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// A Google Workspace Antigravity account reports only a weekly
+    /// `gemini` window: no `claude_gpt` family at all.
+    fn workspace_ag(used: f64) -> AccountQuota {
+        let mut q = AccountQuota::new("ws", SubscriptionProvider::Antigravity, now());
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            used,
+            Some(now() + Duration::days(4)),
+        ));
+        q
+    }
+
+    #[test]
+    fn antigravity_missing_family_is_ineligible() {
+        let q = workspace_ag(25.0);
+        for model in ["claude-opus-5-5", "gpt-6"] {
+            assert!(q.buckets_for(model).is_empty());
+            let e = q.eligibility(model, now());
+            assert!(!e.eligible, "{model}");
+            assert_eq!(e.reason.as_deref(), Some("INELIGIBLE:claude_gpt"));
+            assert_eq!(e.remaining_pct, 0.0);
+            assert_eq!(e.short_window_remaining_pct, None);
+            assert!(!e.exhausted_short_window_only);
+            assert!(e.buckets.is_empty());
+            assert_eq!(q.missing_family(model).as_deref(), Some("claude_gpt"));
+        }
+        // Gemini models draw from the weekly window alone, flagship ones via
+        // the `gemini_argon` -> `gemini` fallback.
+        for model in ["gemini-4-flash", "gemini-4-neon-high"] {
+            let e = q.eligibility(model, now());
+            assert!(e.eligible, "{model}");
+            assert_eq!(e.remaining_pct, 75.0);
+            assert_eq!(e.short_window_remaining_pct, None);
+            assert_eq!(
+                e.buckets,
+                vec![BucketKey::scoped(BucketKind::FamilySevenDay, "gemini")]
+            );
+            assert_eq!(q.missing_family(model), None);
+        }
+        // An exhausted week is exhaustion, not a missing family.
+        let spent = workspace_ag(100.0);
+        let e = spent.eligibility("gemini-4-flash", now());
+        assert!(!e.eligible);
+        assert_eq!(
+            e.reason.as_deref(),
+            Some("EXHAUSTED:family_seven_day:gemini")
+        );
+        assert!(!e.exhausted_short_window_only);
+        assert_eq!(
+            spent
+                .eligibility("claude-opus-5-5", now())
+                .reason
+                .as_deref(),
+            Some("INELIGIBLE:claude_gpt")
+        );
+
+        // An account reporting only a flagship Gemini window has no plain
+        // Gemini quota; the reason names the family it lacks.
+        let mut argon = AccountQuota::new("ar", SubscriptionProvider::Antigravity, now());
+        argon.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini_argon"),
+            10.0,
+            None,
+        ));
+        let e = argon.eligibility("gemini-4-flash", now());
+        assert!(!e.eligible);
+        assert_eq!(e.reason.as_deref(), Some("INELIGIBLE:gemini"));
+        assert!(argon.eligibility("gemini-4-neon-high", now()).eligible);
+    }
+
+    #[test]
+    fn a_summary_without_gemini_never_makes_gemini_ineligible() {
+        // Google hid the Gemini group and the probe could not fill it: the
+        // account reports `claude_gpt` only, which says nothing about Gemini.
+        let mut q = AccountQuota::new("ag", SubscriptionProvider::Antigravity, now());
+        for kind in [BucketKind::FamilyFiveHour, BucketKind::FamilySevenDay] {
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(kind, "claude_gpt"),
+                10.0,
+                Some(now() + Duration::days(2)),
+            ));
+        }
+        for model in ["gemini-4-flash", "gemini-4-neon-high"] {
+            let e = q.eligibility(model, now());
+            assert!(e.eligible, "{model}: {e:?}");
+            assert_eq!(e.remaining_pct, 100.0, "{model}");
+            assert_eq!(q.missing_family(model), None, "{model}");
+        }
+        assert!(q.eligibility("claude-opus-5-5", now()).eligible);
+    }
+
+    #[test]
+    fn family_missing_rule() {
+        let none: [&str; 0] = [];
+        assert!(!antigravity_family_missing(none, "claude_gpt"));
+        assert!(!antigravity_family_missing(none, "gemini"));
+        let ws = ["gemini"];
+        assert!(antigravity_family_missing(ws, "claude_gpt"));
+        assert!(!antigravity_family_missing(ws, "gemini"));
+        assert!(!antigravity_family_missing(ws, "gemini_argon"));
+        assert!(!antigravity_family_missing(ws, "GEMINI"));
+        let degraded = ["claude_gpt"];
+        assert!(!antigravity_family_missing(degraded, "gemini"));
+        assert!(!antigravity_family_missing(degraded, "gemini_argon"));
+        assert!(!antigravity_family_missing(degraded, "claude_gpt"));
+        assert!(antigravity_family_missing(degraded, "imagen"));
+        assert!(!antigravity_family_missing(degraded, "other"));
+        // Only a flagship window: plain Gemini is provably missing.
+        let argon = ["gemini_argon", "claude_gpt"];
+        assert!(antigravity_family_missing(argon, "gemini"));
+        assert!(!antigravity_family_missing(argon, "gemini_argon"));
+    }
+
+    #[test]
+    fn antigravity_missing_family_keeps_unpolled_and_other_accounts_routable() {
+        // Unpolled: no family window yet.
+        let q = AccountQuota::new("ag", SubscriptionProvider::Antigravity, now());
+        let e = q.eligibility("claude-opus-5-5", now());
+        assert!(e.eligible);
+        assert_eq!(e.remaining_pct, 100.0);
+        assert_eq!(q.missing_family("claude-opus-5-5"), None);
+        // A model of no known family is not judged by family windows.
+        let ws = workspace_ag(25.0);
+        assert!(ws.eligibility("mystery-model", now()).eligible);
+        assert_eq!(ws.missing_family("mystery-model"), None);
+        // Other providers never apply the rule.
+        let mut cx = AccountQuota::new("cx", SubscriptionProvider::Codex, now());
+        cx.upsert_bucket(QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            0.0,
+            None,
+        ));
+        assert!(cx.eligibility("gpt-6", now()).eligible);
+        assert_eq!(cx.missing_family("gpt-6"), None);
+        // A sign-in demand keeps its own reason.
+        let mut signin = workspace_ag(25.0);
+        signin.needs_signin = true;
+        let e = signin.eligibility("claude-opus-5-5", now());
+        assert!(!e.eligible);
+        assert_eq!(e.reason.as_deref(), Some(NEEDS_SIGNIN));
+        assert_eq!(e.remaining_pct, 0.0);
     }
 
     #[test]

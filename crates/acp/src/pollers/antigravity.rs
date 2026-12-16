@@ -1712,6 +1712,10 @@ pub async fn discover_antigravity_project(
     project_from_assist(http, config, endpoints, token, pacing, assist).await
 }
 
+/// Longest wait for the one `loadCodeAssist` that re-reads the plan after a
+/// poll has onboarded the account's project.
+pub const POST_ONBOARD_TIER_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a grant waits for project discovery.
 pub const GRANT_PROJECT_DEADLINE: Duration = Duration::from_secs(20);
 /// How long a poll waits for project discovery (well inside
@@ -2472,6 +2476,10 @@ impl AntigravityPoller {
             r.project_id = named.or(stored);
             return r;
         }
+        // This poll's `loadCodeAssist` answered without a project and none
+        // was stored: a project found below was onboarded by this poll.
+        let onboarding =
+            stored.is_none() && matches!(&seen, Some(CodeAssist::Loaded { project: None, .. }));
         let lookup = match (named, stored) {
             (Some(p), _) | (None, Some(p)) => ProjectLookup::Found(p),
             (None, None) if !antigravity_cloud_code_enabled(&self.config) => {
@@ -2502,6 +2510,10 @@ impl AntigravityPoller {
                     tracing::warn!(account = %account.id, error = %e, "cannot persist the Antigravity Cloud Code project");
                 }
                 r.project_id = Some(p.clone());
+                if onboarding {
+                    self.refresh_tier_after_onboarding(account, credential, &mut r)
+                        .await;
+                }
                 return r;
             }
             ProjectLookup::Missing(_) => r.needs_signin = true,
@@ -2511,6 +2523,45 @@ impl AntigravityPoller {
         tracing::warn!(account = %account.id, detail = %lookup.detail(), "antigravity account has no Cloud Code project");
         r.problem = lookup.problem();
         r
+    }
+
+    /// A project this poll just onboarded can change the plan
+    /// Google reports: the `loadCodeAssist` before it may have said
+    /// `free-tier` (or nothing) for an account whose paid or Workspace plan
+    /// only shows once it has a project. When the poll read no plan or a
+    /// free one, `loadCodeAssist` is asked once more (bounded by
+    /// [`POST_ONBOARD_TIER_TIMEOUT`], only while Cloud Code calls are
+    /// allowed) and a plan it names replaces the poll's.
+    async fn refresh_tier_after_onboarding(
+        &self,
+        account: &AccountConfig,
+        credential: &OAuthCredential,
+        r: &mut PollResult,
+    ) {
+        if !crate::account_identity::is_unpaid_plan(r.plan_tier.as_deref())
+            || !antigravity_cloud_code_enabled(&self.config)
+        {
+            return;
+        }
+        let endpoints = self.quota_endpoints();
+        if endpoints.is_empty() {
+            return;
+        }
+        let token = credential.access_token.expose();
+        match tokio::time::timeout(
+            POST_ONBOARD_TIER_TIMEOUT,
+            self.load_code_assist(&endpoints, token),
+        )
+        .await
+        {
+            Ok(CodeAssist::Loaded {
+                tier: Some(tier), ..
+            }) => r.plan_tier = Some(tier),
+            Ok(_) => {}
+            Err(_) => {
+                tracing::debug!(account = %account.id, "antigravity plan refresh after onboarding timed out");
+            }
+        }
     }
 
     /// Project discovery with this poller's client, endpoints and pace.

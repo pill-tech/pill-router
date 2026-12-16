@@ -316,6 +316,7 @@ pub fn read_home_credential(
                 account_ref: None,
                 plan_tier: s(o.get("subscriptionType")),
                 scopes: string_list(o.get("scopes")),
+                email: None,
             }
         }
         SubscriptionProvider::Codex => {
@@ -330,6 +331,7 @@ pub fn read_home_credential(
                 account_ref: s(t.get("account_id")),
                 plan_tier: None,
                 scopes: None,
+                email: None,
             }
         }
         SubscriptionProvider::Antigravity => {
@@ -347,6 +349,7 @@ pub fn read_home_credential(
                 account_ref: s(v.get("account")).filter(|a| !a.is_empty()),
                 plan_tier: None,
                 scopes: string_list(v.get("scopes")),
+                email: None,
             }
         }
     };
@@ -1723,6 +1726,7 @@ async fn renew_antigravity_token_inner(
         plan_tier: cred.plan_tier.clone(),
         scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str))
             .or_else(|| cred.scopes.clone()),
+        email: cred.email.clone(),
     };
     crate::credentials::store_vault_credential(db, vault, account_id, &fresh)?;
     // Written straight into the home so the harness sees the new token
@@ -2319,6 +2323,7 @@ mod tests {
             account_ref: Some("acct-ref".into()),
             plan_tier: None,
             scopes: None,
+            email: None,
         };
         let p = materialize_credential(SubscriptionProvider::ClaudeCode, d.path(), &cred).unwrap();
         let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
@@ -2603,6 +2608,7 @@ mod tests {
             account_ref: Some("r".into()),
             plan_tier: Some("max".into()),
             scopes: None,
+            email: None,
         };
         for p in [
             SubscriptionProvider::ClaudeCode,

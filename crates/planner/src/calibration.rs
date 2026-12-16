@@ -203,14 +203,23 @@ impl ActiveWindow {
 pub fn nominal_tier_weight(tier: &str) -> f64 {
     let t = tier.trim().to_ascii_lowercase().replace('-', "_");
     match t.as_str() {
-        "free" => 0.2,
+        // Antigravity reports its no-cost tier as `free-tier`.
+        "free" | "free_tier" => 0.2,
         "" | "pro" | "plus" | "standard" | "individual" => 1.0,
+        // Google AI Pro and Google Workspace Gemini Team Standard.
+        "g1_pro_tier" | "g1_pro" | "ws_gemini_teams_standard_tier" | "ws_gemini_teams_standard" => {
+            1.0
+        }
         "team" => 1.5,
         "business" | "enterprise" => 2.0,
         "max_5x" | "max5x" | "max" | "promax" | "pro_max" => 5.0,
         "max_20x" | "max20x" => 20.0,
         // Google AI Ultra, as Antigravity reports it (`g1-ultra-tier`).
         "ultra" | "g1_ultra_tier" | "g1_ultra" | "ai_ultra" => 10.0,
+        // Google Workspace Gemini Team Premium: AI Ultra-level quota, so the
+        // Ultra nominal weight. Team Standard (above) keeps the Pro-level
+        // baseline (1.0) until measured calibration says otherwise.
+        "ws_gemini_teams_premium_tier" | "ws_gemini_teams_premium" => 10.0,
         other => {
             // `<n>x` style tiers, e.g. "10x".
             other
@@ -901,6 +910,60 @@ mod tests {
     }
 
     #[test]
+    fn workspace_gemini_team_tiers_weigh_like_ultra_and_pro() {
+        let premium = "antigravity:ws-gemini-teams-premium-tier";
+        let standard = "antigravity:ws-gemini-teams-standard-tier";
+        let free = "antigravity:free-tier";
+        // Nominal: Team Premium is 10x a base tier, Team Standard 1x, free 0.2x.
+        let none = Calibration::default();
+        for (tier, w) in [(premium, 10.0), (standard, 1.0), (free, 0.2)] {
+            let n = none.capacity(tier, WindowKind::SevenDay);
+            assert_eq!(n.source, CalibrationSource::Nominal, "{tier}");
+            assert!(
+                (n.usd_per_window - w * DEFAULT_USD_PER_WEIGHT_7D).abs() < 1e-9,
+                "{tier}"
+            );
+            assert!(
+                (nominal_window_usd(tier, WindowKind::SevenDay) - w * DEFAULT_USD_PER_WEIGHT_7D)
+                    .abs()
+                    < 1e-9,
+                "{tier}"
+            );
+            assert!(
+                (nominal_window_usd(tier, WindowKind::FiveHour) - w * DEFAULT_USD_PER_WEIGHT_5H)
+                    .abs()
+                    < 1e-9,
+                "{tier}"
+            );
+        }
+
+        // Borrowed: 500 / weight 5 = 100 per weight unit.
+        let samples = vec![
+            s("a", "claude_code:max_5x", WindowKind::SevenDay, 250.0, 0.5),
+            s("a", "claude_code:max_5x", WindowKind::SevenDay, 250.0, 0.5),
+        ];
+        let cal = Calibration::from_samples(&samples);
+        let p = cal.capacity(premium, WindowKind::SevenDay);
+        assert_eq!(p.source, CalibrationSource::Borrowed);
+        assert!((p.usd_per_window - 1000.0).abs() < 1e-9);
+        let st = cal.capacity(standard, WindowKind::SevenDay);
+        assert_eq!(st.source, CalibrationSource::Borrowed);
+        assert!((st.usd_per_window - 100.0).abs() < 1e-9);
+        assert!((p.usd_per_window / st.usd_per_window - 10.0).abs() < 1e-9);
+
+        // The sample floor scales with the weight: 5% of the nominal window.
+        let floor =
+            |tier| MIN_CALIBRATION_NOMINAL_SHARE * nominal_window_usd(tier, WindowKind::SevenDay);
+        assert!((floor(premium) - 60.0).abs() < 1e-9);
+        assert!((floor(standard) - 6.0).abs() < 1e-9);
+        let read = |tier, spent| s("g", tier, WindowKind::SevenDay, spent, 0.1).full_window_usd();
+        assert_eq!(read(premium, 5.9), None);
+        assert!((read(premium, 6.1).unwrap() - 61.0).abs() < 1e-9);
+        assert_eq!(read(standard, 0.59), None);
+        assert!((read(standard, 0.61).unwrap() - 6.1).abs() < 1e-9);
+    }
+
+    #[test]
     fn uncalibrated_tier_borrows_ratio() {
         let samples = vec![
             s(
@@ -941,8 +1004,15 @@ mod tests {
         assert_eq!(nominal_tier_weight("g1_ultra_tier"), 10.0);
         assert_eq!(nominal_tier_weight("g1-ultra"), 10.0);
         assert_eq!(nominal_tier_weight("AI-Ultra"), 10.0);
-        // Unknown named tiers stay at the base weight.
         assert_eq!(nominal_tier_weight("g1-pro-tier"), 1.0);
+        assert_eq!(nominal_tier_weight("g1-pro"), 1.0);
+        assert_eq!(nominal_tier_weight("ws-gemini-teams-premium-tier"), 10.0);
+        assert_eq!(nominal_tier_weight("WS_GEMINI_TEAMS_PREMIUM"), 10.0);
+        assert_eq!(nominal_tier_weight("ws-gemini-teams-standard-tier"), 1.0);
+        assert_eq!(nominal_tier_weight("ws_gemini_teams_standard"), 1.0);
+        assert_eq!(nominal_tier_weight("free-tier"), 0.2);
+        assert_eq!(nominal_tier_weight("Free"), 0.2);
+        // Unknown named tiers stay at the base weight.
         assert_eq!(nominal_tier_weight("10x"), 10.0);
         assert_eq!(nominal_tier_weight("mystery"), 1.0);
         // Non-finite numbers never become weights.

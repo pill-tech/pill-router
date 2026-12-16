@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use pill_router_core::config::AccountConfig;
-use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::provider::{ModelFamily, SubscriptionProvider};
 use pill_router_core::quota::{
     ANTIGRAVITY_GEMINI, ANTIGRAVITY_GEMINI_ARGON, AccountQuota, BucketKind, QuotaBucket,
+    antigravity_family_missing,
 };
 use pill_router_core::routing::RoutingPriority;
 
@@ -901,6 +902,48 @@ pub(crate) fn family_share(
     get(&family) + folded
 }
 
+/// Whether `a` is a polled account that reports none of the demanded
+/// families (`shares`) and provably lacks one: it serves none of that demand.
+fn serves_no_demand(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> bool {
+    !a.families.is_empty()
+        && demanded_families(a, shares).is_empty()
+        && account_missing_share(a, shares) > 0.0
+}
+
+/// The family carrying the most demand (at least [`ACTIVE_GROUP_SHARE`];
+/// ties go to the first name), with flagship Gemini (`gemini_argon`) folded
+/// onto `gemini` unless an enabled account reports its own `gemini_argon`
+/// window: the group a fleet none of whose accounts reports it is asked for.
+/// Demand for models of no known family names none.
+fn demand_group(enabled: &[&AccountCapacity], shares: &BTreeMap<String, f64>) -> Option<String> {
+    let argon = enabled
+        .iter()
+        .any(|a| reports_flagship_gemini(a.families.iter().map(|f| f.family.as_str())));
+    let mut folded: BTreeMap<String, f64> = BTreeMap::new();
+    for (k, v) in shares.iter().filter(|(_, v)| v.is_finite() && **v > 0.0) {
+        let k = k.to_ascii_lowercase();
+        // Models of no known family have no group to name.
+        if k == ModelFamily::Other.as_str() {
+            continue;
+        }
+        let k = if !argon && k == ANTIGRAVITY_GEMINI_ARGON {
+            ANTIGRAVITY_GEMINI.to_string()
+        } else {
+            k
+        };
+        *folded.entry(k).or_default() += *v;
+    }
+    folded
+        .into_iter()
+        .filter(|(_, v)| *v >= ACTIVE_GROUP_SHARE)
+        .max_by(|(ka, va), (kb, vb)| {
+            va.partial_cmp(vb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(kb.cmp(ka))
+        })
+        .map(|(k, _)| k)
+}
+
 /// `a`'s reported families that carry demand, each with its share.
 fn demanded_families<'a>(
     a: &'a AccountCapacity,
@@ -914,6 +957,32 @@ fn demanded_families<'a>(
         .collect()
 }
 
+/// The share of the provider's demand (`shares`) that falls on families a
+/// polled Antigravity account whose windows name `reported` provably lacks
+/// ([`antigravity_family_missing`]): room it does not have, never lent from
+/// its other families. 0 for an unpolled account, and for Gemini demand on
+/// an account that reports no Gemini window at all (Google hid the group).
+/// The one rule capacity and the forecast share.
+pub(crate) fn missing_demand_share<'a>(
+    reported: impl IntoIterator<Item = &'a str> + Clone,
+    shares: &BTreeMap<String, f64>,
+) -> f64 {
+    shares
+        .iter()
+        .filter(|(_, v)| v.is_finite() && **v > 0.0)
+        .filter(|(k, _)| antigravity_family_missing(reported.clone(), k))
+        .map(|(_, v)| *v)
+        .sum()
+}
+
+/// [`missing_demand_share`] of an account's reported families.
+fn account_missing_share(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> f64 {
+    if a.provider != SubscriptionProvider::Antigravity {
+        return 0.0;
+    }
+    missing_demand_share(a.families.iter().map(|f| f.family.as_str()), shares)
+}
+
 /// A family the provider holds back (not merely out of quota).
 fn family_flagged(f: &FamilyCapacity) -> bool {
     f.ineligible_reason
@@ -923,8 +992,11 @@ fn family_flagged(f: &FamilyCapacity) -> bool {
 
 /// `(usable now, week left)` of `a` with its families weighed by their share
 /// of the provider's demand (`shares`), over the families it reports that
-/// carry demand. A family without a weekly window has its week open. `None`
-/// when none of its families carries demand.
+/// carry demand plus those it provably lacks ([`missing_demand_share`]),
+/// which count as no room: a Workspace account with a full Gemini week reads
+/// 50% under even Claude + GPT and Gemini demand, never 100%. A family
+/// without a weekly window has its week open. `None` when no demanded family
+/// is reported or provably missing.
 fn demand_read(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> Option<(f64, f64)> {
     let serving = a.state == AccountState::Ready && !is_resting(a.routing_priority, a.state);
     let (mut w, mut usable, mut week) = (0.0, 0.0, 0.0);
@@ -935,14 +1007,23 @@ fn demand_read(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> Option<(f
         }
         week += s * f.week_left_pct.unwrap_or(100.0).clamp(0.0, 100.0);
     }
-    (w > 0.0).then(|| (usable / w, week / w))
+    if w <= 0.0 {
+        return None;
+    }
+    let w = w + account_missing_share(a, shares);
+    Some((usable / w, week / w))
 }
 
 /// The state `a` is in for its provider's demand (`shares`): ready when a
 /// demanded family is usable, week spent when every demanded family's week
 /// is, group spent when the rest are held back by the provider with weekly
-/// room, else waiting on a 5h window. `None` when its own state stands: it is
-/// disabled, needs sign-in, is locked or resting, or carries no demand.
+/// room, else waiting on a 5h window. A polled account reporting none of the
+/// demanded families and provably lacking one (a Google Workspace plan with
+/// only a weekly `gemini` window, under `claude_gpt` demand) has no quota for
+/// that demand: its group is spent, never ready. `None` when its own state
+/// stands: it is disabled, needs sign-in, is locked or resting, reports no
+/// family yet, or reports none of the demanded families without provably
+/// lacking them (a summary that hid Gemini, under Gemini demand).
 fn demand_state(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> Option<AccountState> {
     if is_resting(a.routing_priority, a.state)
         || matches!(
@@ -954,7 +1035,7 @@ fn demand_state(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> Option<A
     }
     let fams = demanded_families(a, shares);
     if fams.is_empty() {
-        return None;
+        return (account_missing_share(a, shares) > 0.0).then_some(AccountState::GroupSpent);
     }
     let week_room = |f: &FamilyCapacity| f.week_left_pct.is_none_or(|w| w > 0.0);
     Some(if fams.iter().all(|(f, _)| !week_room(f)) {
@@ -1075,12 +1156,22 @@ fn provider_capacity(
         ))
     };
     let total_weight: f64 = enabled.iter().map(|a| a.tier_weight).sum();
-    let (usable, week) = if total_weight > 0.0 {
-        let (u, w) = enabled.iter().fold((0.0, 0.0), |(u, w), a| {
+    // Under family demand, a polled account reporting none of the demanded
+    // families and provably lacking one cannot serve it: it stays out of the
+    // pool's usable and weekly figures instead of lending them its other
+    // families' quota.
+    let in_pool = |a: &AccountCapacity| match shares {
+        Some(s) => !serves_no_demand(a, s),
+        None => true,
+    };
+    let pool: Vec<&AccountCapacity> = enabled.iter().copied().filter(|a| in_pool(a)).collect();
+    let pool_weight: f64 = pool.iter().map(|a| a.tier_weight).sum();
+    let (usable, week) = if pool_weight > 0.0 {
+        let (u, w) = pool.iter().fold((0.0, 0.0), |(u, w), a| {
             let (au, aw) = read(a);
             (u + a.tier_weight * au, w + a.tier_weight * aw)
         });
-        (u / total_weight, w / total_weight)
+        (u / pool_weight, w / pool_weight)
     } else {
         (0.0, 0.0)
     };
@@ -1103,14 +1194,16 @@ fn provider_capacity(
             account_label: a.label.clone(),
             kind,
             adds_account_pct: round1(adds),
-            adds_pool_pct: if total_weight > 0.0 {
-                round1(adds * a.tier_weight / total_weight)
+            adds_pool_pct: if pool_weight > 0.0 {
+                round1(adds * a.tier_weight / pool_weight)
             } else {
                 0.0
             },
         });
-    // Only a family an enabled account reports can be named, with the share
-    // it carries there (flagship Gemini folded onto `gemini` as served).
+    // A family an enabled account reports is named with the share it
+    // carries there (flagship Gemini folded onto `gemini` as served). When
+    // none reports a demanded family (a Workspace-only fleet under leftover
+    // Claude + GPT demand), the demand itself names it.
     let active_group = shares.and_then(|s| {
         enabled
             .iter()
@@ -1122,6 +1215,11 @@ fn provider_capacity(
                     .then(fb.family.cmp(&fa.family))
             })
             .map(|(f, _)| f.family.to_ascii_lowercase())
+            .or_else(|| {
+                (p == SubscriptionProvider::Antigravity)
+                    .then(|| demand_group(&enabled, s))
+                    .flatten()
+            })
     });
     let calibration_source = enabled
         .iter()
@@ -2292,6 +2390,162 @@ mod tests {
         assert_eq!(family_share(&argon, "GEMINI_ARGON", true), 1.0);
     }
 
+    /// A Google Workspace Antigravity account: one weekly `gemini` window,
+    /// no 5h window and no `claude_gpt` family at all.
+    fn workspace_quota(id: &str, used7: f64) -> AccountQuota {
+        let week = bucket(BucketKind::FamilySevenDay, Some("gemini"), used7, Some(72));
+        quota(id, SubscriptionProvider::Antigravity, vec![week])
+    }
+
+    #[test]
+    fn a_weekly_only_workspace_account_reads_its_week_alone() {
+        let ag = SubscriptionProvider::Antigravity;
+        let i = input(
+            vec![acct("ws", ag, "ultra")],
+            vec![workspace_quota("ws", 40.0)],
+        );
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::Ready);
+        assert_eq!(a.binding.as_deref(), Some("family_seven_day:gemini"));
+        assert_eq!(a.short_left_pct, None);
+        assert_eq!(a.short_resets_at, None);
+        assert_eq!(a.week_left_pct, Some(60.0));
+        assert_eq!(a.usable_now_pct, 60.0);
+        assert_eq!(a.trapped_week_pct, 0.0);
+        assert_eq!(a.families.len(), 1);
+        let f = &a.families[0];
+        assert_eq!(f.family, "gemini");
+        assert_eq!(f.short_left_pct, None);
+        assert_eq!(f.week_left_pct, Some(60.0));
+        assert_eq!(f.usable_now_pct, 60.0);
+        assert_eq!(f.trapped_week_pct, 0.0);
+        assert!(f.eligible);
+
+        // A spent week is week spent, never a wait on a 5h window it lacks,
+        // and comes back in full at its reset.
+        let i = input(
+            vec![acct("ws", ag, "ultra")],
+            vec![workspace_quota("ws", 100.0)],
+        );
+        let a = run(&i).accounts[0].clone();
+        assert_eq!(a.state, AccountState::WeekSpent);
+        assert_eq!(a.short_left_pct, None);
+        assert_eq!(a.week_left_pct, Some(0.0));
+        assert_eq!(a.usable_now_pct, 0.0);
+        assert_eq!(a.trapped_week_pct, 0.0);
+        assert_eq!(a.unlock_at, Some(t0() + Duration::hours(72)));
+        assert_eq!(a.unlock_adds_pct, 100.0);
+        assert_eq!(a.exhausted_scopes, vec!["gemini".to_string()]);
+    }
+
+    #[test]
+    fn mixed_demand_counts_a_missing_family_as_no_room() {
+        let ag = SubscriptionProvider::Antigravity;
+        let fam = |f: &str, u7: f64| {
+            vec![
+                bucket(BucketKind::FamilyFiveHour, Some(f), 0.0, Some(2)),
+                bucket(BucketKind::FamilySevenDay, Some(f), u7, Some(100)),
+            ]
+        };
+        // U: claude_gpt 10% left, gemini 50% left. W: Workspace, gemini full.
+        let mut u = fam("claude_gpt", 90.0);
+        u.extend(fam("gemini", 50.0));
+        let i = input(
+            vec![acct("u", ag, "ultra"), acct("w", ag, "ultra")],
+            vec![quota("u", ag, u), workspace_quota("w", 0.0)],
+        );
+        let half = FamilyShares::from([(
+            ag,
+            BTreeMap::from([("claude_gpt".to_string(), 0.5), ("gemini".to_string(), 0.5)]),
+        )]);
+        // U reads 30, W reads 50 (its Gemini half only): 40, not 65.
+        let p = run_with_demand(&i, &half).providers[0].clone();
+        assert_eq!(p.usable_now_pct, 40.0);
+        assert_eq!(p.week_left_pct, 40.0);
+        assert_eq!(p.counts.ready, 2);
+    }
+
+    #[test]
+    fn a_summary_without_gemini_is_never_spent_for_gemini_demand() {
+        let ag = SubscriptionProvider::Antigravity;
+        // D reports claude_gpt only (Google hid its Gemini group).
+        let d = vec![
+            bucket(BucketKind::FamilyFiveHour, Some("claude_gpt"), 0.0, Some(2)),
+            bucket(
+                BucketKind::FamilySevenDay,
+                Some("claude_gpt"),
+                20.0,
+                Some(100),
+            ),
+        ];
+        let i = input(vec![acct("d", ag, "ultra")], vec![quota("d", ag, d)]);
+        let gem = FamilyShares::from([(ag, BTreeMap::from([("gemini".to_string(), 1.0)]))]);
+        let p = run_with_demand(&i, &gem).providers[0].clone();
+        assert_eq!(p.counts.group_spent, 0);
+        assert_eq!(p.counts.ready, 1);
+        assert!(p.usable_now_pct > 0.0, "{p:?}");
+        // Under even demand its unknown Gemini is not counted as missing.
+        let half = FamilyShares::from([(
+            ag,
+            BTreeMap::from([("claude_gpt".to_string(), 0.5), ("gemini".to_string(), 0.5)]),
+        )]);
+        let p = run_with_demand(&i, &half).providers[0].clone();
+        assert_eq!(p.usable_now_pct, 80.0);
+        assert_eq!(p.week_left_pct, 80.0);
+    }
+
+    #[test]
+    fn claude_gpt_demand_never_counts_a_workspace_accounts_gemini() {
+        let ag = SubscriptionProvider::Antigravity;
+        let fam = |f: &str, u5: f64, u7: f64| {
+            vec![
+                bucket(BucketKind::FamilyFiveHour, Some(f), u5, Some(2)),
+                bucket(BucketKind::FamilySevenDay, Some(f), u7, Some(100)),
+            ]
+        };
+        // U reports both families; W is a Workspace plan, gemini week only.
+        let mut u = fam("claude_gpt", 0.0, 80.0);
+        u.extend(fam("gemini", 0.0, 0.0));
+        let i = input(
+            vec![acct("u", ag, "ultra"), acct("w", ag, "ultra")],
+            vec![quota("u", ag, u), workspace_quota("w", 10.0)],
+        );
+        let one = |k: &str| FamilyShares::from([(ag, BTreeMap::from([(k.to_string(), 1.0)]))]);
+
+        // Only U's claude_gpt counts; W serves none of it.
+        let p = run_with_demand(&i, &one("claude_gpt")).providers[0].clone();
+        assert_eq!(p.usable_now_pct, 20.0);
+        assert_eq!(p.week_left_pct, 20.0);
+        assert_eq!(p.trapped_week_pct, 0.0);
+        assert_eq!((p.counts.ready, p.counts.group_spent), (1, 1));
+        assert_eq!(p.counts.total, 2);
+        assert_eq!(p.active_group.as_deref(), Some("claude_gpt"));
+
+        // Gemini demand: both serve it (U 100 / 100, W 90 / 90).
+        let p = run_with_demand(&i, &one("gemini")).providers[0].clone();
+        assert_eq!(p.usable_now_pct, 95.0);
+        assert_eq!(p.week_left_pct, 95.0);
+        assert_eq!((p.counts.ready, p.counts.group_spent), (2, 0));
+
+        // Workspace accounts alone have nothing for claude_gpt.
+        let i = input(
+            vec![acct("w", ag, "ultra")],
+            vec![workspace_quota("w", 10.0)],
+        );
+        let p = run_with_demand(&i, &one("claude_gpt")).providers[0].clone();
+        assert_eq!(p.usable_now_pct, 0.0);
+        assert_eq!(p.week_left_pct, 0.0);
+        assert_eq!(p.trapped_week_pct, 0.0);
+        assert_eq!((p.counts.ready, p.counts.group_spent), (0, 1));
+        assert_eq!(p.next_unlock, None);
+        // The heading still names the family asked for.
+        assert_eq!(p.active_group.as_deref(), Some("claude_gpt"));
+        // Its own figures still read its Gemini week.
+        let a = run_with_demand(&i, &one("claude_gpt")).accounts[0].clone();
+        assert_eq!(a.state, AccountState::Ready);
+        assert_eq!(a.usable_now_pct, 90.0);
+    }
+
     #[test]
     fn a_mixed_fleet_folds_flagship_gemini_account_by_account() {
         let ag = SubscriptionProvider::Antigravity;
@@ -2334,7 +2588,7 @@ mod tests {
             ("m", t0() + Duration::hours(2))
         );
 
-        // A family no enabled account reports is never the active group.
+        // Demand for models of no known family names no group.
         let other = FamilyShares::from([(ag, BTreeMap::from([("other".to_string(), 1.0)]))]);
         assert_eq!(run_with_demand(&i, &other).providers[0].active_group, None);
     }

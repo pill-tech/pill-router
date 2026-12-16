@@ -127,7 +127,7 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
   const split = scopeDivergence(cap)
   const resting = isResting(cap)
   const tone = resting ? "resting" : STATE_TONE[cap.state]
-  const plan = cap.plan_tier || account?.plan_tier
+  const plan = planName(cap.plan_tier || account?.plan_tier, account?.plan_tier_pending === true)
   const prio = priorityTag(cap)
   return (
     <div className={stale ? "arow2 is-stale" : "arow2"} data-account={cap.account_id}>
@@ -136,7 +136,7 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
           <b>{name}</b>
         </button>
         <span className="a-tags">
-          {plan ? <span className="a-plan">{planName(plan)}</span> : null}
+          {plan ? <span className="a-plan">{plan}</span> : null}
           {isNext && !resting ? <span className="tag tag-line a-next">Next</span> : null}
           {prio ? <span className="tag tag-mu a-prio">{prio}</span> : null}
         </span>
@@ -173,10 +173,36 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
   )
 }
 
-/** `max_20x` -> `Max 20x`. */
-export function planName(tier: string): string {
-  const t = tier.trim()
+/** Plan names Google reports as internal ids, in the words its plans are sold under. */
+const PLAN_NAMES: Record<string, string> = {
+  ws_gemini_teams_premium_tier: "Team Premium",
+  ws_gemini_teams_premium: "Team Premium",
+  ws_gemini_teams_standard_tier: "Team Standard",
+  ws_gemini_teams_standard: "Team Standard",
+  g1_ultra_tier: "AI Ultra",
+  g1_ultra: "AI Ultra",
+  ai_ultra: "AI Ultra",
+  ultra: "AI Ultra",
+  g1_pro_tier: "AI Pro",
+  g1_pro: "AI Pro",
+  free_tier: "Free",
+  free: "Free",
+  standard_tier: "Standard",
+}
+
+/** Whether a plan reads as no paid plan (blank or free). */
+function isFreePlan(tier: string): boolean {
+  const t = tier.trim().toLowerCase().replace(/-/g, "_")
+  return t === "" || t === "free" || t === "free_tier"
+}
+
+/** `max_20x` -> `Max 20x`, `ws-gemini-teams-premium-tier` -> `Team Premium`; `Pending` while a new plan is still being read. */
+export function planName(tier: string | null | undefined, pending = false): string {
+  const t = (tier ?? "").trim()
+  if (pending && isFreePlan(t)) return "Pending"
   if (!t) return ""
+  const key = t.toLowerCase().replace(/-/g, "_")
+  if (Object.hasOwn(PLAN_NAMES, key)) return PLAN_NAMES[key]!
   return t
     .replace(/[_-]+/g, " ")
     .replace(/\b(\d+)\s*x\b/gi, "$1x")

@@ -104,6 +104,7 @@ export function AccountDrawer({
   const series = useResource<UsageSeries>(open ? "/api/usage/series?hours=24&group=target" : null)
   const a = account
   const name = a ? a.label || a.id : ""
+  const email = a?.email?.trim() || null
   const key = a ? `acct:${a.id}` : ""
   const totals = a ? usage.data?.by_target[key] : undefined
   const spark = a && series.data ? series.data.points.map((p) => p.values[key]?.requests ?? 0) : []
@@ -133,8 +134,9 @@ export function AccountDrawer({
               <div>
                 <DrawerTitle>{name}</DrawerTitle>
                 <DrawerDescription>
-                  {[planName(a.plan_tier), cap ? null : "No live quota"].filter(Boolean).join(" · ") || "Account"}
+                  {[planName(a.plan_tier, a.plan_tier_pending === true), cap ? null : "No live quota"].filter(Boolean).join(" · ") || "Account"}
                 </DrawerDescription>
+                {email && email !== name ? <p className="drw-email mu">{email}</p> : null}
               </div>
               <DrawerClose className="btn btn-sm btn-ghost">Close</DrawerClose>
             </div>

@@ -40,11 +40,15 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+use crate::account_identity::{
+    META_EMAIL, META_WORKSPACE_DOMAIN, META_WORKSPACE_TIER_PENDING, clean_domain, clean_email,
+    clear_workspace_tier_pending, is_unpaid_plan, mark_workspace_tier_pending,
+};
 use crate::error::{AcpError, AcpResult};
 use crate::harness::{MUSE_CREDENTIAL_FILE, account_home};
 use crate::pollers::{
-    META_ORG_REF, PollerRegistry, apply_poll_result_at, persist_plan_tiers, plan_tier_change,
-    with_current_label,
+    META_ORG_REF, PollerRegistry, QuotaPoller, apply_poll_result_at, persist_plan_tiers,
+    plan_tier_change, with_current_label,
 };
 use crate::util::create_private_dir;
 
@@ -375,7 +379,45 @@ pub struct SigninResult {
     pub provider: SubscriptionProvider,
     pub status: String,
     pub plan_tier: Option<String>,
+    /// A Google Workspace account whose plan still reads as free right after
+    /// sign-in: Google has not reported its entitlement yet and the account
+    /// is polled again shortly.
+    #[serde(default)]
+    pub plan_tier_pending: bool,
+    /// The signed-in identity's email, when the provider shared it.
+    #[serde(default)]
+    pub email: Option<String>,
     pub probe_error: Option<String>,
+}
+
+/// Google's OpenID userinfo endpoint, asked for an Antigravity sign-in's
+/// email and Workspace domain when the token response carries neither.
+pub const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
+/// Longest wait for the userinfo answer (it never blocks a sign-in for long).
+pub const USERINFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Longest wait for the one re-probe inside a Workspace sign-in.
+pub const WORKSPACE_REPROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// When a Google Workspace sign-in whose plan still reads as free is polled
+/// again: once inside the sign-in after `inline`, then in the background at
+/// each `background` offset from the end of the sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceTierRetry {
+    pub inline: std::time::Duration,
+    pub background: Vec<std::time::Duration>,
+}
+
+impl Default for WorkspaceTierRetry {
+    fn default() -> Self {
+        Self {
+            inline: std::time::Duration::from_secs(2),
+            background: vec![
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_secs(45),
+            ],
+        }
+    }
 }
 
 enum FlowKind {
@@ -504,6 +546,49 @@ fn jwt_claims(token: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// One non-blank string claim of an id token, read without verification
+/// (see [`jwt_claims`]).
+pub(crate) fn id_token_claim(token: &str, claim: &str) -> Option<String> {
+    jwt_claims(token)?
+        .get(claim)?
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// The Google Workspace domain (`hd`) a pasted callback URL (or bare query
+/// string) carries, if any. Companion of [`parse_callback_input`], which it
+/// leaves unchanged; any input that one rejects simply has no domain here.
+pub fn callback_hosted_domain(input: &str) -> Option<String> {
+    let s = input.trim();
+    let parts: Vec<String> = if s.starts_with("http://") || s.starts_with("https://") {
+        let u = url::Url::parse(s).ok()?;
+        [u.query(), u.fragment()]
+            .into_iter()
+            .flatten()
+            .map(str::to_string)
+            .collect()
+    } else if s.contains("hd=") {
+        vec![s.trim_start_matches('?').to_string()]
+    } else {
+        return None;
+    };
+    parts.iter().find_map(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "hd")
+            .and_then(|(_, v)| clean_domain(&v))
+    })
+}
+
+/// Whether the token grants reading the signed-in identity's email.
+fn grants_email_scope(cred: &OAuthCredential) -> bool {
+    cred.scopes.as_ref().is_some_and(|s| {
+        s.iter()
+            .any(|x| x == "email" || x.ends_with("/auth/userinfo.email"))
+    })
+}
+
 /// `email`, else `sub`, from OIDC id-token claims.
 fn oidc_account_ref(claims: Option<&Value>) -> Option<String> {
     let c = claims?;
@@ -546,6 +631,8 @@ pub struct SigninManager {
     settings: SigninSettingsSource,
     pollers: PollerRegistry,
     flows: tokio::sync::Mutex<HashMap<String, Flow>>,
+    userinfo_url: String,
+    workspace_retry: WorkspaceTierRetry,
 }
 
 impl SigninManager {
@@ -570,7 +657,21 @@ impl SigninManager {
             settings: settings.into(),
             pollers,
             flows: tokio::sync::Mutex::new(HashMap::new()),
+            userinfo_url: GOOGLE_USERINFO_URL.into(),
+            workspace_retry: WorkspaceTierRetry::default(),
         }
+    }
+
+    /// Ask this userinfo endpoint instead of Google's (tests).
+    pub fn with_userinfo_url(mut self, url: impl Into<String>) -> Self {
+        self.userinfo_url = url.into();
+        self
+    }
+
+    /// When a Workspace sign-in whose plan still reads as free is polled again.
+    pub fn with_workspace_tier_retry(mut self, retry: WorkspaceTierRetry) -> Self {
+        self.workspace_retry = retry;
+        self
     }
 
     /// The effective settings right now (live config + environment unless fixed).
@@ -895,7 +996,9 @@ impl SigninManager {
                         "state mismatch: this code belongs to a different sign-in".into(),
                     ));
                 }
-                let cred = self.exchange(endpoints, &code, state, verifier).await?;
+                let mut cred = self.exchange(endpoints, &code, state, verifier).await?;
+                let hosted_domain = self.identify(flow.provider, &mut cred, input).await;
+                let hosted_domain = hosted_domain.as_deref();
                 match &flow.target_account_id {
                     Some(id) => {
                         let target = self.existing_account(flow.provider, id)?;
@@ -909,6 +1012,7 @@ impl SigninManager {
                             Some(&cred),
                             Some(target),
                             flow.http_oauth_enabled,
+                            hosted_domain,
                         )
                         .await
                     }
@@ -921,6 +1025,7 @@ impl SigninManager {
                             Some(&cred),
                             None,
                             flow.http_oauth_enabled,
+                            hosted_domain,
                         )
                         .await
                     }
@@ -978,6 +1083,7 @@ impl SigninManager {
                     cred.as_ref(),
                     target,
                     flow.http_oauth_enabled,
+                    None,
                 )
                 .await
             }
@@ -1056,6 +1162,18 @@ impl SigninManager {
             .and_then(|a| a.get("chatgpt_plan_type"))
             .and_then(Value::as_str)
             .map(str::to_string);
+        // The OIDC `email` claim, else the email Anthropic's token response
+        // names for the account.
+        let email = claims
+            .as_ref()
+            .and_then(|c| c.get("email"))
+            .and_then(Value::as_str)
+            .and_then(clean_email)
+            .or_else(|| {
+                ["/account/email_address", "/account/email"]
+                    .iter()
+                    .find_map(|p| v.pointer(p).and_then(Value::as_str).and_then(clean_email))
+            });
         Ok(OAuthCredential {
             access_token: SecretString::new(access),
             refresh_token: s("refresh_token").map(SecretString::new),
@@ -1065,7 +1183,169 @@ impl SigninManager {
             account_ref,
             plan_tier,
             scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str)),
+            email,
         })
+    }
+
+    /// The Google Workspace domain of an Antigravity sign-in (the id token's
+    /// `hd` claim, else the callback's `hd=`), filling the credential's email
+    /// on the way. When either is still unknown and the token may read the
+    /// email, Google's userinfo is asked once, briefly; a failure there never
+    /// fails the sign-in. Nothing here is logged.
+    async fn identify(
+        &self,
+        provider: SubscriptionProvider,
+        cred: &mut OAuthCredential,
+        input: &str,
+    ) -> Option<String> {
+        if provider != SubscriptionProvider::Antigravity {
+            return None;
+        }
+        let mut hd = cred
+            .id_token
+            .as_ref()
+            .and_then(|t| id_token_claim(t.expose(), "hd"))
+            .and_then(|d| clean_domain(&d))
+            .or_else(|| callback_hosted_domain(input));
+        // Google's id token always names a Workspace account's `hd`: with an
+        // id token and its email, a missing `hd` means a personal account.
+        let ask = (cred.email.is_none() || (cred.id_token.is_none() && hd.is_none()))
+            && grants_email_scope(cred);
+        let info = if ask {
+            self.userinfo(cred.access_token.expose()).await
+        } else {
+            None
+        };
+        if let Some((email, domain)) = info {
+            if cred.email.is_none() {
+                cred.email = email;
+            }
+            if hd.is_none() {
+                hd = domain;
+            }
+        }
+        hd
+    }
+
+    /// `(email, hd)` from the userinfo endpoint, or `None` when it cannot be
+    /// read in [`USERINFO_TIMEOUT`].
+    async fn userinfo(&self, token: &str) -> Option<(Option<String>, Option<String>)> {
+        let resp = self
+            .http
+            .get(&self.userinfo_url)
+            .bearer_auth(token)
+            .header("accept", "application/json")
+            .timeout(USERINFO_TIMEOUT)
+            .send()
+            .await
+            .ok();
+        let Some(resp) = resp else {
+            tracing::debug!("userinfo unavailable at sign-in");
+            return None;
+        };
+        if !resp.status().is_success() {
+            tracing::debug!(
+                status = resp.status().as_u16(),
+                "userinfo refused at sign-in"
+            );
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        Some((
+            v.get("email").and_then(Value::as_str).and_then(clean_email),
+            v.get("hd").and_then(Value::as_str).and_then(clean_domain),
+        ))
+    }
+
+    /// Store the sign-in's email and Workspace domain in the account meta.
+    /// A re-sign-in without an email keeps the stored one only when it is
+    /// provably the same identity (`same_identity`); a sign-in without a
+    /// Workspace domain clears the stored one. Any pending plan starts over.
+    fn record_identity(
+        &self,
+        account_id: &str,
+        email: Option<&str>,
+        hosted_domain: Option<&str>,
+        same_identity: bool,
+    ) -> AcpResult<()> {
+        match email.and_then(clean_email) {
+            Some(e) => self.db.set_account_meta(account_id, META_EMAIL, &e)?,
+            None if same_identity => {}
+            None => self.db.delete_account_meta(account_id, META_EMAIL)?,
+        }
+        match hosted_domain.and_then(clean_domain) {
+            Some(d) => self
+                .db
+                .set_account_meta(account_id, META_WORKSPACE_DOMAIN, &d)?,
+            None => self
+                .db
+                .delete_account_meta(account_id, META_WORKSPACE_DOMAIN)?,
+        }
+        self.db
+            .delete_account_meta(account_id, META_WORKSPACE_TIER_PENDING)?;
+        Ok(())
+    }
+
+    /// Whether `cred` provably signs in the identity whose credential the
+    /// vault holds for `account_id` (both name the same `account_ref`).
+    fn same_identity(
+        &self,
+        provider: SubscriptionProvider,
+        account_id: &str,
+        cred: &OAuthCredential,
+    ) -> bool {
+        match crate::credentials::load_vault_credential(&self.db, &self.vault, provider, account_id)
+        {
+            Ok(Some(old)) => matches!(
+                (old.account_ref.as_deref(), cred.account_ref.as_deref()),
+                (Some(a), Some(b)) if a == b
+            ),
+            _ => false,
+        }
+    }
+
+    /// Poll a just-signed-in Workspace account again in the background, at
+    /// each offset of `at`, until its plan reads as paid. Each try reloads
+    /// the live account and its stored credential and stops early once the
+    /// account is removed, disabled, needs sign-in or already has a paid
+    /// plan. The pending mark is cleared when it ends.
+    fn spawn_workspace_tier_follow_up(
+        &self,
+        provider: SubscriptionProvider,
+        account_id: &str,
+        at: Vec<std::time::Duration>,
+    ) {
+        let Some(poller) = self.pollers.get(&provider).cloned() else {
+            clear_workspace_tier_pending(&self.db, account_id);
+            return;
+        };
+        let (config, db, vault, pool) = (
+            self.config.clone(),
+            self.db.clone(),
+            self.vault.clone(),
+            self.pool.clone(),
+        );
+        let id = account_id.to_string();
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            for offset in at {
+                tokio::time::sleep_until(start + offset).await;
+                let again = workspace_tier_retry(
+                    &config,
+                    &db,
+                    &vault,
+                    &pool,
+                    poller.as_ref(),
+                    provider,
+                    &id,
+                )
+                .await;
+                if !again {
+                    break;
+                }
+            }
+            clear_workspace_tier_pending(&db, &id);
+        });
     }
 
     /// A re-sign-in of an Antigravity account as a *different* Google identity
@@ -1177,6 +1457,7 @@ impl SigninManager {
     /// Seal the credential and probe the account. `existing` is the configured
     /// account a re-sign-in updates in place (its `http_oauth_enabled` kept as
     /// is); otherwise a new account is added with `http_oauth_enabled`.
+    #[allow(clippy::too_many_arguments)]
     async fn record_account(
         &self,
         provider: SubscriptionProvider,
@@ -1185,6 +1466,7 @@ impl SigninManager {
         cred: Option<&OAuthCredential>,
         existing: Option<AccountConfig>,
         http_oauth_enabled: bool,
+        hosted_domain: Option<&str>,
     ) -> AcpResult<SigninResult> {
         let label = if label.trim().is_empty() {
             account_id
@@ -1195,7 +1477,10 @@ impl SigninManager {
         self.db
             .upsert_account(account_id, provider, db_label, "pending")?;
         if let Some(c) = cred {
+            // Read before the new credential replaces the old one.
+            let same_identity = existing.is_some() && self.same_identity(provider, account_id, c);
             crate::credentials::store_vault_credential(&self.db, &self.vault, account_id, c)?;
+            self.record_identity(account_id, c.email.as_deref(), hosted_domain, same_identity)?;
             // A fresh sign-in is how a verified account comes back: the
             // probe below says whether it still needs verification.
             crate::validation::clear_validation_latch(Some(&self.pool), &self.db, account_id)?;
@@ -1274,6 +1559,60 @@ impl SigninManager {
                 }
             }
         }
+        // A Google Workspace account can read as free for a moment after a
+        // new entitlement: ask once more right away, then (still free) mark
+        // its plan pending and keep asking in the background.
+        let mut plan_tier_pending = false;
+        let workspace = provider == SubscriptionProvider::Antigravity
+            && cred.is_some()
+            && hosted_domain.and_then(clean_domain).is_some();
+        let reprobe = if workspace && status == "active" && is_unpaid_plan(plan.as_deref()) {
+            self.pollers.get(&provider)
+        } else {
+            None
+        };
+        if let Some(poller) = reprobe {
+            let inline = self.workspace_retry.inline;
+            if !inline.is_zero() {
+                tokio::time::sleep(inline).await;
+            }
+            let poll_started_at = self.pool.now();
+            // Bounded: a slow answer is read as still free, and the
+            // background follow-up carries on.
+            let reprobe =
+                tokio::time::timeout(WORKSPACE_REPROBE_TIMEOUT, poller.poll(&account, cred)).await;
+            match reprobe {
+                // Only a clean answer replaces the first probe's.
+                Ok(Ok(r)) if !r.needs_signin && !r.validation_required && r.problem.is_none() => {
+                    plan = r
+                        .plan_tier
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .or(plan);
+                    let live = with_current_label(&self.config, &account);
+                    status = apply_poll_result_at(
+                        &self.pool,
+                        &self.db,
+                        &live,
+                        &r,
+                        Some(poll_started_at),
+                    )?;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    tracing::debug!(account = %account_id, error = %e, "workspace plan re-probe failed");
+                }
+                Err(_) => {
+                    tracing::debug!(account = %account_id, "workspace plan re-probe timed out");
+                }
+            }
+            if status == "active" && is_unpaid_plan(plan.as_deref()) {
+                mark_workspace_tier_pending(&self.db, account_id, self.pool.now())?;
+                plan_tier_pending = true;
+            }
+        }
         if probe_error.is_some() || !self.pollers.contains_key(&provider) {
             pill_router_core::events::set_account_status_noting_signin(
                 &self.db,
@@ -1308,13 +1647,64 @@ impl SigninManager {
                 .detail(serde_json::json!({ "status": "active", "plan_tier": plan })),
             );
         }
+        // Started only once the plan above is written, so a paid plan the
+        // follow-up reads is never overwritten by this sign-in's free one.
+        if plan_tier_pending {
+            self.spawn_workspace_tier_follow_up(
+                provider,
+                account_id,
+                self.workspace_retry.background.clone(),
+            );
+        }
         Ok(SigninResult {
             account_id: account_id.to_string(),
             provider,
             status,
             plan_tier: plan,
+            plan_tier_pending,
+            email: cred.and_then(|c| c.email.as_deref()).and_then(clean_email),
             probe_error,
         })
+    }
+}
+
+/// One background try of [`SigninManager::spawn_workspace_tier_follow_up`]:
+/// whether to try again (the plan still reads as free).
+async fn workspace_tier_retry(
+    config: &ConfigStore,
+    db: &Database,
+    vault: &Vault,
+    pool: &ModelPoolRouter,
+    poller: &dyn QuotaPoller,
+    provider: SubscriptionProvider,
+    account_id: &str,
+) -> bool {
+    let Some(account) = config.current().account(account_id).cloned() else {
+        return false;
+    };
+    if !account.enabled || !is_unpaid_plan(Some(&account.plan_tier)) {
+        return false;
+    }
+    let cred = match crate::credentials::load_vault_credential(db, vault, provider, account_id) {
+        Ok(Some(c)) => c,
+        _ => return false,
+    };
+    let poll_started_at = pool.now();
+    match poller.poll(&account, Some(&cred)).await {
+        Ok(r) => {
+            let live = with_current_label(config, &account);
+            if let Err(e) = apply_poll_result_at(pool, db, &live, &r, Some(poll_started_at)) {
+                tracing::debug!(account = %account_id, error = %e, "workspace plan follow-up could not be applied");
+            }
+            if let Some(p) = plan_tier_change(&account, r.plan_tier.as_deref()) {
+                persist_plan_tiers(config, vec![(account_id.to_string(), p)]);
+            }
+            !r.needs_signin && is_unpaid_plan(r.plan_tier.as_deref())
+        }
+        Err(e) => {
+            tracing::debug!(account = %account_id, error = %e, "workspace plan follow-up poll failed");
+            true
+        }
     }
 }
 
@@ -1355,6 +1745,56 @@ mod tests {
         );
         assert!(parse_callback_input("https://x/cb?error=access_denied").is_err());
         assert!(parse_callback_input("").is_err());
+    }
+
+    #[test]
+    fn callback_hosted_domain_reads_hd_without_changing_callback_parsing() {
+        let url = "http://localhost:51121/oauth-callback?state=s1&code=c1&scope=email&hd=Workspace.Example.Invalid&prompt=consent";
+        assert_eq!(
+            parse_callback_input(url).unwrap(),
+            ("c1".into(), Some("s1".into()))
+        );
+        assert_eq!(
+            callback_hosted_domain(url).as_deref(),
+            Some("workspace.example.invalid")
+        );
+        assert_eq!(
+            callback_hosted_domain("?code=c1&hd=workspace.example.invalid").as_deref(),
+            Some("workspace.example.invalid")
+        );
+        for none in [
+            "http://localhost:51121/oauth-callback?code=c1&state=s1",
+            "c1#s1",
+            "c1",
+            "",
+            "http://localhost/cb?code=c1&hd=not%20a%20domain",
+        ] {
+            assert_eq!(callback_hosted_domain(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn id_token_claims_are_read_one_by_one() {
+        let claims = serde_json::json!({"email": " person@example.invalid ", "hd": "", "n": 1});
+        let tok = format!("h.{}.s", b64url(claims.to_string().as_bytes()));
+        assert_eq!(
+            id_token_claim(&tok, "email").as_deref(),
+            Some("person@example.invalid")
+        );
+        assert_eq!(id_token_claim(&tok, "hd"), None);
+        assert_eq!(id_token_claim(&tok, "n"), None);
+        assert_eq!(id_token_claim("not-a-jwt", "email"), None);
+    }
+
+    #[test]
+    fn signin_results_from_older_routers_still_parse() {
+        let r: SigninResult = serde_json::from_value(serde_json::json!({
+            "account_id": "a", "provider": "antigravity", "status": "active",
+            "plan_tier": null, "probe_error": null
+        }))
+        .unwrap();
+        assert!(!r.plan_tier_pending);
+        assert_eq!(r.email, None);
     }
 
     #[test]

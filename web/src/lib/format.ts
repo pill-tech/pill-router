@@ -236,6 +236,18 @@ function codeDetail(code: string, prefix: string): string | null {
   return code.startsWith(`${prefix}:`) ? code.slice(prefix.length + 1) : null
 }
 
+/**
+ * Detail of an `INELIGIBLE:` code: a bucket key, or a bare quota family the
+ * account reports no window for at all (`claude_gpt` on a Google Workspace
+ * Antigravity plan).
+ */
+function ineligibleLabel(detail: string): string {
+  // A plan without flagship Gemini lacks Gemini, in the words the plans use.
+  if (detail.toLowerCase() === "gemini_argon") return "Gemini"
+  const label = bucketLabel(detail)
+  return label === detail && !detail.includes(":") ? scopeName(detail) : label
+}
+
 export function skipReason(code: string): string {
   // Lock details can hold raw upstream bodies: never shown here.
   if (codeDetail(code, "MODEL_UNSUPPORTED") !== null) return "Plan doesn't include this model"
@@ -244,7 +256,7 @@ export function skipReason(code: string): string {
   const exhausted = codeDetail(code, "EXHAUSTED")
   if (exhausted !== null) return exhausted ? `Out of quota (${bucketLabel(exhausted)})` : "Out of quota"
   const ineligible = codeDetail(code, "INELIGIBLE")
-  if (ineligible !== null) return ineligible ? `Not eligible (${bucketLabel(ineligible)})` : "Not eligible"
+  if (ineligible !== null) return ineligible ? `Not eligible (${ineligibleLabel(ineligible)})` : "Not eligible"
   const map: Record<string, string> = {
     DISABLED: "Disabled",
     BREAKER_OPEN: "Breaker open",

@@ -104,8 +104,15 @@ describe("format", () => {
     expect(skipReason("EXHAUSTED:scoped_weekly:omelette")).toBe("Out of quota (Opus weekly)")
     expect(skipReason("INELIGIBLE")).toBe("Not eligible")
     expect(skipReason("INELIGIBLE:seven_day")).toBe("Not eligible (Weekly)")
+    expect(skipReason("INELIGIBLE:family_seven_day:gemini")).toBe("Not eligible (Gemini weekly)")
     expect(skipReason("UNKNOWN")).toBe("Not configured")
     expect(skipReason("target no longer in route")).toBe("Target no longer in route")
     expect(skipReason("NEEDS_SIGNIN")).toBe("Needs sign-in")
+  })
+
+  test("a quota family the account lacks reads as its family name", () => {
+    expect(skipReason("INELIGIBLE:claude_gpt")).toBe("Not eligible (Claude + GPT)")
+    expect(skipReason("INELIGIBLE:gemini")).toBe("Not eligible (Gemini)")
+    expect(skipReason("INELIGIBLE:gemini_argon")).toBe("Not eligible (Gemini)")
   })
 })

@@ -63,6 +63,10 @@ export interface Account {
   provider: Provider
   label: string
   plan_tier: string
+  /** True while a just-signed-in Workspace account's plan is still being read. */
+  plan_tier_pending?: boolean
+  /** The signed-in account's email, when the provider shares it. */
+  email?: string | null
   enabled: boolean
   /** Missing on routers older than routing priorities (reads as `normal`). */
   routing_priority?: RoutingPriority
@@ -863,7 +867,15 @@ export interface SigninProviders {
 }
 
 export interface SigninComplete {
-  result: { account_id: string; provider: Provider; status: string; plan_tier: string | null; probe_error: string | null }
+  result: {
+    account_id: string
+    provider: Provider
+    status: string
+    plan_tier: string | null
+    plan_tier_pending?: boolean
+    email?: string | null
+    probe_error: string | null
+  }
   account: Account | null
 }
 

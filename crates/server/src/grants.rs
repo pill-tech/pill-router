@@ -611,6 +611,10 @@ struct QuotaVerdict {
     remaining_pct: f64,
     /// When capacity returns, if exhausted and known.
     available_at: Option<DateTime<Utc>>,
+    /// The account provably has no quota for a family the request needs
+    /// (a Google Workspace plan without `claude_gpt`): ineligible for that
+    /// model, or ranked after accounts that cover every served family.
+    lacks_family: bool,
 }
 
 /// When every exhausted bucket in `keys` has reset (`None` if any is unknown).
@@ -645,6 +649,7 @@ fn model_verdict(q: &AccountQuota, model: &str, now: DateTime<Utc>) -> QuotaVerd
         available_at: exhausted
             .then(|| exhausted_until(q, &e.buckets, now))
             .flatten(),
+        lacks_family: !e.eligible && q.missing_family(model).is_some(),
     }
 }
 
@@ -654,8 +659,12 @@ fn model_verdict(q: &AccountQuota, model: &str, now: DateTime<Utc>) -> QuotaVerd
 /// never make an account whose served family is spent look healthy. The
 /// account is eligible while any served family has room, ranked by its
 /// tightest one (a spent family counts as none), so accounts with room in
-/// every served family come first. With no served model metered here, every
-/// family (bucket scope) counts.
+/// every served family come first. A served family this polled account does
+/// not meter at all (a Google Workspace plan reporting only a weekly `gemini`
+/// window has no `claude_gpt` quota) counts as spent: the account stays
+/// leasable for its other served families, and is ineligible when it serves
+/// none of them. With no served model metered here and none of a family the
+/// account lacks, every family (bucket scope) counts.
 fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> QuotaVerdict {
     if q.needs_signin || q.validation_required {
         return QuotaVerdict {
@@ -663,6 +672,7 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
             exhausted: false,
             remaining_pct: 0.0,
             available_at: None,
+            lacks_family: false,
         };
     }
     if q.buckets.is_empty() {
@@ -671,13 +681,17 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
             exhausted: false,
             remaining_pct: 100.0,
             available_at: None,
+            lacks_family: false,
         };
     }
     let mut seen: Vec<Vec<pill_router_core::quota::BucketKey>> = Vec::new();
     let mut verdicts: Vec<QuotaVerdict> = Vec::new();
+    // Some served model's family has no window on this account at all.
+    let mut missing = false;
     for m in served {
         let mut keys = q.buckets_for(m);
         if keys.is_empty() {
+            missing |= q.missing_family(m).is_some();
             continue;
         }
         keys.sort();
@@ -688,8 +702,21 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
         verdicts.push(model_verdict(q, m, now));
     }
     if verdicts.is_empty() {
+        // Never lease through a family no served route draws from.
+        if missing {
+            return QuotaVerdict {
+                eligible: false,
+                exhausted: false,
+                remaining_pct: 0.0,
+                available_at: None,
+                lacks_family: true,
+            };
+        }
         return scope_verdict(q, now);
     }
+    // Ranked by the tightest served family it meters; one it lacks ranks it
+    // after every account covering them all (`lacks_family`), still in
+    // order of that room among its kind.
     let tightest = verdicts
         .iter()
         .map(|v| if v.eligible { v.remaining_pct } else { 0.0 })
@@ -698,6 +725,7 @@ fn overall_verdict(q: &AccountQuota, served: &[&str], now: DateTime<Utc>) -> Quo
     if v.eligible {
         v.remaining_pct = tightest;
     }
+    v.lacks_family = missing;
     v
 }
 
@@ -716,6 +744,7 @@ fn best_of(verdicts: Vec<QuotaVerdict>) -> QuotaVerdict {
             exhausted: false,
             remaining_pct: rem,
             available_at: None,
+            lacks_family: false,
         };
     }
     let exhausted: Vec<&QuotaVerdict> = verdicts.iter().filter(|v| v.exhausted).collect();
@@ -729,6 +758,7 @@ fn best_of(verdicts: Vec<QuotaVerdict>) -> QuotaVerdict {
         exhausted: !exhausted.is_empty(),
         remaining_pct: 0.0,
         available_at,
+        lacks_family: false,
     }
 }
 
@@ -754,6 +784,7 @@ fn scope_verdict(q: &AccountQuota, now: DateTime<Utc>) -> QuotaVerdict {
                 exhausted: true,
                 remaining_pct: 0.0,
                 available_at: exhausted_until(q, &keys, now),
+                lacks_family: false,
             });
             continue;
         }
@@ -766,6 +797,7 @@ fn scope_verdict(q: &AccountQuota, now: DateTime<Utc>) -> QuotaVerdict {
             exhausted: false,
             remaining_pct: rem,
             available_at: None,
+            lacks_family: false,
         });
     }
     best_of(verdicts)
@@ -788,6 +820,7 @@ fn verdict(
             exhausted: false,
             remaining_pct: 100.0,
             available_at: None,
+            lacks_family: false,
         },
     }
 }
@@ -874,8 +907,9 @@ fn candidates(
     }
 
     let now = s.pool.now();
-    // (account, routing band, remaining quota %, config order)
-    let mut scored: Vec<(AccountConfig, u8, f64, usize)> = Vec::new();
+    // (account, routing band, lacks a served family, remaining quota %,
+    // config order)
+    let mut scored: Vec<(AccountConfig, u8, bool, f64, usize)> = Vec::new();
     for (order, a) in scope_accounts(cfg, None).into_iter().enumerate() {
         if excluded.contains(&a.id) || status_blocked(&s.db, &a.id) {
             continue;
@@ -893,10 +927,11 @@ fn candidates(
         if !v.eligible {
             continue;
         }
-        scored.push((a, priority.band(), v.remaining_pct, order));
+        scored.push((a, priority.band(), v.lacks_family, v.remaining_pct, order));
     }
-    scored.sort_by(|(a, ba, ra, oa), (b, bb, rb, ob)| {
+    scored.sort_by(|(a, ba, la, ra, oa), (b, bb, lb, rb, ob)| {
         ba.cmp(bb)
+            .then(la.cmp(lb))
             .then(rb.partial_cmp(ra).unwrap_or(std::cmp::Ordering::Equal))
             .then(a.priority.cmp(&b.priority))
             .then(oa.cmp(ob))
@@ -907,7 +942,7 @@ fn candidates(
         if let Some(target) = s.pool.affinity().get(&aff, sess, now, ttl) {
             match scored
                 .iter()
-                .position(|(a, _, _, _)| account_key(&a.id) == target)
+                .position(|(a, ..)| account_key(&a.id) == target)
             {
                 Some(pos) => {
                     let lead = scored.remove(pos);
@@ -917,7 +952,7 @@ fn candidates(
             }
         }
     }
-    for (a, _, _, _) in scored {
+    for (a, ..) in scored {
         push(a);
     }
     out
@@ -1393,6 +1428,11 @@ async fn grant(
         .or(model.clone());
     let mut limited = false;
     let mut soonest: Option<DateTime<Utc>> = None;
+    // Every account in scope provably lacks the family the request needs.
+    let family_gap = !scope.is_empty()
+        && scope
+            .iter()
+            .all(|a| verdict(&s.pool, &cfg, &a.id, verdict_model.as_deref(), now).lacks_family);
     for a in &scope {
         // A resting account is out by choice, not rate limited.
         if signin_blocked(&s, &a.id) || s.pool.priorities().get(&a.id).is_rest() {
@@ -1431,6 +1471,8 @@ async fn grant(
     }
     let msg = if scope.is_empty() {
         "no enabled Antigravity account is configured for this request"
+    } else if family_gap {
+        "no Antigravity account in scope is eligible for this model family"
     } else if no_project {
         "no Antigravity account could provide a fresh access token with a known project"
     } else {
@@ -1965,8 +2007,40 @@ mod tests {
     }
 
     #[test]
-    fn served_models_this_account_does_not_meter_fall_back_to_every_family() {
+    fn served_models_of_no_known_family_fall_back_to_every_family() {
         let now = Utc::now();
+        let q = quota(vec![QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "claude_gpt"),
+            20.0,
+            None,
+        )]);
+        let v = overall_verdict(&q, &["mystery-model"], now);
+        assert!(v.eligible);
+        assert!((v.remaining_pct - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn served_family_the_account_lacks_is_never_leased_through_another() {
+        let now = Utc::now();
+        // A Workspace plan: Gemini only, routes serving Claude only.
+        let q = quota(vec![QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            20.0,
+            None,
+        )]);
+        let v = overall_verdict(&q, &["claude-opus-5-5"], now);
+        assert!(!v.eligible);
+        assert!(!v.exhausted);
+        assert!(v.lacks_family);
+        assert_eq!(v.remaining_pct, 0.0);
+        assert_eq!(v.available_at, None);
+    }
+
+    #[test]
+    fn a_summary_that_hid_gemini_never_makes_gemini_routes_ineligible() {
+        let now = Utc::now();
+        // Only `claude_gpt` reported: Google hid the Gemini group, which
+        // says nothing about the account's Gemini quota.
         let q = quota(vec![QuotaBucket::new(
             BucketKey::scoped(BucketKind::FamilyFiveHour, "claude_gpt"),
             20.0,
@@ -1974,7 +2048,69 @@ mod tests {
         )]);
         let v = overall_verdict(&q, &["gemini-4-neon-high"], now);
         assert!(v.eligible);
-        assert!((v.remaining_pct - 80.0).abs() < 1e-6);
+        assert!(!v.lacks_family);
+        let v = model_verdict(&q, "gemini-4-neon-high", now);
+        assert!(v.eligible);
+        assert!(!v.lacks_family);
+    }
+
+    /// A Google Workspace Antigravity account: one weekly `gemini` window,
+    /// no `claude_gpt` family at all.
+    fn workspace(gemini_used: f64) -> AccountQuota {
+        quota(vec![QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            gemini_used,
+            Some(Utc::now() + Duration::days(4)),
+        )])
+    }
+
+    #[test]
+    fn workspace_account_serves_gemini_but_never_claude_gpt() {
+        let now = Utc::now();
+        let q = workspace(30.0);
+        // Per model: Gemini leases, Claude and GPT are ineligible (not a
+        // rate limit).
+        let v = model_verdict(&q, "gemini-4-neon-high", now);
+        assert!(v.eligible);
+        assert!((v.remaining_pct - 70.0).abs() < 1e-6);
+        for m in ["claude-opus-5-5", "gpt-6"] {
+            let v = model_verdict(&q, m, now);
+            assert!(!v.eligible, "{m}");
+            assert!(!v.exhausted, "{m}");
+            assert!(v.lacks_family, "{m}");
+            assert_eq!(v.remaining_pct, 0.0);
+        }
+        // Routes serving only Claude: never leased through `gemini`.
+        let v = overall_verdict(&q, &["claude-opus-5-5"], now);
+        assert!(!v.eligible);
+        assert!(!v.exhausted);
+        assert!(v.lacks_family);
+        assert_eq!(v.available_at, None);
+        // Mixed routes: Gemini stays leasable, ranked after accounts that
+        // cover every served family, by its Gemini room among its kind.
+        let v = overall_verdict(&q, &["claude-opus-5-5", "gemini-4-neon-high"], now);
+        assert!(v.eligible);
+        assert!(v.lacks_family);
+        assert!((v.remaining_pct - 70.0).abs() < 1e-6);
+        let fuller = overall_verdict(
+            &workspace(10.0),
+            &["claude-opus-5-5", "gemini-4-neon-high"],
+            now,
+        );
+        assert!(fuller.remaining_pct > v.remaining_pct);
+        // Gemini-only routes rank by the weekly window's room.
+        let v = overall_verdict(&q, &["gemini-4-neon-high"], now);
+        assert!(v.eligible);
+        assert!((v.remaining_pct - 70.0).abs() < 1e-6);
+        // A spent week is a rate limit with a known reset.
+        let spent = workspace(100.0);
+        let v = overall_verdict(&spent, &["claude-opus-5-5", "gemini-4-neon-high"], now);
+        assert!(!v.eligible);
+        assert!(v.exhausted);
+        assert!(v.available_at.is_some());
+        // Unpolled accounts stay leasable.
+        let v = overall_verdict(&quota(Vec::new()), &["claude-opus-5-5"], now);
+        assert!(v.eligible);
     }
 
     #[test]

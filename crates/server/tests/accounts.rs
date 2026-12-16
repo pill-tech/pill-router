@@ -985,3 +985,49 @@ async fn listed_accounts_show_their_own_per_model_locks() {
         1
     );
 }
+
+#[tokio::test]
+async fn listed_accounts_show_email_and_pending_plan_but_the_data_plane_never_does() {
+    use pill_router_acp::account_identity::{
+        META_EMAIL, META_WORKSPACE_DOMAIN, mark_workspace_tier_pending,
+    };
+    let h = harness().await;
+    let db = &h.services.db;
+    db.set_account_meta("ag-1", META_EMAIL, "person@workspace.example.invalid")
+        .unwrap();
+    db.set_account_meta("ag-1", META_WORKSPACE_DOMAIN, "workspace.example.invalid")
+        .unwrap();
+    mark_workspace_tier_pending(db, "ag-1", chrono::Utc::now()).unwrap();
+
+    let ag = listed(&h, "ag-1").await;
+    assert_eq!(ag["email"], "person@workspace.example.invalid");
+    assert_eq!(ag["plan_tier_pending"], true);
+    assert!(ag.get("workspace_domain").is_none(), "{ag}");
+    let cc = listed(&h, "cc-1").await;
+    assert_eq!(cc["email"], Value::Null);
+    assert_eq!(cc["plan_tier_pending"], false);
+
+    // A paid plan ends the pending read, whatever the mark says.
+    h.services
+        .config
+        .update(|c| {
+            c.accounts
+                .iter_mut()
+                .find(|a| a.id == "ag-1")
+                .unwrap()
+                .plan_tier = "ws-gemini-teams-premium-tier".into();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(listed(&h, "ag-1").await["plan_tier_pending"], false);
+
+    // Never on the data plane.
+    for path in ["/v1/models", "/v1/capabilities"] {
+        let r = send(&h.app, get(path, &[])).await;
+        assert!(!r.text.contains("example.invalid"), "{path}: {}", r.text);
+        for (k, v) in &r.headers {
+            let v = v.to_str().unwrap_or("");
+            assert!(!v.contains("example.invalid"), "{path}: {k}: {v}");
+        }
+    }
+}

@@ -60,6 +60,10 @@ pub fn plain_skip_reason(code: &str) -> &'static str {
                 "Out of quota"
             }
         }
+        // A plan without the model's family at all (a Workspace plan
+        // without Claude + GPT), as the portal words it.
+        "INELIGIBLE" if rest == "CLAUDE_GPT" => "Not eligible (Claude + GPT)",
+        "INELIGIBLE" if rest == "GEMINI" || rest == "GEMINI_ARGON" => "Not eligible (Gemini)",
         _ if upper.starts_with("INELIGIBLE") => "Not available right now",
         _ => "Unavailable",
     }
@@ -854,6 +858,9 @@ mod tests {
             ("NO_KEYS", "No API key"),
             ("MODEL_UNSUPPORTED:not on plan", "Model not on this plan"),
             ("INELIGIBLE:five_hour", "Not available right now"),
+            ("INELIGIBLE:claude_gpt", "Not eligible (Claude + GPT)"),
+            ("INELIGIBLE:gemini", "Not eligible (Gemini)"),
+            ("INELIGIBLE:gemini_argon", "Not eligible (Gemini)"),
             ("PLAN_BLOCKED", "Unavailable"),
         ] {
             assert_eq!(plain_skip_reason(code), want, "{code}");

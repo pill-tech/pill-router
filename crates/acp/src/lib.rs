@@ -9,6 +9,7 @@
 //! - [`pollers`] keeps quota buckets and banked grants fresh and redeems grants.
 //! - [`catalog_sync::CatalogSync`] asks providers which models they serve.
 
+pub mod account_identity;
 pub mod antigravity_project;
 pub mod catalog_sync;
 pub mod credentials;
@@ -40,7 +41,7 @@ pub use harness::{
 pub use pollers::{
     AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, MusePoller, OpenAiPoller,
     OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook, QuotaPoller,
-    backfill_plan_tiers_from_vault,
+    backfill_emails_from_vault, backfill_plan_tiers_from_vault,
 };
 pub use protocol::{Message, RequestId, RpcError};
 pub use router::{AcpRouter, ClientSink, ConnCtx, PromptEvent, ScratchDir, SessionInfo};

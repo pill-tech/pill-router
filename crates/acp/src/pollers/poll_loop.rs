@@ -142,6 +142,14 @@ pub fn apply_poll_result_at(
     poll_started_at: Option<DateTime<Utc>>,
 ) -> CoreResult<String> {
     let now = pool.now();
+    // A paid plan read (or the pending window over) ends a just-signed-in
+    // Workspace account's pending plan.
+    crate::account_identity::settle_workspace_tier_pending(
+        db,
+        &account.id,
+        r.plan_tier.as_deref(),
+        now,
+    )?;
     if let Some(org) = r
         .org_ref
         .as_deref()
@@ -456,6 +464,48 @@ pub fn backfill_plan_tiers_from_vault(config: &ConfigStore, db: &Database, vault
             0
         }
     }
+}
+
+/// Fill the stored email of every account that has none from what its stored
+/// credential already says: the credential's own email, its OIDC id-token
+/// `email` claim, or an `account_ref` that is an email address. Makes no
+/// network call. A credential that cannot be read is skipped. Returns how
+/// many were filled.
+pub fn backfill_emails_from_vault(config: &ConfigStore, db: &Database, vault: &Vault) -> usize {
+    use crate::account_identity::{META_EMAIL, clean_email};
+    let mut filled = 0;
+    for a in &config.current().accounts {
+        if db.account_meta(&a.id, META_EMAIL).ok().flatten().is_some() {
+            continue;
+        }
+        let cred = match crate::credentials::load_vault_credential(db, vault, a.provider, &a.id) {
+            Ok(Some(c)) => c,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::debug!(account = %a.id, error = %e, "email backfill: credential unreadable");
+                continue;
+            }
+        };
+        let email = cred
+            .email
+            .as_deref()
+            .and_then(clean_email)
+            .or_else(|| {
+                cred.id_token
+                    .as_ref()
+                    .and_then(|t| crate::signin::id_token_claim(t.expose(), "email"))
+                    .and_then(|e| clean_email(&e))
+            })
+            .or_else(|| cred.account_ref.as_deref().and_then(clean_email));
+        let Some(email) = email else { continue };
+        match db.set_account_meta(&a.id, META_EMAIL, &email) {
+            Ok(()) => filled += 1,
+            Err(e) => {
+                tracing::debug!(account = %a.id, error = %e, "email backfill: could not store it");
+            }
+        }
+    }
+    filled
 }
 
 pub struct PollerLoop {
