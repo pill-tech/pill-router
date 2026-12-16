@@ -82,6 +82,9 @@ const LEDGER_COLS: &str = "id, ts, kind, source, account_id, lease_id, model, se
 /// ledger text.
 const META_PROJECT_ID: &str = "project_id";
 
+/// How long a `limit` row without a known lock end counts as open.
+pub const LIMIT_OPEN_DEFAULT_SECS: i64 = 3600;
+
 fn ledger_row(r: &Row<'_>) -> rusqlite::Result<LedgerRow> {
     let usage = ReportedUsage {
         input: u64_col(r.get(18)?),
@@ -261,6 +264,34 @@ impl Database {
         })
     }
 
+    /// Whether a limit of `account_id` for `model` (exactly; `None` is the
+    /// whole account) is still open at `now`: its latest `limit` row's
+    /// `lock_until` is ahead, or, without one, the row is under
+    /// [`LIMIT_OPEN_DEFAULT_SECS`] old. One `limit` row per limit and model,
+    /// however often it is reported (episodes are kept per model too).
+    pub fn limit_open(
+        &self,
+        account_id: &str,
+        model: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> CoreResult<bool> {
+        let row: Option<(String, Option<String>)> = self.with(|c| {
+            c.query_row(
+                "SELECT ts, lock_until FROM lease_ledger
+                 WHERE account_id=?1 AND kind='limit' AND model IS ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![account_id, model],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })?;
+        Ok(row.is_some_and(|(ts, until)| match opt_ts(until) {
+            Some(u) => u > now,
+            None => parse_ts_text(&ts)
+                .is_some_and(|t| now - t < Duration::seconds(LIMIT_OPEN_DEFAULT_SECS)),
+        }))
+    }
+
     /// Data-plane usage rollups with an hour in `[floor_hour(from), to)`.
     pub fn usage_between(
         &self,
@@ -360,7 +391,7 @@ impl Database {
             out.thinned += tx.execute(
                 "DELETE FROM quota_history WHERE ts < ?1 AND id NOT IN (
                    SELECT MAX(id) FROM quota_history WHERE ts < ?1
-                   GROUP BY account_id, source, bucket, substr(ts, 1, 13))",
+                   GROUP BY account_id, source, bucket, token_type, substr(ts, 1, 13))",
                 params![thin],
             )?;
             for (table, cap) in [
@@ -934,6 +965,82 @@ mod tests {
         assert_eq!((lo, hi), (h(0), h(48)));
         let (_, hi) = crate::usage_study::ledger_read_window(d1, h(24), h(30));
         assert_eq!(hi, h(30));
+    }
+
+    #[test]
+    fn limits_are_open_per_account_and_model_until_their_lock_ends() {
+        let db = Database::open_in_memory().unwrap();
+        let now = t("2026-12-16T12:00:00Z");
+        let limit = |model: Option<&str>, until: Option<DateTime<Utc>>, at: DateTime<Utc>| {
+            let mut e = NewLedgerEntry::new(at, LedgerKind::Limit, SOURCE_GRANT, "ws-1");
+            e.model = model.map(str::to_string);
+            e.lock_until = until;
+            db.insert_ledger_entry(&e).unwrap();
+        };
+        assert!(!db.limit_open("ws-1", Some("m1"), now).unwrap());
+        limit(Some("m1"), Some(now + Duration::hours(1)), now);
+        assert!(db.limit_open("ws-1", Some("m1"), now).unwrap());
+        // Another model, the whole account and another account are apart.
+        assert!(!db.limit_open("ws-1", Some("m2"), now).unwrap());
+        assert!(!db.limit_open("ws-1", None, now).unwrap());
+        assert!(!db.limit_open("ws-2", Some("m1"), now).unwrap());
+        // Closed once the lock ends.
+        assert!(
+            !db.limit_open("ws-1", Some("m1"), now + Duration::hours(2))
+                .unwrap()
+        );
+        // No known end: open for an hour.
+        limit(None, None, now);
+        assert!(
+            db.limit_open("ws-1", None, now + Duration::minutes(59))
+                .unwrap()
+        );
+        assert!(
+            !db.limit_open("ws-1", None, now + Duration::minutes(61))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn compaction_keeps_token_types_apart() {
+        let db = Database::open_in_memory().unwrap();
+        let now = t("2026-12-16T12:00:00Z");
+        let old = now - Duration::days(20);
+        let s = |tt: &str, used: f64| QuotaSample {
+            source: QuotaSource::PerModel,
+            bucket: "gemini-4-carbon".into(),
+            used_pct: Some(used),
+            remaining_fraction: Some(1.0 - used / 100.0),
+            remaining_amount: None,
+            token_type: Some(tt.into()),
+            resets_at: None,
+            eligible: true,
+        };
+        for i in 0..3 {
+            let at = old + Duration::minutes(i * 10);
+            db.record_quota_samples(
+                "a",
+                "antigravity",
+                None,
+                &[s("REQUESTS", 10.0 + i as f64), s("TOKENS", 50.0 + i as f64)],
+                at,
+            )
+            .unwrap();
+        }
+        let c = db.compact_usage_study(now).unwrap();
+        assert_eq!(c.thinned, 4);
+        let mut kept: Vec<(Option<String>, Option<f64>)> = rows(&db)
+            .into_iter()
+            .map(|r| (r.sample.token_type, r.sample.used_pct))
+            .collect();
+        kept.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            kept,
+            [
+                (Some("REQUESTS".into()), Some(12.0)),
+                (Some("TOKENS".into()), Some(52.0))
+            ]
+        );
     }
 
     #[test]

@@ -3960,3 +3960,52 @@ async fn invalid_argument_cooldowns_are_ledgered_but_never_limit_episodes() {
         assert_eq!(d["tokens"]["grant"]["input"], 8);
     }
 }
+
+#[tokio::test]
+async fn count_strings_must_be_plain_digits() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "usage",
+                         "usage": {"input": "+5", "output": " 7 ", "cache_read": "-1",
+                                   "cache_write": "1e3", "requests": "0x10", "reasoning": "١٢"}}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let u = ledger(&h, "ag-a").pop().unwrap().entry.usage.unwrap();
+    assert_eq!(u.output, Some(7));
+    for v in [
+        u.input,
+        u.cache_read,
+        u.cache_write,
+        u.requests,
+        u.reasoning,
+    ] {
+        assert_eq!(v, None);
+    }
+}
+
+#[tokio::test]
+async fn one_limit_row_per_account_and_model() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let quota = |model: Option<&str>| {
+        let mut b = json!({"account_id": "ag-a", "outcome": "quota_exhausted",
+                           "retry_after_secs": 900});
+        if let Some(m) = model {
+            b["model"] = json!(m);
+        }
+        b
+    };
+    // The same model reported again while its limit is open: one row.
+    for _ in 0..3 {
+        h.feedback(quota(Some(MODEL))).await;
+    }
+    // A report naming no model is its own scope.
+    h.feedback(quota(None)).await;
+    let limits: Vec<Option<String>> = ledger(&h, "ag-a")
+        .into_iter()
+        .filter(|r| r.entry.kind.as_str() == "limit")
+        .map(|r| r.entry.model)
+        .collect();
+    assert_eq!(limits, [Some(MODEL.to_string()), None]);
+}

@@ -560,12 +560,18 @@ fn raw_text(v: Option<&Value>) -> Option<String> {
     }
 }
 
-/// An integer in `0..=i64::MAX` (a JSON number, or a string of digits);
+/// An integer in `0..=i64::MAX`: a JSON integer, or a string of plain
+/// ASCII decimal digits once surrounding whitespace is trimmed (no sign);
 /// anything else is malformed and dropped.
 fn count_of(v: Option<&Value>) -> Option<u64> {
     match v? {
         Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.trim().parse::<u64>().ok(),
+        Value::String(s) => {
+            let s = s.trim();
+            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| s.parse::<u64>().ok())
+                .flatten()
+        }
         _ => None,
     }
     .filter(|n| i64::try_from(*n).is_ok())
@@ -2292,14 +2298,13 @@ async fn feedback(
                 (None, None) => DEFAULT_RATE_LIMIT_SECS,
             };
             let lock_until = now + Duration::seconds(secs as i64);
-            // One `limit` row per limit, not per report: none while the
-            // account already holds a hard rate-limit lock (a dead seat is
-            // reported over and over; the data plane may have locked it).
+            // One `limit` row per limit and model, not per report: none
+            // while this account and model's last limit is still open (a
+            // dead seat is reported over and over).
             let already_limited = is_quota
-                && s.pool
-                    .locks()
-                    .get(&key, now)
-                    .is_some_and(|l| l.kind == LockKind::Hard && !broker_non_rate_limit(&l.reason));
+                && s.db
+                    .limit_open(&account_id, model.as_deref(), now)
+                    .unwrap_or(false);
             if is_quota {
                 lock_reporting(
                     &s,

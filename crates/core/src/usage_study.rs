@@ -442,21 +442,77 @@ pub fn sanitize_text_known(s: &str, max: usize, known: &[&str]) -> Option<String
                 .is_empty()
         {
             format!("{k}=[project]")
-        } else if word.chars().filter(char::is_ascii_digit).count() >= 10
-            && word
-                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-                .chars()
-                .all(|c| c.is_ascii_digit())
-        {
-            "[number]".to_string()
         } else {
-            word.to_string()
+            redact_google_tokens(word)
         };
         out.push(w);
     }
-    let joined = out.join(" ");
+    let joined = mask_long_digit_runs(&out.join(" "));
     let cut = truncate_chars(joined.trim(), max);
     (!cut.is_empty()).then_some(cut)
+}
+
+/// Shortest digit run [`mask_long_digit_runs`] replaces.
+const LONG_DIGIT_RUN: usize = 10;
+
+/// Every run of [`LONG_DIGIT_RUN`] or more ASCII digits, anywhere (inside a
+/// word too: `consumer:681255809395`, `ts=1797460000000`), as `[number]`.
+fn mask_long_digit_runs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.len() >= LONG_DIGIT_RUN {
+            out.push_str("[number]");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Characters a bare Google credential is made of.
+fn token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '+' | '=')
+}
+
+/// `word` with bare Google credentials replaced by `[credential]`: OAuth
+/// access tokens (`ya29.…`), refresh tokens (`1//…`) and API keys
+/// (`AIza…`), from where they start to the end of the token.
+fn redact_google_tokens(word: &str) -> String {
+    let starts = |i: usize| {
+        let rest = &word[i..];
+        let boundary = i == 0 || !word[..i].ends_with(|c: char| c.is_ascii_alphanumeric());
+        boundary
+            && ((rest.starts_with("ya29.") && rest.len() > 5)
+                || (rest.starts_with("1//") && rest.len() > 3)
+                || (rest.starts_with("AIza") && rest.len() >= 20))
+    };
+    let mut out = String::with_capacity(word.len());
+    let mut i = 0;
+    while i < word.len() {
+        if starts(i) {
+            out.push_str("[credential]");
+            let end = word[i..]
+                .find(|c: char| !token_char(c))
+                .map_or(word.len(), |e| i + e);
+            i = end;
+            continue;
+        }
+        let c = word[i..].chars().next().expect("in bounds");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// [`sanitize_text_known`] with no known values.
@@ -1375,6 +1431,22 @@ mod tests {
                 "2468013579",
             ),
             ("consumer 112233445566 is out of quota", "112233445566"),
+            ("for consumer:681255809395.", "681255809395"),
+            ("ts=1797460000000&x=1", "1797460000000"),
+            (r#""quotaResetTimeStamp":1797460000"#, "1797460000"),
+            (
+                "token ya29.a0AfB_byC-secret.part leaked",
+                "ya29.a0AfB_byC-secret.part",
+            ),
+            ("(ya29.short)", "ya29.short"),
+            (
+                "refresh=1//0gAbCdEf-secret_refresh",
+                "1//0gAbCdEf-secret_refresh",
+            ),
+            (
+                "key AIzaSyA-1234567890abcdefghij in url",
+                "AIzaSyA-1234567890abcdefghij",
+            ),
             ("plt=secret-value-1 left", "secret-value-1"),
         ];
         for (raw, id) in cases {
@@ -1389,6 +1461,11 @@ mod tests {
         )
         .unwrap();
         assert!(!s.contains("acct-proj-x9"), "{s}");
+        // Short numbers and ordinary words are kept.
+        assert_eq!(
+            sanitize_text("retry in 123456789 ms; 1/2 done; ya29 alone", 300).as_deref(),
+            Some("retry in 123456789 ms; 1/2 done; ya29 alone")
+        );
         // Plain prose about a project and short numbers stay readable.
         assert_eq!(
             sanitize_text("the project is over its limit; retry in 300 s", 300).as_deref(),
