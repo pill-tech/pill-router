@@ -19,6 +19,7 @@ pub mod secret;
 pub mod signatures;
 pub mod storage;
 pub mod usage;
+pub mod usage_study;
 pub mod vault;
 
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, system_clock};

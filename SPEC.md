@@ -20,6 +20,20 @@
 | `crates/mcp` | Hosted Streamable HTTP MCP server (`/mcp`) + local stdio bridge (`pill-router mcp-stdio`) exposing full control-plane parity with strict secret redaction. |
 | `crates/server` | `pill-router` binary, Axum server, three independent optional auth gates, hot config reload, graceful drain, embedded Web Portal (`rust-embed`), CLI (`serve`, `mcp-stdio`, `doctor`, `version`). |
 
+### Grant Feedback Usage Contract (pinned)
+
+Callers of `POST /v1/grants/antigravity/feedback` may report the token usage of a leased token. Every field below is optional and additive; a request without them behaves, and is answered, exactly as before. Field names are fixed:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `usage` | object | Token usage for the lease, or for one report interval of it. Keys, each an optional non-negative integer (u64), snake_case: `input`, `output`, `cache_read`, `cache_write`, `requests`. Unknown keys are ignored. |
+| `interval_start`, `interval_end` | integer, unix ms | Set both when `usage` covers a report interval rather than the whole lease. |
+| `quotaResetDelay`, `quotaResetTimeStamp` | as sent | Google's raw error fields, camelCase as in Google's error payload. Kept as given (a string as is, anything else as compact JSON, at most 128 characters). When absent, they are read from `reason` or `message` if quoted there. |
+| `message` | string | Raw error text. The router keeps its first 300 characters. |
+| `node` | string | Optional caller node name. It is also accepted on `POST /v1/grants/antigravity`. |
+
+The router adds up every report it receives, so a caller sends each interval once, and sends either per-interval reports or one whole-lease report, never both. A malformed usage field (negative, fractional, or not a number) is dropped and never fails the report: the `outcome` always applies. The lease is identified by the `access_token` the caller already sends, stored only as a one-way digest. Reports land in the usage study ledger (§10).
+
 ---
 
 ## 2. Subscription Providers & Compliance Model (ACP-First + Opt-In HTTP OAuth)
@@ -230,3 +244,22 @@ Built in React + TypeScript + Vite using `@ui-sdk/react` for accessible interact
 4. **Accounts & APIs:** Unified Accounts (Claude, Codex, Antigravity, Muse) with remote sign-in modal + Custom API Providers drawer (dialect, keys, aliases, LB strategy, spend cap).
 5. **Usage & Cache:** Cache hit rate breakdown, per-model internal burn inside shared buckets, subscription value harvested vs. paid API spend, live request/error log with upstream-vs-local badges.
 6. **Access & MCP:** Independent toggles for Data Plane keys, Web Portal password, MCP auth, plus one-click copyable MCP client configs.
+
+---
+
+## 10. Usage Study Ledger (quota history & lease ledger)
+
+pill-router records how every account's quota moves and how its grant leases fare. The record is observational: it never steers routing. It lives in two append-only SQLite tables (schema v7):
+
+- **`quota_history`**: one row per account, per poll, per window, written only when a value changed or as an hourly heartbeat (`heartbeat = 1`). `source` is `summary` (the provider's windows as polled), `probe` (windows an ACP probe read) or `per_model` (one model's own window, from Cloud Code `retrieveUserQuota` on Workspace plans, with `remaining_fraction`, `remaining_amount` and `token_type` as Google sent them). `bucket` is the bucket key (`family_five_hour:gemini`), or the model id for `per_model`. Each row also has `plan_tier`, `used_pct`, `resets_at` and `eligible`.
+- **`lease_ledger`**: `kind` is `lease` (a grant went out: `lease_id`, `model`, session digest, `node`, `expires_at`), `feedback` (`outcome`, `retry_after_secs`, `reason`, `quotaResetDelay`, `quotaResetTimeStamp`, `message`, `usage`, report interval), `limit` (a quota limit, reported either by grant feedback or by a data-plane ACP turn that hit `QUOTA_EXHAUSTED` or "Usage Limit Reached"), and `lock` / `unlock` (each lock install and each early release on an account or account model, with its kind, end and reason).
+
+Rows hold account ids only. They never hold tokens (a lease is a one-way digest), emails, Cloud Code project ids or URL query strings: free text is cleaned and cut to 300 characters. Rows age out after 60 days. Quota rows older than 14 days are thinned to the last reading per window per hour, and both tables are capped in rows. Compaction runs at start and then hourly. The migration is additive: dropping both tables and the version-7 row restores the earlier schema.
+
+Admin-only, read-only API:
+
+- `GET /api/accounts/{id}/usage-history?from&to&grain=5m|1h` returns `quota` (series per source and bucket, with the last reading in each slot), `leases`, `feedback`, `limit_events` (`limit`, `lock`, `unlock`) and `tokens` (per slot: `grant`, `data_plane` and `total`, each with `input`, `output`, `cache_read`, `cache_write`, `requests`). Data-plane usage is hourly, so at a 5-minute grain it falls in the slot that starts the hour.
+- `GET /api/usage-study/summary?from&to` returns, per account and UTC day: `tokens` (grant, data plane and total), `requests`, `leases`, `limit_events`, `recoveries` and `first_limit_after_recovery_secs`. Each entry in `recoveries` is one limit episode with `limited_at`, `recovered_at`, `recovery_secs` and `recovered_by`. An episode runs from a `limit` row to the first `unlock`, `ok` feedback or new lease for the same model (or for the whole account). `first_limit_after_recovery_secs` is the time from one recovery to the next episode. The day also carries `remaining_fraction`, an hourly trajectory per window.
+
+`from` and `to` are RFC 3339 times or unix milliseconds. `to` defaults to now and `from` to one day before `to`. A range may span at most 62 days, and at most 10,000 slots per series.
+

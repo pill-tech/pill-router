@@ -12,6 +12,7 @@ use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
 use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
+use pill_router_core::usage_study::{QuotaSample, QuotaSource};
 use pill_router_core::{
     ConfigStore, CoreResult, CredentialRefresher, Database, OAuthCredential, SubscriptionProvider,
     Vault,
@@ -244,6 +245,7 @@ pub fn apply_poll_result_at(
         });
         db.save_buckets(&account.id, &r.buckets)?;
         db.save_grants(&account.id, &r.grants)?;
+        record_quota_history(db, account, r, now);
         if let Some(started) =
             poll_started_at.filter(|_| !validation_required && r.problem.is_none())
         {
@@ -274,6 +276,44 @@ pub fn apply_poll_result_at(
     let prior = db.set_account_status(&account.id, status, why.as_deref())?;
     note_signin_transition(db, &account.id, Some(&prior), status, now);
     Ok(status.to_string())
+}
+
+/// Record an active poll's readings in the usage study's quota history:
+/// every routed window (as `summary`, or `probe` when a harness probe read
+/// them) and every per-model window the provider reported. Only changes and
+/// hourly heartbeats are written; a failure is logged, never returned (the
+/// history is observational and never steers routing).
+fn record_quota_history(
+    db: &Database,
+    account: &AccountConfig,
+    r: &PollResult,
+    now: DateTime<Utc>,
+) {
+    let source = r.quota_source.unwrap_or(QuotaSource::Summary);
+    let samples: Vec<QuotaSample> = r
+        .buckets
+        .iter()
+        .map(|b| QuotaSample::from_bucket(b, source))
+        .chain(r.quota_samples.iter().cloned())
+        .collect();
+    if samples.is_empty() {
+        return;
+    }
+    let plan_tier = r
+        .plan_tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or_else(|| Some(account.plan_tier.trim()).filter(|p| !p.is_empty()));
+    if let Err(e) = db.record_quota_samples(
+        &account.id,
+        account.provider.as_str(),
+        plan_tier,
+        &samples,
+        now,
+    ) {
+        tracing::warn!(account = %account.id, error = %e, "usage study: quota history not written");
+    }
 }
 
 /// Store `d` as the account's plan details when they changed; a failure is
@@ -1084,6 +1124,95 @@ mod signin_alert_tests {
         let a = alerts(&db);
         assert_eq!(a.len(), 3);
         assert_eq!(a[0].summary, "cx-2 needs to be signed in again");
+    }
+
+    #[test]
+    fn active_polls_write_quota_history_on_change_only() {
+        use pill_router_core::ManualClock;
+        use pill_router_core::quota::BucketKey;
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-16T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let clock = Arc::new(ManualClock::new(t0));
+        let db = Database::open_in_memory().unwrap();
+        let pool = ModelPoolRouter::new(clock.clone());
+        let account = AccountConfig {
+            id: "ws-1".into(),
+            provider: SubscriptionProvider::Antigravity,
+            label: "Team".into(),
+            enabled: true,
+            http_oauth_enabled: false,
+            plan_tier: "ws-gemini-teams-premium-tier".into(),
+            priority: 0,
+            weight: 1,
+        };
+        let window = |used| {
+            QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+                used,
+                Some(t0 + chrono::Duration::hours(5)),
+            )
+        };
+        let per_model = QuotaSample {
+            source: QuotaSource::PerModel,
+            bucket: "gemini-4-carbon".into(),
+            used_pct: Some(30.0),
+            remaining_fraction: Some(0.7),
+            remaining_amount: Some(70),
+            token_type: Some("REQUESTS".into()),
+            resets_at: Some(t0 + chrono::Duration::hours(5)),
+            eligible: true,
+        };
+        let poll = |used| PollResult {
+            buckets: vec![window(used)],
+            quota_samples: vec![per_model.clone()],
+            ..Default::default()
+        };
+        let apply = |r: &PollResult| apply_poll_result(&pool, &db, &account, r).unwrap();
+        let rows = || {
+            db.quota_history(
+                None,
+                t0 - chrono::Duration::days(1),
+                t0 + chrono::Duration::days(1),
+            )
+            .unwrap()
+        };
+        assert_eq!(apply(&poll(30.0)), "active");
+        clock.advance(chrono::Duration::minutes(2));
+        assert_eq!(apply(&poll(30.0)), "active");
+        assert_eq!(rows().len(), 2, "an unchanged poll writes nothing");
+        clock.advance(chrono::Duration::minutes(2));
+        apply(&poll(45.0));
+        let r = rows();
+        assert_eq!(r.len(), 3);
+        let last = r.last().unwrap();
+        assert_eq!(last.sample.source, QuotaSource::Summary);
+        assert_eq!(last.sample.bucket, "family_five_hour:gemini");
+        assert_eq!(last.sample.used_pct, Some(45.0));
+        assert_eq!(
+            last.plan_tier.as_deref(),
+            Some("ws-gemini-teams-premium-tier")
+        );
+        assert_eq!(r[1].sample, per_model);
+        // A probe's windows are tagged as such.
+        clock.advance(chrono::Duration::minutes(2));
+        apply(&poll(50.0).with_quota_source(QuotaSource::Probe));
+        assert_eq!(rows().last().unwrap().sample.source, QuotaSource::Probe);
+        // Passive and sign-in polls record nothing.
+        let n = rows().len();
+        clock.advance(chrono::Duration::hours(2));
+        apply(&PollResult {
+            passive: true,
+            ..poll(60.0)
+        });
+        apply(&PollResult {
+            needs_signin: true,
+            ..poll(60.0)
+        });
+        assert_eq!(rows().len(), n);
+        // Routing state is what the poll said, history or not.
+        let q = pool.quotas().get("ws-1").unwrap();
+        assert_eq!(q.buckets, vec![window(50.0)]);
     }
 
     #[test]

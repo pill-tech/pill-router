@@ -14,3 +14,4 @@ pub mod lifecycle;
 pub mod portal_bootstrap;
 pub mod service;
 pub mod ui;
+pub mod usage_study;

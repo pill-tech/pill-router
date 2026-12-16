@@ -9,7 +9,7 @@ mod session;
 
 pub use hints::{HintBoard, RoutingHint, RoutingHintKind};
 pub use lock::{
-    LockKind, QuotaLock, QuotaLockTable, TRANSIENT_ESCALATED_LOCK_SECS,
+    LockChange, LockKind, LockObserver, QuotaLock, QuotaLockTable, TRANSIENT_ESCALATED_LOCK_SECS,
     TRANSIENT_ESCALATION_THRESHOLD, TRANSIENT_STREAK_WINDOW_SECS,
 };
 pub use org::{META_ORG_REF, OrgBoard};

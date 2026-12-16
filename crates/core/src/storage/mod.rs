@@ -3,9 +3,11 @@
 mod lockfile;
 mod migrations;
 mod repo;
+mod study;
 
 pub use lockfile::DataDirLock;
 pub use repo::*;
+pub use study::*;
 
 use parking_lot::Mutex;
 use rusqlite::Connection;
@@ -155,6 +157,8 @@ mod tests {
             "discovered_models",
             "account_routing_priorities",
             "activity_events",
+            "quota_history",
+            "lease_ledger",
         ] {
             assert!(tables.iter().any(|x| x == t), "missing table {t}");
         }
@@ -198,7 +202,7 @@ mod tests {
             assert_eq!(v, 3);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
         assert!(db.list_discovered_models().unwrap().is_empty());
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
@@ -221,7 +225,7 @@ mod tests {
             .unwrap();
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
         let rows = db.list_discovered_models().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "gpt-9");
@@ -274,7 +278,7 @@ mod tests {
             assert_eq!(missing, 0);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
             .unwrap();

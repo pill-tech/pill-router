@@ -69,6 +69,9 @@ use pill_router_core::quota::{
     ANTIGRAVITY_CLAUDE_GPT, BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED,
     is_plan_not_included, is_workspace_plan_tier, plan_not_included_marker,
 };
+use pill_router_core::usage_study::{
+    LEDGER_FIELD_MAX, MAX_SAMPLES_PER_POLL, QuotaSample, QuotaSource, truncate_chars,
+};
 use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider, Vault};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1006,6 +1009,55 @@ fn workspace_gemini_windows(v: &Value, now: chrono::DateTime<chrono::Utc>) -> Ve
     windows
 }
 
+/// Every agent model's own window in a `retrieveUserQuota` answer, as
+/// Google reported it, for the usage study's quota history (`per_model`
+/// rows): `remainingFraction`, `remainingAmount` and `tokenType` when given,
+/// `resetTime`. Internal completion models (`tab_*`) are skipped. Never
+/// routed on: [`workspace_gemini_windows`] makes the routed windows.
+fn per_model_samples(v: &Value) -> Vec<QuotaSample> {
+    let Some(items) = first(v, &["buckets", "quotas"]).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<QuotaSample> = items
+        .iter()
+        .filter_map(|b| {
+            let model = first(b, &["modelId", "model_id", "model"]).and_then(Value::as_str)?;
+            let model = model.trim().to_ascii_lowercase();
+            if model.is_empty() || internal_model(&model, b, None) {
+                return None;
+            }
+            let resets_at = resets_of(b);
+            // proto3 leaves a zero out: a window with a reset but no
+            // fraction is spent (as in `workspace_gemini_windows`).
+            let fraction = num(first(b, &["remainingFraction", "remaining_fraction"]))
+                .filter(|f| f.is_finite())
+                .map(|f| f.clamp(0.0, 1.0))
+                .or_else(|| resets_at.map(|_| 0.0));
+            let amount = num(first(b, &["remainingAmount", "remaining_amount"]))
+                .filter(|a| a.is_finite() && *a >= 0.0 && *a <= i64::MAX as f64)
+                .map(|a| a as i64);
+            let token_type = first(b, &["tokenType", "token_type"])
+                .and_then(Value::as_str)
+                .map(|t| truncate_chars(t.trim(), LEDGER_FIELD_MAX))
+                .filter(|t| !t.is_empty());
+            Some(QuotaSample {
+                source: QuotaSource::PerModel,
+                bucket: truncate_chars(&model, LEDGER_FIELD_MAX),
+                used_pct: fraction.map(|f| (1.0 - f) * 100.0),
+                remaining_fraction: fraction,
+                remaining_amount: amount,
+                token_type,
+                resets_at,
+                eligible: true,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.bucket.cmp(&b.bucket));
+    out.dedup_by(|a, b| a.bucket == b.bucket);
+    out.truncate(MAX_SAMPLES_PER_POLL);
+    out
+}
+
 #[derive(Default)]
 struct Agg {
     used: f64,
@@ -1681,6 +1733,8 @@ impl AntigravityPoller {
                 }) => Some(p.as_str()),
                 _ => stored,
             };
+            // Per-model windows as Google reported them (usage study only).
+            let mut quota_samples: Vec<QuotaSample> = Vec::new();
             if let Some(plan) = workspace_plan
                 && !validation_required
                 && !has_gemini(&buckets)
@@ -1705,7 +1759,10 @@ impl AntigravityPoller {
                 let answered = !raw_summaries.is_empty()
                     || assists.iter().any(|a| matches!(a, CloudCodeAnswer::Ok(_)));
                 let gemini = match self.workspace_user_quota(account, &asked, &token).await {
-                    Some(gemini) => gemini,
+                    Some((gemini, samples)) => {
+                        quota_samples = samples;
+                        gemini
+                    }
                     // No endpoint answered the per-model read: the windows
                     // already known stay until they reset (a failed read
                     // never frees a spent window).
@@ -1754,6 +1811,7 @@ impl AntigravityPoller {
                     buckets,
                     validation_required,
                     plan_tier,
+                    quota_samples,
                     ..Default::default()
                 },
                 unmetered: merged.unmetered,
@@ -1772,7 +1830,7 @@ impl AntigravityPoller {
         account: &AccountConfig,
         asked: &WorkspaceAsk<'_>,
         token: &str,
-    ) -> Option<Vec<QuotaBucket>> {
+    ) -> Option<(Vec<QuotaBucket>, Vec<QuotaSample>)> {
         let norm = |s: &str| s.trim().to_ascii_lowercase().replace('-', "_");
         let calls: Vec<(&String, String)> = asked
             .endpoints
@@ -1806,9 +1864,16 @@ impl AntigravityPoller {
         .await;
         let now = chrono::Utc::now();
         let mut lists = Vec::new();
+        let mut samples: Vec<QuotaSample> = Vec::new();
         for ((endpoint, _), a) in calls.iter().zip(answers) {
             match a {
                 CloudCodeAnswer::Ok(v) => {
+                    // The first endpoint to report a model speaks for it.
+                    for s in per_model_samples(&v) {
+                        if !samples.iter().any(|x| x.bucket == s.bucket) {
+                            samples.push(s);
+                        }
+                    }
                     let gemini = workspace_gemini_windows(&v, now);
                     tracing::debug!(
                         account = %account.id,
@@ -1826,7 +1891,8 @@ impl AntigravityPoller {
                 }
             }
         }
-        (!lists.is_empty()).then(|| merge_antigravity_buckets_at(lists, now))
+        samples.truncate(MAX_SAMPLES_PER_POLL);
+        (!lists.is_empty()).then(|| (merge_antigravity_buckets_at(lists, now), samples))
     }
 
     /// The account's stored Gemini windows that have not reset yet.
@@ -3177,7 +3243,9 @@ impl QuotaPoller for AntigravityPoller {
         let mut seen = None;
         let mut details = None;
         let mut r = if !antigravity_cloud_code_enabled(&self.config) {
-            self.acp_probe(account, &effective).await?
+            self.acp_probe(account, &effective)
+                .await?
+                .with_quota_source(QuotaSource::Probe)
         } else {
             let mut summary = None;
             if self.summary_cooling_down(&account.id, effective.access_token.expose()) {
@@ -3212,6 +3280,7 @@ impl QuotaPoller for AntigravityPoller {
                 None => {
                     let r = self.acp_probe(account, &effective).await?;
                     self.keep_summary_layout(account, r)
+                        .with_quota_source(QuotaSource::Probe)
                 }
             }
         };
@@ -4352,6 +4421,44 @@ mod tests {
         assert_eq!(b[1].resets_at, Some(time("2030-01-01T04:00:00Z")));
         assert!(workspace_gemini_windows(&json!({}), now).is_empty());
         assert!(workspace_gemini_windows(&json!({"buckets": "x"}), now).is_empty());
+    }
+
+    #[test]
+    fn per_model_samples_keep_what_google_reported() {
+        let v = json!({"buckets": [
+            {"modelId": "gemini-4-neon-high", "remainingFraction": 0.25,
+             "remainingAmount": "1500", "resetTime": "2030-01-01T04:00:00Z",
+             "tokenType": "REQUESTS"},
+            {"modelId": "Gemini-4-Carbon", "remainingFraction": 0.6, "remainingAmount": 42},
+            {"modelId": "gemini-4-hydrogen", "resetTime": "2030-01-01T05:00:00Z"},
+            {"modelId": "claude-opus-5-5", "remainingFraction": 1.0},
+            {"modelId": "tab_gemini-4-flash", "remainingFraction": 0.0},
+            {"modelId": "gemini-4-neon-high", "remainingFraction": 0.9},
+            {"remainingFraction": 0.1}
+        ]});
+        let s = per_model_samples(&v);
+        let ids: Vec<&str> = s.iter().map(|s| s.bucket.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claude-opus-5-5",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-4-neon-high"
+            ]
+        );
+        assert!(s.iter().all(|s| s.source == QuotaSource::PerModel));
+        let neon = &s[3];
+        assert_eq!(neon.remaining_fraction, Some(0.25));
+        assert_eq!(neon.used_pct, Some(75.0));
+        assert_eq!(neon.remaining_amount, Some(1500));
+        assert_eq!(neon.token_type.as_deref(), Some("REQUESTS"));
+        assert_eq!(neon.resets_at, Some(time("2030-01-01T04:00:00Z")));
+        assert_eq!(s[1].remaining_amount, Some(42));
+        assert_eq!(s[1].token_type, None);
+        // A reset without a fraction is a spent window (proto3 omits zero).
+        assert_eq!(s[2].remaining_fraction, Some(0.0));
+        assert!(per_model_samples(&json!({})).is_empty());
     }
 
     #[test]
