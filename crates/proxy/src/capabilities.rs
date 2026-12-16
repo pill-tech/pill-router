@@ -32,8 +32,14 @@ pub struct Capabilities {
     pub auth: AuthCapabilities,
     pub wires: Vec<&'static str>,
     pub grant_brokers: GrantBrokers,
+    /// Version of the grant feedback usage contract this router accepts
+    /// (SPEC.md §1): callers send `usage` reports only when it is present.
+    pub grant_feedback_usage: u32,
     pub models: Vec<ModelCapabilities>,
 }
+
+/// The grant feedback usage contract version (SPEC.md §1).
+pub const GRANT_FEEDBACK_USAGE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AuthCapabilities {
@@ -449,6 +455,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
         },
         wires: DATA_PLANE_WIRES.to_vec(),
         grant_brokers: GrantBrokers { antigravity },
+        grant_feedback_usage: GRANT_FEEDBACK_USAGE_VERSION,
         models,
     }
 }
@@ -725,6 +732,7 @@ target = { kind = "api_provider_pool", providers = ["paid"] }
         assert_eq!(c.service, "pill-router");
         assert_eq!(c.version, env!("CARGO_PKG_VERSION"));
         assert!(!c.auth.data_plane_protected);
+        assert_eq!(c.grant_feedback_usage, 1);
         assert_eq!(
             c.wires,
             vec!["anthropic", "openai_responses", "openai_chat"]

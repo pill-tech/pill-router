@@ -279,8 +279,9 @@ pub fn apply_poll_result_at(
 }
 
 /// Record an active poll's readings in the usage study's quota history:
-/// every routed window (as `summary`, or `probe` when a harness probe read
-/// them) and every per-model window the provider reported. Only changes and
+/// every routed window the poll read (as `summary`, or `probe` when a
+/// harness probe read them; windows carried over from an earlier poll are
+/// skipped) and every per-model window the provider reported. Only changes and
 /// hourly heartbeats are written; a failure is logged, never returned (the
 /// history is observational and never steers routing).
 fn record_quota_history(
@@ -293,6 +294,7 @@ fn record_quota_history(
     let samples: Vec<QuotaSample> = r
         .buckets
         .iter()
+        .filter(|b| !r.carried.contains(&b.key.to_string()))
         .map(|b| QuotaSample::from_bucket(b, source))
         .chain(r.quota_samples.iter().cloned())
         .collect();
@@ -1198,6 +1200,16 @@ mod signin_alert_tests {
         clock.advance(chrono::Duration::minutes(2));
         apply(&poll(50.0).with_quota_source(QuotaSource::Probe));
         assert_eq!(rows().last().unwrap().sample.source, QuotaSource::Probe);
+        // Windows carried over from an earlier poll are not new readings.
+        let n = rows().len();
+        clock.advance(chrono::Duration::minutes(2));
+        apply(&PollResult {
+            carried: vec!["family_five_hour:gemini".into()],
+            quota_samples: Vec::new(),
+            ..poll(55.0)
+        });
+        assert_eq!(rows().len(), n);
+        apply(&poll(50.0).with_quota_source(QuotaSource::Probe));
         // Passive and sign-in polls record nothing.
         let n = rows().len();
         clock.advance(chrono::Duration::hours(2));

@@ -287,15 +287,43 @@ Built in React + TypeScript + Vite using `@ui-sdk/react` for accessible interact
 
 pill-router records how every account's quota moves and how its grant leases fare. The record is observational: it never steers routing. It lives in two append-only SQLite tables (schema v7):
 
-- **`quota_history`**: one row per account, per poll, per window, written only when a value changed or as an hourly heartbeat (`heartbeat = 1`). `source` is `summary` (the provider's windows as polled), `probe` (windows an ACP probe read) or `per_model` (one model's own window, from Cloud Code `retrieveUserQuota` on Workspace plans, with `remaining_fraction`, `remaining_amount` and `token_type` as Google sent them). `bucket` is the bucket key (`family_five_hour:gemini`), or the model id for `per_model`. Each row also has `plan_tier`, `used_pct`, `resets_at` and `eligible`.
-- **`lease_ledger`**: `kind` is `lease` (a grant went out: `lease_id`, `model`, session digest, `node`, `expires_at`), `feedback` (`outcome`, `retry_after_secs`, `reason`, `quotaResetDelay`, `quotaResetTimeStamp`, `message`, `usage`, report interval), `limit` (a quota limit, reported either by grant feedback or by a data-plane ACP turn that hit `QUOTA_EXHAUSTED` or "Usage Limit Reached"), and `lock` / `unlock` (each lock install and each early release on an account or account model, with its kind, end and reason).
+- **`quota_history`**: one row per account, per poll, per window. A row is written only when a value changed, or as an hourly heartbeat (`heartbeat = 1`). The reset of a window at 0% is ignored, because an unstarted window's reset floats.
+  - `source` is `summary` (the provider's windows as polled), `probe` (windows an ACP probe read) or `per_model`. A `per_model` row is one model's own window, from Cloud Code `retrieveUserQuota` on Workspace plans; it keeps `remaining_fraction`, `remaining_amount` and `token_type` as Google sent them, and each model and token type is its own series.
+  - `bucket` is the bucket key (`family_five_hour:gemini`), or the model id for `per_model`.
+  - Windows a poll carried over from an earlier poll are routed on but never written as readings: stored windows after a failed read, or a probe's preserved layout.
+  - Each row also has `plan_tier`, `used_pct`, `resets_at` and `eligible`.
+- **`lease_ledger`**: `kind` is one of:
+  - `lease`: a grant went out, with `lease_id`, `model`, session digest, `node`, `expires_at` and the API key id.
+  - `feedback`: every report (§1), with its `outcome`, raw fields, `usage`, interval, `report_id`, and `lease_known` (whether the token named a lease the router still knew). It is written before the report acts.
+  - `limit`: one row when a quota limit begins, never one per report. It comes from grant feedback (`quota_exhausted`, or the quota banner) when the account holds no hard lock yet, or from a data-plane ACP turn whose hard quota lock (any subscription provider) finds the account unlocked. Data-plane rows set `reason` to `usage_limit_reached` or `quota_exhausted`.
+  - `lock` / `unlock`: each lock install or change, and each early release, on an account or account model, with its kind, end and reason.
+  - `attributed_at` is the time the row's tokens count: the interval start, else the row time.
 
-Rows hold account ids only. They never hold tokens (a lease is a one-way digest), emails, Cloud Code project ids or URL query strings: free text is cleaned and cut to 300 characters. Rows age out after 60 days. Quota rows older than 14 days are thinned to the last reading per window per hour, and both tables are capped in rows. Compaction runs at start and then hourly. The migration is additive: dropping both tables and the version-7 row restores the earlier schema.
+Rows hold account ids only. They never hold tokens: a lease is a one-way digest. Free text is cleaned before it is stored:
+- credentials, email addresses and URL query strings and fragments (including bare `plt=` values) are removed;
+- Cloud Code project ids are removed in every shape Google writes them (`projects/…`, `project: …`, `"project": "…"`, `project_number:…`, `in project N`), and so is the account's stored project id, by value;
+- runs of 10 or more digits are removed;
+- the result is cut to 300 characters.
 
-Admin-only, read-only API:
+Rows age out after 60 days. Quota rows older than 14 days are thinned to the last reading per window per hour, and both tables are capped in rows. Compaction runs at start and then hourly. The migration is additive: dropping both tables and the version-7 row restores the earlier schema.
 
-- `GET /api/accounts/{id}/usage-history?from&to&grain=5m|1h` returns `quota` (series per source and bucket, with the last reading in each slot), `leases`, `feedback`, `limit_events` (`limit`, `lock`, `unlock`) and `tokens` (per slot: `grant`, `data_plane` and `total`, each with `input`, `output`, `cache_read`, `cache_write`, `requests`). Data-plane usage is hourly, so at a 5-minute grain it falls in the slot that starts the hour.
-- `GET /api/usage-study/summary?from&to` returns, per account and UTC day: `tokens` (grant, data plane and total), `requests`, `leases`, `limit_events`, `recoveries` and `first_limit_after_recovery_secs`. Each entry in `recoveries` is one limit episode with `limited_at`, `recovered_at`, `recovery_secs` and `recovered_by`. An episode runs from a `limit` row to the first `unlock`, `ok` feedback or new lease for the same model (or for the whole account). `first_limit_after_recovery_secs` is the time from one recovery to the next episode. The day also carries `remaining_fraction`, an hourly trajectory per window.
+**Admin-only, read-only API.** Rows are read a day at a time, so a long range never holds the database connection for long.
+
+- `GET /api/accounts/{id}/usage-history?from&to&grain=5m|1h` returns:
+  - `quota`: series per source, bucket and token type, with the last reading in each slot;
+  - `leases`, `feedback` and `limit_events` (`limit`, `lock`, `unlock` rows), by when they happened;
+  - `tokens`: per slot, `grant`, `data_plane` and `total` counts (`input`, `output`, `cache_read`, `cache_write`, `reasoning`, `requests`) plus `total_tokens`. Reported tokens count at their interval start. Data-plane usage is hourly, so at a 5-minute grain it falls in the slot that starts the hour.
+- `GET /api/usage-study/summary?from&to` returns, per account and UTC day:
+  - `tokens`: grant, data plane and total, plus `total_tokens = input + cache_read + cache_write + output`; reasoning is part of output and is never added again;
+  - `tokens_by_model`, `requests`, `leases`, `limit_events` (limits that began), `recoveries`, `first_limit_after_recovery_secs` and `remaining_fraction` (an hourly trajectory per window).
+
+  Each entry in `recoveries` is one **limit episode** of one scope: a model on the account, or the whole account.
+  - It opens at a `limit` row. Further limits of the scope join it (`limits`).
+  - `lock_released_at` / `lock_secs` report when the router's hard lock for it ended: the first hard `unlock`, else when the lock ran out.
+  - `recovered_at` / `recovery_secs` / `recovered_by` report the first true recovery:
+    - a lease of the scope that no limit of the scope follows within 120 s; the re-lease when a lock runs out on a still-spent window is limited again within seconds and does not count;
+    - or an `ok` feedback about a lease issued (or an interval begun) after the limit.
+  - Lock expiry, transient unlocks, `usage` reports and every other outcome (`invalid_argument` included) neither start nor end an episode.
+  - `first_limit_after_recovery_secs` is the time from one recovery of a scope to its next limit.
 
 `from` and `to` are RFC 3339 times or unix milliseconds. `to` defaults to now and `from` to one day before `to`. A range may span at most 62 days, and at most 10,000 slots per series.
-

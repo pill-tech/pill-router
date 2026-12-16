@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::clock::SharedClock;
 use crate::quota::QuotaBucket;
 use crate::routing::{LockChange, LockKind, LockObserver};
-use crate::secret::scrub_str;
+use crate::secret::{redact_url_queries, scrub_str};
 use crate::storage::Database;
 use crate::usage::UsageRollup;
 
@@ -117,18 +117,21 @@ impl QuotaSample {
     }
 
     /// Whether `self` reads the same as `prior` (floats to 1e-6, resets to
-    /// the second).
+    /// the second). The reset of an unused window (0% used) is ignored: an
+    /// unstarted window's reset floats with every read.
     pub fn same_reading(&self, prior: &QuotaSample) -> bool {
         let f = |a: Option<f64>, b: Option<f64>| match (a, b) {
             (Some(a), Some(b)) => (a - b).abs() < 1e-6,
             (None, None) => true,
             _ => false,
         };
+        let unused = |s: &QuotaSample| s.used_pct.is_some_and(|u| u.abs() < 1e-9);
         f(self.used_pct, prior.used_pct)
             && f(self.remaining_fraction, prior.remaining_fraction)
             && self.remaining_amount == prior.remaining_amount
             && self.token_type == prior.token_type
-            && self.resets_at.map(|t| t.timestamp()) == prior.resets_at.map(|t| t.timestamp())
+            && ((unused(self) && unused(prior))
+                || self.resets_at.map(|t| t.timestamp()) == prior.resets_at.map(|t| t.timestamp()))
             && self.eligible == prior.eligible
     }
 }
@@ -186,13 +189,18 @@ pub const SOURCE_GRANT: &str = "grant";
 pub const SOURCE_DATA_PLANE: &str = "data_plane";
 pub const SOURCE_ROUTER: &str = "router";
 
-/// Token usage a lessee reported (the grant feedback `usage` object).
+/// Token counts, in the router's data-plane convention (SPEC.md §1):
+/// `input` is fresh (non-cached) prompt tokens, `cache_read` / `cache_write`
+/// are cache traffic, `output` is every generated token with `reasoning`
+/// already inside it, `requests` is upstream model calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TokenCounts {
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Part of `output`: never added to [`TokenCounts::total_tokens`].
+    pub reasoning: u64,
     pub requests: u64,
 }
 
@@ -202,6 +210,7 @@ impl TokenCounts {
         self.output = self.output.saturating_add(o.output);
         self.cache_read = self.cache_read.saturating_add(o.cache_read);
         self.cache_write = self.cache_write.saturating_add(o.cache_write);
+        self.reasoning = self.reasoning.saturating_add(o.reasoning);
         self.requests = self.requests.saturating_add(o.requests);
     }
 
@@ -209,12 +218,24 @@ impl TokenCounts {
         *self == TokenCounts::default()
     }
 
+    /// `input + cache_read + cache_write + output` (`reasoning` is part of
+    /// `output`).
+    pub fn total_tokens(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.output)
+    }
+
+    /// A data-plane rollup. Its `output_tokens` already include reasoning
+    /// (every dialect folds thinking into output), as §1 asks of reports.
     fn from_rollup(r: &UsageRollup) -> Self {
         Self {
             input: r.input_tokens,
             output: r.output_tokens,
             cache_read: r.cache_read_tokens,
             cache_write: r.cache_write_tokens,
+            reasoning: r.reasoning_tokens,
             requests: r.requests,
         }
     }
@@ -227,6 +248,7 @@ pub struct ReportedUsage {
     pub output: Option<u64>,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
+    pub reasoning: Option<u64>,
     pub requests: Option<u64>,
 }
 
@@ -237,6 +259,7 @@ impl ReportedUsage {
             output: self.output.unwrap_or(0),
             cache_read: self.cache_read.unwrap_or(0),
             cache_write: self.cache_write.unwrap_or(0),
+            reasoning: self.reasoning.unwrap_or(0),
             requests: self.requests.unwrap_or(0),
         }
     }
@@ -271,9 +294,24 @@ pub struct NewLedgerEntry {
     pub usage: Option<ReportedUsage>,
     pub interval_start: Option<DateTime<Utc>>,
     pub interval_end: Option<DateTime<Utc>>,
+    /// Id of the API key that leased or reported (not secret).
+    #[serde(default)]
+    pub api_key_id: Option<String>,
+    /// The reporter's idempotency key: a repeat for the account is dropped.
+    #[serde(default)]
+    pub report_id: Option<String>,
+    /// Feedback only: whether the reported token named a lease this router
+    /// still knew (`None`: no token was sent).
+    #[serde(default)]
+    pub lease_known: Option<bool>,
 }
 
 impl NewLedgerEntry {
+    /// When the row's tokens count: the interval start, else the row time.
+    pub fn attributed_at(&self) -> DateTime<Utc> {
+        self.interval_start.unwrap_or(self.ts)
+    }
+
     pub fn new(
         ts: DateTime<Utc>,
         kind: LedgerKind,
@@ -301,6 +339,9 @@ impl NewLedgerEntry {
             usage: None,
             interval_start: None,
             interval_end: None,
+            api_key_id: None,
+            report_id: None,
+            lease_known: None,
         }
     }
 }
@@ -337,17 +378,51 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// Free text as the ledger keeps it: credential-shaped values, email
-/// addresses, Cloud Code project ids (`projects/<id>`, `project: <id>`) and
-/// URL query strings removed, whitespace collapsed, at most `max` characters.
-/// `None` when nothing is left.
-pub fn sanitize_text(s: &str, max: usize) -> Option<String> {
-    let s = scrub_str(s);
+/// Keys whose value names a Cloud Code project.
+const PROJECT_KEYS: [&str; 6] = [
+    "project",
+    "project_id",
+    "projectid",
+    "project_number",
+    "projectnumber",
+    "cloudaicompanionproject",
+];
+
+/// Whether `word` (quotes, brackets and trailing `:` / `=` aside) is a
+/// project key.
+fn is_project_key(word: &str) -> bool {
+    let k = word
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '(' | '[' | ',' | '`'))
+        .trim_end_matches([':', '='])
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .to_ascii_lowercase();
+    PROJECT_KEYS.contains(&k.as_str())
+}
+
+/// Whether `word` looks like an id: it holds a digit, or a `-` / `_`
+/// between letters (`my-proj-123`, `12345`), never a plain English word.
+fn looks_like_id(word: &str) -> bool {
+    let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    !w.is_empty() && (w.chars().any(|c| c.is_ascii_digit()) || w.contains('-') || w.contains('_'))
+}
+
+/// Free text as the ledger keeps it, `None` when nothing is left:
+/// credential-shaped values ([`scrub_str`]), URL query strings and
+/// fragments and bare `plt=` values ([`redact_url_queries`]), every value in
+/// `known` (the account's own project id), email addresses, Cloud Code
+/// project ids in any of the shapes Google writes them (`projects/<id>`,
+/// `project: <id>`, `"project": "<id>"`, `project_number:<n>`,
+/// `in project <n>`), and any run of ten or more digits are removed;
+/// whitespace is collapsed and at most `max` characters are kept.
+pub fn sanitize_text_known(s: &str, max: usize, known: &[&str]) -> Option<String> {
+    let mut s = redact_url_queries(&scrub_str(s));
+    for k in known.iter().map(|k| k.trim()).filter(|k| k.len() >= 3) {
+        s = s.replace(k, "[project]");
+    }
     let mut out: Vec<String> = Vec::new();
-    let mut redact_next = false;
+    let mut after_key = false;
     for word in s.split_whitespace() {
-        if redact_next {
-            redact_next = false;
+        if std::mem::take(&mut after_key) && looks_like_id(word) {
             out.push("[project]".to_string());
             continue;
         }
@@ -356,44 +431,37 @@ pub fn sanitize_text(s: &str, max: usize) -> Option<String> {
             "[email]".to_string()
         } else if let Some(i) = lower.find("projects/") {
             format!("{}projects/[project]", &word[..i])
-        } else if matches!(
-            lower.trim_end_matches([':', '=']),
-            "project" | "project_id" | "projectid" | "cloudaicompanionproject"
-        ) && (lower.ends_with(':') || lower.ends_with('='))
-        {
-            redact_next = true;
+        } else if is_project_key(word) {
+            // `project:`, `"project":`, `project` (the id follows).
+            after_key = true;
             word.to_string()
-        } else if let Some((k, _)) = lower.split_once(['=', ':']).filter(|(k, v)| {
-            matches!(
-                k.trim_matches(['"', '\'', '{', ',']),
-                "project" | "project_id" | "projectid" | "cloudaicompanionproject"
-            ) && !v.is_empty()
-        }) {
-            format!("{}=[project]", &word[..k.len()])
+        } else if let Some((k, v)) = word.split_once(['=', ':'])
+            && is_project_key(k)
+            && !v
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .is_empty()
+        {
+            format!("{k}=[project]")
+        } else if word.chars().filter(char::is_ascii_digit).count() >= 10
+            && word
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .chars()
+                .all(|c| c.is_ascii_digit())
+        {
+            "[number]".to_string()
         } else {
             word.to_string()
         };
-        out.push(strip_query(&w));
+        out.push(w);
     }
     let joined = out.join(" ");
     let cut = truncate_chars(joined.trim(), max);
     (!cut.is_empty()).then_some(cut)
 }
 
-/// A word with any URL's query string (`?...` up to the next `#` or the
-/// end) removed: sign-in links carry one-time tokens there.
-fn strip_query(word: &str) -> String {
-    if !word.contains("://") {
-        return word.to_string();
-    }
-    match word.find('?') {
-        Some(i) => {
-            let rest = &word[i..];
-            let tail = rest.find('#').map_or("", |j| &rest[j..]);
-            format!("{}{}", &word[..i], tail)
-        }
-        None => word.to_string(),
-    }
+/// [`sanitize_text_known`] with no known values.
+pub fn sanitize_text(s: &str, max: usize) -> Option<String> {
+    sanitize_text_known(s, max, &[])
 }
 
 /// The value of Google's `key` (`quotaResetDelay`, `quotaResetTimeStamp`)
@@ -505,12 +573,46 @@ impl Grain {
         }
     }
 
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Grain::FiveMinutes => "5m",
+            Grain::Hour => "1h",
+        }
+    }
+
     /// Start of the slot holding `t`.
     pub fn floor(&self, t: DateTime<Utc>) -> DateTime<Utc> {
         let s = self.secs();
         let secs = t.timestamp().div_euclid(s) * s;
         DateTime::from_timestamp(secs, 0).unwrap_or(t)
     }
+}
+
+/// A quota series key: (account, source, bucket, token type).
+type SeriesKey = (String, QuotaSource, String, Option<String>);
+
+/// Only the last reading of each quota series in each `grain` slot, in id
+/// order: what the read API shows, so a long range can be read a chunk at a
+/// time and kept small.
+pub fn thin_quota_rows(rows: Vec<QuotaHistoryRow>, grain: Grain) -> Vec<QuotaHistoryRow> {
+    let mut last: BTreeMap<(SeriesKey, DateTime<Utc>), QuotaHistoryRow> = BTreeMap::new();
+    for r in rows {
+        let key = (
+            (
+                r.account_id.clone(),
+                r.sample.source,
+                r.sample.bucket.clone(),
+                r.sample.token_type.clone(),
+            ),
+            grain.floor(r.ts),
+        );
+        if last.get(&key).is_none_or(|prior| prior.id < r.id) {
+            last.insert(key, r);
+        }
+    }
+    let mut out: Vec<QuotaHistoryRow> = last.into_values().collect();
+    out.sort_by_key(|r| r.id);
+    out
 }
 
 /// One point of a quota series: the last reading in its slot.
@@ -520,7 +622,6 @@ pub struct QuotaPoint {
     pub used_pct: Option<f64>,
     pub remaining_fraction: Option<f64>,
     pub remaining_amount: Option<i64>,
-    pub token_type: Option<String>,
     pub resets_at: Option<DateTime<Utc>>,
     pub eligible: bool,
 }
@@ -529,17 +630,22 @@ pub struct QuotaPoint {
 pub struct QuotaSeries {
     pub source: QuotaSource,
     pub bucket: String,
+    /// What `remaining_amount` counts (`per_model` windows only).
+    pub token_type: Option<String>,
     pub points: Vec<QuotaPoint>,
 }
 
-/// One slot of token usage: reported by grant lessees and served on the
-/// data plane (hourly rollups, counted in the slot holding the hour's start).
+/// One slot of token usage: reported by grant lessees (counted at their
+/// interval start) and served on the data plane (hourly rollups, counted in
+/// the slot holding the hour's start).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TokenSlot {
     pub t: DateTime<Utc>,
     pub grant: TokenCounts,
     pub data_plane: TokenCounts,
     pub total: TokenCounts,
+    /// `total.input + total.cache_read + total.cache_write + total.output`.
+    pub total_tokens: u64,
 }
 
 /// `GET /api/accounts/{id}/usage-history`.
@@ -560,12 +666,12 @@ pub struct UsageHistory {
     pub data_plane_resolution: &'static str,
 }
 
-/// Tokens of a grant feedback row and the time they count at (the report
-/// interval's start, else the report).
+/// Tokens of a feedback row: when they count ([`NewLedgerEntry::
+/// attributed_at`]) and how many.
 fn grant_tokens(r: &LedgerRow) -> Option<(DateTime<Utc>, TokenCounts)> {
     let u = r.entry.usage?;
     (r.entry.kind == LedgerKind::Feedback && !u.is_empty())
-        .then(|| (r.entry.interval_start.unwrap_or(r.entry.ts), u.counts()))
+        .then(|| (r.entry.attributed_at(), u.counts()))
 }
 
 /// Data-plane rollups of `account_id` (`acct:<id>`) in `[from, to)`.
@@ -582,7 +688,13 @@ fn account_rollups<'a>(
         .filter(move |r| r.target == target && r.hour >= from_hour && r.hour < to)
 }
 
-/// Build the usage history of one account from its rows in `[from, to)`.
+fn in_range(t: DateTime<Utc>, from: DateTime<Utc>, to: DateTime<Utc>) -> bool {
+    t >= from && t < to
+}
+
+/// Build the usage history of one account in `[from, to)`. Quota readings
+/// and ledger events count by when they happened; reported tokens by their
+/// interval start.
 pub fn build_usage_history(
     account_id: &str,
     from: DateTime<Utc>,
@@ -592,17 +704,17 @@ pub fn build_usage_history(
     ledger: &[LedgerRow],
     rollups: &[UsageRollup],
 ) -> UsageHistory {
-    let mut series: BTreeMap<(QuotaSource, String), BTreeMap<DateTime<Utc>, QuotaPoint>> =
-        BTreeMap::new();
+    type Points = BTreeMap<DateTime<Utc>, QuotaPoint>;
+    let mut series: BTreeMap<(QuotaSource, String, Option<String>), Points> = BTreeMap::new();
     for r in quota
         .iter()
-        .filter(|r| r.account_id == account_id && r.ts >= from && r.ts < to)
+        .filter(|r| r.account_id == account_id && in_range(r.ts, from, to))
     {
         let slot = grain.floor(r.ts);
         let s = &r.sample;
         // Rows come in id order: a later one in the slot replaces it.
         series
-            .entry((s.source, s.bucket.clone()))
+            .entry((s.source, s.bucket.clone(), s.token_type.clone()))
             .or_default()
             .insert(
                 slot,
@@ -611,7 +723,6 @@ pub fn build_usage_history(
                     used_pct: s.used_pct,
                     remaining_fraction: s.remaining_fraction,
                     remaining_amount: s.remaining_amount,
-                    token_type: s.token_type.clone(),
                     resets_at: s.resets_at,
                     eligible: s.eligible,
                 },
@@ -619,27 +730,30 @@ pub fn build_usage_history(
     }
     let quota = series
         .into_iter()
-        .map(|((source, bucket), pts)| QuotaSeries {
+        .map(|((source, bucket, token_type), pts)| QuotaSeries {
             source,
             bucket,
+            token_type,
             points: pts.into_values().collect(),
         })
         .collect();
 
     let mine: Vec<&LedgerRow> = ledger
         .iter()
-        .filter(|r| r.entry.account_id == account_id && r.entry.ts >= from && r.entry.ts < to)
+        .filter(|r| r.entry.account_id == account_id)
         .collect();
     let pick = |kinds: &[LedgerKind]| -> Vec<LedgerRow> {
         mine.iter()
-            .filter(|r| kinds.contains(&r.entry.kind))
+            .filter(|r| kinds.contains(&r.entry.kind) && in_range(r.entry.ts, from, to))
             .map(|r| (*r).clone())
             .collect()
     };
 
     let mut slots: BTreeMap<DateTime<Utc>, (TokenCounts, TokenCounts)> = BTreeMap::new();
     for (t, c) in mine.iter().filter_map(|r| grant_tokens(r)) {
-        slots.entry(grain.floor(t)).or_default().0.add(&c);
+        if in_range(t, from, to) {
+            slots.entry(grain.floor(t)).or_default().0.add(&c);
+        }
     }
     for r in account_rollups(account_id, rollups, from, to) {
         slots
@@ -658,6 +772,7 @@ pub fn build_usage_history(
                 grant,
                 data_plane,
                 total,
+                total_tokens: total.total_tokens(),
             }
         })
         .collect();
@@ -676,17 +791,165 @@ pub fn build_usage_history(
     }
 }
 
-/// One limit episode: from the first limit event until the account served
-/// again (see [`build_study_summary`]).
+/// A lease counts as a recovery only when no limit of the same scope follows
+/// it within this long (the study's "ok lease" rule): the re-lease when a
+/// lock simply runs out on a still-spent window fails within seconds.
+pub const RECOVERY_QUIET_SECS: i64 = 120;
+/// Lock rows written this long before a limit row still belong to it (the
+/// grant broker installs its lock just before it records the limit).
+const LOCK_LEAD_SECS: i64 = 5;
+
+/// One limit episode of one scope (a model on the account, or the whole
+/// account when the limit named none).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Recovery {
-    pub limited_at: DateTime<Utc>,
     pub model: Option<String>,
-    /// `None`: not recovered within the range.
+    pub limited_at: DateTime<Utc>,
+    /// Limit reports that joined the episode (the first included).
+    pub limits: u32,
+    /// When the router's hard lock for it ended: released early, else ran
+    /// out (`None`: no hard lock was recorded).
+    pub lock_released_at: Option<DateTime<Utc>>,
+    pub lock_secs: Option<i64>,
+    /// When the account demonstrably served the scope again (`None`: not
+    /// within the range).
     pub recovered_at: Option<DateTime<Utc>>,
     pub recovery_secs: Option<i64>,
-    /// What showed the recovery: `unlock`, `feedback_ok` or `lease`.
+    /// `lease` (a lease no limit followed within [`RECOVERY_QUIET_SECS`]) or
+    /// `feedback_ok` (an `ok` about a lease, or interval, that began after
+    /// the limit).
     pub recovered_by: Option<&'static str>,
+}
+
+/// Whether a row about `signal` speaks for an episode of `scope` (the same
+/// model, or either names none).
+fn same_scope(scope: Option<&str>, signal: Option<&str>) -> bool {
+    match (scope, signal) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Limit episodes of one account's ledger rows (sorted by time, then id),
+/// per scope.
+///
+/// - A `limit` row opens an episode for its model (or the whole account)
+///   unless one is open for exactly that scope, which it joins.
+/// - The episode ends at the first true recovery of its scope: a `lease`
+///   that no limit of the scope follows within [`RECOVERY_QUIET_SECS`], or
+///   an `ok` feedback about a lease issued (or an interval begun) after the
+///   limit. A lock running out, a re-lease that fails again, a transient
+///   unlock, `usage` reports and every other outcome (`invalid_argument`
+///   included) never end an episode.
+/// - The hard lock's end is reported apart (`lock_released_at`): the first
+///   hard `unlock` of the scope, else the latest `lock_until` of a hard lock
+///   of the scope installed around or during the episode.
+pub fn limit_episodes(rows: &[&LedgerRow]) -> Vec<Recovery> {
+    let issued: BTreeMap<&str, DateTime<Utc>> = rows
+        .iter()
+        .filter(|r| r.entry.kind == LedgerKind::Lease)
+        .filter_map(|r| Some((r.entry.lease_id.as_deref()?, r.entry.ts)))
+        .collect();
+    let limits: Vec<(DateTime<Utc>, Option<&str>)> = rows
+        .iter()
+        .filter(|r| r.entry.kind == LedgerKind::Limit)
+        .map(|r| (r.entry.ts, r.entry.model.as_deref()))
+        .collect();
+    let quiet = Duration::seconds(RECOVERY_QUIET_SECS);
+    let mut out: Vec<Recovery> = Vec::new();
+    let mut open: BTreeMap<Option<String>, usize> = BTreeMap::new();
+    for r in rows {
+        let e = &r.entry;
+        let model = e.model.as_deref();
+        match e.kind {
+            LedgerKind::Limit => {
+                if let Some(&i) = open.get(&e.model) {
+                    out[i].limits += 1;
+                } else {
+                    out.push(Recovery {
+                        model: e.model.clone(),
+                        limited_at: e.ts,
+                        limits: 1,
+                        lock_released_at: None,
+                        lock_secs: None,
+                        recovered_at: None,
+                        recovery_secs: None,
+                        recovered_by: None,
+                    });
+                    open.insert(e.model.clone(), out.len() - 1);
+                }
+                continue;
+            }
+            LedgerKind::Lease => {}
+            LedgerKind::Feedback if e.outcome.as_deref() == Some("ok") => {}
+            _ => continue,
+        }
+        let began = match e.kind {
+            LedgerKind::Lease => Some(e.ts),
+            _ => e
+                .interval_start
+                .or_else(|| e.lease_id.as_deref().and_then(|l| issued.get(l).copied())),
+        };
+        let Some(began) = began else {
+            continue;
+        };
+        let closed: Vec<Option<String>> = open
+            .iter()
+            .filter(|(scope, i)| {
+                let ep = &out[**i];
+                same_scope(scope.as_deref(), model)
+                    && began > ep.limited_at
+                    && (e.kind != LedgerKind::Lease
+                        || !limits
+                            .iter()
+                            .any(|(t, m)| *t > e.ts && *t - e.ts <= quiet && same_scope(model, *m)))
+            })
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        for scope in closed {
+            if let Some(i) = open.remove(&scope) {
+                let ep = &mut out[i];
+                ep.recovered_at = Some(e.ts);
+                ep.recovery_secs = Some((e.ts - ep.limited_at).num_seconds());
+                ep.recovered_by = Some(if e.kind == LedgerKind::Lease {
+                    "lease"
+                } else {
+                    "feedback_ok"
+                });
+            }
+        }
+    }
+    let lead = Duration::seconds(LOCK_LEAD_SECS);
+    for ep in &mut out {
+        let during =
+            |t: DateTime<Utc>| t >= ep.limited_at - lead && ep.recovered_at.is_none_or(|r| t <= r);
+        let hard = |r: &&&LedgerRow| r.entry.lock_kind.as_deref() == Some("hard");
+        let unlocked = rows
+            .iter()
+            .filter(|r| r.entry.kind == LedgerKind::Unlock)
+            .filter(hard)
+            .filter(|r| r.entry.ts >= ep.limited_at && during(r.entry.ts))
+            .filter(|r| same_scope(ep.model.as_deref(), r.entry.model.as_deref()))
+            .map(|r| r.entry.ts)
+            .min();
+        let runs_out = rows
+            .iter()
+            .filter(|r| r.entry.kind == LedgerKind::Lock)
+            .filter(hard)
+            .filter(|r| during(r.entry.ts))
+            .filter(|r| same_scope(ep.model.as_deref(), r.entry.model.as_deref()))
+            .filter_map(|r| r.entry.lock_until)
+            .max();
+        ep.lock_released_at = match (unlocked, runs_out) {
+            (Some(u), Some(o)) => Some(u.min(o)),
+            (u, o) => u.or(o),
+        };
+        ep.lock_secs = ep
+            .lock_released_at
+            .map(|t| (t - ep.limited_at).num_seconds());
+    }
+    out.sort_by_key(|ep| ep.limited_at);
+    out
 }
 
 /// Hourly remaining fraction of one window (the last reading per hour).
@@ -694,6 +957,7 @@ pub struct Recovery {
 pub struct RemainingSeries {
     pub source: QuotaSource,
     pub bucket: String,
+    pub token_type: Option<String>,
     /// `[hour start, remaining fraction]`.
     pub points: Vec<(DateTime<Utc>, f64)>,
 }
@@ -703,6 +967,9 @@ pub struct StudyTokens {
     pub grant: TokenCounts,
     pub data_plane: TokenCounts,
     pub total: TokenCounts,
+    /// `total.input + total.cache_read + total.cache_write + total.output`
+    /// (reasoning is inside output, never added again).
+    pub total_tokens: u64,
 }
 
 /// One account's UTC day.
@@ -710,13 +977,17 @@ pub struct StudyTokens {
 pub struct StudyDay {
     pub date: NaiveDate,
     pub tokens: StudyTokens,
+    /// Grant and data-plane tokens per model (`unknown`: a report that
+    /// named no model, of a lease that named none either).
+    pub tokens_by_model: BTreeMap<String, TokenCounts>,
     pub requests: u64,
     pub leases: u32,
+    /// Limits that began (one per limit, not per report).
     pub limit_events: u32,
     /// Limit episodes that started this day.
     pub recoveries: Vec<Recovery>,
-    /// For each episode that started this day after an earlier recovery:
-    /// seconds from that recovery to this first limit.
+    /// For each episode that started this day after an earlier recovery of
+    /// the same scope: seconds from that recovery to this first limit.
     pub first_limit_after_recovery_secs: Vec<i64>,
     pub remaining_fraction: Vec<RemainingSeries>,
 }
@@ -737,63 +1008,10 @@ pub struct StudySummary {
     pub accounts: Vec<AccountStudy>,
 }
 
-/// Whether a recovery signal about `signal` speaks for an episode limited on
-/// `limited` (the same model, or either names none).
-fn same_scope(limited: Option<&str>, signal: Option<&str>) -> bool {
-    match (limited, signal) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
-}
-
-/// Limit episodes of one account's ledger rows (in time order). An episode
-/// starts at a `limit` row while none is open; further limits join it. It
-/// ends at the first later sign the account serves that scope again: an
-/// `unlock` of the account (or of the limited model), an `ok` feedback, or a
-/// lease issued for it.
-pub fn limit_episodes(rows: &[&LedgerRow]) -> Vec<Recovery> {
-    let mut out: Vec<Recovery> = Vec::new();
-    let mut open: Option<usize> = None;
-    for r in rows {
-        let e = &r.entry;
-        match (e.kind, open) {
-            (LedgerKind::Limit, None) => {
-                out.push(Recovery {
-                    limited_at: e.ts,
-                    model: e.model.clone(),
-                    recovered_at: None,
-                    recovery_secs: None,
-                    recovered_by: None,
-                });
-                open = Some(out.len() - 1);
-            }
-            (LedgerKind::Limit, Some(_)) => {}
-            (kind, Some(i)) => {
-                let by = match kind {
-                    LedgerKind::Unlock => Some("unlock"),
-                    LedgerKind::Feedback if e.outcome.as_deref() == Some("ok") => {
-                        Some("feedback_ok")
-                    }
-                    LedgerKind::Lease => Some("lease"),
-                    _ => None,
-                };
-                let ep = &mut out[i];
-                if let Some(by) = by.filter(|_| {
-                    e.ts > ep.limited_at && same_scope(ep.model.as_deref(), e.model.as_deref())
-                }) {
-                    ep.recovered_at = Some(e.ts);
-                    ep.recovery_secs = Some((e.ts - ep.limited_at).num_seconds());
-                    ep.recovered_by = Some(by);
-                    open = None;
-                }
-            }
-            (_, None) => {}
-        }
-    }
-    out
-}
-
-/// Build the per-account daily rollup of `[from, to)`.
+/// Build the per-account daily rollup of `[from, to)`. `quota` may be
+/// thinned to an hourly grain first ([`thin_quota_rows`]). Events count on
+/// the day they happened; reported tokens on the day of their interval
+/// start.
 pub fn build_study_summary(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
@@ -805,13 +1023,15 @@ pub fn build_study_summary(
     accounts.extend(
         quota
             .iter()
-            .filter(|r| r.ts >= from && r.ts < to)
+            .filter(|r| in_range(r.ts, from, to))
             .map(|r| r.account_id.clone()),
     );
     accounts.extend(
         ledger
             .iter()
-            .filter(|r| r.entry.ts >= from && r.entry.ts < to)
+            .filter(|r| {
+                in_range(r.entry.ts, from, to) || in_range(r.entry.attributed_at(), from, to)
+            })
             .map(|r| r.entry.account_id.clone()),
     );
     let from_hour = crate::usage::floor_hour(from);
@@ -833,8 +1053,27 @@ pub fn build_study_summary(
     }
 }
 
-/// Per window (source, bucket): hour start -> remaining fraction.
-type HourlyByWindow = BTreeMap<(QuotaSource, String), BTreeMap<DateTime<Utc>, f64>>;
+/// Per window (source, bucket, token type): hour start -> remaining fraction.
+type HourlyByWindow = BTreeMap<(QuotaSource, String, Option<String>), BTreeMap<DateTime<Utc>, f64>>;
+
+fn empty_day(d: NaiveDate) -> StudyDay {
+    StudyDay {
+        date: d,
+        tokens: StudyTokens {
+            grant: TokenCounts::default(),
+            data_plane: TokenCounts::default(),
+            total: TokenCounts::default(),
+            total_tokens: 0,
+        },
+        tokens_by_model: BTreeMap::new(),
+        requests: 0,
+        leases: 0,
+        limit_events: 0,
+        recoveries: Vec::new(),
+        first_limit_after_recovery_secs: Vec::new(),
+        remaining_fraction: Vec::new(),
+    }
+}
 
 fn account_study(
     account_id: &str,
@@ -846,70 +1085,83 @@ fn account_study(
 ) -> AccountStudy {
     let q: Vec<&QuotaHistoryRow> = quota
         .iter()
-        .filter(|r| r.account_id == account_id && r.ts >= from && r.ts < to)
+        .filter(|r| r.account_id == account_id && in_range(r.ts, from, to))
         .collect();
-    let mut l: Vec<&LedgerRow> = ledger
+    let mut mine: Vec<&LedgerRow> = ledger
         .iter()
-        .filter(|r| r.entry.account_id == account_id && r.entry.ts >= from && r.entry.ts < to)
+        .filter(|r| r.entry.account_id == account_id)
         .collect();
-    l.sort_by_key(|r| (r.entry.ts, r.id));
+    mine.sort_by_key(|r| (r.entry.ts, r.id));
+    let events: Vec<&LedgerRow> = mine
+        .iter()
+        .copied()
+        .filter(|r| in_range(r.entry.ts, from, to))
+        .collect();
+    let lease_model: BTreeMap<&str, &str> = mine
+        .iter()
+        .filter(|r| r.entry.kind == LedgerKind::Lease)
+        .filter_map(|r| Some((r.entry.lease_id.as_deref()?, r.entry.model.as_deref()?)))
+        .collect();
 
     let mut days: BTreeMap<NaiveDate, StudyDay> = BTreeMap::new();
-    let day = |days: &mut BTreeMap<NaiveDate, StudyDay>, t: DateTime<Utc>| -> NaiveDate {
+    fn day(days: &mut BTreeMap<NaiveDate, StudyDay>, t: DateTime<Utc>) -> &mut StudyDay {
         let d = t.date_naive();
-        days.entry(d).or_insert_with(|| StudyDay {
-            date: d,
-            tokens: StudyTokens {
-                grant: TokenCounts::default(),
-                data_plane: TokenCounts::default(),
-                total: TokenCounts::default(),
-            },
-            requests: 0,
-            leases: 0,
-            limit_events: 0,
-            recoveries: Vec::new(),
-            first_limit_after_recovery_secs: Vec::new(),
-            remaining_fraction: Vec::new(),
-        });
-        d
-    };
+        days.entry(d).or_insert_with(|| empty_day(d))
+    }
 
-    for r in &l {
-        let d = day(&mut days, r.entry.ts);
-        let sd = days.get_mut(&d).expect("day just inserted");
+    for r in &events {
         match r.entry.kind {
-            LedgerKind::Lease => sd.leases += 1,
-            LedgerKind::Limit => sd.limit_events += 1,
+            LedgerKind::Lease => day(&mut days, r.entry.ts).leases += 1,
+            LedgerKind::Limit => day(&mut days, r.entry.ts).limit_events += 1,
             _ => {}
         }
-        if let Some((t, c)) = grant_tokens(r) {
-            let d = day(&mut days, t);
-            days.get_mut(&d)
-                .expect("day just inserted")
-                .tokens
-                .grant
-                .add(&c);
-        }
+    }
+    for r in &mine {
+        let Some((t, c)) = grant_tokens(r).filter(|(t, _)| in_range(*t, from, to)) else {
+            continue;
+        };
+        let model = r
+            .entry
+            .model
+            .as_deref()
+            .or_else(|| {
+                r.entry
+                    .lease_id
+                    .as_deref()
+                    .and_then(|l| lease_model.get(l).copied())
+            })
+            .unwrap_or("unknown")
+            .to_string();
+        let sd = day(&mut days, t);
+        sd.tokens.grant.add(&c);
+        sd.tokens_by_model.entry(model).or_default().add(&c);
     }
     for r in account_rollups(account_id, rollups, from, to) {
-        let d = day(&mut days, r.hour);
-        days.get_mut(&d)
-            .expect("day just inserted")
-            .tokens
-            .data_plane
-            .add(&TokenCounts::from_rollup(r));
+        let c = TokenCounts::from_rollup(r);
+        let sd = day(&mut days, r.hour);
+        sd.tokens.data_plane.add(&c);
+        sd.tokens_by_model
+            .entry(r.model.clone())
+            .or_default()
+            .add(&c);
     }
 
-    let episodes = limit_episodes(&l);
-    let mut prev_recovered: Option<DateTime<Utc>> = None;
+    let episodes = limit_episodes(&events);
+    let mut prev_recovered: BTreeMap<Option<String>, DateTime<Utc>> = BTreeMap::new();
     for ep in episodes {
-        let d = day(&mut days, ep.limited_at);
-        let sd = days.get_mut(&d).expect("day just inserted");
-        if let Some(rec) = prev_recovered {
+        let sd = day(&mut days, ep.limited_at);
+        if let Some(rec) = prev_recovered.get(&ep.model) {
             sd.first_limit_after_recovery_secs
-                .push((ep.limited_at - rec).num_seconds());
+                .push((ep.limited_at - *rec).num_seconds());
         }
-        prev_recovered = ep.recovered_at;
+        match ep.recovered_at {
+            Some(t) => {
+                prev_recovered.insert(ep.model.clone(), t);
+            }
+            None => {
+                prev_recovered.remove(&ep.model);
+            }
+        }
         sd.recoveries.push(ep);
     }
 
@@ -919,26 +1171,25 @@ fn account_study(
         let Some(f) = r.sample.remaining_fraction else {
             continue;
         };
-        let hour = Grain::Hour.floor(r.ts);
         traj.entry(r.ts.date_naive())
             .or_default()
-            .entry((r.sample.source, r.sample.bucket.clone()))
+            .entry((
+                r.sample.source,
+                r.sample.bucket.clone(),
+                r.sample.token_type.clone(),
+            ))
             .or_default()
-            .insert(hour, f);
+            .insert(Grain::Hour.floor(r.ts), f);
     }
     for (d, series) in traj {
-        let t = DateTime::<Utc>::from_naive_utc_and_offset(
-            d.and_hms_opt(0, 0, 0).expect("midnight"),
-            Utc,
-        );
-        let d = day(&mut days, t);
-        days.get_mut(&d)
-            .expect("day just inserted")
+        days.entry(d)
+            .or_insert_with(|| empty_day(d))
             .remaining_fraction = series
             .into_iter()
-            .map(|((source, bucket), pts)| RemainingSeries {
+            .map(|((source, bucket, token_type), pts)| RemainingSeries {
                 source,
                 bucket,
+                token_type,
                 points: pts.into_iter().collect(),
             })
             .collect();
@@ -948,6 +1199,7 @@ fn account_study(
         let mut total = sd.tokens.grant;
         total.add(&sd.tokens.data_plane);
         sd.tokens.total = total;
+        sd.tokens.total_tokens = total.total_tokens();
         sd.requests = total.requests;
     }
 
@@ -1031,12 +1283,53 @@ mod tests {
         }
         assert!(s.starts_with("Usage Limit Reached"), "{s}");
         assert!(
-            s.contains("https://accounts.example.com/verify#frag"),
+            s.contains("https://accounts.example.com/verify?[redacted]"),
             "{s}"
         );
+        assert!(!s.contains("frag"), "{s}");
         let long = "x".repeat(1000);
         assert_eq!(sanitize_text(&long, 300).unwrap().chars().count(), 300);
         assert_eq!(sanitize_text("   ", 300), None);
+    }
+
+    #[test]
+    fn every_project_id_shape_is_scrubbed() {
+        let cases = [
+            (r#"{"error": {"project": "my-proj-123"}}"#, "my-proj-123"),
+            (r#"{"project":"my-proj-456"}"#, "my-proj-456"),
+            (
+                "Quota exceeded for quota metric 'Requests' of service \
+                 'cloudcode-pa.googleapis.com' for consumer 'project_number:123456789'.",
+                "123456789",
+            ),
+            ("denied in project 987654321 today", "987654321"),
+            ("project_number: 555444333", "555444333"),
+            ("cloudaicompanionProject=quiet-fox-42", "quiet-fox-42"),
+            ("projectId: 'gen-lang-77'", "gen-lang-77"),
+            (
+                "resource projects/2468013579/locations/global",
+                "2468013579",
+            ),
+            ("consumer 112233445566 is out of quota", "112233445566"),
+            ("plt=secret-value-1 left", "secret-value-1"),
+        ];
+        for (raw, id) in cases {
+            let s = sanitize_text(raw, LEDGER_TEXT_MAX).unwrap();
+            assert!(!s.contains(id), "{id} leaked from {raw:?}: {s}");
+        }
+        // The account's own project id is removed wherever it appears.
+        let s = sanitize_text_known(
+            "bad request for acct-proj-x9 (acct-proj-x9)",
+            300,
+            &["acct-proj-x9"],
+        )
+        .unwrap();
+        assert!(!s.contains("acct-proj-x9"), "{s}");
+        // Plain prose about a project and short numbers stay readable.
+        assert_eq!(
+            sanitize_text("the project is over its limit; retry in 300 s", 300).as_deref(),
+            Some("the project is over its limit; retry in 300 s")
+        );
     }
 
     #[test]

@@ -290,6 +290,72 @@ pub fn scrub_text(s: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// `text` with the query string and fragment of every `http(s)://` link cut
+/// off (replaced by `?[redacted]`) and any bare `plt=` value masked, so
+/// one-time sign-in tokens never reach a lock reason, log or stored error.
+pub fn redact_url_queries(text: &str) -> String {
+    // Lowercased once: ASCII lowercasing keeps every byte offset, so offsets
+    // found in `lower` index `text` too.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(start) = next_link(&lower, i) {
+        out.push_str(&text[i..start]);
+        let end = text[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+            .map_or(text.len(), |e| start + e);
+        let url = &text[start..end];
+        match url.find(['?', '#']) {
+            Some(q) => {
+                out.push_str(&url[..q]);
+                out.push_str("?[redacted]");
+            }
+            None => out.push_str(url),
+        }
+        i = end;
+    }
+    out.push_str(&text[i..]);
+    mask_bare_plt(&out)
+}
+
+/// Byte offset of the next `http://` or `https://` in `lower` at or after
+/// `from`. One forward scan: the text is never searched twice.
+fn next_link(lower: &str, from: usize) -> Option<usize> {
+    let mut i = from;
+    while let Some(off) = lower[i..].find("http") {
+        let at = i + off;
+        let after = &lower[at + "http".len()..];
+        if after.starts_with("://") || after.starts_with("s://") {
+            return Some(at);
+        }
+        i = at + "http".len();
+    }
+    None
+}
+
+/// Mask the value of every `plt=` parameter outside a link (see
+/// [`redact_url_queries`]).
+fn mask_bare_plt(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(off) = lower[i..].find("plt=") {
+        let at = i + off + "plt=".len();
+        out.push_str(&text[i..at]);
+        let end = text[at..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']' | '>')
+            })
+            .map_or(text.len(), |e| at + e);
+        if end > at {
+            out.push_str("[redacted]");
+        }
+        i = end;
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
