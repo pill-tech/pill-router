@@ -33,3 +33,28 @@ test("the drawer shows a family the plan leaves out only as not on this plan", a
   expect(within(drawer).queryByText("0% left")).not.toBeInTheDocument()
   expect(within(drawer).queryByText("Third-party models weekly")).not.toBeInTheDocument()
 })
+
+test("the drawer shows Google's plan note and credit balance", async () => {
+  stubFetchWithDemo({})
+  render(<Accounts />)
+  await openWallGroups()
+  const user = userEvent.setup()
+  await user.click((await screen.findAllByRole("button", { name: "Antigravity Team #1 details" }))[0]!)
+  const drawer = await screen.findByRole("dialog", { name: "Antigravity Team #1" })
+  const plan = within(drawer).getByRole("region", { name: "Plan" })
+  expect(within(plan).getByText("Admin-managed quota")).toBeInTheDocument()
+  expect(within(plan).getByText("Your Workspace admin sets how much Gemini this plan can use.")).toBeInTheDocument()
+  expect(within(plan).getByText("AI credits")).toBeInTheDocument()
+  expect(within(plan).getByText("1,000 left")).toBeInTheDocument()
+  expect(within(plan).queryByText(/Needs/)).not.toBeInTheDocument()
+})
+
+test("an account without plan notes has no Plan section", async () => {
+  stubFetchWithDemo({})
+  render(<Accounts />)
+  await openWallGroups()
+  const user = userEvent.setup()
+  await user.click((await screen.findAllByRole("button", { name: "Antigravity Ultra #1 details" }))[0]!)
+  const drawer = await screen.findByRole("dialog", { name: "Antigravity Ultra #1" })
+  expect(within(drawer).queryByRole("region", { name: "Plan" })).not.toBeInTheDocument()
+})

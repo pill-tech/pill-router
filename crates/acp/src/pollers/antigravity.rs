@@ -36,7 +36,17 @@
 //!    them from older hub versions) the missing families come from an ACP
 //!    probe. A 401 renews the token once (plain `grant_type=refresh_token`);
 //!    a renewed token that is still refused pauses the summary for that token
-//!    for [`SUMMARY_REJECTED_COOLDOWN`];
+//!    for [`SUMMARY_REJECTED_COOLDOWN`]. For a Google Workspace plan (`ws-*`),
+//!    unless `pollers.antigravity_workspace_user_quota = false`, the read-only
+//!    per-model quota (`POST /v1internal:retrieveUserQuota {project}`) is also
+//!    asked of the endpoints whose `loadCodeAssist` named that plan: its Gemini
+//!    models become the plan's real Gemini windows when the summary meters no
+//!    Gemini (see [`user_quota_buckets`]); third-party models keep their
+//!    [`PLAN_NOT_INCLUDED`] marker. What these answers say beyond the windows
+//!    (credits, Google's quota note, model availability, Google's own banked
+//!    resets) is kept as display-only [`AntigravityPlanDetails`], and a
+//!    Workspace plan's raw answers are logged at debug level, redacted
+//!    ([`redact_dump`]);
 //! 3. when the summary is unavailable or empty, an ACP probe of the configured
 //!    Antigravity ACP server: started with `--debug` in a short-lived private
 //!    home holding only its settings and token, it gets `initialize` and
@@ -66,7 +76,8 @@ use pill_router_core::catalog::DiscoveredEntry;
 use pill_router_core::config::{AccountConfig, find_on_path};
 use pill_router_core::provider::antigravity_family;
 use pill_router_core::quota::{
-    ANTIGRAVITY_CLAUDE_GPT, BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED,
+    ANTIGRAVITY_CLAUDE_GPT, AntigravityPlanDetails, BucketKey, BucketKind, ModelAvailability,
+    ModelQuota, PlanBankedReset, PlanCredit, PlanNotice, QuotaBucket, VALIDATION_REQUIRED,
     is_plan_not_included, is_workspace_plan_tier, plan_not_included_marker,
 };
 use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider, Vault};
@@ -679,6 +690,8 @@ struct MergedSummary {
     /// [`merge_endpoint_summaries`]); it wins over a free plan the primary
     /// endpoint named.
     plan: Option<String>,
+    /// Indices of the endpoints whose answers were kept, in endpoint order.
+    kept: Vec<usize>,
 }
 
 /// Merge the endpoints' quota summaries (endpoint order; `primary` is the
@@ -765,6 +778,7 @@ fn merge_endpoint_summaries(
         } else {
             s.answer
         };
+        out.kept.push(i);
         kept.push((i, tier.is_some_and(is_paid), v));
     }
     let unmetered_at: Vec<usize> = kept
@@ -808,6 +822,231 @@ fn merge_endpoint_summaries(
     }
     out.buckets = buckets;
     out
+}
+
+// ---- Plan details, per-model Workspace quota and redacted dumps ----
+
+/// Longest free text kept from one plan detail.
+const MAX_PLAN_TEXT: usize = 300;
+/// Most entries kept per plan-detail list.
+const MAX_PLAN_ENTRIES: usize = 64;
+/// A per-model window resetting further out than this is not a 5h window.
+const FIVE_HOUR_WINDOW_SLACK: chrono::Duration = chrono::Duration::minutes(5 * 60 + 15);
+
+/// `s` with every word that could name a person or a secret (an email, a
+/// token) replaced by `[redacted]`.
+fn scrub_text(s: &str) -> String {
+    s.split(' ')
+        .map(|w| if sensitive_text(w) { "[redacted]" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a string value may carry an email, a token or a project path.
+fn sensitive_text(s: &str) -> bool {
+    let l = s.trim().to_ascii_lowercase();
+    l.contains('@')
+        || l.contains("%40")
+        || l.starts_with("ya29.")
+        || l.starts_with("1//")
+        || l.starts_with("bearer ")
+        || l.contains("projects/")
+}
+
+/// A trimmed, scrubbed, length-capped text value (`None` when blank).
+fn plan_text(v: Option<&Value>) -> Option<String> {
+    let s = v?.as_str()?.trim();
+    (!s.is_empty()).then(|| scrub_text(s).chars().take(MAX_PLAN_TEXT).collect())
+}
+
+/// A short identifier-like value (model id, state, credit type): kept only
+/// when it carries nothing sensitive.
+fn plan_word(v: Option<&Value>) -> Option<String> {
+    let s = v?.as_str()?.trim();
+    (!s.is_empty() && !sensitive_text(s)).then(|| s.chars().take(MAX_PLAN_TEXT).collect())
+}
+
+/// What a `loadCodeAssist` answer (`assist`) and a quota summary
+/// (`summary`) say about the plan beyond its windows (see
+/// [`AntigravityPlanDetails`]). Display only.
+fn plan_details_of(assist: Option<&Value>, summary: Option<&Value>) -> AntigravityPlanDetails {
+    let mut d = AntigravityPlanDetails::default();
+    if let Some(a) = assist {
+        let paid = a.get("paidTier");
+        let in_paid_or_top = |k: &str| paid.and_then(|p| p.get(k)).or_else(|| a.get(k));
+        if let Some(Value::Array(cs)) = in_paid_or_top("availableCredits") {
+            d.available_credits = cs
+                .iter()
+                .filter_map(|c| {
+                    Some(PlanCredit {
+                        credit_type: plan_word(c.get("creditType"))?,
+                        amount: num(c.get("creditAmount")).filter(|v| v.is_finite()),
+                        minimum_for_usage: num(first(
+                            c,
+                            &["minimumCreditAmountForUsage", "minimumUsableCreditAmount"],
+                        ))
+                        .filter(|v| v.is_finite()),
+                    })
+                })
+                .take(MAX_PLAN_ENTRIES)
+                .collect();
+        }
+        d.quota_access_override = in_paid_or_top("quotaAccessOverride")
+            .map(|o| PlanNotice {
+                label: plan_text(o.get("label")),
+                description: plan_text(o.get("description")),
+            })
+            .filter(|n| n.label.is_some() || n.description.is_some());
+        d.is_workspace_user = in_paid_or_top("isWorkspaceUser").and_then(Value::as_bool);
+    }
+    if let Some(s) = summary {
+        if let Some(Value::Object(ms)) = s.get("modelAvailabilities") {
+            d.model_availabilities = ms
+                .iter()
+                .filter(|(m, _)| !sensitive_text(m))
+                .map(|(m, v)| ModelAvailability {
+                    model: m.chars().take(MAX_PLAN_TEXT).collect(),
+                    state: plan_word(v.get("state")),
+                    explanation: plan_text(v.get("explanation")),
+                })
+                .take(MAX_PLAN_ENTRIES)
+                .collect();
+        }
+        if let Some(Value::Array(rs)) = s.get("bankedResets") {
+            d.banked_resets = rs
+                .iter()
+                .filter(|r| r.is_object())
+                .map(|r| PlanBankedReset {
+                    label: plan_text(r.get("displayLabel")),
+                    expires_at: r.get("expireTime").and_then(parse_time),
+                    claimable: r.get("claimable").and_then(Value::as_bool),
+                    ineligible_reason: plan_word(r.get("ineligibleReason")),
+                    remaining_count: num(r.get("remainingCount"))
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| v.min(f64::from(u32::MAX)) as u32),
+                })
+                .take(MAX_PLAN_ENTRIES)
+                .collect();
+        }
+    }
+    d
+}
+
+/// The per-model windows of a `retrieveUserQuota` answer
+/// (`buckets[]{modelId, remainingFraction, remainingAmount, resetTime,
+/// tokenType}`), internal completion models left out.
+fn user_quota_models(v: &Value) -> Vec<ModelQuota> {
+    let Some(Value::Array(bs)) = v.get("buckets") else {
+        return Vec::new();
+    };
+    bs.iter()
+        .filter_map(|b| {
+            let model = plan_word(first(b, &["modelId", "model_id", "model"]))?;
+            if internal_model(&model, b, None) {
+                return None;
+            }
+            Some(ModelQuota {
+                used_pct: used_of(b),
+                remaining_amount: num(b.get("remainingAmount")).filter(|v| v.is_finite()),
+                resets_at: resets_of(b),
+                token_type: plan_word(b.get("tokenType")),
+                model,
+            })
+        })
+        .take(MAX_PLAN_ENTRIES)
+        .collect()
+}
+
+/// The Gemini family windows `retrieveUserQuota`'s per-model answer gives a
+/// Workspace plan: each Gemini model counts in its family
+/// ([`antigravity_family`]); a family takes its most used model and the
+/// earliest reset. The answer names no window, so a family whose reset is
+/// more than ~5h away is a weekly-class window and any other a 5h one. A
+/// model with a reset but no remaining fraction is spent. Hydrogen (the
+/// Starter Quota's model, never a Workspace plan's own) and third-party
+/// models (never on a Workspace plan: their [`PLAN_NOT_INCLUDED`] marker
+/// stays) give no window.
+fn user_quota_buckets(
+    models: &[ModelQuota],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<QuotaBucket> {
+    let mut agg: BTreeMap<String, Agg> = BTreeMap::new();
+    for m in models {
+        let fam = antigravity_family(&m.model);
+        if !is_gemini_family(Some(&fam)) || m.model.to_ascii_lowercase().contains("hydrogen") {
+            continue;
+        }
+        let Some(used) = m.used_pct.or(m.resets_at.map(|_| 100.0)) else {
+            continue;
+        };
+        let e = agg.entry(fam).or_default();
+        e.used = e.used.max(used);
+        e.resets = match (e.resets, m.resets_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    let mut out: Vec<QuotaBucket> = agg
+        .into_iter()
+        .map(|(fam, a)| {
+            let kind = match a.resets {
+                Some(r) if r - now <= FIVE_HOUR_WINDOW_SLACK => BucketKind::FamilyFiveHour,
+                _ => BucketKind::FamilySevenDay,
+            };
+            QuotaBucket::new(BucketKey::scoped(kind, fam), a.used, a.resets)
+        })
+        .collect();
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+/// `v` safe for a debug log: every value under a key naming a project, an
+/// email, a token, a secret, an account or a user id, and every string that
+/// looks like an email, a token or a project path, is `"[redacted]"`.
+fn redact_dump(v: &Value) -> Value {
+    const KEYS: &[&str] = &[
+        "project",
+        "email",
+        "token",
+        "secret",
+        "credential",
+        "password",
+        "gaia",
+        "account",
+        "userid",
+        "user_id",
+        "resetid",
+        "reset_id",
+        "obfuscated",
+        "name",
+    ];
+    // Plain labels and kinds, not people or secrets (a group's
+    // `displayName`, a window's `tokenType`).
+    const KEEP_KEYS: &[&str] = &[
+        "displayname",
+        "display_name",
+        "tierdisplayname",
+        "tokentype",
+        "token_type",
+    ];
+    let redacted = || Value::String("[redacted]".into());
+    match v {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, x)| {
+                    let l = k.to_ascii_lowercase();
+                    let hidden = !KEEP_KEYS.contains(&l.as_str())
+                        && KEYS.iter().any(|s| l.contains(s))
+                        && !x.is_boolean();
+                    (k.clone(), if hidden { redacted() } else { redact_dump(x) })
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_dump).collect()),
+        Value::String(s) if sensitive_text(s) => redacted(),
+        Value::String(s) => Value::String(scrub_text(s)),
+        _ => v.clone(),
+    }
 }
 
 #[derive(Default)]
@@ -987,6 +1226,9 @@ pub const ANTIGRAVITY_QUOTA_ENDPOINTS: &[&str] = &[
 ];
 const QUOTA_SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
 const LOAD_CODE_ASSIST_PATH: &str = "/v1internal:loadCodeAssist";
+/// Read-only per-model quota, asked only for a Workspace plan
+/// (`pollers.antigravity_workspace_user_quota`).
+const USER_QUOTA_PATH: &str = "/v1internal:retrieveUserQuota";
 /// Sets up the project of an account on a managed tier: changes the Google
 /// account (see [`onboard_user`]).
 const ONBOARD_USER_PATH: &str = "/v1internal:onboardUser";
@@ -1350,6 +1592,12 @@ impl AntigravityPoller {
             let mut unauthorized = false;
             let mut plan_tier = None;
             *seen = Some(assist.clone());
+            let assist_project = match &assist {
+                CodeAssist::Loaded {
+                    project: Some(p), ..
+                } => Some(p.clone()),
+                _ => stored.map(str::to_string),
+            };
             match assist {
                 CodeAssist::Loaded { tier, .. } => plan_tier = tier,
                 CodeAssist::ValidationRequired => validation = true,
@@ -1360,7 +1608,12 @@ impl AntigravityPoller {
             }
             let mut answers = Vec::new();
             let mut failures = Vec::new();
+            // Each endpoint's raw summary, for the plan details.
+            let mut raw: BTreeMap<usize, Value> = BTreeMap::new();
             for (i, (endpoint, res)) in endpoints.iter().zip(summary).enumerate() {
+                if let CloudCodeAnswer::Ok(v) = &res {
+                    raw.insert(i, v.clone());
+                }
                 match res {
                     CloudCodeAnswer::Ok(v) => answers.push((
                         i,
@@ -1425,11 +1678,34 @@ impl AntigravityPoller {
             if merged.dropped > 0 {
                 tracing::debug!(account = %account.id, plan = ?plan_tier, dropped = merged.dropped, "antigravity quota summaries answering for another plan were ignored");
             }
-            let buckets = merged.buckets;
+            let mut buckets = merged.buckets;
             let validation_required = validation || merged.validation_required;
             // A paid plan the answers stand for wins over a free plan the
             // primary endpoint named (its paid twin may have failed to answer).
             let plan_tier = merged.plan.or(plan_tier).or(merged.tier);
+            let workspace = plan_tier.as_deref().is_some_and(is_workspace_plan_tier);
+            // Plan details come from the plan's own answers: the
+            // `loadCodeAssist` that named the plan, and the kept summary
+            // (the primary endpoint's when it was kept).
+            let assist_raw = plan_assist_answer(&assists, primary, plan_tier.as_deref());
+            let summary_raw = merged
+                .kept
+                .iter()
+                .find(|i| Some(**i) == primary)
+                .or(merged.kept.first())
+                .and_then(|i| raw.get(i));
+            let mut details = plan_details_of(assist_raw, summary_raw);
+            if workspace {
+                // The raw shapes, for a Workspace plan only, redacted.
+                if let Some(a) = assist_raw {
+                    tracing::debug!(account = %account.id, response = %redact_dump(a), "antigravity workspace loadCodeAssist (redacted)");
+                }
+                for i in &merged.kept {
+                    if let (Some(e), Some(v)) = (endpoints.get(*i), raw.get(i)) {
+                        tracing::debug!(account = %account.id, endpoint = %e, response = %redact_dump(v), "antigravity workspace retrieveUserQuotaSummary (redacted)");
+                    }
+                }
+            }
             if buckets.is_empty() {
                 if validation_required {
                     return Ok(SummaryPoll {
@@ -1437,6 +1713,7 @@ impl AntigravityPoller {
                             validation_required,
                             plan_tier,
                             passive: true,
+                            plan_details: Some(details),
                             ..Default::default()
                         },
                         unmetered: false,
@@ -1451,16 +1728,89 @@ impl AntigravityPoller {
             if !failures.is_empty() {
                 tracing::debug!(account = %account.id, failures = %failures.join("; "), "an antigravity quota endpoint failed; using the others");
             }
+            let mut unmetered = merged.unmetered;
+            if workspace
+                && !validation_required
+                && self
+                    .config
+                    .current()
+                    .pollers
+                    .antigravity_workspace_user_quota
+            {
+                if let (Some(plan), Some(project)) = (plan_tier.as_deref(), &assist_project) {
+                    // Only endpoints whose own `loadCodeAssist` named this
+                    // plan: another plan's answer is never this plan's quota.
+                    let confirmed: Vec<usize> = tiers
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.as_deref().is_some_and(|t| same_tier(t, plan)))
+                        .map(|(i, _)| i)
+                        .collect();
+                    let (models, gemini) = self
+                        .user_quota(account, &endpoints, &confirmed, &token, project)
+                        .await;
+                    details.model_quotas = models;
+                    // Real metered windows for the plan's Gemini, unless the
+                    // summary already metered it.
+                    if !gemini.is_empty() && !has_gemini(&buckets) {
+                        buckets.extend(gemini);
+                        buckets.sort_by(|a, b| a.key.cmp(&b.key));
+                        unmetered = false;
+                    }
+                }
+            }
             return Ok(SummaryPoll {
                 result: PollResult {
                     buckets,
                     validation_required,
                     plan_tier,
+                    plan_details: Some(details),
                     ..Default::default()
                 },
-                unmetered: merged.unmetered,
+                unmetered,
             });
         }
+    }
+
+    /// `retrieveUserQuota` (read-only, per-model) for a Workspace plan, on the
+    /// endpoints at `confirmed` at once: the models it reports and the
+    /// Gemini family windows they give ([`user_quota_buckets`], merged
+    /// across endpoints). A failed call gives nothing (logged at debug).
+    async fn user_quota(
+        &self,
+        account: &AccountConfig,
+        endpoints: &[String],
+        confirmed: &[usize],
+        token: &str,
+        project: &str,
+    ) -> (Vec<ModelQuota>, Vec<QuotaBucket>) {
+        let body = json!({"project": project});
+        let picked: Vec<&String> = confirmed.iter().filter_map(|i| endpoints.get(*i)).collect();
+        let answers = futures::future::join_all(
+            picked
+                .iter()
+                .map(|e| self.cloud_code_post(e, USER_QUOTA_PATH, token, &body)),
+        )
+        .await;
+        let now = chrono::Utc::now();
+        let mut models = Vec::new();
+        let mut lists = Vec::new();
+        for (endpoint, answer) in picked.into_iter().zip(answers) {
+            match answer {
+                CloudCodeAnswer::Ok(v) => {
+                    tracing::debug!(account = %account.id, %endpoint, response = %redact_dump(&v), "antigravity workspace retrieveUserQuota (redacted)");
+                    let m = user_quota_models(&v);
+                    lists.push(user_quota_buckets(&m, now));
+                    if models.is_empty() {
+                        models = m;
+                    }
+                }
+                other => {
+                    tracing::debug!(account = %account.id, %endpoint, answer = ?other, "antigravity workspace retrieveUserQuota unavailable");
+                }
+            }
+        }
+        (models, merge_antigravity_buckets_at(lists, now))
     }
 
     /// `retrieveUserQuotaSummary` on every endpoint at once (answers in
@@ -1946,6 +2296,35 @@ fn code_assist_tiers(answers: &[CloudCodeAnswer]) -> Vec<Option<String>> {
             _ => None,
         })
         .collect()
+}
+
+/// Whether two plan tier ids name the same plan (case and `-`/`_` aside).
+fn same_tier(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim().to_ascii_lowercase().replace('-', "_");
+    norm(a) == norm(b)
+}
+
+/// The `loadCodeAssist` answer the plan details are read from: the first
+/// that named `plan`, else the primary one.
+fn plan_assist_answer<'a>(
+    answers: &'a [CloudCodeAnswer],
+    primary: Option<usize>,
+    plan: Option<&str>,
+) -> Option<&'a Value> {
+    let ok = |a: &'a CloudCodeAnswer| match a {
+        CloudCodeAnswer::Ok(v) => Some(v),
+        _ => None,
+    };
+    plan.and_then(|p| {
+        answers
+            .iter()
+            .filter_map(ok)
+            .find(|v| match code_assist_of(v) {
+                CodeAssist::Loaded { tier: Some(t), .. } => same_tier(&t, p),
+                _ => false,
+            })
+    })
+    .or_else(|| primary.and_then(|i| answers.get(i)).and_then(ok))
 }
 
 /// The endpoint (index) whose `loadCodeAssist` answer [`code_assist_from`]
@@ -4454,5 +4833,257 @@ mod tests {
         drop(held);
         assert_eq!(queued.await.unwrap(), ProjectLookup::Disabled);
         assert_eq!(calls.load(Ordering::SeqCst), 0, "no onboardUser call");
+    }
+
+    // ---- plan details, per-model Workspace quota, redacted dumps ----
+
+    #[test]
+    fn plan_details_read_credits_notes_availability_and_banked_resets() {
+        let assist = json!({
+            "cloudaicompanionProject": "p-secret",
+            "isWorkspaceUser": true,
+            "paidTier": {"id": "ws-gemini-teams-premium-tier",
+                         "availableCredits": [
+                             {"creditType": "GOOGLE_ONE_AI", "creditAmount": "1000",
+                              "minimumCreditAmountForUsage": 50},
+                             {"creditAmount": 3},
+                             {"creditType": "person@example.invalid", "creditAmount": 1}
+                         ],
+                         "quotaAccessOverride": {"label": "  Admin-managed quota ",
+                                                 "description": ""}}
+        });
+        let summary = json!({
+            "groups": [],
+            "modelAvailabilities": {
+                "gemini-4-neon": {"state": "USAGE_LIMIT_REACHED", "explanation": "Limit reached"},
+                "gemini-4-carbon": {}
+            },
+            "bankedResets": [
+                {"resetId": "r-secret", "displayLabel": "Weekly reset",
+                 "expireTime": "2030-12-20T00:00:00Z", "claimable": true,
+                 "remainingCount": "3", "bucketIds": ["gemini-weekly"]},
+                "not an object"
+            ]
+        });
+        let d = plan_details_of(Some(&assist), Some(&summary));
+        assert_eq!(d.is_workspace_user, Some(true));
+        assert_eq!(
+            d.available_credits,
+            vec![PlanCredit {
+                credit_type: "GOOGLE_ONE_AI".into(),
+                amount: Some(1000.0),
+                minimum_for_usage: Some(50.0),
+            }],
+            "an unnamed or sensitive credit is dropped"
+        );
+        assert_eq!(
+            d.quota_access_override,
+            Some(PlanNotice {
+                label: Some("Admin-managed quota".into()),
+                description: None,
+            })
+        );
+        assert_eq!(d.model_availabilities.len(), 2);
+        let neon = d
+            .model_availabilities
+            .iter()
+            .find(|m| m.model == "gemini-4-neon")
+            .unwrap();
+        assert_eq!(neon.state.as_deref(), Some("USAGE_LIMIT_REACHED"));
+        assert_eq!(neon.explanation.as_deref(), Some("Limit reached"));
+        assert_eq!(d.banked_resets.len(), 1);
+        let r = &d.banked_resets[0];
+        assert_eq!(r.label.as_deref(), Some("Weekly reset"));
+        assert_eq!(r.claimable, Some(true));
+        assert_eq!(r.remaining_count, Some(3));
+        assert_eq!(r.expires_at, Some(time("2030-12-20T00:00:00Z")));
+        let stored = serde_json::to_string(&d).unwrap();
+        for leak in ["p-secret", "r-secret", "@"] {
+            assert!(!stored.contains(leak), "{leak} in {stored}");
+        }
+        // Nothing to read: empty details.
+        assert!(plan_details_of(None, None).is_empty());
+        assert!(
+            plan_details_of(Some(&json!({"paidTier": {"id": "g1-ultra-tier"}})), None).is_empty()
+        );
+    }
+
+    #[test]
+    fn long_plan_text_is_capped() {
+        let long = "x".repeat(MAX_PLAN_TEXT * 2);
+        let d = plan_details_of(Some(&json!({"quotaAccessOverride": {"label": long}})), None);
+        let label = d.quota_access_override.unwrap().label.unwrap();
+        assert_eq!(label.chars().count(), MAX_PLAN_TEXT);
+    }
+
+    #[test]
+    fn per_model_quota_gives_gemini_family_windows_only() {
+        let now = time("2030-12-05T12:00:00Z");
+        let v = json!({"buckets": [
+            {"modelId": "gemini-4-neon", "remainingFraction": 0.6, "resetTime": "2030-12-05T14:00:00Z"},
+            {"modelId": "gemini-4-neon-thinking", "remainingFraction": 0.2, "resetTime": "2030-12-05T15:00:00Z"},
+            {"modelId": "gemini-4-carbon", "resetTime": "2030-12-06T12:00:00Z"},
+            {"modelId": "gemini-4-flash", "remainingFraction": 0.995},
+            {"modelId": "gemini-4-hydrogen", "remainingFraction": 0.0, "resetTime": "2030-12-06T12:00:00Z"},
+            {"modelId": "claude-opus-5-5", "remainingFraction": 0.0},
+            {"modelId": "tab_flash_lite", "remainingFraction": 0.0},
+            {"remainingFraction": 0.0}
+        ]});
+        let models = user_quota_models(&v);
+        assert_eq!(models.len(), 6, "{models:?}");
+        let b = user_quota_buckets(&models, now);
+        let got: Vec<(String, f64, Option<chrono::DateTime<chrono::Utc>>)> = b
+            .iter()
+            .map(|b| (b.key.to_string(), b.used_pct, b.resets_at))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                // Neon models: most used, earliest reset, 3h out: a 5h window.
+                (
+                    "family_five_hour:gemini_argon".into(),
+                    80.0,
+                    Some(time("2030-12-05T14:00:00Z"))
+                ),
+                // Carbon spent (a reset, no fraction) beside a barely used
+                // Flash; a day out: a weekly-class window.
+                (
+                    "family_seven_day:gemini".into(),
+                    100.0,
+                    Some(time("2030-12-06T12:00:00Z"))
+                ),
+            ]
+        );
+        assert!(b.iter().all(|b| b.eligible));
+        // A family with no reset reads as a weekly-class window.
+        let fresh = user_quota_models(&json!({"buckets": [
+            {"modelId": "gemini-4-carbon", "remainingFraction": 1.0}
+        ]}));
+        let b = user_quota_buckets(&fresh, now);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].key.to_string(), "family_seven_day:gemini");
+        assert_eq!(b[0].used_pct, 0.0);
+        // Nothing usable in the answer: no window.
+        assert!(user_quota_buckets(&user_quota_models(&json!({})), now).is_empty());
+        assert!(user_quota_buckets(&user_quota_models(&json!({"buckets": {}})), now).is_empty());
+    }
+
+    #[test]
+    fn debug_dumps_hide_projects_emails_tokens_and_ids() {
+        let raw = json!({
+            "cloudaicompanionProject": {"id": "p-secret", "name": "projects/p-secret"},
+            "currentTier": {"id": "ws-gemini-teams-premium-tier", "name": "Gemini Teams Premium"},
+            "isWorkspaceUser": true,
+            "gcpManaged": false,
+            "manageSubscriptionUri": "https://example.invalid/?u=person%40example.invalid",
+            "note": "contact person@example.invalid today",
+            "accessToken": "ya29.secret",
+            "auth": "Bearer ya29.secret",
+            "licenses": [{"organizationDisplayName": "Example Org", "projectId": "p-2"}],
+            "groups": [{"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "remainingFraction": 0.5, "resetTime": "2030-12-08T07:11:18Z"}
+            ]}],
+            "bankedResets": [{"resetId": "r-1", "displayLabel": "Weekly reset", "remainingCount": 2}],
+            "buckets": [{"modelId": "gemini-4-neon", "tokenType": "REQUESTS"}],
+            "userTier": "ws-gemini-teams-premium-tier"
+        });
+        let d = redact_dump(&raw);
+        let text = d.to_string();
+        for leak in [
+            "p-secret",
+            "p-2",
+            "person",
+            "%40",
+            "ya29",
+            "r-1",
+            "Example Org",
+        ] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        assert_eq!(d["cloudaicompanionProject"], json!("[redacted]"));
+        assert_eq!(d["note"], json!("contact [redacted] today"));
+        // The shape and the plain labels stay readable.
+        assert_eq!(
+            d["currentTier"]["id"],
+            json!("ws-gemini-teams-premium-tier")
+        );
+        assert_eq!(d["isWorkspaceUser"], json!(true));
+        assert_eq!(d["groups"][0]["displayName"], json!("Gemini Models"));
+        assert_eq!(
+            d["groups"][0]["buckets"][0]["bucketId"],
+            json!("gemini-weekly")
+        );
+        assert_eq!(
+            d["groups"][0]["buckets"][0]["remainingFraction"],
+            json!(0.5)
+        );
+        assert_eq!(d["bankedResets"][0]["displayLabel"], json!("Weekly reset"));
+        assert_eq!(d["buckets"][0]["modelId"], json!("gemini-4-neon"));
+        assert_eq!(d["buckets"][0]["tokenType"], json!("REQUESTS"));
+    }
+
+    #[test]
+    fn ultra_summary_windows_ignore_the_newly_read_fields() {
+        let plain = weekly_spent_summary();
+        let mut extra = plain.clone();
+        extra["modelAvailabilities"] = json!({"gemini-4-neon": {"state": "USAGE_LIMIT_REACHED"}});
+        extra["bankedResets"] = json!([{"resetId": "r", "ineligibleReason": "PLAN_MANAGER_ONLY",
+                                        "bucketIds": ["gemini-weekly"], "remainingCount": 1}]);
+        for g in extra["groups"].as_array_mut().unwrap() {
+            for b in g["buckets"].as_array_mut().unwrap() {
+                b["remainingAmount"] = json!("7");
+            }
+        }
+        let merge = |v: &Value| {
+            merge_endpoint_summaries(
+                Some("g1-ultra-tier"),
+                None,
+                Some(0),
+                vec![(0, ep(Some("g1-ultra-tier"), v.clone()))],
+            )
+        };
+        let (a, b) = (merge(&plain), merge(&extra));
+        assert_eq!(a.buckets, b.buckets);
+        assert_eq!(a.unmetered, b.unmetered);
+        assert_eq!(a.validation_required, b.validation_required);
+        assert_eq!(a.kept, vec![0]);
+        assert!(!b.buckets.is_empty());
+        assert_eq!(
+            parse_antigravity_quota(&plain).buckets,
+            parse_antigravity_quota(&extra).buckets
+        );
+    }
+
+    #[test]
+    fn plan_details_come_from_the_answer_naming_the_plan() {
+        let free =
+            json!({"paidTier": {"id": "free-tier", "quotaAccessOverride": {"label": "Starter"}}});
+        let ws = json!({"paidTier": {"id": "ws-gemini-teams-premium-tier",
+                                     "quotaAccessOverride": {"label": "Admin-managed"}}});
+        let answers = vec![
+            CloudCodeAnswer::Ok(free.clone()),
+            CloudCodeAnswer::Ok(ws.clone()),
+        ];
+        assert_eq!(
+            plan_assist_answer(&answers, Some(0), Some("ws_gemini_teams_premium_tier")),
+            Some(&ws)
+        );
+        assert_eq!(plan_assist_answer(&answers, Some(0), None), Some(&free));
+        assert_eq!(
+            plan_assist_answer(&answers, Some(0), Some("g1-ultra-tier")),
+            Some(&free)
+        );
+        assert_eq!(
+            plan_assist_answer(&[CloudCodeAnswer::Unauthorized], Some(0), None),
+            None
+        );
+        assert!(same_tier(
+            "WS-Gemini-Teams-Premium-Tier",
+            "ws_gemini_teams_premium_tier"
+        ));
+        assert!(!same_tier(
+            "ws-gemini-teams-standard-tier",
+            "ws-gemini-teams-premium-tier"
+        ));
     }
 }

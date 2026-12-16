@@ -138,6 +138,13 @@ export function usd(n: number, digits?: number): string {
   return `$${n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`
 }
 
+/** A plan credit balance's name (`GOOGLE_ONE_AI` reads "AI credits"). */
+export function creditName(type: string): string {
+  if (type.trim().toUpperCase() === "GOOGLE_ONE_AI") return "AI credits"
+  const words = type.trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\bcredits?\b/g, "").trim()
+  return words ? `${words.charAt(0).toUpperCase()}${words.slice(1)} credits` : "Credits"
+}
+
 export function compact(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`

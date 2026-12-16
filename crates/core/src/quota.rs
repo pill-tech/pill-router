@@ -99,6 +99,105 @@ pub fn plan_not_included_marker(family: &str) -> QuotaBucket {
     b
 }
 
+/// Account meta key holding an Antigravity account's
+/// [`AntigravityPlanDetails`] (JSON), written by the quota poller.
+pub const META_ANTIGRAVITY_PLAN_DETAILS: &str = "antigravity_plan_details";
+
+/// What Google says about an Antigravity account's plan beyond its quota
+/// windows, read from answers the quota poller already gets
+/// (`loadCodeAssist`, `retrieveUserQuotaSummary`) and, for a Workspace plan,
+/// `retrieveUserQuota`. **Display only:** routing, the planner and banked
+/// reset redemption never read it. Holds no token, email or project id.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AntigravityPlanDetails {
+    /// `loadCodeAssist.paidTier.availableCredits`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_credits: Vec<PlanCredit>,
+    /// `loadCodeAssist.paidTier.quotaAccessOverride`: Google's own note on
+    /// how the plan's quota is managed (e.g. by a Workspace admin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_access_override: Option<PlanNotice>,
+    /// `loadCodeAssist.isWorkspaceUser`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_workspace_user: Option<bool>,
+    /// `retrieveUserQuotaSummary.modelAvailabilities`, per model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_availabilities: Vec<ModelAvailability>,
+    /// `retrieveUserQuotaSummary.bankedResets` (Google's own banked resets;
+    /// never redeemed by pill-router).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banked_resets: Vec<PlanBankedReset>,
+    /// `retrieveUserQuota` per-model windows (Workspace plans only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_quotas: Vec<ModelQuota>,
+}
+
+impl AntigravityPlanDetails {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One credit balance of a plan (`availableCredits[]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanCredit {
+    pub credit_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_for_usage: Option<f64>,
+}
+
+/// A short label and description Google shows for the plan.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanNotice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A model's availability on the plan (`modelAvailabilities.<model>`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelAvailability {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+}
+
+/// One of Google's banked resets for the plan (`bankedResets[]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanBankedReset {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ineligible_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_count: Option<u32>,
+}
+
+/// One model's window from `retrieveUserQuota`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelQuota {
+    pub model: String,
+    /// 0..=100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_amount: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<DateTime<Utc>>,
+    /// `REQUESTS` or `WTUS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+}
+
 /// The quota routing reads for `account`, from its polled quota `q`. A
 /// Google Workspace Antigravity plan ([`is_workspace_plan_tier`]) has no
 /// third-party models in its base quota: while no poll has reported that

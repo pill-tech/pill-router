@@ -153,6 +153,14 @@ impl ControlPlane {
                 })
             })
             .collect();
+        let plan_details = if acct.provider == SubscriptionProvider::Antigravity {
+            self.db
+                .account_meta(id, pill_router_core::quota::META_ANTIGRAVITY_PLAN_DETAILS)?
+                .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
         let expiring_soon = grants
             .iter()
             .any(|g| g.get("expiring_soon").and_then(Value::as_bool) == Some(true));
@@ -196,6 +204,8 @@ impl ControlPlane {
             "active_sessions": self.router.active_sessions(&account_key(id)),
             "harness": self.harness.account_metrics(id),
             "grants": grants,
+            // Antigravity: Google's own notes on the plan (display only).
+            "plan_details": plan_details,
         }))
     }
 

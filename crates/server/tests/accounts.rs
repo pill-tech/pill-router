@@ -1031,3 +1031,32 @@ async fn listed_accounts_show_email_and_pending_plan_but_the_data_plane_never_do
         }
     }
 }
+
+#[tokio::test]
+async fn listed_antigravity_accounts_show_their_stored_plan_details() {
+    use pill_router_core::quota::META_ANTIGRAVITY_PLAN_DETAILS;
+    let h = harness().await;
+    // Nothing polled yet: no details.
+    assert!(listed(&h, "ag-1").await["plan_details"].is_null());
+    let details = json!({
+        "available_credits": [{"credit_type": "GOOGLE_ONE_AI", "amount": 25.0}],
+        "quota_access_override": {"label": "Managed by your admin", "description": "Your Workspace admin sets this plan's limits."},
+        "is_workspace_user": true
+    });
+    h.services
+        .db
+        .set_account_meta("ag-1", META_ANTIGRAVITY_PLAN_DETAILS, &details.to_string())
+        .unwrap();
+    assert_eq!(listed(&h, "ag-1").await["plan_details"], details);
+    // Only Antigravity accounts carry them, and unreadable meta shows none.
+    h.services
+        .db
+        .set_account_meta("cc-1", META_ANTIGRAVITY_PLAN_DETAILS, &details.to_string())
+        .unwrap();
+    assert!(listed(&h, "cc-1").await["plan_details"].is_null());
+    h.services
+        .db
+        .set_account_meta("ag-1", META_ANTIGRAVITY_PLAN_DETAILS, "{not json")
+        .unwrap();
+    assert!(listed(&h, "ag-1").await["plan_details"].is_null());
+}

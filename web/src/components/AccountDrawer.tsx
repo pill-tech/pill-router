@@ -3,7 +3,7 @@ import { Toggle } from "@ui-sdk/react/toggle"
 import { del, patch, post } from "../api/client"
 import type { Account, AccountCapacity, QuotaBucket, RoutingPriority, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
 import { PLAN_NOT_INCLUDED, PRIORITY_WORD, isResting, isStale, shortFill, weekFill, type BarFill } from "../lib/capacity"
-import { ago, bucketLabel, clamp, compact, compareBuckets, httpOauthAllowed, pct, plural, ratioPct, scopeName, skipReason, until, when } from "../lib/format"
+import { ago, bucketLabel, clamp, compact, compareBuckets, creditName, httpOauthAllowed, pct, plural, ratioPct, scopeName, skipReason, until, when } from "../lib/format"
 import { resetEffect, spendReset } from "../lib/resets"
 import { invalidate, useResource } from "../lib/resource"
 import { ActivityLog } from "./ActivityLog"
@@ -11,6 +11,11 @@ import { CapBar, StateMark, planName } from "./Capacity"
 import { Button, Confirm, SwitchRow, notifyOk, run } from "./ui"
 
 const GATED = new Set(["disabled", "needs_signin", "locked"])
+
+/** A credit balance, whole numbers grouped (`1,000`). */
+function credit(n: number): string {
+  return n.toLocaleString("en-US", { maximumFractionDigits: 2 })
+}
 
 /** Solid and hatched share of one quota bucket, in the same grammar as the rows. */
 export function bucketFill(b: QuotaBucket, cap: AccountCapacity | undefined, now: number): BarFill {
@@ -109,6 +114,8 @@ export function AccountDrawer({
   const totals = a ? usage.data?.by_target[key] : undefined
   const spark = a && series.data ? series.data.points.map((p) => p.values[key]?.requests ?? 0) : []
   const buckets = a ? [...a.buckets].sort((x, y) => compareBuckets(x.key, y.key)) : []
+  const planNote = a?.plan_details?.quota_access_override ?? null
+  const credits = a?.plan_details?.available_credits ?? []
   // One timestamp for both the reading and its staleness.
   const polled = cap?.updated_at ?? a?.last_checked_at ?? null
   const stale = isStale(polled, now)
@@ -181,6 +188,27 @@ export function AccountDrawer({
                 })
               )}
             </section>
+
+            {planNote || credits.length > 0 ? (
+              <section className="drw-sec" aria-label="Plan">
+                <h3>Plan</h3>
+                {planNote ? (
+                  <div className="drw-bucket">
+                    <span className="n">{planNote.label || planNote.description}</span>
+                    {planNote.label && planNote.description ? <span className="sub">{planNote.description}</span> : null}
+                  </div>
+                ) : null}
+                {credits.map((c) => (
+                  <div className="drw-bucket" key={c.credit_type}>
+                    <span className="n">{creditName(c.credit_type)}</span>
+                    <span className="v num">{c.amount !== undefined ? `${credit(c.amount)} left` : "Balance not reported"}</span>
+                    {c.amount !== undefined && c.minimum_for_usage !== undefined && c.amount < c.minimum_for_usage ? (
+                      <span className="sub num">Needs {credit(c.minimum_for_usage)} to use</span>
+                    ) : null}
+                  </div>
+                ))}
+              </section>
+            ) : null}
 
             <dl className="drw-kv">
               <div>

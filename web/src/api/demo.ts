@@ -43,6 +43,7 @@ import type {
   ModelGroupCapacity,
   ModelListEntry,
   ModelRoute,
+  PlanDetails,
   PoolCapacitySnapshot,
   ProviderModel,
   ProviderModelsResponse,
@@ -105,6 +106,8 @@ interface Seed {
   /** Hours until a hard lock (out of quota) ends. */
   hardLockH?: number
   priority?: RoutingPriority
+  /** Antigravity: Google's notes on the plan. */
+  planDetails?: PlanDetails
 }
 
 const fam = (used: { cg5: number; cg7: number; g5: number; g7: number }, h: { cg5: number; cg7: number; g5: number; g7: number }) => [
@@ -148,7 +151,17 @@ const SEEDS: Seed[] = [
   { id: "ag-ultra-1", provider: "antigravity", label: "Antigravity Ultra #1", plan: "ultra", buckets: [bucket("family_seven_day:gemini", 48, 130), bucket("family_five_hour:claude_gpt", 60, 2.67), bucket("family_seven_day:claude_gpt", 35, 96), bucket("family_five_hour:gemini", 4, 4.9)] },
   { id: "ag-ultra-2", provider: "antigravity", label: "Antigravity Ultra #2", plan: "ultra", verify: true },
   // Google Workspace: Google reports no Gemini quota for it, and its plan has no third-party models.
-  { id: "ag-team-1", provider: "antigravity", label: "Antigravity Team #1", plan: "ws-gemini-teams-premium-tier" },
+  {
+    id: "ag-team-1",
+    provider: "antigravity",
+    label: "Antigravity Team #1",
+    plan: "ws-gemini-teams-premium-tier",
+    planDetails: {
+      quota_access_override: { label: "Admin-managed quota", description: "Your Workspace admin sets how much Gemini this plan can use." },
+      available_credits: [{ credit_type: "GOOGLE_ONE_AI", amount: 1000, minimum_for_usage: 50 }],
+      is_workspace_user: true,
+    },
+  },
   ...AG_FLEET,
   // Weekly-only allowance.
   { id: "muse-1", provider: "muse", label: "Muse #1", plan: "standard", buckets: [bucket("seven_day", 24, 98)] },
@@ -579,6 +592,7 @@ function seedAccount(s: Seed): Account {
         : null,
     active_sessions: s.buckets ? (s.provider === "claude_code" ? 3 : 1) : 0,
     grants,
+    ...(s.planDetails ? { plan_details: s.planDetails } : {}),
   }
 }
 

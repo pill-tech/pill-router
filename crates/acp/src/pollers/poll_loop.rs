@@ -134,6 +134,25 @@ pub fn apply_poll_result(
 /// transient lock (and its streak), a missing-project lock and every other
 /// grant lifecycle lock (`grant:` sign-in, token, unauthorized, rate limit)
 /// are never cleared here.
+/// Store an Antigravity account's plan details (display only) in its meta,
+/// writing only when they changed.
+fn store_plan_details(
+    db: &Database,
+    account_id: &str,
+    details: &pill_router_core::quota::AntigravityPlanDetails,
+) -> CoreResult<()> {
+    use pill_router_core::quota::META_ANTIGRAVITY_PLAN_DETAILS;
+    let json = serde_json::to_string(details)?;
+    if db
+        .account_meta(account_id, META_ANTIGRAVITY_PLAN_DETAILS)?
+        .as_deref()
+        != Some(json.as_str())
+    {
+        db.set_account_meta(account_id, META_ANTIGRAVITY_PLAN_DETAILS, &json)?;
+    }
+    Ok(())
+}
+
 pub fn apply_poll_result_at(
     pool: &ModelPoolRouter,
     db: &Database,
@@ -183,6 +202,9 @@ pub fn apply_poll_result_at(
                 pool.locks().clear(&key);
             }
         }
+    }
+    if let Some(details) = &r.plan_details {
+        store_plan_details(db, &account.id, details)?;
     }
     // Verification seen live (a streamed banner or grant feedback) outlasts
     // polls that see nothing wrong: `loadCodeAssist` cannot see that

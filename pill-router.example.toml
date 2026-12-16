@@ -108,8 +108,11 @@ auto_consume_enabled = true
 
 # Quota and model-list pollers. Codex lists only the models a Codex CLI of
 # this version may use: raise it when new Codex models do not show up.
+# Google Workspace Antigravity plans also read Google's per-model quota
+# (read-only) so their Gemini usage shows; set it to false to skip that call.
 # [pollers]
 # codex_client_version = "0.176.0"
+# antigravity_workspace_user_quota = true
 
 # Dynamic model catalog (on by default). Explicit [[models]] always win;
 # models providers list come next (kept in the database, never written to

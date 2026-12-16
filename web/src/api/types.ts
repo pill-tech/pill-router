@@ -84,6 +84,23 @@ export interface Account {
   model_locks?: ModelQuotaLock[]
   active_sessions: number
   grants: AccountGrant[]
+  /** Antigravity: Google's own notes on the plan (display only); null until polled. */
+  plan_details?: PlanDetails | null
+}
+
+export interface PlanCredit {
+  credit_type: string
+  amount?: number
+  minimum_for_usage?: number
+}
+
+export interface PlanDetails {
+  available_credits?: PlanCredit[]
+  quota_access_override?: { label?: string; description?: string }
+  is_workspace_user?: boolean
+  model_availabilities?: { model: string; state?: string; explanation?: string }[]
+  banked_resets?: { label?: string; expires_at?: Iso; claimable?: boolean; ineligible_reason?: string; remaining_count?: number }[]
+  model_quotas?: { model: string; used_pct?: number; remaining_amount?: number; resets_at?: Iso; token_type?: string }[]
 }
 
 export interface Runway {

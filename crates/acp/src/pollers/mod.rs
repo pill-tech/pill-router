@@ -132,6 +132,12 @@ pub struct PollResult {
     /// this account. `None`: the poll saw no model list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<pill_router_core::catalog::DiscoveredEntry>>,
+    /// Antigravity: what Google says about the plan beyond its quota windows
+    /// (display only; cached in account meta as
+    /// [`pill_router_core::quota::META_ANTIGRAVITY_PLAN_DETAILS`]). `None`:
+    /// this poll did not read it, and the stored one is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_details: Option<pill_router_core::quota::AntigravityPlanDetails>,
 }
 
 /// Account meta key holding the provider organization / workspace id.

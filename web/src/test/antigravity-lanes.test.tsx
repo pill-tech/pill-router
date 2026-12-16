@@ -158,6 +158,25 @@ describe("lane membership and the lane view", () => {
     expect(container).toHaveTextContent("Quota not reported")
     expect(container).not.toHaveTextContent("Not checked yet")
   })
+
+  test("a Workspace account Google meters per model shows real Gemini usage and reset, third-party still excluded", () => {
+    const metered = acct({
+      id: "wsm",
+      label: "Team Metered",
+      plan_tier: "ws-gemini-teams-premium-tier",
+      buckets: [
+        bucket("family_seven_day:gemini", 30, 20),
+        bucket("family_seven_day:claude_gpt", 100, 0, { resets_at: null, eligible: false, ineligible_reason: "PLAN_NOT_INCLUDED" }),
+      ],
+    })
+    const cap = deriveAccountCapacity(metered, NOW)
+    expect(inProviderLane(cap, THIRD)).toBe(false)
+    const g = laneAccountView(cap, "gemini")
+    expect(g).toMatchObject({ quota_known: true, state: "ready", week_left_pct: 70 })
+    const { container } = render(<AccountRow cap={g} account={metered} now={NOW} onOpen={() => {}} />)
+    expect(container).not.toHaveTextContent("Quota not reported")
+    expect(container).toHaveTextContent("70%")
+  })
 })
 
 describe("the client snapshot splits Antigravity", () => {

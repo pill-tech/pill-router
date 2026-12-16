@@ -1723,6 +1723,290 @@ async fn workspace_plan_is_unmetered_and_excludes_third_party_models() {
     assert!(!env_file.exists());
 }
 
+// ---- Workspace per-model quota (`retrieveUserQuota`) and plan details ----
+
+const USER_QUOTA_PATH: &str = "/v1internal:retrieveUserQuota";
+
+/// `loadCodeAssist` for a Workspace plan, with the plan details Google sends
+/// (the project and an email must never reach the stored details).
+fn workspace_assist() -> Value {
+    json!({"cloudaicompanionProject": "p-ws",
+           "currentTier": {"id": "standard-tier"},
+           "isWorkspaceUser": true,
+           "paidTier": {"id": "ws-gemini-teams-premium-tier", "name": "Gemini Teams Premium",
+                        "availableCredits": [{"creditType": "GOOGLE_ONE_AI", "creditAmount": "1000",
+                                              "minimumCreditAmountForUsage": "50"}],
+                        "quotaAccessOverride": {"label": "Admin-managed quota",
+                                                "description": "Ask admin@workspace.example.invalid for more."}}})
+}
+
+/// `retrieveUserQuota`'s per-model answer: Gemini windows, plus models that
+/// must never become a Workspace plan's window.
+fn workspace_user_quota() -> Value {
+    json!({"buckets": [
+        {"modelId": "gemini-4-neon", "remainingFraction": 0.25, "remainingAmount": "75",
+         "resetTime": "2030-12-08T07:11:18Z", "tokenType": "REQUESTS"},
+        {"modelId": "gemini-4-carbon", "remainingFraction": 0.9,
+         "resetTime": "2030-12-08T07:11:18Z", "tokenType": "REQUESTS"},
+        {"modelId": "gemini-4-hydrogen", "remainingFraction": 0.0,
+         "resetTime": "2030-12-08T07:11:18Z"},
+        {"modelId": "claude-opus-5-5", "remainingFraction": 1.0},
+        {"modelId": "tab_flash_lite", "remainingFraction": 0.0}
+    ]})
+}
+
+#[tokio::test]
+async fn workspace_plan_reads_real_gemini_windows_from_the_per_model_quota() {
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let env_file = e.data_dir().join("probe-env");
+    use_probe_log(
+        &e,
+        QUOTA_LOG,
+        &["--mock-ag-env".into(), env_file.display().to_string()],
+    );
+    daily.reply(LOAD_PATH, 200, workspace_assist());
+    daily.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    daily.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+    prod.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-ws",
+               "paidTier": {"id": "free-tier", "name": "Antigravity Starter Quota"}}),
+    );
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+    // Another plan's per-model answer: never asked.
+    prod.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert!(
+        !r.passive && !r.needs_signin && !r.validation_required,
+        "{r:?}"
+    );
+    assert_eq!(r.plan_tier.as_deref(), Some("ws-gemini-teams-premium-tier"));
+    // Real Gemini windows per family (Neon in `gemini_argon`, Carbon in
+    // `gemini`; Hydrogen, third-party and tab models give none), and the
+    // third-party models still marked as not on the plan (never billed).
+    assert_eq!(
+        bucket_keys(&r),
+        vec![
+            "family_seven_day:claude_gpt",
+            "family_seven_day:gemini",
+            "family_seven_day:gemini_argon",
+        ],
+        "{r:?}"
+    );
+    assert!((used(&r, "family_seven_day:gemini_argon") - 75.0).abs() < 1e-9);
+    assert!((used(&r, "family_seven_day:gemini") - 10.0).abs() < 1e-9);
+    let reset: chrono::DateTime<chrono::Utc> =
+        chrono::DateTime::parse_from_rfc3339("2030-12-08T07:11:18Z")
+            .unwrap()
+            .into();
+    let argon = r
+        .buckets
+        .iter()
+        .find(|b| b.key.to_string() == "family_seven_day:gemini_argon")
+        .unwrap();
+    assert_eq!(argon.resets_at, Some(reset));
+    assert!(argon.eligible);
+    let marker = r
+        .buckets
+        .iter()
+        .find(|b| b.key.to_string() == "family_seven_day:claude_gpt")
+        .unwrap();
+    assert!(!marker.eligible);
+    assert_eq!(
+        marker.ineligible_reason.as_deref(),
+        Some(pill_router_core::quota::PLAN_NOT_INCLUDED)
+    );
+    // Gemini is metered now: still no probe (the summary has it).
+    assert!(!env_file.exists(), "no ACP probe");
+
+    // Read-only, on the endpoint that confirmed the plan only, with the
+    // account's project and the hub headers.
+    let calls = daily.calls_to(USER_QUOTA_PATH);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body, json!({"project": "p-ws"}));
+    assert_eq!(calls[0].headers["authorization"], "Bearer valid-at");
+    assert_eq!(calls[0].headers["x-client-name"], "antigravity");
+    assert!(prod.calls_to(USER_QUOTA_PATH).is_empty());
+
+    // Plan details: credits, Google's note (scrubbed) and the per-model
+    // windows; never the project or an email.
+    let d = r.plan_details.as_ref().expect("plan details");
+    assert_eq!(d.is_workspace_user, Some(true));
+    assert_eq!(d.available_credits.len(), 1);
+    assert_eq!(d.available_credits[0].credit_type, "GOOGLE_ONE_AI");
+    assert_eq!(d.available_credits[0].amount, Some(1000.0));
+    assert_eq!(d.available_credits[0].minimum_for_usage, Some(50.0));
+    let note = d.quota_access_override.as_ref().unwrap();
+    assert_eq!(note.label.as_deref(), Some("Admin-managed quota"));
+    assert_eq!(
+        note.description.as_deref(),
+        Some("Ask [redacted] for more.")
+    );
+    let models: Vec<&str> = d.model_quotas.iter().map(|m| m.model.as_str()).collect();
+    assert_eq!(
+        models,
+        [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "claude-opus-5-5"
+        ]
+    );
+    assert_eq!(d.model_quotas[0].remaining_amount, Some(75.0));
+    assert_eq!(d.model_quotas[0].token_type.as_deref(), Some("REQUESTS"));
+    let stored = serde_json::to_string(d).unwrap();
+    for leak in ["p-ws", "@", "example.invalid", "valid-at"] {
+        assert!(!stored.contains(leak), "{leak} in {stored}");
+    }
+
+    // The poll loop stores the details in the account meta.
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_quota_base_url = Some(daily_base.clone());
+            Ok(())
+        })
+        .unwrap();
+    let h = poll_loop(&e).check_account(&account(&e)).await;
+    assert_eq!(h.status, "active", "{h:?}");
+    let meta = meta(
+        &e,
+        "ag1",
+        pill_router_core::quota::META_ANTIGRAVITY_PLAN_DETAILS,
+    )
+    .expect("stored plan details");
+    let meta: pill_router_core::quota::AntigravityPlanDetails =
+        serde_json::from_str(&meta).unwrap();
+    assert_eq!(&meta, d);
+}
+
+#[tokio::test]
+async fn workspace_per_model_quota_is_skipped_when_switched_off_or_empty() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    cc.reply(LOAD_PATH, 200, workspace_assist());
+    cc.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    cc.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_workspace_user_quota = false;
+            Ok(())
+        })
+        .unwrap();
+    let p = summary_poller(&e, &[&cc_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    // Off: no call, Gemini stays unmetered (quota not reported).
+    assert!(cc.calls_to(USER_QUOTA_PATH).is_empty());
+    assert_eq!(bucket_keys(&r), vec!["family_seven_day:claude_gpt"]);
+    let d = r.plan_details.as_ref().unwrap();
+    assert!(d.model_quotas.is_empty());
+    assert_eq!(d.available_credits.len(), 1, "details need no extra call");
+
+    // On, but Google meters no Gemini model (or refuses): unmetered as before.
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_workspace_user_quota = true;
+            Ok(())
+        })
+        .unwrap();
+    for (status, answer) in [
+        (200, json!({"buckets": []})),
+        (
+            200,
+            json!({"buckets": [{"modelId": "claude-opus-5-5", "remainingFraction": 0.5}]}),
+        ),
+        (403, json!({"error": {"message": "PERMISSION_DENIED"}})),
+        (500, json!({})),
+    ] {
+        cc.reply(USER_QUOTA_PATH, status, answer.clone());
+        let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+        assert!(!r.needs_signin && !r.passive, "{answer}: {r:?}");
+        assert_eq!(
+            bucket_keys(&r),
+            vec!["family_seven_day:claude_gpt"],
+            "{answer}: {r:?}"
+        );
+    }
+    assert_eq!(cc.calls_to(USER_QUOTA_PATH).len(), 4);
+}
+
+#[tokio::test]
+async fn ultra_never_asks_the_per_model_quota_and_keeps_its_windows() {
+    let (base, _token) = token_mock().await;
+    let (cc_base, cc) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-1");
+    cc.reply(
+        LOAD_PATH,
+        200,
+        json!({"cloudaicompanionProject": "p-1", "paidTier": {"id": "g1-ultra-tier"}}),
+    );
+    cc.reply(SUMMARY_PATH, 200, weekly_spent_summary(0.4));
+    cc.reply(USER_QUOTA_PATH, 200, workspace_user_quota());
+    let p = summary_poller(&e, &[&cc_base]);
+    let before = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+
+    // The same summary with the fields pill-router now also reads.
+    let mut extra = weekly_spent_summary(0.4);
+    extra["modelAvailabilities"] = json!({"gemini-4-neon": {"state": "USAGE_LIMIT_REACHED",
+                                                            "explanation": "Weekly limit reached"}});
+    extra["bankedResets"] = json!([{"resetId": "r-1", "displayLabel": "Weekly reset",
+                                    "expireTime": "2030-12-20T00:00:00Z", "claimable": false,
+                                    "ineligibleReason": "USAGE_BELOW_THRESHOLD",
+                                    "remainingCount": 2, "bucketIds": ["gemini-weekly"]}]);
+    for g in extra["groups"].as_array_mut().unwrap() {
+        for b in g["buckets"].as_array_mut().unwrap() {
+            b["remainingAmount"] = json!("12");
+        }
+    }
+    cc.reply(SUMMARY_PATH, 200, extra);
+    let after = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+
+    assert!(cc.calls_to(USER_QUOTA_PATH).is_empty(), "never for Ultra");
+    assert_eq!(after.buckets, before.buckets, "Ultra windows unchanged");
+    assert_eq!(after.plan_tier, before.plan_tier);
+    assert_eq!(
+        bucket_keys(&after),
+        vec![
+            "family_five_hour:claude_gpt",
+            "family_five_hour:gemini",
+            "family_seven_day:claude_gpt",
+            "family_seven_day:gemini",
+        ]
+    );
+    assert!(after.buckets.iter().all(|b| b.eligible), "{after:?}");
+    // Its details are read, for display only, and carry no reset id.
+    let d = after.plan_details.as_ref().unwrap();
+    assert_eq!(d.model_availabilities.len(), 1);
+    assert_eq!(
+        d.model_availabilities[0].state.as_deref(),
+        Some("USAGE_LIMIT_REACHED")
+    );
+    assert_eq!(d.banked_resets.len(), 1);
+    assert_eq!(d.banked_resets[0].remaining_count, Some(2));
+    assert_eq!(d.banked_resets[0].claimable, Some(false));
+    assert!(d.model_quotas.is_empty());
+    assert!(
+        after.grants.is_empty(),
+        "Google's banked resets are never grants"
+    );
+    assert!(!serde_json::to_string(d).unwrap().contains("r-1"));
+}
+
 #[tokio::test]
 async fn paid_plan_ignores_a_free_tier_endpoint() {
     let (base, _token) = token_mock().await;

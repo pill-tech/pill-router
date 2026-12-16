@@ -480,6 +480,14 @@ pub struct PollerConfig {
     /// account without a stored project shows an error and gets no grants.
     #[serde(default = "default_true")]
     pub antigravity_quota_summary: bool,
+    /// For a Google Workspace plan (`ws-*`) only, also read Google's
+    /// read-only per-model quota (`POST /v1internal:retrieveUserQuota`) on
+    /// every poll, from the endpoints that confirmed the plan: its Gemini
+    /// windows become the account's real usage and reset times. Needs
+    /// `antigravity_quota_summary`; never sends model traffic. `false` skips
+    /// the call: Workspace Gemini then shows as not reported.
+    #[serde(default = "default_true")]
+    pub antigravity_workspace_user_quota: bool,
     /// Base URL of the Cloud Code endpoint Antigravity quota and projects are
     /// read from (`/v1internal:retrieveUserQuotaSummary`,
     /// `/v1internal:loadCodeAssist`, `/v1internal:onboardUser`).
@@ -518,6 +526,7 @@ impl Default for PollerConfig {
             openai_base_url: "https://chatgpt.com".to_string(),
             antigravity_status_command: None,
             antigravity_quota_summary: true,
+            antigravity_workspace_user_quota: true,
             anthropic_user_agent: None,
             codex_client_version: None,
             antigravity_quota_base_url: None,
@@ -1551,6 +1560,18 @@ mod tests {
             !toml::from_str::<PollerConfig>("antigravity_quota_summary = false")
                 .unwrap()
                 .antigravity_quota_summary
+        );
+        // Owner-approved and on by default; one switch turns it off.
+        assert!(PollerConfig::default().antigravity_workspace_user_quota);
+        assert!(
+            toml::from_str::<PollerConfig>("")
+                .unwrap()
+                .antigravity_workspace_user_quota
+        );
+        assert!(
+            !toml::from_str::<PollerConfig>("antigravity_workspace_user_quota = false")
+                .unwrap()
+                .antigravity_workspace_user_quota
         );
     }
 

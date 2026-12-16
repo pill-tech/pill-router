@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest"
-import { bucketLabel, compareBuckets, httpOauthAllowed, scopeName, skipReason, until, usd } from "../lib/format"
+import { bucketLabel, compareBuckets, creditName, httpOauthAllowed, scopeName, skipReason, until, usd } from "../lib/format"
 
 describe("format", () => {
   test("bucket labels read in plain words", () => {
@@ -115,4 +115,10 @@ describe("format", () => {
     expect(skipReason("INELIGIBLE:gemini")).toBe("Not eligible (Gemini)")
     expect(skipReason("INELIGIBLE:gemini_argon")).toBe("Not eligible (Gemini)")
   })
+})
+
+test("credit balances read in plain words", () => {
+  expect(creditName("GOOGLE_ONE_AI")).toBe("AI credits")
+  expect(creditName("PREPAID_CREDITS")).toBe("Prepaid credits")
+  expect(creditName("")).toBe("Credits")
 })
