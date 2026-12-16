@@ -833,6 +833,9 @@ pub fn build_study_summary(
     }
 }
 
+/// Per window (source, bucket): hour start -> remaining fraction.
+type HourlyByWindow = BTreeMap<(QuotaSource, String), BTreeMap<DateTime<Utc>, f64>>;
+
 fn account_study(
     account_id: &str,
     from: DateTime<Utc>,
@@ -911,10 +914,7 @@ fn account_study(
     }
 
     // Hourly remaining fraction per window: the last reading of each hour.
-    let mut traj: BTreeMap<
-        NaiveDate,
-        BTreeMap<(QuotaSource, String), BTreeMap<DateTime<Utc>, f64>>,
-    > = BTreeMap::new();
+    let mut traj: BTreeMap<NaiveDate, HourlyByWindow> = BTreeMap::new();
     for r in &q {
         let Some(f) = r.sample.remaining_fraction else {
             continue;

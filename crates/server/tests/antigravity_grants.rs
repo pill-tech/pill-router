@@ -3216,7 +3216,10 @@ async fn leases_and_feedback_are_ledgered_with_usage_and_raw_reason_fields() {
 
     // A quota limit with Google's raw fields: a feedback row, a limit row
     // and the router's lock row, each with the reason kept clean.
-    let long = format!("RESOURCE_EXHAUSTED for someone@example.com {}", "z".repeat(900));
+    let long = format!(
+        "RESOURCE_EXHAUSTED for someone@example.com {}",
+        "z".repeat(900)
+    );
     let r = h
         .feedback(json!({
             "account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
@@ -3238,11 +3241,19 @@ async fn leases_and_feedback_are_ledgered_with_usage_and_raw_reason_fields() {
     k.sort_unstable();
     assert_eq!(k, ["feedback", "feedback", "lease", "limit", "lock"]);
     for kind in [LedgerKind::Feedback, LedgerKind::Limit] {
-        let e = &rows.iter().rev().find(|r| r.entry.kind == kind).unwrap().entry;
+        let e = &rows
+            .iter()
+            .rev()
+            .find(|r| r.entry.kind == kind)
+            .unwrap()
+            .entry;
         assert_eq!(e.outcome.as_deref(), Some("quota_exhausted"));
         assert_eq!(e.retry_after_secs, Some(900));
         assert_eq!(e.quota_reset_delay.as_deref(), Some("3h12m5s"));
-        assert_eq!(e.quota_reset_timestamp.as_deref(), Some("2030-01-01T00:00:00Z"));
+        assert_eq!(
+            e.quota_reset_timestamp.as_deref(),
+            Some("2030-01-01T00:00:00Z")
+        );
         let reason = e.reason.as_deref().unwrap();
         assert!(reason.starts_with("Usage Limit Reached"), "{reason}");
         assert!(!reason.contains("proj-123"), "{reason}");
@@ -3250,7 +3261,11 @@ async fn leases_and_feedback_are_ledgered_with_usage_and_raw_reason_fields() {
         assert_eq!(msg.chars().count(), 300);
         assert!(!msg.contains("someone@example.com"), "{msg}");
     }
-    let lock = &rows.iter().find(|r| r.entry.kind == LedgerKind::Lock).unwrap().entry;
+    let lock = &rows
+        .iter()
+        .find(|r| r.entry.kind == LedgerKind::Lock)
+        .unwrap()
+        .entry;
     assert_eq!(lock.lock_kind.as_deref(), Some("hard"));
     assert!(lock.lock_until.is_some());
 
@@ -3313,12 +3328,16 @@ async fn usage_study_read_api_reports_leases_tokens_and_limits() {
     h.store_valid("ag-a");
     let r = h.grant(json!({"model": MODEL})).await;
     let tok = r.body["access_token"].as_str().unwrap().to_string();
-    h.feedback(json!({"account_id": "ag-a", "outcome": "ok", "access_token": tok,
-                      "usage": {"input": 100, "output": 10, "requests": 2}}))
-        .await;
-    h.feedback(json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
-                      "access_token": tok, "usage": {"input": 5, "requests": 1}}))
-        .await;
+    h.feedback(
+        json!({"account_id": "ag-a", "outcome": "ok", "access_token": tok,
+                      "usage": {"input": 100, "output": 10, "requests": 2}}),
+    )
+    .await;
+    h.feedback(
+        json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+                      "access_token": tok, "usage": {"input": 5, "requests": 1}}),
+    )
+    .await;
 
     let r = send(
         &h.app,
@@ -3337,7 +3356,10 @@ async fn usage_study_read_api_reports_leases_tokens_and_limits() {
         .iter()
         .map(|e| e["kind"].as_str().unwrap())
         .collect();
-    assert!(limits.contains(&"limit") && limits.contains(&"lock"), "{limits:?}");
+    assert!(
+        limits.contains(&"limit") && limits.contains(&"lock"),
+        "{limits:?}"
+    );
     let grant_input: u64 = b["tokens"]
         .as_array()
         .unwrap()
