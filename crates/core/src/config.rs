@@ -486,8 +486,8 @@ pub struct PollerConfig {
     /// endpoint that named the Workspace plan, and only while
     /// `antigravity_quota_summary` is on. Gemini windows it reports become the
     /// account's real usage and reset; third-party models stay off the plan.
-    /// Off by default.
-    #[serde(default)]
+    /// On by default; `false` keeps Workspace plans unmetered.
+    #[serde(default = "default_true")]
     pub antigravity_workspace_user_quota: bool,
     /// Base URL of the Cloud Code endpoint Antigravity quota and projects are
     /// read from (`/v1internal:retrieveUserQuotaSummary`,
@@ -527,7 +527,7 @@ impl Default for PollerConfig {
             openai_base_url: "https://chatgpt.com".to_string(),
             antigravity_status_command: None,
             antigravity_quota_summary: true,
-            antigravity_workspace_user_quota: false,
+            antigravity_workspace_user_quota: true,
             anthropic_user_agent: None,
             codex_client_version: None,
             antigravity_quota_base_url: None,
@@ -1562,15 +1562,15 @@ mod tests {
                 .unwrap()
                 .antigravity_quota_summary
         );
-        // Workspace per-model quota is off unless asked for.
-        assert!(!PollerConfig::default().antigravity_workspace_user_quota);
+        // Workspace per-model quota is on unless turned off.
+        assert!(PollerConfig::default().antigravity_workspace_user_quota);
         assert!(
-            !toml::from_str::<PollerConfig>("")
+            toml::from_str::<PollerConfig>("")
                 .unwrap()
                 .antigravity_workspace_user_quota
         );
         assert!(
-            toml::from_str::<PollerConfig>("antigravity_workspace_user_quota = true")
+            !toml::from_str::<PollerConfig>("antigravity_workspace_user_quota = false")
                 .unwrap()
                 .antigravity_workspace_user_quota
         );

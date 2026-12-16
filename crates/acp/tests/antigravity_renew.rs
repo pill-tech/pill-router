@@ -1885,13 +1885,19 @@ fn workspace_endpoints() -> (Value, Value) {
     )
 }
 
-/// Off by default: a Workspace plan's per-model quota is never asked for.
+/// Turned off, a Workspace plan's per-model quota is never asked for.
 #[tokio::test]
-async fn workspace_user_quota_is_off_by_default() {
+async fn workspace_user_quota_can_be_turned_off() {
     let (base, _token) = token_mock().await;
     let (daily_base, daily) = cloud_code_mock().await;
     let (prod_base, prod) = cloud_code_mock().await;
     let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_workspace_user_quota = false;
+            Ok(())
+        })
+        .unwrap();
     store(&e, "valid-at", "rt-1", expiring_in(3600));
     write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
     set_token_project(&e, "p-ws");
@@ -1912,21 +1918,16 @@ async fn workspace_user_quota_is_off_by_default() {
     assert!(prod.calls_to(USER_QUOTA_PATH).is_empty());
 }
 
-/// Turned on: asked only of the endpoint that named the Workspace plan, its
-/// Gemini windows become real usage and resets, and third-party models stay
-/// off the plan.
+/// On by default: asked only of the endpoint that named the Workspace plan,
+/// its Gemini windows become real usage and resets, and third-party models
+/// stay off the plan.
 #[tokio::test]
-async fn workspace_user_quota_gives_real_gemini_windows_when_turned_on() {
+async fn workspace_user_quota_gives_real_gemini_windows_by_default() {
     let (base, _token) = token_mock().await;
     let (daily_base, daily) = cloud_code_mock().await;
     let (prod_base, prod) = cloud_code_mock().await;
     let e = ag_env(&base);
-    e.config
-        .update(|c| {
-            c.pollers.antigravity_workspace_user_quota = true;
-            Ok(())
-        })
-        .unwrap();
+    assert!(e.config.current().pollers.antigravity_workspace_user_quota);
     store(&e, "valid-at", "rt-1", expiring_in(3600));
     write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
     set_token_project(&e, "p-ws");
