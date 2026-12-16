@@ -256,6 +256,7 @@ Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-
   - `account_signin_start` — begin remote OAuth / device-code flow (optional `http_oauth_enabled` for a new account; Claude Code defaults to `true`)
   - `account_signin_complete` — complete remote sign-in with callback URL / code
   - `account_health_check` — trigger live quota/auth probe on one or all accounts
+  - `account_probe` — one isolated validation turn on an account (disabled ones too; §11). Returns `{ok, error_class, error, latency_ms, model, at, account_health}`; `not_implemented` (501) for a provider without a probe. Admin REST: `POST /api/accounts/{id}/probe` (CSRF-guarded like `/health`)
   - `account_toggle` — rename an account (`label`: trimmed, 1-128 characters, no control characters, unique per provider ignoring case, else `conflict`; the id, credential, grants and routing pools are untouched), enable/disable it, set its `routing_priority` (`use_first | normal | save_for_last | rest`; `rest` takes no requests, its sessions move elsewhere, and dashboards and the planner count it as serving nothing), or toggle opt-in `http_oauth_enabled` (rejected for Antigravity/Muse). Admin REST: `PATCH /api/accounts/{id}`
   - `account_remove` — remove account and wipe vault entry
 - **Quotas & Banked Resets:**
@@ -359,3 +360,20 @@ Rows age out after 60 days. Quota rows older than 14 days are thinned to the las
   - The ledger is read from 24 h before `from` to 24 h after `to` (never past now). Episodes are built from all of it, so one crossing either end of the range is seen whole when it ends within 24 h of that end. Each episode is reported on the day it began, and only when it began inside the range.
 
 `from` and `to` are RFC 3339 times or unix milliseconds. `to` defaults to now and `from` to one day before `to`. A range may span at most 62 days, and at most 10,000 slots per series.
+
+## 11. Account Health (detection, validation probe, routing policy)
+
+An account can be enabled, polled and on a paid plan, and still fail every lease within seconds (a Workspace seat whose tenant has no quota, a suspended account). Quota polls do not see this, so pill-router judges each account from what its leases and requests actually did, every `[health] interval_secs` (60).
+
+- **States:** `healthy`, `unverified` (signed in or re-enabled, no success or passing probe yet), `suspect`, `broken`. Each account's state, reason and `since` are stored in `account_health` (schema v8): reason codes, counts and a Workspace domain only, never a token or an email.
+- **Evidence:** a *success* is a grant lease no failure followed within `success_quiet_secs` (120), an `ok` (or token-carrying `usage`) report about a lease, or a data-plane turn that succeeded. A *failure* is a lease followed within that time by a `limit` row or a `rate_limited`, `quota_exhausted`, `unauthorized` or `validation_required` report, or a hard data-plane refusal of the whole account. `invalid_argument` is a request problem and never counts. An account's *epoch* is its last sign-in, re-enable or passing probe; evidence before it is ignored (an account with no epoch is judged over 14 days).
+- **Reasons:**
+  - `NEVER_SERVED` (broken): at least `never_served_failures` (10) failures and no success since the epoch.
+  - `PERSISTENT_FAILURE` (broken): no success in the last `persistent_failure_hours` (12) while tried at least `persistent_failure_min_attempts` (20) times.
+  - `TENANT_DRAIN` (broken): every enabled Workspace (`ws-*`) Antigravity account of one domain is broken, or limited or failing with no success for `tenant_drain_hours` (6), while an account of the same plan on another domain serves. Each account and the domain are flagged.
+  - `SIGNIN` / `AUTH` (broken): mirror the existing `needs_signin` and `validation_required` states, and clear with them.
+  - `PROBE_FAILED`: the validation probe failed, with its `error_class` (`quota`, `auth`, `permission`, `tos_suspended`, `model_disabled`, `unknown`). `auth`, `permission` and `tos_suspended`, or `quota` on an account with no success since its epoch, make it broken; anything else suspect.
+- **Recovery:** any real success, or a passing probe, returns the account to `healthy` and clears the reason. `broken` is sticky otherwise: evidence ageing out never heals it.
+- **Validation probe:** one tiny ACP turn on exactly that account, in a throwaway session outside the pool, under `probe_timeout_secs`. It never touches grants, session affinity, locks, usage or demand. It runs once automatically after sign-in or re-enable, and re-checks a broken account after 5 h, then 10 h, then daily (`probe_backoff_hours`), at most `probe_daily_cap` (4) automatic probes per account per UTC day; `probe = false` turns the automatic ones off. A disabled account is only ever probed on demand. Error text is scrubbed and capped at 300 characters.
+- **Routing policy (while `enforce = true`, the default):** a broken account is excluded from grants and routing like a hard lock (skip reason `BROKEN:<REASON>`; a session bound to it fails over). Suspect accounts are used only when no healthy or unverified one can serve; unverified ones rank below healthy ones. Health ranks ahead of routing priority bands. `enforce = false` only flags.
+- **Surfacing:** `account_health` on every account view; `quotas_summary` / `/api/overview` carry `account_health` (`counts`, `attention`, `enforced`, `drained_domains`) and attention flags: one `account_health` flag per enabled suspect or broken account, one `tenant_drain` flag per drained domain instead of its accounts. Each state change writes one `account_health` activity event (non-broken changes at most every 10 minutes). The router never notifies anyone directly.

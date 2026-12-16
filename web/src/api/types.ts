@@ -86,6 +86,79 @@ export interface Account {
   grants: AccountGrant[]
   /** What Google says about an Antigravity plan beyond its quota windows. Missing on older routers. */
   plan_details?: PlanDetails | null
+  /** Whether the account actually serves. Missing on routers older than account health. */
+  account_health?: AccountHealth | null
+}
+
+// ------------------------------------------------------------------ account health
+
+export type HealthState = "healthy" | "unverified" | "suspect" | "broken"
+export type HealthReason = "NEVER_SERVED" | "PERSISTENT_FAILURE" | "TENANT_DRAIN" | "AUTH" | "SIGNIN" | "PROBE_FAILED"
+export type ProbeErrorClass = "quota" | "auth" | "permission" | "tos_suspended" | "model_disabled" | "unknown"
+export type ProbeTrigger = "auto" | "recheck" | "manual"
+
+export interface HealthEvidence {
+  failed: number
+  succeeded: number
+  window_attempts: number
+  window_succeeded: number
+}
+
+/** One test turn the router sent through an account. */
+export interface HealthProbe {
+  at: Iso
+  ok: boolean
+  error_class: ProbeErrorClass | null
+  error: string | null
+  latency_ms: number
+  model: string | null
+  trigger: ProbeTrigger | null
+}
+
+export interface AccountHealth {
+  state: HealthState
+  reason: HealthReason | null
+  since: Iso
+  /** Whether routing acts on the state (`[health] enforce`). */
+  enforced: boolean
+  /** Broken and enforced: the account takes no traffic. */
+  excluded: boolean
+  /** The Google Workspace domain, when it has one. */
+  domain: string | null
+  evidence: HealthEvidence | null
+  last_success_at: Iso | null
+  last_probe: HealthProbe | null
+  next_probe_at: Iso | null
+  /** False when the provider has no test turn (`POST /api/accounts/{id}/probe` answers 501). */
+  probe_supported: boolean
+}
+
+/** `POST /api/accounts/{id}/probe`. */
+export interface ProbeResult {
+  ok: boolean
+  error_class: ProbeErrorClass | null
+  error: string | null
+  latency_ms: number
+  model: string | null
+  at: Iso
+  account_health: AccountHealth
+}
+
+/** A Workspace domain whose every seat stopped serving at once. */
+export interface DrainedDomain {
+  domain: string
+  plan_tier: string
+  accounts: string[]
+  since: Iso
+}
+
+/** `summary.account_health` on `GET /api/overview`. */
+export interface AccountHealthSummary {
+  counts: Record<HealthState, number>
+  /** Enabled accounts that are suspect or broken. */
+  attention: number
+  enforced: boolean
+  drained_domains: DrainedDomain[]
 }
 
 /** Display-only plan details an Antigravity poll reads (every field optional). */
@@ -126,10 +199,32 @@ export type CreditAttention = {
   at: Iso
 }
 
+/** An enabled account that is suspect or broken, outside any drained domain. */
+export type HealthAttention = {
+  kind: "account_health"
+  account_id: string
+  provider: Provider
+  state: "suspect" | "broken"
+  reason: HealthReason | null
+  since: Iso
+}
+
+/** One Workspace domain whose seats all stopped serving, in place of one alert per seat. */
+export type TenantDrainAttention = {
+  kind: "tenant_drain"
+  domain: string
+  provider: Provider
+  plan_tier: string
+  accounts: string[]
+  since: Iso
+}
+
 export type Attention =
   | AccountAttention
   | { kind: "grant_expiring"; grant_id: string; account_id: string; expires_at: Iso }
   | CreditAttention
+  | HealthAttention
+  | TenantDrainAttention
 
 export interface ModelPool {
   model: string
@@ -171,6 +266,8 @@ export interface QuotasSummary {
   planner_summary: string
   /** Missing on routers older than the capacity snapshot. */
   usage_24h?: Usage24h
+  /** Missing on routers older than account health. */
+  account_health?: AccountHealthSummary | null
 }
 
 // ------------------------------------------------------------------ capacity (all percentages are 0..100)
@@ -1015,7 +1112,7 @@ export interface McpTokenRecord {
 
 // ------------------------------------------------------------------ activity events
 
-export type ActivityEventKind = "account_switch" | "quota_lock" | "reset_redeemed" | "paid_api_spill" | "signin_alert" | "account_control"
+export type ActivityEventKind = "account_switch" | "quota_lock" | "reset_redeemed" | "paid_api_spill" | "signin_alert" | "account_control" | "account_health"
 export type ActivitySeverity = "info" | "warn" | "error"
 
 /** One entry of the plain-English activity log. `detail` is for machines and is never shown. */

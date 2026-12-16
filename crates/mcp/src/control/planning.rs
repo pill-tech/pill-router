@@ -289,6 +289,10 @@ impl ControlPlane {
                     .push(json!({"kind": "locked", "account_id": a.id, "provider": a.provider}));
             }
         }
+        // Account health: one flag per enabled suspect or broken account, one
+        // per drained Workspace domain instead of its accounts.
+        let (account_health, health_flags) = self.health.summary();
+        attention.extend(health_flags);
         // API provider models whose upstream reported a credit problem: one
         // flag per (provider, model); the headline counts providers.
         let mut credit_warnings = 0usize;
@@ -343,6 +347,20 @@ impl ControlPlane {
                 if needs == 1 { "s" } else { "" }
             ));
         }
+        let unhealthy: usize = attention
+            .iter()
+            .map(|a| match a["kind"].as_str() {
+                Some("account_health") => 1,
+                Some("tenant_drain") => a["accounts"].as_array().map_or(0, Vec::len),
+                _ => 0,
+            })
+            .sum();
+        if unhealthy > 0 {
+            parts.push(format!(
+                "{unhealthy} account{} not serving",
+                if unhealthy == 1 { "" } else { "s" }
+            ));
+        }
         if credit_warnings > 0 {
             parts.push(format!(
                 "{credit_warnings} API provider{} need{} credit",
@@ -362,6 +380,7 @@ impl ControlPlane {
             "models": models,
             "cache_hit_rate_24h": cache,
             "attention": attention,
+            "account_health": account_health,
             "auto_consume_enabled": cfg.reset_policy.auto_consume_enabled,
             "planner_summary": p.summary,
             "capacity": capacity,

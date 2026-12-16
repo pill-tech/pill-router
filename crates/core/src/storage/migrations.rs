@@ -367,6 +367,34 @@ CREATE INDEX idx_lease_ledger_limits ON lease_ledger(account_id, model, id)
     WHERE kind = 'limit';
 "#,
     ),
+    (
+        8,
+        r#"
+-- Account health (see `crate::account_health`): one row per account. Holds
+-- reason codes, counts, a Workspace domain and the last probe's scrubbed,
+-- capped error text; never a token or an email address.
+CREATE TABLE account_health (
+    account_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    reason TEXT,
+    since TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    epoch_at TEXT,
+    last_success_at TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    domain TEXT,
+    evidence TEXT,
+    last_probe TEXT,
+    probe_due_at TEXT,
+    probe_step INTEGER NOT NULL DEFAULT 0,
+    probe_day TEXT,
+    probe_day_count INTEGER NOT NULL DEFAULT 0,
+    reported_state TEXT,
+    reported_reason TEXT,
+    reported_at TEXT
+);
+"#,
+    ),
 ];
 
 /// Schema version that added the usage study tables.
@@ -390,13 +418,16 @@ pub(crate) fn migrate_to(conn: &Connection, target: i64) -> rusqlite::Result<()>
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
     )?;
-    let current: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-        [],
-        |r| r.get(0),
-    )?;
+    // Every migration whose version row is missing, in order (not only those
+    // above the highest applied: a self-contained migration reverted on its
+    // own, like the usage study, is applied again).
+    let applied: std::collections::BTreeSet<i64> = {
+        let mut st = conn.prepare("SELECT version FROM schema_migrations")?;
+        let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
     for (version, sql) in MIGRATIONS {
-        if *version > current && *version <= target {
+        if !applied.contains(version) && *version <= target {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let applied = conn.execute_batch(sql).and_then(|_| {
                 conn.execute(

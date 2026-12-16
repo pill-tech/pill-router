@@ -16,6 +16,7 @@ use super::org::OrgBoard;
 use super::priority::PriorityBoard;
 use super::session::{AffinityTable, SessionKey};
 use super::{RoutingStrategy, TierTarget};
+use crate::account_health::{HealthBoard, account_of_key};
 use crate::catalog::{ModelCatalog, ResolvedRoute, RouteSource};
 use crate::clock::SharedClock;
 use crate::config::{AccountConfig, RouterConfig};
@@ -145,6 +146,13 @@ pub const HARNESS_MODEL_REJECT_LOCK_SECS: i64 = 300;
 /// it fails over.
 pub const RESTING: &str = "RESTING";
 
+/// Prefix of the skip reason for an account its health check found broken
+/// ([`crate::account_health::HealthState::Broken`], while
+/// `[health] enforce` is on), followed by `:` and the reason code
+/// (`BROKEN:NEVER_SERVED`). Like a hard lock, it takes no traffic until a
+/// probe or a real success clears it.
+pub const BROKEN: &str = "BROKEN";
+
 /// Whether a plan skip reason ([`PlannedTier::skipped`]) leaves nothing
 /// that target could serve for this model: the target
 /// is disabled, or its harness already rejected the model
@@ -239,6 +247,10 @@ struct Scored {
     /// Routing priority band ([`super::RoutingPriority::band`]): `0` use first,
     /// `1` normal, `2` save for last.
     band: u8,
+    /// Health rank ([`crate::account_health::HealthState::rank`]): `0`
+    /// healthy, `1` unverified, `2` suspect (always `0` when health is not
+    /// enforced).
+    health: u8,
 }
 
 /// Whether `s` orders accounts by an upcoming quota reset: the strategies
@@ -293,6 +305,7 @@ pub struct ModelPoolRouter {
     catalog: Arc<ModelCatalog>,
     priorities: Arc<PriorityBoard>,
     orgs: Arc<OrgBoard>,
+    health: Arc<HealthBoard>,
 }
 
 impl ModelPoolRouter {
@@ -309,7 +322,14 @@ impl ModelPoolRouter {
             catalog: Arc::new(ModelCatalog::new()),
             priorities: Arc::new(PriorityBoard::new()),
             orgs: Arc::new(OrgBoard::new()),
+            health: Arc::new(HealthBoard::new()),
         }
+    }
+
+    /// Live account health (broken accounts excluded, unverified and suspect
+    /// ones ranked last, while enforced).
+    pub fn health(&self) -> &Arc<HealthBoard> {
+        &self.health
     }
 
     /// Provider organization of each account (org-aware warm failover).
@@ -417,6 +437,9 @@ impl ModelPoolRouter {
 
     /// Successful response for a request stamped `sent_at`.
     pub fn observe_success(&self, target_key: &str, sent_at: DateTime<Utc>) -> bool {
+        if let Some(id) = account_of_key(target_key) {
+            self.health.note_success(id, sent_at);
+        }
         self.locks.observe_success(target_key, sent_at)
     }
 
@@ -461,6 +484,15 @@ impl ModelPoolRouter {
         sent_at: Option<DateTime<Utc>>,
     ) {
         let now = self.clock.now();
+        // A hard refusal of the whole account on the data plane counts
+        // against its health. Grant broker locks (`grant:` reasons) are
+        // judged from the lease ledger instead, so they are not counted
+        // twice.
+        if kind == LockKind::Hard && !reason.starts_with("grant:") {
+            if let Some(id) = account_of_key(target_key) {
+                self.health.note_failure(id, now);
+            }
+        }
         let until = until
             .or(retry_after.map(|d| now + d))
             .unwrap_or_else(|| match kind {
@@ -572,6 +604,14 @@ impl ModelPoolRouter {
                             excluded.insert(key, RESTING.to_string());
                             continue;
                         }
+                        // Broken (health enforced): no traffic, and a
+                        // session bound to it fails over.
+                        if let Some(why) = self.health.excluded(&acct.id) {
+                            let r = format!("{BROKEN}:{}", why.as_str());
+                            skipped.push((key.clone(), r.clone()));
+                            excluded.insert(key, r);
+                            continue;
+                        }
                         // The account's plan refused this model: skip it for
                         // this model only, whatever its quota or locks say.
                         let model_lock = self
@@ -639,6 +679,7 @@ impl ModelPoolRouter {
                             weight: acct.weight,
                             order,
                             band: routing_priority.band(),
+                            health: self.health.rank(&acct.id).min(2),
                         });
                     }
                     let candidates =
@@ -857,7 +898,9 @@ impl ModelPoolRouter {
             let mut keyed: Vec<(Candidate, u8, bool)> = candidates
                 .drain(..)
                 .map(|c| {
-                    let band = self.priorities.get(&c.account_id).band();
+                    // Health rank first, then the routing band, as `order`.
+                    let band = self.health.rank(&c.account_id).min(2) * 4
+                        + self.priorities.get(&c.account_id).band();
                     let same = self.orgs.get(&c.account_id).as_deref() == Some(from_org);
                     (c, band, same)
                 })
@@ -981,8 +1024,9 @@ impl ModelPoolRouter {
         }
     }
 
-    /// Order a tier's eligible accounts: by routing priority band first
-    /// (use first, normal, save for last), then by the tier's strategy and
+    /// Order a tier's eligible accounts: by health rank first (healthy,
+    /// unverified, suspect; see [`HealthBoard::rank`]), then by routing
+    /// priority band (use first, normal, save for last), then by the tier's strategy and
     /// planner hints inside each band. Weighted round robin only runs (and
     /// only advances its cursors) in the first non-empty band, so accounts
     /// held back never perturb it.
@@ -995,21 +1039,30 @@ impl ModelPoolRouter {
         readonly: bool,
         admission: &Admission,
     ) -> Vec<Candidate> {
-        let mut bands: [Vec<Scored>; 3] = Default::default();
+        // Health first (healthy, then unverified, then suspect), then the
+        // routing priority band inside each.
+        let mut bands: [Vec<Scored>; 9] = Default::default();
         for s in v {
-            bands[usize::from(s.band.min(2))].push(s);
+            bands[usize::from(s.health.min(2)) * 3 + usize::from(s.band.min(2))].push(s);
         }
         let mut out = Vec::new();
         let mut first = true;
-        for (band, items) in bands.into_iter().enumerate() {
+        for (idx, items) in bands.into_iter().enumerate() {
             if items.is_empty() {
                 continue;
             }
-            let suffix = match band {
+            let band = match idx % 3 {
                 0 => "; use first",
                 2 => "; save for last",
                 _ => "",
             };
+            let health = match idx / 3 {
+                1 => "; unverified",
+                2 => "; suspect",
+                _ => "",
+            };
+            let suffix = format!("{band}{health}");
+            let suffix = suffix.as_str();
             out.extend(self.order_band(
                 model, tier_idx, strategy, items, readonly, first, suffix, admission,
             ));
@@ -2464,6 +2517,70 @@ mod tests {
             r.plan(&cfg(), "claude-opus-5-5", None).unwrap().chain()[0],
             "acct:a"
         );
+    }
+
+    #[test]
+    fn health_ranks_before_bands_and_broken_accounts_are_skipped() {
+        use crate::account_health::{HealthReason, HealthState};
+        let (r, _) = router();
+        let c = cfg();
+        // Soonest 7d reset alone: b, c, a.
+        r.health()
+            .set("b", HealthState::Suspect, Some(HealthReason::ProbeFailed));
+        r.health().set("c", HealthState::Unverified, None);
+        r.priorities().set("a", RoutingPriority::SaveForLast);
+        let plan = r.plan(&c, "claude-opus-5-5", None).unwrap();
+        // Healthy (even save-for-last) first, then unverified, then suspect.
+        assert_eq!(plan.chain(), vec!["acct:a", "acct:c", "acct:b", "api:api"]);
+        assert_eq!(
+            tier0_reason(&plan, "acct:a"),
+            "soonest 7d reset; save for last"
+        );
+        assert_eq!(
+            tier0_reason(&plan, "acct:c"),
+            "soonest 7d reset; unverified"
+        );
+        assert_eq!(tier0_reason(&plan, "acct:b"), "soonest 7d reset; suspect");
+
+        // Broken: skipped, and a session bound to it fails over.
+        let s = sess("s1");
+        r.bind("claude-opus-5-5", &s, "acct:c");
+        r.health()
+            .set("c", HealthState::Broken, Some(HealthReason::NeverServed));
+        let plan = r.plan(&c, "claude-opus-5-5", Some(&s)).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:a", "acct:b", "api:api"]);
+        assert!(
+            plan.tiers[0]
+                .skipped
+                .iter()
+                .any(|(k, why)| k == "acct:c" && why == "BROKEN:NEVER_SERVED")
+        );
+        assert!(matches!(plan.affinity, AffinityDecision::Failover { .. }));
+
+        // Not enforced: flagged only, the strategy's order as before.
+        r.health().set_enforce(false);
+        r.priorities().set("a", RoutingPriority::Normal);
+        assert_eq!(
+            r.plan(&c, "claude-opus-5-5", None).unwrap().chain(),
+            vec!["acct:b", "acct:c", "acct:a", "api:api"]
+        );
+        r.health().set_enforce(true);
+
+        // A data-plane success heals at once.
+        r.observe_success("acct:c", t0());
+        r.health().set("b", HealthState::Healthy, None);
+        assert_eq!(
+            r.plan(&c, "claude-opus-5-5", None).unwrap().chain(),
+            vec!["acct:b", "acct:c", "acct:a", "api:api"]
+        );
+        assert_eq!(r.health().outcomes("c").len(), 1);
+        // Hard data-plane refusals count against health; grant locks and
+        // transient ones do not.
+        r.observe_rejection("acct:a", LockKind::Hard, None, None, "429 quota");
+        r.observe_rejection("acct:a", LockKind::Hard, None, None, "grant:rate_limited");
+        r.observe_rejection("acct:a", LockKind::Transient, None, None, "529");
+        r.observe_rejection("acct:a:m", LockKind::Hard, None, None, "plan");
+        assert_eq!(r.health().outcomes("a").len(), 1);
     }
 
     #[test]

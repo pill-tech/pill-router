@@ -3,6 +3,7 @@
 //! Everything protocol- or transport-specific lives in the other crates; this
 //! crate holds the domain model they share.
 
+pub mod account_health;
 pub mod catalog;
 pub mod clock;
 pub mod config;

@@ -57,7 +57,8 @@ describe("demo data adds up", () => {
     expect(ov.summary.headline).toContain("Antigravity (Third-party models)")
     expect(ov.summary.headline).toContain("No recent usage: Muse")
     expect(ov.summary.headline).not.toContain("14.0 days")
-    expect(ov.summary.attention.map((a) => a.kind).sort()).toEqual(["needs_signin", "needs_signin", "needs_signin", "validation_required"])
+    // One alert for the never-served seat, one for the drained domain (never one per seat).
+    expect(ov.summary.attention.map((a) => a.kind).sort()).toEqual(["account_health", "needs_signin", "needs_signin", "needs_signin", "tenant_drain", "validation_required"])
     expect(ov.summary.usage_24h).toMatchObject({ requests: 4334, actual_api_usd: 25.35 })
   })
 
