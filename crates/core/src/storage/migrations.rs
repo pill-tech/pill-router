@@ -362,6 +362,9 @@ CREATE INDEX idx_lease_ledger_attributed ON lease_ledger(attributed_at);
 -- A reporter's `report_id` counts once per account (retries are dropped).
 CREATE UNIQUE INDEX idx_lease_ledger_report ON lease_ledger(account_id, report_id)
     WHERE report_id IS NOT NULL;
+-- The last limit of an account and model (`Database::limit_open`).
+CREATE INDEX idx_lease_ledger_limits ON lease_ledger(account_id, model, id)
+    WHERE kind = 'limit';
 "#,
     ),
 ];

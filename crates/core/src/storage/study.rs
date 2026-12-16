@@ -255,7 +255,9 @@ impl Database {
                     e.interval_start.map(ts_text),
                     e.interval_end.map(ts_text),
                     ts_text(e.attributed_at()),
-                    field(&e.api_key_id),
+                    // A non-secret id: kept exactly (the free-text cleaner
+                    // would mask a run of digits inside it).
+                    e.api_key_id.as_deref().map(|v| truncate_chars(v, 64)),
                     e.report_id.as_deref().map(|r| truncate_chars(r, 64)),
                     e.lease_known.map(i64::from),
                 ],
@@ -267,14 +269,17 @@ impl Database {
     /// Whether a limit of `account_id` for `model` (exactly; `None` is the
     /// whole account) is still open at `now`: its latest `limit` row's
     /// `lock_until` is ahead, or, without one, the row is under
-    /// [`LIMIT_OPEN_DEFAULT_SECS`] old. One `limit` row per limit and model,
-    /// however often it is reported (episodes are kept per model too).
+    /// [`LIMIT_OPEN_DEFAULT_SECS`] old. Writers also require the router's
+    /// hard lock to still hold, so a lock healed early (a poll found room)
+    /// lets the next limit be recorded as a new one.
     pub fn limit_open(
         &self,
         account_id: &str,
         model: Option<&str>,
         now: DateTime<Utc>,
     ) -> CoreResult<bool> {
+        // Rows store the cleaned model name: compare against the same.
+        let model = model.and_then(sanitize_field);
         let row: Option<(String, Option<String>)> = self.with(|c| {
             c.query_row(
                 "SELECT ts, lock_until FROM lease_ledger
@@ -559,7 +564,8 @@ mod tests {
             .unwrap();
         e.reason = Some("RESOURCE_EXHAUSTED for a@b.co projects/p-123 (quiet-fox-zz9)".into());
         e.report_id = Some("rep-1".into());
-        e.api_key_id = Some("key-1".into());
+        // A real key id shape whose hex holds a 10+ digit run.
+        e.api_key_id = Some("key_8f3a0123456789b4c1d2e3".into());
         e.lease_known = Some(false);
         e.quota_reset_delay = Some("3600s".into());
         e.quota_reset_timestamp = Some("2026-12-16T15:00:00Z".into());
@@ -579,7 +585,10 @@ mod tests {
             .unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].entry.report_id.as_deref(), Some("rep-1"));
-        assert_eq!(got[0].entry.api_key_id.as_deref(), Some("key-1"));
+        assert_eq!(
+            got[0].entry.api_key_id.as_deref(),
+            Some("key_8f3a0123456789b4c1d2e3")
+        );
         assert_eq!(got[0].entry.lease_known, Some(false));
         assert_eq!(got[0].entry.lease_id, e.lease_id);
         let g = &got[0].entry;
@@ -1042,6 +1051,17 @@ mod tests {
         // Closed once the lock ends.
         assert!(
             !db.limit_open("ws-1", Some("m1"), now + Duration::hours(2))
+                .unwrap()
+        );
+        // The stored model is the cleaned one; a lookup is cleaned too.
+        limit(
+            Some("gemini  4\tcarbon"),
+            Some(now + Duration::hours(1)),
+            now,
+        );
+        assert!(db.limit_open("ws-1", Some("gemini 4 carbon"), now).unwrap());
+        assert!(
+            db.limit_open("ws-1", Some(" gemini 4  carbon "), now)
                 .unwrap()
         );
         // No known end: open for an hour.

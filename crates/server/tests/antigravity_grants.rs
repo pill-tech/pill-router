@@ -4009,3 +4009,49 @@ async fn one_limit_row_per_account_and_model() {
         .collect();
     assert_eq!(limits, [Some(MODEL.to_string()), None]);
 }
+
+/// A poll heals the account's quota lock early, a re-lease goes out and
+/// Google refuses it again: the refusal is a new `limit` row (the router
+/// had released the account), and the re-lease is no recovery.
+#[tokio::test]
+async fn a_limit_after_an_early_heal_is_recorded_and_the_re_lease_is_no_recovery() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.seed_gemini("ag-a", None);
+    let quota = json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+                       "retry_after_secs": 3600});
+    let r = h.feedback(quota.clone()).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+    // A poll found room and lifted the lock long before its end.
+    h.s.pool.locks().clear(&account_key("ag-a"));
+    h.seed_gemini("ag-a", None);
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = h.feedback(quota).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+    let rows = ledger(&h, "ag-a");
+    assert_eq!(
+        kinds(&rows).iter().filter(|k| **k == "limit").count(),
+        2,
+        "{:?}",
+        kinds(&rows)
+    );
+    let r = send(&h.app, common::get("/api/usage-study/summary", &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let acct = r.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["account_id"] == "ag-a")
+        .unwrap()
+        .clone();
+    let recoveries: Vec<Value> = acct["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|d| d["recoveries"].as_array().unwrap().clone())
+        .collect();
+    assert_eq!(recoveries.len(), 1, "{recoveries:?}");
+    assert_eq!(recoveries[0]["limits"], 2);
+    assert!(recoveries[0]["recovered_at"].is_null(), "{recoveries:?}");
+}

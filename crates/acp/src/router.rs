@@ -1469,7 +1469,8 @@ impl AcpRouter {
     /// Usage study: a data-plane turn hit a quota limit (`QUOTA_EXHAUSTED`
     /// or Antigravity's "Usage Limit Reached" banner). Written once per
     /// limit and model: not again while that limit is still open
-    /// ([`Database::limit_open`]). Called under `lock_notes`, before the lock is installed.
+    /// ([`Database::limit_open`]) and the account (or this model on it)
+    /// still hard-locked. Called under `lock_notes`, before the lock is installed.
     fn record_limit_event(
         &self,
         model: &str,
@@ -1480,10 +1481,17 @@ impl AcpRouter {
     ) {
         // One row per limit and model: none while this account and model's
         // last limit is still open (as grant feedback dedupes).
-        if self
-            .db
-            .limit_open(account_id, Some(model), now)
-            .unwrap_or(false)
+        let hard = |k: &str| {
+            self.pool
+                .locks()
+                .get(k, now)
+                .is_some_and(|l| l.kind == LockKind::Hard)
+        };
+        if (hard(&account_key(account_id)) || hard(&account_model_key(account_id, model)))
+            && self
+                .db
+                .limit_open(account_id, Some(model), now)
+                .unwrap_or(false)
         {
             return;
         }

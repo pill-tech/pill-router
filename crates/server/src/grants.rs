@@ -2299,9 +2299,14 @@ async fn feedback(
             };
             let lock_until = now + Duration::seconds(secs as i64);
             // One `limit` row per limit and model, not per report: none
-            // while this account and model's last limit is still open (a
-            // dead seat is reported over and over).
+            // while this account and model's last limit is still open and
+            // the account still hard-locked (a dead seat is reported over
+            // and over). A lock healed early lets the next limit count.
             let already_limited = is_quota
+                && s.pool
+                    .locks()
+                    .get(&key, now)
+                    .is_some_and(|l| l.kind == LockKind::Hard && !broker_non_rate_limit(&l.reason))
                 && s.db
                     .limit_open(&account_id, model.as_deref(), now)
                     .unwrap_or(false);

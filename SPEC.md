@@ -46,7 +46,7 @@
 
 | Outcome | Effects |
 | --- | --- |
-| `quota_exhausted` | Hard-locks the account from the time of the report until the reset: `retry_after_secs`, else the reset named in `reason`, else 1 hour; at most 7 days. Marks the model's quota window spent and unbinds the session. Writes a `limit` row unless that account and model's last limit is still open (§10); the row opens a limit episode, or joins the one still open for that scope. This is the only outcome that marks a window spent or writes a `limit` row. |
+| `quota_exhausted` | Hard-locks the account from the time of the report until the reset: `retry_after_secs`, else the reset named in `reason`, else 1 hour; at most 7 days. Marks the model's quota window spent and unbinds the session. Writes a `limit` row unless that account and model's last limit is still open and the account still hard-locked (§10); the row opens a limit episode, or joins the one still open for that scope. This is the only outcome that marks a window spent or writes a `limit` row. |
 | `rate_limited` | A transient lock on the account for `retry_after_secs`, else a reset named in `reason` ("resets in 2 hours"), else 60 s; at most 24 h (repeated failures stretch a shorter lock to at least 30 s). Unbinds the session. Marks nothing spent and opens no episode. |
 | `unauthorized` | Renews the account's token. When renewal is refused, the account is locked until it is signed in again; when renewal fails for now, it gets a short transient lock. Either way the session is unbound. |
 | `validation_required` | Flags the account as needing verification (out of every grant and route until verified) and unbinds the session. The answer carries `"validation_required": true`. |
@@ -96,7 +96,7 @@ For one call this gives `{"input": 200, "cache_read": 800, "cache_write": 0, "ou
 
 Whitespace is collapsed, and only the first 300 characters are kept.
 
-**`node`**: the caller's node name, at most 128 characters. It is also accepted on `POST /v1/grants/antigravity`.
+**`node`**: the caller's node name, at most 128 characters. It is also accepted on `POST /v1/grants/antigravity`. It is stored cleaned like `message`, so a run of 10 or more digits, an email-like word or a token shape in it is masked; use a plain short name.
 
 Rows record the account id, lease digest, API key id, session digest, node, model and the fields above (§10).
 
@@ -325,7 +325,7 @@ pill-router records how every account's quota moves and how its grant leases far
 - **`lease_ledger`**: `kind` is one of:
   - `lease`: a grant went out, with `lease_id`, `model`, session digest, `node`, `expires_at` and the API key id.
   - `feedback`: every report (§1), with its `outcome`, raw fields, `usage`, interval, `report_id`, and `lease_known` (whether the token named a lease the router still knew). It is written before the report acts.
-  - `limit`: one row when a quota limit begins for an account and model, never one per report. It comes from grant feedback (`quota_exhausted`, or the quota banner) or from a data-plane ACP turn that hit a hard quota lock (any subscription provider). No new row is written while that account and model's last limit is still open: its `lock_until` lies ahead, or, with no known end, it is under an hour old. Data-plane rows set `reason` to `usage_limit_reached` or `quota_exhausted`.
+  - `limit`: one row when a quota limit begins for an account and model, never one per report. It comes from grant feedback (`quota_exhausted`, or the quota banner) or from a data-plane ACP turn that hit a hard quota lock (any subscription provider). No new row is written while that account and model's last limit is still open and still hard-locked: its `lock_until` lies ahead (or, with no known end, it is under an hour old) and the router's hard lock on the account (or, on the data plane, on that model) still holds. A lock a poll healed early lets the next limit be recorded as a new one. Data-plane rows set `reason` to `usage_limit_reached` or `quota_exhausted`.
   - `lock` / `unlock`: each lock install or change, and each early release, on an account or account model, with its kind, end and reason.
   - `attributed_at` is the time the row's tokens count: the interval start, else the row time.
 
