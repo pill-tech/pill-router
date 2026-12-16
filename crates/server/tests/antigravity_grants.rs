@@ -3349,6 +3349,61 @@ async fn a_cooldown_that_ends_sooner_shortens_a_429_retry_hint() {
 }
 
 #[tokio::test]
+async fn a_cooldown_never_undercuts_the_same_accounts_own_limit() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    // ag-a cools down for 10 minutes and is also out of quota for 5 hours:
+    // it is free for the model only once both have ended.
+    for sess in ["thr-1", "thr-2"] {
+        h.feedback(invalid_argument("ag-a", Some(sess))).await;
+    }
+    assert!(model_lock(&h, "ag-a").is_some());
+    let r = h
+        .feedback(
+            json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+                         "retry_after_secs": 5 * 3600}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    let ra = retry_after(&r);
+    assert!(ra > 600, "{ra}");
+    assert!(near(ra, 5 * 3600), "{ra}");
+}
+
+#[tokio::test]
+async fn a_pause_cleared_by_a_sign_in_lets_reports_count_again_from_scratch() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    for sess in ["thr-1", "thr-2"] {
+        h.feedback(invalid_argument("ag-a", Some(sess))).await;
+    }
+    assert!(model_lock(&h, "ag-a").is_some());
+
+    // A re-sign-in (or removal) clears the account's per-model locks.
+    h.s.pool.locks().clear_prefix("acct:ag-a:");
+    assert!(model_lock(&h, "ag-a").is_none());
+
+    // Two distinct sessions failing again pause the pair again, for the
+    // first step (the old cooldown's strike is forgotten too).
+    let r = h.feedback(invalid_argument("ag-a", Some("thr-3"))).await;
+    assert_eq!(r.body["locked"], false, "{}", r.text);
+    let r = h.feedback(invalid_argument("ag-a", Some("thr-4"))).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+    let lock = model_lock(&h, "ag-a").expect("model paused on ag-a again");
+    assert!(
+        lock.reason.starts_with("grant:invalid_argument"),
+        "{}",
+        lock.reason
+    );
+    let left = (lock.until - Utc::now()).num_seconds();
+    assert!((590..=600).contains(&left), "{left}");
+}
+
+#[tokio::test]
 async fn without_a_session_a_leased_token_tells_reports_apart() {
     let h = harness(&["ag-a", "ag-b"]).await;
     h.store_valid("ag-a");

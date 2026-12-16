@@ -263,7 +263,9 @@ struct InvalidArgumentEntry {
     last_cooldown: Option<DateTime<Utc>>,
     /// When the cooldown last installed ends. Reports before then are
     /// dropped: they come from sessions leased on the account before the
-    /// pause, and must not escalate the same incident.
+    /// pause, and must not escalate the same incident. Forgotten, with the
+    /// strikes, once the pause itself is gone early (a sign-in or the
+    /// account's removal clears its locks).
     cooling_until: Option<DateTime<Utc>>,
 }
 
@@ -281,8 +283,10 @@ struct InvalidArgumentEntry {
 ///
 /// While a cooldown runs, further reports on that pair are dropped (no
 /// escalation inside one incident); only reports after it ends count toward
-/// the next, doubled one. Memory is bounded: at most
-/// [`INVALID_ARGUMENT_SESSIONS`] reports per pair and
+/// the next, doubled one. A cooldown whose pause was lifted early (a
+/// sign-in or the account's removal clears the account's locks) is
+/// forgotten with its strikes, so reports count again from scratch. Memory
+/// is bounded: at most [`INVALID_ARGUMENT_SESSIONS`] reports per pair and
 /// `INVALID_ARGUMENT_TRACKER_CAP` pairs.
 #[derive(Debug, Default)]
 pub struct InvalidArgumentTracker {
@@ -299,11 +303,16 @@ impl InvalidArgumentTracker {
     /// [`INVALID_ARGUMENT_SESSIONS`] distinct sessions inside the window
     /// (the counted reports are then spent), else `None`. A report while the
     /// pair's last cooldown still runs is dropped and returns `None`.
+    ///
+    /// `paused` says whether the pair's `invalid_argument` lock still holds:
+    /// when the last cooldown should still run but its lock is gone, the
+    /// entry is reset (cooldown and strikes) before this report counts.
     pub fn record(
         &mut self,
         account_id: &str,
         model: &str,
         session: &str,
+        paused: bool,
         now: DateTime<Utc>,
     ) -> Option<Duration> {
         let window = Duration::seconds(INVALID_ARGUMENT_WINDOW_SECS);
@@ -331,7 +340,10 @@ impl InvalidArgumentTracker {
         }
         let e = self.entries.entry(key).or_default();
         if e.cooling_until.is_some_and(|u| now < u) {
-            return None;
+            if paused {
+                return None;
+            }
+            *e = InvalidArgumentEntry::default();
         }
         match e.reports.iter_mut().find(|(_, s)| s == session) {
             Some(r) => r.0 = now,
@@ -1686,7 +1698,8 @@ async fn grant(
     let mut limited = false;
     let mut soonest: Option<DateTime<Utc>> = None;
     // The soonest end of a cooldown on the requested model (repeated
-    // `invalid_argument` feedback): not a rate limit, but worth a retry hint.
+    // `invalid_argument` feedback) of an account nothing else holds back:
+    // not a rate limit, but worth a retry hint.
     let mut cooling: Option<DateTime<Utc>> = None;
     // Every account in scope provably lacks the family the request needs.
     let family_gap = !scope.is_empty()
@@ -1698,36 +1711,44 @@ async fn grant(
         if signin_blocked(&s, &a.id) || s.pool.priorities().get(&a.id).is_rest() {
             continue;
         }
-        if let Some(m) = verdict_model.as_deref() {
-            if let Some(lock) = s
-                .pool
+        let cooldown = verdict_model.as_deref().and_then(|m| {
+            s.pool
                 .locks()
                 .get(&account_model_key(&a.id, m), now)
                 .filter(|l| l.reason.starts_with(REASON_INVALID_ARGUMENT))
-            {
-                cooling = Some(cooling.map_or(lock.until, |x| x.min(lock.until)));
-            }
-        }
+                .map(|l| l.until)
+        });
+        let mut account_limited = false;
         let mut until = None;
         if let Some(lock) = s.pool.locks().get(&account_key(&a.id), now) {
             if broker_non_rate_limit(&lock.reason) {
                 continue;
             }
-            limited = true;
+            account_limited = true;
             until = Some(lock.until);
         } else {
             let v = verdict(&s.pool, &cfg, &a.id, verdict_model.as_deref(), now);
             if v.exhausted {
-                limited = true;
+                account_limited = true;
                 until = v.available_at;
             }
+        }
+        if account_limited {
+            // The account is free for this model only once both its own
+            // limit and the cooldown have ended: a cooldown never undercuts
+            // the account's own lock.
+            limited = true;
+            until = until.map(|t| cooldown.map_or(t, |c| t.max(c)));
+        } else if let Some(c) = cooldown {
+            cooling = Some(cooling.map_or(c, |x| x.min(c)));
         }
         if let Some(t) = until {
             soonest = Some(soonest.map_or(t, |x| x.min(t)));
         }
     }
     if limited {
-        // A cooldown elsewhere in scope that ends sooner is the better hint.
+        // A cooldown on an account nothing else holds back that ends sooner
+        // is the better hint.
         soonest = soonest.into_iter().chain(cooling).min();
         let mut r = json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -2108,7 +2129,18 @@ async fn feedback(
                 });
             let now = s.pool.now();
             let cooldown = match (route_model.as_deref(), fingerprint.as_deref()) {
-                (Some(m), Some(fp)) => s.invalid_argument.lock().record(&account_id, m, fp, now),
+                (Some(m), Some(fp)) => {
+                    // A sign-in or the account's removal clears its locks
+                    // but not the tracker: tell it whether the pause holds.
+                    let paused = s
+                        .pool
+                        .locks()
+                        .get(&account_model_key(&account_id, m), now)
+                        .is_some_and(|l| l.reason.starts_with(REASON_INVALID_ARGUMENT));
+                    s.invalid_argument
+                        .lock()
+                        .record(&account_id, m, fp, paused, now)
+                }
                 _ => None,
             };
             if let (Some(m), Some(d)) = (route_model.as_deref(), cooldown) {
@@ -2684,35 +2716,35 @@ mod tests {
     fn one_invalid_argument_or_one_session_retrying_never_cools_down() {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
-        assert_eq!(t.record("a", "m", "session:1", now), None);
+        assert_eq!(t.record("a", "m", "session:1", true, now), None);
         // The same session failing again (a retry) still counts once.
-        assert_eq!(t.record("a", "m", "session:1", at(now, 40)), None);
-        assert_eq!(t.record("a", "m", "session:1", at(now, 90)), None);
+        assert_eq!(t.record("a", "m", "session:1", true, at(now, 40)), None);
+        assert_eq!(t.record("a", "m", "session:1", true, at(now, 90)), None);
         // Another account, or another model, is a different pair.
-        assert_eq!(t.record("b", "m", "session:2", at(now, 100)), None);
-        assert_eq!(t.record("a", "m2", "session:2", at(now, 100)), None);
+        assert_eq!(t.record("b", "m", "session:2", true, at(now, 100)), None);
+        assert_eq!(t.record("a", "m2", "session:2", true, at(now, 100)), None);
     }
 
     #[test]
     fn distinct_sessions_inside_the_window_cool_the_pair_down() {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
-        assert_eq!(t.record("a", "m", "session:1", now), None);
+        assert_eq!(t.record("a", "m", "session:1", true, now), None);
         assert_eq!(
-            t.record("a", "m", "session:2", at(now, 120)),
+            t.record("a", "m", "session:2", true, at(now, 120)),
             Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
         );
         // The counted reports are spent: the next one starts over.
-        assert_eq!(t.record("a", "m", "session:3", at(now, 130)), None);
+        assert_eq!(t.record("a", "m", "session:3", true, at(now, 130)), None);
     }
 
     #[test]
     fn reports_outside_the_window_do_not_add_up() {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
-        assert_eq!(t.record("a", "m", "session:1", now), None);
+        assert_eq!(t.record("a", "m", "session:1", true, now), None);
         let late = at(now, INVALID_ARGUMENT_WINDOW_SECS + 1);
-        assert_eq!(t.record("a", "m", "session:2", late), None);
+        assert_eq!(t.record("a", "m", "session:2", true, late), None);
     }
 
     #[test]
@@ -2720,8 +2752,8 @@ mod tests {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
         let fire = |t: &mut InvalidArgumentTracker, base: i64| {
-            assert_eq!(t.record("a", "m", "session:x", at(now, base)), None);
-            t.record("a", "m", "session:y", at(now, base + 1))
+            assert_eq!(t.record("a", "m", "session:x", true, at(now, base)), None);
+            t.record("a", "m", "session:y", true, at(now, base + 1))
         };
         let secs = |d: Option<Duration>| d.map(|d| d.num_seconds());
         assert_eq!(secs(fire(&mut t, 0)), Some(600));
@@ -2738,9 +2770,9 @@ mod tests {
     fn reports_during_a_cooldown_never_escalate_it() {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
-        assert_eq!(t.record("a", "m", "session:1", now), None);
+        assert_eq!(t.record("a", "m", "session:1", true, now), None);
         assert_eq!(
-            t.record("a", "m", "session:2", at(now, 1)),
+            t.record("a", "m", "session:2", true, at(now, 1)),
             Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
         );
         // Sessions leased on the account before the pause report during it:
@@ -2749,7 +2781,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            assert_eq!(t.record("a", "m", sess, at(now, 10 + i as i64)), None);
+            assert_eq!(t.record("a", "m", sess, true, at(now, 10 + i as i64)), None);
         }
         let key = ("a".to_string(), "m".to_string());
         assert!(t.entries[&key].reports.is_empty());
@@ -2757,11 +2789,32 @@ mod tests {
         // Once it has ended, two distinct reports install the next, doubled
         // one.
         let end = 1 + INVALID_ARGUMENT_COOLDOWN_SECS;
-        assert_eq!(t.record("a", "m", "session:3", at(now, end)), None);
+        assert_eq!(t.record("a", "m", "session:3", true, at(now, end)), None);
         assert_eq!(
-            t.record("a", "m", "session:4", at(now, end + 1)),
+            t.record("a", "m", "session:4", true, at(now, end + 1)),
             Some(Duration::seconds(2 * INVALID_ARGUMENT_COOLDOWN_SECS))
         );
+    }
+
+    #[test]
+    fn a_cooldown_lifted_early_is_forgotten_with_its_strikes() {
+        let now = Utc::now();
+        let mut t = InvalidArgumentTracker::default();
+        let fire = |t: &mut InvalidArgumentTracker, base: i64, paused: bool| {
+            assert_eq!(t.record("a", "m", "session:x", paused, at(now, base)), None);
+            t.record("a", "m", "session:y", true, at(now, base + 1))
+        };
+        let secs = |d: Option<Duration>| d.map(|d| d.num_seconds());
+        assert_eq!(secs(fire(&mut t, 0, true)), Some(600));
+        assert_eq!(secs(fire(&mut t, 700, true)), Some(1200));
+        // Inside the 1200 s cooldown, but its lock was cleared (a sign-in):
+        // the report counts, and the next cooldown starts over at 600 s.
+        assert_eq!(secs(fire(&mut t, 800, false)), Some(600));
+        let key = ("a".to_string(), "m".to_string());
+        assert_eq!(t.entries[&key].strikes, 1);
+        // While the lock holds, reports during the cooldown stay dropped.
+        assert_eq!(t.record("a", "m", "session:z", true, at(now, 900)), None);
+        assert!(t.entries[&key].reports.is_empty());
     }
 
     #[test]
@@ -2769,7 +2822,7 @@ mod tests {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
         for i in 0..500 {
-            assert_eq!(t.record("a", "m", "session:1", at(now, i / 2)), None);
+            assert_eq!(t.record("a", "m", "session:1", true, at(now, i / 2)), None);
         }
         let key = ("a".to_string(), "m".to_string());
         assert_eq!(t.entries[&key].reports.len(), 1);
@@ -2781,6 +2834,7 @@ mod tests {
                 "a",
                 "m",
                 "session:2",
+                true,
                 at(now, last + INVALID_ARGUMENT_WINDOW_SECS - 1)
             ),
             Some(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS))
@@ -2793,7 +2847,13 @@ mod tests {
         let now = Utc::now();
         let mut t = InvalidArgumentTracker::default();
         for i in 0..(INVALID_ARGUMENT_TRACKER_CAP + 50) {
-            t.record(&format!("a{i}"), "m", "session:1", at(now, i as i64 % 60));
+            t.record(
+                &format!("a{i}"),
+                "m",
+                "session:1",
+                true,
+                at(now, i as i64 % 60),
+            );
         }
         assert!(t.entries.len() <= INVALID_ARGUMENT_TRACKER_CAP);
     }
