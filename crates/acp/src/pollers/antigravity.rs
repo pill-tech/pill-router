@@ -700,11 +700,18 @@ fn answer_kind(a: &CloudCodeAnswer) -> String {
 /// stored), so a failed per-model read never brings it back. (While the
 /// whole summary is out, [`preserve_summary_layout`]'s weekly rule may keep
 /// one until it resets, as on `main`; the first summary answer clears it.)
+///
+/// The fallback only exists so a failed read never frees a spent window:
+/// when no kept window is spent (every one at 0%) nothing is kept, and the
+/// windows are never thinned one at a time (that could leave an untouched
+/// `gemini_argon` window alone). A `gemini_argon` window kept without a
+/// `gemini` one counts as `gemini`, as [`workspace_gemini_windows`] folds
+/// it, so the other Gemini models are never judged as having no quota.
 fn unreset_gemini_windows(
     prior: &[QuotaBucket],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<QuotaBucket> {
-    prior
+    let kept: Vec<QuotaBucket> = prior
         .iter()
         .filter(|b| {
             b.key.kind == BucketKind::FamilyFiveHour
@@ -712,7 +719,18 @@ fn unreset_gemini_windows(
                 && b.resets_at.is_some_and(|r| r > now)
         })
         .cloned()
-        .collect()
+        .collect();
+    if kept.iter().all(|b| b.used_pct <= 0.0) {
+        return Vec::new();
+    }
+    if kept
+        .iter()
+        .any(|b| b.key.scope.as_deref() == Some("gemini"))
+    {
+        kept
+    } else {
+        fold_argon_into_gemini(kept, now)
+    }
 }
 
 /// One endpoint's quota summary with the plan that endpoint's own
@@ -4591,6 +4609,78 @@ mod tests {
             "transport"
         );
         assert_eq!(kind(CloudCodeAnswer::Unauthorized), "HTTP 401");
+    }
+
+    #[test]
+    fn unreset_gemini_windows_keep_nothing_unless_one_is_spent() {
+        let now = time("2030-06-01T00:00:00Z");
+        let keys = |prior: Vec<QuotaBucket>| -> Vec<(String, f64)> {
+            unreset_gemini_windows(&prior, now)
+                .into_iter()
+                .map(|b| (b.key.to_string(), b.used_pct))
+                .collect()
+        };
+        // The spent `gemini` window has reset: the untouched flagship window
+        // alone protects nothing (and would read as plain Gemini missing).
+        assert!(
+            keys(vec![
+                bucket(
+                    "family_five_hour:gemini",
+                    100.0,
+                    Some("2030-05-31T23:00:00Z")
+                ),
+                bucket(
+                    "family_five_hour:gemini_argon",
+                    0.0,
+                    Some("2030-06-07T23:30:00Z")
+                ),
+            ])
+            .is_empty()
+        );
+        // Every kept window unspent: nothing.
+        assert!(
+            keys(vec![
+                bucket("family_five_hour:gemini", 0.0, Some("2030-06-07T23:30:00Z")),
+                bucket(
+                    "family_five_hour:gemini_argon",
+                    0.0,
+                    Some("2030-06-07T23:30:00Z")
+                ),
+            ])
+            .is_empty()
+        );
+        // One spent window keeps both, the untouched one never thinned out.
+        assert_eq!(
+            keys(vec![
+                bucket("family_five_hour:gemini", 0.0, Some("2030-06-07T23:30:00Z")),
+                bucket(
+                    "family_five_hour:gemini_argon",
+                    50.0,
+                    Some("2030-06-01T01:00:00Z")
+                ),
+            ]),
+            vec![
+                ("family_five_hour:gemini".to_string(), 0.0),
+                ("family_five_hour:gemini_argon".to_string(), 50.0),
+            ]
+        );
+        // Both started and `gemini` reset first: the flagship window left
+        // alone counts as `gemini`, as the parser folds it.
+        assert_eq!(
+            keys(vec![
+                bucket(
+                    "family_five_hour:gemini",
+                    100.0,
+                    Some("2030-05-31T23:00:00Z")
+                ),
+                bucket(
+                    "family_five_hour:gemini_argon",
+                    60.0,
+                    Some("2030-06-01T02:00:00Z")
+                ),
+            ]),
+            vec![("family_five_hour:gemini".to_string(), 60.0)]
+        );
     }
 
     #[test]

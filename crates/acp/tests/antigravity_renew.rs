@@ -2202,6 +2202,66 @@ async fn a_failed_per_model_read_never_brings_back_a_stored_starter_quota() {
     assert!(!has_gemini_windows(&r), "{r:?}");
 }
 
+/// An untouched flagship window stored next to a `gemini` window that has
+/// since reset never stands alone when the per-model read fails: no stored
+/// window is spent, so the poll stays unmetered and Carbon stays routable
+/// (a lone `gemini_argon` would read as plain Gemini missing).
+#[tokio::test]
+async fn a_failed_per_model_read_never_leaves_an_untouched_flagship_window_alone() {
+    use pill_router_acp::pollers::apply_poll_result;
+    use pill_router_core::quota::{QuotaBucket, plan_not_included_marker};
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "ws-gemini-teams-premium-tier".into();
+            Ok(())
+        })
+        .unwrap();
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let week = chrono::Utc::now() + chrono::Duration::days(7);
+    e.db.save_buckets(
+        "ag1",
+        &[
+            QuotaBucket::new(
+                "family_five_hour:gemini_argon".parse().unwrap(),
+                0.0,
+                Some(week),
+            ),
+            plan_not_included_marker("claude_gpt"),
+        ],
+    )
+    .unwrap();
+    let (ws, free) = workspace_endpoints();
+    daily.reply(LOAD_PATH, 200, ws);
+    daily.reply(SUMMARY_PATH, 200, workspace_daily_summary());
+    daily.reply(
+        USER_QUOTA_PATH,
+        503,
+        json!({"error": {"message": "backend"}}),
+    );
+    prod.reply(LOAD_PATH, 200, free);
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(daily.calls_to(USER_QUOTA_PATH).len(), 1);
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_seven_day:claude_gpt"],
+        "only the plan exclusion: {r:?}"
+    );
+    assert!(!has_gemini_windows(&r), "{r:?}");
+    apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    let q = e.pool.quotas().get("ag1").expect("quota applied");
+    let now = chrono::Utc::now();
+    let el = q.eligibility("gemini-4-carbon", now);
+    assert!(el.eligible, "{el:?}");
+}
+
 /// Prod confirming the Workspace plan while its per-model answer is the
 /// Starter Quota (Hydrogen only), unspent or spent: no Gemini window.
 #[tokio::test]
