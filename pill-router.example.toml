@@ -110,6 +110,9 @@ auto_consume_enabled = true
 # this version may use: raise it when new Codex models do not show up.
 # [pollers]
 # codex_client_version = "0.176.0"
+# Also read per-model quota for Google Workspace plans (ws-*), whose quota
+# summary reports no Gemini window. Read-only; off by default.
+# antigravity_workspace_user_quota = false
 
 # Dynamic model catalog (on by default). Explicit [[models]] always win;
 # models providers list come next (kept in the database, never written to
