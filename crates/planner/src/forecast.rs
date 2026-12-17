@@ -756,14 +756,14 @@ fn lane_read(a: &SimAccount, i: usize) -> LaneRead {
     let l = &a.lanes[i];
     let mut short = l.five.as_ref().map(left);
     let mut week = l.week.as_ref().map(left);
-    if l.draws_base {
-        if let Some(b) = a.base_lane().filter(|b| *b != i).map(|b| &a.lanes[b]) {
-            if let Some(bf) = b.five.as_ref() {
-                short = Some(short.map_or(left(bf), |s| s.min(left(bf))));
-            }
-            if let Some(bw) = b.week.as_ref() {
-                week = Some(week.map_or(left(bw), |w| w.min(left(bw))));
-            }
+    if l.draws_base
+        && let Some(b) = a.base_lane().filter(|b| *b != i).map(|b| &a.lanes[b])
+    {
+        if let Some(bf) = b.five.as_ref() {
+            short = Some(short.map_or(left(bf), |s| s.min(left(bf))));
+        }
+        if let Some(bw) = b.week.as_ref() {
+            week = Some(week.map_or(left(bw), |w| w.min(left(bw))));
         }
     }
     (i, short, week)
@@ -1645,21 +1645,22 @@ pub fn build_detailed_forecast(
                         WindowSel::Five => a.lanes[li].five.as_ref().map(left),
                         WindowSel::Week => a.lanes[li].week.as_ref().map(left),
                     };
-                    if let (Some(p), Some(c)) = (get(prev), get(cur)) {
-                        if p > 0.0 && c <= 0.0 {
-                            swimlanes[si].events.push(SwimlaneEvent {
-                                at: world.t(h),
-                                kind: match sel {
-                                    WindowSel::Five => ForecastEventKind::Exhaust5h,
-                                    WindowSel::Week => ForecastEventKind::Exhaust7d,
-                                },
-                                group: lane_group(ai, li),
-                                adds_pct: 0.0,
-                                wasted_pct: 0.0,
-                                wasted_usd: 0.0,
-                                calibrated: meta[ai].calibrated,
-                            });
-                        }
+                    if let (Some(p), Some(c)) = (get(prev), get(cur))
+                        && p > 0.0
+                        && c <= 0.0
+                    {
+                        swimlanes[si].events.push(SwimlaneEvent {
+                            at: world.t(h),
+                            kind: match sel {
+                                WindowSel::Five => ForecastEventKind::Exhaust5h,
+                                WindowSel::Week => ForecastEventKind::Exhaust7d,
+                            },
+                            group: lane_group(ai, li),
+                            adds_pct: 0.0,
+                            wasted_pct: 0.0,
+                            wasted_usd: 0.0,
+                            calibrated: meta[ai].calibrated,
+                        });
                     }
                 }
             }

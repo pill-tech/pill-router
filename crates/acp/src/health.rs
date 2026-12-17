@@ -654,10 +654,9 @@ impl HealthMonitor {
             .get(acct.provider.as_str())
             .map(|m| m.trim())
             .filter(|m| !m.is_empty())
+            && self.plan_allows(acct, m)
         {
-            if self.plan_allows(acct, m) {
-                return Ok(Some(m.to_string()));
-            }
+            return Ok(Some(m.to_string()));
         }
         // (canonical, harness model) of each route serving the account.
         let served: Vec<(String, String)> = self

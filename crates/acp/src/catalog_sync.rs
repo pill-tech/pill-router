@@ -607,15 +607,12 @@ impl CatalogSync {
         let ttl = chrono::Duration::from_std(PREVIEW_TTL).unwrap_or(chrono::Duration::zero());
         let generation = {
             let mut cache = self.preview_cache.lock();
-            if !refresh {
-                if let Some(e) = cache.entries.get(&p.id) {
-                    let age = now - e.preview.fetched_at;
-                    if e.fingerprint == fingerprint && age >= chrono::Duration::zero() && age < ttl
-                    {
-                        let mut hit = e.preview.clone();
-                        hit.cached = true;
-                        return Ok(hit);
-                    }
+            if !refresh && let Some(e) = cache.entries.get(&p.id) {
+                let age = now - e.preview.fetched_at;
+                if e.fingerprint == fingerprint && age >= chrono::Duration::zero() && age < ttl {
+                    let mut hit = e.preview.clone();
+                    hit.cached = true;
+                    return Ok(hit);
                 }
             }
             cache.entries.remove(&p.id);
@@ -1077,10 +1074,10 @@ pub fn parse_session_models(created: &Value) -> Vec<DiscoveredEntry> {
         }
         match out.iter_mut().find(|e| e.model_id == model) {
             Some(e) => {
-                if let Some(eff) = effort {
-                    if !e.efforts.contains(&eff) {
-                        e.efforts.push(eff);
-                    }
+                if let Some(eff) = effort
+                    && !e.efforts.contains(&eff)
+                {
+                    e.efforts.push(eff);
                 }
             }
             None => out.push(DiscoveredEntry {

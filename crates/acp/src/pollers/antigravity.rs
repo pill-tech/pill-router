@@ -2773,10 +2773,8 @@ fn sweep_stale_probe_homes(parent: &Path) {
             .to_string_lossy()
             .starts_with(PROBE_HOME_PREFIX)
             && e.file_type().is_ok_and(|t| t.is_dir());
-        if stale {
-            if let Err(err) = std::fs::remove_dir_all(e.path()) {
-                tracing::warn!(error = %err, "could not remove a stale Antigravity probe home");
-            }
+        if stale && let Err(err) = std::fs::remove_dir_all(e.path()) {
+            tracing::warn!(error = %err, "could not remove a stale Antigravity probe home");
         }
     }
 }
@@ -2796,10 +2794,10 @@ fn clear_dir_contents(dir: &Path) {
         } else {
             std::fs::remove_file(&path)
         };
-        if let Err(err) = removed {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(error = %err, "could not clear the Antigravity probe scratch dir");
-            }
+        if let Err(err) = removed
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %err, "could not clear the Antigravity probe scratch dir");
         }
     }
 }
@@ -3083,10 +3081,11 @@ fn extract_models_json(stderr: &str) -> Option<Value> {
             }
             let start = at + (after.len() - body.len());
             let mut it = serde_json::Deserializer::from_str(&stderr[start..]).into_iter::<Value>();
-            if let Some(Ok(v)) = it.next() {
-                if v.is_object() && best.as_ref().is_none_or(|(b, _)| start > *b) {
-                    best = Some((start, v));
-                }
+            if let Some(Ok(v)) = it.next()
+                && v.is_object()
+                && best.as_ref().is_none_or(|(b, _)| start > *b)
+            {
+                best = Some((start, v));
             }
         }
     }

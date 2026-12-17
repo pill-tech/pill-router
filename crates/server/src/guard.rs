@@ -128,10 +128,11 @@ pub fn host_allowed(cfg: &RouterConfig, host_header: &str) -> bool {
     if is_loopback_host(&host) {
         return true;
     }
-    if let Some(p) = public_origin(cfg) {
-        if p.host == host && (port.is_none() || port == p.port) {
-            return true;
-        }
+    if let Some(p) = public_origin(cfg)
+        && p.host == host
+        && (port.is_none() || port == p.port)
+    {
+        return true;
     }
     allowed_host_entry(cfg, &host, port)
 }
@@ -149,10 +150,10 @@ pub fn origin_allowed(cfg: &RouterConfig, origin: &str, host_header: Option<&str
             return true;
         }
     }
-    if let Some(p) = public_origin(cfg) {
-        if p == o {
-            return true;
-        }
+    if let Some(p) = public_origin(cfg)
+        && p == o
+    {
+        return true;
     }
     allowed_host_entry(cfg, &o.host, o.port)
 }
@@ -189,14 +190,14 @@ pub async fn browser_guard(
     }
     let cfg = auth.config.current();
     let host = request_host(&req);
-    if let Some(h) = host.as_deref() {
-        if !host_allowed(&cfg, h) {
-            return deny(
-                StatusCode::MISDIRECTED_REQUEST,
-                "invalid_host",
-                "this host name is not served here (DNS rebinding protection); add it to server.allowed_hosts",
-            );
-        }
+    if let Some(h) = host.as_deref()
+        && !host_allowed(&cfg, h)
+    {
+        return deny(
+            StatusCode::MISDIRECTED_REQUEST,
+            "invalid_host",
+            "this host name is not served here (DNS rebinding protection); add it to server.allowed_hosts",
+        );
     }
     if let Some(origin) = req.headers().get(header::ORIGIN) {
         let ok = origin

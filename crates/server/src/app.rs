@@ -395,10 +395,10 @@ pub fn bootstrap(
         let health = Arc::downgrade(&health);
         signin.set_on_signed_in(Arc::new(
             move |id: &str, now: chrono::DateTime<chrono::Utc>| {
-                if let Some(h) = health.upgrade() {
-                    if let Err(e) = h.start_epoch(id, now) {
-                        tracing::warn!(account = %id, error = %e, "could not start a health epoch");
-                    }
+                if let Some(h) = health.upgrade()
+                    && let Err(e) = h.start_epoch(id, now)
+                {
+                    tracing::warn!(account = %id, error = %e, "could not start a health epoch");
                 }
             },
         ));
@@ -644,7 +644,7 @@ pub async fn serve(
             let mut minutes: u64 = 0;
             loop {
                 // The usage study tables are compacted at start and hourly.
-                if minutes % USAGE_STUDY_COMPACT_EVERY_MINUTES == 0 {
+                if minutes.is_multiple_of(USAGE_STUDY_COMPACT_EVERY_MINUTES) {
                     let (db, now) = (db.clone(), pool.now());
                     let _ =
                         tokio::task::spawn_blocking(move || compact_usage_study(&db, now)).await;

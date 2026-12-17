@@ -564,10 +564,9 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
             if matches!(
                 b.key.kind,
                 BucketKind::FamilyFiveHour | BucketKind::FamilySevenDay
-            ) {
-                if let Some(s) = &b.key.scope {
-                    names.insert(s.clone());
-                }
+            ) && let Some(s) = &b.key.scope
+            {
+                names.insert(s.clone());
             }
         }
     }

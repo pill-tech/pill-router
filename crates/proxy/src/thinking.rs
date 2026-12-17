@@ -245,11 +245,12 @@ pub fn sanitize_passthrough_json(
             let thinking_on = body
                 .get("thinking")
                 .is_some_and(|t| t.get("type").and_then(Value::as_str) != Some("disabled"));
-            if thinking_on && lacks_thinking {
-                if let Some(o) = body.as_object_mut() {
-                    o.remove("thinking");
-                    changed += 1;
-                }
+            if thinking_on
+                && lacks_thinking
+                && let Some(o) = body.as_object_mut()
+            {
+                o.remove("thinking");
+                changed += 1;
             }
         }
         ApiDialect::OpenaiResponses => {
@@ -349,10 +350,10 @@ impl SignatureCapture {
                 self.last = Last::Tool;
             }
             StreamEvent::ToolCallDelta { id, arguments } => {
-                if let Some((tid, _, args)) = &mut self.tool {
-                    if tid == id {
-                        args.push_str(arguments);
-                    }
+                if let Some((tid, _, args)) = &mut self.tool
+                    && tid == id
+                {
+                    args.push_str(arguments);
                 }
             }
             StreamEvent::SignatureDelta { signature } => {
@@ -368,13 +369,12 @@ impl SignatureCapture {
                     None
                 };
                 self.last = Last::None;
-                if let Some(key) = key {
-                    if store
+                if let Some(key) = key
+                    && store
                         .capture_family(ns, self.family, &key, signature)
                         .unwrap_or(false)
-                    {
-                        self.captured += 1;
-                    }
+                {
+                    self.captured += 1;
                 }
             }
             _ => {}

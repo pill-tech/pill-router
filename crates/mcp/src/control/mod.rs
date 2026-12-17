@@ -287,10 +287,10 @@ impl ControlPlane {
         self.harness.stop(id).await;
         for p in SubscriptionProvider::ALL {
             let home = account_home(&self.data_dir, p, id);
-            if home.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&home) {
-                    tracing::warn!(account = %id, error = %e, "could not remove account home");
-                }
+            if home.exists()
+                && let Err(e) = std::fs::remove_dir_all(&home)
+            {
+                tracing::warn!(account = %id, error = %e, "could not remove account home");
             }
         }
     }

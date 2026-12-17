@@ -169,13 +169,13 @@ impl<'a> StreamClassifier<'a> {
         let mut scoped: BTreeMap<SubscriptionProvider, BTreeSet<String>> = BTreeMap::new();
         for q in quotas {
             for b in &q.buckets {
-                if b.key.kind == BucketKind::ScopedWeekly {
-                    if let Some(s) = &b.key.scope {
-                        scoped
-                            .entry(q.provider)
-                            .or_default()
-                            .insert(s.to_ascii_lowercase());
-                    }
+                if b.key.kind == BucketKind::ScopedWeekly
+                    && let Some(s) = &b.key.scope
+                {
+                    scoped
+                        .entry(q.provider)
+                        .or_default()
+                        .insert(s.to_ascii_lowercase());
                 }
             }
         }

@@ -207,20 +207,20 @@ impl SimAccount {
         }
         let lane = &self.lanes[idx];
         let mut a = lane.own_avail();
-        if lane.draws_base {
-            if let Some(b) = self.base_lane().filter(|b| *b != idx) {
-                a = a.min(self.lanes[b].own_avail());
-            }
+        if lane.draws_base
+            && let Some(b) = self.base_lane().filter(|b| *b != idx)
+        {
+            a = a.min(self.lanes[b].own_avail());
         }
         a
     }
 
     fn consume(&mut self, idx: usize, x: f64) {
         self.lanes[idx].consume(x);
-        if self.lanes[idx].draws_base {
-            if let Some(b) = self.base_lane().filter(|b| *b != idx) {
-                self.lanes[b].consume(x);
-            }
+        if self.lanes[idx].draws_base
+            && let Some(b) = self.base_lane().filter(|b| *b != idx)
+        {
+            self.lanes[b].consume(x);
         }
     }
 
@@ -603,27 +603,23 @@ pub fn apply_redemption(
         let Some(b) = base.filter(|b| *b != lane) else {
             continue;
         };
-        if give_back_week {
-            if let Some(bw) = acct.lanes[b].week.as_mut() {
-                if std::mem::take(&mut clamp_week) {
-                    bw.used_usd = bw.used_usd.max(bw.cap_usd);
-                }
-                let back = cleared.min(bw.used_usd.max(0.0));
-                bw.used_usd -= back;
-                out.weekly_giveback_usd += back;
+        if give_back_week && let Some(bw) = acct.lanes[b].week.as_mut() {
+            if std::mem::take(&mut clamp_week) {
+                bw.used_usd = bw.used_usd.max(bw.cap_usd);
             }
+            let back = cleared.min(bw.used_usd.max(0.0));
+            bw.used_usd -= back;
+            out.weekly_giveback_usd += back;
         }
         // An upper bound: the whole cleared scoped share comes off the shared
         // 5h window (capped at its use) when `clears` leaves that window out.
         // The live Anthropic Fable grant clears `five_hour` itself, so this
         // only shapes grants that do not.
-        if give_back_five {
-            if let Some(bf) = acct.lanes[b].five.as_mut() {
-                if std::mem::take(&mut clamp_five) {
-                    bf.used_usd = bf.used_usd.max(bf.cap_usd);
-                }
-                bf.used_usd -= cleared.min(bf.used_usd.max(0.0));
+        if give_back_five && let Some(bf) = acct.lanes[b].five.as_mut() {
+            if std::mem::take(&mut clamp_five) {
+                bf.used_usd = bf.used_usd.max(bf.cap_usd);
             }
+            bf.used_usd -= cleared.min(bf.used_usd.max(0.0));
         }
     }
     // A reset that recovers capacity on the base lane (cleared, or handed

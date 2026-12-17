@@ -475,10 +475,10 @@ async fn start_server_logged(config: &Path, envs: &[(&str, &str)], log: Option<&
         if let Some(status) = server.child.try_wait().unwrap() {
             panic!("serve exited early: {status}");
         }
-        if let Ok(r) = client.get(format!("{}/healthz", server.base)).send().await {
-            if r.status() == 200 {
-                return server;
-            }
+        if let Ok(r) = client.get(format!("{}/healthz", server.base)).send().await
+            && r.status() == 200
+        {
+            return server;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

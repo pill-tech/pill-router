@@ -255,15 +255,15 @@ impl LeaseLedger {
     pub fn record(&mut self, token: &str, lease: LeaseRecord, now: DateTime<Utc>) {
         self.prune(now);
         let key = Self::digest(token);
-        if !self.leases.contains_key(&key) && self.leases.len() >= self.cap {
-            if let Some(oldest) = self
+        if !self.leases.contains_key(&key)
+            && self.leases.len() >= self.cap
+            && let Some(oldest) = self
                 .leases
                 .iter()
                 .min_by_key(|(_, r)| r.expires_at)
                 .map(|(k, _)| *k)
-            {
-                self.leases.remove(&oldest);
-            }
+        {
+            self.leases.remove(&oldest);
         }
         self.leases.insert(key, lease);
     }
@@ -1111,15 +1111,13 @@ fn catalog_view(
         v.models.extend(extra);
         Arc::new(v)
     };
-    if let Some(m) = model {
-        if antigravity_route(&view, Some(m)).is_none() {
-            if let Some(w) = pool
-                .resolve_route(&view, m)
-                .filter(|r| r.source.is_wildcard())
-            {
-                Arc::make_mut(&mut view).models.push(w.route);
-            }
-        }
+    if let Some(m) = model
+        && antigravity_route(&view, Some(m)).is_none()
+        && let Some(w) = pool
+            .resolve_route(&view, m)
+            .filter(|r| r.source.is_wildcard())
+    {
+        Arc::make_mut(&mut view).models.push(w.route);
     }
     view
 }
@@ -2310,10 +2308,10 @@ async fn grant(
             "rate_limit_error",
             "every eligible Antigravity account is rate limited or out of quota",
         );
-        if let Some(t) = soonest {
-            if let Ok(v) = HeaderValue::from_str(&retry_after_secs(t, now).to_string()) {
-                r.headers_mut().insert(header::RETRY_AFTER, v);
-            }
+        if let Some(t) = soonest
+            && let Ok(v) = HeaderValue::from_str(&retry_after_secs(t, now).to_string())
+        {
+            r.headers_mut().insert(header::RETRY_AFTER, v);
         }
         return r;
     }
@@ -2823,15 +2821,14 @@ async fn feedback_answer(
     let ttl = Duration::seconds(cfg.affinity.session_ttl_secs as i64);
     // Drop the session's binding when it points at this account.
     let unbind = || {
-        if let Some(sess) = session.as_deref() {
-            if s.pool
+        if let Some(sess) = session.as_deref()
+            && s.pool
                 .affinity()
                 .peek(&aff, sess, s.pool.now(), ttl)
                 .as_deref()
                 == Some(&key)
-            {
-                s.pool.affinity().unbind(&aff, sess);
-            }
+        {
+            s.pool.affinity().unbind(&aff, sess);
         }
     };
     // The full reason is read for a harness banner and its reset time; only
@@ -3093,15 +3090,14 @@ async fn feedback_answer(
                 }
             }
             // Healthy: keep the session's binding warm.
-            if let Some(sess) = session.as_deref() {
-                if s.pool
+            if let Some(sess) = session.as_deref()
+                && s.pool
                     .affinity()
                     .peek(&aff, sess, s.pool.now(), ttl)
                     .as_deref()
                     == Some(&key)
-                {
-                    s.pool.bind(&aff, &session_key(sess), &key);
-                }
+            {
+                s.pool.bind(&aff, &session_key(sess), &key);
             }
         }
     }

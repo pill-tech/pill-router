@@ -583,10 +583,10 @@ pub(crate) mod tests {
     pub(crate) async fn read_pid(file: &Path) -> i32 {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Ok(s) = std::fs::read_to_string(file) {
-                if let Ok(p) = s.trim().parse() {
-                    return p;
-                }
+            if let Ok(s) = std::fs::read_to_string(file)
+                && let Ok(p) = s.trim().parse()
+            {
+                return p;
             }
             assert!(Instant::now() < deadline, "no pid in {}", file.display());
             tokio::time::sleep(Duration::from_millis(10)).await;

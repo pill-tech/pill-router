@@ -2,7 +2,7 @@
 # pill-router from source: `docker build -t pill-router .`
 # Release images are built from prebuilt binaries by docker/Dockerfile.release.
 
-# Rust toolchain image (needs >= 1.85 for edition 2024; matches CI's stable).
+# Rust toolchain image (needs >= 1.88, the workspace rust-version; matches CI's stable).
 ARG RUST_VERSION=1.100
 
 FROM node:22-bookworm-slim AS web-builder

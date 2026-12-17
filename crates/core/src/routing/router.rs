@@ -608,10 +608,12 @@ impl ModelPoolRouter {
         // against its health, once per reply. Grant broker locks (`grant:`
         // reasons) are judged from the lease ledger instead, so they are not
         // counted twice.
-        if count && kind == LockKind::Hard && !reason.starts_with("grant:") {
-            if let Some(id) = account_of_key(target_key) {
-                self.health.note_failure(id, now);
-            }
+        if count
+            && kind == LockKind::Hard
+            && !reason.starts_with("grant:")
+            && let Some(id) = account_of_key(target_key)
+        {
+            self.health.note_failure(id, now);
         }
         let until = until
             .or(retry_after.map(|d| now + d))
@@ -1148,30 +1150,30 @@ impl ModelPoolRouter {
             }
         }
         // Briefly locked sticky account: wait to preserve the warm prompt cache.
-        if let Some((cand, wait)) = transient.get(target) {
-            if *wait <= short_lock_wait_ms {
-                let mut c = cand.clone();
-                c.wait_ms = Some(*wait);
-                c.reason =
-                    "session affinity: short transient lock, waiting to keep prompt cache".into();
-                let provider = c.provider;
-                tiers.insert(
-                    0,
-                    PlannedTier {
-                        tier_index: None,
-                        strategy: RoutingStrategy::StrictPriority,
-                        kind: PlannedTierKind::Subscription {
-                            provider,
-                            candidates: vec![c],
-                        },
-                        skipped: Vec::new(),
+        if let Some((cand, wait)) = transient.get(target)
+            && *wait <= short_lock_wait_ms
+        {
+            let mut c = cand.clone();
+            c.wait_ms = Some(*wait);
+            c.reason =
+                "session affinity: short transient lock, waiting to keep prompt cache".into();
+            let provider = c.provider;
+            tiers.insert(
+                0,
+                PlannedTier {
+                    tier_index: None,
+                    strategy: RoutingStrategy::StrictPriority,
+                    kind: PlannedTierKind::Subscription {
+                        provider,
+                        candidates: vec![c],
                     },
-                );
-                return AffinityDecision::WaitThenUse {
-                    target: target.to_string(),
-                    wait_ms: *wait,
-                };
-            }
+                    skipped: Vec::new(),
+                },
+            );
+            return AffinityDecision::WaitThenUse {
+                target: target.to_string(),
+                wait_ms: *wait,
+            };
         }
         let reason = excluded
             .get(target)

@@ -167,11 +167,11 @@ pub async fn persist_project(
     let Some(project) = clean(project) else {
         return Ok(());
     };
-    if let Some(db) = db {
-        if meta_project(db, account_id).as_deref() != Some(project.as_str()) {
-            db.set_account_meta(account_id, META_PROJECT_ID, &project)
-                .map_err(std::io::Error::other)?;
-        }
+    if let Some(db) = db
+        && meta_project(db, account_id).as_deref() != Some(project.as_str())
+    {
+        db.set_account_meta(account_id, META_PROJECT_ID, &project)
+            .map_err(std::io::Error::other)?;
     }
     let lock = antigravity_renew_lock(home);
     let _guard = lock.lock().await;

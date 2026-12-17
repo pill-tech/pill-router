@@ -1005,10 +1005,10 @@ impl AnthropicWriter {
     }
 
     fn ensure_block(&mut self, kind: Block, out: &mut Vec<Bytes>) -> u64 {
-        if let Some((k, idx, _)) = &self.open {
-            if *k == kind {
-                return *idx;
-            }
+        if let Some((k, idx, _)) = &self.open
+            && *k == kind
+        {
+            return *idx;
         }
         let block = match kind {
             Block::Text => json!({"type": "text", "text": ""}),
@@ -1087,13 +1087,13 @@ impl Writer for AnthropicWriter {
                 );
             }
             StreamEvent::ToolCallDelta { id, arguments } => {
-                if let Some((Block::Tool, idx, Some(open_id))) = &self.open {
-                    if open_id == id {
-                        out.push(Self::delta(
-                            *idx,
-                            json!({"type": "input_json_delta", "partial_json": arguments}),
-                        ));
-                    }
+                if let Some((Block::Tool, idx, Some(open_id))) = &self.open
+                    && open_id == id
+                {
+                    out.push(Self::delta(
+                        *idx,
+                        json!({"type": "input_json_delta", "partial_json": arguments}),
+                    ));
                 }
             }
             StreamEvent::ImageOutput { media_type, data } => {

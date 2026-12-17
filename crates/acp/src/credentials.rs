@@ -131,10 +131,10 @@ fn home_is_newer(
     h: &OAuthCredential,
     mtime: DateTime<Utc>,
 ) -> bool {
-    if let (Some(he), Some(ve)) = (h.expires_at, v.expires_at) {
-        if he != ve {
-            return he > ve;
-        }
+    if let (Some(he), Some(ve)) = (h.expires_at, v.expires_at)
+        && he != ve
+    {
+        return he > ve;
     }
     if let Some(vault_at) = meta_time(db, account_id, META_VAULT_WRITTEN) {
         return mtime > vault_at;

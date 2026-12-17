@@ -587,12 +587,11 @@ pub fn resolve_buckets(
     }
     // Scoped weekly allowances (e.g. a per-model weekly share) match by token.
     for b in available {
-        if b.key.kind == BucketKind::ScopedWeekly {
-            if let Some(scope) = &b.key.scope {
-                if scoped_weekly_matches_model(scope, model) {
-                    push(b.key.clone());
-                }
-            }
+        if b.key.kind == BucketKind::ScopedWeekly
+            && let Some(scope) = &b.key.scope
+            && scoped_weekly_matches_model(scope, model)
+        {
+            push(b.key.clone());
         }
     }
     out

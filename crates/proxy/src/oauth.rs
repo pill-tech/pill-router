@@ -640,10 +640,10 @@ impl RateLimitApplier {
         }
         {
             let mut g = self.last_applied.lock();
-            if let Some(prev) = g.get(&account.id) {
-                if sent_at < *prev {
-                    return out;
-                }
+            if let Some(prev) = g.get(&account.id)
+                && sent_at < *prev
+            {
+                return out;
             }
             g.insert(account.id.clone(), sent_at);
         }

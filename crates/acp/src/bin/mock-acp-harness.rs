@@ -341,19 +341,19 @@ fn main() {
         let _ = std::fs::write(p, std::process::id().to_string());
     }
     let mut litter = String::new();
-    if args.iter().any(|a| a == "--mock-ag-litter") {
-        if let Some(tmp) = std::env::var_os("TMPDIR") {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default();
-            let tag = format!("{}_{nanos}", std::process::id());
-            let tmp = PathBuf::from(tmp);
-            let file = tmp.join(format!("cacerts_resource_{tag}.txt"));
-            let _ = std::fs::create_dir_all(tmp.join(format!("unpacked_{tag}/lib")));
-            if std::fs::write(&file, vec![b'x'; 4096]).is_ok() {
-                litter = file.display().to_string();
-            }
+    if args.iter().any(|a| a == "--mock-ag-litter")
+        && let Some(tmp) = std::env::var_os("TMPDIR")
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let tag = format!("{}_{nanos}", std::process::id());
+        let tmp = PathBuf::from(tmp);
+        let file = tmp.join(format!("cacerts_resource_{tag}.txt"));
+        let _ = std::fs::create_dir_all(tmp.join(format!("unpacked_{tag}/lib")));
+        if std::fs::write(&file, vec![b'x'; 4096]).is_ok() {
+            litter = file.display().to_string();
         }
     }
     if let Some(p) = flag("--mock-ag-env") {
@@ -464,10 +464,10 @@ fn main() {
                     .unwrap_or("")
                     .to_string();
                 sessions.insert(sid.clone(), (model, cwd));
-                if flag_file("mock-spawn-child") {
-                    if let Some(w) = spawn_worker() {
-                        workers.insert(sid.clone(), w);
-                    }
+                if flag_file("mock-spawn-child")
+                    && let Some(w) = spawn_worker()
+                {
+                    workers.insert(sid.clone(), w);
                 }
                 if flag_file("mock-new-hang") {
                     continue;
@@ -780,10 +780,8 @@ fn main() {
                             .filter(Value::is_array)
                     })
                     .flatten();
-                if is_model {
-                    if let Some(s) = sessions.get_mut(&sid) {
-                        s.0 = Some(value);
-                    }
+                if is_model && let Some(s) = sessions.get_mut(&sid) {
+                    s.0 = Some(value);
                 }
                 let opts = after.or_else(config_options).unwrap_or(json!([]));
                 send(

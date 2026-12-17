@@ -300,20 +300,20 @@ impl ScratchDir {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if let Ok(owner) = std::fs::metadata(data_dir).map(|m| m.uid()) {
-                if meta.uid() != owner {
-                    return refuse("is owned by another user");
-                }
+            if let Ok(owner) = std::fs::metadata(data_dir).map(|m| m.uid())
+                && meta.uid() != owner
+            {
+                return refuse("is owned by another user");
             }
         }
         let root_c = root.canonicalize()?;
-        if let Ok(data_c) = data_dir.canonicalize() {
-            if root_c.starts_with(&data_c) {
-                return Err(AcpError::Config(format!(
-                    "acp.scratch_dir {} must be outside the data directory",
-                    root.display()
-                )));
-            }
+        if let Ok(data_c) = data_dir.canonicalize()
+            && root_c.starts_with(&data_c)
+        {
+            return Err(AcpError::Config(format!(
+                "acp.scratch_dir {} must be outside the data directory",
+                root.display()
+            )));
         }
         let path = root_c.join(format!("sess-{}", uuid::Uuid::new_v4().simple()));
         crate::util::create_private_dir(&path)?;
@@ -938,11 +938,11 @@ impl AcpRouter {
     fn session_workdir(&self, requested: Option<&str>) -> AcpResult<(String, Option<ScratchDir>)> {
         let cfg = self.config.current();
         let data_dir = self.harness.data_dir();
-        if cfg.acp.allow_client_cwd {
-            if let Some(cwd) = requested {
-                let c = validate_client_cwd(cwd, data_dir)?;
-                return Ok((c.display().to_string(), None));
-            }
+        if cfg.acp.allow_client_cwd
+            && let Some(cwd) = requested
+        {
+            let c = validate_client_cwd(cwd, data_dir)?;
+            return Ok((c.display().to_string(), None));
         }
         let scratch = ScratchDir::create(&cfg.acp.scratch_root(), data_dir)?;
         Ok((scratch.path().display().to_string(), Some(scratch)))
@@ -999,12 +999,11 @@ impl AcpRouter {
                 Some(Message::response(id, result))
             }
             Message::Notification { method, params } => {
-                if method == methods::SESSION_CANCEL {
-                    if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
-                        if self.owned_session(sid, ctx).is_some() {
-                            self.cancel(sid);
-                        }
-                    }
+                if method == methods::SESSION_CANCEL
+                    && let Some(sid) = params.get("sessionId").and_then(Value::as_str)
+                    && self.owned_session(sid, ctx).is_some()
+                {
+                    self.cancel(sid);
                 }
                 None
             }
@@ -1156,10 +1155,10 @@ impl AcpRouter {
     ) {
         let key = (ctx.conn_id.clone(), id.to_string());
         let pending = self.agent_requests.lock().remove(&key);
-        if let Some(p) = pending {
-            if let Some(child) = p.child.upgrade() {
-                child.respond(p.child_id, result);
-            }
+        if let Some(p) = pending
+            && let Some(child) = p.child.upgrade()
+        {
+            child.respond(p.child_id, result);
         }
     }
 
@@ -1232,12 +1231,12 @@ impl AcpRouter {
     pub fn close_session(&self, session_id: &str) -> bool {
         let removed = self.sessions.lock().remove(session_id);
         self.purge_agent_requests(session_id);
-        if let Some(s) = &removed {
-            if s.binding.try_lock().is_err() {
-                let cur = s.current.lock().clone();
-                if let Some((child, child_sid, _)) = cur {
-                    child.notify(methods::SESSION_CANCEL, json!({"sessionId": child_sid}));
-                }
+        if let Some(s) = &removed
+            && s.binding.try_lock().is_err()
+        {
+            let cur = s.current.lock().clone();
+            if let Some((child, child_sid, _)) = cur {
+                child.notify(methods::SESSION_CANCEL, json!({"sessionId": child_sid}));
             }
         }
         removed.is_some()
@@ -1541,21 +1540,21 @@ impl AcpRouter {
         if kind == LockKind::Hard {
             self.record_limit_event(model, account_id, reason, resets_at, now);
         }
-        if kind == LockKind::Hard {
-            if let Some(news) = self.pause_scoped_weekly(model, account_id, now, resets_at) {
-                drop(notes);
-                self.record_error(
-                    model,
-                    &key,
-                    "quota_exhausted",
-                    ErrorProvenance::Upstream,
-                    reason,
-                );
-                if news {
-                    self.note_quota_lock(model, account_id, resets_at, "model_group");
-                }
-                return;
+        if kind == LockKind::Hard
+            && let Some(news) = self.pause_scoped_weekly(model, account_id, now, resets_at)
+        {
+            drop(notes);
+            self.record_error(
+                model,
+                &key,
+                "quota_exhausted",
+                ErrorProvenance::Upstream,
+                reason,
+            );
+            if news {
+                self.note_quota_lock(model, account_id, resets_at, "model_group");
             }
+            return;
         }
         // A transient lock never inherits a far-future provider reset time.
         let until = match kind {
@@ -2475,10 +2474,10 @@ impl AcpRouter {
             .as_ref()
             .filter(|b| b.child.token_expiring())
             .map(|b| (b.account.id.clone(), b.child.clone()));
-        if let Some((account_id, child)) = expiring {
-            if self.harness.retire_if_idle(&account_id, &child).await {
-                reused = self.rebind_same_account(session, &mut slot).await;
-            }
+        if let Some((account_id, child)) = expiring
+            && self.harness.retire_if_idle(&account_id, &child).await
+        {
+            reused = self.rebind_same_account(session, &mut slot).await;
         }
         // Retirements that lose the race against this turn's request (another
         // session retired the shared harness) are retried once on a new one.
@@ -2940,11 +2939,11 @@ impl AcpRouter {
             // `tail_grace`.
             let mut deliver = true;
             while let Ok(v) = sink_rx.try_recv() {
-                if let Some(u) = update_of(&v) {
-                    if !send_within(&tx, PromptEvent::Update(u), tail_grace).await {
-                        deliver = false;
-                        break;
-                    }
+                if let Some(u) = update_of(&v)
+                    && !send_within(&tx, PromptEvent::Update(u), tail_grace).await
+                {
+                    deliver = false;
+                    break;
                 }
             }
             let ev = match result {
@@ -3121,12 +3120,11 @@ async fn forward_events(
                     if !banner_after_commit
                         && update.get("sessionUpdate").and_then(Value::as_str)
                             == Some("agent_message_chunk")
+                        && let Some(t) = update.pointer("/content/text").and_then(Value::as_str)
                     {
-                        if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
-                            let mut tt = sess.turn_text.lock();
-                            if tt.len() + t.len() <= MAX_TURN_TEXT {
-                                tt.push_str(t);
-                            }
+                        let mut tt = sess.turn_text.lock();
+                        if tt.len() + t.len() <= MAX_TURN_TEXT {
+                            tt.push_str(t);
                         }
                     }
                 }

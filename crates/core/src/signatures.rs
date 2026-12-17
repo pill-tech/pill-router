@@ -121,10 +121,10 @@ impl ThoughtSignatureStore {
             },
             signature.to_string(),
         );
-        if ns == SignatureNamespace::Captured {
-            if let Some(db) = &self.db {
-                db.put_signature(family.as_str(), content_key, signature)?;
-            }
+        if ns == SignatureNamespace::Captured
+            && let Some(db) = &self.db
+        {
+            db.put_signature(family.as_str(), content_key, signature)?;
         }
         Ok(true)
     }
@@ -149,13 +149,12 @@ impl ThoughtSignatureStore {
         if let Some(sig) = self.lru.lock().get(&k).cloned() {
             return Ok(Some(sig));
         }
-        if ns == SignatureNamespace::Captured {
-            if let Some(db) = &self.db {
-                if let Some(sig) = db.get_signature(family.as_str(), content_key)? {
-                    self.lru.lock().put(k, sig.clone());
-                    return Ok(Some(sig));
-                }
-            }
+        if ns == SignatureNamespace::Captured
+            && let Some(db) = &self.db
+            && let Some(sig) = db.get_signature(family.as_str(), content_key)?
+        {
+            self.lru.lock().put(k, sig.clone());
+            return Ok(Some(sig));
         }
         Ok(None)
     }

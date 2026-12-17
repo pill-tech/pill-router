@@ -501,15 +501,14 @@ impl NegativeModelCache {
         }
         if !self.entries.contains_key(model) && self.entries.len() >= self.cap {
             self.entries.retain(|_, u| *u > now);
-            if self.entries.len() >= self.cap {
-                if let Some(k) = self
+            if self.entries.len() >= self.cap
+                && let Some(k) = self
                     .entries
                     .iter()
                     .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
                     .map(|(k, _)| k.clone())
-                {
-                    self.entries.remove(&k);
-                }
+            {
+                self.entries.remove(&k);
             }
         }
         self.entries.insert(model.to_string(), until);
@@ -1130,10 +1129,10 @@ fn subscription_tier(provider: SubscriptionProvider, model: &str) -> RouteTier {
 fn custom_wildcard_route(w: &WildcardRoute, model: &str) -> ResolvedRoute {
     let mut tiers = w.tiers.clone();
     for t in &mut tiers {
-        if let TierTarget::SubscriptionPool { harness_model, .. } = &mut t.target {
-            if harness_model.is_none() {
-                *harness_model = Some(model.to_string());
-            }
+        if let TierTarget::SubscriptionPool { harness_model, .. } = &mut t.target
+            && harness_model.is_none()
+        {
+            *harness_model = Some(model.to_string());
         }
     }
     ResolvedRoute {

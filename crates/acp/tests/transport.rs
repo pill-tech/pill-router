@@ -145,10 +145,10 @@ async fn http_post_and_sse_events() {
                 let frame = buf[..pos].to_string();
                 buf.drain(..pos + 2);
                 for l in frame.lines() {
-                    if let Some(d) = l.strip_prefix("data:") {
-                        if let Ok(v) = serde_json::from_str::<Value>(d.trim()) {
-                            let _ = tx.send(v);
-                        }
+                    if let Some(d) = l.strip_prefix("data:")
+                        && let Ok(v) = serde_json::from_str::<Value>(d.trim())
+                    {
+                        let _ = tx.send(v);
                     }
                 }
             }

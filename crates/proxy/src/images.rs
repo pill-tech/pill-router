@@ -814,17 +814,17 @@ pub async fn handle_images(
             &format!("task UPSCALE requires 1 to {MAX_INPUT_REFERENCES} input_references"),
         );
     }
-    if let Some(c) = &caller {
-        if !c.allows(&model) {
-            return json_response(
-                StatusCode::FORBIDDEN,
-                dialect::error_body(
-                    ApiDialect::OpenaiChat,
-                    "permission_error",
-                    "this API key is not allowed to use this model",
-                ),
-            );
-        }
+    if let Some(c) = &caller
+        && !c.allows(&model)
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            dialect::error_body(
+                ApiDialect::OpenaiChat,
+                "permission_error",
+                "this API key is not allowed to use this model",
+            ),
+        );
     }
     let cfg: std::sync::Arc<RouterConfig> = state.config.current();
     // Resolved like the chat routes (explicit, discovered, then wildcard),
@@ -947,10 +947,10 @@ pub async fn handle_images(
                             state.router.observe_success(&key, plan.sent_at);
                             let cost = p.pricing.per_image * images.len() as f64;
                             record(state, &plan.model, &key, images.len() as u64, cost, cost);
-                            if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_ref()) {
-                                if cost > 0.0 {
-                                    let _ = state.db.add_api_key_spend(k, cost, state.clock.now());
-                                }
+                            if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_ref())
+                                && cost > 0.0
+                            {
+                                let _ = state.db.add_api_key_spend(k, cost, state.clock.now());
                             }
                             let out = if p.dialect == ApiDialect::GeminiNative {
                                 images_json(&images)

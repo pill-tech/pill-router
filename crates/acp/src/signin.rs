@@ -928,16 +928,16 @@ impl SigninManager {
                     }
                 }
                 let lower = line.to_ascii_lowercase();
-                if user_code.is_none() {
-                    if let Some(i) = lower.find("code") {
-                        let rest = &line[i + 4..];
-                        let rest = rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
-                        if let Some(code) = rest.split_whitespace().next() {
-                            let code =
-                                code.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-                            if !code.is_empty() && !code.starts_with("http") {
-                                user_code = Some(code.to_string());
-                            }
+                if user_code.is_none()
+                    && let Some(i) = lower.find("code")
+                {
+                    let rest = &line[i + 4..];
+                    let rest = rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
+                    if let Some(code) = rest.split_whitespace().next() {
+                        let code =
+                            code.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                        if !code.is_empty() && !code.starts_with("http") {
+                            user_code = Some(code.to_string());
                         }
                     }
                 }

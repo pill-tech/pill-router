@@ -551,13 +551,11 @@ impl QuotaPoller for AnthropicPoller {
             .get(format!("{base}/api/oauth/profile"), token, &ua)
             .send()
             .await
+            && resp.status().is_success()
+            && let Ok(p) = resp.json::<Value>().await
         {
-            if resp.status().is_success() {
-                if let Ok(p) = resp.json::<Value>().await {
-                    r.plan_tier = parse_anthropic_profile(&p);
-                    r.org_ref = parse_anthropic_org_uuid(&p);
-                }
-            }
+            r.plan_tier = parse_anthropic_profile(&p);
+            r.org_ref = parse_anthropic_org_uuid(&p);
         }
         // The credential's plan is coarser than a polled one (Claude Code
         // writes `max` for both 5x and 20x): use it only when nothing is

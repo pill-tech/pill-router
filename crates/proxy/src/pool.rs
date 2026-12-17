@@ -393,10 +393,11 @@ impl Admission {
             .lock()
             .get_mut(&self.id)
             .and_then(|rt| rt.breakers.get_mut(&self.model))
+            && b.state == BreakerState::HalfOpen
+            && b.probe_in_flight
+            && b.probe_gen == g
         {
-            if b.state == BreakerState::HalfOpen && b.probe_in_flight && b.probe_gen == g {
-                b.probe_in_flight = false;
-            }
+            b.probe_in_flight = false;
         }
     }
 }
@@ -423,12 +424,13 @@ impl Drop for Admission {
                     (rt.reserved_usd - self.reserved_usd).max(0.0)
                 };
             }
-            if let Some(g) = self.probe_gen {
-                if let Some(b) = rt.breakers.get_mut(&self.model) {
-                    if b.state == BreakerState::HalfOpen && b.probe_in_flight && b.probe_gen == g {
-                        b.probe_in_flight = false;
-                    }
-                }
+            if let Some(g) = self.probe_gen
+                && let Some(b) = rt.breakers.get_mut(&self.model)
+                && b.state == BreakerState::HalfOpen
+                && b.probe_in_flight
+                && b.probe_gen == g
+            {
+                b.probe_in_flight = false;
             }
         }
     }

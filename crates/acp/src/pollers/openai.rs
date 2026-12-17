@@ -71,15 +71,15 @@ pub fn parse_openai_usage(v: &Value, now: DateTime<Utc>) -> PollResult {
     if let Some(sc) = first(v, &["spend_control", "spend_cap", "individual_spend_cap"]) {
         let used = num(first(sc, &["used_usd", "spent_usd", "used"]));
         let limit = num(first(sc, &["limit_usd", "cap_usd", "limit"]));
-        if let (Some(u), Some(l)) = (used, limit) {
-            if l > 0.0 {
-                let resets = first(sc, &["resets_at", "reset_at"]).and_then(parse_time);
-                r.buckets.push(QuotaBucket::new(
-                    BucketKey::new(BucketKind::SpendCap),
-                    (u / l * 100.0).clamp(0.0, 100.0),
-                    resets,
-                ));
-            }
+        if let (Some(u), Some(l)) = (used, limit)
+            && l > 0.0
+        {
+            let resets = first(sc, &["resets_at", "reset_at"]).and_then(parse_time);
+            r.buckets.push(QuotaBucket::new(
+                BucketKey::new(BucketKind::SpendCap),
+                (u / l * 100.0).clamp(0.0, 100.0),
+                resets,
+            ));
         }
     }
     r.plan_tier = first(v, &["plan_type", "plan"])
@@ -165,12 +165,10 @@ impl QuotaPoller for OpenAiPoller {
             )
             .send()
             .await
+            && resp.status().is_success()
+            && let Ok(v) = resp.json::<Value>().await
         {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    r.grants = parse_openai_credits(&account.id, &v);
-                }
-            }
+            r.grants = parse_openai_credits(&account.id, &v);
         }
         // The credential's plan is coarser than a polled one (Claude Code
         // writes `max` for both 5x and 20x): use it only when nothing is

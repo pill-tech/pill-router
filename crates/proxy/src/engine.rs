@@ -923,13 +923,13 @@ async fn peek(
             Some(Ok(chunk)) => {
                 let mut progressed = false;
                 for ev in &chunk.events {
-                    if let StreamEvent::Error { kind, message } = ev {
-                        if !progressed {
-                            return Peek::Failed {
-                                kind: *kind,
-                                message: message.clone(),
-                            };
-                        }
+                    if let StreamEvent::Error { kind, message } = ev
+                        && !progressed
+                    {
+                        return Peek::Failed {
+                            kind: *kind,
+                            message: message.clone(),
+                        };
                     }
                     if ev.is_progress() {
                         progressed = true;
@@ -1118,10 +1118,10 @@ impl Drop for Tracker {
         if let Err(e) = self.state.ledger.record(&rec) {
             tracing::warn!(error = %e, "failed to record usage");
         }
-        if let Some(k) = &self.caller_key {
-            if actual > 0.0 {
-                let _ = self.state.db.add_api_key_spend(k, actual, rec.ts);
-            }
+        if let Some(k) = &self.caller_key
+            && actual > 0.0
+        {
+            let _ = self.state.db.add_api_key_spend(k, actual, rec.ts);
         }
     }
 }
@@ -1700,18 +1700,18 @@ fn apply_transforms(body: &mut Value, p: &ApiProviderConfig) {
             }
         }
     }
-    if let Some(tier) = &t.enforce_service_tier {
-        if p.dialect != ApiDialect::GeminiNative {
-            o.insert("service_tier".into(), json!(tier));
-        }
+    if let Some(tier) = &t.enforce_service_tier
+        && p.dialect != ApiDialect::GeminiNative
+    {
+        o.insert("service_tier".into(), json!(tier));
     }
     for k in &t.drop_fields {
         o.remove(k);
     }
-    if p.dialect == ApiDialect::OpenaiChat {
-        if let Some(max) = t.max_tool_calls_per_message.filter(|m| *m > 0) {
-            dialect::openai_chat::split_oversized_tool_calls(body, max);
-        }
+    if p.dialect == ApiDialect::OpenaiChat
+        && let Some(max) = t.max_tool_calls_per_message.filter(|m| *m > 0)
+    {
+        dialect::openai_chat::split_oversized_tool_calls(body, max);
     }
 }
 
@@ -1789,13 +1789,12 @@ fn credit_retry_body(body: &Value, error_text: &str) -> Option<Value> {
     if let Some(b) = retry
         .pointer("/thinking/budget_tokens")
         .and_then(Value::as_u64)
+        && b > cap / 2
     {
-        if b > cap / 2 {
-            if cap >= 2_048 {
-                retry["thinking"]["budget_tokens"] = json!((cap / 2).max(1_024));
-            } else if let Some(o) = retry.as_object_mut() {
-                o.remove("thinking");
-            }
+        if cap >= 2_048 {
+            retry["thinking"]["budget_tokens"] = json!((cap / 2).max(1_024));
+        } else if let Some(o) = retry.as_object_mut() {
+            o.remove("thinking");
         }
     }
     Some(retry)
@@ -1929,10 +1928,9 @@ fn supported_efforts(text: &str) -> Vec<usize> {
         if let Some(rank) = pill_router_core::catalog::CANONICAL_EFFORTS
             .iter()
             .position(|e| *e == token)
+            && !ranks.contains(&rank)
         {
-            if !ranks.contains(&rank) {
-                ranks.push(rank);
-            }
+            ranks.push(rank);
         }
     }
     ranks
@@ -3657,28 +3655,27 @@ impl<'a> Engine<'a> {
         let pointer = effort_pointer(p.dialect);
         // `(original effort as sent, lower-cased, clamped)` of a proactive clamp.
         let mut proactive_clamp: Option<(String, String, &'static str)> = None;
-        if let Some(ptr) = pointer {
-            if let Some(raw) = body.pointer(ptr).and_then(Value::as_str) {
-                if let Some(clamped) = self.state.effort_clamp_memo.get(
-                    &p.id,
-                    &upstream_model,
-                    raw,
-                    self.state.router.now(),
-                    config_rev,
-                ) {
-                    let orig = (raw.to_string(), raw.to_ascii_lowercase(), clamped);
-                    tracing::debug!(
-                        provider = %p.id,
-                        model = %upstream_model,
-                        from = %orig.1,
-                        to = %clamped,
-                        "sending a recently clamped reasoning_effort"
-                    );
-                    if let Some(slot) = body.pointer_mut(ptr) {
-                        *slot = json!(clamped);
-                        proactive_clamp = Some(orig);
-                    }
-                }
+        if let Some(ptr) = pointer
+            && let Some(raw) = body.pointer(ptr).and_then(Value::as_str)
+            && let Some(clamped) = self.state.effort_clamp_memo.get(
+                &p.id,
+                &upstream_model,
+                raw,
+                self.state.router.now(),
+                config_rev,
+            )
+        {
+            let orig = (raw.to_string(), raw.to_ascii_lowercase(), clamped);
+            tracing::debug!(
+                provider = %p.id,
+                model = %upstream_model,
+                from = %orig.1,
+                to = %clamped,
+                "sending a recently clamped reasoning_effort"
+            );
+            if let Some(slot) = body.pointer_mut(ptr) {
+                *slot = json!(clamped);
+                proactive_clamp = Some(orig);
             }
         }
         let body_bytes = body.to_string().into_bytes();
@@ -3746,35 +3743,29 @@ impl<'a> Engine<'a> {
                         deadline,
                     )
                     .await;
-                if let Err((ErrorKind::CreditReservation, status, _, text)) = &result {
-                    if std::mem::take(&mut may_shrink) {
-                        if let Some(retry) = credit_retry_body(&attempt_body, text) {
-                            tracing::info!(
-                                provider = %p.id,
-                                model = %target.upstream_model,
-                                from = attempt_body["max_tokens"].as_u64().unwrap_or_default(),
-                                to = retry["max_tokens"].as_u64().unwrap_or_default(),
-                                "credit cannot reserve the default max_tokens; retrying this key once with a smaller cap"
-                            );
-                            self.record_rejection(
-                                &target,
-                                ErrorKind::CreditReservation,
-                                *status,
-                                text,
-                            );
-                            // A warning only: no lock, no breaker.
-                            self.state.pool.record_credit_warning(
-                                &p.id,
-                                CreditWarningKind::LowCredit,
-                                &target.upstream_model,
-                                &extract_error_message(text),
-                                status.map(|s| s.as_u16()),
-                            );
-                            attempt_body = Cow::Owned(retry);
-                            payload = attempt_body.to_string().into_bytes();
-                            continue;
-                        }
-                    }
+                if let Err((ErrorKind::CreditReservation, status, _, text)) = &result
+                    && std::mem::take(&mut may_shrink)
+                    && let Some(retry) = credit_retry_body(&attempt_body, text)
+                {
+                    tracing::info!(
+                        provider = %p.id,
+                        model = %target.upstream_model,
+                        from = attempt_body["max_tokens"].as_u64().unwrap_or_default(),
+                        to = retry["max_tokens"].as_u64().unwrap_or_default(),
+                        "credit cannot reserve the default max_tokens; retrying this key once with a smaller cap"
+                    );
+                    self.record_rejection(&target, ErrorKind::CreditReservation, *status, text);
+                    // A warning only: no lock, no breaker.
+                    self.state.pool.record_credit_warning(
+                        &p.id,
+                        CreditWarningKind::LowCredit,
+                        &target.upstream_model,
+                        &extract_error_message(text),
+                        status.map(|s| s.as_u16()),
+                    );
+                    attempt_body = Cow::Owned(retry);
+                    payload = attempt_body.to_string().into_bytes();
+                    continue;
                 }
                 // A proactively clamped effort the upstream now rejects: the
                 // clamp is stale. Forget it and, on a 400 about the effort,
@@ -3784,94 +3775,43 @@ impl<'a> Engine<'a> {
                     Err((ErrorKind::Invalid, status, _, text)),
                     Some((orig_raw, orig_lower, clamped)),
                 ) = (&result, proactive_clamp.as_ref())
+                    && proactive_live
+                    && matches!(
+                        status,
+                        Some(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+                    )
                 {
-                    if proactive_live
-                        && matches!(
-                            status,
-                            Some(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
-                        )
+                    proactive_live = false;
+                    self.state
+                        .effort_clamp_memo
+                        .evict(&p.id, &target.upstream_model, orig_lower);
+                    // The ladder that clamp came from is stale too; a
+                    // fresh clamp below learns the newly named one.
+                    self.state
+                        .effort_clamp_memo
+                        .evict_ladder(&p.id, &target.upstream_model);
+                    if *status == Some(StatusCode::BAD_REQUEST)
+                        && std::mem::take(&mut may_clamp_effort)
                     {
-                        proactive_live = false;
-                        self.state.effort_clamp_memo.evict(
-                            &p.id,
-                            &target.upstream_model,
-                            orig_lower,
-                        );
-                        // The ladder that clamp came from is stale too; a
-                        // fresh clamp below learns the newly named one.
-                        self.state
-                            .effort_clamp_memo
-                            .evict_ladder(&p.id, &target.upstream_model);
-                        if *status == Some(StatusCode::BAD_REQUEST)
-                            && std::mem::take(&mut may_clamp_effort)
-                        {
-                            let mut restored = Value::clone(&attempt_body);
-                            if let Some(slot) = pointer.and_then(|ptr| restored.pointer_mut(ptr)) {
-                                *slot = json!(orig_raw);
-                            }
-                            // Nearest to the requested effort, never the clamp
-                            // just refused; `None` when the requested effort
-                            // is listed again.
-                            let fresh = effort_retry_body(&restored, p.dialect, text)
-                                .filter(|r| r.to != *clamped);
-                            if let Some(retry) = fresh {
-                                tracing::info!(
-                                    provider = %p.id,
-                                    model = %target.upstream_model,
-                                    from = %retry.from,
-                                    to = %retry.to,
-                                    "upstream rejected a recently clamped reasoning_effort; retrying this key once with nearest supported effort"
-                                );
-                                pending_clamp = Some(PendingEffortClamp {
-                                    from: orig_lower.clone(),
-                                    to: retry.to,
-                                    supported: retry.supported,
-                                    error_text: text.clone(),
-                                });
-                                attempt_body = Cow::Owned(retry.body);
-                                payload = attempt_body.to_string().into_bytes();
-                                self.note_outbound_json(
-                                    TransportKind::Api,
-                                    p.dialect,
-                                    &target.upstream_model,
-                                    self.ctx.anthropic_beta.as_deref(),
-                                    &attempt_body,
-                                );
-                                continue;
-                            }
-                            if names_reasoning_effort(text, &extract_error_message(text)) {
-                                tracing::info!(
-                                    provider = %p.id,
-                                    model = %target.upstream_model,
-                                    effort = %orig_lower,
-                                    "upstream rejected a recently clamped reasoning_effort; retrying this key once with the requested effort"
-                                );
-                                attempt_body = Cow::Owned(restored);
-                                payload = attempt_body.to_string().into_bytes();
-                                self.note_outbound_json(
-                                    TransportKind::Api,
-                                    p.dialect,
-                                    &target.upstream_model,
-                                    self.ctx.anthropic_beta.as_deref(),
-                                    &attempt_body,
-                                );
-                                continue;
-                            }
+                        let mut restored = Value::clone(&attempt_body);
+                        if let Some(slot) = pointer.and_then(|ptr| restored.pointer_mut(ptr)) {
+                            *slot = json!(orig_raw);
                         }
-                    }
-                }
-                if let Err((ErrorKind::Invalid, Some(StatusCode::BAD_REQUEST), _, text)) = &result {
-                    if std::mem::take(&mut may_clamp_effort) {
-                        if let Some(retry) = effort_retry_body(&attempt_body, p.dialect, text) {
+                        // Nearest to the requested effort, never the clamp
+                        // just refused; `None` when the requested effort
+                        // is listed again.
+                        let fresh = effort_retry_body(&restored, p.dialect, text)
+                            .filter(|r| r.to != *clamped);
+                        if let Some(retry) = fresh {
                             tracing::info!(
                                 provider = %p.id,
                                 model = %target.upstream_model,
                                 from = %retry.from,
                                 to = %retry.to,
-                                "upstream rejected reasoning_effort; retrying this key once with nearest supported effort"
+                                "upstream rejected a recently clamped reasoning_effort; retrying this key once with nearest supported effort"
                             );
                             pending_clamp = Some(PendingEffortClamp {
-                                from: retry.from,
+                                from: orig_lower.clone(),
                                 to: retry.to,
                                 supported: retry.supported,
                                 error_text: text.clone(),
@@ -3887,7 +3827,53 @@ impl<'a> Engine<'a> {
                             );
                             continue;
                         }
+                        if names_reasoning_effort(text, &extract_error_message(text)) {
+                            tracing::info!(
+                                provider = %p.id,
+                                model = %target.upstream_model,
+                                effort = %orig_lower,
+                                "upstream rejected a recently clamped reasoning_effort; retrying this key once with the requested effort"
+                            );
+                            attempt_body = Cow::Owned(restored);
+                            payload = attempt_body.to_string().into_bytes();
+                            self.note_outbound_json(
+                                TransportKind::Api,
+                                p.dialect,
+                                &target.upstream_model,
+                                self.ctx.anthropic_beta.as_deref(),
+                                &attempt_body,
+                            );
+                            continue;
+                        }
                     }
+                }
+                if let Err((ErrorKind::Invalid, Some(StatusCode::BAD_REQUEST), _, text)) = &result
+                    && std::mem::take(&mut may_clamp_effort)
+                    && let Some(retry) = effort_retry_body(&attempt_body, p.dialect, text)
+                {
+                    tracing::info!(
+                        provider = %p.id,
+                        model = %target.upstream_model,
+                        from = %retry.from,
+                        to = %retry.to,
+                        "upstream rejected reasoning_effort; retrying this key once with nearest supported effort"
+                    );
+                    pending_clamp = Some(PendingEffortClamp {
+                        from: retry.from,
+                        to: retry.to,
+                        supported: retry.supported,
+                        error_text: text.clone(),
+                    });
+                    attempt_body = Cow::Owned(retry.body);
+                    payload = attempt_body.to_string().into_bytes();
+                    self.note_outbound_json(
+                        TransportKind::Api,
+                        p.dialect,
+                        &target.upstream_model,
+                        self.ctx.anthropic_beta.as_deref(),
+                        &attempt_body,
+                    );
+                    continue;
                 }
                 break (result, sent_at);
             };
@@ -4186,31 +4172,28 @@ impl<'a> Engine<'a> {
                 unified = Some(rl).filter(|r| !r.is_empty());
             }
             // A 401 gets exactly one single-flight refresh + resend.
-            if !refreshed {
-                if let (Sent::Status(st, _, _), Some(r)) = (&sent, self.state.refresher()) {
-                    if st.as_u16() == 401 {
-                        refreshed = true;
-                        match r
-                            .refresh_after_unauthorized(&acct.id, cred.access_token.expose())
-                            .await
-                        {
-                            Ok(fresh)
-                                if fresh.access_token.expose() != cred.access_token.expose() =>
-                            {
-                                cred = fresh;
-                                match build(&cred) {
-                                    Ok(t) => {
-                                        ot = t;
-                                        continue;
-                                    }
-                                    Err(e) => return Outcome::Next(e.to_string()),
-                                }
+            if !refreshed
+                && let (Sent::Status(st, _, _), Some(r)) = (&sent, self.state.refresher())
+                && st.as_u16() == 401
+            {
+                refreshed = true;
+                match r
+                    .refresh_after_unauthorized(&acct.id, cred.access_token.expose())
+                    .await
+                {
+                    Ok(fresh) if fresh.access_token.expose() != cred.access_token.expose() => {
+                        cred = fresh;
+                        match build(&cred) {
+                            Ok(t) => {
+                                ot = t;
+                                continue;
                             }
-                            Ok(_) => {}
-                            Err(e) => {
-                                tracing::warn!(account = %acct.id, error = %e, "token refresh after 401 failed");
-                            }
+                            Err(e) => return Outcome::Next(e.to_string()),
                         }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(account = %acct.id, error = %e, "token refresh after 401 failed");
                     }
                 }
             }
@@ -4732,10 +4715,10 @@ impl<'a> Engine<'a> {
     /// account as before.
     fn harness_failure_target<'t>(&self, t: &Target<'t>) -> Target<'t> {
         let mut out = t.clone();
-        if let Some(a) = t.account {
-            if harness_failure_scoped_to_model(self.cfg, &self.plan.source, a.provider) {
-                out.key = account_model_key(&a.id, &self.plan.model);
-            }
+        if let Some(a) = t.account
+            && harness_failure_scoped_to_model(self.cfg, &self.plan.source, a.provider)
+        {
+            out.key = account_model_key(&a.id, &self.plan.model);
         }
         out
     }
@@ -5072,24 +5055,24 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // newer revision.
     let config_rev = state.config.revision();
     let cfg = state.config.current();
-    if let Some(c) = &ctx.caller {
-        if !c.allows(&ctx.model) {
-            record_error(
-                state,
-                ErrorProvenance::Local,
-                &ctx.model,
-                None,
-                Some(403),
-                "model_not_allowed",
-                "API key is not allowed to use this model",
-            );
-            return error_response(
-                client,
-                StatusCode::FORBIDDEN,
-                "permission_error",
-                &format!("this API key is not allowed to use model `{}`", ctx.model),
-            );
-        }
+    if let Some(c) = &ctx.caller
+        && !c.allows(&ctx.model)
+    {
+        record_error(
+            state,
+            ErrorProvenance::Local,
+            &ctx.model,
+            None,
+            Some(403),
+            "model_not_allowed",
+            "API key is not allowed to use this model",
+        );
+        return error_response(
+            client,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            &format!("this API key is not allowed to use model `{}`", ctx.model),
+        );
     }
     let plan = match state.router.plan(&cfg, &ctx.model, ctx.session.as_ref()) {
         Ok(p) => p,

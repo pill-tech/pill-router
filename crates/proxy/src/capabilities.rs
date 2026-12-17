@@ -136,10 +136,11 @@ pub fn route_efforts_at(
         default_effort = Some(d.clone());
     }
     // A default always names a listed effort when both are present.
-    if let Some(d) = &default_effort {
-        if !efforts.is_empty() && !efforts.contains(d) {
-            default_effort = None;
-        }
+    if let Some(d) = &default_effort
+        && !efforts.is_empty()
+        && !efforts.contains(d)
+    {
+        default_effort = None;
     }
     (efforts, default_effort)
 }

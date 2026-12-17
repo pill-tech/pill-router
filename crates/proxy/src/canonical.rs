@@ -132,11 +132,10 @@ fn sniff_ftyp(bytes: &[u8]) -> Option<&'static str> {
     // the box's end.
     let size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     let end = size.min(bytes.len());
-    bytes
-        .get(16..end)
-        .unwrap_or_default()
-        .chunks_exact(4)
-        .find_map(brand)
+    let (compatible, _) = bytes.get(16..end).unwrap_or_default().as_chunks::<4>();
+    compatible
+        .iter()
+        .find_map(|b| brand(b))
         .or(Some("image/heif"))
 }
 
@@ -594,21 +593,21 @@ pub(crate) fn is_billing_sentence(message: &str) -> bool {
 /// A validation code always wins, so echoed client input never counts.
 pub(crate) fn is_explicit_credit_error(kind_hint: &str, body: &str) -> bool {
     let mut codes = vec![kind_hint.trim().to_ascii_lowercase()];
-    if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
-        if v.is_object() {
-            codes.extend(
-                [
-                    v.pointer("/error/type"),
-                    v.pointer("/error/code"),
-                    v.get("type"),
-                    v.get("code"),
-                ]
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(|c| c.trim().to_ascii_lowercase()),
-            );
-        }
+    if let Ok(v) = serde_json::from_str::<Value>(body.trim())
+        && v.is_object()
+    {
+        codes.extend(
+            [
+                v.pointer("/error/type"),
+                v.pointer("/error/code"),
+                v.get("type"),
+                v.get("code"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|c| c.trim().to_ascii_lowercase()),
+        );
     }
     if codes.iter().any(|c| NON_CREDIT_CODES.contains(&c.as_str())) {
         return false;
@@ -734,10 +733,10 @@ fn numbers_after(s: &str, key: &str) -> Vec<f64> {
         let word_end = rest
             .find(|c: char| !(c.is_ascii_alphabetic() || c == '-' || c == '_'))
             .unwrap_or(rest.len());
-        if CREDIT_UNIT_WORDS.contains(&&rest[..word_end]) {
-            if let Some(n) = leading_number(skip_separators(&rest[word_end..])) {
-                out.push(n);
-            }
+        if CREDIT_UNIT_WORDS.contains(&&rest[..word_end])
+            && let Some(n) = leading_number(skip_separators(&rest[word_end..]))
+        {
+            out.push(n);
         }
     }
     out
@@ -782,10 +781,10 @@ pub(crate) fn extract_error_message(body: &str) -> String {
 /// (none left, or the body does not say). Deterministic and regex-free.
 pub(crate) fn classify_credit_body(body: &str) -> ErrorKind {
     let lower = body.to_lowercase();
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
-        if let Some(kind) = classify_credit_json(&v, &lower) {
-            return kind;
-        }
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(kind) = classify_credit_json(&v, &lower)
+    {
+        return kind;
     }
     let available = numbers_after(&lower, "available");
     let afford = numbers_after(&lower, "can only afford");
@@ -817,16 +816,16 @@ pub(crate) fn classify_credit_body(body: &str) -> ErrorKind {
 pub(crate) fn credit_affordable_tokens(body: &str) -> Option<u64> {
     // Whole tokens only: `0.5` affords none.
     let tokens = |n: f64| (n.is_finite() && n >= 1.0).then_some(n as u64);
-    if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
-        if let Some(top) = v.as_object() {
-            for o in std::iter::once(top).chain(top.get("error").and_then(Value::as_object)) {
-                let found = o
-                    .get("affordable_tokens")
-                    .and_then(json_credit_number)
-                    .and_then(tokens);
-                if found.is_some() {
-                    return found;
-                }
+    if let Ok(v) = serde_json::from_str::<Value>(body.trim())
+        && let Some(top) = v.as_object()
+    {
+        for o in std::iter::once(top).chain(top.get("error").and_then(Value::as_object)) {
+            let found = o
+                .get("affordable_tokens")
+                .and_then(json_credit_number)
+                .and_then(tokens);
+            if found.is_some() {
+                return found;
             }
         }
     }

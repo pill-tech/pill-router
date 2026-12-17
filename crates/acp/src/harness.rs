@@ -610,12 +610,10 @@ fn antigravity_token_json(
         "account",
     ];
     let mut o = serde_json::Map::new();
-    if same_grant {
-        if let Some(old) = existing.as_object() {
-            for (k, v) in old {
-                if !MANAGED.contains(&k.as_str()) && !v.is_null() {
-                    o.insert(k.clone(), v.clone());
-                }
+    if same_grant && let Some(old) = existing.as_object() {
+        for (k, v) in old {
+            if !MANAGED.contains(&k.as_str()) && !v.is_null() {
+                o.insert(k.clone(), v.clone());
             }
         }
     }
@@ -1476,14 +1474,14 @@ fn antigravity_issuing_client(
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     };
-    if field("refresh_token").as_deref() == Some(refresh_token) {
-        if let (Some(token_url), Some(client_id)) = (field("token_uri"), field("client_id")) {
-            return Some(RenewClient {
-                token_url,
-                client_id,
-                client_secret: field("client_secret").map(pill_router_core::SecretString::new),
-            });
-        }
+    if field("refresh_token").as_deref() == Some(refresh_token)
+        && let (Some(token_url), Some(client_id)) = (field("token_uri"), field("client_id"))
+    {
+        return Some(RenewClient {
+            token_url,
+            client_id,
+            client_secret: field("client_secret").map(pill_router_core::SecretString::new),
+        });
     }
     let ep = configured?;
     Some(RenewClient {
@@ -1948,10 +1946,10 @@ impl HarnessManager {
     /// respawned with a renewed token; one serving a request is returned
     /// untouched, so an active turn is never killed.
     pub async fn child(&self, account: &AccountConfig) -> AcpResult<Arc<AcpChild>> {
-        if let Some(c) = self.live(&account.id) {
-            if !c.token_expiring() {
-                return Ok(c);
-            }
+        if let Some(c) = self.live(&account.id)
+            && !c.token_expiring()
+        {
+            return Ok(c);
         }
         let lock = self.init_lock(&account.id);
         let _guard = lock.lock().await;

@@ -430,10 +430,10 @@ impl ControlPlane {
         if let Some(id) = offline_accounts.iter().find(|id| cfg.account(id).is_none()) {
             return Err(ControlError::NotFound(format!("account `{id}`")));
         }
-        if let Some(gid) = &preview_grant_id {
-            if self.db.get_grant(gid)?.is_none() {
-                return Err(ControlError::NotFound(format!("grant `{gid}`")));
-            }
+        if let Some(gid) = &preview_grant_id
+            && self.db.get_grant(gid)?.is_none()
+        {
+            return Err(ControlError::NotFound(format!("grant `{gid}`")));
         }
         let what_if = ForecastOptions {
             demand_multiplier,

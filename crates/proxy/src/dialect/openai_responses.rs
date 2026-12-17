@@ -376,12 +376,10 @@ fn message_events(item: &Value, text: bool, refusal: bool, out: &mut Vec<StreamE
         .into_iter()
         .flatten()
     {
-        if text {
-            if let Some(t) = c.get("text").and_then(Value::as_str) {
-                out.push(StreamEvent::TextDelta {
-                    text: t.to_string(),
-                });
-            }
+        if text && let Some(t) = c.get("text").and_then(Value::as_str) {
+            out.push(StreamEvent::TextDelta {
+                text: t.to_string(),
+            });
         }
         if refusal && non_empty_str(c, "refusal") {
             out.push(StreamEvent::RefusalDelta {
@@ -765,10 +763,10 @@ impl ResponsesCollector {
         }
         if !keep_signatures {
             for it in resp["output"].as_array_mut().into_iter().flatten() {
-                if it.get("type").and_then(Value::as_str) == Some("reasoning") {
-                    if let Some(o) = it.as_object_mut() {
-                        o.remove("encrypted_content");
-                    }
+                if it.get("type").and_then(Value::as_str) == Some("reasoning")
+                    && let Some(o) = it.as_object_mut()
+                {
+                    o.remove("encrypted_content");
                 }
             }
         }
@@ -968,10 +966,10 @@ impl ResponsesWriter {
     }
 
     fn ensure_open(&mut self, kind: Open, out: &mut Vec<Bytes>) -> String {
-        if let Some((k, id)) = &self.open {
-            if *k == kind {
-                return id.clone();
-            }
+        if let Some((k, id)) = &self.open
+            && *k == kind
+        {
+            return id.clone();
         }
         self.close(out);
         self.open_text.clear();

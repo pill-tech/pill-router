@@ -856,11 +856,11 @@ pub fn beam_search(
             let mut hours: BTreeSet<usize> = candidates[gi].iter().copied().collect();
             hours.extend(candidate_hours(world, &sim, obj, gi, config));
             for h in hours.into_iter().filter(|h| *h >= min_hour) {
-                if h == 0 {
-                    if let Some(n0) = at_zero.take() {
-                        next.push(n0);
-                        continue;
-                    }
+                if h == 0
+                    && let Some(n0) = at_zero.take()
+                {
+                    next.push(n0);
+                    continue;
                 }
                 let mut s = node.schedule.clone();
                 s[gi] = Some(h);
@@ -1416,14 +1416,15 @@ fn wait_reason(
         return "Needs the account at its limit first, and the forecast never gets it there."
             .into();
     }
-    if g.restarts_week && !candidates.is_empty() {
-        if let Some(reset) = acct.week_reset() {
-            let hours = (reset - input.now).num_minutes() as f64 / 60.0;
-            return format!(
-                "Redeeming now would restart the week and give up the natural refill due in {}; waiting is worth more.",
-                fmt_hours(hours.max(0.0))
-            );
-        }
+    if g.restarts_week
+        && !candidates.is_empty()
+        && let Some(reset) = acct.week_reset()
+    {
+        let hours = (reset - input.now).num_minutes() as f64 / 60.0;
+        return format!(
+            "Redeeming now would restart the week and give up the natural refill due in {}; waiting is worth more.",
+            fmt_hours(hours.max(0.0))
+        );
     }
     match series.and_then(|s| s.first_dry()) {
         Some(0) => {
@@ -1464,11 +1465,13 @@ fn routing_hints(
         if !acct.active || g.paused || g.resets_left == 0 || g.unavailable_reason.is_some() {
             continue;
         }
-        if g.restarts_week && (g.redeemable_at(now) || g.redeemable_at(now + Duration::hours(24))) {
-            if let Some(reset) = acct.week_reset() {
-                let ahead = (reset - now).num_minutes() as f64 / (168.0 * 60.0);
-                if ahead > FRESH_RESET_AHEAD {
-                    hints.push(RoutingHint {
+        if g.restarts_week
+            && (g.redeemable_at(now) || g.redeemable_at(now + Duration::hours(24)))
+            && let Some(reset) = acct.week_reset()
+        {
+            let ahead = (reset - now).num_minutes() as f64 / (168.0 * 60.0);
+            if ahead > FRESH_RESET_AHEAD {
+                hints.push(RoutingHint {
                         account_id: acct.id.clone(),
                         kind: RoutingHintKind::DrainForRestartCredit,
                         weight: 1.0,
@@ -1478,7 +1481,6 @@ fn routing_hints(
                             acct.id
                         ),
                     });
-                }
             }
         }
         if g.requires_limit {

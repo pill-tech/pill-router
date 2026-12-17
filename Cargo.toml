@@ -14,7 +14,7 @@ version = "0.1.31"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/pill-tech/pill-router"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 pill-router-core = { path = "crates/core" }

@@ -102,10 +102,9 @@ async fn upstream(rec: &Recorder, efforts: &Efforts) -> String {
                     return json_resp(status, fault);
                 }
                 if let Some((effort, status, fault)) = efforts.effort_fault.lock().unwrap().clone()
+                    && body["reasoning_effort"].as_str() == Some(effort)
                 {
-                    if body["reasoning_effort"].as_str() == Some(effort) {
-                        return json_resp(status, fault);
-                    }
+                    return json_resp(status, fault);
                 }
                 let (accepted, listed) = efforts.lists.lock().unwrap().clone();
                 match body["reasoning_effort"].as_str() {

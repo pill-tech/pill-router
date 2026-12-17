@@ -99,10 +99,10 @@ pub fn presented_token(headers: &HeaderMap) -> Option<String> {
         }
     }
     for h in ["x-api-key", "x-goog-api-key"] {
-        if let Some(v) = headers.get(h).and_then(|v| v.to_str().ok()) {
-            if !v.trim().is_empty() {
-                return Some(v.trim().to_string());
-            }
+        if let Some(v) = headers.get(h).and_then(|v| v.to_str().ok())
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
         }
     }
     None
@@ -361,10 +361,10 @@ impl AuthState {
         if rec.over_cap(now) {
             return Err("API key monthly USD cap reached".into());
         }
-        if let Some(rpm) = rec.rate_limit_rpm.filter(|r| *r > 0) {
-            if !self.rate_ok(&rec.id, rpm) {
-                return Err("API key rate limit".into());
-            }
+        if let Some(rpm) = rec.rate_limit_rpm.filter(|r| *r > 0)
+            && !self.rate_ok(&rec.id, rpm)
+        {
+            return Err("API key rate limit".into());
         }
         Ok(())
     }
@@ -436,15 +436,15 @@ pub async fn api_gate(
                     "API key monthly USD cap reached",
                 );
             }
-            if let Some(rpm) = rec.rate_limit_rpm.filter(|r| *r > 0) {
-                if !auth.rate_ok(&rec.id, rpm) {
-                    return key_error(
-                        &rec.id,
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "rate_limit_error",
-                        "API key rate limit",
-                    );
-                }
+            if let Some(rpm) = rec.rate_limit_rpm.filter(|r| *r > 0)
+                && !auth.rate_ok(&rec.id, rpm)
+            {
+                return key_error(
+                    &rec.id,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "API key rate limit",
+                );
             }
             req.extensions_mut().insert(CallerIdentity {
                 api_key_id: Some(rec.id.clone()),

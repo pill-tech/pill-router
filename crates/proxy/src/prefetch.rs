@@ -166,10 +166,10 @@ impl ImageFetcher {
         if addrs.is_empty() {
             return Err(PrefetchError::Dns(host));
         }
-        if !self.allow_private {
-            if let Some(bad) = addrs.iter().find(|a| !is_public_ip(a.ip())) {
-                return Err(PrefetchError::PrivateAddress(bad.ip().to_string()));
-            }
+        if !self.allow_private
+            && let Some(bad) = addrs.iter().find(|a| !is_public_ip(a.ip()))
+        {
+            return Err(PrefetchError::PrivateAddress(bad.ip().to_string()));
         }
         Ok((url, addrs[0]))
     }

@@ -136,20 +136,17 @@ fn normalize_user_id(v: &Value) -> Option<String> {
             if s.is_empty() {
                 return None;
             }
-            if s.starts_with('{') {
-                if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(s) {
-                    if let Some(id) = from_object(&o) {
-                        return Some(id);
-                    }
-                }
+            if s.starts_with('{')
+                && let Ok(Value::Object(o)) = serde_json::from_str::<Value>(s)
+                && let Some(id) = from_object(&o)
+            {
+                return Some(id);
             }
             let legacy = s.starts_with("user_") && s.contains("_account_");
-            if legacy {
-                if let Some((_, suffix)) = s.rsplit_once("_session_") {
-                    let suffix = suffix.trim();
-                    if !suffix.is_empty() {
-                        return Some(suffix.to_string());
-                    }
+            if legacy && let Some((_, suffix)) = s.rsplit_once("_session_") {
+                let suffix = suffix.trim();
+                if !suffix.is_empty() {
+                    return Some(suffix.to_string());
                 }
             }
             Some(s.to_string())

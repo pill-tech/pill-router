@@ -110,11 +110,11 @@ pub fn build_request(upstream: ApiDialect, req: &CanonicalRequest, upstream_mode
         ApiDialect::GeminiNative => gemini::build_request(req, upstream_model),
     };
     // Unknown fields only travel back to the dialect they came from.
-    if req.origin == Some(upstream) {
-        if let Some(obj) = v.as_object_mut() {
-            for (k, val) in &req.extra {
-                obj.entry(k.clone()).or_insert_with(|| val.clone());
-            }
+    if req.origin == Some(upstream)
+        && let Some(obj) = v.as_object_mut()
+    {
+        for (k, val) in &req.extra {
+            obj.entry(k.clone()).or_insert_with(|| val.clone());
         }
     }
     v

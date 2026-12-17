@@ -709,10 +709,10 @@ async fn harness_is_replaced_after_its_session_cap() {
         .await;
         assert!(is_done(&events), "turn {i}: {events:?}");
         wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
-        if let Some(c) = e.harness.current("a1") {
-            if !seen.iter().any(|s| Arc::ptr_eq(s, &c)) {
-                seen.push(c);
-            }
+        if let Some(c) = e.harness.current("a1")
+            && !seen.iter().any(|s| Arc::ptr_eq(s, &c))
+        {
+            seen.push(c);
         }
     }
     // Sessions 1-2, 3-4 and 5 each ran on their own harness.
