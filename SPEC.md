@@ -133,11 +133,11 @@ Users can register any number of custom API providers and keys:
 - **Dialects:** `openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`.
 - **Capabilities per provider:** base URL, encrypted API key (or multiple keys per provider), custom headers, model alias map (`canonical_model -> upstream_model`), optional param transforms (e.g., strip unsupported thinking fields, enforce standard service tier), rate-limit/retry HTTP status policy, circuit breaker thresholds, and **daily / monthly USD spend caps** (auto-trips to the next tier when hit).
 - **Pool strategies:**
-  - `ordered_failover` (priority + circuit breaker)
+  - `strict_priority` (priority + circuit breaker; what `optimal_default` resolves to for API pools)
   - `weighted_lb` (weighted round-robin / smooth weighted)
-  - `lowest_latency` (EWMA TTFT)
+  - `lowest_latency_ewma` (EWMA TTFT)
   - `lowest_cost` (cheapest $/1M tokens)
-  - `least_active` (fewest concurrent in-flight streams)
+  - `least_active_sessions` (fewest concurrent in-flight streams)
 
 ---
 
@@ -165,7 +165,7 @@ Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, 
 - **Codex:** `soonest_7d_reset` + spend-cap awareness + reset-prep hints for accounts holding `restarts_week` credits.
 - **Antigravity:** `family_soonest_reset` (evaluates the exact family bucket for the requested model; auto-excludes `VALIDATION_REQUIRED` and ineligible tiers).
 - **Muse:** `most_remaining` (spreads across remaining allowance & concurrency).
-- **All selectable strategies:** `soonest_7d_reset`, `soonest_5h_reset`, `most_remaining`, `least_active_sessions`, `strict_priority`, `weighted_lb`, `lowest_latency_ewma`, `lowest_cost`.
+- **All selectable strategies:** `optimal_default` (the default; resolves per provider as above), `soonest_7d_reset`, `soonest_5h_reset`, `family_soonest_reset`, `most_remaining`, `least_active_sessions`, `strict_priority`, `weighted_lb`, `lowest_latency_ewma`, `lowest_cost`.
 
 ---
 
