@@ -15,7 +15,9 @@ pub mod catalog_sync;
 pub mod credentials;
 pub mod error;
 pub mod harness;
+pub mod health;
 pub mod pollers;
+pub mod probe;
 pub mod process;
 pub mod protocol;
 pub mod router;
@@ -43,6 +45,7 @@ pub use pollers::{
     OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook, QuotaPoller,
     backfill_emails_from_vault, backfill_plan_tiers_from_vault,
 };
+pub use probe::probe_account;
 pub use protocol::{Message, RequestId, RpcError};
 pub use router::{AcpRouter, ClientSink, ConnCtx, PromptEvent, ScratchDir, SessionInfo};
 pub use signin::{

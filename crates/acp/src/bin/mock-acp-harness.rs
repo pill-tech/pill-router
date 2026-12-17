@@ -6,6 +6,10 @@
 //! - `ok` (default): streams `echo: <prompt text>` and `home: $HOME`, then `end_turn`.
 //! - `quota`: fails `session/prompt` with a usage-limit error before any output.
 //! - `quota_new`: fails `session/new` with a usage-limit error.
+//! - `quota_long`: fails `session/prompt` with a usage-limit error whose
+//!   message is over 1000 characters and names an email address
+//!   (`someone@example.com`) and a link whose query holds `SECRETQUERY`
+//!   (scrubbing tests).
 //! - `quota_text`: reports the usage limit as the first assistant message chunk.
 //! - `quota_after_output`: streams `partial`, then fails with a usage-limit error.
 //! - `slow`: like `ok`, with a delay before each chunk.
@@ -240,6 +244,19 @@ fn quota_error(out: &mut impl Write, id: &Value) {
             "message": "Usage limit reached for this account",
             "data": {"type": "rate_limit_error", "resetsAt": resets_at}
         }}),
+    );
+}
+
+/// A usage-limit error with a long message carrying an email address and a
+/// link query (`quota_long`).
+fn quota_error_long(out: &mut impl Write, id: &Value) {
+    let message = format!(
+        "Usage limit reached for this account someone@example.com. Upgrade at https://example.com/billing?token=SECRETQUERY {}",
+        "detail ".repeat(150)
+    );
+    send(
+        out,
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": message}}),
     );
 }
 
@@ -588,6 +605,7 @@ fn main() {
                         );
                     }
                     "quota" => quota_error(&mut out, &id),
+                    "quota_long" => quota_error_long(&mut out, &id),
                     "quota_text" => {
                         chunk(
                             &mut out,

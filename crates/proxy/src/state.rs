@@ -655,15 +655,31 @@ impl ProxyState {
 
     fn lock_account_inner(&self, l: AccountLock<'_>, quiet: bool) {
         let key = l.key;
+        // A reply its headers already locked was counted against the
+        // account's health then: install the lock, never count it twice.
+        let observe = |k: &str| {
+            if quiet {
+                self.router.observe_rejection_uncounted_at(
+                    k,
+                    l.kind,
+                    l.retry_after,
+                    l.until,
+                    l.reason,
+                    l.sent_at,
+                );
+            } else {
+                self.router.observe_rejection_at(
+                    k,
+                    l.kind,
+                    l.retry_after,
+                    l.until,
+                    l.reason,
+                    l.sent_at,
+                );
+            }
+        };
         if key != account_key(l.account_id) {
-            self.router.observe_rejection_at(
-                key,
-                l.kind,
-                l.retry_after,
-                l.until,
-                l.reason,
-                l.sent_at,
-            );
+            observe(key);
             return;
         }
         let auth = l.auth && l.kind == LockKind::Hard;
@@ -673,14 +689,7 @@ impl ProxyState {
             let locks = self.router.locks();
             let prior = locks.get(key, now);
             let prior_streak = locks.transient_streak(key);
-            self.router.observe_rejection_at(
-                key,
-                l.kind,
-                l.retry_after,
-                l.until,
-                l.reason,
-                l.sent_at,
-            );
+            observe(key);
             match l.kind {
                 LockKind::Hard => locks
                     .get(key, now)

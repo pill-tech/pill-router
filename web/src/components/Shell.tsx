@@ -3,6 +3,7 @@ import { Drawer, DrawerBackdrop, DrawerContent, DrawerTitle, DrawerTrigger } fro
 import { isDemo, post } from "../api/client"
 import type { Account } from "../api/types"
 import { plural } from "../lib/format"
+import { isUnhealthy } from "../lib/health"
 import { useResource } from "../lib/resource"
 import { pwa, usePwa } from "../lib/pwa"
 import { Link, usePath } from "../lib/router"
@@ -244,7 +245,8 @@ export function Shell({
   const page = current(path)
   const accounts = useResource<{ accounts: Account[] }>("/api/accounts")
   const list = accounts.data?.accounts
-  const attention = list?.filter((a) => a.enabled && (a.needs_signin || a.validation_required)).length ?? 0
+  // Each account once, whether it needs a sign-in, a verification, or stopped serving.
+  const attention = list?.filter((a) => a.enabled && (a.needs_signin || a.validation_required || isUnhealthy(a))).length ?? 0
 
   return (
     <div className="shell">

@@ -286,9 +286,11 @@ CREATE INDEX idx_activity_events_account_ts ON activity_events(account_id, ts);
     (
         7,
         r#"
--- Usage study (see `crate::usage_study`). Both tables are append-only,
--- stand alone (nothing else reads or joins them on a hot path) and are
--- compacted, aged out after 60 days and capped in rows. `ts` is fixed-width
+-- Usage study (see `crate::usage_study`). Both tables are append-only and
+-- are compacted, aged out after 60 days and capped in rows. Nothing joins
+-- them on a hot path, but account health (`crate::account_health`, schema
+-- v8) reads `lease_ledger` every minute: keep the ledger after the study
+-- ends, and revert it only with health turned off. `ts` is fixed-width
 -- RFC 3339 UTC so it sorts as text. Rows carry account ids only: never a
 -- token, email or Cloud Code project id. Reverted by `USAGE_STUDY_DOWN`.
 --
@@ -367,14 +369,44 @@ CREATE INDEX idx_lease_ledger_limits ON lease_ledger(account_id, model, id)
     WHERE kind = 'limit';
 "#,
     ),
+    (
+        8,
+        r#"
+-- Account health (see `crate::account_health`): one row per account. Holds
+-- reason codes, counts, a Workspace domain and the last probe's scrubbed,
+-- capped error text; never a token or an email address.
+CREATE TABLE account_health (
+    account_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    reason TEXT,
+    since TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    epoch_at TEXT,
+    last_success_at TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    domain TEXT,
+    evidence TEXT,
+    last_probe TEXT,
+    probe_due_at TEXT,
+    probe_step INTEGER NOT NULL DEFAULT 0,
+    probe_misses INTEGER NOT NULL DEFAULT 0,
+    probe_day TEXT,
+    probe_day_count INTEGER NOT NULL DEFAULT 0,
+    reported_state TEXT,
+    reported_reason TEXT,
+    reported_at TEXT
+);
+"#,
+    ),
 ];
 
 /// Schema version that added the usage study tables.
 pub(crate) const USAGE_STUDY_VERSION: i64 = 7;
 
-/// Undo [`USAGE_STUDY_VERSION`]: the two tables are self-contained, so
+/// Undo [`USAGE_STUDY_VERSION`]: no other table references the two, so
 /// dropping them (and the version row) restores the earlier schema exactly;
-/// the next start re-creates them empty.
+/// the next start re-creates them empty. Account health reads
+/// `lease_ledger`, so its evidence restarts empty too.
 pub(crate) const USAGE_STUDY_DOWN: &str = r#"
 DROP TABLE IF EXISTS quota_history;
 DROP TABLE IF EXISTS lease_ledger;
@@ -390,13 +422,16 @@ pub(crate) fn migrate_to(conn: &Connection, target: i64) -> rusqlite::Result<()>
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
     )?;
-    let current: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-        [],
-        |r| r.get(0),
-    )?;
+    // Every migration whose version row is missing, in order (not only those
+    // above the highest applied: a self-contained migration reverted on its
+    // own, like the usage study, is applied again).
+    let applied: std::collections::BTreeSet<i64> = {
+        let mut st = conn.prepare("SELECT version FROM schema_migrations")?;
+        let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
     for (version, sql) in MIGRATIONS {
-        if *version > current && *version <= target {
+        if !applied.contains(version) && *version <= target {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let applied = conn.execute_batch(sql).and_then(|_| {
                 conn.execute(

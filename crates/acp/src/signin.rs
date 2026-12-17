@@ -633,7 +633,13 @@ pub struct SigninManager {
     flows: tokio::sync::Mutex<HashMap<String, Flow>>,
     userinfo_url: String,
     workspace_retry: WorkspaceTierRetry,
+    /// Called once an account finished signing in (`active`), with its id
+    /// and the time: the account health monitor starts a new epoch.
+    on_signed_in: std::sync::OnceLock<SignedInHook>,
 }
+
+/// See [`SigninManager::set_on_signed_in`].
+pub type SignedInHook = Arc<dyn Fn(&str, chrono::DateTime<chrono::Utc>) + Send + Sync>;
 
 impl SigninManager {
     #[allow(clippy::too_many_arguments)]
@@ -659,7 +665,13 @@ impl SigninManager {
             flows: tokio::sync::Mutex::new(HashMap::new()),
             userinfo_url: GOOGLE_USERINFO_URL.into(),
             workspace_retry: WorkspaceTierRetry::default(),
+            on_signed_in: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Run `hook` each time an account finishes signing in (set once).
+    pub fn set_on_signed_in(&self, hook: SignedInHook) {
+        let _ = self.on_signed_in.set(hook);
     }
 
     /// Ask this userinfo endpoint instead of Google's (tests).
@@ -1632,6 +1644,9 @@ impl SigninManager {
             persist_plan_tiers(&self.config, vec![(account_id.to_string(), p)]);
         }
         if status == "active" {
+            if let Some(hook) = self.on_signed_in.get() {
+                hook(account_id, self.pool.now());
+            }
             let live = with_current_label(&self.config, &account);
             let label = if live.label.trim().is_empty() {
                 account_id

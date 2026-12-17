@@ -100,6 +100,27 @@ value_per_hour_usd = 5.0
 fallback_threshold_usd = 1.0
 interval_secs = 300
 
+# Account health: flags accounts that look fine but never (or no longer)
+# serve, and keeps broken ones out of grants and routing. Defaults shown;
+# the whole section is optional.
+# [health]
+# enforce = true                     # false: flag only, never exclude or re-rank
+# interval_secs = 60
+# never_served_failures = 10         # NEVER_SERVED: failed attempts, 0 successes since sign-in / re-enable
+# success_quiet_secs = 120           # a lease no failure follows within this long served
+# persistent_failure_hours = 12      # PERSISTENT_FAILURE window ...
+# persistent_failure_min_attempts = 20  # ... and the attempts inside it
+# tenant_drain_hours = 6             # TENANT_DRAIN window
+# tenant_drain_min_seats = 2         # a domain needs this many enabled Workspace seats
+# tenant_drain_min_failures = 3      # failures each seat needs inside the window
+# probe = true                       # automatic validation probes (on-demand ones always work)
+# auto_probe_providers = ["antigravity"]  # elsewhere a test turn spends real quota: manual only
+# probe_daily_cap = 4                # automatic probes per account per UTC day
+# probe_backoff_hours = [5, 10, 24]  # re-probes of broken / suspect accounts; the last step repeats
+# probe_timeout_secs = 90
+# [health.probe_models]              # model each provider's probe asks for, when the plan includes it
+# antigravity = "gemini-3-flash"
+
 # Banked-reset auto-consume is ON by default.
 [reset_policy]
 auto_consume_enabled = true

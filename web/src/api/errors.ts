@@ -7,3 +7,6 @@ export class ApiError extends Error {
     this.kind = kind
   }
 }
+
+/** What a request that never reached the router (`fetch` itself rejected) throws. */
+export const networkError = () => new ApiError(0, "network", "Can't reach the router")

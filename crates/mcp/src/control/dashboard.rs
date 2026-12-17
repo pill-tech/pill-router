@@ -138,7 +138,8 @@ impl ControlPlane {
     pub(crate) fn active_account_locks(&self) -> BTreeMap<String, DateTime<Utc>> {
         let cfg = self.config.current();
         let now = self.clock.now();
-        cfg.accounts
+        let mut out: BTreeMap<String, DateTime<Utc>> = cfg
+            .accounts
             .iter()
             .filter_map(|a| {
                 self.router
@@ -147,7 +148,25 @@ impl ControlPlane {
                     .filter(|l| l.until > now)
                     .map(|l| (a.id.clone(), l.until))
             })
-            .collect()
+            .collect();
+        // Capacity shows a broken account as excluded (its own count), not
+        // locked: `PlannerInput::health_excluded`.
+        out.retain(|id, _| self.router.health().excluded(id).is_none());
+        out
+    }
+
+    /// For the planner's hourly simulation, a broken account health
+    /// excludes (enforced) is hard locked until its next re-check: the
+    /// forecast and auto-consume never count it as available.
+    fn merge_health_exclusions(
+        &self,
+        locks: &mut BTreeMap<String, DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) {
+        for (id, until) in self.health.excluded_until(now) {
+            let e = locks.entry(id).or_insert(until);
+            *e = (*e).max(until);
+        }
     }
 
     /// Hard (quota-exhausted) account-wide locks active now (account id ->
@@ -156,7 +175,8 @@ impl ControlPlane {
     pub(crate) fn hard_account_locks(&self) -> BTreeMap<String, DateTime<Utc>> {
         let cfg = self.config.current();
         let now = self.clock.now();
-        cfg.accounts
+        let mut out: BTreeMap<String, DateTime<Utc>> = cfg
+            .accounts
             .iter()
             .filter_map(|a| {
                 self.router
@@ -165,7 +185,9 @@ impl ControlPlane {
                     .filter(|l| l.kind == LockKind::Hard && l.until > now)
                     .map(|l| (a.id.clone(), l.until))
             })
-            .collect()
+            .collect();
+        self.merge_health_exclusions(&mut out, now);
+        out
     }
 
     /// Hard locks on single models active now (account id -> canonical model

@@ -2,6 +2,7 @@ import {
   PLAN_NOT_INCLUDED,
   deriveAccountCapacity,
   deriveProviderCapacity,
+  isExcluded,
   isResting,
   isWorkspacePlan,
   laneAccounts,
@@ -13,12 +14,19 @@ import {
   runwayFor,
   tierWeight,
 } from "../lib/capacity"
-import { PROVIDERS, laneName, providerName } from "../lib/format"
+import { PROVIDERS, healthReason, laneName, providerName } from "../lib/format"
 import { runwayLabel, sortRunway } from "../lib/runway"
-import { ApiError } from "./errors"
+import { ApiError, networkError } from "./errors"
 import type {
   Account,
   AccountCapacity,
+  AccountHealth,
+  AccountHealthSummary,
+  Attention,
+  DrainedDomain,
+  HealthProbe,
+  HealthState,
+  ProbeResult,
   ActivityEvent,
   ActivityEventKind,
   ActivityEventsPage,
@@ -165,6 +173,196 @@ const SEEDS: Seed[] = [
   // Weekly-only allowance.
   { id: "muse-1", provider: "muse", label: "Muse #1", plan: "standard", buckets: [bucket("seven_day", 24, 98)] },
 ]
+
+// ---------------------------------------------------------------- account health
+
+/** `[health] enforce` in the demo: routing leaves broken accounts out and ranks suspect ones last. */
+const HEALTH_ENFORCED = true
+/** Two Ultra seats on one Workspace domain that stopped serving together. */
+const DRAIN_DOMAIN = "tenant-a.example"
+
+const drainProbe = (h: number): HealthProbe => ({
+  at: at(h),
+  ok: false,
+  error_class: "tos_suspended",
+  error: "Gemini is turned off for this organization",
+  latency_ms: 610,
+  model: "gemini-4-neon",
+  trigger: "auto",
+})
+
+/** Accounts that are not simply healthy, and the Workspace domains of those that have one. */
+const HEALTH_SEEDS: Record<string, Partial<AccountHealth>> = {
+  "ag-ultra-10": {
+    state: "broken",
+    reason: "TENANT_DRAIN",
+    since: at(-5),
+    domain: DRAIN_DOMAIN,
+    evidence: { failed: 14, succeeded: 0, window_attempts: 14, window_succeeded: 0 },
+    last_success_at: at(-5.4),
+    last_probe: drainProbe(-1),
+    next_probe_at: at(1.5),
+  },
+  "ag-ultra-11": {
+    state: "broken",
+    reason: "TENANT_DRAIN",
+    since: at(-4.8),
+    domain: DRAIN_DOMAIN,
+    evidence: { failed: 9, succeeded: 0, window_attempts: 9, window_succeeded: 0 },
+    last_success_at: at(-5.2),
+    last_probe: drainProbe(-0.9),
+    next_probe_at: at(1.6),
+  },
+  // Polled, paid and enabled, yet no request has ever gone through: its test turn runs out of quota.
+  "ag-ultra-8": {
+    state: "broken",
+    reason: "NEVER_SERVED",
+    since: at(-30),
+    evidence: { failed: 12, succeeded: 0, window_attempts: 12, window_succeeded: 0 },
+    last_success_at: null,
+    last_probe: { at: at(-2), ok: false, error_class: "quota", error: "Resource has been exhausted (check quota)", latency_ms: 840, model: "gemini-4-neon", trigger: "auto" },
+    next_probe_at: at(4),
+  },
+  // No traffic yet to tell either way; a test turn settles it.
+  "muse-1": {
+    state: "unverified",
+    reason: null,
+    since: at(-72),
+    evidence: { failed: 0, succeeded: 0, window_attempts: 0, window_succeeded: 0 },
+    last_success_at: null,
+  },
+  "ag-team-1": { domain: "tenant-b.example" },
+}
+
+/** The router's health reading for a demo account: healthy unless seeded otherwise. */
+function seedHealth(s: Seed): AccountHealth {
+  const base: AccountHealth = {
+    state: "healthy",
+    reason: null,
+    since: at(-24 * 9),
+    enforced: HEALTH_ENFORCED,
+    excluded: false,
+    domain: null,
+    evidence: { failed: 0, succeeded: 186, window_attempts: 40, window_succeeded: 40 },
+    last_success_at: s.signin ? at(-30) : at(-0.4),
+    last_probe: null,
+    next_probe_at: null,
+    probe_supported: true,
+    auto_probe: s.provider === "antigravity",
+    probing: false,
+  }
+  const h = { ...base, ...HEALTH_SEEDS[s.id], ...(healthScenario ? HEALTH_QA_SEEDS[s.id] : undefined) }
+  return { ...h, excluded: h.state === "broken" && h.enforced }
+}
+
+/** A just-added account: nothing served yet to judge it by. */
+function newAccountHealth(provider: Provider): AccountHealth {
+  return {
+    state: "unverified",
+    reason: null,
+    since: new Date().toISOString(),
+    enforced: HEALTH_ENFORCED,
+    excluded: false,
+    domain: null,
+    evidence: { failed: 0, succeeded: 0, window_attempts: 0, window_succeeded: 0 },
+    last_success_at: null,
+    last_probe: null,
+    next_probe_at: null,
+    probe_supported: true,
+    auto_probe: provider === "antigravity",
+    probing: false,
+  }
+}
+
+/** While health is enforced the router serves healthy accounts first, then unverified, then suspect ones (before priority bands). */
+function healthRank(h: AccountHealth | null | undefined): number {
+  if (!h || !h.enforced) return 0
+  return h.state === "suspect" ? 2 : h.state === "unverified" ? 1 : 0
+}
+
+/** The router's 409 while a test turn on the account is already running. */
+const PROBE_RUNNING = "A test turn on this account is already running"
+
+/** Workspace domains whose enabled seats are all out together, as the router groups them: by domain alone, whatever the plans. */
+function drainedOf(accounts: Account[]): Array<DrainedDomain & { provider: Provider }> {
+  const by = new Map<string, Account[]>()
+  for (const a of accounts) {
+    const h = a.account_health
+    const domain = h?.domain
+    if (!a.enabled || !h || h.state !== "broken" || h.reason !== "TENANT_DRAIN" || !domain) continue
+    const key = domain.toLowerCase()
+    by.set(key, [...(by.get(key) ?? []), a])
+  }
+  return [...by.values()].map((list) => ({
+    domain: list[0]!.account_health!.domain!,
+    provider: list[0]!.provider,
+    plan_tier: [...new Set(list.map((a) => a.plan_tier))].join(", "),
+    accounts: list.map((a) => a.id),
+    since: list.map((a) => a.account_health!.since).sort()[0]!,
+  }))
+}
+
+/** The `account_health` alert items: enabled suspect or broken accounts outside a drained domain that need no sign-in or verification. */
+function healthFlags(accounts: Account[], drained: Array<{ accounts: string[] }>): Account[] {
+  const inDrain = new Set(drained.flatMap((d) => d.accounts))
+  return accounts.filter((a) => {
+    const st = a.account_health?.state
+    return a.enabled && !a.needs_signin && !a.validation_required && (st === "suspect" || st === "broken") && !inDrain.has(a.id)
+  })
+}
+
+function healthSummary(accounts: Account[]): AccountHealthSummary {
+  const drained = drainedOf(accounts)
+  const counts: Record<HealthState, number> = { healthy: 0, unverified: 0, suspect: 0, broken: 0 }
+  for (const a of accounts) if (a.account_health) counts[a.account_health.state]++
+  return {
+    counts,
+    // Only accounts the alerts name: each flagged account, and each seat of a drained domain.
+    attention: healthFlags(accounts, drained).length + drained.reduce((n, d) => n + d.accounts.length, 0),
+    enforced: HEALTH_ENFORCED,
+    drained_domains: drained.map(({ provider: _p, ...d }) => d),
+  }
+}
+
+/**
+ * `POST /api/accounts/{id}/probe`: one test turn. The never-served seat still runs out of quota and the drained
+ * domain's seats are still refused; the rest pass. A pass makes the account healthy; a failure on an account that
+ * never served makes it broken, and on one that has served only records the test turn.
+ */
+function probeAccount(a: Account): ProbeResult {
+  const h = a.account_health ?? newAccountHealth(a.provider)
+  if (!h.probe_supported) throw new ApiError(501, "not_implemented", `${providerName[a.provider]} has no test turn`)
+  if (h.probing) throw new ApiError(409, "conflict", PROBE_RUNNING)
+  const now = new Date().toISOString()
+  const failing = h.reason === "NEVER_SERVED" || h.reason === "PROBE_FAILED" || h.reason === "TENANT_DRAIN"
+  const probe: HealthProbe = failing
+    ? h.reason === "TENANT_DRAIN"
+      ? { ...drainProbe(0), at: now, trigger: "manual" }
+      : { at: now, ok: false, error_class: "quota", error: "Resource has been exhausted (check quota)", latency_ms: 790, model: "gemini-4-neon", trigger: "manual" }
+    : { at: now, ok: true, error_class: null, error: null, latency_ms: 1180, model: a.provider === "antigravity" ? "gemini-4-neon" : a.provider === "codex" ? "gpt-6-astra" : "claude-sonnet-5-5", trigger: "manual" }
+  let next: AccountHealth
+  if (probe.ok) {
+    next = { ...h, state: "healthy", reason: null, excluded: false, last_probe: probe, last_success_at: now, next_probe_at: null, since: h.state === "healthy" ? h.since : now }
+  } else if (h.last_success_at === null) {
+    const changed = h.state !== "broken" || h.reason !== "PROBE_FAILED"
+    next = { ...h, state: "broken", reason: "PROBE_FAILED", excluded: h.enforced, last_probe: probe, since: changed ? now : h.since }
+  } else {
+    next = { ...h, last_probe: probe }
+  }
+  if (next.state !== h.state || next.reason !== h.reason) {
+    const ok = next.state === "healthy"
+    recordEvent({
+      kind: "account_health",
+      severity: ok ? "info" : "error",
+      provider: a.provider,
+      account_id: a.id,
+      summary: ok ? `${a.label}: healthy again` : `${a.label}: broken (Test turn failed)`,
+      detail: { state: next.state, reason: next.reason, previous_state: h.state, previous_reason: h.reason },
+    })
+  }
+  a.account_health = next
+  return { ok: probe.ok, error_class: probe.error_class, error: probe.error, latency_ms: probe.latency_ms, model: probe.model, at: probe.at, account_health: next }
+}
 
 interface GrantSeed {
   grant: AccountGrant
@@ -360,10 +558,55 @@ function workspaceScenarioSeed(s: Seed): Seed {
 
 const workspaceScenario = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "workspace"
 
+/**
+ * The account-health QA scenario, `?demo=health` (`?demo=1` keeps the default fleet as it is): the default demo plus
+ * a suspect account (ranked last, still routable, its bars as they are), an account whose test turn runs for about
+ * 3 s before it passes (`probing` meanwhile, a second one answers 409), and one whose test turn never reaches the router.
+ */
+const healthScenario = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "health"
+
+/** The `?demo=health` accounts: suspect, the slow test turn, and the test turn that never reaches the router. */
+export const HEALTH_QA = { suspect: "ag-ultra-4", slow: "codex-pro-1", unreachable: "cc-max-5" } as const
+
+/** How long the slow test turn runs, in ms (tests shorten it). */
+export const SLOW_PROBE = { ms: 3000 }
+
+/** Labels QA can find the two accounts by: nothing else on their rows tells them apart. */
+const HEALTH_QA_LABELS: Record<string, string> = {
+  [HEALTH_QA.slow]: "OpenAI Pro #1 · Slow test turn",
+  [HEALTH_QA.unreachable]: "Claude Max #5 · Test turn fails",
+}
+
+const HEALTH_QA_SEEDS: Record<string, Partial<AccountHealth>> = {
+  // Never served, and its last test turns timed out: ranked last, still routable.
+  [HEALTH_QA.suspect]: {
+    state: "suspect",
+    reason: "PROBE_FAILED",
+    since: at(-3),
+    evidence: { failed: 2, succeeded: 0, window_attempts: 2, window_succeeded: 0 },
+    last_success_at: null,
+    last_probe: { at: at(-3), ok: false, error_class: "unknown", error: "probe timed out after 90s", latency_ms: 90_000, model: "gemini-4-neon", trigger: "auto" },
+    next_probe_at: at(2),
+  },
+  // No traffic yet to tell either way: its slow test turn passes and makes it healthy.
+  [HEALTH_QA.slow]: {
+    state: "unverified",
+    reason: null,
+    since: at(-6),
+    evidence: { failed: 0, succeeded: 0, window_attempts: 0, window_succeeded: 0 },
+    last_success_at: null,
+  },
+}
+
+function healthScenarioSeed(s: Seed): Seed {
+  const label = HEALTH_QA_LABELS[s.id]
+  return label ? { ...s, label } : s
+}
+
 // ---------------------------------------------------------------- mutable state
 
 const state = {
-  accounts: SEEDS.map((s) => seedAccount(workspaceScenario ? workspaceScenarioSeed(s) : s)),
+  accounts: SEEDS.map((s) => seedAccount(workspaceScenario ? workspaceScenarioSeed(s) : healthScenario ? healthScenarioSeed(s) : s)),
   providers: PROVIDER_SEEDS.map(seedProvider),
   routes: structuredClone(ROUTES),
   discovered: structuredClone(DISCOVERED),
@@ -489,9 +732,11 @@ const EVENT_SEEDS: EventSeed[] = [
   { h: -70, kind: "signin_alert", severity: "info", provider: "antigravity", account_id: "ag-ultra-1", summary: "Antigravity Ultra #1 is signed in and ready" },
   { h: -60, kind: "account_control", severity: "info", provider: "claude_code", account_id: "cc-max-3", summary: "Claude Max #3 set to Save for last", detail: { change: "routing_priority", from: "normal", to: "save_for_last" } },
   { h: -52, kind: "reset_redeemed", severity: "info", provider: "claude_code", account_id: "cc-max-3", summary: "Used a banked reset on Claude Max #3 automatically" },
+  { h: -44, kind: "account_health", severity: "info", provider: "claude_code", account_id: "cc-max-1", summary: "Claude Max #1: healthy again", detail: { state: "healthy", reason: null, previous_state: "suspect", previous_reason: "PROBE_FAILED" } },
   { h: -40, kind: "account_switch", severity: "info", provider: "claude_code", account_id: "cc-max-1", model: "claude-opus-5-5", summary: "Switched claude-opus-5-5 from Claude Max #2 to Claude Max #1" },
   { h: -36, kind: "quota_lock", severity: "warn", provider: "codex", account_id: "codex-pro-2", model: "gpt-6-astra", summary: "OpenAI Pro #2 reached its limit for gpt-6-astra; paused until 09:00 UTC" },
   { h: -30, kind: "paid_api_spill", severity: "warn", provider: "openai-api", model: "gpt-6-astra", target: "api:openai-api", summary: "No subscription account could serve gpt-6-astra, so paid API OpenAI API took over" },
+  { h: -29.9, kind: "account_health", severity: "error", provider: "antigravity", account_id: "ag-ultra-8", summary: "Antigravity Ultra #8: broken (Never served)", detail: { state: "broken", reason: "NEVER_SERVED", previous_state: "unverified", previous_reason: null } },
   { h: -26, kind: "account_control", severity: "info", provider: "antigravity", account_id: "ag-ultra-6", summary: "Antigravity Ultra #6 is resting and takes no requests", detail: { change: "routing_priority", from: "normal", to: "rest" } },
   { h: -22, kind: "account_switch", severity: "info", provider: "antigravity", account_id: "ag-ultra-3", model: "gemini-4-neon", summary: "Switched gemini-4-neon from Antigravity Ultra #6 to Antigravity Ultra #3" },
   { h: -20, kind: "signin_alert", severity: "warn", provider: "antigravity", account_id: "ag-ultra-9", summary: "Antigravity Ultra #9 needs to be signed in again" },
@@ -504,6 +749,8 @@ const EVENT_SEEDS: EventSeed[] = [
   { h: -7, kind: "paid_api_spill", severity: "warn", provider: "anthropic-api", model: "claude-opus-5-5", target: "api:anthropic-api", summary: "No subscription account could serve claude-opus-5-5, so paid API Anthropic API took over" },
   { h: -6, kind: "signin_alert", severity: "warn", provider: "claude_code", account_id: "cc-max-4", summary: "Claude Max #4 needs to be signed in again" },
   { h: -5, kind: "quota_lock", severity: "warn", provider: "codex", account_id: "codex-pro-1", model: "gpt-6-astra", summary: "OpenAI Pro #1 reached its limit for gpt-6-astra; paused for now" },
+  { h: -5, kind: "account_health", severity: "error", provider: "antigravity", account_id: "ag-ultra-10", summary: "Antigravity Ultra #10: broken (Whole domain out)", detail: { state: "broken", reason: "TENANT_DRAIN", previous_state: "healthy", previous_reason: null, domain: DRAIN_DOMAIN } },
+  { h: -4.8, kind: "account_health", severity: "error", provider: "antigravity", account_id: "ag-ultra-11", summary: "Antigravity Ultra #11: broken (Whole domain out)", detail: { state: "broken", reason: "TENANT_DRAIN", previous_state: "healthy", previous_reason: null, domain: DRAIN_DOMAIN } },
   { h: -4, kind: "account_switch", severity: "info", provider: "claude_code", account_id: "cc-max-2", model: "claude-opus-5-5", summary: "Switched claude-opus-5-5 from Claude Max #1 to Claude Max #2" },
   { h: -3, kind: "signin_alert", severity: "warn", provider: "antigravity", account_id: "ag-ultra-2", summary: "Antigravity Ultra #2 needs to be verified with its provider before it can serve again" },
   { h: -2.5, kind: "account_switch", severity: "info", provider: "antigravity", account_id: "ag-ultra-1", model: "gemini-4-neon", summary: "Switched gemini-4-neon from Antigravity Ultra #4 to Antigravity Ultra #1" },
@@ -521,7 +768,7 @@ function recordEvent(e: Omit<ActivityEvent, "id" | "ts">) {
   state.events.push({ ...e, id, ts: new Date().toISOString() })
 }
 
-const EVENT_KINDS: ActivityEventKind[] = ["account_switch", "quota_lock", "reset_redeemed", "paid_api_spill", "signin_alert", "account_control"]
+const EVENT_KINDS: ActivityEventKind[] = ["account_switch", "quota_lock", "reset_redeemed", "paid_api_spill", "signin_alert", "account_control", "account_health"]
 const PRIORITIES: RoutingPriority[] = ["use_first", "normal", "save_for_last", "rest"]
 const PRIORITY_LABEL: Record<RoutingPriority, string> = { use_first: "Use first", normal: "Normal", save_for_last: "Save for last", rest: "Rest" }
 const BAND: Record<RoutingPriority, number> = { use_first: 0, normal: 1, save_for_last: 2, rest: 3 }
@@ -592,6 +839,7 @@ function seedAccount(s: Seed): Account {
     active_sessions: s.buckets ? (s.provider === "claude_code" ? 3 : 1) : 0,
     grants,
     ...(s.planDetails ? { plan_details: s.planDetails } : {}),
+    account_health: seedHealth(s),
   }
 }
 
@@ -666,16 +914,24 @@ const quotaFamilies = (c: AccountCapacity) => c.families.filter((f) => f.ineligi
 
 /** Capacity of every account as the router would report it, with calibration and route order. */
 function demoCaps(): AccountCapacity[] {
-  const caps = accountsView().map((a) => {
+  const views = accountsView()
+  const health = new Map(views.map((a) => [a.id, a.account_health]))
+  const caps = views.map((a) => {
     const c = withPlanMarker(deriveAccountCapacity(a, NOW))
     const measured = MEASURED.has(a.provider)
     return { ...c, calibrated: measured, calibration_source: measured ? ("measured" as const) : ("nominal" as const) }
   })
   for (const p of PROVIDERS) {
-    // Priority bands first (resting accounts serve nothing), then the soonest weekly reset.
+    // Health first (excluded accounts serve nothing, unverified and suspect ones come last), then priority bands
+    // (resting accounts serve nothing), then the soonest weekly reset.
     const ready = caps
-      .filter((c) => c.provider === p && c.state === "ready" && !isResting(c))
-      .sort((x, y) => BAND[priorityOf(x)] - BAND[priorityOf(y)] || Date.parse(x.week_resets_at ?? at(999)) - Date.parse(y.week_resets_at ?? at(999)))
+      .filter((c) => c.provider === p && c.state === "ready" && !isResting(c) && !isExcluded(c))
+      .sort(
+        (x, y) =>
+          healthRank(health.get(x.account_id)) - healthRank(health.get(y.account_id)) ||
+          BAND[priorityOf(x)] - BAND[priorityOf(y)] ||
+          Date.parse(x.week_resets_at ?? at(999)) - Date.parse(y.week_resets_at ?? at(999)),
+      )
     ready.forEach((c, i) => (c.route_rank = i)) // 0 = next to serve, as the router ranks
   }
   return caps
@@ -755,15 +1011,17 @@ function simulate(p: Provider, horizon: number, withResets: boolean, caps: Accou
   const accts: SimAcct[] = laneAccounts(caps, { provider: p, group: lane })
     .filter((c) => c.enabled)
     .map((c) => {
-      // Only hard locks reach the hourly simulation, as in the router; a transient lock stays in the snapshot.
-      const lock = state.accounts.find((x) => x.id === c.account_id)?.lock
+      // Only hard locks reach the hourly simulation, as in the router; a transient lock stays in the snapshot. An
+      // excluded account is hard locked until its next re-check (for good when it has none).
+      const acct = state.accounts.find((x) => x.id === c.account_id)
+      const lock = acct?.lock
       return {
         cap: c,
         s: c.short_left_pct,
         w: c.week_left_pct ?? (c.quota_known ? 100 : null),
         sr: ms(c.short_resets_at),
         wr: ms(c.week_resets_at),
-        lockUntil: lock?.kind === "hard" ? ms(lock.until) : null,
+        lockUntil: isExcluded(c) ? (ms(acct?.account_health?.next_probe_at) ?? Number.POSITIVE_INFINITY) : lock?.kind === "hard" ? ms(lock.until) : null,
         // Resting and offline accounts serve nothing, as in the router's forecast.
         active: c.quota_known && c.state !== "needs_signin" && c.state !== "disabled" && !isResting(c) && !o.offline?.has(c.account_id),
       }
@@ -965,7 +1223,7 @@ function modelGroups(caps: AccountCapacity[], provider?: Provider | null): Model
         const sc = c.scoped_caps.find((x) => x.scope === g)
         const f = c.families.find((x) => x.family === g)
         const week = sc ? sc.left_pct : (f?.week_left_pct ?? 0)
-        const usable = c.state === "ready" ? (sc ? (sc.eligible ? Math.min(c.usable_now_pct, sc.left_pct) : 0) : f && f.eligible ? f.usable_now_pct : 0) : 0
+        const usable = c.state === "ready" && !isExcluded(c) ? (sc ? (sc.eligible ? Math.min(c.usable_now_pct, sc.left_pct) : 0) : f && f.eligible ? f.usable_now_pct : 0) : 0
         const resets = sc ? sc.resets_at : (f?.week_resets_at ?? null)
         return { week: c.state === "needs_signin" ? 0 : week, usable, resets }
       }
@@ -1282,13 +1540,23 @@ function recommendations(): Recommendation[] {
 
 function summary() {
   const accounts = accountsView()
-  const attention = accounts.flatMap((a) => {
+  const drained = drainedOf(accounts)
+  // A seat of a drained domain is named by the domain's one alert, and an account needing a sign-in or a
+  // verification by that alert: neither gets a health alert of its own.
+  const flagged = new Set(healthFlags(accounts, drained).map((a) => a.id))
+  const attention: Attention[] = accounts.flatMap((a) => {
     if (!a.enabled) return []
-    const out = []
+    const out: Attention[] = []
     if (a.needs_signin) out.push({ kind: "needs_signin" as const, account_id: a.id, provider: a.provider })
     if (a.validation_required) out.push({ kind: "validation_required" as const, account_id: a.id, provider: a.provider })
+    const h = a.account_health
+    const st = h?.state
+    if (h && (st === "suspect" || st === "broken") && flagged.has(a.id))
+      out.push({ kind: "account_health" as const, account_id: a.id, provider: a.provider, state: st, reason: h.reason, since: h.since, ...(h.domain ? { domain: h.domain } : {}) })
     return out
   })
+  for (const d of drained)
+    attention.push({ kind: "tenant_drain", domain: d.domain, provider: d.provider, plan_tier: d.plan_tier, accounts: [...d.accounts], reason: "TENANT_DRAIN", since: d.since })
   const rw = runway()
   const parts = runwayParts(rw)
   parts.push(`${Math.round(cacheHit() * 100)}% cache hit`)
@@ -1304,6 +1572,7 @@ function summary() {
     auto_consume_enabled: state.autoConsume,
     planner_summary: "Two resets planned this week; one Fable grant on hold",
     usage_24h: usage24h(),
+    account_health: healthSummary(accounts),
   }
 }
 
@@ -1327,7 +1596,7 @@ function modelPool(m: ModelRoute, caps: AccountCapacity[]) {
   const leftOut = (c: AccountCapacity) => c.provider === "antigravity" && !c.quota_known
   const metered = members.filter((c) => !leftOut(c))
   const total = metered.reduce((x, c) => x + c.tier_weight, 0)
-  const ready = members.filter((c) => c.state === "ready")
+  const ready = members.filter((c) => c.state === "ready" && !isExcluded(c))
   const next = preview(m.model, caps).next
   return {
     model: m.model,
@@ -1337,7 +1606,7 @@ function modelPool(m: ModelRoute, caps: AccountCapacity[]) {
     quota_known: members.length === 0 || metered.length > 0,
     api_fallback_providers: m.tiers.filter((t) => t.target.kind === "api_provider_pool").reduce((x, t) => x + (t.target.kind === "api_provider_pool" ? t.target.providers.length : 0), 0),
     ready_accounts: ready.length,
-    waiting_accounts: members.filter((c) => c.state === "waiting_5h" && !isResting(c)).length,
+    waiting_accounts: members.filter((c) => c.state === "waiting_5h" && !isResting(c) && !isExcluded(c)).length,
     next_account_id: next?.kind === "subscription" ? next.account_id : null,
     next_account_label: next?.kind === "subscription" ? next.label : null,
   }
@@ -1402,6 +1671,8 @@ function plainSkip(code: string): string {
       return "No API key"
     case "RESTING":
       return "Resting"
+    case "BROKEN":
+      return tail ? `Broken · ${healthReason(tail)}` : "Broken"
     case "MODEL_UNSUPPORTED":
     case "PLAN_NOT_INCLUDED":
       return "Model not on this plan"
@@ -1809,6 +2080,8 @@ function routeTest(model: string, session?: string): RouteTestReport {
         else if (a.needs_signin) tierSkipped.push([`acct:${a.id}`, "NEEDS_SIGNIN"])
         else if (a.validation_required) tierSkipped.push([`acct:${a.id}`, "VALIDATION_REQUIRED"])
         else if (priorityOf(a) === "rest") tierSkipped.push([`acct:${a.id}`, "RESTING"])
+        // An account the router found broken takes no traffic while health is enforced.
+        else if (a.account_health?.excluded) tierSkipped.push([`acct:${a.id}`, a.account_health?.reason ? `BROKEN:${a.account_health?.reason}` : "BROKEN"])
         // A Workspace plan has no third-party models: the router skips it for them.
         else if (a.provider === "antigravity" && isWorkspacePlan(a.plan_tier) && laneOfModel(route.model) === "claude_gpt") tierSkipped.push([`acct:${a.id}`, "PLAN_NOT_INCLUDED"])
         else {
@@ -1817,7 +2090,12 @@ function routeTest(model: string, session?: string): RouteTestReport {
         }
       }
       // Priority bands first, the tier's strategy within each band.
-      cands.sort((x, y) => BAND[priorityOf(x.a)] - BAND[priorityOf(y.a)] || (t.strategy === "most_remaining" ? y.rem - x.rem : x.resetsAt - y.resetsAt))
+      cands.sort(
+        (x, y) =>
+          healthRank(x.a.account_health) - healthRank(y.a.account_health) ||
+          BAND[priorityOf(x.a)] - BAND[priorityOf(y.a)] ||
+          (t.strategy === "most_remaining" ? y.rem - x.rem : x.resetsAt - y.resetsAt),
+      )
       chain.push(...cands.map((c) => `acct:${c.a.id}`))
       skipped.push(...tierSkipped)
       tiers.push({
@@ -1899,8 +2177,28 @@ export async function demoFetch<T>(method: string, rawPath: string, body?: unkno
   const path = url.pathname
   const b = (body ?? {}) as Record<string, unknown>
   const seg = path.split("/").filter(Boolean)
+  // `?demo=health`: one test turn never reaches the router, another runs for a few seconds.
+  if (healthScenario && method === "POST" && seg.length === 4 && seg[0] === "api" && seg[1] === "accounts" && seg[3] === "probe") {
+    if (seg[2] === HEALTH_QA.unreachable) throw networkError()
+    if (seg[2] === HEALTH_QA.slow) return structuredClone(await slowProbe(HEALTH_QA.slow)) as T
+  }
   const result = handle(method, path, seg, url.searchParams, b)
   return structuredClone(result) as T
+}
+
+/** `?demo=health`: the slow test turn. `probing` while it runs (a second one answers 409), then it passes. */
+async function slowProbe(id: string): Promise<ProbeResult> {
+  const a = state.accounts.find((x) => x.id === id)
+  if (!a) throw notFound(`account \`${id}\``)
+  const h = a.account_health ?? newAccountHealth(a.provider)
+  if (h.probing) throw new ApiError(409, "conflict", PROBE_RUNNING)
+  a.account_health = { ...h, probing: true }
+  try {
+    await delay(SLOW_PROBE.ms)
+  } finally {
+    if (a.account_health) a.account_health = { ...a.account_health, probing: false }
+  }
+  return probeAccount(a)
 }
 
 function handle(method: string, path: string, seg: string[], q: URLSearchParams, b: Record<string, unknown>): unknown {
@@ -2116,8 +2414,15 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     const label = flow.label || `${flow.provider} account`
     const id = `${flow.provider.replace("_code", "")}-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}-${rid().slice(0, 3)}`
     const acct = seedAccount({ id, provider: flow.provider, label, plan: "pro", http: flow.http, buckets: flow.provider === "muse" ? [bucket("seven_day", 0, 168)] : [bucket("five_hour", 0, 5), bucket("seven_day", 0, 168)] })
+    acct.account_health = newAccountHealth(flow.provider)
     state.accounts.push(acct)
     return { result: { account_id: id, provider: flow.provider, status: "active", plan_tier: "pro", probe_error: null }, account: acct }
+  }
+  if (seg[1] === "accounts" && seg[2] && seg[3] === "probe") {
+    if (method !== "POST") throw new ApiError(405, "unsupported", "method not allowed")
+    const a = state.accounts.find((x) => x.id === seg[2])
+    if (!a) throw notFound(`account \`${seg[2]}\``)
+    return probeAccount(a)
   }
   if (seg[1] === "accounts" && seg[2] && seg[3] === "health") {
     const a = state.accounts.find((x) => x.id === seg[2])
