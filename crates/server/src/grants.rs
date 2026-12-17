@@ -335,12 +335,15 @@ struct InvalidArgumentEntry {
 ///
 /// While a cooldown runs, further reports on that pair are dropped (no
 /// escalation inside one incident); only reports after it ends count toward
-/// the next, doubled one. Clearing the pair's lock (a sign-in or the
-/// account's removal) forgets the pair at once: its reports, cooldown and
-/// strikes, even when the pause had already ended, so the next burst starts
-/// over at the first step ([`InvalidArgumentLockObserver`]). Memory is
-/// bounded: at most [`INVALID_ARGUMENT_SESSIONS`] reports per pair and
-/// `INVALID_ARGUMENT_TRACKER_CAP` pairs.
+/// the next, doubled one. Clearing the pair's lock while its pause still
+/// runs (a sign-in, the account's removal, or a clean turn on the pair,
+/// taken as proof the pair works) forgets the pair at once: its reports,
+/// cooldown and strikes, so the next burst starts over at the first step.
+/// Once the pause has run out, only a sign-in or the account's removal
+/// forgets it; a clean turn then keeps the strikes, so the next burst inside
+/// the strike memory still doubles ([`InvalidArgumentLockObserver`]).
+/// Memory is bounded: at most [`INVALID_ARGUMENT_SESSIONS`] reports per pair
+/// and `INVALID_ARGUMENT_TRACKER_CAP` pairs.
 #[derive(Debug, Default)]
 pub struct InvalidArgumentTracker {
     entries: HashMap<(String, String), InvalidArgumentEntry>,
@@ -413,8 +416,9 @@ impl InvalidArgumentTracker {
         Some(d)
     }
 
-    /// `lock` was just cleared off lock key `target`: forget the pair whose
-    /// per-model key (`acct:{id}:{model}`) it is, unless that pair's last
+    /// `lock` (still running: the observer skips one that has run out) was
+    /// just cleared off lock key `target`: forget the pair whose per-model
+    /// key (`acct:{id}:{model}`) it is, unless that pair's last
     /// cooldown was counted after the lock was installed (a cooldown being
     /// installed while the clear ran: its own lock is not the one cleared).
     pub fn lock_cleared(&mut self, target: &str, lock: &QuotaLock) {
@@ -440,7 +444,8 @@ impl InvalidArgumentTracker {
 }
 
 /// Keeps an [`InvalidArgumentTracker`] in step with the lock table: a pair is
-/// forgotten the moment its lock is cleared (see
+/// forgotten the moment its still-running lock is cleared, or a prefix over
+/// its account is (see
 /// [`InvalidArgumentTracker::lock_cleared`] and
 /// [`InvalidArgumentTracker::forget_prefix`]). Installs are ignored: the
 /// tracker installs its own pauses.
@@ -471,11 +476,17 @@ impl LockObserver for InvalidArgumentLockObserver {
             LockChange::Installed { .. } => {}
             // Per-model keys (`acct:{id}:{model}`) only: an account-wide key
             // (`acct:{id}`; account ids never hold a `:`) never names a
-            // pair, and the tracker holds nothing for other keys.
+            // pair, and the tracker holds nothing for other keys. A lock that
+            // has already run out is ignored (as `LedgerLockRecorder` does):
+            // a clean turn after the pause ended (which takes the spent lock
+            // off the table) keeps the pair's strikes, so the next burst still
+            // escalates. A sign-in or removal forgets ended cooldowns through
+            // `PrefixCleared`.
             LockChange::Cleared { target, lock } => {
-                if target
-                    .strip_prefix("acct:")
-                    .is_some_and(|rest| rest.contains(':'))
+                if lock.until > self.clock.now()
+                    && target
+                        .strip_prefix("acct:")
+                        .is_some_and(|rest| rest.contains(':'))
                 {
                     self.tracker.lock().lock_cleared(target, lock);
                 }
@@ -3328,6 +3339,57 @@ mod tests {
         left.sort();
         let pair = |a: &str, m: &str| (a.to_string(), m.to_string());
         assert_eq!(left, [pair("a", "n"), pair("b", "m")]);
+    }
+
+    #[test]
+    fn a_clean_turn_after_the_pause_ended_keeps_the_strikes() {
+        let now = Utc::now();
+        let (clock, pool, tracker) = observed_pool(now);
+        assert_eq!(
+            burst(&tracker, &pool, "a", "m"),
+            Some(INVALID_ARGUMENT_COOLDOWN_SECS)
+        );
+        // The pause runs out; a clean turn on the pair then takes the spent
+        // lock off the table (as the proxy engine does on success).
+        clock.advance(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS + 100));
+        assert!(pool.observe_success(&account_model_key("a", "m"), pool.now()));
+        assert_eq!(
+            tracker.lock().entries[&("a".to_string(), "m".to_string())].strikes,
+            1
+        );
+        // The next burst, inside the strike memory, still doubles.
+        clock.advance(Duration::seconds(100));
+        assert_eq!(
+            burst(&tracker, &pool, "a", "m"),
+            Some(2 * INVALID_ARGUMENT_COOLDOWN_SECS)
+        );
+    }
+
+    #[test]
+    fn a_clean_turn_during_a_live_pause_resets_the_strikes() {
+        let now = Utc::now();
+        let (clock, pool, tracker) = observed_pool(now);
+        assert_eq!(
+            burst(&tracker, &pool, "a", "m"),
+            Some(INVALID_ARGUMENT_COOLDOWN_SECS)
+        );
+        // A clean turn while the pause still runs lifts it: proof the pair
+        // works, so its strikes are forgotten with it.
+        clock.advance(Duration::seconds(100));
+        assert!(pool.observe_success(&account_model_key("a", "m"), pool.now()));
+        assert!(
+            pool.locks()
+                .get(&account_model_key("a", "m"), pool.now())
+                .is_none()
+        );
+        assert!(tracker.lock().entries.is_empty());
+        // The next burst, past where the pause would have ended and well
+        // inside the strike memory, starts over at the base cooldown.
+        clock.advance(Duration::seconds(INVALID_ARGUMENT_COOLDOWN_SECS));
+        assert_eq!(
+            burst(&tracker, &pool, "a", "m"),
+            Some(INVALID_ARGUMENT_COOLDOWN_SECS)
+        );
     }
 
     #[test]
