@@ -19,6 +19,7 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::LockKind;
+use pill_router_core::usage::UsageRecord;
 use pill_router_core::{AccountConfig, ManualClock, SubscriptionProvider};
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ErrorKind, ExecContext, ExecError, StreamEvent,
@@ -348,6 +349,82 @@ async fn a_target_that_may_serve_now_removes_the_header() {
     assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (1, 2));
 }
 
+/// An Anthropic stream that ends a genuine empty turn: `end_turn` with zero
+/// output tokens. An empty completion sets no lock, strike or breaker
+/// failure, so the target that sent it may serve again at once.
+const EMPTY_END_TURN_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// 4b. An API target that failed without a lock (an empty completion) may
+///     serve now: the other target's lock is no hint.
+#[tokio::test]
+async fn an_api_target_that_failed_without_a_lock_may_serve_now_so_no_hint() {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    sse(EMPTY_END_TURN_SSE)
+                }
+            }
+        }),
+    );
+    let url = spawn(app).await;
+    let clock = ManualClock::new(Utc::now());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[api_providers]]
+            id = "a"
+            dialect = "anthropic_messages"
+            base_url = "{url}"
+
+            [[api_providers]]
+            id = "b"
+            dialect = "anthropic_messages"
+            base_url = "{url}"
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["a", "b"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock)),
+            ..Default::default()
+        },
+    );
+    h.add_key("a", "sk-test-retry-after-000003");
+    h.add_key("b", "sk-test-retry-after-000004");
+    // `b` is out for 4s; `a` answers an empty completion, which leaves it
+    // free. A hint of 4 would send the client away while `a` could serve.
+    h.router.observe_rejection(
+        &format!("api:b:{MODEL}"),
+        LockKind::Transient,
+        Some(secs(4)),
+        None,
+        "overloaded",
+    );
+    // Not `/v1/responses/compact`: an `anthropic_messages` provider has no
+    // compaction URL, so it would never reach the upstream.
+    let paths = ["/v1/messages", "/v1/chat/completions", "/v1/responses"];
+    for (i, path) in paths.into_iter().enumerate() {
+        let (_, body) = chat_requests(MODEL)
+            .into_iter()
+            .find(|(p, _)| *p == path)
+            .unwrap();
+        let (st, hd, b) = h.post(path, body).await;
+        let body = String::from_utf8_lossy(&b).to_string();
+        assert_all_failed(st, &body);
+        assert_eq!(hint(&hd), None, "{path}: {body}");
+        assert_eq!(rec.count(), i + 1, "{path}: only `a` is tried");
+    }
+}
+
 /// 5. A target nothing brings back (disabled) is ignored.
 #[tokio::test]
 async fn a_target_that_never_serves_is_ignored() {
@@ -385,6 +462,24 @@ async fn an_unknown_quota_reset_blocks_the_header_and_a_known_one_counts() {
     exhaust(&e.h, "b", Some(now + secs(120)));
     let (_, hd, _) = ask(&e.h).await;
     assert_eq!(hint(&hd), Some((90, 90000)));
+    // Out of quota and locked as well: free only once both have ended,
+    // whether the lock is on the account or on this model.
+    exhaust(&e.h, "b", Some(now + secs(10)));
+    e.h.router
+        .observe_rejection("acct:b", LockKind::Transient, Some(secs(30)), None, "429");
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((30, 30000)));
+    e.h.router.observe_rejection(
+        &format!("acct:b:{MODEL}"),
+        LockKind::Transient,
+        Some(secs(45)),
+        None,
+        "429",
+    );
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((45, 45000)));
     assert_eq!(e.backend.calls("b"), 0);
 }
 
@@ -393,9 +488,13 @@ async fn an_unknown_quota_reset_blocks_the_header_and_a_known_one_counts() {
 /// exhaustion counts its reset.
 #[tokio::test]
 async fn a_tried_account_counts_as_the_planner_will_see_it() {
-    let e = env(&[("a", "")]);
+    let e = env(&[("a", ""), ("b", "")]);
     // Polled, so the sign-in flag lands on its quota.
     let now = e.h.router.now();
+    // `b` is out for 7s: the hint, once signed-out `a` counts as never
+    // (an unknown time for `a` would send none).
+    e.h.router
+        .observe_rejection("acct:b", LockKind::Transient, Some(secs(7)), None, "429");
     let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, now);
     q.upsert_bucket(QuotaBucket::new(
         BucketKey::new(BucketKind::FiveHour),
@@ -407,10 +506,11 @@ async fn a_tried_account_counts_as_the_planner_will_see_it() {
     let (st, hd, body) = ask(&e.h).await;
     assert_all_failed(st, &body);
     assert!(e.h.router.locks().get("acct:a", now).is_some(), "locked");
-    assert_eq!(hint(&hd), None);
+    assert_eq!(hint(&hd), Some((7, 7000)));
     let (st, hd, body) = ask(&e.h).await;
     assert_no_capacity(st, &body);
-    assert_eq!(hint(&hd), None);
+    assert_eq!(hint(&hd), Some((7, 7000)));
+    assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (1, 0));
 
     let e = env(&[("a", "")]);
     let now = e.h.router.now();
@@ -519,6 +619,78 @@ async fn an_open_breaker_names_when_it_closes() {
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), Some((14, 14000)));
     assert_eq!(rec.count(), 1, "the breaker kept it from upstream");
+}
+
+/// A spend cap names the next UTC day only once spend already recorded has
+/// reached it. Refused because of reservations still in flight, the
+/// provider may serve again within seconds: no hint.
+#[tokio::test]
+async fn a_spend_cap_counts_only_on_recorded_spend() {
+    // Noon, so the UTC day never rolls over mid-test.
+    let noon = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
+    let clock = ManualClock::new(noon.and_utc());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[api_providers]]
+            id = "capped"
+            dialect = "anthropic_messages"
+            base_url = "http://127.0.0.1:9"
+            daily_cap_usd = 0.01
+
+            [[api_providers]]
+            id = "q"
+            dialect = "anthropic_messages"
+            base_url = "http://127.0.0.1:9"
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["capped", "q"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock)),
+            ..Default::default()
+        },
+    );
+    h.add_key("capped", "sk-test-retry-after-000005");
+    h.add_key("q", "sk-test-retry-after-000006");
+    h.router.observe_rejection(
+        &format!("api:q:{MODEL}"),
+        LockKind::Transient,
+        Some(secs(7)),
+        None,
+        "429",
+    );
+    let cfg = h.state.config.current();
+    let capped = cfg.api_provider("capped").unwrap();
+
+    // In-flight reservations fill the cap; nothing is recorded yet.
+    let held = h.state.pool.admit(capped, MODEL, 0.01).unwrap();
+    assert_eq!(h.state.pool.spend_today("capped"), 0.0);
+    let (st, hd, body) = ask(&h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), None);
+    drop(held);
+
+    // Recorded spend reaches the cap: the next UTC day (hours away, so
+    // never a hint itself), which the locked target's earlier end beats.
+    h.state
+        .ledger
+        .record(&UsageRecord {
+            ts: h.router.now(),
+            model: MODEL.into(),
+            target: "api:capped".into(),
+            requests: 1,
+            actual_api_usd: 0.02,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(h.state.pool.spend_today("capped") >= 0.01);
+    let (st, hd, body) = ask(&h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((7, 7000)));
 }
 
 /// 10. For every client dialect the 503 body is byte-for-byte the one sent

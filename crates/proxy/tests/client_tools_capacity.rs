@@ -21,7 +21,7 @@ use pill_router_core::routing::{
     AffinityDecision, LockKind, SessionKey, SessionKeySource, account_model_key,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
-use pill_router_core::{OAuthCredential, SubscriptionProvider};
+use pill_router_core::{ManualClock, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::CreditWarningKind;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -94,6 +94,16 @@ fn plan_refusal() -> (u16, Value) {
 /// Accounts [`OAUTH`] (enabled or not) and [`ACP`] in one Claude Code
 /// subscription tier, then an optional API tier of [`API`].
 fn harness(anthropic: &str, oauth_enabled: bool, api: Option<&str>) -> Harness {
+    harness_with(anthropic, oauth_enabled, api, HarnessOpts::default())
+}
+
+/// [`harness`] with options (a manual clock).
+fn harness_with(
+    anthropic: &str,
+    oauth_enabled: bool,
+    api: Option<&str>,
+    opts: HarnessOpts,
+) -> Harness {
     let mut toml = format!(
         r#"
         [pollers]
@@ -135,7 +145,7 @@ fn harness(anthropic: &str, oauth_enabled: bool, api: Option<&str>) -> Harness {
         "#
         ));
     }
-    let h = Harness::new(&toml);
+    let h = Harness::with(&toml, opts);
     if api.is_some() {
         h.add_key(API, "sk-test-tools-api-000000001");
     }
@@ -287,10 +297,22 @@ fn retry_hint(hd: &HeaderMap) -> Option<(u64, u64)> {
 
 #[tokio::test]
 async fn the_client_tools_503_names_when_a_tool_capable_target_frees_up() {
+    // On a manual clock, so the times are exact however slow the reply.
+    let on_clock = |anthropic: &str| {
+        harness_with(
+            anthropic,
+            true,
+            None,
+            HarnessOpts {
+                clock: Some(Arc::new(ManualClock::new(Utc::now()))),
+                ..Default::default()
+            },
+        )
+    };
     // The ACP-only account is free but cannot run the tools: only the
     // locked HTTP OAuth account counts.
     let (anthropic, rec, _) = anthropic_mock().await;
-    let h = harness(&anthropic, true, None);
+    let h = on_clock(&anthropic);
     let now = h.router.now();
     h.router.locks().observe_rejection(
         "acct:oauth-acct",
@@ -301,16 +323,14 @@ async fn the_client_tools_503_names_when_a_tool_capable_target_frees_up() {
     );
     let (st, hd, body) = ask(&h).await;
     assert_retryable_503(&h, st, &body, "acct:oauth-acct", PRIVATE_REASON);
-    let (s, ms) = retry_hint(&hd).expect("a hint");
-    assert_eq!(s, 7, "{ms}");
-    assert!((6000..=7000).contains(&ms), "{ms}");
+    assert_eq!(retry_hint(&hd), Some((7, 7000)));
     assert_eq!(rec.count(), 0);
 
     // The HTTP OAuth account is tried and fails (locked 5s); the ACP-only
     // account, locked for less, cannot run the tools: its earlier end is no
     // hint for this request's generic 503.
     let (anthropic, rec, fail) = anthropic_mock().await;
-    let h = harness(&anthropic, true, None);
+    let h = on_clock(&anthropic);
     *fail.lock().unwrap() = Some((
         500,
         json!({"type": "error", "error": {"type": "api_error", "message": "boom"}}),
@@ -327,9 +347,7 @@ async fn the_client_tools_503_names_when_a_tool_capable_target_frees_up() {
     assert_eq!(st, 503, "{body}");
     assert!(body.contains("every target failed"), "{body}");
     assert_eq!(rec.count(), 1);
-    let (s, ms) = retry_hint(&hd).expect("a hint");
-    assert_eq!(s, 5, "{ms}");
-    assert!((4000..=5000).contains(&ms), "{ms}");
+    assert_eq!(retry_hint(&hd), Some((5, 5000)));
 
     // Locked an hour: past the cap, no hint.
     let (anthropic, _, _) = anthropic_mock().await;

@@ -4866,7 +4866,8 @@ pub(crate) fn local_retry_after(
 /// lock and any quota exhaustion have all run out. A hard pair lock (a plan
 /// refusal) or another cause no clock lifts (sign-in, validation) is never;
 /// an exhaustion with no known reset, or nothing holding it at all (it may
-/// serve again at any moment), is unknown.
+/// serve again at any moment), is unknown. Health (`BROKEN`) and resting are
+/// not checked, so the time can only come early, never late.
 fn account_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> RetryAt {
     let now = state.router.now();
     let locks = state.router.locks();
@@ -4915,7 +4916,11 @@ fn api_retry_at(state: &ProxyState, p: &ApiProviderConfig, upstream_model: &str)
 
 /// When an API provider the pool refused to admit can serve again: an open
 /// breaker's end (unknown while a half-open probe is in flight), the next
-/// UTC day or month for a spend cap, never when disabled or keyless.
+/// UTC day or month for a spend cap that recorded spend alone has reached
+/// (unknown when in-flight reservations make up the difference), never when
+/// disabled. `SkipReason::NoKeys` is mapped to never but the pool never
+/// builds it: a keyless provider is admitted, fails without a lock and then
+/// counts as unknown through [`api_retry_at`].
 fn admit_retry_at(
     state: &ProxyState,
     p: &ApiProviderConfig,
@@ -4929,10 +4934,21 @@ fn admit_retry_at(
             .pool
             .breaker_open_until(&p.id, upstream_model)
             .map_or(RetryAt::Unknown, RetryAt::At),
-        SkipReason::DailyCap => RetryAt::At(start_of_day(now) + ChronoDuration::days(1)),
-        SkipReason::MonthlyCap => RetryAt::At(start_of_month(
-            start_of_month(now) + ChronoDuration::days(32),
-        )),
+        // With no reservation in flight the pool refuses only once recorded
+        // spend has reached the cap (`over_cap`); any other refusal comes
+        // from in-flight reservations, which can settle within seconds.
+        SkipReason::DailyCap => match p.daily_cap_usd {
+            Some(cap) if state.pool.spend_today(&p.id) >= cap => {
+                RetryAt::At(start_of_day(now) + ChronoDuration::days(1))
+            }
+            _ => RetryAt::Unknown,
+        },
+        SkipReason::MonthlyCap => match p.monthly_cap_usd {
+            Some(cap) if state.pool.spend_month(&p.id) >= cap => RetryAt::At(start_of_month(
+                start_of_month(now) + ChronoDuration::days(32),
+            )),
+            _ => RetryAt::Unknown,
+        },
     }
 }
 

@@ -766,7 +766,20 @@ impl ModelPoolRouter {
                         };
                         if !elig.eligible {
                             let r = elig.reason.clone().unwrap_or_else(|| "INELIGIBLE".into());
-                            skipped_retry.push((key.clone(), RetryAt::of_ineligible(&elig)));
+                            // A known reset frees it only once its locks
+                            // have run out too.
+                            let retry = match RetryAt::of_ineligible(&elig) {
+                                RetryAt::At(t) => RetryAt::At(
+                                    self.locks
+                                        .get(&key, now)
+                                        .map(|l| l.until)
+                                        .into_iter()
+                                        .chain(model_lock.as_ref().map(|l| l.until))
+                                        .fold(t, DateTime::max),
+                                ),
+                                other => other,
+                            };
+                            skipped_retry.push((key.clone(), retry));
                             skipped.push((key.clone(), r.clone()));
                             excluded.insert(key, r);
                             continue;
