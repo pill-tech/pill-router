@@ -285,10 +285,11 @@ pub enum RouteError {
     NoCapacity {
         model: String,
         skipped: Vec<(String, String)>,
-        /// [`RetryFloor::earliest`] of every skipped target (derived from
-        /// `skipped_retry`): when one of them can serve again, if known.
-        /// Operator views only; the proxy's `Retry-After` reads
-        /// `skipped_retry`, filtered by the request's shape.
+        /// [`RetryFloor::earliest`] of every skipped target: when one of
+        /// them can serve again, if known. Derived from `skipped_retry` and
+        /// kept for the serialized form only; no operator view reads it. The
+        /// proxy's `Retry-After` reads `skipped_retry`, filtered by the
+        /// request's shape.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_at: Option<DateTime<Utc>>,
         /// When each skipped target can serve again, in skip order, as on

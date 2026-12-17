@@ -915,7 +915,7 @@ const BREAKER_1_20: &str = "[api_providers.breaker]\nfailure_threshold = 1\ncool
 
 /// A1. One 500 locks the model 5s and opens its breaker 20s. The planner
 ///     skips it as locked: the plan-time hint waits for the breaker too
-///     (v1 said 4 here, then a second 503 said 14).
+///     (the lock alone says 4 here, then a second 503 would say 15).
 #[tokio::test]
 async fn a_plan_time_api_lock_waits_for_its_open_breaker() {
     let (url, rec) = failing_upstream(500, None).await;
@@ -958,7 +958,8 @@ async fn a_plan_time_api_lock_past_its_breaker_names_the_lock() {
 }
 
 /// A3. The final 503 merges a plan-skipped provider (lock 5s inside a 20s
-///     breaker) with a tried one (429, `Retry-After: 25`): 20 (v1: 5).
+///     breaker) with a tried one (429, `Retry-After: 25`): 20 (the lock
+///     alone says 5).
 #[tokio::test]
 async fn all_targets_failed_counts_the_breaker_of_a_plan_skipped_provider() {
     let (q_url, q_rec) = failing_upstream(429, Some(25)).await;

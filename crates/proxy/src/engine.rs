@@ -262,6 +262,17 @@ fn is_claude_code_http_oauth(acct: &AccountConfig) -> bool {
         && crate::oauth::http_oauth_allowed(acct).is_ok()
 }
 
+/// The floor a subscription account's tried time goes to: the Claude Code
+/// HTTP OAuth accounts' own (`claude_oauth`), counted only when no shape
+/// refusal came, else the request's.
+fn tried_floor<'f>(
+    claude_oauth: bool,
+    retry: &'f mut RetryFloor,
+    cc_oauth_retry: &'f mut RetryFloor,
+) -> &'f mut RetryFloor {
+    if claude_oauth { cc_oauth_retry } else { retry }
+}
+
 /// What this request's shape rules out, for the `Retry-After` of a local
 /// `503`: a plan-skipped target counts only if it could serve this request
 /// once it is back in service.
@@ -276,16 +287,27 @@ pub(crate) struct RequestShape {
 
 impl RequestShape {
     /// Whether target `key`, skipped by the plan for `why`, could serve a
-    /// request of this shape once it is back in service.
+    /// request of this shape once it is back in service. With client
+    /// `tools`, only a target that can run them ([`can_run_client_tools`]).
+    /// After a Claude Code HTTP OAuth shape refusal, no subscription account
+    /// that is a Claude Code HTTP OAuth account (each would refuse alike) or
+    /// that has no HTTP OAuth at all (a harness declines that shape; an
+    /// unknown account counts as one): other providers' HTTP OAuth accounts
+    /// and API providers still count.
     pub(crate) fn may_serve(&self, cfg: &RouterConfig, key: &str, why: &str) -> bool {
         if self.client_tools && !can_run_client_tools(cfg, key, why) {
             return false;
         }
-        !(self.claude_oauth_refused
-            && key
-                .strip_prefix("acct:")
-                .and_then(|id| cfg.account(id))
-                .is_some_and(is_claude_code_http_oauth))
+        if !self.claude_oauth_refused {
+            return true;
+        }
+        match key.strip_prefix("acct:") {
+            Some(id) => {
+                can_run_client_tools(cfg, key, why)
+                    && !cfg.account(id).is_some_and(is_claude_code_http_oauth)
+            }
+            None => true,
+        }
     }
 }
 
@@ -5188,6 +5210,10 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // When each target this request tried or passed over can serve again,
     // for the `Retry-After` of a final 503 (see [`local_retry_after`]).
     let mut retry = RetryFloor::default();
+    // The same for the Claude Code HTTP OAuth accounts tried before any
+    // shape refusal: they count only if none came (each would refuse a
+    // refused shape alike), so they join `retry` only at the final 503s.
+    let mut cc_oauth_retry = RetryFloor::default();
     for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
@@ -5216,7 +5242,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     // Claude Code HTTP OAuth: every such account would refuse
                     // it alike. Skip without a request, lock or error event.
                     if claude_oauth && claude_oauth_transport_refused {
-                        retry.note(RetryAt::Never);
+                        cc_oauth_retry.note(RetryAt::Never);
                         if is_sticky {
                             engine.note_sticky_fail(RouteSwitchReason::FailoverAttemptError);
                         }
@@ -5243,7 +5269,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 failed_sub.get_or_insert_with(|| acct.id.clone());
                             }
                             last = format!("{key} stayed locked past the wait budget");
-                            retry.note(account_retry_at(state, acct, &plan.model));
+                            tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry)
+                                .note(account_retry_at(state, acct, &plan.model));
                             other_retryable |= !claude_oauth;
                             continue;
                         }
@@ -5263,7 +5290,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             failed_sub.get_or_insert_with(|| acct.id.clone());
                         }
                         last = l.reason.clone();
-                        retry.note(RetryAt::Never);
+                        tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry)
+                            .note(RetryAt::Never);
                         unsupported.insert(key, l.reason);
                         if client_tools {
                             tool_refusals += 1;
@@ -5319,7 +5347,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             Outcome::ModelUnsupported { response, reason } => {
                                 last_unsupported = Some(response);
                                 last = reason.clone();
-                                retry.note(RetryAt::Never);
+                                tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry)
+                                    .note(RetryAt::Never);
                                 unsupported.insert(key.clone(), reason);
                                 if client_tools {
                                     tool_refusals += 1;
@@ -5330,7 +5359,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             // stop once the cap is reached.
                             Outcome::Empty(e) => {
                                 other_retryable |= !claude_oauth;
-                                retry.note(account_retry_at(state, acct, &plan.model));
+                                tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry)
+                                    .note(account_retry_at(state, acct, &plan.model));
                                 empty_attempts += 1;
                                 if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                     return empty_completion_response(
@@ -5374,7 +5404,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         }
                         // Only a failure that moves on (`Outcome::Next`)
                         // gets here; its retry, if any, is behind us.
-                        retry.note(account_retry_at(state, acct, &plan.model));
+                        tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry)
+                            .note(account_retry_at(state, acct, &plan.model));
                         break;
                     }
                 }
@@ -5514,6 +5545,11 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         client_tools,
         claude_oauth_refused: claude_oauth_transport_refused,
     };
+    // The Claude Code HTTP OAuth accounts tried here count toward both
+    // final 503s below only when none refused the request's shape.
+    if !claude_oauth_transport_refused {
+        retry.merge(cc_oauth_retry);
+    }
     if tool_skips > 0 && tool_skips + tool_refusals == considered {
         let tool_capable_out = tool_capable_skips(&cfg, &skipped, &chain);
         if tool_capable_out.is_empty() {
@@ -5572,9 +5608,10 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         &format!("every target failed; last error: {last}"),
     );
     // The targets the plan passed over (only those that could run the
-    // request's client-side tools, if it has any, and no Claude Code HTTP
-    // OAuth account once one refused its shape), with those tried: a
-    // waiting sticky lead keeps its skip in its tier, but it was tried.
+    // request's client-side tools, if it has any, and once one refused its
+    // shape no Claude Code HTTP OAuth account and no account reachable only
+    // through a harness), with those tried: a waiting sticky lead keeps its
+    // skip in its tier, but it was tried.
     let tool_capable = client_tools.then(|| tool_capable_skips(&cfg, &skipped, &chain));
     retry.merge(skipped_floor(
         state,
@@ -7293,9 +7330,12 @@ mod tests {
         .unwrap();
         let locked = "LOCKED:Transient:429";
         // (key, why, [no tools, tools] x [not refused, refused]).
-        let table: [(&str, &str, [[bool; 2]; 2]); 5] = [
-            // ACP-only: no tools; a Claude Code refusal is over HTTP only.
-            ("acct:acp", locked, [[true, true], [false, false]]),
+        let table: [(&str, &str, [[bool; 2]; 2]); 6] = [
+            // ACP-only: no tools; out once one refused (a harness declines
+            // every shape Anthropic refuses over HTTP OAuth).
+            ("acct:acp", locked, [[true, false], [false, false]]),
+            // An unknown account counts as harness-only.
+            ("acct:gone", locked, [[true, false], [false, false]]),
             // Claude Code HTTP OAuth: tools yes; out once one refused.
             ("acct:cc", locked, [[true, false], [true, false]]),
             // Another provider's HTTP OAuth: tools yes; never refused.

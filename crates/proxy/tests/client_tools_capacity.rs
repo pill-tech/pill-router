@@ -60,23 +60,48 @@ async fn anthropic_mock() -> (String, Recorder, Failure) {
                     if let Some((status, body)) = fail {
                         return json_resp(status, body);
                     }
-                    json_resp(
-                        200,
-                        json!({
-                            "id": "msg_ok",
-                            "type": "message",
-                            "role": "assistant",
-                            "model": MODEL,
-                            "content": [{"type": "text", "text": "ok"}],
-                            "stop_reason": "end_turn",
-                            "usage": {"input_tokens": 3, "output_tokens": 2}
-                        }),
-                    )
+                    json_resp(200, ok_reply())
                 }
             }
         }),
     );
     (spawn(app).await, rec, fail)
+}
+
+/// A normal Anthropic Messages reply.
+fn ok_reply() -> Value {
+    json!({
+        "id": "msg_ok",
+        "type": "message",
+        "role": "assistant",
+        "model": MODEL,
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 2}
+    })
+}
+
+/// A mock Anthropic `/v1/messages` answering its calls in order with
+/// `replies` (status and body), then normally once they run out.
+async fn anthropic_sequence_mock(replies: Vec<(u16, Value)>) -> (String, Recorder) {
+    let rec = Recorder::default();
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                let next = queue.lock().unwrap().pop_front();
+                async move {
+                    rec.record(&h, &b);
+                    let (status, body) = next.unwrap_or_else(|| (200, ok_reply()));
+                    json_resp(status, body)
+                }
+            }
+        }),
+    );
+    (spawn(app).await, rec)
 }
 
 /// The upstream's plan refusal: the model is not on the account's plan.
@@ -158,12 +183,16 @@ fn harness_with(
 }
 
 fn store_oauth_credential(h: &Harness) {
+    store_oauth_credential_for(h, OAUTH);
+}
+
+fn store_oauth_credential_for(h: &Harness, id: &str) {
     let cred = OAuthCredential {
-        access_token: "at-client-tools-test".into(),
+        access_token: format!("at-client-tools-test-{id}").into(),
         account_ref: Some("org-test".into()),
         ..Default::default()
     };
-    h.db.set_account_credential(&h.vault, OAUTH, &cred.to_secret(), None)
+    h.db.set_account_credential(&h.vault, id, &cred.to_secret(), None)
         .unwrap();
 }
 
@@ -684,7 +713,8 @@ fn assert_plan_time_503(st: u16, body: &str) {
 
 /// B1 + B3. Plan time, every target out: a tools request counts only the
 /// targets that could run its tools, so the ACP-only account's 5s lock is
-/// no hint (v1 said 5); the same route without tools still says 5.
+/// no hint (the lock alone says 5); the same route without tools still
+/// says 5.
 #[tokio::test]
 async fn plan_time_hint_for_tools_counts_only_tool_capable_targets() {
     let (anthropic, rec, _) = anthropic_mock().await;
@@ -759,18 +789,31 @@ const SECOND: &str = "second-acct";
 /// ACP-only) in one strict-priority tier, then the API tier [`API`], on a
 /// manual clock.
 fn refusal_harness(anthropic: &str, second_http_oauth: bool) -> Harness {
-    let toml = format!(
+    claude_code_harness(anthropic, &[(OAUTH, true), (SECOND, second_http_oauth)])
+}
+
+/// Claude Code `accounts` (id, HTTP OAuth opted in) in one strict-priority
+/// tier, in order, then the API tier [`API`], on a manual clock. Each HTTP
+/// OAuth account has a stored credential.
+fn claude_code_harness(anthropic: &str, accounts: &[(&str, bool)]) -> Harness {
+    let mut toml = format!(
         r#"
         [pollers]
         anthropic_base_url = "{anthropic}"
+        "#
+    );
+    for (id, http_oauth) in accounts {
+        toml.push_str(&format!(
+            r#"
         [[accounts]]
-        id = "{OAUTH}"
+        id = "{id}"
         provider = "claude_code"
-        http_oauth_enabled = true
-        [[accounts]]
-        id = "{SECOND}"
-        provider = "claude_code"
-        http_oauth_enabled = {second_http_oauth}
+        http_oauth_enabled = {http_oauth}
+        "#
+        ));
+    }
+    toml.push_str(&format!(
+        r#"
         [[api_providers]]
         id = "{API}"
         dialect = "anthropic_messages"
@@ -783,7 +826,7 @@ fn refusal_harness(anthropic: &str, second_http_oauth: bool) -> Harness {
         [[models.tiers]]
         target = {{ kind = "api_provider_pool", providers = ["{API}"] }}
         "#
-    );
+    ));
     let h = Harness::with(
         &toml,
         HarnessOpts {
@@ -792,11 +835,13 @@ fn refusal_harness(anthropic: &str, second_http_oauth: bool) -> Harness {
         },
     );
     h.add_key(API, "sk-test-tools-api-000000002");
-    for id in [OAUTH, SECOND] {
+    for (id, http_oauth) in accounts {
         h.db.upsert_account(id, SubscriptionProvider::ClaudeCode, "", "active")
             .unwrap();
+        if *http_oauth {
+            store_oauth_credential_for(&h, id);
+        }
     }
-    store_oauth_credential(&h);
     h
 }
 
@@ -821,7 +866,8 @@ fn assert_all_failed_503(st: u16, body: &str) {
 
 /// C1 + C2. After the first Claude Code HTTP OAuth account's shape refusal,
 /// the plan-skipped Claude Code HTTP OAuth account (5s) would refuse alike:
-/// only the API provider (60s) counts, with or without tools (v1 said 5).
+/// only the API provider (60s) counts, with or without tools (the sibling's
+/// lock alone says 5).
 #[tokio::test]
 async fn after_a_claude_oauth_shape_refusal_its_siblings_are_no_hint() {
     for (label, req) in [
@@ -845,10 +891,12 @@ async fn after_a_claude_oauth_shape_refusal_its_siblings_are_no_hint() {
     }
 }
 
-/// C3. An ACP-only Claude Code account is not refused with them: its 5s
-/// lock still counts.
+/// C3. An ACP-only Claude Code account (5s) is no hint after the refusal
+/// either: its harness declines every shape Anthropic refuses over HTTP
+/// OAuth (a body that does not parse, here), so only the API provider (60s)
+/// counts.
 #[tokio::test]
-async fn after_a_claude_oauth_shape_refusal_acp_only_accounts_still_count() {
+async fn after_a_claude_oauth_shape_refusal_harness_only_accounts_are_no_hint() {
     let (anthropic, rec, fail) = anthropic_mock().await;
     *fail.lock().unwrap() = Some(terse_429());
     let h = refusal_harness(&anthropic, false);
@@ -856,12 +904,12 @@ async fn after_a_claude_oauth_shape_refusal_acp_only_accounts_still_count() {
     lock_for(&h, &format!("api:{API}"), 60);
     let (st, hd, body) = post_messages(&h, unparseable_request()).await;
     assert_all_failed_503(st, &body);
-    assert_eq!(retry_hint(&hd), Some((5, 5000)));
+    assert_eq!(retry_hint(&hd), Some((60, 60000)));
     assert_eq!(rec.count(), 1);
 }
 
 /// C4. No refusal: the first account fails without a lock (an empty
-/// completion), so it may serve at any moment: no header, as in v1.
+/// completion), so it may serve at any moment: no header.
 #[tokio::test]
 async fn without_a_refusal_a_lockless_failure_still_sends_no_header() {
     let (anthropic, rec, fail) = anthropic_mock().await;
@@ -885,4 +933,75 @@ async fn without_a_refusal_a_lockless_failure_still_sends_no_header() {
     assert_eq!(retry_hint(&hd), None);
     assert_eq!(rec.count(), 1);
     assert!(errors_of_kind(&h, "oauth_terse_429_unfallbackable").is_empty());
+}
+
+/// An upstream `500`: a transient failure, which locks the account for the
+/// default 5s.
+fn upstream_500() -> (u16, Value) {
+    (
+        500,
+        json!({"type": "error", "error": {"type": "api_error", "message": "Internal error"}}),
+    )
+}
+
+/// C4a and C4b: no refusal. The first Claude Code HTTP OAuth account fails
+/// with a 500 (5s lock), the plan-skipped one beside it is locked
+/// `second_secs`, the API provider 60s: the hint is `want`.
+async fn assert_no_refusal_hint(second_secs: i64, want: (u64, u64)) {
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    *fail.lock().unwrap() = Some(upstream_500());
+    let h = refusal_harness(&anthropic, true);
+    lock_for(&h, &format!("acct:{SECOND}"), second_secs);
+    lock_for(&h, &format!("api:{API}"), 60);
+    let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
+    assert_all_failed_503(st, &body);
+    assert_eq!(retry_hint(&hd), Some(want));
+    assert_eq!(rec.count(), 1);
+    assert!(
+        h.router
+            .locks()
+            .get(&format!("acct:{OAUTH}"), h.router.now())
+            .is_some(),
+        "the 500 locked the tried account"
+    );
+    assert!(errors_of_kind(&h, "oauth_terse_429_unfallbackable").is_empty());
+}
+
+/// C4a. Without a refusal, a plan-skipped Claude Code HTTP OAuth account
+/// counts: it frees up first (3s).
+#[tokio::test]
+async fn without_a_refusal_a_skipped_claude_oauth_account_counts() {
+    assert_no_refusal_hint(3, (3, 3000)).await;
+}
+
+/// C4b. Without a refusal, a tried Claude Code HTTP OAuth account counts:
+/// its 5s lock ends before the skipped one's 10s.
+#[tokio::test]
+async fn without_a_refusal_a_tried_claude_oauth_account_counts() {
+    assert_no_refusal_hint(10, (5, 5000)).await;
+}
+
+/// C5. A Claude Code HTTP OAuth account fails first (500, 5s lock), then the
+/// next refuses the request's shape: the first would refuse it alike, so
+/// its 5s is no hint either; only the API provider (60s) counts.
+#[tokio::test]
+async fn a_claude_oauth_account_tried_before_the_refusal_is_no_hint() {
+    let (anthropic, rec) = anthropic_sequence_mock(vec![upstream_500(), terse_429()]).await;
+    let h = claude_code_harness(&anthropic, &[(OAUTH, true), (SECOND, true)]);
+    lock_for(&h, &format!("api:{API}"), 60);
+    let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
+    assert_all_failed_503(st, &body);
+    assert_eq!(retry_hint(&hd), Some((60, 60000)));
+    assert_eq!(rec.count(), 2, "both accounts are called once");
+    assert!(
+        h.router
+            .locks()
+            .get(&format!("acct:{OAUTH}"), h.router.now())
+            .is_some(),
+        "the 500 locked the first account"
+    );
+    assert_eq!(
+        errors_of_kind(&h, "oauth_terse_429_unfallbackable").len(),
+        1
+    );
 }
