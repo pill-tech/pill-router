@@ -16,6 +16,10 @@ pub enum ControlError {
     Upstream(String),
     #[error("{0}")]
     Internal(String),
+    /// The operation does not exist for this target (e.g. no validation
+    /// probe for a provider).
+    #[error("{0}")]
+    NotImplemented(String),
 }
 
 impl ControlError {
@@ -27,6 +31,7 @@ impl ControlError {
             ControlError::Conflict(_) => "conflict",
             ControlError::Upstream(_) => "upstream_error",
             ControlError::Internal(_) => "internal_error",
+            ControlError::NotImplemented(_) => "not_implemented",
         }
     }
 
@@ -38,6 +43,7 @@ impl ControlError {
             ControlError::Conflict(_) => 409,
             ControlError::Upstream(_) => 502,
             ControlError::Internal(_) => 500,
+            ControlError::NotImplemented(_) => 501,
         }
     }
 }

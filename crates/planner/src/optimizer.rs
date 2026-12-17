@@ -981,6 +981,15 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         a.active = false;
         a.plan_excluded = true;
     }
+    // A broken account health excludes serves nothing, like a resting one:
+    // no demand, no grant redeemed, and none of its resets counts as an
+    // unlock of the pool.
+    for a in accounts
+        .iter_mut()
+        .filter(|a| input.health_excluded.contains(&a.id))
+    {
+        a.active = false;
+    }
     let grants = attach_grants(&accounts, &input.grants);
     let world = World {
         start: now,

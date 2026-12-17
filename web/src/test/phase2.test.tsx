@@ -488,11 +488,19 @@ describe("activity log", () => {
     expect(within(list).getAllByRole("listitem")).toHaveLength(15)
     expect(calls.some((c) => c.url === "/api/events?limit=15")).toBe(true)
     const filters = within(sec).getByRole("group", { name: "Recent activity: show" })
-    expect(within(filters).getAllByRole("button").map((b) => b.textContent)).toEqual(["All", "Switches", "Quota locks", "Resets", "Paid API", "Sign-ins", "Controls"])
+    expect(within(filters).getAllByRole("button").map((b) => b.textContent)).toEqual(["All", "Switches", "Quota locks", "Resets", "Paid API", "Sign-ins", "Controls", "Health"])
     await user.click(within(sec).getByRole("button", { name: "Show more recent activity" }))
     await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(15))
     const more = calls.find((c) => c.url.startsWith("/api/events?limit=15&before_id="))
     expect(more).toBeDefined()
+    // Page back until the demo history runs out.
+    for (let i = 0; i < 10; i++) {
+      const btn = within(sec).queryByRole("button", { name: "Show more recent activity" })
+      if (!btn) break
+      const n = within(list).getAllByRole("listitem").length
+      await user.click(btn)
+      await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(n))
+    }
     // Newest first, no repeats.
     const all = (await demoFetch<ActivityEventsPage>("GET", "/api/events?limit=200")).events
     expect(within(list).getAllByRole("listitem").map((li) => li.querySelector(".ev-t")!.textContent!.replace(/^Needs attention: /, ""))).toEqual(all.slice(0, within(list).getAllByRole("listitem").length).map((e) => e.summary))
@@ -573,7 +581,7 @@ describe("activity log", () => {
     const p2 = await demoFetch<ActivityEventsPage>("GET", `/api/events?limit=5&before_id=${p1.next_before_id}`)
     expect(p2.events[0]!.id).toBeLessThan(p1.events[4]!.id)
     const kinds = new Set((await demoFetch<ActivityEventsPage>("GET", "/api/events?limit=200")).events.map((e) => e.kind))
-    expect([...kinds].sort()).toEqual(["account_control", "account_switch", "paid_api_spill", "quota_lock", "reset_redeemed", "signin_alert"])
+    expect([...kinds].sort()).toEqual(["account_control", "account_health", "account_switch", "paid_api_spill", "quota_lock", "reset_redeemed", "signin_alert"])
     await expect(demoFetch("GET", "/api/events?kind=nope")).rejects.toMatchObject({ status: 400 })
   })
 })

@@ -17,6 +17,7 @@ export const KIND_FILTERS: ReadonlyArray<{ value: KindFilter; label: string }> =
   { value: "paid_api_spill", label: "Paid API" },
   { value: "signin_alert", label: "Sign-ins" },
   { value: "account_control", label: "Controls" },
+  { value: "account_health", label: "Health" },
 ]
 
 export function eventsPath(o: { limit: number; kind?: KindFilter; accountId?: string | null; beforeId?: number | null }): string {
@@ -29,8 +30,24 @@ export function eventsPath(o: { limit: number; kind?: KindFilter; accountId?: st
 
 export type EventTone = "crit" | "warn" | "info"
 
-/** Signal is kept for what needs a person: errors and sign-in alerts. Everything else stays achromatic. */
-export function eventTone(e: Pick<ActivityEvent, "kind" | "severity">): EventTone {
+/** The state an `account_health` event moved to, read from its machine detail. */
+function healthStateOf(detail: unknown): string | null {
+  if (!detail || typeof detail !== "object") return null
+  const st = (detail as { state?: unknown }).state
+  return typeof st === "string" ? st : null
+}
+
+/**
+ * Signal is kept for what needs a person: errors, sign-in alerts and an account found broken. Everything else
+ * stays achromatic; an account back to healthy is plain information.
+ */
+export function eventTone(e: Pick<ActivityEvent, "kind" | "severity"> & { detail?: unknown }): EventTone {
+  if (e.kind === "account_health") {
+    const st = healthStateOf(e.detail)
+    if (st === "broken") return "crit"
+    if (st === "suspect") return "warn"
+    if (st === "healthy" || st === "unverified") return "info"
+  }
   if (e.severity === "error" || (e.kind === "signin_alert" && e.severity === "warn")) return "crit"
   return e.severity === "warn" ? "warn" : "info"
 }

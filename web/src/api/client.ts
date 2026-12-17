@@ -1,9 +1,12 @@
-import { ApiError } from "./errors"
+import { ApiError, networkError } from "./errors"
 
 export { ApiError }
 
-/** `?demo=1` runs the portal on its built-in demo; `?demo=workspace` on the demo's Workspace QA scenario. */
-export const DEMO_VALUES: readonly string[] = ["1", "workspace"]
+/**
+ * `?demo=1` runs the portal on its built-in demo; `?demo=workspace` on the demo's Workspace QA scenario and
+ * `?demo=health` on its account-health QA scenario.
+ */
+export const DEMO_VALUES: readonly string[] = ["1", "workspace", "health"]
 
 export const isDemo = (() => {
   if (typeof window === "undefined") return false
@@ -56,7 +59,7 @@ export async function api<T>(method: Method, path: string, body?: unknown, opts:
     })
   } catch {
     if (signal?.aborted) throw aborted()
-    throw new ApiError(0, "network", "Can't reach the router")
+    throw networkError()
   }
   let text: string
   try {

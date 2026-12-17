@@ -316,6 +316,17 @@ fn weekly_reset_with_unused_quota_is_a_waste_risk() {
     assert_eq!(reset.wasted_pct, w.predicted_unused_pct);
     let v = serde_json::to_value(reset).unwrap();
     assert_eq!(v["kind"], "reset_7d");
+
+    // The same account excluded by account health serves nothing: none of
+    // its resets is an unlock of the pool.
+    i.health_excluded.insert("a".into());
+    let f = detailed(&i);
+    assert!(
+        f.unlocks.iter().all(|u| u.account_id != "a"),
+        "{:?}",
+        f.unlocks
+    );
+    assert!(f.waste_risks.is_empty(), "{:?}", f.waste_risks);
 }
 
 #[test]

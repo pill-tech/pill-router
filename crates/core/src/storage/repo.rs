@@ -546,6 +546,10 @@ impl Database {
             t.execute("DELETE FROM banked_grants WHERE account_id=?1", params![id])?;
             t.execute("DELETE FROM account_meta WHERE account_id=?1", params![id])?;
             t.execute(
+                "DELETE FROM account_health WHERE account_id=?1",
+                params![id],
+            )?;
+            t.execute(
                 "DELETE FROM account_routing_priorities WHERE account_id=?1",
                 params![id],
             )?;

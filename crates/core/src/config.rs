@@ -38,6 +38,10 @@ pub struct RouterConfig {
     /// OAuth client overrides for remote sign-in (`[signin.<provider>]`).
     #[serde(skip_serializing_if = "SigninConfig::is_empty")]
     pub signin: SigninConfig,
+    /// Account health detection, enforcement and validation probes
+    /// (`[health]`).
+    #[serde(skip_serializing_if = "crate::account_health::HealthConfig::is_default")]
+    pub health: crate::account_health::HealthConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1017,6 +1021,7 @@ impl RouterConfig {
 
     /// Validate the whole config, including the provider compliance invariant.
     pub fn validate(&self) -> CoreResult<()> {
+        self.health.validate()?;
         let mut account_ids = BTreeSet::new();
         for a in &self.accounts {
             validate_resource_id("account", &a.id).map_err(|e| CoreError::Config(e.to_string()))?;

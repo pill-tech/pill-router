@@ -297,6 +297,25 @@ impl Database {
         }))
     }
 
+    /// The newest usage hour with requests for `target` (`acct:<id>`) at or
+    /// after `from`'s hour (account health seeds a first-seen account's last
+    /// success with it).
+    pub fn newest_usage_hour(
+        &self,
+        target: &str,
+        from: DateTime<Utc>,
+    ) -> CoreResult<Option<DateTime<Utc>>> {
+        let lo = floor_hour(from).to_rfc3339();
+        let hour: Option<String> = self.with(|c| {
+            c.query_row(
+                "SELECT MAX(hour) FROM usage_rollups WHERE target = ?1 AND hour >= ?2 AND requests > 0",
+                params![target, lo],
+                |r| r.get(0),
+            )
+        })?;
+        Ok(hour.as_deref().and_then(parse_ts_text))
+    }
+
     /// Data-plane usage rollups with an hour in `[floor_hour(from), to)`.
     pub fn usage_between(
         &self,
@@ -367,6 +386,32 @@ impl Database {
             let rows = st.query_map(params![ts_text(from), ts_text(to), account_id], ledger_row)?;
             rows.collect()
         })
+    }
+
+    /// One account's `lease`, `feedback` and `limit` rows in `[from, to]`:
+    /// the newest `limit` of them, oldest first (account health).
+    pub fn ledger_health_rows(
+        &self,
+        account_id: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        limit: usize,
+    ) -> CoreResult<Vec<LedgerRow>> {
+        let mut rows: Vec<LedgerRow> = self.with(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT {LEDGER_COLS} FROM lease_ledger
+                 WHERE account_id = ?1 AND ts >= ?2 AND ts <= ?3
+                   AND kind IN ('lease','feedback','limit')
+                 ORDER BY ts DESC, id DESC LIMIT ?4"
+            ))?;
+            let rows = st.query_map(
+                params![account_id, ts_text(from), ts_text(to), limit as i64],
+                ledger_row,
+            )?;
+            rows.collect()
+        })?;
+        rows.reverse();
+        Ok(rows)
     }
 
     /// Compact both tables as of `now`: delete rows older than
@@ -695,7 +740,16 @@ mod tests {
         assert!(db.has_usage_study().unwrap());
         db.revert_usage_study().unwrap();
         assert!(!db.has_usage_study().unwrap());
-        assert_eq!(db.schema_version().unwrap(), USAGE_STUDY_VERSION - 1);
+        let v7: i64 = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
+                    params![USAGE_STUDY_VERSION],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(v7, 0);
         let tables: i64 = db
             .with(|c| {
                 c.query_row(

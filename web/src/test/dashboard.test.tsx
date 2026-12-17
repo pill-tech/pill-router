@@ -882,10 +882,77 @@ describe("AC-5: usage over time", () => {
 })
 
 describe("Overview alerts", () => {
+  test("the full alert list is one click away", async () => {
+    const user = userEvent.setup()
+    render(<Overview />)
+    const more = await screen.findByRole("button", { name: "Show 2 more alerts" })
+    expect(more).toHaveAttribute("aria-expanded", "false")
+    const attn = () => document.querySelectorAll(".attn[role=alert]").length
+    expect(attn()).toBe(3)
+    await user.click(more)
+    await waitFor(() => expect(attn()).toBe(5))
+    const fewer = screen.getByRole("button", { name: "Show fewer alerts" })
+    expect(fewer).toHaveAttribute("aria-expanded", "true")
+    await user.click(fewer)
+    await waitFor(() => expect(attn()).toBe(3))
+  })
+
+  test("the toggle works from the keyboard and stays on screen when the list expands", async () => {
+    const user = userEvent.setup()
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView")
+    try {
+      render(<Overview />)
+      const toggle = await screen.findByRole("button", { name: "Show 2 more alerts" })
+      const attn = () => document.querySelectorAll(".attn[role=alert]").length
+      toggle.focus()
+      await user.keyboard("{Enter}")
+      await waitFor(() => expect(attn()).toBe(5))
+      expect(toggle).toHaveAttribute("aria-expanded", "true")
+      expect(toggle).toHaveAccessibleName("Show fewer alerts")
+      expect(toggle).toHaveFocus()
+      expect(scroll).toHaveBeenCalledTimes(1)
+      expect(scroll.mock.contexts[0]).toBe(toggle)
+      expect(scroll).toHaveBeenCalledWith({ block: "nearest" })
+      // Collapsing only removes alerts below the top three: nothing to scroll.
+      await user.keyboard(" ")
+      await waitFor(() => expect(attn()).toBe(3))
+      expect(toggle).toHaveAttribute("aria-expanded", "false")
+      expect(toggle).toHaveFocus()
+      expect(scroll).toHaveBeenCalledTimes(1)
+    } finally {
+      scroll.mockRestore()
+    }
+  })
+
+  test("with three alerts or fewer there is no toggle", async () => {
+    const demo = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const signin = demo.summary.attention.filter((a) => a.kind === "needs_signin").slice(0, 1)
+    expect(signin).toHaveLength(1)
+    const few: OverviewResponse = {
+      ...demo,
+      summary: { ...demo.summary, attention: signin, account_health: demo.summary.account_health ? { ...demo.summary.account_health, attention: 0, drained_domains: [] } : demo.summary.account_health },
+    }
+    const alerts = overviewAlerts(few, few.capacity!, [])
+    expect(alerts.shown.length).toBeGreaterThan(0)
+    expect(alerts.shown.length).toBeLessThanOrEqual(3)
+    expect(alerts.more).toBe(0)
+    calls = stubFetchWithDemo({ "GET /api/overview": few, "GET /api/providers": { providers: [] } })
+    render(<Overview />)
+    expect(await screen.findByText(alerts.shown[0]!.text)).toBeInTheDocument()
+    await waitFor(() => expect(calls.some((c) => c.url.startsWith("/api/providers"))).toBe(true))
+    const shown = document.querySelectorAll(".attn[role=alert]").length
+    expect(shown).toBeGreaterThan(0)
+    expect(shown).toBeLessThanOrEqual(3)
+    expect(screen.queryByRole("button", { name: /more alerts?$|^Show fewer alerts$/ })).toBeNull()
+    expect(document.querySelector(".attn-more")).toBeNull()
+  })
+
   test("at most three, sign-ins grouped, with the reset advice and no Next up section", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
     const alerts = overviewAlerts(ov, ov.capacity!, [])
-    expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "2 accounts are locked"])
+    expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "Whole domain out"])
+    // The never-served seat and the locked accounts wait behind the more urgent three.
+    expect(alerts.more).toBe(2)
     render(<Overview />)
     const advice = await screen.findByRole("region", { name: "Reset advice" })
     expect(advice).toHaveTextContent("Use Week restart on OpenAI Pro #1 now")

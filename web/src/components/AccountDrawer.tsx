@@ -1,13 +1,32 @@
+import { useRef, useState } from "react"
 import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from "@ui-sdk/react/drawer"
 import { Toggle } from "@ui-sdk/react/toggle"
-import { del, patch, post } from "../api/client"
-import type { Account, AccountCapacity, PlanDetails, QuotaBucket, RoutingPriority, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
-import { PLAN_NOT_INCLUDED, PRIORITY_WORD, isResting, isStale, shortFill, weekFill, type BarFill } from "../lib/capacity"
-import { ago, bucketLabel, clamp, compact, compareBuckets, httpOauthAllowed, pct, plural, ratioPct, scopeName, skipReason, until, when } from "../lib/format"
+import { ApiError, del, errorMessage, patch, post } from "../api/client"
+import type { Account, AccountCapacity, AccountHealth, HealthProbe, PlanDetails, ProbeResult, QuotaBucket, RoutingPriority, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
+import { PLAN_NOT_INCLUDED, PRIORITY_WORD, healthCap, isExcluded, isResting, isStale, servesNothing, shortFill, weekFill, type BarFill } from "../lib/capacity"
+import {
+  HEALTH_STATE_WORD,
+  ago,
+  bucketLabel,
+  clamp,
+  compact,
+  compareBuckets,
+  healthReason,
+  httpOauthAllowed,
+  latency,
+  pct,
+  plural,
+  probeError,
+  ratioPct,
+  scopeName,
+  skipReason,
+  until,
+  when,
+} from "../lib/format"
 import { resetEffect, spendReset } from "../lib/resets"
 import { invalidate, useResource } from "../lib/resource"
 import { ActivityLog } from "./ActivityLog"
-import { CapBar, StateMark, planName } from "./Capacity"
+import { CapBar, HealthChip, StateMark, planName } from "./Capacity"
 import { Button, Confirm, SwitchRow, notifyOk, run } from "./ui"
 
 const GATED = new Set(["disabled", "needs_signin", "locked"])
@@ -16,8 +35,8 @@ const GATED = new Set(["disabled", "needs_signin", "locked"])
 export function bucketFill(b: QuotaBucket, cap: AccountCapacity | undefined, now: number): BarFill {
   const expired = b.resets_at ? Date.parse(b.resets_at) <= now : false
   const left = expired ? 100 : clamp(100 - b.used_pct)
-  // A gate or a rest keeps every window out of reach: hollow, never solid.
-  if (!cap || GATED.has(cap.state) || isResting(cap)) return { solid: 0, hatched: left }
+  // A gate, a rest or an exclusion keeps every window out of reach: hollow, never solid.
+  if (!cap || GATED.has(cap.state) || servesNothing(cap)) return { solid: 0, hatched: left }
   const [kind, scope = ""] = b.key.split(":")
   if (kind === "five_hour") return shortFill(cap) ?? { solid: 0, hatched: left }
   if (kind === "seven_day") return weekFill(cap)
@@ -85,6 +104,183 @@ export function priorityToast(name: string, p: RoutingPriority): string {
 /** How a priority change reaches traffic, as the router applies it. */
 export const PRIORITY_NOTE = "Applies to new sessions. Running sessions stay on their account until they end or fail over; Rest moves them now."
 
+// ------------------------------------------------------------------ health
+
+/** How routing treats the account's health: null for a healthy account routing leaves alone. */
+export function healthRouting(h: Pick<AccountHealth, "state" | "enforced" | "excluded">): string | null {
+  if (h.excluded) return "Excluded"
+  if (h.state === "healthy") return null
+  if (!h.enforced) return "Flag only"
+  if (h.state === "suspect" || h.state === "unverified") return "Ranked last"
+  return null
+}
+
+/** A provider's error text, when it reads as words: raw bodies (JSON, markup) are never shown, long ones are cut. */
+function probeErrorText(e: string | null | undefined): string | null {
+  const t = e?.trim()
+  if (!t || /^[{[<]/.test(t)) return null
+  const plain = plainError(t)
+  return plain.length > 140 ? `${plain.slice(0, 139).trimEnd()}…` : plain
+}
+
+/** `Passed · 1.2 s`, or `Failed · Out of quota · <the provider's words>`. */
+export function probeLine(p: Pick<HealthProbe, "ok" | "error_class" | "error" | "latency_ms">): string {
+  if (p.ok) return `Passed · ${latency(p.latency_ms)}`
+  const kind = probeError(p.error_class)
+  const err = probeErrorText(p.error)
+  return ["Failed", kind, err && err.toLowerCase() !== kind.toLowerCase() ? err : null].filter(Boolean).join(" · ")
+}
+
+/** `12 failed · 0 served`. */
+export function attemptsLine(e: AccountHealth["evidence"]): string | null {
+  if (!e) return null
+  if (e.failed === 0 && e.succeeded === 0) return "None yet"
+  return `${e.failed} failed · ${e.succeeded} served`
+}
+
+const PROBE_UNSUPPORTED = "This provider has no test turn"
+const PROBE_CONFLICT = "A test turn can't run on this account now"
+
+/** Why a test turn did not run: a 501 in plain words, a 409 in the router's own words. */
+export function probeFailure(e: unknown): string {
+  if (e instanceof ApiError && e.status === 501) return PROBE_UNSUPPORTED
+  if (e instanceof ApiError && e.status === 409) return e.message.trim() || PROBE_CONFLICT
+  return errorMessage(e)
+}
+
+/** Whether the account serves, as labelled rows, and a test turn on demand when the provider has one. */
+function HealthSection({ account, now }: { account: Account; now: number }) {
+  const [probe, setProbe] = useState<ProbeResult | null>(null)
+  const [busy, setBusy] = useState(false)
+  // Set at once on a click, before the button re-renders disabled: a second click never sends a second test turn.
+  const inFlight = useRef(false)
+  const [error, setError] = useState<string | null>(null)
+  const base = account.account_health
+  if (!base) return null
+  const name = account.label || account.id
+  // A test turn just run stands until the refreshed account carries it (or a newer one).
+  const seen = base.last_probe ? Date.parse(base.last_probe.at) : Number.NEGATIVE_INFINITY
+  const fresh = probe && Date.parse(probe.at) > seen ? probe : null
+  const h = fresh ? fresh.account_health : base
+  const last: HealthProbe | null = fresh
+    ? { at: fresh.at, ok: fresh.ok, error_class: fresh.error_class, error: fresh.error, latency_ms: fresh.latency_ms, model: fresh.model, trigger: "manual" }
+    : h.last_probe
+  const routing = healthRouting(h)
+  const attempts = attemptsLine(h.evidence)
+  const reason = healthReason(h.reason)
+  // Only an account the router tests on its own has a next test time.
+  const next = h.next_probe_at ? until(h.next_probe_at, now) : null
+  // A test turn already running (this one, or one the router started) keeps the button pending.
+  const pending = busy || h.probing === true
+
+  const runProbe = async () => {
+    if (inFlight.current) return
+    inFlight.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      const r = await post<ProbeResult>(`/api/accounts/${encodeURIComponent(account.id)}/probe`, {})
+      setProbe(r)
+      invalidate()
+    } catch (e) {
+      setError(probeFailure(e))
+    } finally {
+      inFlight.current = false
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="drw-sec drw-health" aria-labelledby="drw-health-h">
+      <h3 id="drw-health-h">Health</h3>
+      <dl className="drw-kv">
+        <div>
+          <dt>State</dt>
+          <dd>{h.state === "healthy" ? HEALTH_STATE_WORD.healthy : <HealthChip health={h} reason={false} />}</dd>
+        </div>
+        {reason ? (
+          <div>
+            <dt>Reason</dt>
+            <dd>{reason}</dd>
+          </div>
+        ) : null}
+        <div>
+          <dt>Since</dt>
+          <dd className="num">{when(h.since, now)}</dd>
+        </div>
+        <div>
+          <dt>Last served</dt>
+          <dd className="num">{h.last_success_at ? ago(h.last_success_at, now) : "Never"}</dd>
+        </div>
+        {attempts ? (
+          <div>
+            <dt>Attempts</dt>
+            <dd className="num">{attempts}</dd>
+          </div>
+        ) : null}
+        {h.domain ? (
+          <div>
+            <dt>Domain</dt>
+            <dd>
+              <span className="mono" translate="no">
+                {h.domain}
+              </span>
+            </dd>
+          </div>
+        ) : null}
+        {routing ? (
+          <div>
+            <dt>Routing</dt>
+            <dd>{routing}</dd>
+          </div>
+        ) : null}
+        <div>
+          <dt>Last test turn</dt>
+          <dd className="num" aria-live="polite">
+            {last ? (
+              <>
+                {probeLine(last)}
+                {last.model ? (
+                  <>
+                    {" · "}
+                    <span className="mono" translate="no">
+                      {last.model}
+                    </span>
+                  </>
+                ) : null}
+                {" · "}
+                <time className="mu" dateTime={last.at} title={when(last.at, now)}>
+                  {ago(last.at, now)}
+                </time>
+              </>
+            ) : (
+              "None yet"
+            )}
+          </dd>
+        </div>
+        {next ? (
+          <div>
+            <dt>Next test</dt>
+            <dd className="num">{next === "now" ? "Due now" : `in ${next}`}</dd>
+          </div>
+        ) : null}
+      </dl>
+      {h.probe_supported ? (
+        <div className="drw-btns drw-health-acts">
+          <Button className="btn btn-sm" aria-label={`Run test turn on ${name}`} disabled={pending} onClick={() => void runProbe()}>
+            {pending ? "Testing" : "Run test turn"}
+          </Button>
+        </div>
+      ) : null}
+      {error ? (
+        <p className="inline-err" role="alert">
+          {error}
+        </p>
+      ) : null}
+    </section>
+  )
+}
+
 function Sparkline({ values, label }: { values: number[]; label: string }) {
   const max = Math.max(...values, 0)
   if (values.length < 2 || max <= 0) return null
@@ -100,7 +296,7 @@ function Sparkline({ values, label }: { values: number[]; label: string }) {
 
 export function AccountDrawer({
   account,
-  cap,
+  cap: raw,
   now,
   onClose,
   onSignin,
@@ -114,6 +310,8 @@ export function AccountDrawer({
   onRename: (a: Account) => void
 }) {
   const open = account !== null
+  // Excluded by account health whichever of the capacity and the account says so: the header never reads Ready.
+  const cap = raw ? healthCap(raw, account) : undefined
   const usage = useResource<UsageResponse>(open ? "/api/usage?hours=24" : null)
   const series = useResource<UsageSeries>(open ? "/api/usage/series?hours=24&group=target" : null)
   const a = account
@@ -160,8 +358,8 @@ export function AccountDrawer({
             </div>
             {cap ? (
               <div className="drw-state">
-                <StateMark state={cap.state} low={cap.low} resting={isResting(cap)} />
-                {cap.unlock_at && Date.parse(cap.unlock_at) > now && !isResting(cap) ? <span className="mu num">back in {until(cap.unlock_at, now)}</span> : null}
+                <StateMark state={cap.state} low={cap.low} resting={isResting(cap)} excluded={isExcluded(cap)} />
+                {cap.unlock_at && Date.parse(cap.unlock_at) > now && !servesNothing(cap) ? <span className="mu num">back in {until(cap.unlock_at, now)}</span> : null}
               </div>
             ) : null}
 
@@ -252,6 +450,8 @@ export function AccountDrawer({
                 </div>
               ) : null}
             </dl>
+
+            {a.account_health ? <HealthSection key={a.id} account={a} now={now} /> : null}
 
             {a.routing_priority !== undefined ? (
               <section className="drw-sec drw-prio" aria-labelledby="drw-prio-h">

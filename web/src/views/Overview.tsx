@@ -1,13 +1,14 @@
-import { useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import type { Account, AccountCapacity, ApiProvider, ModelRoute, OverviewResponse, PoolCapacitySnapshot, ResetsResponse } from "../api/types"
 import { isDemo } from "../api/client"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { ActivityLog } from "../components/ActivityLog"
-import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
+import { AccountList, ProviderHead, plansName, type RowAction } from "../components/Capacity"
 import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
-import { backAt, isResting, laneAccounts, laneOfModel, leadSentence, poolQuotaKnown, providerDomId, providerKey, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
-import { accountName, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
+import { backAt, isExcluded, isResting, laneAccounts, laneOfModel, leadSentence, poolQuotaKnown, providerDomId, providerKey, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
+import { HEALTH_REASON_WORD, accountName, healthReason, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
+import { domainKey, drainedDomains, isHealthAttention, type DomainDrain } from "../lib/health"
 import { focusRecommendation, scheduledAt } from "../lib/resets"
 import { useNow, useResource } from "../lib/resource"
 import { Link, navigate } from "../lib/router"
@@ -41,9 +42,17 @@ export interface Alert {
   primary?: boolean
 }
 
+/** `tenant-a.example · AI Ultra · 2 accounts`: a drained Workspace domain as one line. */
+export function domainLine(d: Pick<DomainDrain, "domain" | "plan_tier" | "count">): string {
+  return [d.domain, plansName(d.plan_tier) || null, plural(d.count, "account")].filter(Boolean).join(" · ")
+}
+
 /**
  * At most `max` alerts, most urgent first: out-of-credit APIs, accounts that need a sign-in, accounts to
- * verify, low credit, then locked accounts. Several accounts in the same state share one alert.
+ * verify, low credit, drained Workspace domains and broken accounts, locked accounts, then suspect accounts.
+ * Several accounts in the same state share one alert; a drained domain is one alert, never one per seat.
+ * Health alerts come from the `account_health` and `tenant_drain` items only, never from a bare count. A seat is left
+ * to its domain's alert only while it is one of that domain's drained seats; an excluded account is never "locked".
  */
 export function overviewAlerts(ov: OverviewResponse, snapshot: PoolCapacitySnapshot, apis: ApiProvider[], max = 3): { shown: Alert[]; more: number } {
   const out: Alert[] = []
@@ -60,7 +69,27 @@ export function overviewAlerts(ov: OverviewResponse, snapshot: PoolCapacitySnaps
   else if (signin.length > 1) out.push({ key: "signin", rank: 1, text: `${signin.length} accounts need sign-in`, to: "/accounts", action: "Open accounts" })
   if (verify.length === 1) out.push({ key: "verify", rank: 2, text: `${name(verify[0]!)} needs verification`, to: "/accounts", action: "Open accounts" })
   else if (verify.length > 1) out.push({ key: "verify", rank: 2, text: `${verify.length} accounts need verification`, to: "/accounts", action: "Open accounts" })
-  const locked = snapshot.accounts.filter((a) => a.state === "locked")
+  // A drained domain is one alert, and its drained seats get none of their own. A seat whose domain recovered keeps
+  // its own alert, even while it names that domain.
+  const drained = drainedDomains(ov.summary)
+  const inDrain = new Set(drained.flatMap((d) => d.accounts))
+  for (const d of drained) out.push({ key: `drain-${domainKey(d.domain)}`, rank: 3.5, text: HEALTH_REASON_WORD.TENANT_DRAIN, detail: domainLine(d), to: "/accounts", action: "Open accounts" })
+  // An account that needs a sign-in or a verification already has that alert.
+  const gated = new Set([...signin, ...verify])
+  const health = flags
+    .filter(isHealthAttention)
+    .filter((a) => !inDrain.has(a.account_id) && !gated.has(a.account_id))
+  const broken = health.filter((a) => a.state === "broken").length
+  if (health.length === 1) {
+    const h = health[0]!
+    out.push({ key: "health", rank: h.state === "broken" ? 3.5 : 4.5, text: `${name(h.account_id)} is ${h.state}`, detail: healthReason(h.reason) ?? undefined, to: "/accounts", action: "Open accounts" })
+  } else if (health.length > 1) {
+    const detail = [broken ? `${broken} broken` : null, health.length - broken ? `${health.length - broken} suspect` : null].filter(Boolean).join(" · ")
+    out.push({ key: "health", rank: broken ? 3.5 : 4.5, text: `${health.length} accounts are unhealthy`, detail, to: "/accounts", action: "Open accounts" })
+  }
+  // An excluded account (which can still hold a lock) already has its health alert.
+  const excluded = new Set(ov.accounts.filter((a) => a.account_health?.excluded === true).map((a) => a.id))
+  const locked = snapshot.accounts.filter((a) => a.state === "locked" && !isExcluded(a) && !excluded.has(a.account_id))
   if (locked.length === 1) out.push({ key: "locked", rank: 4, text: `${locked[0]!.label} is locked`, to: "/accounts", action: "Open accounts" })
   else if (locked.length > 1) out.push({ key: "locked", rank: 4, text: `${locked.length} accounts are locked`, to: "/accounts", action: "Open accounts" })
   out.sort((a, b) => a.rank - b.rank)
@@ -73,8 +102,8 @@ export function rowAction(cap: AccountCapacity, account: Account | undefined, on
   if (cap.state === "needs_signin")
     return { label: "Sign in", aria: `Sign in ${name}`, primary: true, onClick: () => navigate(`/accounts?signin=${encodeURIComponent(cap.account_id)}`) }
   const ready = account?.grants.some((g) => g.usable_now && g.effective_mode !== "hold")
-  // A resting account takes no requests: a reset on it buys nothing until it is back in rotation.
-  if (ready && !isResting(cap) && (cap.state === "waiting_5h" || cap.state === "week_spent" || cap.state === "group_spent" || cap.low))
+  // A resting or excluded account takes no requests: a reset on it buys nothing until it is back in rotation.
+  if (ready && !isResting(cap) && !isExcluded(cap) && (cap.state === "waiting_5h" || cap.state === "week_spent" || cap.state === "group_spent" || cap.low))
     return { label: "Use reset", aria: `Use reset on ${name}`, onClick: () => navigate("/forecast") }
   return { label: "Details", aria: `Details for ${name}`, onClick: () => onOpen(cap.account_id) }
 }
@@ -91,7 +120,13 @@ export function Overview() {
   const snapshot = data ? snapshotOf(data, now) : null
   const lead = snapshot && data ? leadSentence(snapshot, data.summary.runway, now) : null
   const apis = providers.data?.providers ?? []
-  const alerts = data && snapshot ? overviewAlerts(data, snapshot, apis) : { shown: [], more: 0 }
+  const [allAlerts, setAllAlerts] = useState(false)
+  // Expanding adds alerts above the toggle; keep the focused toggle on screen on a phone.
+  const alertsToggle = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    if (allAlerts) alertsToggle.current?.scrollIntoView({ block: "nearest" })
+  }, [allAlerts])
+  const alerts = data && snapshot ? overviewAlerts(data, snapshot, apis, allAlerts ? Number.POSITIVE_INFINITY : 3) : { shown: [], more: 0 }
   // Plan weights are not comparable across vendors, so the stat follows the headline's provider, never an average.
   const leadCap = lead?.provider ?? null
   // Beside "<lead> usable now": the lead's own unlock while it has nothing usable, and any other provider's named.
@@ -187,9 +222,11 @@ export function Overview() {
               </Link>
             </div>
           ))}
-          {alerts.more > 0 ? (
+          {alerts.more > 0 || allAlerts ? (
             <p className="attn-more mu">
-              <Link to="/accounts">{plural(alerts.more, "more alert")} on Accounts</Link>
+              <button ref={alertsToggle} type="button" className="btn btn-sm" aria-expanded={allAlerts} onClick={() => setAllAlerts((v) => !v)}>
+                {allAlerts ? "Show fewer alerts" : `Show ${plural(alerts.more, "more alert")}`}
+              </button>
             </p>
           ) : null}
 

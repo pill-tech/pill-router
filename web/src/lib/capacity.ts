@@ -64,9 +64,39 @@ export const priorityOf = (x: { routing_priority?: RoutingPriority | null }): Ro
  * Resting: set to rest by its operator and not held back by a gate (disabled, sign-in, lock), as the router
  * counts it. Read from the priority or the `rest` binding, never from `state`, which keeps its quota reading.
  */
-export function isResting(a: Pick<AccountCapacity, "state" | "binding" | "routing_priority">): boolean {
-  if (GATED.has(a.state)) return false
+export function isResting(a: Pick<AccountCapacity, "state" | "binding" | "routing_priority" | "excluded">): boolean {
+  if (GATED.has(a.state) || isExcluded(a)) return false
   return priorityOf(a) === "rest" || a.binding === "rest"
+}
+
+/**
+ * Excluded: broken, and account health leaves it out of routing (the router's `excluded`, or its `excluded` binding).
+ * A switch-off or a needed sign-in wins over it; a lock or a rest does not. `state` keeps its quota reading.
+ */
+export function isExcluded(a: Pick<AccountCapacity, "state" | "binding" | "excluded">): boolean {
+  if (a.state === "disabled" || a.state === "needs_signin") return false
+  return a.excluded === true || a.binding === "excluded"
+}
+
+/** Resting or excluded: the account takes no requests, so nothing on it is usable now. */
+export function servesNothing(a: Pick<AccountCapacity, "state" | "binding" | "routing_priority" | "excluded">): boolean {
+  return isResting(a) || isExcluded(a)
+}
+
+/**
+ * An account account health leaves out, read as the router reads it: its quota state kept, nothing usable, its weekly
+ * room trapped, never low, never the next unlock or the next account. A switch-off or a needed sign-in stays as it is.
+ */
+export function asExcluded(c: AccountCapacity): AccountCapacity {
+  if (c.state === "disabled" || c.state === "needs_signin") return c
+  if (isExcluded(c) && c.usable_now_pct === 0 && !c.low && c.route_rank === null && c.unlock_adds_pct === 0) return c
+  const room = c.quota_known ? clamp(c.week_left_pct ?? c.usable_now_pct + c.trapped_week_pct) : 0
+  return { ...c, excluded: true, binding: "excluded", low: false, usable_now_pct: 0, trapped_week_pct: round1(room), unlock_at: null, unlock_adds_pct: 0, route_rank: null }
+}
+
+/** An account's capacity with its health applied: excluded when the capacity or the account's `account_health` says so. */
+export function healthCap(c: AccountCapacity, a: Pick<Account, "account_health"> | null | undefined): AccountCapacity {
+  return c.excluded === true || c.binding === "excluded" || a?.account_health?.excluded === true ? asExcluded(c) : c
 }
 
 /** Plain words for each priority. */
@@ -125,8 +155,8 @@ export function scopeDivergence(a: AccountCapacity): string | null {
     .filter(Boolean)
     .join(" · ")
   const rest = [...new Set(open)]
-  // Every group out is no divergence: the state already says so. A resting account serves no group now.
-  if (a.state !== "ready" || isResting(a)) return rest.length ? head : null
+  // Every group out is no divergence: the state already says so. A resting or excluded account serves no group now.
+  if (a.state !== "ready" || servesNothing(a)) return rest.length ? head : null
   return rest.length ? `${head} · ${rest.join(", ")} ready` : `${head} · others ready`
 }
 
@@ -154,8 +184,8 @@ export function shortFill(a: AccountCapacity): BarFill | null {
   if (a.short_left_pct == null) return null
   if (!a.quota_known) return NO_FILL
   const left = clamp(a.short_left_pct)
-  // A resting account serves nothing: no solid ink, whatever its windows hold.
-  const solid = isResting(a) ? 0 : Math.min(left, clamp(a.usable_now_pct))
+  // A resting or excluded account serves nothing: no solid ink, whatever its windows hold.
+  const solid = servesNothing(a) ? 0 : Math.min(left, clamp(a.usable_now_pct))
   return { solid, hatched: Math.max(0, left - solid) }
 }
 
@@ -165,7 +195,7 @@ export function shortFill(a: AccountCapacity): BarFill | null {
  */
 export function weekFill(a: AccountCapacity): BarFill {
   if (!a.quota_known) return NO_FILL
-  if (isResting(a)) {
+  if (servesNothing(a)) {
     // Its weekly room is all out of reach: hollow, never solid.
     const room = clamp(a.week_left_pct ?? a.trapped_week_pct)
     return { solid: 0, hatched: room }
@@ -211,7 +241,7 @@ function lacksGroup(a: AccountCapacity, group: string): boolean {
 /**
  * An account read for one model group (Antigravity family): that family's windows and usable share, as the
  * provider figures read it when the group carries the demand (flagship Gemini read from `gemini` when the account
- * reports no `gemini_argon` window). A disabled, signed-out, locked or resting account keeps nothing usable. An
+ * reports no `gemini_argon` window). A disabled, signed-out, locked, resting or excluded account keeps nothing usable. An
  * account that provably lacks the group has nothing for it; one that merely does not report it stays as it is.
  */
 export function groupView(a: AccountCapacity, group: string): AccountCapacity {
@@ -223,7 +253,7 @@ export function groupView(a: AccountCapacity, group: string): AccountCapacity {
     if (!lacksGroup(a, g)) return a
     return { ...a, short_left_pct: null, short_resets_at: null, week_left_pct: 0, week_resets_at: null, usable_now_pct: 0, trapped_week_pct: 0 }
   }
-  const gated = isResting(a) || a.state === "disabled" || a.state === "needs_signin" || a.state === "locked"
+  const gated = servesNothing(a) || a.state === "disabled" || a.state === "needs_signin" || a.state === "locked"
   const usable = gated ? 0 : clamp(f.usable_now_pct)
   return {
     ...a,
@@ -250,7 +280,7 @@ export function poolSegments(accounts: AccountCapacity[], activeGroup?: string |
   return on.map((a) => ({
     account: a,
     share: a.tier_weight / total,
-    now: shortFill(a) ?? (!a.quota_known ? NO_FILL : isResting(a) ? { solid: 0, hatched: clamp(a.week_left_pct ?? a.trapped_week_pct) } : { solid: clamp(a.usable_now_pct), hatched: 0 }),
+    now: shortFill(a) ?? (!a.quota_known ? NO_FILL : servesNothing(a) ? { solid: 0, hatched: clamp(a.week_left_pct ?? a.trapped_week_pct) } : { solid: clamp(a.usable_now_pct), hatched: 0 }),
     week: weekFill(a),
   }))
 }
@@ -328,7 +358,7 @@ export function inProviderLane(cap: Pick<AccountCapacity, "provider" | "plan_tie
 /**
  * An account read only on its lane's families, as the router's `evaluate_antigravity` reads it with just those
  * families: windows averaged over the families that have them, usable and trapped averaged over the families. A
- * gate (disabled, sign-in, lock) or a rest is kept; otherwise the state follows the lane's families alone. An
+ * gate (disabled, sign-in, lock), a rest or an exclusion is kept; otherwise the state follows the lane's families alone. An
  * account with no quota for the lane reads as quota not known, nothing usable.
  */
 export function laneAccountView(cap: AccountCapacity, group: string): AccountCapacity {
@@ -336,20 +366,21 @@ export function laneAccountView(cap: AccountCapacity, group: string): AccountCap
   const fams = cap.families.filter((f) => names.includes(f.family.toLowerCase()) && !notIncluded(f))
   const gate: AccountState | null = GATED.has(cap.state) ? cap.state : null
   const resting = isResting(cap)
+  const excluded = isExcluded(cap)
   if (fams.length === 0) {
     return {
       ...cap,
       quota_known: false,
       state: gate ?? "ready",
       low: false,
-      binding: gate ? cap.binding : resting ? "rest" : null,
+      binding: excluded ? "excluded" : gate ? cap.binding : resting ? "rest" : null,
       short_left_pct: null,
       short_resets_at: null,
       week_left_pct: null,
       week_resets_at: null,
       usable_now_pct: 0,
       trapped_week_pct: 0,
-      unlock_at: gate === "locked" ? cap.unlock_at : null,
+      unlock_at: gate === "locked" && !excluded ? cap.unlock_at : null,
       unlock_adds_pct: 0,
       families: [],
       exhausted_scopes: [],
@@ -425,12 +456,20 @@ export function laneAccountView(cap: AccountCapacity, group: string): AccountCap
       unlockAdds = 0
     }
   }
+  // Left out by account health (a lock under it too): serves nothing, its weekly room trapped, never the next unlock.
+  if (excluded) {
+    usable = 0
+    trapped = weekLeft ?? 0
+    binding = "excluded"
+    unlockAt = null
+    unlockAdds = 0
+  }
   const u = round1(clamp(usable))
   return {
     ...cap,
     quota_known: true,
     state,
-    low: !resting && state === "ready" && u > 0 && u <= LOW_USABLE_PCT,
+    low: !resting && !excluded && state === "ready" && u > 0 && u <= LOW_USABLE_PCT,
     binding,
     short_left_pct: shortLeft == null ? null : round1(shortLeft),
     short_resets_at: earliest(fams.map((f) => f.short_resets_at)),
@@ -674,12 +713,14 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     trapped = a.enabled ? (weekLeft ?? 0) : 0
     usable = 0
   }
-  // Set to rest (and no gate wins): serves nothing now, its weekly room is trapped, it never unlocks on its own.
-  const resting = !gate && (a.routing_priority ?? "normal") === "rest"
-  if (resting) {
+  // Left out by account health (only a switch-off or a needed sign-in wins): serves nothing, as the router reads it.
+  const excluded = a.account_health?.excluded === true && gate !== "disabled" && gate !== "needs_signin"
+  // Set to rest (and no gate or exclusion wins): serves nothing now, its weekly room is trapped, it never unlocks on its own.
+  const resting = !gate && !excluded && (a.routing_priority ?? "normal") === "rest"
+  if (resting || excluded) {
     usable = 0
     trapped = weekLeft ?? 0
-    binding = "rest"
+    binding = excluded ? "excluded" : "rest"
     unlockAt = null
     unlockAdds = 0
   }
@@ -701,7 +742,7 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     calibration_source: "nominal",
     quota_known: quotaKnown,
     state,
-    low: !resting && state === "ready" && quotaKnown && u > 0 && u <= LOW_USABLE_PCT,
+    low: !resting && !excluded && state === "ready" && quotaKnown && u > 0 && u <= LOW_USABLE_PCT,
     binding,
     short_left_pct: shortLeft == null ? null : round1(shortLeft),
     short_resets_at: shortResets,
@@ -711,8 +752,9 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     trapped_week_pct: round1(clamp(trapped)),
     unlock_at: unlock,
     unlock_adds_pct: unlock ? round1(clamp(unlockAdds)) : 0,
-    route_rank: resting ? null : routeRank,
+    route_rank: resting || excluded ? null : routeRank,
     routing_priority: a.routing_priority ?? "normal",
+    excluded,
     scoped_caps,
     families,
     exhausted_scopes,
@@ -720,14 +762,18 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
   }
 }
 
-/** Counts per state, as the router counts them: a resting account counts under `resting`, not its quota state. */
+/**
+ * Counts per state, as the router counts them: an excluded account counts under `excluded` and a resting one under
+ * `resting`, not under locked or their quota state.
+ */
 export function stateCounts(accounts: AccountCapacity[]): StateCounts {
-  const c: StateCounts = { total: 0, enabled: 0, ready: 0, low: 0, waiting_5h: 0, week_spent: 0, group_spent: 0, locked: 0, needs_signin: 0, disabled: 0, resting: 0 }
+  const c: StateCounts = { total: 0, enabled: 0, ready: 0, low: 0, waiting_5h: 0, week_spent: 0, group_spent: 0, locked: 0, needs_signin: 0, disabled: 0, resting: 0, excluded: 0 }
   for (const a of accounts) {
     c.total++
     if (a.enabled) c.enabled++
     if (a.low) c.low++
-    if (isResting(a)) c.resting = (c.resting ?? 0) + 1
+    if (isExcluded(a)) c.excluded = (c.excluded ?? 0) + 1
+    else if (isResting(a)) c.resting = (c.resting ?? 0) + 1
     else c[a.state]++
   }
   return c
@@ -795,10 +841,49 @@ export function providerOrder(list: Provider[]): Provider[] {
   return [...known, ...[...new Set(list)].filter((p) => !PROVIDERS.includes(p))]
 }
 
-/** The router's snapshot when it sends one, else the same numbers worked out here from the accounts. */
+/** The router's snapshot (with account health applied) when it sends one, else the same numbers worked out here from the accounts. */
 export function snapshotOf(ov: OverviewResponse, now: number): PoolCapacitySnapshot {
-  if (ov.capacity && Array.isArray(ov.capacity.accounts)) return ov.capacity
+  if (ov.capacity && Array.isArray(ov.capacity.accounts)) return withHealth(ov.capacity, ov.accounts)
   return deriveSnapshot(ov.accounts, ov.summary.runway, now)
+}
+
+/**
+ * The router's snapshot with account health applied: an account its `account_health` excludes reads as excluded even
+ * where the snapshot (an older router) has it locked or serving, and its pool counts it under excluded. Where the
+ * router counted its room as usable, or names it as the next unlock, those figures are worked out again without it.
+ */
+export function withHealth(snapshot: PoolCapacitySnapshot, accounts: Account[]): PoolCapacitySnapshot {
+  const byId = new Map(accounts.map((a) => [a.id, a]))
+  const caps = snapshot.accounts.map((c) => healthCap(c, byId.get(c.account_id)))
+  const changed = snapshot.accounts.filter((c, i) => caps[i] !== c)
+  if (changed.length === 0) return snapshot
+  const providers = snapshot.providers.map((p): ProviderCapacity => {
+    const group = p.group ?? null
+    const mine = changed.filter((c) => inProviderLane(c, { provider: p.provider, group })).map((c) => (group ? laneAccountView(c, group) : c))
+    if (mine.length === 0) return p
+    const counts: StateCounts = { ...p.counts }
+    let leaked = false
+    for (const c of mine) {
+      if (!isExcluded(c)) {
+        if (isResting(c)) counts.resting = Math.max(0, (counts.resting ?? 0) - 1)
+        else counts[c.state] = Math.max(0, counts[c.state] - 1)
+        if (c.low) counts.low = Math.max(0, counts.low - 1)
+        counts.excluded = (counts.excluded ?? 0) + 1
+      }
+      if (c.enabled && c.usable_now_pct > 0) leaked = true
+    }
+    const next = p.next_unlock
+    const unlockOut = !!next && changed.some((c) => c.account_id === next.account_id)
+    if (!leaked && !unlockOut) return { ...p, counts }
+    const d = deriveProviderCapacity(p.provider, caps, undefined, group)
+    return {
+      ...p,
+      counts,
+      next_unlock: d.next_unlock,
+      ...(leaked ? { usable_now_pct: d.usable_now_pct, trapped_week_pct: round1(Math.max(0, p.week_left_pct - d.usable_now_pct)) } : {}),
+    }
+  })
+  return { ...snapshot, accounts: caps, providers }
 }
 
 /** The gate an account's own flags put it behind, if any. */
@@ -810,7 +895,8 @@ function gateOf(a: Account): AccountState | null {
 
 /**
  * Capacity of each account: the snapshot's entry while it agrees with the account's own flags (a sign-in or
- * a switch can land before the next snapshot), otherwise one worked out from the account.
+ * a switch can land before the next snapshot), otherwise one worked out from the account; excluded whenever its
+ * account health says so.
  */
 export function capacityFor(accounts: Account[], snapshot: PoolCapacitySnapshot | null | undefined, now: number): Map<string, AccountCapacity> {
   const out = new Map<string, AccountCapacity>()
@@ -820,14 +906,14 @@ export function capacityFor(accounts: Account[], snapshot: PoolCapacitySnapshot 
     // A priority change lands before the next snapshot too.
     const samePriority = !c || a.routing_priority === undefined || priorityOf(c) === a.routing_priority
     const agrees = c && samePriority && c.enabled === a.enabled && (gate === null ? c.state !== "disabled" && c.state !== "needs_signin" : c.state === gate)
-    out.set(a.id, agrees ? c : deriveAccountCapacity(a, now))
+    out.set(a.id, healthCap(agrees ? c : deriveAccountCapacity(a, now), a))
   }
   return out
 }
 
 // ------------------------------------------------------------------ wall mode
 
-export type WallKey = "ready" | "waiting" | "spent" | "resting" | "blocked" | "disabled"
+export type WallKey = "ready" | "waiting" | "spent" | "resting" | "excluded" | "blocked" | "disabled"
 
 export interface WallSection {
   key: WallKey
@@ -844,20 +930,22 @@ const WALL_TITLE: Record<WallKey, string> = {
   waiting: "Waiting",
   spent: "Week spent",
   resting: "Resting",
+  excluded: "Excluded",
   blocked: "Needs sign-in or locked",
   disabled: "Disabled",
 }
 
 export function wallSections(accounts: AccountCapacity[], now: number): WallSection[] {
   // Disabled accounts are switched off, not failing: they get their own group, never "Needs sign-in or locked".
-  // Resting accounts never sit under Ready: they take no requests.
-  const keyOf = (a: AccountCapacity): WallKey => (a.state === "disabled" ? "disabled" : isResting(a) ? "resting" : STATE_TONE[a.state])
-  return (["ready", "waiting", "spent", "resting", "blocked", "disabled"] as WallKey[])
+  // Resting and excluded accounts never sit under Ready (or under locked): they take no requests.
+  const keyOf = (a: AccountCapacity): WallKey =>
+    a.state === "disabled" ? "disabled" : isExcluded(a) ? "excluded" : isResting(a) ? "resting" : STATE_TONE[a.state]
+  return (["ready", "waiting", "spent", "resting", "excluded", "blocked", "disabled"] as WallKey[])
     .map((key) => {
       const list = accounts.filter((a) => keyOf(a) === key)
-      // A disabled account stays off until someone turns it on: it never comes back on a timer.
+      // A disabled account stays off until someone turns it on, an excluded one until it serves again: neither on a timer.
       const soon =
-        key === "disabled"
+        key === "disabled" || key === "excluded"
           ? null
           : (list
               .map((a) => a.unlock_at)

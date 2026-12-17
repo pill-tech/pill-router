@@ -1367,6 +1367,11 @@ async fn rejected_unified_status_429_locks_hard_and_skips_acp_on_that_account() 
     assert_eq!(backend.calls(), ["cc2"]);
     assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Hard));
     assert_eq!(lock_kind(&h, "acct:cc2"), None);
+    // One rejected reply counts once against the account's health, though
+    // both its headers and its body locked the account.
+    let failures = h.router.health().outcomes("cc");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(!failures[0].ok);
 }
 
 #[tokio::test]
