@@ -628,3 +628,261 @@ async fn healthy_oauth_account_serves_tools_beside_acp_only_one() {
     assert_eq!(st, 200, "{body}");
     assert_eq!(rec.count(), 1);
 }
+
+// ------------------------------------------------ Retry-After by request shape
+
+/// A [`harness_with`] on a manual clock.
+fn clocked(anthropic: &str, oauth_enabled: bool, api: Option<&str>) -> Harness {
+    harness_with(
+        anthropic,
+        oauth_enabled,
+        api,
+        HarnessOpts {
+            clock: Some(Arc::new(ManualClock::new(Utc::now()))),
+            ..Default::default()
+        },
+    )
+}
+
+/// Lock `key` for `secs` seconds on the router's clock.
+fn lock_for(h: &Harness, key: &str, secs: i64) {
+    h.router.observe_rejection(
+        key,
+        LockKind::Transient,
+        Some(Duration::seconds(secs)),
+        None,
+        PRIVATE_REASON,
+    );
+}
+
+/// [`tools_request`] with its `tools` replaced (or removed, for `None`).
+fn request_with_tools(tools: Option<Value>) -> Value {
+    let mut req = tools_request(MODEL);
+    match tools {
+        Some(t) => req["tools"] = t,
+        None => {
+            req.as_object_mut().unwrap().remove("tools");
+        }
+    }
+    req
+}
+
+async fn post_messages(h: &Harness, req: Value) -> (u16, HeaderMap, String) {
+    let (st, hd, body) = h.post("/v1/messages", req).await;
+    (st.as_u16(), hd, String::from_utf8_lossy(&body).to_string())
+}
+
+fn assert_plan_time_503(st: u16, body: &str) {
+    assert_eq!(st, 503, "{body}");
+    assert!(
+        body.contains(&format!(
+            "no capacity for `{MODEL}`: every tier is exhausted or ineligible"
+        )),
+        "{body}"
+    );
+}
+
+/// B1 + B3. Plan time, every target out: a tools request counts only the
+/// targets that could run its tools, so the ACP-only account's 5s lock is
+/// no hint (v1 said 5); the same route without tools still says 5.
+#[tokio::test]
+async fn plan_time_hint_for_tools_counts_only_tool_capable_targets() {
+    let (anthropic, rec, _) = anthropic_mock().await;
+    let h = clocked(&anthropic, false, Some(&anthropic));
+    lock_for(&h, "acct:acp-acct", 5);
+    lock_for(&h, "api:tools-api", 60);
+    let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
+    assert_plan_time_503(st, &body);
+    assert_eq!(retry_hint(&hd), Some((60, 60000)));
+    let (st, hd, body) = post_messages(&h, request_with_tools(None)).await;
+    assert_plan_time_503(st, &body);
+    assert_eq!(retry_hint(&hd), Some((5, 5000)));
+    assert_eq!(rec.count(), 0);
+}
+
+/// B2. Only an ACP-only account is out (5s): a tools request has no target
+/// that could run its tools on a clock, so no header. Same status and
+/// body bytes as without tools (which still names the 5s).
+#[tokio::test]
+async fn plan_time_tools_request_with_only_acp_skips_sends_no_header() {
+    let (anthropic, rec, _) = anthropic_mock().await;
+    let h = clocked(&anthropic, false, None);
+    lock_for(&h, "acct:acp-acct", 5);
+    let (st, hd, tools_body) = post_messages(&h, tools_request(MODEL)).await;
+    assert_plan_time_503(st, &tools_body);
+    assert_eq!(retry_hint(&hd), None);
+    let (st2, hd2, plain_body) = post_messages(&h, request_with_tools(None)).await;
+    assert_eq!(st2, st);
+    assert_eq!(retry_hint(&hd2), Some((5, 5000)));
+    assert_eq!(tools_body, plain_body);
+    assert_eq!(errors_of_kind(&h, "no_capacity").len(), 2);
+    assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
+    assert_eq!(rec.count(), 0);
+}
+
+/// B4. `"tools": []`, or tools the parser drops (no name), are no client
+/// tools: at plan time (the ACP-only lock counts) and in the failover loop
+/// alike (the ACP-only account is tried, never the tools 400).
+#[tokio::test]
+async fn empty_or_dropped_tools_are_no_tools_at_plan_time_and_in_the_loop() {
+    let dropped = json!([{"description": "no name", "input_schema": {"type": "object"}}]);
+    for tools in [json!([]), dropped] {
+        let (anthropic, _, _) = anthropic_mock().await;
+        let h = clocked(&anthropic, false, Some(&anthropic));
+        lock_for(&h, "acct:acp-acct", 5);
+        lock_for(&h, "api:tools-api", 60);
+        let (st, hd, body) = post_messages(&h, request_with_tools(Some(tools.clone()))).await;
+        assert_plan_time_503(st, &body);
+        assert_eq!(retry_hint(&hd), Some((5, 5000)), "{tools}");
+
+        // The loop agrees: the ACP-only account is not tool-skipped.
+        let (anthropic, _, _) = anthropic_mock().await;
+        let h = clocked(&anthropic, false, None);
+        let (st, _, body) = post_messages(&h, request_with_tools(Some(tools.clone()))).await;
+        assert_ne!(st, 400, "{tools}: {body}");
+        assert!(
+            errors_of_kind(&h, "client_tools_unsupported").is_empty(),
+            "{tools}"
+        );
+        // Control: real tools on the same route are the tools 400.
+        let (anthropic, _, _) = anthropic_mock().await;
+        let h = clocked(&anthropic, false, None);
+        let (st, _, body) = post_messages(&h, tools_request(MODEL)).await;
+        assert_client_tools_400(&h, st, &body);
+    }
+}
+
+/// The account beside [`OAUTH`] in [`refusal_harness`].
+const SECOND: &str = "second-acct";
+
+/// Claude Code [`OAUTH`] (HTTP OAuth, free) then [`SECOND`] (HTTP OAuth or
+/// ACP-only) in one strict-priority tier, then the API tier [`API`], on a
+/// manual clock.
+fn refusal_harness(anthropic: &str, second_http_oauth: bool) -> Harness {
+    let toml = format!(
+        r#"
+        [pollers]
+        anthropic_base_url = "{anthropic}"
+        [[accounts]]
+        id = "{OAUTH}"
+        provider = "claude_code"
+        http_oauth_enabled = true
+        [[accounts]]
+        id = "{SECOND}"
+        provider = "claude_code"
+        http_oauth_enabled = {second_http_oauth}
+        [[api_providers]]
+        id = "{API}"
+        dialect = "anthropic_messages"
+        base_url = "{anthropic}"
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["{API}"] }}
+        "#
+    );
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            clock: Some(Arc::new(ManualClock::new(Utc::now()))),
+            ..Default::default()
+        },
+    );
+    h.add_key(API, "sk-test-tools-api-000000002");
+    for id in [OAUTH, SECOND] {
+        h.db.upsert_account(id, SubscriptionProvider::ClaudeCode, "", "active")
+            .unwrap();
+    }
+    store_oauth_credential(&h);
+    h
+}
+
+/// Anthropic's terse transport refusal over HTTP OAuth.
+fn terse_429() -> (u16, Value) {
+    (
+        429,
+        json!({"type": "error", "error": {"type": "rate_limit_error", "message": "Error"}}),
+    )
+}
+
+/// A body with no client tools that does not parse to the neutral form, so
+/// no harness could take it over: a terse 429 on it is a shape refusal.
+fn unparseable_request() -> Value {
+    json!({"model": MODEL, "max_tokens": 16, "messages": "look it up"})
+}
+
+fn assert_all_failed_503(st: u16, body: &str) {
+    assert_eq!(st, 503, "{body}");
+    assert!(body.contains("every target failed"), "{body}");
+}
+
+/// C1 + C2. After the first Claude Code HTTP OAuth account's shape refusal,
+/// the plan-skipped Claude Code HTTP OAuth account (5s) would refuse alike:
+/// only the API provider (60s) counts, with or without tools (v1 said 5).
+#[tokio::test]
+async fn after_a_claude_oauth_shape_refusal_its_siblings_are_no_hint() {
+    for (label, req) in [
+        ("tools", tools_request(MODEL)),
+        ("no tools", unparseable_request()),
+    ] {
+        let (anthropic, rec, fail) = anthropic_mock().await;
+        *fail.lock().unwrap() = Some(terse_429());
+        let h = refusal_harness(&anthropic, true);
+        lock_for(&h, &format!("acct:{SECOND}"), 5);
+        lock_for(&h, &format!("api:{API}"), 60);
+        let (st, hd, body) = post_messages(&h, req).await;
+        assert_all_failed_503(st, &body);
+        assert_eq!(retry_hint(&hd), Some((60, 60000)), "{label}");
+        assert_eq!(rec.count(), 1, "{label}: only the first account is called");
+        assert_eq!(
+            errors_of_kind(&h, "oauth_terse_429_unfallbackable").len(),
+            1,
+            "{label}"
+        );
+    }
+}
+
+/// C3. An ACP-only Claude Code account is not refused with them: its 5s
+/// lock still counts.
+#[tokio::test]
+async fn after_a_claude_oauth_shape_refusal_acp_only_accounts_still_count() {
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    *fail.lock().unwrap() = Some(terse_429());
+    let h = refusal_harness(&anthropic, false);
+    lock_for(&h, &format!("acct:{SECOND}"), 5);
+    lock_for(&h, &format!("api:{API}"), 60);
+    let (st, hd, body) = post_messages(&h, unparseable_request()).await;
+    assert_all_failed_503(st, &body);
+    assert_eq!(retry_hint(&hd), Some((5, 5000)));
+    assert_eq!(rec.count(), 1);
+}
+
+/// C4. No refusal: the first account fails without a lock (an empty
+/// completion), so it may serve at any moment: no header, as in v1.
+#[tokio::test]
+async fn without_a_refusal_a_lockless_failure_still_sends_no_header() {
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    *fail.lock().unwrap() = Some((
+        200,
+        json!({
+            "id": "msg_empty",
+            "type": "message",
+            "role": "assistant",
+            "model": MODEL,
+            "content": [],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 0}
+        }),
+    ));
+    let h = refusal_harness(&anthropic, true);
+    lock_for(&h, &format!("acct:{SECOND}"), 5);
+    lock_for(&h, &format!("api:{API}"), 60);
+    let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
+    assert_all_failed_503(st, &body);
+    assert_eq!(retry_hint(&hd), None);
+    assert_eq!(rec.count(), 1);
+    assert!(errors_of_kind(&h, "oauth_terse_429_unfallbackable").is_empty());
+}

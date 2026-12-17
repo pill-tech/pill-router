@@ -285,10 +285,16 @@ pub enum RouteError {
     NoCapacity {
         model: String,
         skipped: Vec<(String, String)>,
-        /// [`RetryFloor::earliest`] of the skipped targets: when one of them
-        /// can serve again, if known.
+        /// [`RetryFloor::earliest`] of every skipped target (derived from
+        /// `skipped_retry`): when one of them can serve again, if known.
+        /// Operator views only; the proxy's `Retry-After` reads
+        /// `skipped_retry`, filtered by the request's shape.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_at: Option<DateTime<Utc>>,
+        /// When each skipped target can serve again, in skip order, as on
+        /// [`RoutePlan::skipped_retry`]. Never serialized.
+        #[serde(skip)]
+        skipped_retry: Vec<(String, RetryAt)>,
     },
 }
 
@@ -953,6 +959,7 @@ impl ModelPoolRouter {
                 model: canonical,
                 skipped,
                 retry_at: floor.earliest(),
+                skipped_retry,
             });
         }
 
@@ -1838,6 +1845,20 @@ mod tests {
             other => panic!("expected no capacity, got {other:?}"),
         };
         assert_eq!(retry_at(&r), Some(now + secs(12)));
+        // The error carries each skip's class too, in skip order, so the
+        // proxy can filter it by request shape.
+        let Err(RouteError::NoCapacity { skipped_retry, .. }) = r.plan(&c, M, None) else {
+            panic!("expected no capacity")
+        };
+        assert_eq!(
+            skipped_retry,
+            vec![
+                ("acct:a".to_string(), RetryAt::At(now + secs(40))),
+                ("acct:b".to_string(), RetryAt::At(now + secs(12))),
+                ("acct:c".to_string(), RetryAt::Never),
+                ("api:api".to_string(), RetryAt::At(now + secs(30))),
+            ]
+        );
         // b frees up: it is planned, so the plan carries the other skips.
         clock.advance(secs(13));
         let plan = r.plan(&c, M, None).unwrap();
@@ -1883,10 +1904,12 @@ mod tests {
         };
         let json = serde_json::to_value(&e).unwrap();
         assert!(json.to_string().contains("retry_at"), "{json}");
+        assert!(!json.to_string().contains("skipped_retry"), "{json}");
         let none = RouteError::NoCapacity {
             model: M.into(),
             skipped: Vec::new(),
             retry_at: None,
+            skipped_retry: Vec::new(),
         };
         let json = serde_json::to_value(&none).unwrap();
         assert!(!json.to_string().contains("retry_at"), "{json}");
@@ -1898,6 +1921,7 @@ mod tests {
             model: "canonical-secret".into(),
             skipped: vec![("acct:a".into(), "DISABLED".into())],
             retry_at: None,
+            skipped_retry: Vec::new(),
         };
         let client = e.client_message("public-alias");
         assert_eq!(

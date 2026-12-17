@@ -488,6 +488,27 @@ async fn an_unknown_quota_reset_blocks_the_header_and_a_known_one_counts() {
 /// exhaustion counts its reset.
 #[tokio::test]
 async fn a_tried_account_counts_as_the_planner_will_see_it() {
+    // Alone: signed out is never, so neither 503 names its 5-minute
+    // sign-in lock (exactly the cap, so it would show as 300).
+    let e = env(&[("a", "")]);
+    let now = e.h.router.now();
+    let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        10.0,
+        Some(now + Duration::hours(2)),
+    ));
+    e.h.router.quotas().upsert(q);
+    e.backend.set("a", Reply::SignedOut);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert!(e.h.router.locks().get("acct:a", now).is_some(), "locked");
+    assert_eq!(hint(&hd), None);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), None);
+    assert_eq!(e.backend.calls("a"), 1);
+
     let e = env(&[("a", ""), ("b", "")]);
     // Polled, so the sign-in flag lands on its quota.
     let now = e.h.router.now();
@@ -819,4 +840,213 @@ async fn hints_by_alias_name_nothing_and_images_get_them_too() {
             }
         }
     }
+}
+
+/// A mock upstream answering every `/v1/messages` call with `status`, plus
+/// `Retry-After: retry_after` when given.
+async fn failing_upstream(status: u16, retry_after: Option<u64>) -> (String, Recorder) {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    let mut r = json_resp(
+                        status,
+                        json!({"type": "error", "error": {
+                            "type": "api_error",
+                            "message": "boom"
+                        }}),
+                    );
+                    if let Some(s) = retry_after {
+                        r.headers_mut()
+                            .insert(header::RETRY_AFTER, s.to_string().parse().unwrap());
+                    }
+                    r
+                }
+            }
+        }),
+    );
+    (spawn(app).await, rec)
+}
+
+/// API providers `(id, base_url, extra TOML)` in one tier of [`MODEL`], on
+/// a manual clock, each keyed.
+fn api_env(providers: &[(&str, &str, &str)]) -> (Harness, ManualClock) {
+    let mut toml = String::new();
+    for (id, url, extra) in providers {
+        toml.push_str(&format!(
+            "[[api_providers]]\nid = \"{id}\"\ndialect = \"anthropic_messages\"\n\
+             base_url = \"{url}\"\n{extra}\n"
+        ));
+    }
+    let ids: Vec<String> = providers
+        .iter()
+        .map(|(id, _, _)| format!("\"{id}\""))
+        .collect();
+    toml.push_str(&format!(
+        r#"
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "api_provider_pool", providers = [{}] }}
+        "#,
+        ids.join(", ")
+    ));
+    let clock = ManualClock::new(Utc::now());
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            ..Default::default()
+        },
+    );
+    for (i, (id, _, _)) in providers.iter().enumerate() {
+        h.add_key(id, &format!("sk-test-retry-after-1000{i:02}"));
+    }
+    (h, clock)
+}
+
+const BREAKER_1_20: &str = "[api_providers.breaker]\nfailure_threshold = 1\ncooldown_secs = 20";
+
+/// A1. One 500 locks the model 5s and opens its breaker 20s. The planner
+///     skips it as locked: the plan-time hint waits for the breaker too
+///     (v1 said 4 here, then a second 503 said 14).
+#[tokio::test]
+async fn a_plan_time_api_lock_waits_for_its_open_breaker() {
+    let (url, rec) = failing_upstream(500, None).await;
+    let (h, clock) = api_env(&[("p", &url, BREAKER_1_20)]);
+    let (st, hd, body) = ask(&h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((20, 20000)));
+    assert!(
+        h.router
+            .locks()
+            .get(&format!("api:p:{MODEL}"), h.router.now())
+            .is_some()
+    );
+
+    clock.advance(secs(1));
+    let (st, hd, body) = ask(&h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((19, 19000)));
+    assert_eq!(rec.count(), 1, "the lock kept it from upstream");
+}
+
+/// A2. A lock that outlasts the breaker (the upstream asked for 30s, the
+///     breaker closes after 20s): the lock wins.
+#[tokio::test]
+async fn a_plan_time_api_lock_past_its_breaker_names_the_lock() {
+    let (url, rec) = failing_upstream(429, Some(30)).await;
+    let (h, _clock) = api_env(&[("p", &url, BREAKER_1_20)]);
+    let (st, hd, body) = ask(&h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((30, 30000)));
+    assert_eq!(
+        h.state.pool.breaker_open_until("p", MODEL),
+        Some(h.router.now() + secs(20)),
+        "the 429 opened the breaker too"
+    );
+    let (st, hd, body) = ask(&h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((30, 30000)));
+    assert_eq!(rec.count(), 1);
+}
+
+/// A3. The final 503 merges a plan-skipped provider (lock 5s inside a 20s
+///     breaker) with a tried one (429, `Retry-After: 25`): 20 (v1: 5).
+#[tokio::test]
+async fn all_targets_failed_counts_the_breaker_of_a_plan_skipped_provider() {
+    let (q_url, q_rec) = failing_upstream(429, Some(25)).await;
+    let (h, _clock) = api_env(&[("p", "http://127.0.0.1:9", BREAKER_1_20), ("q", &q_url, "")]);
+    let cfg = h.state.config.current();
+    h.state
+        .pool
+        .record_failure(cfg.api_provider("p").unwrap(), MODEL);
+    h.router.observe_rejection(
+        &format!("api:p:{MODEL}"),
+        LockKind::Transient,
+        Some(secs(5)),
+        None,
+        "500",
+    );
+    let (st, hd, body) = ask(&h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((20, 20000)));
+    assert_eq!(q_rec.count(), 1);
+}
+
+/// A4. The breaker is keyed by the upstream model name a provider's
+///     `model_aliases` maps the route to; one on another upstream model is
+///     no reason to wait.
+#[tokio::test]
+async fn the_breaker_is_found_under_the_upstream_model_name() {
+    let aliased = format!("model_aliases = {{ \"{MODEL}\" = \"upstream-name\" }}\n{BREAKER_1_20}");
+    for (broken, want) in [("upstream-name", (20, 20000)), ("another-model", (5, 5000))] {
+        let (h, _clock) = api_env(&[("p", "http://127.0.0.1:9", &aliased)]);
+        let cfg = h.state.config.current();
+        h.state
+            .pool
+            .record_failure(cfg.api_provider("p").unwrap(), broken);
+        // The lock sits on the upstream name, as a real failure puts it.
+        h.router.observe_rejection(
+            "api:p:upstream-name",
+            LockKind::Transient,
+            Some(secs(5)),
+            None,
+            "500",
+        );
+        let (st, hd, body) = ask(&h).await;
+        assert_no_capacity(st, &body);
+        assert_eq!(hint(&hd), Some(want), "breaker on {broken}");
+    }
+}
+
+/// A5. Image generation's plan-time `no_capacity` waits for the image
+///     provider's open breaker too.
+#[tokio::test]
+async fn images_plan_time_hint_waits_for_the_open_breaker() {
+    let clock = ManualClock::new(Utc::now());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[api_providers]]
+            id = "img"
+            dialect = "openai_chat"
+            base_url = "http://127.0.0.1:9/v1"
+            {BREAKER_1_20}
+
+            [[models]]
+            model = "img-model"
+            image_generation = true
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["img"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            ..Default::default()
+        },
+    );
+    h.add_key("img", "sk-test-retry-after-200001");
+    let cfg = h.state.config.current();
+    h.state
+        .pool
+        .record_failure(cfg.api_provider("img").unwrap(), "img-model");
+    h.router
+        .observe_rejection("api:img", LockKind::Transient, Some(secs(9)), None, "429");
+    let (st, hd, b) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": "img-model", "prompt": "a lighthouse"}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&b).to_string();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert!(text.contains("no capacity for `img-model`"), "{text}");
+    assert_eq!(hint(&hd), Some((20, 20000)));
 }

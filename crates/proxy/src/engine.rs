@@ -227,17 +227,106 @@ fn tool_capable_skips<'a>(
             if remaining.contains(key) || why == DISABLED || why.starts_with(MODEL_UNSUPPORTED) {
                 return false;
             }
-            let capable = if let Some(id) = key.strip_prefix("acct:") {
-                cfg.account(id)
-                    .is_some_and(|a| crate::oauth::http_oauth_allowed(a).is_ok())
-            } else if key.starts_with("api:") {
-                why != UNKNOWN_TARGET
-            } else {
-                false
-            };
-            capable && seen.insert(key.as_str())
+            can_run_client_tools(cfg, key, why) && seen.insert(key.as_str())
         })
         .collect()
+}
+
+/// Whether target `key`, skipped by the plan for `why`, could run a
+/// request's client-side `tools` once it is back in service: an HTTP OAuth
+/// account or a known API provider. An ACP-only account never can.
+fn can_run_client_tools(cfg: &RouterConfig, key: &str, why: &str) -> bool {
+    if let Some(id) = key.strip_prefix("acct:") {
+        cfg.account(id)
+            .is_some_and(|a| crate::oauth::http_oauth_allowed(a).is_ok())
+    } else if key.starts_with("api:") {
+        why != UNKNOWN_TARGET
+    } else {
+        false
+    }
+}
+
+/// Whether a request carries client-side `tools`: a `tools` field whose
+/// parsed neutral form keeps at least one tool. `parsed_tools`, called only
+/// when the field is present, counts the parsed form's tools (0 when the
+/// body does not parse). The plan-time `503` and the failover loop both ask
+/// this, so they cannot drift apart.
+fn carries_client_tools(body: &Value, parsed_tools: impl FnOnce() -> usize) -> bool {
+    body.get("tools").is_some() && parsed_tools() > 0
+}
+
+/// A Claude Code account that would be sent over HTTP OAuth: the set one
+/// terse-429 shape refusal rules out for the rest of the request.
+fn is_claude_code_http_oauth(acct: &AccountConfig) -> bool {
+    acct.provider == SubscriptionProvider::ClaudeCode
+        && crate::oauth::http_oauth_allowed(acct).is_ok()
+}
+
+/// What this request's shape rules out, for the `Retry-After` of a local
+/// `503`: a plan-skipped target counts only if it could serve this request
+/// once it is back in service.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RequestShape {
+    /// The request carries client-side `tools` ([`carries_client_tools`]).
+    pub(crate) client_tools: bool,
+    /// Anthropic refused this request's shape over Claude Code HTTP OAuth
+    /// (terse 429): every such account would refuse it alike.
+    pub(crate) claude_oauth_refused: bool,
+}
+
+impl RequestShape {
+    /// Whether target `key`, skipped by the plan for `why`, could serve a
+    /// request of this shape once it is back in service.
+    pub(crate) fn may_serve(&self, cfg: &RouterConfig, key: &str, why: &str) -> bool {
+        if self.client_tools && !can_run_client_tools(cfg, key, why) {
+            return false;
+        }
+        !(self.claude_oauth_refused
+            && key
+                .strip_prefix("acct:")
+                .and_then(|id| cfg.account(id))
+                .is_some_and(is_claude_code_http_oauth))
+    }
+}
+
+/// The [`RetryFloor`] of the plan-skipped targets (`skipped_retry`, with
+/// each one's reason in `skipped`) that `keep(key, why)` accepts; the rest
+/// are dropped, not counted as never. The planner sees router locks only,
+/// so an API provider's lock time is raised to the end of its open breaker
+/// on the route's upstream model (`model` is the canonical name), as
+/// [`api_retry_at`] does for one it tried: concurrent failures count once
+/// toward a lock but each toward the breaker. Only ever later, never
+/// earlier.
+pub(crate) fn skipped_floor(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    model: &str,
+    skipped_retry: &[(String, RetryAt)],
+    skipped: &[(String, String)],
+    keep: impl Fn(&str, &str) -> bool,
+) -> RetryFloor {
+    let mut floor = RetryFloor::default();
+    for (key, at) in skipped_retry {
+        let why = skipped
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or("", |(_, w)| w.as_str());
+        if !keep(key, why) {
+            continue;
+        }
+        let provider = key.strip_prefix("api:").and_then(|id| cfg.api_provider(id));
+        let at = match (*at, provider) {
+            (RetryAt::At(t), Some(p)) => RetryAt::At(
+                state
+                    .pool
+                    .breaker_open_until(&p.id, p.upstream_model(model))
+                    .map_or(t, |b| b.max(t)),
+            ),
+            (at, _) => at,
+        };
+        floor.note(at);
+    }
+    floor
 }
 
 /// The operator detail (error ledger only, never the client) when every
@@ -4987,8 +5076,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         }
         Err(
             ref e @ RouteError::NoCapacity {
+                model: ref route_model,
                 ref skipped,
-                ref retry_at,
+                ref skipped_retry,
                 ..
             },
         ) => {
@@ -5013,7 +5103,18 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 "overloaded_error",
                 &e.client_message(&ctx.model),
             );
-            local_retry_after(&mut resp, *retry_at, state.router.now());
+            // Only the skipped targets that could serve this request's
+            // shape (no refusal is known before any attempt).
+            let shape = RequestShape {
+                client_tools: carries_client_tools(&ctx.body, || {
+                    dialect::parse_request(client, &ctx.body).map_or(0, |c| c.tools.len())
+                }),
+                claude_oauth_refused: false,
+            };
+            let floor = skipped_floor(state, &cfg, route_model, skipped_retry, skipped, |k, w| {
+                shape.may_serve(&cfg, k, w)
+            });
+            local_retry_after(&mut resp, floor.earliest(), state.router.now());
             return resp;
         }
     };
@@ -5049,8 +5150,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip
     // them (no lock) and answer 400 only when nothing else could serve them.
-    let client_tools = ctx.body.get("tools").is_some()
-        && engine.canonical_ref().is_ok_and(|c| !c.tools.is_empty());
+    let client_tools = carries_client_tools(&ctx.body, || {
+        engine.canonical_ref().map_or(0, |c| c.tools.len())
+    });
     let (mut considered, mut tool_skips) = (0usize, 0usize);
     // Tool-capable (HTTP OAuth) candidates whose plan refused this model
     // during this request: like the ACP-only skips, they cannot serve it.
@@ -5109,8 +5211,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         }
                         continue;
                     }
-                    let claude_oauth =
-                        via_oauth && acct.provider == SubscriptionProvider::ClaudeCode;
+                    let claude_oauth = is_claude_code_http_oauth(acct);
                     // Anthropic already refused this request's shape over
                     // Claude Code HTTP OAuth: every such account would refuse
                     // it alike. Skip without a request, lock or error event.
@@ -5408,6 +5509,11 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // the plan-time no-capacity answer. The ledger names those targets and
     // why; the client text names only the model it asked for, never
     // account ids or other requests' upstream errors.
+    // What this request's shape rules out, for the `Retry-After` below.
+    let shape = RequestShape {
+        client_tools,
+        claude_oauth_refused: claude_oauth_transport_refused,
+    };
     if tool_skips > 0 && tool_skips + tool_refusals == considered {
         let tool_capable_out = tool_capable_skips(&cfg, &skipped, &chain);
         if tool_capable_out.is_empty() {
@@ -5433,7 +5539,14 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
             ),
         );
         // Only the targets that could run the tools (and those tried).
-        retry.merge(plan.skipped_retry_floor(|k| tool_capable_out.iter().any(|(key, _)| key == k)));
+        retry.merge(skipped_floor(
+            state,
+            &cfg,
+            &plan.model,
+            &plan.skipped_retry,
+            &skipped,
+            |k, w| tool_capable_out.iter().any(|(key, _)| key == k) && shape.may_serve(&cfg, k, w),
+        ));
         local_retry_after(&mut resp, retry.earliest(), state.router.now());
         return resp;
     }
@@ -5459,13 +5572,24 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         &format!("every target failed; last error: {last}"),
     );
     // The targets the plan passed over (only those that could run the
-    // request's client-side tools, if it has any), with those tried: a
+    // request's client-side tools, if it has any, and no Claude Code HTTP
+    // OAuth account once one refused its shape), with those tried: a
     // waiting sticky lead keeps its skip in its tier, but it was tried.
     let tool_capable = client_tools.then(|| tool_capable_skips(&cfg, &skipped, &chain));
-    retry.merge(plan.skipped_retry_floor(|k| match &tool_capable {
-        Some(out) => out.iter().any(|(key, _)| key == k),
-        None => !chain.iter().any(|c| c == k),
-    }));
+    retry.merge(skipped_floor(
+        state,
+        &cfg,
+        &plan.model,
+        &plan.skipped_retry,
+        &skipped,
+        |k, w| {
+            shape.may_serve(&cfg, k, w)
+                && match &tool_capable {
+                    Some(out) => out.iter().any(|(key, _)| key == k),
+                    None => !chain.iter().any(|c| c == k),
+                }
+        },
+    ));
     local_retry_after(&mut resp, retry.earliest(), state.router.now());
     resp
 }
@@ -7141,6 +7265,187 @@ mod tests {
             assert!(none.headers().get(header::RETRY_AFTER).is_none(), "{d:?}");
             assert!(none.headers().get("retry-after-ms").is_none(), "{d:?}");
         }
+    }
+
+    /// U1: which plan-skipped targets a request's shape lets count toward
+    /// its `Retry-After`.
+    #[test]
+    fn request_shape_may_serve_table() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "acp"
+            provider = "claude_code"
+            [[accounts]]
+            id = "cc"
+            provider = "claude_code"
+            http_oauth_enabled = true
+            [[accounts]]
+            id = "cx"
+            provider = "codex"
+            http_oauth_enabled = true
+            [[api_providers]]
+            id = "p"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            "#,
+        )
+        .unwrap();
+        let locked = "LOCKED:Transient:429";
+        // (key, why, [no tools, tools] x [not refused, refused]).
+        let table: [(&str, &str, [[bool; 2]; 2]); 5] = [
+            // ACP-only: no tools; a Claude Code refusal is over HTTP only.
+            ("acct:acp", locked, [[true, true], [false, false]]),
+            // Claude Code HTTP OAuth: tools yes; out once one refused.
+            ("acct:cc", locked, [[true, false], [true, false]]),
+            // Another provider's HTTP OAuth: tools yes; never refused.
+            ("acct:cx", locked, [[true, true], [true, true]]),
+            ("api:p", locked, [[true, true], [true, true]]),
+            // An unknown API target cannot run tools.
+            ("api:p", UNKNOWN_TARGET, [[true, true], [false, false]]),
+        ];
+        for (key, why, want) in table {
+            for (t, client_tools) in [false, true].into_iter().enumerate() {
+                for (r, claude_oauth_refused) in [false, true].into_iter().enumerate() {
+                    let shape = RequestShape {
+                        client_tools,
+                        claude_oauth_refused,
+                    };
+                    assert_eq!(
+                        shape.may_serve(&cfg, key, why),
+                        want[t][r],
+                        "{key} {why} tools={client_tools} refused={claude_oauth_refused}"
+                    );
+                }
+            }
+        }
+        // The default shape keeps everything (images).
+        for key in ["acct:acp", "acct:cc", "acct:cx", "api:p", "acct:gone"] {
+            assert!(
+                RequestShape::default().may_serve(&cfg, key, locked),
+                "{key}"
+            );
+        }
+        // The plan-time and loop predicate: a `tools` field with at least
+        // one parsed tool; the parse is never asked for without the field.
+        assert!(carries_client_tools(&json!({"tools": [{}]}), || 1));
+        assert!(!carries_client_tools(&json!({"tools": []}), || 0));
+        assert!(!carries_client_tools(&json!({"tools": [{}]}), || 0));
+        assert!(!carries_client_tools(&json!({}), || unreachable!()));
+    }
+
+    /// U2: `skipped_floor` raises an API lock to its open breaker's end,
+    /// leaves every other class alone, and drops what `keep` refuses.
+    #[test]
+    fn skipped_floor_takes_the_breaker_inside_an_api_lock() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[api_providers]]
+            id = "p"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            model_aliases = { "canon" = "up" }
+            [api_providers.breaker]
+            failure_threshold = 1
+            cooldown_secs = 60
+            [[api_providers]]
+            id = "q"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            [api_providers.breaker]
+            failure_threshold = 1
+            cooldown_secs = 60
+            "#,
+        )
+        .unwrap();
+        let clock = pill_router_core::system_clock();
+        let router = std::sync::Arc::new(pill_router_core::routing::ModelPoolRouter::new(
+            clock.clone(),
+        ));
+        let state = ProxyState::new(crate::state::ProxyDeps::new(
+            pill_router_core::ConfigStore::new(cfg.clone(), None).unwrap(),
+            router,
+            pill_router_core::Database::open_in_memory().unwrap(),
+            std::sync::Arc::new(pill_router_core::Vault::new(
+                pill_router_core::MasterKey::generate(),
+            )),
+            clock,
+        ));
+        // `p`'s breaker is open on its upstream name for the route; `q`'s
+        // only on another upstream model.
+        state
+            .pool
+            .record_failure(cfg.api_provider("p").unwrap(), "up");
+        state
+            .pool
+            .record_failure(cfg.api_provider("q").unwrap(), "other");
+        let breaker = state.pool.breaker_open_until("p", "up").unwrap();
+        let now = state.router.now();
+        let t = now + ChronoDuration::seconds(5);
+        let all = |_: &str, _: &str| true;
+        let floor = |entries: &[(&str, RetryAt)], keep: &dyn Fn(&str, &str) -> bool| {
+            let entries: Vec<(String, RetryAt)> =
+                entries.iter().map(|(k, a)| (k.to_string(), *a)).collect();
+            let skipped: Vec<(String, String)> = entries
+                .iter()
+                .map(|(k, _)| (k.clone(), "LOCKED:Transient:429".to_string()))
+                .collect();
+            skipped_floor(&state, &cfg, "canon", &entries, &skipped, keep).earliest()
+        };
+        // A lock that ends first: the breaker's later end.
+        assert_eq!(floor(&[("api:p", RetryAt::At(t))], &all), Some(breaker));
+        // A lock that ends after the breaker: the lock.
+        let late = breaker + ChronoDuration::seconds(30);
+        assert_eq!(floor(&[("api:p", RetryAt::At(late))], &all), Some(late));
+        // A breaker on another upstream model is no reason to wait.
+        assert_eq!(floor(&[("api:q", RetryAt::At(t))], &all), Some(t));
+        // Never and Unknown stay as they are; an account is untouched.
+        assert_eq!(floor(&[("api:p", RetryAt::Never)], &all), None);
+        assert_eq!(
+            floor(
+                &[("api:p", RetryAt::Never), ("acct:a", RetryAt::At(t))],
+                &all
+            ),
+            Some(t)
+        );
+        assert_eq!(
+            floor(
+                &[("api:p", RetryAt::Unknown), ("acct:a", RetryAt::At(t))],
+                &all
+            ),
+            None
+        );
+        assert_eq!(floor(&[("acct:a", RetryAt::At(t))], &all), Some(t));
+        // `keep` false drops the entry outright: neither its unknown nor its
+        // time counts.
+        let not_p = |k: &str, _: &str| k != "api:p";
+        assert_eq!(
+            floor(
+                &[("api:p", RetryAt::Unknown), ("acct:a", RetryAt::At(t))],
+                &not_p
+            ),
+            Some(t)
+        );
+        let early = now + ChronoDuration::seconds(1);
+        assert_eq!(
+            floor(
+                &[("acct:b", RetryAt::At(early)), ("acct:a", RetryAt::At(t))],
+                &|k, _| { k != "acct:b" }
+            ),
+            Some(t)
+        );
+        // `keep` sees each key's reason from `skipped`.
+        let entries = vec![("api:p".to_string(), RetryAt::At(t))];
+        let skipped = vec![("api:p".to_string(), UNKNOWN_TARGET.to_string())];
+        let seen = std::cell::RefCell::new(Vec::new());
+        skipped_floor(&state, &cfg, "canon", &entries, &skipped, |k, w| {
+            seen.borrow_mut().push((k.to_string(), w.to_string()));
+            true
+        });
+        assert_eq!(
+            seen.into_inner(),
+            vec![("api:p".to_string(), UNKNOWN_TARGET.to_string())]
+        );
     }
 
     #[test]

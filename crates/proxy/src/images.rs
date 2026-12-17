@@ -19,8 +19,8 @@ use crate::canonical::{
 };
 use crate::dialect;
 use crate::engine::{
-    DEFAULT_TRANSIENT_LOCK_SECS, auth_headers, json_response, local_retry_after, reference_pricing,
-    retry_hint,
+    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, auth_headers, json_response, local_retry_after,
+    reference_pricing, retry_hint, skipped_floor,
 };
 use crate::state::{AccountLock, ProxyState};
 
@@ -844,9 +844,21 @@ pub async fn handle_images(
         Err(RouteError::UnknownModel(m)) => {
             return err(StatusCode::NOT_FOUND, &format!("unknown model `{m}`"));
         }
-        Err(e @ RouteError::NoCapacity { retry_at, .. }) => {
+        Err(
+            ref e @ RouteError::NoCapacity {
+                model: ref route_model,
+                ref skipped,
+                ref skipped_retry,
+                ..
+            },
+        ) => {
             let mut resp = err(StatusCode::SERVICE_UNAVAILABLE, &e.client_message(&model));
-            local_retry_after(&mut resp, retry_at, state.router.now());
+            // Every skipped target counts: no request shape rules one out.
+            let shape = RequestShape::default();
+            let floor = skipped_floor(state, &cfg, route_model, skipped_retry, skipped, |k, w| {
+                shape.may_serve(&cfg, k, w)
+            });
+            local_retry_after(&mut resp, floor.earliest(), state.router.now());
             return resp;
         }
     };
