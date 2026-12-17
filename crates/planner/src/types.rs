@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pill_router_core::config::{AccountConfig, PlannerConfig};
 use pill_router_core::grants::{BankedGrant, EffectiveConsume, ResetPolicyConfig};
@@ -51,6 +51,11 @@ pub struct PlannerInput {
     /// normal). A resting account serves nothing in the simulation, gets no
     /// grant schedule and no routing hint.
     pub routing_priorities: BTreeMap<String, RoutingPriority>,
+    /// Accounts account health excludes (broken, enforced). The simulation
+    /// treats them as inactive, like resting accounts (no demand, no grant
+    /// redeemed, none of their resets an unlock), and capacity counts them
+    /// on their own (`excluded`).
+    pub health_excluded: BTreeSet<String>,
 }
 
 /// A hard lock on one (account, model) pair.
@@ -93,6 +98,7 @@ impl PlannerInput {
             active_model_locks: BTreeMap::new(),
             horizon_hours: None,
             routing_priorities: BTreeMap::new(),
+            health_excluded: BTreeSet::new(),
         }
     }
 }

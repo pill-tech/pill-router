@@ -882,10 +882,27 @@ describe("AC-5: usage over time", () => {
 })
 
 describe("Overview alerts", () => {
+  test("the full alert list is one click away", async () => {
+    const user = userEvent.setup()
+    render(<Overview />)
+    const more = await screen.findByRole("button", { name: "Show 2 more alerts" })
+    expect(more).toHaveAttribute("aria-expanded", "false")
+    const attn = () => document.querySelectorAll(".attn[role=alert]").length
+    expect(attn()).toBe(3)
+    await user.click(more)
+    await waitFor(() => expect(attn()).toBe(5))
+    const fewer = screen.getByRole("button", { name: "Show fewer alerts" })
+    expect(fewer).toHaveAttribute("aria-expanded", "true")
+    await user.click(fewer)
+    await waitFor(() => expect(attn()).toBe(3))
+  })
+
   test("at most three, sign-ins grouped, with the reset advice and no Next up section", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
     const alerts = overviewAlerts(ov, ov.capacity!, [])
-    expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "2 accounts are locked"])
+    expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "Whole domain out"])
+    // The never-served seat and the locked accounts wait behind the more urgent three.
+    expect(alerts.more).toBe(2)
     render(<Overview />)
     const advice = await screen.findByRole("region", { name: "Reset advice" })
     expect(advice).toHaveTextContent("Use Week restart on OpenAI Pro #1 now")

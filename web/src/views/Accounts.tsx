@@ -24,12 +24,13 @@ import type {
   Runway,
 } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
-import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
+import { AccountList, ProviderHead, plansName, type RowAction } from "../components/Capacity"
 import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
-import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, type Lane } from "../lib/capacity"
+import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
-import { PROVIDERS, dialectName, plural, providerName, skipReason, statusLabel, usd } from "../lib/format"
+import { HEALTH_REASON_WORD, PROVIDERS, dialectName, plural, providerName, skipReason, statusLabel, usd, when } from "../lib/format"
+import { domainKey, drainedDomains, type DomainDrain } from "../lib/health"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { navigate, useQuery } from "../lib/router"
 
@@ -397,6 +398,31 @@ function SubscriptionGroup({
 export function accountPools(provider: Provider, caps: AccountCapacity[], snapshot: PoolCapacitySnapshot | null | undefined, runway: Runway[] = []): Lane[] {
   const fromRouter = (snapshot?.providers ?? []).filter((x) => x.provider === provider)
   return fromRouter.length > 0 ? fromRouter.map((x) => ({ provider, group: x.group ?? null })) : lanesOf(provider, caps, runway)
+}
+
+/**
+ * One line for a Workspace domain whose seats all stopped serving: domain · plan · seats · since. It stands in for
+ * an alert per seat; the rows keep their own state chip.
+ */
+export function DomainNotice({ d, now }: { d: DomainDrain; now: number }) {
+  const plan = plansName(d.plan_tier)
+  return (
+    <div className="attn" role="note" aria-label={`${HEALTH_REASON_WORD.TENANT_DRAIN}: ${d.domain}`}>
+      <span className="msg">
+        <span className="dot dot-sig" aria-hidden="true" />
+        {HEALTH_REASON_WORD.TENANT_DRAIN}
+        <span className="mu num">
+          <span className="mono" translate="no">
+            {d.domain}
+          </span>
+          {[plan || null, plural(d.count, "account"), `since ${when(d.since, now)}`]
+            .filter(Boolean)
+            .map((t) => ` · ${t}`)
+            .join("")}
+        </span>
+      </span>
+    </div>
+  )
 }
 
 // ------------------------------------------------------------------ API providers
@@ -792,10 +818,13 @@ export function Accounts() {
   }, [signinOpen, reloadSigninProviders])
 
   const groups = providerGroups(list)
-  const snapshot = overview.data?.capacity ?? null
+  // The router's snapshot, with the accounts' own health applied (an excluded account never reads as ready or locked).
+  const routerSnapshot = overview.data?.capacity ?? null
+  const snapshot = routerSnapshot ? withHealth(routerSnapshot, list) : null
   const caps = capacityFor(list, snapshot, now)
   const startSignin = (x: Account) => setSignin({ provider: x.provider, label: x.label, accountId: x.id })
   const opened = openId ? (list.find((a) => a.id === openId) ?? null) : null
+  const drained = drainedDomains(overview.data?.summary)
 
   return (
     <>
@@ -822,33 +851,38 @@ export function Accounts() {
         ) : list.length === 0 ? (
           <Empty>No subscription accounts yet.</Empty>
         ) : (
-          <div className="pblocks">
-            {groups.flatMap((p) => {
-              const mine = list.filter((a) => a.provider === p)
-              const mineCaps = mine.map((a) => caps.get(a.id)!)
-              const runways = overview.data?.summary.runway ?? []
-              // The router's pool figures hold while every row is the router's own; otherwise work them out from the rows.
-              const routerOwn = mine.every((a) => snapshot?.accounts.includes(caps.get(a.id)!))
-              return accountPools(p, mineCaps, snapshot, runways).map((lane) => {
-                const members = mine.filter((a) => inProviderLane(caps.get(a.id)!, lane))
-                if (lane.group && members.length === 0) return null
-                const routerPool = routerOwn ? snapshot?.providers.find((x) => providerKey(x) === providerKey(lane)) : undefined
-                const pool = routerPool ?? deriveProviderCapacity(p, mineCaps, runwayFor(runways, lane), lane.group)
-                return (
-                  <SubscriptionGroup
-                    key={providerKey(lane)}
-                    provider={p}
-                    accounts={members}
-                    caps={laneAccounts(mineCaps, lane)}
-                    pool={pool}
-                    now={now}
-                    onSignin={startSignin}
-                    onOpen={setOpenId}
-                  />
-                )
-              })
-            })}
-          </div>
+          <>
+            {drained.map((d) => (
+              <DomainNotice key={domainKey(d.domain)} d={d} now={now} />
+            ))}
+            <div className="pblocks">
+              {groups.flatMap((p) => {
+                const mine = list.filter((a) => a.provider === p)
+                const mineCaps = mine.map((a) => caps.get(a.id)!)
+                const runways = overview.data?.summary.runway ?? []
+                // The router's pool figures hold while every row is the router's own; otherwise work them out from the rows.
+                const routerOwn = mine.every((a) => snapshot?.accounts.includes(caps.get(a.id)!))
+                return accountPools(p, mineCaps, snapshot, runways).map((lane) => {
+                  const members = mine.filter((a) => inProviderLane(caps.get(a.id)!, lane))
+                  if (lane.group && members.length === 0) return null
+                  const routerPool = routerOwn ? snapshot?.providers.find((x) => providerKey(x) === providerKey(lane)) : undefined
+                  const pool = routerPool ?? deriveProviderCapacity(p, mineCaps, runwayFor(runways, lane), lane.group)
+                  return (
+                    <SubscriptionGroup
+                      key={providerKey(lane)}
+                      provider={p}
+                      accounts={members}
+                      caps={laneAccounts(mineCaps, lane)}
+                      pool={pool}
+                      now={now}
+                      onSignin={startSignin}
+                      onOpen={setOpenId}
+                    />
+                  )
+                })
+              })}
+            </div>
+          </>
         )}
       </section>
 

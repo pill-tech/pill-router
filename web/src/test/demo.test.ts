@@ -57,7 +57,8 @@ describe("demo data adds up", () => {
     expect(ov.summary.headline).toContain("Antigravity (Third-party models)")
     expect(ov.summary.headline).toContain("No recent usage: Muse")
     expect(ov.summary.headline).not.toContain("14.0 days")
-    expect(ov.summary.attention.map((a) => a.kind).sort()).toEqual(["needs_signin", "needs_signin", "needs_signin", "validation_required"])
+    // One alert for the never-served seat, one for the drained domain (never one per seat).
+    expect(ov.summary.attention.map((a) => a.kind).sort()).toEqual(["account_health", "needs_signin", "needs_signin", "needs_signin", "tenant_drain", "validation_required"])
     expect(ov.summary.usage_24h).toMatchObject({ requests: 4334, actual_api_usd: 25.35 })
   })
 
@@ -141,5 +142,14 @@ describe("demo data adds up", () => {
     expect(ag.accounts.find((a) => a.id === "ag-ultra-1")?.label).toBe("Antigravity Ultra #1")
     const r = await demoFetch<{ label: string }>("PATCH", "/api/accounts/codex-pro-2", { label: "  Spare  " })
     expect(r.label).toBe("Spare")
+  })
+})
+
+describe("account health in the demo forecast", () => {
+  test("an excluded account's resets are never unlocks of the pool", async () => {
+    const f = await demoFetch<DetailedForecast>("GET", "/api/forecast?horizon_hours=168")
+    const excluded = ["ag-ultra-8", "ag-ultra-10", "ag-ultra-11"]
+    expect(f.unlocks.filter((u) => excluded.includes(u.account_id))).toEqual([])
+    expect(f.waste_risks.filter((w) => excluded.includes(w.account_id))).toEqual([])
   })
 })

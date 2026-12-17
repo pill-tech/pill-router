@@ -346,6 +346,7 @@ pub fn bootstrap(
     let executor = Arc::new(
         RedemptionExecutor::new(db.clone())
             .with_priorities(pool.priorities().clone())
+            .with_health(pool.health().clone())
             .with_probe(Arc::new(PollerGrantProbe {
                 poller: poller.clone(),
             }))
@@ -374,6 +375,34 @@ pub fn bootstrap(
         poller.clone(),
     ));
 
+    // Account health: restored into the routing board before any request,
+    // re-evaluated on its own loop (`serve`), probed through the harness.
+    let health = Arc::new(pill_router_acp::health::HealthMonitor::new(
+        config.clone(),
+        db.clone(),
+        pool.clone(),
+        Arc::new(pill_router_acp::health::HarnessProber {
+            harness: harness.clone(),
+        }),
+    ));
+    match health.restore() {
+        Ok(n) if n > 0 => tracing::info!(accounts = n, "restored account health flags"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "could not restore account health"),
+    }
+    {
+        let health = Arc::downgrade(&health);
+        signin.set_on_signed_in(Arc::new(
+            move |id: &str, now: chrono::DateTime<chrono::Utc>| {
+                if let Some(h) = health.upgrade() {
+                    if let Err(e) = h.start_epoch(id, now) {
+                        tracing::warn!(account = %id, error = %e, "could not start a health epoch");
+                    }
+                }
+            },
+        ));
+    }
+
     let calibration = SharedCalibration::new(32);
     let control = Arc::new(ControlPlane {
         config: config.clone(),
@@ -392,6 +421,7 @@ pub fn bootstrap(
         calibration: calibration.clone(),
         scheduler: std::sync::OnceLock::new(),
         priority_writes: std::sync::Mutex::new(()),
+        health: health.clone(),
     });
     let source: Arc<dyn PlannerInputSource> = control.clone();
     let scheduler = Arc::new(AutoConsumeScheduler::with_calibration(
@@ -588,6 +618,9 @@ pub async fn serve(
         .scheduler
         .clone()
         .spawn(Duration::from_secs(cfg.planner.interval_secs.max(30)));
+    // Account health: evaluated every `[health] interval_secs`; automatic
+    // probes follow `[health] probe`.
+    services.control.health.clone().spawn(stop_rx.clone());
     spawn_config_watcher(config.clone(), Duration::from_secs(2));
     {
         let pool = services.pool.clone();

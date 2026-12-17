@@ -310,6 +310,19 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   sessions stay put until they end or fail over, and Rest moves them at once. Rows carry a
   quiet `tag-mu` pill for Use first or Save for last (12px, never Signal); Normal and Rest carry
   none (Rest reads in the state column).
+- **Account health:** a row whose account is not healthy carries one state chip beside its plan
+  and priority tags: `Broken · <reason>` (the critical tag, Signal dot), `Suspect · <reason>`
+  (ink outline), `Unverified` (quiet muted tag); healthy shows nothing. Reasons read in plain words
+  (Never served, Stopped serving, Whole domain out, Needs sign-in, Needs verification, Test turn
+  failed), never as codes. A broken account the router excludes reads `Excluded` in the state
+  column and the drawer header (muted, never Signal, like Resting), never Ready; it draws no solid
+  ink on either bar (its room is hollow and hatched), never carries Next, sits in its own collapsed
+  Excluded group in Wall mode, and is never counted as available. A broken account that is only
+  flagged (`[health] enforce = false`) keeps its quota state and bars. A drained
+  Workspace domain is one notice above the list (`Whole domain out` · domain · plan · accounts ·
+  since), never one alert per seat. The drawer's Health section is labelled rows (State, Reason,
+  Since, Last served, Attempts, Domain, Routing, Last test turn, Next test) with a "Run test turn"
+  button only where the provider has a probe.
 - **Next:** the badge marks the router's `route_rank` 0 (0-based: 0 is the next account served).
 - **Account rows:** one flat four-column row per account (who, 5h and week bars, state, one
   action); every provider, whatever its size, opens as a Wall grouped by state, every group
@@ -323,7 +336,7 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   summary and a relative time (the exact time on hover). The dot is muted for information, ink for
   a warning, and Signal only for an error or a sign-in alert. Raw details, codes and payloads are
   never shown. Overview's "Recent activity" shows 15 with wrap-safe pill filters (All, Switches,
-  Quota locks, Resets, Paid API, Sign-ins, Controls); the account drawer shows that account's last
+  Quota locks, Resets, Paid API, Sign-ins, Controls, Health); the account drawer shows that account's last
   10. "Show more" pages back.
 - **What-if:** under the forecast's horizon and filters, a Demand segmented control (Normal · 1.5× ·
   2×) and a collapsible "Take accounts offline" pill strip, scoped to the provider shown. While any

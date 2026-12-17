@@ -60,16 +60,19 @@ pub enum ActivityEventKind {
     SigninAlert,
     /// An operator changed an account (priority, on/off).
     AccountControl,
+    /// An account's health changed (broken, suspect, unverified, healthy).
+    AccountHealth,
 }
 
 impl ActivityEventKind {
-    pub const ALL: [ActivityEventKind; 6] = [
+    pub const ALL: [ActivityEventKind; 7] = [
         ActivityEventKind::AccountSwitch,
         ActivityEventKind::QuotaLock,
         ActivityEventKind::ResetRedeemed,
         ActivityEventKind::PaidApiSpill,
         ActivityEventKind::SigninAlert,
         ActivityEventKind::AccountControl,
+        ActivityEventKind::AccountHealth,
     ];
 
     pub const fn as_str(&self) -> &'static str {
@@ -80,6 +83,7 @@ impl ActivityEventKind {
             ActivityEventKind::PaidApiSpill => "paid_api_spill",
             ActivityEventKind::SigninAlert => "signin_alert",
             ActivityEventKind::AccountControl => "account_control",
+            ActivityEventKind::AccountHealth => "account_health",
         }
     }
 
@@ -557,6 +561,22 @@ pub fn summary_enabled_changed(label: &str, enabled: bool) -> String {
         format!("{} turned on", trimmed(label))
     } else {
         format!("{} turned off", trimmed(label))
+    }
+}
+
+/// Summary of an account health change: `Work: broken (Never served)`,
+/// `Work: healthy again`.
+pub fn summary_account_health(
+    label: &str,
+    state: crate::account_health::HealthState,
+    reason: Option<crate::account_health::HealthReason>,
+) -> String {
+    use crate::account_health::HealthState;
+    match (state, reason) {
+        (HealthState::Healthy, _) => format!("{label}: healthy again"),
+        (HealthState::Unverified, _) => format!("{label}: unverified until it serves"),
+        (s, Some(r)) => format!("{label}: {} ({})", s.as_str(), r.plain_label()),
+        (s, None) => format!("{label}: {}", s.as_str()),
     }
 }
 

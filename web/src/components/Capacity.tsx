@@ -1,11 +1,13 @@
 import { useState, type ReactNode } from "react"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
-import type { Account, AccountCapacity, AccountState, Provider, ProviderCapacity } from "../api/types"
+import type { Account, AccountCapacity, AccountHealth, AccountState, HealthState, Provider, ProviderCapacity } from "../api/types"
 import {
   STATE_TONE,
   STATE_WORD,
   backAt,
   glyphOf,
+  healthCap,
+  isExcluded,
   isResting,
   isStale,
   laneSegments,
@@ -20,7 +22,7 @@ import {
   weekFill,
   type BarFill,
 } from "../lib/capacity"
-import { ago, pct, plural, providerName } from "../lib/format"
+import { HEALTH_STATE_WORD, ago, healthLabel, pct, plural, providerName } from "../lib/format"
 import { Icon } from "./Icon"
 import { Button, Seg } from "./ui"
 
@@ -82,8 +84,20 @@ export function PoolStrips({ accounts, provider, activeGroup, group }: { account
 
 // ------------------------------------------------------------------ state
 
-/** The state word of an account. A resting account reads `⊘ Resting` in the muted ink, never Signal. */
-export function StateMark({ state, low, resting }: { state: AccountState; low?: boolean; resting?: boolean }) {
+/**
+ * The state word of an account. An excluded account reads `⊘ Excluded` and a resting one `⊘ Resting`, both in the
+ * muted ink, never Signal (the health chip carries why it is excluded).
+ */
+export function StateMark({ state, low, resting, excluded }: { state: AccountState; low?: boolean; resting?: boolean; excluded?: boolean }) {
+  if (excluded)
+    return (
+      <span className="st st-rest">
+        <span className="st-g" aria-hidden="true">
+          ⊘
+        </span>
+        Excluded
+      </span>
+    )
   if (resting)
     return (
       <span className="st st-rest">
@@ -103,6 +117,23 @@ export function StateMark({ state, low, resting }: { state: AccountState; low?: 
       {low && state === "ready" ? <span className="st-q">Low</span> : null}
     </span>
   )
+}
+
+// ------------------------------------------------------------------ health
+
+/** Broken takes the critical chip, Suspect the ink outline, Unverified the quiet one. */
+export const HEALTH_TAG: Record<HealthState, string> = {
+  broken: "tag tag-crit",
+  suspect: "tag tag-line",
+  unverified: "tag tag-mu",
+  healthy: "tag tag-mu",
+}
+
+/** `Broken · Never served` as one chip. Nothing for a healthy account. */
+export function HealthChip({ health, reason = true }: { health: AccountHealth | null | undefined; reason?: boolean }) {
+  if (!health || health.state === "healthy") return null
+  const text = reason ? healthLabel(health) : HEALTH_STATE_WORD[health.state]
+  return <span className={`${HEALTH_TAG[health.state] ?? "tag tag-mu"} a-health`}>{text}</span>
 }
 
 // ------------------------------------------------------------------ account rows
@@ -125,17 +156,22 @@ export interface AccountRowProps {
 }
 
 /** One account as a flat 4-column ledger row: who, twin bars, state, one action. */
-export function AccountRow({ cap, account, now, isNext, onOpen, action }: AccountRowProps) {
+export function AccountRow({ cap: raw, account, now, isNext, onOpen, action }: AccountRowProps) {
+  // Excluded by account health whichever of the capacity and the account says so: nothing usable, never Ready.
+  const cap = healthCap(raw, account)
   const name = account ? account.label || account.id : cap.label || cap.account_id
   const short = shortFill(cap)
   const week = weekFill(cap)
   const stale = isStale(cap.updated_at, now)
   const back = backAt(cap.unlock_at, now)
   const split = scopeDivergence(cap)
+  const excluded = isExcluded(cap)
   const resting = isResting(cap)
-  const tone = resting ? "resting" : STATE_TONE[cap.state]
+  const tone = excluded ? "excluded" : resting ? "resting" : STATE_TONE[cap.state]
   const plan = planName(cap.plan_tier || account?.plan_tier, account?.plan_tier_pending === true)
   const prio = priorityTag(cap)
+  // An account routing leaves out never carries Next, whatever its quota says.
+  const left = excluded || account?.account_health?.excluded === true
   return (
     <div className={stale ? "arow2 is-stale" : "arow2"} data-account={cap.account_id}>
       <div className="a-id">
@@ -144,8 +180,9 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
         </button>
         <span className="a-tags">
           {plan ? <span className="a-plan">{plan}</span> : null}
-          {isNext && !resting ? <span className="tag tag-line a-next">Next</span> : null}
+          {isNext && !resting && !left ? <span className="tag tag-line a-next">Next</span> : null}
           {prio ? <span className="tag tag-mu a-prio">{prio}</span> : null}
+          <HealthChip health={account?.account_health} />
         </span>
       </div>
       <div className="a-bars">
@@ -163,8 +200,8 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
         </span>
       </div>
       <div className="a-st">
-        <StateMark state={cap.state} low={cap.low} resting={resting} />
-        {back && tone !== "ready" && !resting ? <span className="a-sub num">back {back}</span> : null}
+        <StateMark state={cap.state} low={cap.low} resting={resting} excluded={excluded} />
+        {back && tone !== "ready" && !resting && !excluded ? <span className="a-sub num">back {back}</span> : null}
         {split ? <span className="a-sub">{split}</span> : null}
         {!cap.quota_known && (tone !== "blocked" || (cap.state === "locked" && !!cap.updated_at)) ? <span className="a-sub">{cap.updated_at ? "Quota not reported" : "Not checked yet"}</span> : null}
         {stale ? <span className="a-sub a-stale">Checked {ago(cap.updated_at, now)}</span> : null}
@@ -214,6 +251,12 @@ export function planName(tier: string | null | undefined, pending = false): stri
     .replace(/[_-]+/g, " ")
     .replace(/\b(\d+)\s*x\b/gi, "$1x")
     .replace(/^\w/, (c) => c.toUpperCase())
+}
+
+/** Display names for one plan or several joined with ", " (a drained domain's seats), each once. */
+export function plansName(tiers: string | null | undefined): string {
+  const names = (tiers ?? "").split(",").map((t) => planName(t))
+  return [...new Set(names.filter(Boolean))].join(", ")
 }
 
 export interface AccountListProps {
@@ -310,6 +353,7 @@ function countsLine(p: ProviderCapacity): string {
   if (c.waiting_5h) parts.push(`${c.waiting_5h} waiting`)
   if (c.week_spent + c.group_spent) parts.push(`${c.week_spent + c.group_spent} spent`)
   if (c.resting) parts.push(`${c.resting} resting`)
+  if (c.excluded) parts.push(`${c.excluded} excluded`)
   if (c.needs_signin + c.locked) parts.push(`${c.needs_signin + c.locked} blocked`)
   if (c.disabled) parts.push(`${c.disabled} disabled`)
   if (p.unmetered_accounts) parts.push(`${p.unmetered_accounts} unmetered`)

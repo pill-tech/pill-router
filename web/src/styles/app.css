@@ -3830,3 +3830,11 @@ pre.snippet {
     animation-duration: 0.01ms !important;
   }
 }
+
+/* Account health (drawer) */
+.drw-sec > .drw-kv {
+  margin-top: 0;
+}
+.drw-health-acts {
+  margin-top: 12px;
+}

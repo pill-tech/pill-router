@@ -136,6 +136,12 @@ pub const TOOLS: &[ToolDef] = &[
         schema: || json!({"type": "object", "properties": {"account_id": {"type": "string"}}}),
     },
     ToolDef {
+        name: "account_probe",
+        description: "Run one isolated validation turn on an account (disabled accounts too): a throwaway session outside the pool that never touches grants, affinity, locks, usage or demand. Returns {ok, error_class, error, latency_ms} and updates the account's health.",
+        admin: true,
+        schema: || json!({"type": "object", "required": ["account_id"], "properties": {"account_id": {"type": "string"}}}),
+    },
+    ToolDef {
         name: "account_toggle",
         description: "Rename an account, enable/disable it, set its routing priority, or toggle opt-in http_oauth_enabled (rejected for Antigravity and Muse). Pass any combination; status and credentials are kept.",
         admin: true,

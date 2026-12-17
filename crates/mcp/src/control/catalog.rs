@@ -201,6 +201,8 @@ impl ControlPlane {
             "plan_details": (acct.provider == SubscriptionProvider::Antigravity)
                 .then(|| pill_router_acp::pollers::stored_plan_details(&self.db, id))
                 .flatten(),
+            // Whether the account actually serves (see `account_health`).
+            "account_health": self.health.view(acct),
         }))
     }
 
@@ -304,6 +306,10 @@ impl ControlPlane {
                     &self.db,
                     &id,
                 );
+                // A new health epoch: unverified, probed once.
+                if let Err(e) = self.health.start_epoch(&id, self.clock.now()) {
+                    tracing::warn!(account = %id, error = %e, "could not start a health epoch");
+                }
             }
             if was_enabled != Some(e) {
                 // Only a real toggle rewrites the status: enabling an account

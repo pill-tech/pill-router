@@ -133,6 +133,12 @@ pub struct AccountCapacity {
     /// trapped and it is counted under [`StateCounts::resting`].
     #[serde(default)]
     pub routing_priority: RoutingPriority,
+    /// Account health excludes it (broken, enforced): unless disabled or
+    /// needing sign-in, it serves nothing (its weekly room counts as
+    /// trapped, it is never low nor the next unlock) and is counted under
+    /// [`StateCounts::excluded`], never as locked or ready.
+    #[serde(default)]
+    pub excluded: bool,
     pub scoped_caps: Vec<ScopedCapCapacity>,
     pub families: Vec<FamilyCapacity>,
     pub exhausted_scopes: Vec<String>,
@@ -155,6 +161,10 @@ pub struct StateCounts {
     /// sign-in or locked), counted here instead of under their quota state.
     #[serde(default)]
     pub resting: usize,
+    /// Accounts account health excludes (broken, enforced; not disabled or
+    /// needing sign-in), counted here instead of under their quota state.
+    #[serde(default)]
+    pub excluded: usize,
 }
 
 /// Whether `a` is resting: set to rest and not held back by a gate
@@ -167,6 +177,19 @@ fn is_resting(routing_priority: RoutingPriority, state: AccountState) -> bool {
         )
 }
 
+/// Whether `a` counts as excluded by account health: a gate that only
+/// disabled and needing sign-in win over (it wins over a lock and over the
+/// routing priority).
+fn is_excluded(excluded: bool, state: AccountState) -> bool {
+    excluded && !matches!(state, AccountState::Disabled | AccountState::NeedsSignin)
+}
+
+/// Whether the account serves nothing now: resting, or excluded by
+/// account health (see [`is_resting`], [`is_excluded`]).
+fn held_back(a: &AccountCapacity) -> bool {
+    is_resting(a.routing_priority, a.state) || is_excluded(a.excluded, a.state)
+}
+
 impl StateCounts {
     fn add(&mut self, a: &AccountCapacity) {
         self.total += 1;
@@ -175,6 +198,10 @@ impl StateCounts {
         }
         if a.low {
             self.low += 1;
+        }
+        if is_excluded(a.excluded, a.state) {
+            self.excluded += 1;
+            return;
         }
         if is_resting(a.routing_priority, a.state) {
             self.resting += 1;
@@ -1009,11 +1036,20 @@ fn account_capacity(
     } else {
         evaluate_standard(q, &gate, now)
     };
+    let excluded = input.health_excluded.contains(&a.id);
     let resting = is_resting(routing_priority, e.state);
-    if resting {
+    let held = resting || is_excluded(excluded, e.state);
+    if held {
         e.usable = 0.0;
         e.trapped = e.week_left.unwrap_or(0.0);
-        e.binding = Some("rest".into());
+        e.binding = Some(
+            if is_excluded(excluded, e.state) {
+                "excluded"
+            } else {
+                "rest"
+            }
+            .into(),
+        );
         e.unlock_at = None;
         e.unlock_adds = 0.0;
     }
@@ -1022,7 +1058,7 @@ fn account_capacity(
         .source;
     let quota_known = quota_known(q);
     let usable = round1(e.usable.clamp(0.0, 100.0));
-    let low = !resting
+    let low = !held
         && e.state == AccountState::Ready
         && quota_known
         && usable > 0.0
@@ -1058,6 +1094,7 @@ fn account_capacity(
         },
         route_rank: route_ranks.get(&a.id).copied(),
         routing_priority,
+        excluded,
         scoped_caps: e.scoped_caps,
         families: e.families,
         exhausted_scopes: e.exhausted_scopes,
@@ -1194,7 +1231,7 @@ fn family_flagged(f: &FamilyCapacity) -> bool {
 /// without a weekly window has its week open. `None` when no demanded family
 /// is reported or provably missing.
 fn demand_read(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> Option<(f64, f64)> {
-    let serving = a.state == AccountState::Ready && !is_resting(a.routing_priority, a.state);
+    let serving = a.state == AccountState::Ready && !held_back(a);
     let (mut w, mut usable, mut week) = (0.0, 0.0, 0.0);
     for (f, s) in demanded_families(a, shares) {
         w += s;
@@ -1221,7 +1258,7 @@ fn demand_read(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> Option<(f
 /// family yet, or reports none of the demanded families without provably
 /// lacking them (a summary that hid Gemini, under Gemini demand).
 fn demand_state(a: &AccountCapacity, shares: &BTreeMap<String, f64>) -> Option<AccountState> {
-    if is_resting(a.routing_priority, a.state)
+    if held_back(a)
         || matches!(
             a.state,
             AccountState::Disabled | AccountState::NeedsSignin | AccountState::Locked
@@ -1256,9 +1293,7 @@ fn demand_unlock(
     shares: &BTreeMap<String, f64>,
     now: DateTime<Utc>,
 ) -> Option<(DateTime<Utc>, f64, AccountState)> {
-    if is_resting(a.routing_priority, a.state)
-        || matches!(a.state, AccountState::Disabled | AccountState::NeedsSignin)
-    {
+    if held_back(a) || matches!(a.state, AccountState::Disabled | AccountState::NeedsSignin) {
         return None;
     }
     let lock = match a.state {
@@ -1470,8 +1505,7 @@ fn model_groups(p: SubscriptionProvider, enabled: &[&AccountCapacity]) -> Vec<Mo
     type Row = (f64, f64, f64, bool, bool, Option<DateTime<Utc>>);
     let mut groups: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     for a in enabled {
-        let serving =
-            matches!(a.state, AccountState::Ready) && !is_resting(a.routing_priority, a.state);
+        let serving = matches!(a.state, AccountState::Ready) && !held_back(a);
         for c in &a.scoped_caps {
             let usable = if serving && c.eligible {
                 a.usable_now_pct.min(c.left_pct)
@@ -2313,6 +2347,47 @@ mod tests {
         let p = snap.provider(ag).unwrap();
         assert_eq!(p.usable_now_pct, 0.0);
         assert_eq!(p.week_left_pct, 0.0);
+    }
+
+    #[test]
+    fn health_excluded_accounts_count_on_their_own_never_as_locked() {
+        let cc = SubscriptionProvider::ClaudeCode;
+        let mut off = acct("off", cc, "pro");
+        off.enabled = false;
+        let mut i = input(
+            vec![
+                acct("broken", cc, "pro"),
+                acct("broken-locked", cc, "pro"),
+                acct("ready", cc, "pro"),
+                off,
+            ],
+            vec![
+                std_quota("broken", 10.0, Some(2), 40.0, Some(90)),
+                std_quota("broken-locked", 0.0, Some(2), 0.0, Some(90)),
+                std_quota("ready", 10.0, Some(2), 40.0, Some(90)),
+                std_quota("off", 10.0, Some(2), 40.0, Some(90)),
+            ],
+        );
+        for id in ["broken", "broken-locked", "off"] {
+            i.health_excluded.insert(id.to_string());
+        }
+        let mut locks = BTreeMap::new();
+        locks.insert("broken-locked".to_string(), t0() + Duration::minutes(30));
+        let snap = compute_capacity(&i, &Calibration::default(), &[], &locks, &BTreeMap::new());
+        let b = snap.account("broken").unwrap();
+        assert!(b.excluded);
+        assert_eq!(b.usable_now_pct, 0.0);
+        assert_eq!(b.trapped_week_pct, 60.0);
+        assert_eq!(b.binding.as_deref(), Some("excluded"));
+        assert!(!b.low && b.unlock_at.is_none());
+        let p = snap.provider(cc).unwrap();
+        // Both broken accounts count as excluded (a lock never wins), the
+        // disabled one stays disabled, and only the healthy one is ready.
+        assert_eq!(p.counts.excluded, 2);
+        assert_eq!(p.counts.locked, 0);
+        assert_eq!(p.counts.disabled, 1);
+        assert_eq!(p.counts.ready, 1);
+        assert_eq!(p.counts.resting, 0);
     }
 
     #[test]
