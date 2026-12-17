@@ -2068,7 +2068,8 @@ fn gemini_windows(r: &pill_router_acp::PollResult) -> Vec<(String, f64, Option<i
 }
 
 /// A per-model read that fails (an outage, a refused token, a refusal)
-/// keeps the windows already known until they reset; only an answer
+/// keeps the windows already known until they reset while at least one
+/// shows any use or is blocked by `VALIDATION_REQUIRED`; only an answer
 /// reporting no Gemini model clears them.
 #[tokio::test]
 async fn a_failed_per_model_read_keeps_the_known_windows() {
