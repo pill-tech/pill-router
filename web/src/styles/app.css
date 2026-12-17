@@ -819,6 +819,12 @@ svg.ic.sm {
   line-height: 16px;
   color: var(--mu);
 }
+/* A field's state tags sit on the field's start edge, with no line box under them. */
+[data-slot="field-description"].field-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 [data-slot="field-error"] {
   font-size: 12px;
   line-height: 16px;

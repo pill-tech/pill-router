@@ -486,6 +486,44 @@ function caretHomeEnd(event: KeyboardEvent<HTMLInputElement>) {
   input.setSelectionRange(Math.min(anchor, to), Math.max(anchor, to), to < anchor ? "backward" : "forward")
 }
 
+/** Keys the number input steps by; it leaves Ctrl/Meta and Alt+PageUp/PageDown alone (`@ui-sdk/core` number-input-api.js:235-244). */
+function stepKey(event: KeyboardEvent<HTMLInputElement>) {
+  if (event.ctrlKey || event.metaKey) return false
+  if (event.key === "ArrowUp" || event.key === "ArrowDown") return true
+  return (event.key === "PageUp" || event.key === "PageDown") && !event.altKey
+}
+
+/**
+ * Keys in a cap field: Home/End move the caret, and an empty one ("No cap") doesn't step, since stepping starts from 0
+ * (`@ui-sdk/core` number-input-api.js:144) and a $0 cap pauses the API. The field's other ways to step are off: the
+ * wheel only steps when `wheel` is set (number-input-api.js:48, 261), and it has no step buttons or scrub area.
+ */
+function capKeyDown(empty: boolean) {
+  return (event: KeyboardEvent<HTMLInputElement>) => {
+    caretHomeEnd(event)
+    if (empty && !event.nativeEvent.isComposing && stepKey(event)) event.preventDefault()
+  }
+}
+
+/** A spending cap: empty is no cap, $0 pauses the API. */
+function CapField({ label, value, onChange }: { label: string; value: number | null; onChange: (v: number | null) => void }) {
+  return (
+    <Field>
+      <FieldLabel>{label}</FieldLabel>
+      <NumberInput value={value} onValueChange={(v) => onChange(v)} min={0} step={0.01}>
+        <NumberInputGroup>
+          <NumberInputControl placeholder="No cap" onKeyDown={capKeyDown(value === null)} />
+        </NumberInputGroup>
+      </NumberInput>
+      {value === 0 ? (
+        <FieldDescription className="field-tags">
+          <span className="tag tag-mu">Paused</span>
+        </FieldDescription>
+      ) : null}
+    </Field>
+  )
+}
+
 /** The drawer's load-balancing fields; an empty one means the router's default. */
 export interface Balance {
   priority: number | null
@@ -621,22 +659,8 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
             <FieldDescription>One per line: route model = upstream model</FieldDescription>
           </Field>
           <div className="form-row">
-            <Field>
-              <FieldLabel>Daily cap, USD</FieldLabel>
-              <NumberInput value={daily} onValueChange={(v) => setDaily(v)} min={0} step={0.01}>
-                <NumberInputGroup>
-                  <NumberInputControl placeholder="No cap" onKeyDown={caretHomeEnd} />
-                </NumberInputGroup>
-              </NumberInput>
-            </Field>
-            <Field>
-              <FieldLabel>Monthly cap, USD</FieldLabel>
-              <NumberInput value={monthly} onValueChange={(v) => setMonthly(v)} min={0} step={0.01}>
-                <NumberInputGroup>
-                  <NumberInputControl placeholder="No cap" onKeyDown={caretHomeEnd} />
-                </NumberInputGroup>
-              </NumberInput>
-            </Field>
+            <CapField label="Daily cap, USD" value={daily} onChange={setDaily} />
+            <CapField label="Monthly cap, USD" value={monthly} onChange={setMonthly} />
           </div>
           <div className="form-row">
             <Field>
@@ -804,8 +828,15 @@ export function discoveryTitle(p: ApiProvider): string | undefined {
   return parts.length ? parts.join("; ") : undefined
 }
 
+/** Hover text for the Paused tag: the caps at $0, or nothing when none is. */
+export function pausedTitle(p: ApiProvider): string | undefined {
+  const caps = [p.daily_cap_usd === 0 ? "Daily cap $0" : "", p.monthly_cap_usd === 0 ? "Monthly cap $0" : ""].filter(Boolean)
+  return caps.length ? caps.join(" · ") : undefined
+}
+
 export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
   const b = breakerLabel(p)
+  const paused = pausedTitle(p)
   const h = p.health
   const name = p.name || p.id
   const [refreshing, setRefreshing] = useState(false)
@@ -826,6 +857,11 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
           {b.text}
         </span>
         {b.models && b.models.length > 0 ? <DegradedModels models={b.models} providerName={p.name || p.id} /> : null}
+        {paused ? (
+          <span className="tag tag-mu" title={paused}>
+            Paused
+          </span>
+        ) : null}
         {h?.credit_warning ? (
           <span className="tag tag-crit" title={h.credit_warning.message}>
             {h.credit_warning.kind === "exhausted" ? "Out of credit" : "Low credit"}
