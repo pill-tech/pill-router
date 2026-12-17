@@ -2538,7 +2538,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     // Like the router: left out keeps the saved value; `pricing` replaces every price.
     if (b.weight !== undefined) p.weight = b.weight as number
     if (b.priority !== undefined) p.priority = b.priority as number
-    if (b.pricing && typeof b.pricing === "object") p.pricing = { input_per_mtok: 0, output_per_mtok: 0, cache_read_per_mtok: 0, cache_write_per_mtok: 0, per_image: 0, ...(b.pricing as Pricing) }
+    if (b.pricing && typeof b.pricing === "object") p.pricing = { input_per_mtok: 0, output_per_mtok: 0, cache_read_per_mtok: 0, cache_write_per_mtok: 0, per_image: 0, ...(b.pricing as Partial<Pricing>) }
     for (const k of (b.api_keys as string[] | undefined) ?? []) {
       const hint = `${k.slice(0, 3)}…${k.slice(-4)}`
       p.keys.push({ id: `${id}-k${p.keys.length + 1}`, hint })
