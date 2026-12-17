@@ -96,12 +96,12 @@ use pill_router_core::routing::{
     SessionKeySource, TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key, account_model_key,
 };
 use pill_router_core::usage_study::{
-    LedgerKind, NewLedgerEntry, ReportedUsage, SOURCE_GRANT, lease_id, quoted_error_field,
-    session_digest,
+    LEDGER_FIELD_MAX, LEDGER_TEXT_MAX, LedgerKind, NewLedgerEntry, ReportedUsage, SOURCE_GRANT,
+    lease_id, quoted_error_field, sanitize_text, session_digest,
 };
 use pill_router_core::{
-    CallerIdentity, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider,
-    Vault,
+    CallerIdentity, ConfigStore, Database, OAuthCredential, REDACTED, RouterConfig,
+    SubscriptionProvider, Vault,
 };
 
 use crate::auth::AuthState;
@@ -299,6 +299,93 @@ pub struct GrantState {
     pub project_retry: Arc<Mutex<ProjectRetry>>,
     /// Recent `invalid_argument` feedback per (account, model).
     pub invalid_argument: Arc<Mutex<InvalidArgumentTracker>>,
+    /// Rate limits the feedback rejection and repeated-report log lines.
+    pub feedback_log: Arc<Mutex<FeedbackLog>>,
+}
+
+/// Window of the feedback rejection log: one line per
+/// (API key, account, status) per window.
+pub const FEEDBACK_LOG_WINDOW_SECS: i64 = 60;
+/// Most (API key, account, status) windows kept; past it, new accounts of a
+/// key share one window per status.
+const FEEDBACK_LOG_KEYS: usize = 1024;
+/// Most repeated `report_id`s remembered (oldest forgotten first).
+const FEEDBACK_LOG_REPEATS: usize = 4096;
+
+/// (API key id, scrubbed account id, status) of a feedback rejection.
+type RejectKey = (Option<String>, Option<String>, u16);
+
+/// What [`FeedbackLog::admit_rejection`] decided.
+#[derive(Debug, PartialEq)]
+struct RejectVerdict {
+    /// The key the rejection was counted under.
+    key: RejectKey,
+    /// `Some(n)`: log it, with `n` rejections of its key suppressed since
+    /// that key's last line; `None`: suppressed.
+    log: Option<u64>,
+    /// Ended windows of other keys that suppressed rejections, with counts.
+    flushed: Vec<(RejectKey, u64)>,
+}
+
+/// Rate limits for the feedback log lines.
+#[derive(Debug, Default)]
+pub struct FeedbackLog {
+    /// Window start and suppressed count of each key.
+    windows: HashMap<RejectKey, (DateTime<Utc>, u64)>,
+    /// (account, report_id) whose repeat was already logged.
+    repeats: HashSet<(String, String)>,
+    repeat_order: std::collections::VecDeque<(String, String)>,
+}
+
+impl FeedbackLog {
+    pub fn shared() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::default()))
+    }
+
+    fn admit_rejection(&mut self, key: RejectKey, now: DateTime<Utc>) -> RejectVerdict {
+        let window = Duration::seconds(FEEDBACK_LOG_WINDOW_SECS);
+        let mut flushed = Vec::new();
+        self.windows.retain(|k, (start, n)| {
+            let live = now - *start < window;
+            if !live && *n > 0 && *k != key {
+                flushed.push((k.clone(), *n));
+            }
+            live || *k == key
+        });
+        flushed.sort();
+        let key = if self.windows.len() >= FEEDBACK_LOG_KEYS && !self.windows.contains_key(&key) {
+            (key.0, None, key.2)
+        } else {
+            key
+        };
+        let log = match self.windows.get_mut(&key) {
+            Some((start, n)) if now - *start < window => {
+                *n += 1;
+                None
+            }
+            Some(entry) => Some(std::mem::replace(entry, (now, 0)).1),
+            None => {
+                self.windows.insert(key.clone(), (now, 0));
+                Some(0)
+            }
+        };
+        RejectVerdict { key, log, flushed }
+    }
+
+    /// Whether this is the first repeat of `report_id` on `account` seen.
+    fn first_repeat(&mut self, account: &str, report_id: &str) -> bool {
+        let id = (account.to_string(), report_id.to_string());
+        if !self.repeats.insert(id.clone()) {
+            return false;
+        }
+        self.repeat_order.push_back(id);
+        if self.repeat_order.len() > FEEDBACK_LOG_REPEATS
+            && let Some(old) = self.repeat_order.pop_front()
+        {
+            self.repeats.remove(&old);
+        }
+        true
+    }
 }
 
 /// Recent `invalid_argument` feedback of one (account, model) pair.
@@ -561,11 +648,24 @@ pub fn router(state: GrantState) -> Router {
 }
 
 fn json_error(status: StatusCode, kind: &str, message: &str) -> Response {
-    (
+    let mut r = (
         status,
         axum::Json(json!({"error": {"type": kind, "message": message}})),
     )
-        .into_response()
+        .into_response();
+    r.extensions_mut().insert(Rejection {
+        kind: kind.to_string(),
+        message: message.to_string(),
+    });
+    r
+}
+
+/// The error a [`json_error`] answer carries, kept on the response (never
+/// sent) so the feedback rejection log can name it.
+#[derive(Debug, Clone)]
+struct Rejection {
+    kind: String,
+    message: String,
 }
 
 fn no_store(mut r: Response) -> Response {
@@ -2259,9 +2359,93 @@ fn sole_family_model(q: &AccountQuota, served: &[&str]) -> Option<String> {
     pick.map(|(m, _)| m.to_string())
 }
 
-/// `POST /v1/grants/antigravity/feedback`.
+/// `POST /v1/grants/antigravity/feedback`: [`feedback_answer`], with every
+/// 4xx answer logged ([`log_feedback_rejection`]).
 async fn feedback(
     State(s): State<GrantState>,
+    caller: Option<Extension<CallerIdentity>>,
+    body: Bytes,
+) -> Response {
+    let api_key_id = caller.as_ref().and_then(|c| c.0.api_key_id.clone());
+    let r = feedback_answer(s.clone(), caller, body.clone()).await;
+    if r.status().is_client_error() {
+        log_feedback_rejection(&s, api_key_id.as_deref(), &body, &r);
+    }
+    r
+}
+
+/// Log a feedback 4xx answer at `info`, at most once per
+/// (API key, account, status) per [`FEEDBACK_LOG_WINDOW_SECS`]. The request
+/// is read leniently for context: no token and no raw body is logged, and
+/// free text has the request's own `access_token` replaced, then is cut
+/// down by [`sanitize_text`].
+fn log_feedback_rejection(s: &GrantState, api_key_id: Option<&str>, body: &[u8], r: &Response) {
+    let req: Option<Map<String, Value>> =
+        serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| match v {
+                Value::Object(o) => Some(o),
+                _ => None,
+            });
+    let field = |k: &str| req.as_ref().and_then(|o| o.get(k)).filter(|v| !v.is_null());
+    let text = |k: &str| {
+        field(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    };
+    // The request's own token goes first, whatever its shape (a Google
+    // `ya29.` token is not credential-shaped to the scrubber).
+    let token = text("access_token").filter(|t| t.len() >= 3);
+    let clean = |t: &str, max: usize| {
+        let t = token.map_or_else(|| t.to_string(), |k| t.replace(k, REDACTED));
+        sanitize_text(&t, max)
+    };
+    let account = text("account_id").and_then(|a| clean(a, LEDGER_FIELD_MAX));
+    let status = r.status().as_u16();
+    let key = (api_key_id.map(str::to_string), account, status);
+    let verdict = s.feedback_log.lock().admit_rejection(key, s.pool.now());
+    for ((key_id, account, status), n) in &verdict.flushed {
+        tracing::info!(
+            status,
+            account = account.as_deref().unwrap_or("-"),
+            api_key_id = key_id.as_deref().unwrap_or("-"),
+            suppressed = n,
+            "feedback rejections suppressed"
+        );
+    }
+    let Some(suppressed) = verdict.log else {
+        return;
+    };
+    let (key_id, account, _) = &verdict.key;
+    let (kind, message) = r
+        .extensions()
+        .get::<Rejection>()
+        .map(|e| (e.kind.as_str(), clean(&e.message, LEDGER_TEXT_MAX)))
+        .unwrap_or(("-", None));
+    let report_id_len = match field("report_id") {
+        Some(Value::String(id)) => id.chars().count().to_string(),
+        Some(_) => "not a string".to_string(),
+        None => "-".to_string(),
+    };
+    tracing::info!(
+        status,
+        error_type = kind,
+        account = account.as_deref().unwrap_or("-"),
+        api_key_id = key_id.as_deref().unwrap_or("-"),
+        outcome = text("outcome").and_then(|o| clean(o, LEDGER_FIELD_MAX)).as_deref().unwrap_or("-"),
+        usage_present = field("usage").is_some(),
+        report_id_present = field("report_id").is_some(),
+        report_id_len = %report_id_len,
+        message = message.as_deref().unwrap_or("-"),
+        suppressed,
+        "feedback rejected"
+    );
+}
+
+/// The feedback answer of [`feedback`].
+async fn feedback_answer(
+    s: GrantState,
     caller: Option<Extension<CallerIdentity>>,
     body: Bytes,
 ) -> Response {
@@ -2403,8 +2587,17 @@ async fn feedback(
         ledger_write(&s, &e)
     };
     if record_only || !fresh {
-        if !fresh {
-            tracing::debug!(account = %account_id, "repeated feedback report_id ignored");
+        if !fresh
+            && let Some(id) = study.report_id.as_deref()
+            && s.feedback_log.lock().first_repeat(&account_id, id)
+        {
+            tracing::info!(
+                account = %account_id,
+                api_key_id = caller.api_key_id.as_deref().unwrap_or("-"),
+                outcome = %outcome,
+                report_id = sanitize_text(id, MAX_REPORT_ID_CHARS).as_deref().unwrap_or("-"),
+                "repeated feedback report_id ignored"
+            );
         }
         let locked = feedback_locked(&s, &cfg, &account_id, model.as_deref());
         return (
@@ -2711,6 +2904,74 @@ async fn feedback(
 mod tests {
     use super::*;
     use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket};
+
+    fn rk(key: &str, account: &str, status: u16) -> RejectKey {
+        (Some(key.into()), Some(account.into()), status)
+    }
+
+    #[test]
+    fn feedback_rejections_log_once_per_key_account_status_per_minute() {
+        let mut log = FeedbackLog::default();
+        let t0 = Utc::now();
+        let at = |s: i64| t0 + Duration::seconds(s);
+        let a400 = rk("k1", "ag-a", 400);
+        assert_eq!(log.admit_rejection(a400.clone(), t0).log, Some(0));
+        // Inside the minute: suppressed, while other keys, accounts and
+        // statuses each get their own line.
+        assert_eq!(log.admit_rejection(a400.clone(), at(1)).log, None);
+        assert_eq!(log.admit_rejection(a400.clone(), at(59)).log, None);
+        assert_eq!(
+            log.admit_rejection(rk("k1", "ag-a", 403), at(2)).log,
+            Some(0)
+        );
+        assert_eq!(
+            log.admit_rejection(rk("k1", "ag-b", 400), at(2)).log,
+            Some(0)
+        );
+        assert_eq!(
+            log.admit_rejection(rk("k2", "ag-a", 400), at(2)).log,
+            Some(0)
+        );
+        assert_eq!(log.admit_rejection(rk("k2", "ag-a", 400), at(3)).log, None);
+        // A minute on, the next line carries the suppressed count; the other
+        // key's ended window is flushed with its own.
+        let v = log.admit_rejection(a400.clone(), at(62));
+        assert_eq!(v.log, Some(2));
+        assert_eq!(v.flushed, vec![(rk("k2", "ag-a", 400), 1)]);
+        assert_eq!(log.admit_rejection(a400.clone(), at(63)).log, None);
+        // Windows without suppressions end silently.
+        assert!(log.windows.len() == 1 && log.windows.contains_key(&a400));
+    }
+
+    #[test]
+    fn feedback_rejection_windows_are_bounded() {
+        let mut log = FeedbackLog::default();
+        let now = Utc::now();
+        for i in 0..FEEDBACK_LOG_KEYS {
+            let v = log.admit_rejection(rk("k1", &format!("ag-{i}"), 400), now);
+            assert_eq!(v.log, Some(0));
+        }
+        // Past the cap, new accounts of a key share one window per status.
+        let v = log.admit_rejection(rk("k1", "ag-new-1", 400), now);
+        assert_eq!((v.key, v.log), ((Some("k1".into()), None, 400), Some(0)));
+        let v = log.admit_rejection(rk("k1", "ag-new-2", 400), now);
+        assert_eq!(v.log, None);
+        assert_eq!(log.windows.len(), FEEDBACK_LOG_KEYS + 1);
+    }
+
+    #[test]
+    fn a_repeated_report_id_is_logged_once() {
+        let mut log = FeedbackLog::default();
+        assert!(log.first_repeat("ag-a", "r1"));
+        assert!(!log.first_repeat("ag-a", "r1"));
+        assert!(log.first_repeat("ag-b", "r1"));
+        for i in 0..FEEDBACK_LOG_REPEATS {
+            log.first_repeat("ag-c", &format!("r{i}"));
+        }
+        assert_eq!(log.repeats.len(), FEEDBACK_LOG_REPEATS);
+        // The oldest is forgotten once the memory is full.
+        assert!(log.first_repeat("ag-a", "r1"));
+    }
 
     fn quota(buckets: Vec<QuotaBucket>) -> AccountQuota {
         let mut q = AccountQuota::new("ag", AG, Utc::now());

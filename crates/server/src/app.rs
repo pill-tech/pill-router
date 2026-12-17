@@ -478,6 +478,7 @@ pub fn build_router(s: &Services) -> Router {
         http: s.http.clone(),
         project_retry: crate::grants::ProjectRetry::shared(),
         invalid_argument: s.invalid_argument.clone(),
+        feedback_log: crate::grants::FeedbackLog::shared(),
     });
     let data_plane = pill_router_proxy::router(s.proxy.clone())
         .merge(http_router(s.acp.clone()))

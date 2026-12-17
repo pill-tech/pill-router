@@ -4590,3 +4590,160 @@ async fn a_credential_that_cannot_be_read_lets_the_report_act_as_before() {
     let r = quota_exhausted_on(&h, &old).await;
     assert_eq!(r.body["locked"], true, "{}", r.text);
 }
+
+/// Everything logged on this thread while the guard lives (all levels).
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl LogCapture {
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let cap = Self::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(cap.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        (cap.clone(), tracing::subscriber::set_default(sub))
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock()).to_string()
+    }
+    /// The lines holding `msg`.
+    fn lines(&self, msg: &str) -> Vec<String> {
+        self.text()
+            .lines()
+            .filter(|l| l.contains(msg))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn feedback_rejections_log_one_redacted_line_per_key_and_status() {
+    let (cap, _guard) = LogCapture::start();
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    api_keys_on(&h);
+    let key = api_key(&h, "open", &[], None);
+    let r = post_as(&h, GRANT, json!({"session": "s1"}), &key).await;
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+    let token = r.body["access_token"].as_str().unwrap().to_string();
+    let bearer = "Bearer abcdefghijklmnop0123";
+
+    // 400: unknown outcome (token, bearer text, usage and report_id sent).
+    let bad_outcome = json!({"account_id": "ag-a", "outcome": "bogus", "access_token": token,
+                             "message": bearer, "usage": {"input": 1}, "report_id": "rep-12345"});
+    // 400: the token sent where a number belongs (serde quotes it back).
+    let echoed = json!({"account_id": "ag-b", "outcome": "ok", "retry_after_secs": token,
+                        "access_token": token});
+    // 403: the lease is ag-a's.
+    let foreign = json!({"account_id": "ag-b", "outcome": "rate_limited", "access_token": token});
+    // 404: no such account.
+    let unknown = json!({"account_id": "ag-nope", "outcome": "ok"});
+    for (body, want) in [
+        (&bad_outcome, StatusCode::BAD_REQUEST),
+        (&echoed, StatusCode::BAD_REQUEST),
+        (&foreign, StatusCode::FORBIDDEN),
+        (&unknown, StatusCode::NOT_FOUND),
+    ] {
+        let r = post_as(&h, FEEDBACK, body.clone(), &key).await;
+        assert_eq!(r.status, want, "{body}: {}", r.text);
+    }
+    // The same (key, account, status) again inside the minute: suppressed.
+    for _ in 0..3 {
+        let r = post_as(&h, FEEDBACK, bad_outcome.clone(), &key).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+
+    let lines = cap.lines("feedback rejected");
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    let one = |needles: &[&str]| {
+        let hits: Vec<_> = lines
+            .iter()
+            .filter(|l| needles.iter().all(|n| l.contains(n)))
+            .collect();
+        assert_eq!(hits.len(), 1, "{needles:?}: {lines:#?}");
+        hits[0].clone()
+    };
+    let l400 = one(&["account=\"ag-a\""]);
+    for want in [
+        " INFO ",
+        "status=400",
+        "error_type=\"invalid_request_error\"",
+        "outcome=\"bogus\"",
+        "usage_present=true",
+        "report_id_present=true",
+        "report_id_len=9",
+        "suppressed=0",
+        "api_key_id=\"",
+    ] {
+        assert!(l400.contains(want), "{want}: {l400}");
+    }
+    let echo = one(&["status=400", "account=\"ag-b\""]);
+    assert!(echo.contains("invalid type"), "{echo}");
+    assert!(echo.contains("[REDACTED]"), "{echo}");
+    assert!(echo.contains("usage_present=false"), "{echo}");
+    assert!(echo.contains("report_id_present=false"), "{echo}");
+    let l403 = one(&["status=403"]);
+    assert!(l403.contains("error_type=\"permission_error\""), "{l403}");
+    assert!(l403.contains("account=\"ag-b\""), "{l403}");
+    let l404 = one(&["status=404"]);
+    assert!(l404.contains("error_type=\"not_found\""), "{l404}");
+    assert!(l404.contains("account=\"ag-nope\""), "{l404}");
+
+    // No token, key or secret anywhere in the output, at any level.
+    let all = cap.text();
+    let api_secret = key.strip_prefix("Bearer ").unwrap();
+    for secret in [
+        token.as_str(),
+        api_secret,
+        "abcdefghijklmnop0123",
+        &refresh_of("ag-a"),
+        &refresh_of("ag-b"),
+        CLIENT_SECRET,
+        FILE_CLIENT_SECRET,
+    ] {
+        assert!(!all.contains(secret), "`{secret}` logged:\n{all}");
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_report_id_is_logged_at_info_once() {
+    let (cap, _guard) = LogCapture::start();
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let usage = json!({"account_id": "ag-a", "outcome": "usage", "report_id": "rep-once-1",
+                       "usage": {"input": 5}});
+    for _ in 0..4 {
+        let r = h.feedback(usage.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    let lines = cap.lines("repeated feedback report_id ignored");
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains(" INFO "), "{}", lines[0]);
+    assert!(
+        lines[0].contains("report_id=\"rep-once-1\""),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains("account=ag-a"), "{}", lines[0]);
+    assert!(cap.lines("feedback rejected").is_empty());
+}
