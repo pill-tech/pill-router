@@ -57,6 +57,7 @@ async fn lifecycle_initialize_list_ping() {
         "account_signin_start",
         "account_signin_complete",
         "account_health_check",
+        "account_probe",
         "account_toggle",
         "account_remove",
         "quotas_summary",
@@ -83,7 +84,7 @@ async fn lifecycle_initialize_list_ping() {
     ] {
         assert!(names.iter().any(|n| n == want), "missing tool {want}");
     }
-    assert_eq!(names.len(), 28);
+    assert_eq!(names.len(), 29);
     for t in list.body["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
@@ -476,7 +477,7 @@ async fn read_only_vs_admin_scopes() {
 
     // admin: full catalog and admin tools work
     let list = mcp(&h.app, "tools/list", json!({}), Some(admin.expose())).await;
-    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(list.body["result"]["tools"].as_array().unwrap().len(), 29);
     let toggled = mcp(
         &h.app,
         "tools/call",

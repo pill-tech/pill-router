@@ -1313,8 +1313,8 @@ fn candidates(
     }
 
     let now = s.pool.now();
-    // (account, routing band, lacks a served family, remaining quota %,
-    // config order)
+    // (account, health rank * 4 + routing band, lacks a served family,
+    // remaining quota %, config order)
     let mut scored: Vec<(AccountConfig, u8, bool, f64, usize)> = Vec::new();
     for (order, a) in scope_accounts(cfg, None).into_iter().enumerate() {
         if excluded.contains(&a.id) || status_blocked(&s.db, &a.id) {
@@ -1326,6 +1326,10 @@ fn candidates(
         if priority.is_rest() {
             continue;
         }
+        // Broken (health enforced): never leased, as with a hard lock.
+        if s.pool.health().excluded(&a.id).is_some() {
+            continue;
+        }
         if s.pool.locks().get(&account_key(&a.id), now).is_some() {
             continue;
         }
@@ -1333,7 +1337,9 @@ fn candidates(
         if !v.eligible {
             continue;
         }
-        scored.push((a, priority.band(), v.lacks_family, v.remaining_pct, order));
+        // Healthy first, then unverified, then suspect; bands inside each.
+        let rank = s.pool.health().rank(&a.id).min(2) * 4 + priority.band();
+        scored.push((a, rank, v.lacks_family, v.remaining_pct, order));
     }
     scored.sort_by(|(a, ba, la, ra, oa), (b, bb, lb, rb, ob)| {
         ba.cmp(bb)
@@ -2503,9 +2509,12 @@ async fn feedback(
             }
         }
         _ => {
-            // The account served the lessee. A verification latch is lifted
-            // only once it has settled: an earlier `ok` may be about a token
-            // used before the challenge.
+            // The account served the lessee: a real success for its health
+            // (a flagged account is routable again at once; the next
+            // evaluation stores it).
+            s.pool.health().note_success(&account_id, s.pool.now());
+            // A verification latch is lifted only once it has settled: an
+            // earlier `ok` may be about a token used before the challenge.
             let settled = s.pool.now()
                 - Duration::seconds(pill_router_acp::validation::VALIDATION_LATCH_SETTLE_SECS);
             match pill_router_acp::validation::clear_validation_latch_set_by(

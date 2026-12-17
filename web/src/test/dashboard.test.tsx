@@ -885,7 +885,9 @@ describe("Overview alerts", () => {
   test("at most three, sign-ins grouped, with the reset advice and no Next up section", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
     const alerts = overviewAlerts(ov, ov.capacity!, [])
-    expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "2 accounts are locked"])
+    expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "Whole domain out"])
+    // The never-served seat and the locked accounts wait behind the more urgent three.
+    expect(alerts.more).toBe(2)
     render(<Overview />)
     const advice = await screen.findByRole("region", { name: "Reset advice" })
     expect(advice).toHaveTextContent("Use Week restart on OpenAI Pro #1 now")

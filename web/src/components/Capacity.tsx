@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
-import type { Account, AccountCapacity, AccountState, Provider, ProviderCapacity } from "../api/types"
+import type { Account, AccountCapacity, AccountHealth, AccountState, HealthState, Provider, ProviderCapacity } from "../api/types"
 import {
   STATE_TONE,
   STATE_WORD,
@@ -20,7 +20,7 @@ import {
   weekFill,
   type BarFill,
 } from "../lib/capacity"
-import { ago, pct, plural, providerName } from "../lib/format"
+import { HEALTH_STATE_WORD, ago, healthLabel, pct, plural, providerName } from "../lib/format"
 import { Icon } from "./Icon"
 import { Button, Seg } from "./ui"
 
@@ -105,6 +105,23 @@ export function StateMark({ state, low, resting }: { state: AccountState; low?: 
   )
 }
 
+// ------------------------------------------------------------------ health
+
+/** Broken takes the critical chip, Suspect the ink outline, Unverified the quiet one. */
+export const HEALTH_TAG: Record<HealthState, string> = {
+  broken: "tag tag-crit",
+  suspect: "tag tag-line",
+  unverified: "tag tag-mu",
+  healthy: "tag tag-mu",
+}
+
+/** `Broken · Never served` as one chip. Nothing for a healthy account. */
+export function HealthChip({ health, reason = true }: { health: AccountHealth | null | undefined; reason?: boolean }) {
+  if (!health || health.state === "healthy") return null
+  const text = reason ? healthLabel(health) : HEALTH_STATE_WORD[health.state]
+  return <span className={`${HEALTH_TAG[health.state] ?? "tag tag-mu"} a-health`}>{text}</span>
+}
+
 // ------------------------------------------------------------------ account rows
 
 export interface RowAction {
@@ -136,6 +153,8 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
   const tone = resting ? "resting" : STATE_TONE[cap.state]
   const plan = planName(cap.plan_tier || account?.plan_tier, account?.plan_tier_pending === true)
   const prio = priorityTag(cap)
+  // An account routing leaves out never carries Next, whatever its quota says.
+  const excluded = account?.account_health?.excluded === true
   return (
     <div className={stale ? "arow2 is-stale" : "arow2"} data-account={cap.account_id}>
       <div className="a-id">
@@ -144,8 +163,9 @@ export function AccountRow({ cap, account, now, isNext, onOpen, action }: Accoun
         </button>
         <span className="a-tags">
           {plan ? <span className="a-plan">{plan}</span> : null}
-          {isNext && !resting ? <span className="tag tag-line a-next">Next</span> : null}
+          {isNext && !resting && !excluded ? <span className="tag tag-line a-next">Next</span> : null}
           {prio ? <span className="tag tag-mu a-prio">{prio}</span> : null}
+          <HealthChip health={account?.account_health} />
         </span>
       </div>
       <div className="a-bars">

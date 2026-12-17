@@ -1,4 +1,4 @@
-import type { Account, Dialect, Provider, Strategy } from "../api/types"
+import type { Account, AccountHealth, Dialect, HealthReason, HealthState, ProbeErrorClass, Provider, Strategy } from "../api/types"
 
 export const PROVIDERS: Provider[] = ["claude_code", "codex", "antigravity", "muse"]
 
@@ -262,8 +262,62 @@ function ineligibleLabel(detail: string): string {
   return label === detail && !detail.includes(":") ? scopeName(detail) : label
 }
 
+export const HEALTH_STATE_WORD: Record<HealthState, string> = {
+  healthy: "Healthy",
+  unverified: "Unverified",
+  suspect: "Suspect",
+  broken: "Broken",
+}
+
+export const HEALTH_REASON_WORD: Record<HealthReason, string> = {
+  NEVER_SERVED: "Never served",
+  PERSISTENT_FAILURE: "Stopped serving",
+  TENANT_DRAIN: "Whole domain out",
+  AUTH: "Needs verification",
+  SIGNIN: "Needs sign-in",
+  PROBE_FAILED: "Test turn failed",
+}
+
+export const PROBE_ERROR_WORD: Record<ProbeErrorClass, string> = {
+  quota: "Out of quota",
+  auth: "Sign-in problem",
+  permission: "No permission",
+  tos_suspended: "Suspended",
+  model_disabled: "Model unavailable",
+  unknown: "Other error",
+}
+
+/** A health reason in plain words; a code this portal doesn't know yet is never shown raw. */
+export function healthReason(code: string | null | undefined): string | null {
+  if (!code) return null
+  const c = code.trim().toUpperCase()
+  if (Object.hasOwn(HEALTH_REASON_WORD, c)) return HEALTH_REASON_WORD[c as HealthReason]
+  return c.replace(/_/g, " ").toLowerCase().replace(/^\w/, (x) => x.toUpperCase())
+}
+
+/** `Broken · Never served`; null for a healthy account (nothing to flag). */
+export function healthLabel(h: Pick<AccountHealth, "state" | "reason"> | null | undefined): string | null {
+  if (!h || h.state === "healthy") return null
+  const word = HEALTH_STATE_WORD[h.state] ?? h.state
+  const reason = healthReason(h.reason)
+  return reason ? `${word} · ${reason}` : word
+}
+
+/** A probe's failure class in plain words. */
+export function probeError(c: ProbeErrorClass | null | undefined): string {
+  return (c && PROBE_ERROR_WORD[c]) || PROBE_ERROR_WORD.unknown
+}
+
+/** `1.2 s`, `850 ms`. */
+export function latency(ms: number): string {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`
+}
+
 export function skipReason(code: string): string {
   // Lock details can hold raw upstream bodies: never shown here.
+  // An account the router found broken: `BROKEN:NEVER_SERVED` -> `Broken · Never served`.
+  const broken = codeDetail(code, "BROKEN")
+  if (broken !== null) return broken ? `Broken · ${healthReason(broken.split(":")[0])}` : "Broken"
   // One wording for a model the plan leaves out, however the router says so.
   if (codeDetail(code, "MODEL_UNSUPPORTED") !== null || codeDetail(code, "PLAN_NOT_INCLUDED") !== null) return "Model not on this plan"
   if (codeDetail(code, "LOCKED:Hard") !== null) return "Out of quota"

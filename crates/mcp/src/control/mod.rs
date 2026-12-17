@@ -55,6 +55,8 @@ pub struct ControlPlane {
     /// concurrent changes to one account never leave storage and the live
     /// board disagreeing, or log one change twice.
     pub priority_writes: std::sync::Mutex<()>,
+    /// Account health: evaluation, validation probes, API views.
+    pub health: Arc<pill_router_acp::health::HealthMonitor>,
 }
 
 /// Required argument.
@@ -107,6 +109,7 @@ impl ControlPlane {
             "account_signin_start" => self.account_signin_start(args).await,
             "account_signin_complete" => self.account_signin_complete(args).await,
             "account_health_check" => self.account_health_check(args).await,
+            "account_probe" => self.account_probe(args).await,
             "account_toggle" => self.account_toggle(args).await,
             "account_remove" => self.account_remove(args).await,
             "quotas_summary" => self.quotas_summary().await,
@@ -203,6 +206,39 @@ impl ControlPlane {
                 Ok(json!({ "accounts": self.poller.poll_accounts(None, run_planner).await }))
             }
         }
+    }
+
+    /// Run one isolated validation probe on an account now (works on a
+    /// disabled account too): one tiny turn in a throwaway session that
+    /// never touches grants, affinity, locks, usage or demand. Its result
+    /// updates the account's health.
+    pub async fn account_probe(&self, args: Value) -> Result<Value, ControlError> {
+        use pill_router_acp::health::{ProbeRefusal, TRIGGER_MANUAL};
+        let id: String = arg(&args, "account_id")?;
+        validate_resource_id("account", &id)?;
+        let (result, _) = match self.health.probe_now(&id, TRIGGER_MANUAL).await {
+            Ok(r) => r,
+            Err(ProbeRefusal::UnknownAccount) => {
+                return Err(ControlError::NotFound(format!("account `{id}`")));
+            }
+            Err(ProbeRefusal::Unsupported(p)) => {
+                return Err(ControlError::NotImplemented(format!(
+                    "{} accounts have no validation probe",
+                    p.as_str()
+                )));
+            }
+        };
+        let cfg = self.config.current();
+        let health = cfg.account(&id).map(|a| self.health.view(a));
+        Ok(json!({
+            "ok": result.ok,
+            "error_class": result.error_class,
+            "error": result.error,
+            "latency_ms": result.latency_ms,
+            "model": result.model,
+            "at": result.at,
+            "account_health": health,
+        }))
     }
 
     pub async fn route_test(&self, args: Value) -> Result<Value, ControlError> {

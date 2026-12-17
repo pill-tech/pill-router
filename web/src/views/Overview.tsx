@@ -3,11 +3,12 @@ import type { Account, AccountCapacity, ApiProvider, ModelRoute, OverviewRespons
 import { isDemo } from "../api/client"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { ActivityLog } from "../components/ActivityLog"
-import { AccountList, ProviderHead, type RowAction } from "../components/Capacity"
+import { AccountList, ProviderHead, planName, type RowAction } from "../components/Capacity"
 import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
 import { backAt, isResting, laneAccounts, laneOfModel, leadSentence, poolQuotaKnown, providerDomId, providerKey, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
-import { accountName, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
+import { HEALTH_REASON_WORD, accountName, healthReason, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
+import { drainedDomains, isHealthAttention } from "../lib/health"
 import { focusRecommendation, scheduledAt } from "../lib/resets"
 import { useNow, useResource } from "../lib/resource"
 import { Link, navigate } from "../lib/router"
@@ -41,9 +42,15 @@ export interface Alert {
   primary?: boolean
 }
 
+/** `tenant-a.example · AI Ultra · 2 accounts`: a drained Workspace domain as one line. */
+export function domainLine(d: { domain: string; plan_tier: string; accounts: string[] }): string {
+  return [d.domain, planName(d.plan_tier) || null, plural(d.accounts.length, "account")].filter(Boolean).join(" · ")
+}
+
 /**
  * At most `max` alerts, most urgent first: out-of-credit APIs, accounts that need a sign-in, accounts to
- * verify, low credit, then locked accounts. Several accounts in the same state share one alert.
+ * verify, low credit, drained Workspace domains and broken accounts, locked accounts, then suspect accounts.
+ * Several accounts in the same state share one alert; a drained domain is one alert, never one per seat.
  */
 export function overviewAlerts(ov: OverviewResponse, snapshot: PoolCapacitySnapshot, apis: ApiProvider[], max = 3): { shown: Alert[]; more: number } {
   const out: Alert[] = []
@@ -60,6 +67,23 @@ export function overviewAlerts(ov: OverviewResponse, snapshot: PoolCapacitySnaps
   else if (signin.length > 1) out.push({ key: "signin", rank: 1, text: `${signin.length} accounts need sign-in`, to: "/accounts", action: "Open accounts" })
   if (verify.length === 1) out.push({ key: "verify", rank: 2, text: `${name(verify[0]!)} needs verification`, to: "/accounts", action: "Open accounts" })
   else if (verify.length > 1) out.push({ key: "verify", rank: 2, text: `${verify.length} accounts need verification`, to: "/accounts", action: "Open accounts" })
+  // A drained domain is one alert, and its seats get none of their own.
+  const drained = drainedDomains(ov.summary)
+  const inDrain = new Set(drained.flatMap((d) => d.accounts))
+  for (const d of drained) out.push({ key: `drain-${d.domain}`, rank: 3.5, text: HEALTH_REASON_WORD.TENANT_DRAIN, detail: domainLine(d), to: "/accounts", action: "Open accounts" })
+  const health = flags.filter(isHealthAttention).filter((a) => !inDrain.has(a.account_id))
+  const broken = health.filter((a) => a.state === "broken").length
+  if (health.length === 1) {
+    const h = health[0]!
+    out.push({ key: "health", rank: h.state === "broken" ? 3.5 : 4.5, text: `${name(h.account_id)} is ${h.state}`, detail: healthReason(h.reason) ?? undefined, to: "/accounts", action: "Open accounts" })
+  } else if (health.length > 1) {
+    const detail = [broken ? `${broken} broken` : null, health.length - broken ? `${health.length - broken} suspect` : null].filter(Boolean).join(" · ")
+    out.push({ key: "health", rank: broken ? 3.5 : 4.5, text: `${health.length} accounts are unhealthy`, detail, to: "/accounts", action: "Open accounts" })
+  } else if (drained.length === 0 && (ov.summary.account_health?.attention ?? 0) > 0) {
+    // A count with no alert items to name: still said, as a count.
+    const n = ov.summary.account_health!.attention
+    out.push({ key: "health", rank: 3.5, text: n === 1 ? "1 account is unhealthy" : `${n} accounts are unhealthy`, to: "/accounts", action: "Open accounts" })
+  }
   const locked = snapshot.accounts.filter((a) => a.state === "locked")
   if (locked.length === 1) out.push({ key: "locked", rank: 4, text: `${locked[0]!.label} is locked`, to: "/accounts", action: "Open accounts" })
   else if (locked.length > 1) out.push({ key: "locked", rank: 4, text: `${locked.length} accounts are locked`, to: "/accounts", action: "Open accounts" })

@@ -85,6 +85,7 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
             "/api/accounts/{id}/health",
             post(account_health).get(account_health_get),
         )
+        .route("/api/accounts/{id}/probe", post(account_probe))
         .route("/api/providers", get(providers).post(provider_upsert))
         .route(
             "/api/providers/{id}",
@@ -319,6 +320,12 @@ async fn account_health(State(s): State<AdminState>, Path(id): Path<String>) -> 
             .account_health_check(json!({"account_id": id}))
             .await,
     )
+}
+
+/// One isolated validation turn on the account (POST only, so the portal's
+/// CSRF guard applies as it does to `/health`).
+async fn account_probe(State(s): State<AdminState>, Path(id): Path<String>) -> Response {
+    respond(s.control.account_probe(json!({"account_id": id})).await)
 }
 
 /// A live health check changes state (it probes the provider), so it is
