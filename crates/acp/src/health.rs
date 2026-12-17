@@ -6,47 +6,55 @@
 //! rules. This module adds the side effects:
 //!
 //! - [`HealthMonitor::evaluate`] (every `[health] interval_secs`): reads each
-//!   enabled account's ledger rows and the board's data-plane outcomes,
-//!   applies [`evaluate_account`] and then [`tenant_drain`] across the
-//!   enabled Workspace (`ws-*`) Antigravity accounts grouped by domain,
+//!   enabled account's grant ledger rows and the board's data-plane
+//!   outcomes, applies [`evaluate_account`] and then [`tenant_drain`] across
+//!   the enabled Workspace (`ws-*`) Antigravity accounts grouped by domain,
 //!   stores what changed, updates the board and writes one debounced
 //!   `account_health` activity event per state change.
 //! - Probes ([`HealthMonitor::probe_now`] on demand; automatic ones from
-//!   [`HealthMonitor::tick`]): once after sign-in or re-enable, then to
-//!   re-check a broken account with backoff (`probe_backoff_hours`), at most
-//!   `probe_daily_cap` automatic probes per account per UTC day. A disabled
-//!   account is never probed automatically. A probe runs through a
-//!   [`Prober`]: the harness one ([`HarnessProber`]) opens one throwaway
-//!   ACP session outside the pool ([`crate::probe`]).
+//!   [`HealthMonitor::tick`], only for `[health] auto_probe_providers`):
+//!   once after sign-in or re-enable, then to re-check a broken or suspect
+//!   account with backoff (`probe_backoff_hours`), at most
+//!   `probe_daily_cap` automatic probes per account per UTC day and
+//!   [`AUTO_PROBE_CONCURRENCY`] at a time. A disabled account is never
+//!   probed automatically. A probe runs through a [`Prober`]: the harness
+//!   one ([`HarnessProber`]) opens one throwaway ACP session outside the
+//!   pool ([`crate::probe`]), on a model the account's plan includes.
 //!
-//! Nothing here notifies anyone directly: the activity log and the
-//! overview's attention flags are where an assistant reads it from.
+//! Nothing here notifies anyone directly: the overview's `attention` list
+//! and the activity log are where an assistant reads it from.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use pill_router_core::account_health::{
     DrainMember, Evidence, HEALTH_LOOKBACK_DAYS, HEALTH_MAX_LEDGER_ROWS, HealthConfig,
     HealthReason, HealthRecord, HealthState, ProbeResult, apply_probe, attempts_from_ledger,
-    evaluate_account, tenant_drain,
+    broken_counts_as_failing, evaluate_account, scrub_probe_error_known, tenant_drain,
 };
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, record, summary_account_health,
 };
-use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
+use pill_router_core::quota::{PLAN_NOT_INCLUDED, is_workspace_plan_tier, with_plan_exclusions};
+use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{AccountConfig, ConfigStore, CoreResult, Database, SubscriptionProvider};
 
 use crate::account_identity::META_WORKSPACE_DOMAIN;
+use crate::antigravity_project::META_PROJECT_ID;
 use crate::harness::HarnessManager;
 
 /// A change of a non-broken account's state is written to the activity log
 /// at most this often (changes into or out of `broken` always are).
 pub const HEALTH_EVENT_DEBOUNCE_SECS: i64 = 600;
+
+/// Automatic probes running at once (all seats of a drained domain come due
+/// together).
+pub const AUTO_PROBE_CONCURRENCY: usize = 2;
 
 /// Runs one validation probe on one account.
 #[async_trait]
@@ -85,12 +93,17 @@ impl Prober for HarnessProber {
     }
 }
 
-/// Why an on-demand probe could not run.
+/// Why a probe could not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeRefusal {
     UnknownAccount,
     /// The provider has no probe.
     Unsupported(SubscriptionProvider),
+    /// A probe of this account is already running.
+    Busy,
+    /// The account's plan includes no model a probe could ask for (a
+    /// Workspace seat with no Gemini route).
+    NoAllowedModel,
 }
 
 /// What started a probe (stored with its result).
@@ -103,19 +116,29 @@ pub struct HealthMonitor {
     db: Database,
     pool: Arc<ModelPoolRouter>,
     prober: Arc<dyn Prober>,
-    /// Serializes every read-modify-write of `account_health` rows.
+    /// Serializes every write of `account_health` rows (held only while
+    /// writing, never across a probe or the evidence reads).
     writes: Mutex<()>,
-    inflight: Mutex<HashSet<String>>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+    auto_slots: Arc<Semaphore>,
+}
+
+/// Removes its account from the in-flight set however the probe ends
+/// (finished, failed, or its task dropped).
+struct InflightGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.id);
+    }
 }
 
 /// Whether the account is on a Google Workspace plan (`ws-*`).
 fn workspace_plan(acct: &AccountConfig) -> bool {
-    acct.provider == SubscriptionProvider::Antigravity
-        && acct
-            .plan_tier
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("ws-")
+    acct.provider == SubscriptionProvider::Antigravity && is_workspace_plan_tier(&acct.plan_tier)
 }
 
 fn label_of(acct: &AccountConfig) -> &str {
@@ -123,11 +146,29 @@ fn label_of(acct: &AccountConfig) -> &str {
     if l.is_empty() { &acct.id } else { l }
 }
 
-/// `rec` with `updated_at` set to `other`'s, to compare content only.
+fn norm(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+/// `a` with `updated_at` set to `b`'s, to compare content only.
 fn same_content(a: &HealthRecord, b: &HealthRecord) -> bool {
     let mut c = a.clone();
     c.updated_at = b.updated_at;
     c == *b
+}
+
+/// A drained domain's plans, seats and earliest flag time (for
+/// [`HealthMonitor::summary`]).
+type DrainedSeats = (BTreeSet<String>, Vec<String>, DateTime<Utc>);
+
+/// One account's verdict from the evidence pass (no lock held).
+struct Judged {
+    acct: AccountConfig,
+    /// The stored record the verdict was drawn from.
+    before: Option<HealthRecord>,
+    rec: HealthRecord,
+    state: HealthState,
+    reason: Option<HealthReason>,
 }
 
 impl HealthMonitor {
@@ -143,7 +184,8 @@ impl HealthMonitor {
             pool,
             prober,
             writes: Mutex::new(()),
-            inflight: Mutex::new(HashSet::new()),
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            auto_slots: Arc::new(Semaphore::new(AUTO_PROBE_CONCURRENCY)),
         }
     }
 
@@ -183,13 +225,12 @@ impl HealthMonitor {
         now: DateTime<Utc>,
     ) -> CoreResult<Evidence> {
         let lookback = now - Duration::days(HEALTH_LOOKBACK_DAYS);
-        let window_start =
-            now - Duration::hours(cfg.persistent_failure_hours.max(cfg.tenant_drain_hours));
-        let from = rec
-            .epoch_at
-            .unwrap_or(lookback)
-            .max(lookback)
-            .min(window_start);
+        // Only evidence since the epoch counts; a little more is read so a
+        // lease just before it still finds its report.
+        let from =
+            rec.epoch_at.unwrap_or(now).max(lookback).min(
+                now - Duration::hours(cfg.persistent_failure_hours.max(cfg.tenant_drain_hours)),
+            ) - Duration::seconds(cfg.success_quiet_secs);
         let rows = self
             .db
             .ledger_health_rows(&acct.id, from, now, HEALTH_MAX_LEDGER_ROWS)?;
@@ -209,25 +250,82 @@ impl HealthMonitor {
             || quota.as_ref().is_some_and(|q| q.needs_signin);
         let validation_required = status == "validation_required"
             || quota.as_ref().is_some_and(|q| q.validation_required);
-        let key = account_key(&acct.id);
-        let locks = self.pool.locks();
-        let limited = locks
-            .get(&key, now)
-            .is_some_and(|l| l.kind == LockKind::Hard)
-            || locks
-                .snapshot_prefix(&format!("{key}:"), now)
-                .iter()
-                .any(|(_, l)| l.kind == LockKind::Hard);
         Ok(Evidence {
             attempts,
             needs_signin,
             validation_required,
-            limited,
         })
     }
 
+    /// Judge one account (reads only).
+    fn judge(
+        &self,
+        acct: &AccountConfig,
+        before: Option<HealthRecord>,
+        hc: &HealthConfig,
+        now: DateTime<Utc>,
+    ) -> CoreResult<(Judged, Option<DrainMember>)> {
+        let mut rec = before
+            .clone()
+            .unwrap_or_else(|| HealthRecord::new(&acct.id, now));
+        if !acct.enabled {
+            // Never judged while off; turning it back on starts afresh.
+            rec.enabled = false;
+            let (state, reason) = (rec.state, rec.reason);
+            return Ok((
+                Judged {
+                    acct: acct.clone(),
+                    before,
+                    rec,
+                    state,
+                    reason,
+                },
+                None,
+            ));
+        }
+        if !rec.enabled {
+            rec.start_epoch(now);
+            rec.enabled = true;
+        }
+        rec.domain = if acct.provider == SubscriptionProvider::Antigravity {
+            self.db
+                .account_meta(&acct.id, META_WORKSPACE_DOMAIN)?
+                .map(|d| norm(&d))
+                .filter(|d| !d.is_empty())
+        } else {
+            None
+        };
+        let ev = self.evidence(acct, &rec, hc, now)?;
+        let v = evaluate_account(&rec, &ev, hc, now);
+        rec.last_success_at = v.last_success_at;
+        rec.evidence = Some(v.counts);
+        let member = (workspace_plan(acct))
+            .then(|| rec.domain.clone())
+            .flatten()
+            .map(|d| DrainMember {
+                account_id: acct.id.clone(),
+                domain: d,
+                plan_tier: norm(&acct.plan_tier),
+                // A seat broken on its own evidence is excluded, so it is
+                // no longer tried: it still counts as failing.
+                failing: v.failing || broken_counts_as_failing(v.state, v.reason),
+                serving: v.serving,
+            });
+        Ok((
+            Judged {
+                acct: acct.clone(),
+                before,
+                rec,
+                state: v.state,
+                reason: v.reason,
+            },
+            member,
+        ))
+    }
+
     /// Judge every account at `now`; store, publish and log what changed.
-    /// Returns the accounts whose `(state, reason)` changed.
+    /// Returns the accounts whose `(state, reason)` changed. One account's
+    /// storage error skips that account only.
     pub fn evaluate(
         &self,
         now: DateTime<Utc>,
@@ -235,7 +333,6 @@ impl HealthMonitor {
         let cfg = self.config.current();
         let hc = &cfg.health;
         self.pool.health().set_enforce(hc.enforce);
-        let _w = self.writes.lock();
         let mut stored: HashMap<String, HealthRecord> = self
             .db
             .list_account_health()?
@@ -249,106 +346,73 @@ impl HealthMonitor {
             }
         }
 
-        struct Pending {
-            acct: AccountConfig,
-            before: Option<HealthRecord>,
-            rec: HealthRecord,
-            state: HealthState,
-            reason: Option<HealthReason>,
-        }
-        let mut pending: Vec<Pending> = Vec::new();
+        // Evidence pass: reads only, no lock held.
+        let mut judged: Vec<Judged> = Vec::new();
         let mut members: Vec<DrainMember> = Vec::new();
         for acct in &cfg.accounts {
             let before = stored.remove(&acct.id);
-            let mut rec = before
-                .clone()
-                .unwrap_or_else(|| HealthRecord::new(&acct.id, now));
-            if !acct.enabled {
-                // Never judged while off; turning it back on starts afresh.
-                rec.enabled = false;
-                let (state, reason) = (rec.state, rec.reason);
-                pending.push(Pending {
-                    acct: acct.clone(),
-                    before,
-                    rec,
-                    state,
-                    reason,
-                });
-                continue;
-            }
-            if !rec.enabled {
-                rec.start_epoch(now);
-                rec.enabled = true;
-            }
-            rec.domain = if acct.provider == SubscriptionProvider::Antigravity {
-                self.db
-                    .account_meta(&acct.id, META_WORKSPACE_DOMAIN)?
-                    .map(|d| d.trim().to_ascii_lowercase())
-                    .filter(|d| !d.is_empty())
-            } else {
-                None
-            };
-            let ev = self.evidence(acct, &rec, hc, now)?;
-            let v = evaluate_account(&rec, &ev, hc, now);
-            rec.last_success_at = v.last_success_at;
-            rec.evidence = Some(v.counts);
-            if workspace_plan(acct) {
-                if let Some(d) = &rec.domain {
-                    members.push(DrainMember {
-                        account_id: acct.id.clone(),
-                        domain: d.clone(),
-                        plan_tier: acct.plan_tier.trim().to_ascii_lowercase(),
-                        // A broken account is excluded, so it is no longer
-                        // tried: it still counts as failing.
-                        failing: v.failing || v.state == HealthState::Broken,
-                        serving: v.serving,
-                    });
+            match self.judge(acct, before, hc, now) {
+                Ok((j, m)) => {
+                    judged.push(j);
+                    members.extend(m);
+                }
+                Err(e) => {
+                    tracing::warn!(account = %acct.id, error = %e, "account health evaluation skipped");
                 }
             }
-            pending.push(Pending {
-                acct: acct.clone(),
-                before,
-                rec,
-                state: v.state,
-                reason: v.reason,
-            });
         }
 
         // A drained domain: every one of its accounts is flagged (a sign-in
         // or verification block keeps its own reason).
-        let drained: HashSet<String> = tenant_drain(&members)
+        let drained: HashSet<String> = tenant_drain(&members, hc.tenant_drain_min_seats)
             .into_iter()
             .flat_map(|d| d.accounts)
             .collect();
 
+        // Write pass: each record is re-read under the lock and left for the
+        // next pass if a probe, sign-in or re-enable changed it meanwhile.
+        let _w = self.writes.lock();
         let mut changed = Vec::new();
-        for mut p in pending {
-            if p.acct.enabled {
-                let blocked = matches!(p.reason, Some(HealthReason::Signin | HealthReason::Auth));
-                if drained.contains(&p.acct.id) && !blocked {
-                    p.state = HealthState::Broken;
-                    p.reason = Some(HealthReason::TenantDrain);
+        for mut j in judged {
+            let current = match self.db.account_health(&j.acct.id) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(account = %j.acct.id, error = %e, "account health write skipped");
+                    continue;
                 }
-                let was = (p.rec.state, p.rec.reason);
-                if was != (p.state, p.reason) {
-                    if p.state == HealthState::Broken && was.0 != HealthState::Broken {
-                        // First re-check after the first backoff step.
-                        p.rec.probe_step = 0;
-                        p.rec.probe_due_at = Some(now + hc.backoff(0));
-                    }
-                    if p.state == HealthState::Healthy {
-                        p.rec.probe_due_at = None;
-                        p.rec.probe_step = 0;
-                    }
-                    p.rec.set_state(p.state, p.reason, now);
-                    changed.push((p.acct.id.clone(), p.state, p.reason));
-                }
-                self.pool.health().set(&p.acct.id, p.state, p.reason);
-                self.report(&p.acct, &mut p.rec, was, now);
+            };
+            if current != j.before {
+                continue;
             }
-            if p.before.as_ref().is_none_or(|b| !same_content(&p.rec, b)) {
-                p.rec.updated_at = now;
-                self.db.put_account_health(&p.rec)?;
+            if j.acct.enabled {
+                let blocked = matches!(j.reason, Some(HealthReason::Signin | HealthReason::Auth));
+                if drained.contains(&j.acct.id) && !blocked {
+                    j.state = HealthState::Broken;
+                    j.reason = Some(HealthReason::TenantDrain);
+                }
+                let was = (j.rec.state, j.rec.reason);
+                if was != (j.state, j.reason) {
+                    if j.state == HealthState::Broken && was.0 != HealthState::Broken {
+                        // First re-check after the first backoff step.
+                        j.rec.probe_step = 0;
+                        j.rec.probe_due_at = Some(now + hc.backoff(0));
+                    }
+                    if j.state == HealthState::Healthy {
+                        j.rec.probe_due_at = None;
+                        j.rec.probe_step = 0;
+                        j.rec.probe_misses = 0;
+                    }
+                    j.rec.set_state(j.state, j.reason, now);
+                    changed.push((j.acct.id.clone(), j.state, j.reason));
+                }
+                self.pool.health().set(&j.acct.id, j.state, j.reason);
+                self.report(&j.acct, &mut j.rec, was, now);
+            }
+            if j.before.as_ref().is_none_or(|b| !same_content(&j.rec, b)) {
+                j.rec.updated_at = now;
+                if let Err(e) = self.db.put_account_health(&j.rec) {
+                    tracing::warn!(account = %j.acct.id, error = %e, "account health not stored");
+                }
             }
         }
         Ok(changed)
@@ -417,9 +481,25 @@ impl HealthMonitor {
         rec.reported_at = Some(now);
     }
 
-    /// The model a probe of `acct` asks for: `[health.probe_models]`, else
-    /// the lightest routed model serving it, else the harness default.
-    pub fn probe_model(&self, acct: &AccountConfig) -> Option<String> {
+    /// Whether the account's plan includes the route model `canonical`
+    /// (never a family its plan excludes, so never Claude or GPT on a
+    /// Workspace seat).
+    fn plan_allows(&self, acct: &AccountConfig, canonical: &str) -> bool {
+        if workspace_plan(acct) && !canonical.to_ascii_lowercase().contains("gemini") {
+            return false;
+        }
+        let now = self.pool.now();
+        with_plan_exclusions(acct, self.pool.quotas().get(&acct.id), now).is_none_or(|q| {
+            q.eligibility(canonical, now).reason.as_deref() != Some(PLAN_NOT_INCLUDED)
+        })
+    }
+
+    /// The model a probe of `acct` asks for, always one its plan includes:
+    /// `[health.probe_models]` (when the plan includes it), else the
+    /// lightest routed model serving it. `Ok(None)` runs the harness's own
+    /// default, never on a Workspace seat (its default may be a model the
+    /// plan excludes).
+    pub fn probe_model(&self, acct: &AccountConfig) -> Result<Option<String>, ProbeRefusal> {
         let cfg = self.config.current();
         if let Some(m) = cfg
             .health
@@ -428,35 +508,50 @@ impl HealthMonitor {
             .map(|m| m.trim())
             .filter(|m| !m.is_empty())
         {
-            return Some(m.to_string());
+            if self.plan_allows(acct, m) {
+                return Ok(Some(m.to_string()));
+            }
         }
-        let served: Vec<String> = self
+        // (canonical, harness model) of each route serving the account.
+        let served: Vec<(String, String)> = self
             .pool
             .effective_models(&cfg)
             .into_iter()
-            .filter_map(|r| r.route.harness_model_for(acct))
-            .filter(|m| !m.trim().is_empty())
+            .filter_map(|r| {
+                let hm = r.route.harness_model_for(acct)?;
+                (!hm.trim().is_empty()).then_some((r.route.model.clone(), hm))
+            })
+            .filter(|(canonical, _)| self.plan_allows(acct, canonical))
             .collect();
         let prefs: &[&str] = match acct.provider {
-            // Workspace plans serve Gemini only.
             SubscriptionProvider::Antigravity => &["flash-lite", "flash", "gemini"],
             SubscriptionProvider::ClaudeCode => &["haiku", "sonnet"],
             SubscriptionProvider::Codex => &["mini", "spark"],
             SubscriptionProvider::Muse => &[],
         };
-        prefs.iter().find_map(|p| {
+        let pick = prefs.iter().find_map(|p| {
             served
                 .iter()
-                .find(|m| m.to_ascii_lowercase().contains(p))
-                .cloned()
-        })
+                .find(|(c, _)| c.to_ascii_lowercase().contains(p))
+                .map(|(_, hm)| hm.clone())
+        });
+        match pick {
+            Some(m) => Ok(Some(m)),
+            None if workspace_plan(acct) => served
+                .first()
+                .map(|(_, hm)| Some(hm.clone()))
+                .ok_or(ProbeRefusal::NoAllowedModel),
+            None => Ok(None),
+        }
     }
 
     /// Run one probe on `account_id` now and apply its result. `trigger`:
     /// [`TRIGGER_AUTO`], [`TRIGGER_RECHECK`] or [`TRIGGER_MANUAL`]. A
-    /// manual probe runs on a disabled account too.
+    /// manual probe runs on a disabled account too. The probe runs on its
+    /// own task: a caller that goes away (a client timeout, a cancelled
+    /// call) never loses its result nor leaves the account marked running.
     pub async fn probe_now(
-        &self,
+        self: &Arc<Self>,
         account_id: &str,
         trigger: &str,
     ) -> Result<(ProbeResult, HealthRecord), ProbeRefusal> {
@@ -468,14 +563,36 @@ impl HealthMonitor {
         if !self.prober.supports(acct.provider) {
             return Err(ProbeRefusal::Unsupported(acct.provider));
         }
-        let model = self.probe_model(&acct);
+        let model = self.probe_model(&acct)?;
+        if !self.inflight.lock().insert(acct.id.clone()) {
+            return Err(ProbeRefusal::Busy);
+        }
+        let guard = InflightGuard {
+            set: self.inflight.clone(),
+            id: acct.id.clone(),
+        };
         let timeout = std::time::Duration::from_secs(cfg.health.probe_timeout_secs.max(1));
-        self.inflight.lock().insert(acct.id.clone());
-        let mut result = self.prober.probe(&acct, model, timeout).await;
-        self.inflight.lock().remove(&acct.id);
-        result.trigger = Some(trigger.to_string());
-        let rec = self.apply(&acct, &result);
-        Ok((result, rec))
+        let me = self.clone();
+        let trigger = trigger.to_string();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let started = me.pool.now();
+            let mut result = me.prober.probe(&acct, model, timeout).await;
+            // Times on the router's clock (the prober's own may differ).
+            result.at = started;
+            result.trigger = Some(trigger);
+            if let Some(e) = result.error.take() {
+                let project = me.db.account_meta(&acct.id, META_PROJECT_ID).ok().flatten();
+                let known: Vec<&str> = project.as_deref().into_iter().collect();
+                result.error = scrub_probe_error_known(&e, &known);
+            }
+            let rec = me.apply(&acct, &result);
+            (result, rec)
+        });
+        task.await.map_err(|e| {
+            tracing::warn!(account = %account_id, error = %e, "probe task failed");
+            ProbeRefusal::Busy
+        })
     }
 
     /// Store a probe result and publish its effect.
@@ -510,10 +627,11 @@ impl HealthMonitor {
         rec
     }
 
-    /// Automatic probes due at `now`: enabled accounts, `unverified` (once
-    /// after sign-in or re-enable) or `broken` (backoff re-check), not
-    /// blocked on sign-in, under the daily cap and not already running.
-    /// Each is counted towards the cap as it is picked.
+    /// Automatic probes due at `now`: enabled accounts of an
+    /// `auto_probe_providers` provider, `unverified` (after sign-in or
+    /// re-enable) or `broken` / `suspect` (backoff re-check), not blocked on
+    /// sign-in, under the daily cap and not already running. Each is
+    /// counted towards the cap as it is picked.
     pub fn due_probes(&self, now: DateTime<Utc>) -> CoreResult<Vec<(String, &'static str)>> {
         let cfg = self.config.current();
         let hc = &cfg.health;
@@ -528,6 +646,7 @@ impl HealthMonitor {
                 continue;
             };
             if !acct.enabled
+                || !hc.auto_probes(acct.provider)
                 || !self.prober.supports(acct.provider)
                 || inflight.contains(&acct.id)
                 || matches!(rec.reason, Some(HealthReason::Signin | HealthReason::Auth))
@@ -537,8 +656,8 @@ impl HealthMonitor {
             }
             let trigger = match rec.state {
                 HealthState::Unverified => TRIGGER_AUTO,
-                HealthState::Broken => TRIGGER_RECHECK,
-                _ => continue,
+                HealthState::Broken | HealthState::Suspect => TRIGGER_RECHECK,
+                HealthState::Healthy => continue,
             };
             if !rec.probe_allowed(now, hc.probe_daily_cap) {
                 continue;
@@ -554,35 +673,41 @@ impl HealthMonitor {
     }
 
     /// One pass: evaluate, then start the probes that are due (each on its
-    /// own task).
+    /// own task, at most [`AUTO_PROBE_CONCURRENCY`] at a time).
     pub async fn tick(self: &Arc<Self>) {
         let now = self.pool.now();
         let me = self.clone();
         let evaluated = tokio::task::spawn_blocking(move || {
-            let changed = me.evaluate(now)?;
-            let due = me.due_probes(now)?;
-            Ok::<_, pill_router_core::CoreError>((changed, due))
+            match me.evaluate(now) {
+                Ok(changed) => {
+                    for (id, state, reason) in changed {
+                        tracing::info!(account = %id, state = state.as_str(), reason = reason.map(|r| r.as_str()).unwrap_or(""), "account health changed");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "account health evaluation failed"),
+            }
+            // Probes run even when evaluation failed.
+            me.due_probes(now)
         })
         .await;
         let due = match evaluated {
-            Ok(Ok((changed, due))) => {
-                for (id, state, reason) in changed {
-                    tracing::info!(account = %id, state = state.as_str(), reason = reason.map(|r| r.as_str()).unwrap_or(""), "account health changed");
-                }
-                due
-            }
+            Ok(Ok(due)) => due,
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, "account health evaluation failed");
+                tracing::warn!(error = %e, "could not pick due probes");
                 return;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "account health evaluation panicked");
+                tracing::warn!(error = %e, "account health pass panicked");
                 return;
             }
         };
         for (id, trigger) in due {
             let me = self.clone();
+            let slots = self.auto_slots.clone();
             tokio::spawn(async move {
+                let Ok(_slot) = slots.acquire_owned().await else {
+                    return;
+                };
                 if let Err(r) = me.probe_now(&id, trigger).await {
                     tracing::debug!(account = %id, ?r, "automatic probe skipped");
                 }
@@ -608,6 +733,38 @@ impl HealthMonitor {
         });
     }
 
+    /// Whether a probe of the account is running now.
+    pub fn probing(&self, account_id: &str) -> bool {
+        self.inflight.lock().contains(account_id)
+    }
+
+    /// Enabled accounts health excludes now (enforced and broken), each with
+    /// the time it is next re-checked (else a day from `now`): capacity, the
+    /// forecast and auto-consume treat them as hard locked until then.
+    pub fn excluded_until(&self, now: DateTime<Utc>) -> BTreeMap<String, DateTime<Utc>> {
+        let cfg = self.config.current();
+        let due: HashMap<String, Option<DateTime<Utc>>> = self
+            .db
+            .list_account_health()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.account_id, r.probe_due_at))
+            .collect();
+        cfg.accounts
+            .iter()
+            .filter(|a| a.enabled && self.pool.health().excluded(&a.id).is_some())
+            .map(|a| {
+                let until = due
+                    .get(&a.id)
+                    .copied()
+                    .flatten()
+                    .filter(|t| *t > now)
+                    .unwrap_or(now + Duration::hours(24));
+                (a.id.clone(), until)
+            })
+            .collect()
+    }
+
     /// The account's `account_health` as the API shows it.
     pub fn view(&self, acct: &AccountConfig) -> Value {
         let cfg = self.config.current();
@@ -618,14 +775,27 @@ impl HealthMonitor {
             .ok()
             .flatten()
             .unwrap_or_else(|| HealthRecord::new(&acct.id, self.pool.now()));
-        record_view(&rec, hc, acct.enabled, self.prober.supports(acct.provider))
+        let mut v = record_view(&rec, hc, acct.enabled, self.prober.supports(acct.provider));
+        let auto = hc.probe && hc.auto_probes(acct.provider);
+        if !auto {
+            // Probed on demand only: no automatic test is coming.
+            v["next_probe_at"] = Value::Null;
+        }
+        v["auto_probe"] = json!(auto);
+        v["probing"] = json!(self.probing(&acct.id));
+        v
     }
 
-    /// `account_health` for the overview and `quotas_summary`: counts of
-    /// enabled accounts per state, how many need attention, and the drained
-    /// Workspace domains. Plus the attention flags: one per enabled suspect
-    /// or broken account (a sign-in or verification block is flagged on
-    /// its own already), one per drained domain instead of its accounts.
+    /// `account_health` for the overview and `quotas_summary`, and the
+    /// attention flags.
+    ///
+    /// - Counts of enabled accounts per state; `attention` is how many
+    ///   enabled accounts the flags below name (an account needing sign-in
+    ///   or verification already has its own flag and is not counted
+    ///   again).
+    /// - One `account_health` flag per enabled suspect or broken account
+    ///   outside a drained domain; one `domain_health` flag per drained
+    ///   Workspace domain instead of its seats.
     pub fn summary(&self) -> (Value, Vec<Value>) {
         let cfg = self.config.current();
         let recs: HashMap<String, HealthRecord> = self
@@ -639,7 +809,7 @@ impl HealthMonitor {
             HealthState::ALL.iter().map(|s| (s.as_str(), 0)).collect();
         let mut attention_n = 0u32;
         let mut attention = Vec::new();
-        let mut domains: BTreeMap<(String, String), (Vec<String>, DateTime<Utc>)> = BTreeMap::new();
+        let mut domains: BTreeMap<String, DrainedSeats> = BTreeMap::new();
         for acct in cfg.accounts.iter().filter(|a| a.enabled) {
             let Some(rec) = recs.get(&acct.id) else {
                 *counts.entry("healthy").or_default() += 1;
@@ -649,38 +819,45 @@ impl HealthMonitor {
             if !rec.state.needs_attention() {
                 continue;
             }
-            attention_n += 1;
             match rec.reason {
                 Some(HealthReason::Signin | HealthReason::Auth) => {}
                 Some(HealthReason::TenantDrain) => {
+                    attention_n += 1;
                     let e = domains
-                        .entry((
-                            rec.domain.clone().unwrap_or_default(),
-                            acct.plan_tier.trim().to_string(),
-                        ))
-                        .or_insert_with(|| (Vec::new(), rec.since));
-                    e.0.push(acct.id.clone());
-                    e.1 = e.1.min(rec.since);
+                        .entry(rec.domain.clone().unwrap_or_default())
+                        .or_insert_with(|| (BTreeSet::new(), Vec::new(), rec.since));
+                    e.0.insert(norm(&acct.plan_tier));
+                    e.1.push(acct.id.clone());
+                    e.2 = e.2.min(rec.since);
                 }
-                _ => attention.push(json!({
-                    "kind": "account_health",
-                    "account_id": acct.id,
-                    "provider": acct.provider,
-                    "state": rec.state,
-                    "reason": rec.reason,
-                    "since": rec.since,
-                })),
+                _ => {
+                    attention_n += 1;
+                    let mut flag = json!({
+                        "kind": "account_health",
+                        "account_id": acct.id,
+                        "provider": acct.provider,
+                        "state": rec.state,
+                        "reason": rec.reason,
+                        "since": rec.since,
+                    });
+                    if let Some(d) = &rec.domain {
+                        flag["domain"] = json!(d);
+                    }
+                    attention.push(flag);
+                }
             }
         }
         let drained: Vec<Value> = domains
             .into_iter()
-            .map(|((domain, plan), (accounts, since))| {
+            .map(|(domain, (plans, accounts, since))| {
+                let plan = plans.into_iter().collect::<Vec<_>>().join(", ");
                 attention.push(json!({
-                    "kind": "tenant_drain",
+                    "kind": "domain_health",
                     "domain": domain,
                     "provider": SubscriptionProvider::Antigravity,
                     "plan_tier": plan,
-                    "accounts": accounts,
+                    "accounts": accounts.len(),
+                    "reason": HealthReason::TenantDrain,
                     "since": since,
                 }));
                 json!({"domain": domain, "plan_tier": plan, "accounts": accounts, "since": since})
@@ -707,7 +884,10 @@ pub fn record_view(
 ) -> Value {
     let next_probe = (hc.probe
         && enabled
-        && matches!(rec.state, HealthState::Unverified | HealthState::Broken)
+        && matches!(
+            rec.state,
+            HealthState::Unverified | HealthState::Broken | HealthState::Suspect
+        )
         && !matches!(rec.reason, Some(HealthReason::Signin | HealthReason::Auth)))
     .then_some(rec.probe_due_at)
     .flatten();

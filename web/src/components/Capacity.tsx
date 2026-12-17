@@ -236,6 +236,12 @@ export function planName(tier: string | null | undefined, pending = false): stri
     .replace(/^\w/, (c) => c.toUpperCase())
 }
 
+/** Display names for one plan or several joined with ", " (a drained domain's seats), each once. */
+export function plansName(tiers: string | null | undefined): string {
+  const names = (tiers ?? "").split(",").map((t) => planName(t))
+  return [...new Set(names.filter(Boolean))].join(", ")
+}
+
 export interface AccountListProps {
   provider: Provider
   /** The pool's display name, when it is not the provider's (an Antigravity lane). */

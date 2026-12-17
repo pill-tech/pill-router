@@ -222,7 +222,7 @@ const HEALTH_SEEDS: Record<string, Partial<AccountHealth>> = {
     last_probe: { at: at(-2), ok: false, error_class: "quota", error: "Resource has been exhausted (check quota)", latency_ms: 840, model: "gemini-4-neon", trigger: "auto" },
     next_probe_at: at(4),
   },
-  // No traffic yet to tell either way, and no test turn for its provider.
+  // No traffic yet to tell either way; a test turn settles it.
   "muse-1": {
     state: "unverified",
     reason: null,
@@ -246,7 +246,9 @@ function seedHealth(s: Seed): AccountHealth {
     last_success_at: s.signin ? at(-30) : at(-0.4),
     last_probe: null,
     next_probe_at: null,
-    probe_supported: s.provider !== "muse",
+    probe_supported: true,
+    auto_probe: s.provider === "antigravity",
+    probing: false,
   }
   const h = { ...base, ...HEALTH_SEEDS[s.id] }
   return { ...h, excluded: h.state === "broken" && h.enforced }
@@ -265,58 +267,86 @@ function newAccountHealth(provider: Provider): AccountHealth {
     last_success_at: null,
     last_probe: null,
     next_probe_at: null,
-    probe_supported: provider !== "muse",
+    probe_supported: true,
+    auto_probe: provider === "antigravity",
+    probing: false,
   }
 }
 
-/** Workspace domains whose enabled seats are all out together, as the router groups them. */
+/** Workspace domains whose enabled seats are all out together, as the router groups them: by domain alone, whatever the plans. */
 function drainedOf(accounts: Account[]): Array<DrainedDomain & { provider: Provider }> {
   const by = new Map<string, Account[]>()
   for (const a of accounts) {
     const h = a.account_health
-    if (a.enabled && h?.state === "broken" && h.reason === "TENANT_DRAIN" && h.domain) by.set(h.domain, [...(by.get(h.domain) ?? []), a])
+    const domain = h?.domain
+    if (!a.enabled || !h || h.state !== "broken" || h.reason !== "TENANT_DRAIN" || !domain) continue
+    const key = domain.toLowerCase()
+    by.set(key, [...(by.get(key) ?? []), a])
   }
-  return [...by].map(([domain, list]) => ({
-    domain,
+  return [...by.values()].map((list) => ({
+    domain: list[0]!.account_health!.domain!,
     provider: list[0]!.provider,
-    plan_tier: list[0]!.plan_tier,
+    plan_tier: [...new Set(list.map((a) => a.plan_tier))].join(", "),
     accounts: list.map((a) => a.id),
     since: list.map((a) => a.account_health!.since).sort()[0]!,
   }))
 }
 
+/** The `account_health` alert items: enabled suspect or broken accounts outside a drained domain that need no sign-in or verification. */
+function healthFlags(accounts: Account[], drained: Array<{ accounts: string[] }>): Account[] {
+  const inDrain = new Set(drained.flatMap((d) => d.accounts))
+  return accounts.filter((a) => {
+    const st = a.account_health?.state
+    return a.enabled && !a.needs_signin && !a.validation_required && (st === "suspect" || st === "broken") && !inDrain.has(a.id)
+  })
+}
+
 function healthSummary(accounts: Account[]): AccountHealthSummary {
+  const drained = drainedOf(accounts)
   const counts: Record<HealthState, number> = { healthy: 0, unverified: 0, suspect: 0, broken: 0 }
   for (const a of accounts) if (a.account_health) counts[a.account_health.state]++
   return {
     counts,
-    attention: accounts.filter((a) => a.enabled && (a.account_health?.state === "suspect" || a.account_health?.state === "broken")).length,
+    // Only accounts the alerts name: each flagged account, and each seat of a drained domain.
+    attention: healthFlags(accounts, drained).length + drained.reduce((n, d) => n + d.accounts.length, 0),
     enforced: HEALTH_ENFORCED,
-    drained_domains: drainedOf(accounts).map(({ provider: _p, ...d }) => d),
+    drained_domains: drained.map(({ provider: _p, ...d }) => d),
   }
 }
 
-/** `POST /api/accounts/{id}/probe`: one test turn. The never-served seat still runs out of quota; the rest pass. */
+/**
+ * `POST /api/accounts/{id}/probe`: one test turn. The never-served seat still runs out of quota and the drained
+ * domain's seats are still refused; the rest pass. A pass makes the account healthy; a failure on an account that
+ * never served makes it broken, and on one that has served only records the test turn.
+ */
 function probeAccount(a: Account): ProbeResult {
   const h = a.account_health ?? newAccountHealth(a.provider)
   if (!h.probe_supported) throw new ApiError(501, "not_implemented", `${providerName[a.provider]} has no test turn`)
+  if (h.probing) throw new ApiError(409, "conflict", `a test turn on ${a.label} is already running`)
   const now = new Date().toISOString()
-  const failing = h.reason === "NEVER_SERVED" || h.reason === "TENANT_DRAIN"
+  const failing = h.reason === "NEVER_SERVED" || h.reason === "PROBE_FAILED" || h.reason === "TENANT_DRAIN"
   const probe: HealthProbe = failing
     ? h.reason === "TENANT_DRAIN"
       ? { ...drainProbe(0), at: now, trigger: "manual" }
       : { at: now, ok: false, error_class: "quota", error: "Resource has been exhausted (check quota)", latency_ms: 790, model: "gemini-4-neon", trigger: "manual" }
     : { at: now, ok: true, error_class: null, error: null, latency_ms: 1180, model: a.provider === "antigravity" ? "gemini-4-neon" : a.provider === "codex" ? "gpt-6-astra" : "claude-sonnet-5-5", trigger: "manual" }
-  const next: AccountHealth = probe.ok
-    ? { ...h, state: h.state === "unverified" ? "unverified" : "healthy", reason: null, excluded: false, last_probe: probe, since: h.state === "healthy" || h.state === "unverified" ? h.since : now }
-    : { ...h, last_probe: probe }
-  if (next.state !== h.state) {
+  let next: AccountHealth
+  if (probe.ok) {
+    next = { ...h, state: "healthy", reason: null, excluded: false, last_probe: probe, last_success_at: now, next_probe_at: null, since: h.state === "healthy" ? h.since : now }
+  } else if (h.last_success_at === null) {
+    const changed = h.state !== "broken" || h.reason !== "PROBE_FAILED"
+    next = { ...h, state: "broken", reason: "PROBE_FAILED", excluded: h.enforced, last_probe: probe, since: changed ? now : h.since }
+  } else {
+    next = { ...h, last_probe: probe }
+  }
+  if (next.state !== h.state || next.reason !== h.reason) {
+    const ok = next.state === "healthy"
     recordEvent({
       kind: "account_health",
-      severity: "info",
+      severity: ok ? "info" : "error",
       provider: a.provider,
       account_id: a.id,
-      summary: `${a.label}: healthy again`,
+      summary: ok ? `${a.label}: healthy again` : `${a.label}: broken (Test turn failed)`,
       detail: { state: next.state, reason: next.reason, previous_state: h.state, previous_reason: h.reason },
     })
   }
@@ -647,7 +677,7 @@ const EVENT_SEEDS: EventSeed[] = [
   { h: -70, kind: "signin_alert", severity: "info", provider: "antigravity", account_id: "ag-ultra-1", summary: "Antigravity Ultra #1 is signed in and ready" },
   { h: -60, kind: "account_control", severity: "info", provider: "claude_code", account_id: "cc-max-3", summary: "Claude Max #3 set to Save for last", detail: { change: "routing_priority", from: "normal", to: "save_for_last" } },
   { h: -52, kind: "reset_redeemed", severity: "info", provider: "claude_code", account_id: "cc-max-3", summary: "Used a banked reset on Claude Max #3 automatically" },
-  { h: -44, kind: "account_health", severity: "info", provider: "claude_code", account_id: "cc-max-1", summary: "Claude Max #1: healthy again", detail: { state: "healthy", reason: null, previous_state: "suspect", previous_reason: "PERSISTENT_FAILURE" } },
+  { h: -44, kind: "account_health", severity: "info", provider: "claude_code", account_id: "cc-max-1", summary: "Claude Max #1: healthy again", detail: { state: "healthy", reason: null, previous_state: "suspect", previous_reason: "PROBE_FAILED" } },
   { h: -40, kind: "account_switch", severity: "info", provider: "claude_code", account_id: "cc-max-1", model: "claude-opus-5-5", summary: "Switched claude-opus-5-5 from Claude Max #2 to Claude Max #1" },
   { h: -36, kind: "quota_lock", severity: "warn", provider: "codex", account_id: "codex-pro-2", model: "gpt-6-astra", summary: "OpenAI Pro #2 reached its limit for gpt-6-astra; paused until 09:00 UTC" },
   { h: -30, kind: "paid_api_spill", severity: "warn", provider: "openai-api", model: "gpt-6-astra", target: "api:openai-api", summary: "No subscription account could serve gpt-6-astra, so paid API OpenAI API took over" },
@@ -1446,7 +1476,9 @@ function recommendations(): Recommendation[] {
 function summary() {
   const accounts = accountsView()
   const drained = drainedOf(accounts)
-  const inDrain = new Set(drained.flatMap((d) => d.accounts))
+  // A seat of a drained domain is named by the domain's one alert, and an account needing a sign-in or a
+  // verification by that alert: neither gets a health alert of its own.
+  const flagged = new Set(healthFlags(accounts, drained).map((a) => a.id))
   const attention: Attention[] = accounts.flatMap((a) => {
     if (!a.enabled) return []
     const out: Attention[] = []
@@ -1454,12 +1486,12 @@ function summary() {
     if (a.validation_required) out.push({ kind: "validation_required" as const, account_id: a.id, provider: a.provider })
     const h = a.account_health
     const st = h?.state
-    // A seat of a drained domain is named by the domain's one alert, never on its own.
-    if (h && (st === "suspect" || st === "broken") && !inDrain.has(a.id))
-      out.push({ kind: "account_health" as const, account_id: a.id, provider: a.provider, state: st, reason: h.reason, since: h.since })
+    if (h && (st === "suspect" || st === "broken") && flagged.has(a.id))
+      out.push({ kind: "account_health" as const, account_id: a.id, provider: a.provider, state: st, reason: h.reason, since: h.since, ...(h.domain ? { domain: h.domain } : {}) })
     return out
   })
-  for (const d of drained) attention.push({ kind: "tenant_drain", domain: d.domain, provider: d.provider, plan_tier: d.plan_tier, accounts: d.accounts, since: d.since })
+  for (const d of drained)
+    attention.push({ kind: "domain_health", domain: d.domain, provider: d.provider, plan_tier: d.plan_tier, accounts: d.accounts.length, reason: "TENANT_DRAIN", since: d.since })
   const rw = runway()
   const parts = runwayParts(rw)
   parts.push(`${Math.round(cacheHit() * 100)}% cache hit`)

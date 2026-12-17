@@ -335,6 +335,7 @@ pub fn bootstrap(
     let executor = Arc::new(
         RedemptionExecutor::new(db.clone())
             .with_priorities(pool.priorities().clone())
+            .with_health(pool.health().clone())
             .with_probe(Arc::new(PollerGrantProbe {
                 poller: poller.clone(),
             }))

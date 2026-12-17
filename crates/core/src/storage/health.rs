@@ -11,7 +11,7 @@ use crate::usage_study::{parse_ts_text, ts_text};
 
 const COLS: &str = "account_id, state, reason, since, updated_at, epoch_at, last_success_at, \
      enabled, domain, evidence, last_probe, probe_due_at, probe_step, probe_day, probe_day_count, \
-     reported_state, reported_reason, reported_at";
+     reported_state, reported_reason, reported_at, probe_misses";
 
 fn opt_ts(v: Option<String>) -> Option<DateTime<Utc>> {
     v.as_deref().and_then(parse_ts_text)
@@ -51,6 +51,7 @@ fn health_row(r: &Row<'_>) -> rusqlite::Result<HealthRecord> {
             .and_then(HealthState::parse)
             .map(|s| (s, reported_reason.as_deref().and_then(HealthReason::parse))),
         reported_at: opt_ts(r.get(17)?),
+        probe_misses: r.get::<_, i64>(18)?.clamp(0, i64::from(u32::MAX)) as u32,
     })
 }
 
@@ -93,7 +94,7 @@ impl Database {
             c.execute(
                 &format!(
                     "INSERT OR REPLACE INTO account_health({COLS})
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"
                 ),
                 params![
                     h.account_id,
@@ -114,6 +115,7 @@ impl Database {
                     h.reported.map(|(s, _)| s.as_str()),
                     h.reported.and_then(|(_, r)| r.map(|r| r.as_str())),
                     h.reported_at.map(ts_text),
+                    i64::from(h.probe_misses),
                 ],
             )
         })?;

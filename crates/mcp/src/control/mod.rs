@@ -227,6 +227,16 @@ impl ControlPlane {
                     p.as_str()
                 )));
             }
+            Err(ProbeRefusal::Busy) => {
+                return Err(ControlError::Conflict(format!(
+                    "a test turn on account `{id}` is already running"
+                )));
+            }
+            Err(ProbeRefusal::NoAllowedModel) => {
+                return Err(ControlError::Conflict(format!(
+                    "account `{id}` serves no model its plan includes, so it cannot be tested"
+                )));
+            }
         };
         let cfg = self.config.current();
         let health = cfg.account(&id).map(|a| self.health.view(a));

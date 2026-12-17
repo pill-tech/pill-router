@@ -128,9 +128,14 @@ export interface AccountHealth {
   evidence: HealthEvidence | null
   last_success_at: Iso | null
   last_probe: HealthProbe | null
+  /** When the router tests the account next; null when it does not test it automatically. */
   next_probe_at: Iso | null
   /** False when the provider has no test turn (`POST /api/accounts/{id}/probe` answers 501). */
   probe_supported: boolean
+  /** Whether the router tests the account on its own (by default only Antigravity accounts). */
+  auto_probe: boolean
+  /** A test turn on the account is running now. */
+  probing: boolean
 }
 
 /** `POST /api/accounts/{id}/probe`. */
@@ -147,6 +152,7 @@ export interface ProbeResult {
 /** A Workspace domain whose every seat stopped serving at once. */
 export interface DrainedDomain {
   domain: string
+  /** One plan, or several joined with ", ". */
   plan_tier: string
   accounts: string[]
   since: Iso
@@ -155,7 +161,7 @@ export interface DrainedDomain {
 /** `summary.account_health` on `GET /api/overview`. */
 export interface AccountHealthSummary {
   counts: Record<HealthState, number>
-  /** Enabled accounts that are suspect or broken. */
+  /** Enabled accounts the flags name (suspect or broken); accounts needing sign-in or verification are left out. */
   attention: number
   enforced: boolean
   drained_domains: DrainedDomain[]
@@ -207,15 +213,18 @@ export type HealthAttention = {
   state: "suspect" | "broken"
   reason: HealthReason | null
   since: Iso
+  domain?: string
 }
 
 /** One Workspace domain whose seats all stopped serving, in place of one alert per seat. */
-export type TenantDrainAttention = {
-  kind: "tenant_drain"
+export type DomainHealthAttention = {
+  kind: "domain_health"
   domain: string
   provider: Provider
   plan_tier: string
-  accounts: string[]
+  /** How many seats the domain has; the ids are in `summary.account_health.drained_domains`. */
+  accounts: number
+  reason: "TENANT_DRAIN"
   since: Iso
 }
 
@@ -224,7 +233,7 @@ export type Attention =
   | { kind: "grant_expiring"; grant_id: string; account_id: string; expires_at: Iso }
   | CreditAttention
   | HealthAttention
-  | TenantDrainAttention
+  | DomainHealthAttention
 
 export interface ModelPool {
   model: string

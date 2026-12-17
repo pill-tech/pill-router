@@ -289,8 +289,11 @@ impl ControlPlane {
                     .push(json!({"kind": "locked", "account_id": a.id, "provider": a.provider}));
             }
         }
-        // Account health: one flag per enabled suspect or broken account, one
-        // per drained Workspace domain instead of its accounts.
+        // Account health: one `account_health` flag per enabled suspect or
+        // broken account, one `domain_health` flag per drained Workspace
+        // domain instead of its accounts. With the `account_health` activity
+        // events, this list is the hook an assistant reads; the router sends
+        // nothing itself.
         let (account_health, health_flags) = self.health.summary();
         attention.extend(health_flags);
         // API provider models whose upstream reported a credit problem: one
@@ -351,7 +354,7 @@ impl ControlPlane {
             .iter()
             .map(|a| match a["kind"].as_str() {
                 Some("account_health") => 1,
-                Some("tenant_drain") => a["accounts"].as_array().map_or(0, Vec::len),
+                Some("domain_health") => a["accounts"].as_u64().unwrap_or(0) as usize,
                 _ => 0,
             })
             .sum();

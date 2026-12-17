@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use pill_router_core::account_health::HealthBoard;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
 use pill_router_core::events::{
@@ -40,6 +41,7 @@ pub struct RedemptionExecutor {
     probe: Option<Arc<dyn GrantStateProbe>>,
     /// Routing priorities: automatic spends skip resting accounts.
     priorities: Option<Arc<PriorityBoard>>,
+    health: Option<Arc<HealthBoard>>,
     grant_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -58,6 +60,7 @@ impl RedemptionExecutor {
             redeemers: HashMap::new(),
             probe: None,
             priorities: None,
+            health: None,
             grant_locks: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -92,10 +95,21 @@ impl RedemptionExecutor {
         self
     }
 
+    /// The live account health: a broken account (enforced) is never spent
+    /// on automatically, like a resting one.
+    pub fn with_health(mut self, health: Arc<HealthBoard>) -> Self {
+        self.health = Some(health);
+        self
+    }
+
     fn resting(&self, account_id: &str) -> bool {
         self.priorities
             .as_ref()
             .is_some_and(|p| p.get(account_id).is_rest())
+            || self
+                .health
+                .as_ref()
+                .is_some_and(|h| h.excluded(account_id).is_some())
     }
 
     pub fn db(&self) -> &Database {

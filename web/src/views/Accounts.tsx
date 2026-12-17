@@ -11,7 +11,6 @@ import type {
   AccountCapacity,
   ApiProvider,
   Dialect,
-  DrainedDomain,
   Provider,
   ProviderBody,
   SigninComplete,
@@ -25,13 +24,13 @@ import type {
   Runway,
 } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
-import { AccountList, ProviderHead, planName, type RowAction } from "../components/Capacity"
+import { AccountList, ProviderHead, plansName, type RowAction } from "../components/Capacity"
 import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
 import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
 import { HEALTH_REASON_WORD, PROVIDERS, dialectName, plural, providerName, skipReason, statusLabel, usd, when } from "../lib/format"
-import { drainedDomains } from "../lib/health"
+import { domainKey, drainedDomains, type DomainDrain } from "../lib/health"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { navigate, useQuery } from "../lib/router"
 
@@ -405,8 +404,8 @@ export function accountPools(provider: Provider, caps: AccountCapacity[], snapsh
  * One line for a Workspace domain whose seats all stopped serving: domain · plan · seats · since. It stands in for
  * an alert per seat; the rows keep their own state chip.
  */
-export function DomainNotice({ d, now }: { d: DrainedDomain; now: number }) {
-  const plan = planName(d.plan_tier)
+export function DomainNotice({ d, now }: { d: DomainDrain; now: number }) {
+  const plan = plansName(d.plan_tier)
   return (
     <div className="attn" role="note" aria-label={`${HEALTH_REASON_WORD.TENANT_DRAIN}: ${d.domain}`}>
       <span className="msg">
@@ -416,7 +415,7 @@ export function DomainNotice({ d, now }: { d: DrainedDomain; now: number }) {
           <span className="mono" translate="no">
             {d.domain}
           </span>
-          {[plan || null, plural(d.accounts.length, "account"), `since ${when(d.since, now)}`]
+          {[plan || null, plural(d.count, "account"), `since ${when(d.since, now)}`]
             .filter(Boolean)
             .map((t) => ` · ${t}`)
             .join("")}
@@ -852,7 +851,7 @@ export function Accounts() {
         ) : (
           <>
             {drained.map((d) => (
-              <DomainNotice key={d.domain} d={d} now={now} />
+              <DomainNotice key={domainKey(d.domain)} d={d} now={now} />
             ))}
             <div className="pblocks">
               {groups.flatMap((p) => {

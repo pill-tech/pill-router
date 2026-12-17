@@ -139,6 +139,14 @@ export function attemptsLine(e: AccountHealth["evidence"]): string | null {
 }
 
 const PROBE_UNSUPPORTED = "This provider has no test turn"
+const PROBE_CONFLICT = "A test turn can't run on this account now"
+
+/** Why a test turn did not run: a 501 in plain words, a 409 in the router's own words. */
+export function probeFailure(e: unknown): string {
+  if (e instanceof ApiError && e.status === 501) return PROBE_UNSUPPORTED
+  if (e instanceof ApiError && e.status === 409) return e.message.trim() || PROBE_CONFLICT
+  return errorMessage(e)
+}
 
 /** Whether the account serves, as labelled rows, and a test turn on demand when the provider has one. */
 function HealthSection({ account, now }: { account: Account; now: number }) {
@@ -158,7 +166,10 @@ function HealthSection({ account, now }: { account: Account; now: number }) {
   const routing = healthRouting(h)
   const attempts = attemptsLine(h.evidence)
   const reason = healthReason(h.reason)
+  // Only an account the router tests on its own has a next test time.
   const next = h.next_probe_at ? until(h.next_probe_at, now) : null
+  // A test turn already running (this one, or one the router started) keeps the button pending.
+  const pending = busy || h.probing === true
 
   const runProbe = async () => {
     setBusy(true)
@@ -168,7 +179,7 @@ function HealthSection({ account, now }: { account: Account; now: number }) {
       setProbe(r)
       invalidate()
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 501 ? PROBE_UNSUPPORTED : errorMessage(e))
+      setError(probeFailure(e))
     } finally {
       setBusy(false)
     }
@@ -251,8 +262,8 @@ function HealthSection({ account, now }: { account: Account; now: number }) {
       </dl>
       {h.probe_supported ? (
         <div className="drw-btns drw-health-acts">
-          <Button className="btn btn-sm" aria-label={`Run test turn on ${name}`} disabled={busy} onClick={() => void runProbe()}>
-            {busy ? "Testing" : "Run test turn"}
+          <Button className="btn btn-sm" aria-label={`Run test turn on ${name}`} disabled={pending} onClick={() => void runProbe()}>
+            {pending ? "Testing" : "Run test turn"}
           </Button>
         </div>
       ) : null}

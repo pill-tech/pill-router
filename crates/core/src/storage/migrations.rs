@@ -286,9 +286,11 @@ CREATE INDEX idx_activity_events_account_ts ON activity_events(account_id, ts);
     (
         7,
         r#"
--- Usage study (see `crate::usage_study`). Both tables are append-only,
--- stand alone (nothing else reads or joins them on a hot path) and are
--- compacted, aged out after 60 days and capped in rows. `ts` is fixed-width
+-- Usage study (see `crate::usage_study`). Both tables are append-only and
+-- are compacted, aged out after 60 days and capped in rows. Nothing joins
+-- them on a hot path, but account health (`crate::account_health`, schema
+-- v8) reads `lease_ledger` every minute: keep the ledger after the study
+-- ends, and revert it only with health turned off. `ts` is fixed-width
 -- RFC 3339 UTC so it sorts as text. Rows carry account ids only: never a
 -- token, email or Cloud Code project id. Reverted by `USAGE_STUDY_DOWN`.
 --
@@ -387,6 +389,7 @@ CREATE TABLE account_health (
     last_probe TEXT,
     probe_due_at TEXT,
     probe_step INTEGER NOT NULL DEFAULT 0,
+    probe_misses INTEGER NOT NULL DEFAULT 0,
     probe_day TEXT,
     probe_day_count INTEGER NOT NULL DEFAULT 0,
     reported_state TEXT,
@@ -400,9 +403,10 @@ CREATE TABLE account_health (
 /// Schema version that added the usage study tables.
 pub(crate) const USAGE_STUDY_VERSION: i64 = 7;
 
-/// Undo [`USAGE_STUDY_VERSION`]: the two tables are self-contained, so
+/// Undo [`USAGE_STUDY_VERSION`]: no other table references the two, so
 /// dropping them (and the version row) restores the earlier schema exactly;
-/// the next start re-creates them empty.
+/// the next start re-creates them empty. Account health reads
+/// `lease_ledger`, so its evidence restarts empty too.
 pub(crate) const USAGE_STUDY_DOWN: &str = r#"
 DROP TABLE IF EXISTS quota_history;
 DROP TABLE IF EXISTS lease_ledger;

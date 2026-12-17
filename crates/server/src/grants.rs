@@ -2509,10 +2509,9 @@ async fn feedback(
             }
         }
         _ => {
-            // The account served the lessee: a real success for its health
-            // (a flagged account is routable again at once; the next
-            // evaluation stores it).
-            s.pool.health().note_success(&account_id, s.pool.now());
+            // The account served the lessee: a flagged account is routable
+            // again at once (the next evaluation reads the `ok` row).
+            s.pool.health().heal(&account_id);
             // A verification latch is lifted only once it has settled: an
             // earlier `ok` may be about a token used before the challenge.
             let settled = s.pool.now()

@@ -55,6 +55,8 @@ function health(over: Partial<AccountHealth> = {}): AccountHealth {
     last_probe: null,
     next_probe_at: null,
     probe_supported: true,
+    auto_probe: true,
+    probing: false,
     ...over,
   }
 }
@@ -99,8 +101,8 @@ describe("account rows", () => {
   })
 
   test("suspect reads as a warning and unverified stays quiet", () => {
-    const suspect = row(health({ state: "suspect", reason: "PERSISTENT_FAILURE" }), true).querySelector(".a-health")!
-    expect(suspect).toHaveTextContent(/^Suspect · Stopped serving$/)
+    const suspect = row(health({ state: "suspect", reason: "PROBE_FAILED" }), true).querySelector(".a-health")!
+    expect(suspect).toHaveTextContent(/^Suspect · Test turn failed$/)
     expect(suspect).toHaveClass("tag", "tag-line")
     expect(suspect).not.toHaveClass("tag-crit")
     // Only an excluded account loses Next.
@@ -149,7 +151,7 @@ describe("the drawer's Health section", () => {
   })
 
   test("routing reads Flag only when health is not enforced, Ranked last for suspect or unverified when it is", async () => {
-    const sec = await openDrawer(health({ state: "suspect", reason: "PERSISTENT_FAILURE", enforced: false }))
+    const sec = await openDrawer(health({ state: "suspect", reason: "PROBE_FAILED", enforced: false }))
     expect(kv(sec, "Routing")).toHaveTextContent(/^Flag only$/)
     expect(healthRouting({ state: "suspect", enforced: true, excluded: false })).toBe("Ranked last")
     expect(healthRouting({ state: "unverified", enforced: true, excluded: false })).toBe("Ranked last")
@@ -209,15 +211,32 @@ describe("the drawer's Health section", () => {
     expect(await within(sec).findByRole("alert")).toHaveTextContent("This provider has no test turn")
   })
 
-  test("the demo probe passes, fails or answers 501 like the router", async () => {
-    const ok = await demoFetch<ProbeResult>("POST", "/api/accounts/cc-max-1/probe", {})
-    expect(ok).toMatchObject({ ok: true, error_class: null })
-    expect(ok.account_health.last_probe?.at).toBe(ok.at)
-    const quota = await demoFetch<ProbeResult>("POST", "/api/accounts/ag-ultra-8/probe", {})
-    expect(quota).toMatchObject({ ok: false, error_class: "quota" })
-    expect(quota.account_health.state).toBe("broken")
-    await expect(demoFetch("POST", "/api/accounts/muse-1/probe", {})).rejects.toMatchObject({ status: 501 })
-    await expect(demoFetch("POST", "/api/accounts/nope/probe", {})).rejects.toMatchObject({ status: 404 })
+  test("a 409 from the router shows the router's own words inline", async () => {
+    const message = "a test turn on this account is already running"
+    calls = stubFetchWithDemo({ "POST /api/accounts/w-1/probe": reply(409, { error: { type: "conflict", message } }) })
+    const user = userEvent.setup()
+    const sec = await openDrawer(NEVER_SERVED)
+    await user.click(within(sec).getByRole("button", { name: "Run test turn on Work" }))
+    const alert = await within(sec).findByRole("alert")
+    expect(alert).toHaveTextContent(message)
+    expect(alert).toHaveClass("inline-err")
+    await waitFor(() => expect(within(sec).getByRole("button", { name: "Run test turn on Work" })).toBeEnabled())
+  })
+
+  test("no Next test row when the router does not test the account on its own", async () => {
+    const sec = await openDrawer(health({ auto_probe: false, next_probe_at: null }))
+    expect(within(sec).queryByText("Next test", { selector: "dt" })).toBeNull()
+    // The button still runs a test turn on demand.
+    expect(within(sec).getByRole("button", { name: "Run test turn on Work" })).toBeEnabled()
+    await act(async () => {})
+  })
+
+  test("while a test turn is running the button stays pending", async () => {
+    const sec = await openDrawer(health({ probing: true }))
+    const btn = within(sec).getByRole("button", { name: "Run test turn on Work" })
+    expect(btn).toBeDisabled()
+    expect(btn).toHaveTextContent(/^Testing$/)
+    await act(async () => {})
   })
 })
 
@@ -238,10 +257,10 @@ describe("a drained Workspace domain", () => {
 
   test("the demo names the domain once in the summary and in the alerts", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
-    const drains = ov.summary.attention.filter((a) => a.kind === "tenant_drain")
+    const drains = ov.summary.attention.filter((a) => a.kind === "domain_health")
     expect(drains).toHaveLength(1)
-    expect(drains[0]).toMatchObject({ domain: "tenant-a.example", accounts: ["ag-ultra-10", "ag-ultra-11"] })
-    expect(ov.summary.account_health?.drained_domains.map((d) => d.domain)).toEqual(["tenant-a.example"])
+    expect(drains[0]).toMatchObject({ domain: "tenant-a.example", accounts: 2, reason: "TENANT_DRAIN" })
+    expect(ov.summary.account_health?.drained_domains).toMatchObject([{ domain: "tenant-a.example", accounts: ["ag-ultra-10", "ag-ultra-11"] }])
     // No seat of the domain gets an alert of its own.
     expect(ov.summary.attention.some((a) => a.kind === "account_health" && (a.account_id === "ag-ultra-10" || a.account_id === "ag-ultra-11"))).toBe(false)
     const all = overviewAlerts(ov, ov.capacity!, [], 20).shown
@@ -262,7 +281,7 @@ describe("attention counts", () => {
     account_id,
     provider: "antigravity",
     state,
-    reason: state === "broken" ? "NEVER_SERVED" : "PERSISTENT_FAILURE",
+    reason: state === "broken" ? "NEVER_SERVED" : "PROBE_FAILED",
     since: inH(-3),
   })
 
@@ -271,11 +290,49 @@ describe("attention counts", () => {
     expect(overviewAlerts(one, one.capacity!, []).shown[0]).toMatchObject({ text: "Antigravity Ultra #8 is broken", detail: "Never served" })
     const many = await demoOverview([item("ag-ultra-8", "broken"), item("ag-ultra-3", "suspect")], 2)
     expect(overviewAlerts(many, many.capacity!, []).shown[0]).toMatchObject({ text: "2 accounts are unhealthy", detail: "1 broken · 1 suspect" })
-    // A count with no items to name is still said.
+    // Alerts come from the items only: a bare count names nothing.
     const bare = await demoOverview([], 3)
-    expect(overviewAlerts(bare, bare.capacity!, []).shown[0]).toMatchObject({ text: "3 accounts are unhealthy" })
-    const none = await demoOverview([], 0)
-    expect(overviewAlerts(none, none.capacity!, [], 20).shown.some((a) => a.key === "health")).toBe(false)
+    expect(overviewAlerts(bare, bare.capacity!, [], 20).shown.some((a) => a.key === "health" || a.text.includes("unhealthy"))).toBe(false)
+  })
+
+  test("a domain_health item is one domain alert with the account count", async () => {
+    const domain: Attention = {
+      kind: "domain_health",
+      domain: "tenant-b.example",
+      provider: "antigravity",
+      plan_tier: "g1-ultra-tier, g1-pro-tier",
+      accounts: 3,
+      reason: "TENANT_DRAIN",
+      since: inH(-2),
+    }
+    // A seat that names the domain gets no alert of its own.
+    const seat: Attention = { ...(item("ag-ultra-3", "broken") as Extract<Attention, { kind: "account_health" }>), reason: "TENANT_DRAIN", domain: "Tenant-B.example" }
+    const ov = await demoOverview([domain, seat], 3)
+    const all = overviewAlerts(ov, ov.capacity!, [], 20).shown
+    const drains = all.filter((a) => a.text === "Whole domain out")
+    expect(drains).toHaveLength(1)
+    expect(drains[0]!.detail).toBe("tenant-b.example · AI Ultra, AI Pro · 3 accounts")
+    expect(all.some((a) => a.key === "health")).toBe(false)
+    // The summary list and the alert for the same domain, in another case, are still one domain.
+    const both = await demoOverview([domain], 3)
+    both.summary.account_health = {
+      ...both.summary.account_health!,
+      drained_domains: [{ domain: "TENANT-B.EXAMPLE", plan_tier: "g1-ultra-tier", accounts: ["ag-ultra-3", "ag-ultra-4", "ag-ultra-5"], since: inH(-2) }],
+    }
+    expect(overviewAlerts(both, both.capacity!, [], 20).shown.filter((a) => a.text === "Whole domain out")).toHaveLength(1)
+  })
+
+  test("an account that only needs a sign-in gets that one alert, never a second health alert", async () => {
+    const signin: Attention = { kind: "needs_signin", account_id: "ag-ultra-3", provider: "antigravity" }
+    // The router counts it out of the health attention, and an older router's health item for it is ignored.
+    const ov = await demoOverview([signin], 0)
+    const alerts = overviewAlerts(ov, ov.capacity!, [], 20).shown
+    expect(alerts.filter((a) => a.key === "signin").map((a) => a.text)).toEqual(["Antigravity Ultra #3 needs sign-in"])
+    expect(alerts.some((a) => a.key === "health")).toBe(false)
+    const older = await demoOverview([signin, { ...(item("ag-ultra-3", "broken") as Extract<Attention, { kind: "account_health" }>), reason: "SIGNIN" }], 1)
+    const again = overviewAlerts(older, older.capacity!, [], 20).shown
+    expect(again.filter((a) => a.text.includes("Antigravity Ultra #3"))).toHaveLength(1)
+    expect(again.some((a) => a.key === "health")).toBe(false)
   })
 
   test("the Overview shows the domain alert in plain words", async () => {
@@ -294,7 +351,7 @@ describe("attention counts", () => {
   test("the Accounts nav badge counts each enabled account needing action once, unhealthy ones included", async () => {
     const accounts = [
       acct("a", "Signin and broken", { needs_signin: true, account_health: health({ state: "broken", reason: "SIGNIN" }) }),
-      acct("b", "Suspect", { account_health: health({ state: "suspect", reason: "PERSISTENT_FAILURE" }) }),
+      acct("b", "Suspect", { account_health: health({ state: "suspect", reason: "PROBE_FAILED" }) }),
       acct("c", "Unverified", { account_health: health({ state: "unverified" }) }),
       acct("d", "Off and broken", { enabled: false, account_health: health({ state: "broken", reason: "NEVER_SERVED" }) }),
       acct("e", "Fine", { account_health: health() }),
@@ -353,8 +410,8 @@ describe("account health in the activity log", () => {
   const page: ActivityEventsPage = {
     events: [
       { id: 3, ts: inH(-0.1), kind: "account_health", severity: "warn", provider: "antigravity", account_id: "w-1", summary: "Work: broken (Never served)", detail: { state: "broken", reason: "NEVER_SERVED", previous_state: "unverified", previous_reason: null } },
-      { id: 2, ts: inH(-1), kind: "account_health", severity: "info", provider: "antigravity", account_id: "w-2", summary: "Home: healthy again", detail: { state: "healthy", reason: null, previous_state: "suspect", previous_reason: "PERSISTENT_FAILURE" } },
-      { id: 1, ts: inH(-2), kind: "account_health", severity: "info", provider: "antigravity", account_id: "w-3", summary: "Spare: suspect (Stopped serving)", detail: { state: "suspect", reason: "PERSISTENT_FAILURE", previous_state: "healthy", previous_reason: null, domain: "tenant-b.example" } },
+      { id: 2, ts: inH(-1), kind: "account_health", severity: "info", provider: "antigravity", account_id: "w-2", summary: "Home: healthy again", detail: { state: "healthy", reason: null, previous_state: "suspect", previous_reason: "PROBE_FAILED" } },
+      { id: 1, ts: inH(-2), kind: "account_health", severity: "info", provider: "antigravity", account_id: "w-3", summary: "Spare: suspect (Test turn failed)", detail: { state: "suspect", reason: "PROBE_FAILED", previous_state: "healthy", previous_reason: null, domain: "tenant-b.example" } },
     ],
     has_more: false,
     next_before_id: null,
@@ -394,5 +451,49 @@ describe("account health in the activity log", () => {
       expect(items.length).toBeGreaterThan(0)
       for (const li of items) expect(li).toHaveTextContent(/broken|healthy/)
     })
+  })
+})
+
+// ------------------------------------------------------------------ demo test turns (last: they change the demo's state)
+
+describe("the demo's test turn", () => {
+  test("a pass makes the account healthy, never unverified", async () => {
+    const muse = await demoFetch<ProbeResult>("POST", "/api/accounts/muse-1/probe", {})
+    expect(muse).toMatchObject({ ok: true, error_class: null })
+    expect(muse.account_health).toMatchObject({ state: "healthy", reason: null, last_success_at: muse.at, next_probe_at: null, probe_supported: true, probing: false })
+    expect(muse.account_health.last_probe?.at).toBe(muse.at)
+    const ok = await demoFetch<ProbeResult>("POST", "/api/accounts/cc-max-1/probe", {})
+    expect(ok.account_health).toMatchObject({ state: "healthy", reason: null, last_success_at: ok.at, auto_probe: false })
+  })
+
+  test("a failed test turn on an account that never served makes it broken; on one that served it only records the turn", async () => {
+    const quota = await demoFetch<ProbeResult>("POST", "/api/accounts/ag-ultra-8/probe", {})
+    expect(quota).toMatchObject({ ok: false, error_class: "quota" })
+    expect(quota.account_health).toMatchObject({ state: "broken", reason: "PROBE_FAILED", auto_probe: true })
+    const before = (await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")).accounts.find((a) => a.id === "ag-ultra-10")!.account_health!
+    const drained = await demoFetch<ProbeResult>("POST", "/api/accounts/ag-ultra-10/probe", {})
+    expect(drained.ok).toBe(false)
+    expect(drained.account_health).toMatchObject({ state: before.state, reason: before.reason, since: before.since, last_success_at: before.last_success_at })
+    expect(drained.account_health.last_probe?.at).toBe(drained.at)
+    await expect(demoFetch("POST", "/api/accounts/nope/probe", {})).rejects.toMatchObject({ status: 404 })
+  })
+
+  test("every demo account has a test turn; only Antigravity accounts are tested on their own", async () => {
+    const { accounts } = await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
+    for (const a of accounts) {
+      expect(a.account_health?.probe_supported).toBe(true)
+      expect(a.account_health?.probing).toBe(false)
+      expect(a.account_health?.auto_probe).toBe(a.provider === "antigravity")
+    }
+  })
+
+  test("the demo activity never shows a suspect account as stopped serving", async () => {
+    const page = await demoFetch<ActivityEventsPage>("GET", "/api/events?limit=200&kind=account_health")
+    for (const e of page.events) {
+      const d = (e.detail ?? {}) as { state?: string; reason?: string | null; previous_state?: string; previous_reason?: string | null }
+      expect(d.state === "suspect" && d.reason === "PERSISTENT_FAILURE").toBe(false)
+      expect(d.previous_state === "suspect" && d.previous_reason === "PERSISTENT_FAILURE").toBe(false)
+      expect(e.summary).not.toMatch(/suspect \(Stopped serving\)/)
+    }
   })
 })

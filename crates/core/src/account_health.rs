@@ -43,13 +43,13 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{CoreError, CoreResult};
-use crate::usage_study::{LedgerKind, LedgerRow, SOURCE_DATA_PLANE, sanitize_text};
+use crate::usage_study::{LedgerKind, LedgerRow, SOURCE_GRANT, sanitize_text, sanitize_text_known};
 
 /// Longest probe error text kept (characters).
 pub const PROBE_ERROR_MAX: usize = 300;
 /// Data-plane outcomes kept in memory per account.
 pub const MAX_LIVE_OUTCOMES: usize = 256;
-/// How far back an account without an epoch is judged.
+/// How far back an evaluation reads ledger rows at most.
 pub const HEALTH_LOOKBACK_DAYS: i64 = 14;
 /// Most ledger rows one account's evaluation reads (the newest).
 pub const HEALTH_MAX_LEDGER_ROWS: usize = 5000;
@@ -201,20 +201,46 @@ impl ProbeErrorClass {
     }
 }
 
-/// Classify a probe's error text. Checked most specific first: a ToS
-/// suspension often also says "permission denied", and a disabled model
-/// "not available".
+/// Whether `t` holds the status code `code` as a number of its own (not
+/// inside a longer run of digits: `429` but not `14290`).
+fn has_code(t: &str, code: &str) -> bool {
+    t.match_indices(code).any(|(i, m)| {
+        let before = t[..i].chars().next_back();
+        let after = t[i + m.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// Classify a probe's error text. Checked most specific first: a disabled
+/// model before an account suspension ("model X has been disabled" is not a
+/// terms-of-service matter), a suspension before a plain permission error.
+/// Bare status codes count only as numbers of their own.
 pub fn classify_probe_error(text: &str) -> ProbeErrorClass {
     let t = text.to_ascii_lowercase();
     let any = |words: &[&str]| words.iter().any(|w| t.contains(w));
-    if any(&[
+    let model_words =
+        any(&[
+            "model not found",
+            "model_not_found",
+            "unknown model",
+            "model is not available",
+            "not available for your plan",
+            "not supported for this account",
+            "model disabled",
+            "model is disabled",
+            "not enabled for",
+            "does not have access to model",
+            "unsupported model",
+        ]) || (t.contains("model") && t.contains("disabled") && !t.contains("account"));
+    if model_words {
+        ProbeErrorClass::ModelDisabled
+    } else if any(&[
         "terms of service",
         "tos violation",
-        "violat",
+        "policy violation",
         "suspended",
         "account disabled",
         "account has been disabled",
-        "has been disabled",
         "banned",
     ]) {
         ProbeErrorClass::TosSuspended
@@ -230,11 +256,11 @@ pub fn classify_probe_error(text: &str) -> ProbeErrorClass {
         "rate limit",
         "rate_limit",
         "too many requests",
-        "429",
         "out of quota",
         "limit reached",
         "reached your limit",
-    ]) {
+    ]) || has_code(&t, "429")
+    {
         ProbeErrorClass::Quota
     } else if any(&[
         "unauthenticated",
@@ -244,30 +270,15 @@ pub fn classify_probe_error(text: &str) -> ProbeErrorClass {
         "needs sign-in",
         "needs signin",
         "sign in again",
-        "sign-in",
         "re-authenticate",
         "token expired",
         "token has been expired or revoked",
         "verify your account",
         "verification required",
-        "401",
-    ]) {
+    ]) || has_code(&t, "401")
+    {
         ProbeErrorClass::Auth
-    } else if any(&[
-        "model not found",
-        "model_not_found",
-        "unknown model",
-        "model is not available",
-        "not available for your plan",
-        "not supported for this account",
-        "model disabled",
-        "model is disabled",
-        "not enabled for",
-        "does not have access to model",
-        "unsupported model",
-    ]) {
-        ProbeErrorClass::ModelDisabled
-    } else if any(&["permission_denied", "permission denied", "forbidden", "403"]) {
+    } else if any(&["permission_denied", "permission denied", "forbidden"]) || has_code(&t, "403") {
         ProbeErrorClass::Permission
     } else {
         ProbeErrorClass::Unknown
@@ -279,6 +290,12 @@ pub fn classify_probe_error(text: &str) -> ProbeErrorClass {
 /// characters.
 pub fn scrub_probe_error(text: &str) -> Option<String> {
     sanitize_text(text, PROBE_ERROR_MAX)
+}
+
+/// [`scrub_probe_error`] that also removes each value in `known` (the
+/// account's own Cloud Code project id), as the lease ledger does.
+pub fn scrub_probe_error_known(text: &str, known: &[&str]) -> Option<String> {
+    sanitize_text_known(text, PROBE_ERROR_MAX, known)
 }
 
 /// What one probe found.
@@ -346,9 +363,19 @@ pub struct HealthConfig {
     pub persistent_failure_min_attempts: u32,
     /// `TENANT_DRAIN`: hours with no success on any account of the domain.
     pub tenant_drain_hours: i64,
+    /// `TENANT_DRAIN`: enabled Workspace seats a domain needs at least.
+    pub tenant_drain_min_seats: u32,
+    /// `TENANT_DRAIN`: failed attempts each seat needs inside the window
+    /// (a seat already broken on its own evidence counts as failing).
+    pub tenant_drain_min_failures: u32,
     /// Run validation probes automatically (after sign-in or re-enable, and
-    /// to re-check broken accounts). The on-demand probe always works.
+    /// to re-check broken and suspect accounts). The on-demand probe always
+    /// works.
     pub probe: bool,
+    /// Providers probed automatically (`antigravity`, `claude_code`,
+    /// `codex`, `muse`). A test turn elsewhere spends real quota, so by
+    /// default only Antigravity is; every provider can be probed on demand.
+    pub auto_probe_providers: Vec<String>,
     /// Automatic probes per account per UTC day.
     pub probe_daily_cap: u32,
     /// Backoff between re-probes of a broken account, in hours; the last
@@ -373,7 +400,10 @@ impl Default for HealthConfig {
             persistent_failure_hours: 12,
             persistent_failure_min_attempts: 20,
             tenant_drain_hours: 6,
+            tenant_drain_min_seats: 2,
+            tenant_drain_min_failures: 3,
             probe: true,
+            auto_probe_providers: vec!["antigravity".to_string()],
             probe_daily_cap: 4,
             probe_backoff_hours: vec![5, 10, 24],
             probe_timeout_secs: 90,
@@ -404,6 +434,16 @@ impl HealthConfig {
         if self.tenant_drain_hours <= 0 {
             return bad("tenant_drain_hours must be > 0");
         }
+        if self.tenant_drain_min_seats < 2 || self.tenant_drain_min_failures == 0 {
+            return bad("tenant_drain_min_seats must be >= 2 and tenant_drain_min_failures > 0");
+        }
+        if let Some(p) = self.auto_probe_providers.iter().find(|p| {
+            !crate::provider::SubscriptionProvider::ALL
+                .iter()
+                .any(|k| k.as_str() == p.trim())
+        }) {
+            return bad(&format!("auto_probe_providers: unknown provider `{p}`"));
+        }
         if self.probe_backoff_hours.is_empty() || self.probe_backoff_hours.iter().any(|h| *h <= 0) {
             return bad("probe_backoff_hours must list at least one positive number of hours");
         }
@@ -411,6 +451,13 @@ impl HealthConfig {
             return bad("probe_timeout_secs must be > 0");
         }
         Ok(())
+    }
+
+    /// Whether accounts of `provider` are probed automatically.
+    pub fn auto_probes(&self, provider: crate::provider::SubscriptionProvider) -> bool {
+        self.auto_probe_providers
+            .iter()
+            .any(|p| p.trim() == provider.as_str())
     }
 
     /// The wait before re-probe number `step` (0-based) of a broken account.
@@ -472,8 +519,11 @@ fn same_lease(lease: (Option<&str>, Option<&str>), row: (Option<&str>, Option<&s
 ///   `validation_required`), about it arrives within `quiet` after it; a
 ///   success when an `ok` (or token-carrying `usage`) report names it, or
 ///   when `quiet` has passed with no failure; pending (left out) before
-///   that;
-/// - a data-plane `limit` row is a failed data-plane attempt.
+///   that.
+///
+/// Data-plane `limit` rows are left out: data-plane outcomes come from the
+/// router itself ([`HealthBoard::note_failure`] / [`HealthBoard::note_success`]),
+/// so each refusal counts once.
 ///
 /// `invalid_argument` is a request problem, not an account one: it never
 /// fails a lease.
@@ -485,63 +535,53 @@ pub fn attempts_from_ledger(
     let mut out = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         let e = &r.entry;
-        match e.kind {
-            LedgerKind::Lease => {
-                let me = (e.lease_id.as_deref(), e.model.as_deref());
-                let mut failed = false;
-                let mut served = false;
-                for later in rows[i + 1..].iter() {
-                    let l = &later.entry;
-                    // Later rows are never after `now`: past the quiet
-                    // period the lease has already counted as served.
-                    if l.ts - e.ts > quiet {
-                        break;
-                    }
-                    if !same_lease(me, (l.lease_id.as_deref(), l.model.as_deref())) {
-                        continue;
-                    }
-                    match l.kind {
-                        LedgerKind::Limit if l.source != SOURCE_DATA_PLANE => failed = true,
-                        LedgerKind::Feedback => {
-                            let o = l.outcome.as_deref().unwrap_or("");
-                            if is_failure_outcome(o) {
-                                failed = true;
-                            } else if (o == "ok" || usage_served(later))
-                                && e.lease_id.is_some()
-                                && l.lease_id == e.lease_id
-                            {
-                                served = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                    if failed || served {
-                        break;
-                    }
+        if e.kind == LedgerKind::Lease {
+            let me = (e.lease_id.as_deref(), e.model.as_deref());
+            let mut failed = false;
+            let mut served = false;
+            for later in rows[i + 1..].iter() {
+                let l = &later.entry;
+                // Later rows are never after `now`: past the quiet
+                // period the lease has already counted as served.
+                if l.ts - e.ts > quiet {
+                    break;
                 }
-                let ok = if failed {
-                    Some(false)
-                } else if served || now - e.ts >= quiet {
-                    Some(true)
-                } else {
-                    None
-                };
-                if let Some(ok) = ok {
-                    out.push(Attempt {
-                        at: e.ts,
-                        ok,
-                        source: AttemptSource::Lease,
-                    });
+                if !same_lease(me, (l.lease_id.as_deref(), l.model.as_deref())) {
+                    continue;
+                }
+                match l.kind {
+                    LedgerKind::Limit if l.source == SOURCE_GRANT => failed = true,
+                    LedgerKind::Feedback => {
+                        let o = l.outcome.as_deref().unwrap_or("");
+                        if is_failure_outcome(o) {
+                            failed = true;
+                        } else if (o == "ok" || usage_served(later))
+                            && e.lease_id.is_some()
+                            && l.lease_id == e.lease_id
+                        {
+                            served = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if failed || served {
+                    break;
                 }
             }
-            LedgerKind::Limit if e.source == SOURCE_DATA_PLANE => {
+            let ok = if failed {
+                Some(false)
+            } else if served || now - e.ts >= quiet {
+                Some(true)
+            } else {
+                None
+            };
+            if let Some(ok) = ok {
                 out.push(Attempt {
                     at: e.ts,
-                    ok: false,
-                    source: AttemptSource::DataPlane,
+                    ok,
+                    source: AttemptSource::Lease,
                 });
             }
-            _ => {}
         }
     }
     out
@@ -556,9 +596,13 @@ pub struct HealthRecord {
     /// When the current state (and reason) began.
     pub since: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// Evidence before this is ignored: the last sign-in, re-enable or
-    /// passing probe (`None`: judged over [`HEALTH_LOOKBACK_DAYS`]).
+    /// Evidence before this is ignored: when the account was first seen,
+    /// or its last sign-in, re-enable or passing probe. Never earlier than
+    /// the first evaluation: older history is not backfilled (`None` only
+    /// on rows written before epochs existed, read as "now").
     pub epoch_at: Option<DateTime<Utc>>,
+    /// The newest real success known (a served lease, a data-plane turn
+    /// that succeeded or a passing probe), kept across restarts.
     pub last_success_at: Option<DateTime<Utc>>,
     /// Whether the account was enabled at the last evaluation (a change to
     /// enabled starts a new epoch).
@@ -570,8 +614,13 @@ pub struct HealthRecord {
     pub last_probe: Option<ProbeResult>,
     /// When the next automatic probe is due (`None`: none planned).
     pub probe_due_at: Option<DateTime<Utc>>,
-    /// Re-probes of a broken account so far (backoff step).
+    /// Automatic re-probes so far (backoff step).
     pub probe_step: u32,
+    /// Failed probes in a row that said nothing about the account itself
+    /// (a timeout, a harness error, a model the account lacks, a quota
+    /// error on an account that has served).
+    #[serde(default)]
+    pub probe_misses: u32,
     /// UTC day and count of automatic probes that day.
     pub probe_day: Option<NaiveDate>,
     pub probe_day_count: u32,
@@ -581,8 +630,9 @@ pub struct HealthRecord {
 }
 
 impl HealthRecord {
-    /// A record for an account seen for the first time: healthy, judged on
-    /// its history (an account that never failed stays as it was).
+    /// A record for an account seen for the first time at `now`: healthy,
+    /// with its epoch at `now` (no history before the first evaluation is
+    /// judged).
     pub fn new(account_id: &str, now: DateTime<Utc>) -> Self {
         Self {
             account_id: account_id.to_string(),
@@ -590,7 +640,7 @@ impl HealthRecord {
             reason: None,
             since: now,
             updated_at: now,
-            epoch_at: None,
+            epoch_at: Some(now),
             last_success_at: None,
             enabled: true,
             domain: None,
@@ -598,6 +648,7 @@ impl HealthRecord {
             last_probe: None,
             probe_due_at: None,
             probe_step: 0,
+            probe_misses: 0,
             probe_day: None,
             probe_day_count: 0,
             reported: None,
@@ -612,6 +663,7 @@ impl HealthRecord {
         self.set_state(HealthState::Unverified, None, now);
         self.probe_due_at = Some(now);
         self.probe_step = 0;
+        self.probe_misses = 0;
     }
 
     /// Move to `(state, reason)`; `since` changes only when either does.
@@ -644,6 +696,11 @@ impl HealthRecord {
             self.probe_day_count = 1;
         }
     }
+
+    /// Whether the account has any real success on record.
+    pub fn has_served(&self) -> bool {
+        self.last_success_at.is_some()
+    }
 }
 
 /// The counts a verdict was drawn from.
@@ -666,8 +723,6 @@ pub struct Evidence {
     pub needs_signin: bool,
     /// Google wants the account verified.
     pub validation_required: bool,
-    /// Currently limited: a hard lock, or no eligible window.
-    pub limited: bool,
 }
 
 /// What [`evaluate_account`] decided.
@@ -678,8 +733,9 @@ pub struct Verdict {
     pub counts: EvidenceCounts,
     /// The newest success seen (to store).
     pub last_success_at: Option<DateTime<Utc>>,
-    /// No success for the tenant-drain window while being tried or limited
-    /// (an input to [`tenant_drain`]).
+    /// At least `tenant_drain_min_failures` failed attempts since the later
+    /// of the epoch and the drain window's start, and no success in the
+    /// window (an input to [`tenant_drain`]).
     pub failing: bool,
     /// A success in the tenant-drain window.
     pub serving: bool,
@@ -687,36 +743,38 @@ pub struct Verdict {
 
 /// Judge one account from `ev`, given its stored record. Pure.
 ///
-/// Order: sign-in and verification blocks first; then any success after the
-/// current state began returns it to `healthy` (an `unverified` account
-/// with a success since its epoch, too); then `NEVER_SERVED`, then
-/// `PERSISTENT_FAILURE`. A `broken` or `suspect` account with no new success
-/// keeps its state and reason (evidence ageing out never heals it); an
-/// `unverified` one stays so until a success or a passing probe.
+/// Only evidence since the epoch counts (first evaluation, sign-in,
+/// re-enable or passing probe). Order: sign-in and verification blocks
+/// first; then any success after the current state began returns it to
+/// `healthy`; then `NEVER_SERVED` (only for an account with no success on
+/// record at all: a limit on an account that has served is never that),
+/// then `PERSISTENT_FAILURE`. A `broken` or `suspect` account with no new
+/// success keeps its state and reason (evidence ageing out never heals
+/// it); an `unverified` one stays so until a success or a passing probe.
 pub fn evaluate_account(
     rec: &HealthRecord,
     ev: &Evidence,
     cfg: &HealthConfig,
     now: DateTime<Utc>,
 ) -> Verdict {
-    let epoch = rec
-        .epoch_at
-        .unwrap_or(now - Duration::days(HEALTH_LOOKBACK_DAYS));
+    let epoch = rec.epoch_at.unwrap_or(now);
     let window = (now - Duration::hours(cfg.persistent_failure_hours)).max(epoch);
-    let drain_from = now - Duration::hours(cfg.tenant_drain_hours);
+    let drain_window = now - Duration::hours(cfg.tenant_drain_hours);
+    let drain_from = drain_window.max(epoch);
     let mut counts = EvidenceCounts::default();
     let mut newest_ok = rec.last_success_at;
-    let mut drain_attempts = 0u32;
+    let mut drain_failures = 0u32;
     for a in &ev.attempts {
         if a.ok {
             newest_ok = newest_ok.max(Some(a.at));
         }
-        if a.at >= epoch {
-            if a.ok {
-                counts.succeeded += 1;
-            } else {
-                counts.failed += 1;
-            }
+        if a.at < epoch {
+            continue;
+        }
+        if a.ok {
+            counts.succeeded += 1;
+        } else {
+            counts.failed += 1;
         }
         if a.at >= window {
             counts.window_attempts += 1;
@@ -725,11 +783,10 @@ pub fn evaluate_account(
             }
         }
         if a.at >= drain_from && !a.ok {
-            drain_attempts += 1;
+            drain_failures += 1;
         }
     }
-    // A success stored earlier (data plane, or a lease read before) counts
-    // where it falls.
+    // A success stored earlier counts where it falls.
     if let Some(t) = rec.last_success_at {
         if t >= epoch && counts.succeeded == 0 {
             counts.succeeded = 1;
@@ -738,8 +795,9 @@ pub fn evaluate_account(
             counts.window_succeeded = 1;
         }
     }
-    let serving = newest_ok.is_some_and(|t| t >= drain_from);
-    let failing = !serving && (ev.limited || drain_attempts > 0);
+    let served_ever = newest_ok.is_some();
+    let serving = newest_ok.is_some_and(|t| t >= drain_window);
+    let failing = !serving && drain_failures >= cfg.tenant_drain_min_failures;
     let verdict = |state, reason| Verdict {
         state,
         reason,
@@ -762,7 +820,7 @@ pub fn evaluate_account(
     if healed && rec.state != HealthState::Healthy {
         return verdict(HealthState::Healthy, None);
     }
-    if counts.succeeded == 0 && counts.failed >= cfg.never_served_failures {
+    if !served_ever && counts.failed >= cfg.never_served_failures {
         return verdict(HealthState::Broken, Some(HealthReason::NeverServed));
     }
     if counts.window_succeeded == 0 && counts.window_attempts >= cfg.persistent_failure_min_attempts
@@ -774,18 +832,29 @@ pub fn evaluate_account(
         HealthState::Broken | HealthState::Suspect if !mirrored => verdict(rec.state, rec.reason),
         HealthState::Unverified if counts.succeeded == 0 => verdict(HealthState::Unverified, None),
         // A cleared sign-in block with no success yet since the epoch.
-        _ if mirrored && rec.epoch_at.is_some() && counts.succeeded == 0 => {
-            verdict(HealthState::Unverified, None)
-        }
+        _ if mirrored && counts.succeeded == 0 => verdict(HealthState::Unverified, None),
         _ => verdict(HealthState::Healthy, None),
     }
+}
+
+/// Whether a broken account counts as failing for [`tenant_drain`]: it is
+/// excluded, so it is no longer tried. A sign-in or verification block is
+/// the account's own matter and never does.
+pub fn broken_counts_as_failing(state: HealthState, reason: Option<HealthReason>) -> bool {
+    state == HealthState::Broken
+        && !matches!(
+            reason,
+            Some(HealthReason::Signin | HealthReason::Auth) | None
+        )
 }
 
 /// One account's input to [`tenant_drain`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DrainMember {
     pub account_id: String,
+    /// Lower-cased Workspace domain.
     pub domain: String,
+    /// Lower-cased plan tier.
     pub plan_tier: String,
     pub failing: bool,
     pub serving: bool,
@@ -795,33 +864,34 @@ pub struct DrainMember {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DrainedDomain {
     pub domain: String,
+    /// The plans its seats are on, joined with `, `.
     pub plan_tier: String,
     pub accounts: Vec<String>,
 }
 
-/// Domains that are drained: every member is failing (no success for the
-/// window while tried or limited), and some account of the same plan on
-/// another domain is serving. Pure.
-pub fn tenant_drain(members: &[DrainMember]) -> Vec<DrainedDomain> {
-    let mut by_domain: BTreeMap<(&str, &str), Vec<&DrainMember>> = BTreeMap::new();
+/// Domains that are drained: the whole domain is one unit, and it is
+/// drained when it has at least `min_seats` enabled seats, every one of
+/// them failing, while some account on another domain, on a plan one of
+/// its seats shares, is serving. Pure.
+pub fn tenant_drain(members: &[DrainMember], min_seats: u32) -> Vec<DrainedDomain> {
+    let mut by_domain: BTreeMap<&str, Vec<&DrainMember>> = BTreeMap::new();
     for m in members {
-        by_domain
-            .entry((m.plan_tier.as_str(), m.domain.as_str()))
-            .or_default()
-            .push(m);
+        by_domain.entry(m.domain.as_str()).or_default().push(m);
     }
     let mut out = Vec::new();
-    for ((plan, domain), ms) in &by_domain {
-        if ms.is_empty() || !ms.iter().all(|m| m.failing) {
+    for (domain, ms) in &by_domain {
+        if ms.len() < min_seats as usize || !ms.iter().all(|m| m.failing) {
             continue;
         }
+        let plans: std::collections::BTreeSet<&str> =
+            ms.iter().map(|m| m.plan_tier.as_str()).collect();
         let others_serve = members
             .iter()
-            .any(|m| m.plan_tier == *plan && m.domain != *domain && m.serving);
+            .any(|m| m.domain != *domain && m.serving && plans.contains(m.plan_tier.as_str()));
         if others_serve {
             out.push(DrainedDomain {
                 domain: domain.to_string(),
-                plan_tier: plan.to_string(),
+                plan_tier: plans.into_iter().collect::<Vec<_>>().join(", "),
                 accounts: ms.iter().map(|m| m.account_id.clone()).collect(),
             });
         }
@@ -829,46 +899,73 @@ pub fn tenant_drain(members: &[DrainMember]) -> Vec<DrainedDomain> {
     out
 }
 
+/// Failed probes in a row (that say nothing about the account itself)
+/// before an account with no success since its epoch turns `suspect`.
+pub const SUSPECT_AFTER_MISSES: u32 = 2;
+
 /// What a probe result does to a record (shared by every trigger).
 ///
-/// - Passed: `healthy`, a new epoch (earlier failures no longer count) and
-///   the backoff reset.
-/// - Failed on an account already `broken`: the state and reason stay; the
-///   next re-probe moves one backoff step on.
-/// - Failed otherwise: `broken PROBE_FAILED` for an auth, permission or
-///   ToS error, or a quota error on an account with no success since its
-///   epoch (the seat that never served); else `suspect PROBE_FAILED`.
+/// - Passed: `healthy`, a success at `p.at`, a new epoch (earlier failures
+///   no longer count) and the backoff reset.
+/// - Failed with an auth, permission or terms-of-service error, or a quota
+///   error on an account with no success on record (the seat that never
+///   served): `broken PROBE_FAILED` (an account already broken keeps its
+///   reason and moves one backoff step on).
+/// - Any other failure (a timeout, a harness error, a model the account
+///   lacks, a quota error on an account that has served) says nothing
+///   about the account: its state stays, a broken, suspect or unverified
+///   account is probed again after the next backoff step, and only
+///   [`SUSPECT_AFTER_MISSES`] of them in a row on an account with no
+///   success since its epoch make it `suspect`.
 pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) {
     let now = p.at;
     rec.last_probe = Some(p.clone());
     rec.updated_at = now;
     if p.ok {
         rec.epoch_at = Some(now);
+        rec.last_success_at = rec.last_success_at.max(Some(now));
         rec.set_state(HealthState::Healthy, None, now);
         rec.probe_due_at = None;
         rec.probe_step = 0;
+        rec.probe_misses = 0;
         return;
     }
-    if rec.state == HealthState::Broken {
-        rec.probe_step = rec.probe_step.saturating_add(1);
+    let class = p.error_class.unwrap_or(ProbeErrorClass::Unknown);
+    let decisive = match class {
+        ProbeErrorClass::Auth | ProbeErrorClass::Permission | ProbeErrorClass::TosSuspended => true,
+        ProbeErrorClass::Quota => !rec.has_served(),
+        ProbeErrorClass::ModelDisabled | ProbeErrorClass::Unknown => false,
+    };
+    if decisive {
+        rec.probe_misses = 0;
+        if rec.state == HealthState::Broken {
+            rec.probe_step = rec.probe_step.saturating_add(1);
+        } else {
+            rec.set_state(HealthState::Broken, Some(HealthReason::ProbeFailed), now);
+            rec.probe_step = 0;
+        }
         rec.probe_due_at = Some(now + cfg.backoff(rec.probe_step));
         return;
     }
-    let never_served = rec
+    rec.probe_misses = rec.probe_misses.saturating_add(1);
+    let served_since_epoch = rec
         .last_success_at
-        .is_none_or(|t| rec.epoch_at.is_some_and(|e| t < e));
-    let broken = match p.error_class.unwrap_or(ProbeErrorClass::Unknown) {
-        ProbeErrorClass::Auth | ProbeErrorClass::Permission | ProbeErrorClass::TosSuspended => true,
-        ProbeErrorClass::Quota => never_served,
-        ProbeErrorClass::ModelDisabled | ProbeErrorClass::Unknown => false,
-    };
-    if broken {
-        rec.set_state(HealthState::Broken, Some(HealthReason::ProbeFailed), now);
-        rec.probe_step = 0;
-        rec.probe_due_at = Some(now + cfg.backoff(0));
-    } else {
-        rec.set_state(HealthState::Suspect, Some(HealthReason::ProbeFailed), now);
-        rec.probe_due_at = None;
+        .is_some_and(|t| rec.epoch_at.is_none_or(|e| t >= e));
+    match rec.state {
+        HealthState::Healthy => {
+            rec.probe_due_at = None;
+        }
+        HealthState::Unverified | HealthState::Suspect | HealthState::Broken => {
+            if rec.state == HealthState::Unverified
+                && class != ProbeErrorClass::Quota
+                && !served_since_epoch
+                && rec.probe_misses >= SUSPECT_AFTER_MISSES
+            {
+                rec.set_state(HealthState::Suspect, Some(HealthReason::ProbeFailed), now);
+            }
+            rec.probe_due_at = Some(now + cfg.backoff(rec.probe_step));
+            rec.probe_step = rec.probe_step.saturating_add(1);
+        }
     }
 }
 
@@ -981,6 +1078,15 @@ impl HealthBoard {
         }
     }
 
+    /// The account just served through a grant (its `ok` report is in the
+    /// lease ledger, where the next evaluation reads it): routable again at
+    /// once, without counting the success a second time.
+    pub fn heal(&self, account_id: &str) {
+        if self.states.read().contains_key(account_id) {
+            self.states.write().remove(account_id);
+        }
+    }
+
     /// A data-plane turn on the account was refused for the account itself
     /// (a hard limit or a rejected credential).
     pub fn note_failure(&self, account_id: &str, at: DateTime<Utc>) {
@@ -1013,7 +1119,7 @@ pub fn account_of_key(key: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage_study::{NewLedgerEntry, ReportedUsage, SOURCE_GRANT};
+    use crate::usage_study::{NewLedgerEntry, ReportedUsage, SOURCE_DATA_PLANE, SOURCE_GRANT};
 
     fn t(secs: i64) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
@@ -1099,6 +1205,12 @@ mod tests {
                 TosSuspended,
             ),
             ("model not found: gemini-x", ModelDisabled),
+            (
+                "Model gemini-x has been disabled by your administrator",
+                ModelDisabled,
+            ),
+            ("upstream error id 14290", Unknown),
+            ("request 4013 failed", Unknown),
             ("This model is not available for your plan", ModelDisabled),
             ("connection reset by peer", Unknown),
         ];
@@ -1139,7 +1251,8 @@ mod tests {
             // `invalid_argument` never fails a lease.
             lease(9, 4000, "l6"),
             feedback(10, 4001, Some("l6"), "invalid_argument"),
-            // A data-plane limit is a failed data-plane attempt.
+            // A data-plane limit is counted by the router itself, never
+            // from the ledger (so never twice).
             limit(11, 4100, SOURCE_DATA_PLANE),
             // Pending: too young, no report.
             lease(12, 4150, "l5"),
@@ -1158,7 +1271,6 @@ mod tests {
                 (2000, true, Lease),
                 (3000, true, Lease),
                 (4000, true, Lease),
-                (4100, false, DataPlane),
             ]
         );
     }
@@ -1306,6 +1418,10 @@ mod tests {
         let mut r2 = rec.clone();
         r2.set_state(HealthState::Broken, Some(HealthReason::Signin), t(10));
         let v = evaluate_account(&r2, &ev(vec![]), &cfg, t(20));
+        assert_eq!(v.state, HealthState::Unverified);
+        // One that has served goes straight back to healthy.
+        r2.last_success_at = Some(t(5));
+        let v = evaluate_account(&r2, &ev(vec![]), &cfg, t(20));
         assert_eq!(v.state, HealthState::Healthy);
     }
 
@@ -1326,14 +1442,20 @@ mod tests {
             // Another plan's drained domain: nobody of its plan serves.
             m("x1", "lonely.example", "ws-other", true, false),
         ];
-        let d = tenant_drain(&members);
+        let d = tenant_drain(&members, 2);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].domain, "drained.example");
         assert_eq!(d[0].accounts, vec!["p1".to_string(), "p2".to_string()]);
         // One member still fine: not drained.
         let mut m2 = members.clone();
         m2[1].failing = false;
-        assert!(tenant_drain(&m2).is_empty());
+        assert!(tenant_drain(&m2, 2).is_empty());
+        // A single-seat domain is never "the whole domain out".
+        let lone = vec![
+            m("s1", "single.example", ws, true, false),
+            m("o1", "other.example", ws, false, true),
+        ];
+        assert!(tenant_drain(&lone, 2).is_empty());
     }
 
     #[test]
@@ -1376,17 +1498,16 @@ mod tests {
         assert_eq!((rec.state, rec.reason), (HealthState::Healthy, None));
         assert_eq!(rec.epoch_at, Some(t(50)));
         assert_eq!((rec.probe_step, rec.probe_due_at), (0, None));
-        // A quota error on an account that served since: only suspect.
-        rec.last_success_at = Some(t(60));
+        assert_eq!(rec.last_success_at, Some(t(50)));
+        // A quota error on an account that has served says nothing about
+        // it: recorded, state unchanged.
         apply_probe(
             &mut rec,
             &ProbeResult::failed(t(70), "429 rate limit", 5, None),
             &cfg,
         );
-        assert_eq!(
-            (rec.state, rec.reason),
-            (HealthState::Suspect, Some(HealthReason::ProbeFailed))
-        );
+        assert_eq!((rec.state, rec.reason), (HealthState::Healthy, None));
+        assert_eq!(rec.last_probe.as_ref().map(|p| p.ok), Some(false));
         // An auth error is always broken.
         let mut r2 = HealthRecord::new("b", t(0));
         r2.last_success_at = Some(t(1));
@@ -1396,6 +1517,54 @@ mod tests {
             &cfg,
         );
         assert_eq!(r2.state, HealthState::Broken);
+    }
+
+    #[test]
+    fn inconclusive_probes_never_condemn_on_their_own() {
+        let cfg = HealthConfig::default();
+        // A timeout on a new account: still unverified, re-probed later.
+        let mut rec = HealthRecord::new("a", t(0));
+        rec.start_epoch(t(0));
+        let timeout = || ProbeResult::failed(t(10), "probe timed out after 90s", 90_000, None);
+        assert_eq!(timeout().error_class, Some(ProbeErrorClass::Unknown));
+        apply_probe(&mut rec, &timeout(), &cfg);
+        assert_eq!((rec.state, rec.reason), (HealthState::Unverified, None));
+        assert_eq!(rec.probe_due_at, Some(t(10) + Duration::hours(5)));
+        // Two in a row on an account that never served: suspect, still
+        // re-probed.
+        apply_probe(&mut rec, &timeout(), &cfg);
+        assert_eq!(
+            (rec.state, rec.reason),
+            (HealthState::Suspect, Some(HealthReason::ProbeFailed))
+        );
+        assert!(rec.probe_due_at.is_some());
+        // A pass heals.
+        apply_probe(&mut rec, &ProbeResult::passed(t(20), 500, None), &cfg);
+        assert_eq!(rec.state, HealthState::Healthy);
+        // A model the account lacks, on a served account: nothing changes.
+        let mut h = HealthRecord::new("h", t(0));
+        h.last_success_at = Some(t(1));
+        for _ in 0..3 {
+            apply_probe(
+                &mut h,
+                &ProbeResult::failed(t(5), "model not found: x", 5, None),
+                &cfg,
+            );
+        }
+        assert_eq!((h.state, h.reason), (HealthState::Healthy, None));
+    }
+
+    #[test]
+    fn a_limit_on_an_account_that_has_served_is_never_never_served() {
+        let cfg = HealthConfig::default();
+        let mut rec = HealthRecord::new("a", t(0));
+        rec.last_success_at = Some(t(-3600));
+        let v = evaluate_account(&rec, &ev(fails(10, 15, 60)), &cfg, t(2000));
+        assert_eq!(v.state, HealthState::Healthy);
+        // History before the first evaluation is never judged.
+        let fresh = HealthRecord::new("b", t(10_000));
+        let v = evaluate_account(&fresh, &ev(fails(0, 50, 60)), &cfg, t(10_001));
+        assert_eq!(v.state, HealthState::Healthy);
     }
 
     #[test]
@@ -1448,6 +1617,15 @@ mod tests {
             (10, 12, 20)
         );
         assert_eq!((c.tenant_drain_hours, c.probe_daily_cap), (6, 4));
+        assert_eq!(
+            (c.tenant_drain_min_seats, c.tenant_drain_min_failures),
+            (2, 3)
+        );
+        assert!(c.auto_probes(crate::provider::SubscriptionProvider::Antigravity));
+        assert!(!c.auto_probes(crate::provider::SubscriptionProvider::ClaudeCode));
+        let mut odd = c.clone();
+        odd.auto_probe_providers = vec!["nope".into()];
+        assert!(odd.validate().is_err());
         c.validate().unwrap();
         let mut bad = c.clone();
         bad.probe_backoff_hours.clear();
