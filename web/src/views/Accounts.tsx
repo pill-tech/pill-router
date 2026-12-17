@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { type KeyboardEvent, useEffect, useState } from "react"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@ui-sdk/react/dialog"
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
@@ -464,6 +464,27 @@ const PRICE_DIGITS = 6
 const PRICE_STEP = 0.000001
 const PRICE_FORMAT: Intl.NumberFormatOptions = { maximumFractionDigits: PRICE_DIGITS }
 
+const PRICE_LARGE_STEP = 0.01
+
+/**
+ * Home/End move the caret, as in any text field. The number input would otherwise set the value to its min/max
+ * (`@ui-sdk/core` number-input-api.js:246-252); a prevented keydown skips that (`@ui-sdk/react` use-primitive.js:388-390).
+ */
+function caretHomeEnd(event: KeyboardEvent<HTMLInputElement>) {
+  if ((event.key !== "Home" && event.key !== "End") || event.ctrlKey || event.metaKey || event.altKey) return
+  event.preventDefault()
+  const input = event.currentTarget
+  const to = event.key === "Home" ? 0 : input.value.length
+  if (!event.shiftKey) {
+    input.setSelectionRange(to, to)
+    return
+  }
+  const start = input.selectionStart ?? to
+  const end = input.selectionEnd ?? to
+  const anchor = input.selectionDirection === "backward" ? end : start
+  input.setSelectionRange(Math.min(anchor, to), Math.max(anchor, to), to < anchor ? "backward" : "forward")
+}
+
 /** The drawer's load-balancing fields; an empty one means the router's default. */
 export interface Balance {
   priority: number | null
@@ -621,7 +642,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
               <FieldLabel>Priority</FieldLabel>
               <NumberInput value={balance.priority} onValueChange={(v) => setBalance((b) => ({ ...b, priority: v }))} min={PRIORITY_MIN} max={PRIORITY_MAX} step={1}>
                 <NumberInputGroup>
-                  <NumberInputControl placeholder="0" />
+                  <NumberInputControl placeholder="0" onKeyDown={caretHomeEnd} />
                 </NumberInputGroup>
               </NumberInput>
               <FieldDescription>Lower goes first</FieldDescription>
@@ -630,7 +651,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
               <FieldLabel>Weight</FieldLabel>
               <NumberInput value={balance.weight} onValueChange={(v) => setBalance((b) => ({ ...b, weight: v }))} min={WEIGHT_MIN} max={WEIGHT_MAX} step={1}>
                 <NumberInputGroup>
-                  <NumberInputControl placeholder="1" />
+                  <NumberInputControl placeholder="1" onKeyDown={caretHomeEnd} />
                 </NumberInputGroup>
               </NumberInput>
             </Field>
@@ -638,17 +659,17 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
           <div className="form-row">
             <Field>
               <FieldLabel>Input price, USD per 1M tokens</FieldLabel>
-              <NumberInput value={balance.input} onValueChange={(v) => setBalance((b) => ({ ...b, input: v }))} min={0} step={PRICE_STEP} format={PRICE_FORMAT}>
+              <NumberInput value={balance.input} onValueChange={(v) => setBalance((b) => ({ ...b, input: v }))} min={0} step={PRICE_STEP} largeStep={PRICE_LARGE_STEP} format={PRICE_FORMAT}>
                 <NumberInputGroup>
-                  <NumberInputControl placeholder="0" />
+                  <NumberInputControl placeholder="0" onKeyDown={caretHomeEnd} />
                 </NumberInputGroup>
               </NumberInput>
             </Field>
             <Field>
               <FieldLabel>Output price, USD per 1M tokens</FieldLabel>
-              <NumberInput value={balance.output} onValueChange={(v) => setBalance((b) => ({ ...b, output: v }))} min={0} step={PRICE_STEP} format={PRICE_FORMAT}>
+              <NumberInput value={balance.output} onValueChange={(v) => setBalance((b) => ({ ...b, output: v }))} min={0} step={PRICE_STEP} largeStep={PRICE_LARGE_STEP} format={PRICE_FORMAT}>
                 <NumberInputGroup>
-                  <NumberInputControl placeholder="0" />
+                  <NumberInputControl placeholder="0" onKeyDown={caretHomeEnd} />
                 </NumberInputGroup>
               </NumberInput>
             </Field>

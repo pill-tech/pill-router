@@ -202,8 +202,62 @@ describe("Custom API drawer saves", () => {
     expect(body.weight).toBe(WEIGHT_MAX)
   })
 
-  test("the demo refuses a zero weight like the router", async () => {
-    await expect(seed({ weight: 0 })).rejects.toThrow(/weight must be > 0/)
+  const FIELDS = ["Priority", "Weight", "Input price, USD per 1M tokens", "Output price, USD per 1M tokens"]
+
+  test.each(FIELDS)("Home and End in %s move the caret and leave the value alone", async (label) => {
+    calls = stubFetchWithDemo()
+    const { user, dlg } = await openEdit()
+    const field = within(dlg).getByLabelText(label) as HTMLInputElement
+    const before = field.value
+    await user.click(field)
+    await user.keyboard("{Home}")
+    expect(field.value).toBe(before)
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, 0])
+    await user.keyboard("{End}")
+    expect(field.value).toBe(before)
+    expect([field.selectionStart, field.selectionEnd]).toEqual([before.length, before.length])
+    await user.keyboard("{Shift>}{Home}{/Shift}")
+    expect(field.value).toBe(before)
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, before.length])
+    await user.keyboard("{Shift>}{End}{/Shift}")
+    expect(field.value).toBe(before)
+    expect([field.selectionStart, field.selectionEnd]).toEqual([before.length, before.length])
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true))
+    const body = lastPut()
+    for (const k of ["priority", "weight", "pricing"]) expect(k in body, k).toBe(false)
+  })
+
+  test("Shift+Arrow steps a price by a cent; a plain arrow by a millionth", async () => {
+    calls = stubFetchWithDemo()
+    const { user, dlg } = await openEdit()
+    const input = within(dlg).getByLabelText("Input price, USD per 1M tokens") as HTMLInputElement
+    const output = within(dlg).getByLabelText("Output price, USD per 1M tokens") as HTMLInputElement
+    await user.click(input)
+    await user.keyboard("{Shift>}{ArrowUp}{/Shift}")
+    expect(input.value).toBe("3.01")
+    await user.click(output)
+    await user.keyboard("{ArrowUp}")
+    expect(output.value).toBe("15.000001")
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true))
+    const pricing = lastPut().pricing as Pricing
+    expect(pricing.input_per_mtok).toBe(3.01)
+    expect(pricing.output_per_mtok).toBe(15.000001)
+  })
+
+  test("the demo refuses a weight outside 1 to 4,294,967,295 in plain English", async () => {
+    for (const weight of [0, 1.5, 4294967296]) {
+      const err = await seed({ weight }).then(
+        () => null,
+        (e: unknown) => e as Error,
+      )
+      expect(err, String(weight)).toBeInstanceOf(Error)
+      expect(err!.message).toBe("Weight must be a whole number from 1 to 4,294,967,295")
+      expect(err!.message).not.toMatch(JARGON)
+      expect(err!.message).not.toMatch(TYPE_NAMES)
+    }
+    await expect(seed({ weight: 1 })).resolves.toBeDefined()
   })
 
   test("the demo refuses out-of-range priority and weight in plain English", async () => {
