@@ -2547,8 +2547,16 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       const hint = `${k.slice(0, 3)}…${k.slice(-4)}`
       p.keys.push({ id: `${id}-k${p.keys.length + 1}`, hint })
     }
-    const prev = p.health!.skip_reason
-    const skip = p.keys.length === 0 ? "NO_KEYS" : prev === "NO_KEYS" ? null : prev
+    // Like the router (pool.rs peek_provider_available): a cap at or under the spend is reached, so a $0 cap always is.
+    const h = p.health!
+    const capSkip =
+      p.daily_cap_usd != null && h.spend_today_usd >= p.daily_cap_usd
+        ? "DAILY_SPEND_CAP"
+        : p.monthly_cap_usd != null && h.spend_month_usd >= p.monthly_cap_usd
+          ? "MONTHLY_SPEND_CAP"
+          : null
+    const prev = h.skip_reason === "NO_KEYS" || h.skip_reason === "DAILY_SPEND_CAP" || h.skip_reason === "MONTHLY_SPEND_CAP" ? null : h.skip_reason
+    const skip = p.keys.length === 0 ? "NO_KEYS" : (capSkip ?? prev)
     p.health = { ...p.health!, name: p.name, dialect: p.dialect, daily_cap_usd: p.daily_cap_usd, monthly_cap_usd: p.monthly_cap_usd, key_count: p.keys.length, key_hints: p.keys.map((k) => k.hint), available: !skip, skip_reason: skip }
     return p
   }

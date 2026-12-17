@@ -495,8 +495,9 @@ function stepKey(event: KeyboardEvent<HTMLInputElement>) {
 
 /**
  * Keys in a cap field: Home/End move the caret, and an empty one ("No cap") doesn't step, since stepping starts from 0
- * (`@ui-sdk/core` number-input-api.js:144) and a $0 cap pauses the API. The field's other ways to step are off: the
- * wheel only steps when `wheel` is set (number-input-api.js:48, 261), and it has no step buttons or scrub area.
+ * (`@ui-sdk/core` number-input-api.js:144) and a $0 cap pauses the API. The wheel only steps when `wheel` is set
+ * (number-input-api.js:48, 261), and the field has no step buttons or scrub area. An agent's step or set goes through
+ * the agent bridge instead, so an empty field is marked `data-agent-confirm` (see CapField).
  */
 function capKeyDown(empty: boolean) {
   return (event: KeyboardEvent<HTMLInputElement>) => {
@@ -505,14 +506,34 @@ function capKeyDown(empty: boolean) {
   }
 }
 
-/** A spending cap: empty is no cap, $0 pauses the API. */
-function CapField({ label, value, onChange }: { label: string; value: number | null; onChange: (v: number | null) => void }) {
+/**
+ * A spending cap: empty is no cap, $0 pauses the API. While empty, the input is `data-agent-confirm`: an agent's
+ * `increment`/`decrement` steps from 0 (number-input-api.js:144, 167-176), so any agent change out of "No cap" needs
+ * the person at the screen.
+ */
+function CapField({
+  label,
+  agentNote,
+  value,
+  onChange,
+}: {
+  label: string
+  /** What an agent asks the person before setting this cap from empty. */
+  agentNote: string
+  value: number | null
+  onChange: (v: number | null) => void
+}) {
+  const empty = value === null
   return (
     <Field>
       <FieldLabel>{label}</FieldLabel>
       <NumberInput value={value} onValueChange={(v) => onChange(v)} min={0} step={0.01}>
         <NumberInputGroup>
-          <NumberInputControl placeholder="No cap" onKeyDown={capKeyDown(value === null)} />
+          <NumberInputControl
+            placeholder="No cap"
+            onKeyDown={capKeyDown(empty)}
+            data-agent-confirm={empty ? agentNote : undefined}
+          />
         </NumberInputGroup>
       </NumberInput>
       {value === 0 ? (
@@ -659,8 +680,8 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
             <FieldDescription>One per line: route model = upstream model</FieldDescription>
           </Field>
           <div className="form-row">
-            <CapField label="Daily cap, USD" value={daily} onChange={setDaily} />
-            <CapField label="Monthly cap, USD" value={monthly} onChange={setMonthly} />
+            <CapField label="Daily cap, USD" agentNote="Sets a daily spending cap where there is none" value={daily} onChange={setDaily} />
+            <CapField label="Monthly cap, USD" agentNote="Sets a monthly spending cap where there is none" value={monthly} onChange={setMonthly} />
           </div>
           <div className="form-row">
             <Field>
@@ -769,22 +790,34 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
 
 const modelsWord = (n: number) => (n === 1 ? "1 model" : `${n} models`)
 
-export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; title?: string; models?: string[] } {
+const SPEND_CAP_SKIPS = new Set(["DAILY_SPEND_CAP", "MONTHLY_SPEND_CAP"])
+
+/**
+ * The API row's status tag. A $0 cap is Paused: it stands in for "cap reached" (a $0 cap is always reached and never
+ * rolls over, even when the other cap is the one that tripped) and for Healthy or no health yet. Disabled, a breaker
+ * and degraded models keep their own tag, and the row adds Paused beside them.
+ */
+export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; title?: string; models?: string[]; paused?: boolean } {
   const h = p.health
   if (!p.enabled) return { text: "Disabled", crit: false }
-  if (!h) return { text: "—", crit: false }
-  if (h.skip_reason && h.skip_reason !== "BREAKER_OPEN") return { text: skipReason(h.skip_reason), crit: true }
+  const pausedBy = pausedTitle(p)
+  const paused = pausedBy ? { text: "Paused", crit: false, title: pausedBy, paused: true } : null
+  if (!h) return paused ?? { text: "—", crit: false }
+  if (h.skip_reason && h.skip_reason !== "BREAKER_OPEN") {
+    if (paused && SPEND_CAP_SKIPS.has(h.skip_reason)) return paused
+    return { text: skipReason(h.skip_reason), crit: true }
+  }
   const models = h.model_breakers ?? []
   if (models.length > 0) {
     const open = models.filter((b) => b.breaker === "open").map((b) => b.model)
     if (open.length > 0) return { text: `${modelsWord(open.length)} open`, crit: true, title: open.join(", "), models: open }
     const probing = models.filter((b) => b.breaker === "half_open").map((b) => b.model)
     if (probing.length > 0) return { text: `${modelsWord(probing.length)} probing`, crit: false, title: probing.join(", "), models: probing }
-    return { text: "Healthy", crit: false }
+    return paused ?? { text: "Healthy", crit: false }
   }
   if (h.breaker === "open") return { text: "Breaker open", crit: true }
   if (h.breaker === "half_open") return { text: "Probing", crit: false }
-  return { text: "Healthy", crit: false }
+  return paused ?? { text: "Healthy", crit: false }
 }
 
 const SHOWN_MODELS = 2
@@ -836,7 +869,8 @@ export function pausedTitle(p: ApiProvider): string | undefined {
 
 export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
   const b = breakerLabel(p)
-  const paused = pausedTitle(p)
+  // Beside a tag that isn't Paused itself (a breaker, degraded models or another skip); never on a disabled API.
+  const paused = p.enabled && !b.paused ? pausedTitle(p) : undefined
   const h = p.health
   const name = p.name || p.id
   const [refreshing, setRefreshing] = useState(false)
