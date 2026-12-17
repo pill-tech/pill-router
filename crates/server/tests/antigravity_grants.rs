@@ -4910,3 +4910,111 @@ async fn feedback_rejections_before_the_handler_are_logged_too() {
         assert!(!all.contains(secret), "`{secret}` logged:\n{all}");
     }
 }
+
+#[tokio::test]
+async fn gate_and_body_rejections_name_the_callers_key() {
+    let (cap, _guard) = LogCapture::start();
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    let new_key = |name: &str, cap_usd: Option<f64>, expires_at: Option<DateTime<Utc>>| {
+        let (rec, key) =
+            h.s.db
+                .create_api_key(&NewApiKey {
+                    name: name.into(),
+                    monthly_cap_usd: cap_usd,
+                    expires_at,
+                    ..Default::default()
+                })
+                .unwrap();
+        (rec.id, format!("Bearer {}", key.expose()))
+    };
+    let usage = json!({"account_id": "ag-a", "outcome": "usage", "usage": {"input": 1}});
+
+    // 413 from an admitted key, with a token-shaped value in the body:
+    // logged once, by the handler, with its id (the second is suppressed).
+    let (open_id, open) = new_key("open", None, None);
+    let big = json!({"account_id": "ag-a", "outcome": "usage",
+                     "access_token": "ya29.bodysecret0123456789",
+                     "message": "x".repeat(70 * 1024)});
+    for _ in 0..2 {
+        let r = post_as(&h, FEEDBACK, big.clone(), &open).await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text);
+        // The answer is axum's own extractor rejection, unchanged.
+        assert_eq!(
+            r.text,
+            "Failed to buffer the request body: length limit exceeded"
+        );
+    }
+    // 401: an expired key.
+    let (old_id, old) = new_key("old", None, Some(Utc::now() - Duration::hours(1)));
+    let r = post_as(&h, FEEDBACK, usage.clone(), &old).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    // 429: a key over its monthly cap.
+    let (capped_id, capped) = new_key("capped", Some(0.5), None);
+    h.s.db
+        .add_api_key_spend(&capped_id, 1.0, Utc::now())
+        .unwrap();
+    let r = post_as(&h, FEEDBACK, usage.clone(), &capped).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "budget_exceeded", "{}", r.text);
+
+    let lines = cap.lines("feedback rejected");
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    let one = |needle: &str| {
+        let hits: Vec<_> = lines.iter().filter(|l| l.contains(needle)).collect();
+        assert_eq!(hits.len(), 1, "{needle}: {lines:#?}");
+        hits[0].clone()
+    };
+    let unknown = [
+        "account=\"-\"",
+        "outcome=\"-\"",
+        "usage_present=-",
+        "report_id_present=-",
+        "report_id_len=-",
+        "overflow=false",
+        "suppressed=0",
+    ];
+    let open_line = format!("api_key_id=\"{open_id}\"");
+    let l413 = one("status=413");
+    for want in unknown.iter().copied().chain([
+        "error_type=\"request_too_large\"",
+        "error=\"-\"",
+        open_line.as_str(),
+    ]) {
+        assert!(l413.contains(want), "{want}: {l413}");
+    }
+    let old_line = format!("api_key_id=\"{old_id}\"");
+    let l401 = one("status=401");
+    for want in unknown.iter().copied().chain([
+        "error_type=\"authentication_error\"",
+        "error=\"API key expired\"",
+        old_line.as_str(),
+    ]) {
+        assert!(l401.contains(want), "{want}: {l401}");
+    }
+    let capped_line = format!("api_key_id=\"{capped_id}\"");
+    let l429 = one("status=429");
+    for want in unknown.iter().copied().chain([
+        "error_type=\"budget_exceeded\"",
+        "error=\"API key monthly USD cap reached\"",
+        capped_line.as_str(),
+    ]) {
+        assert!(l429.contains(want), "{want}: {l429}");
+    }
+
+    // No key (nor any prefix of it) and no body text, at any level.
+    let all = cap.text();
+    for key in [&open, &old, &capped] {
+        let prefix: String = key
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .chars()
+            .take(12)
+            .collect();
+        assert!(!all.contains(&prefix), "`{prefix}` logged:\n{all}");
+    }
+    for body_text in ["bodysecret", &"x".repeat(64)] {
+        assert!(!all.contains(body_text), "`{body_text}` logged:\n{all}");
+    }
+}

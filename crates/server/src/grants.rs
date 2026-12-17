@@ -63,6 +63,7 @@
 
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Extension, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -307,8 +308,10 @@ pub struct GrantState {
 /// status) per window for rejections, one per (API key, account) for
 /// repeated reports.
 pub const FEEDBACK_LOG_WINDOW_SECS: i64 = 60;
-/// Most windows kept; past it, a key's new accounts share one window per
-/// line kind (shown as `account="*"`, with `overflow=true`).
+/// Most windows kept; past it, a key's new accounts share one overflow
+/// window per line kind (status). A line admitted there logs the request's
+/// own account (or `-`) with `overflow=true`; only the flush line of that
+/// window shows `account="*"`.
 const FEEDBACK_LOG_KEYS: usize = 1024;
 /// Most repeated `report_id`s remembered (oldest forgotten first).
 const FEEDBACK_LOG_REPEATS: usize = 4096;
@@ -2432,13 +2435,27 @@ pub const FEEDBACK_PATH: &str = "/v1/grants/antigravity/feedback";
 
 /// `POST /v1/grants/antigravity/feedback`: [`feedback_answer`], with every
 /// 4xx answer logged ([`log_feedback_rejection`]) and marked
-/// [`FeedbackLogged`] so [`feedback_edge_log`] leaves it alone.
+/// [`FeedbackLogged`] so [`feedback_edge_log`] leaves it alone. A body that
+/// could not be read (413 over [`GRANT_BODY_LIMIT`], or 400 for a broken or
+/// aborted body, logged with `error_type="-"`) is answered as the extractor
+/// would, logged here so the line names the caller's key.
 async fn feedback(
     State(s): State<GrantState>,
     caller: Option<Extension<CallerIdentity>>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let api_key_id = caller.as_ref().and_then(|c| c.0.api_key_id.clone());
+    let body = match body {
+        Ok(b) => b,
+        Err(rejection) => {
+            let mut r = rejection.into_response();
+            if r.status().is_client_error() {
+                emit_unread(&s.feedback_log, s.pool.now(), &r, api_key_id.as_deref());
+                r.extensions_mut().insert(FeedbackLogged);
+            }
+            return r;
+        }
+    };
     let mut r = feedback_answer(s.clone(), caller, body.clone()).await;
     if r.status().is_client_error() {
         log_feedback_rejection(&s, api_key_id.as_deref(), &body, &r);
@@ -2565,10 +2582,11 @@ pub struct FeedbackEdge {
 }
 
 /// Layer on the data plane, outside `api_gate` and the body limits: a 4xx
-/// answer to `POST` [`FEEDBACK_PATH`] that the handler did not produce (a
-/// refused key, a key over its rate limit or cap, a body over
-/// [`GRANT_BODY_LIMIT`]) gets the same rate-limited `feedback rejected`
-/// line, with `-` for what is not known there. The body is never read.
+/// answer to `POST` [`FEEDBACK_PATH`] that the handler did not produce or
+/// mark (a refused key, a key over its rate limit or monthly cap) gets the
+/// same rate-limited `feedback rejected` line ([`emit_unread`]). The body is
+/// never read. An unreadable body (413) is logged by [`feedback`] itself,
+/// with the caller's key.
 pub async fn feedback_edge_log(
     State(e): State<FeedbackEdge>,
     req: axum::extract::Request,
@@ -2577,27 +2595,40 @@ pub async fn feedback_edge_log(
     let ours = req.method() == axum::http::Method::POST && req.uri().path() == FEEDBACK_PATH;
     let r = next.run(req).await;
     if ours && r.status().is_client_error() && r.extensions().get::<FeedbackLogged>().is_none() {
-        let rejection = r.extensions().get::<Rejection>();
-        let status = r.status();
-        emit_rejected(
-            &e.log,
-            e.pool.now(),
-            RejectedLine {
-                status: status.as_u16(),
-                error_type: Some(
-                    rejection.map_or_else(|| edge_error_type(status), |x| x.kind.as_str()),
-                ),
-                account: None,
-                api_key_id: r.extensions().get::<RejectedKey>().map(|k| k.0.as_str()),
-                outcome: None,
-                usage_present: None,
-                report_id_present: None,
-                report_id_len: None,
-                error: rejection.and_then(|x| log_text(&x.message, None, LEDGER_TEXT_MAX)),
-            },
-        );
+        let key = r.extensions().get::<RejectedKey>().map(|k| k.0.as_str());
+        emit_unread(&e.log, e.pool.now(), &r, key);
     }
     r
+}
+
+/// [`emit_rejected`] for a 4xx answer given without reading the request
+/// body: its error type and message come from the [`Rejection`] it carries
+/// (else [`edge_error_type`] and `-`), and every request field is `-`.
+fn emit_unread(
+    log: &Mutex<FeedbackLog>,
+    now: DateTime<Utc>,
+    r: &Response,
+    api_key_id: Option<&str>,
+) {
+    let rejection = r.extensions().get::<Rejection>();
+    let status = r.status();
+    emit_rejected(
+        log,
+        now,
+        RejectedLine {
+            status: status.as_u16(),
+            error_type: Some(
+                rejection.map_or_else(|| edge_error_type(status), |x| x.kind.as_str()),
+            ),
+            account: None,
+            api_key_id,
+            outcome: None,
+            usage_present: None,
+            report_id_present: None,
+            report_id_len: None,
+            error: rejection.and_then(|x| log_text(&x.message, None, LEDGER_TEXT_MAX)),
+        },
+    );
 }
 
 /// The error type of a 4xx no [`Rejection`] names (axum's own answers).
@@ -3135,8 +3166,8 @@ mod tests {
             let v = log.admit(rk("k1", &format!("ag-{i}"), 400), now);
             assert_eq!(v.log, Some(0));
         }
-        // Past the cap, new accounts of a key share one window per status,
-        // apart from rejections that named no account.
+        // Past the cap, every new (key, account) shares one window per
+        // status: one that named no account (`Unknown`) included.
         let overflow = (
             Some("k1".to_string()),
             LogAccount::Overflow,
@@ -3145,6 +3176,13 @@ mod tests {
         let v = log.admit(rk("k1", "ag-new-1", 400), now);
         assert_eq!((v.key, v.log), (overflow.clone(), Some(0)));
         let v = log.admit(rk("k1", "ag-new-2", 400), now);
+        assert_eq!((v.key, v.log), (overflow.clone(), None));
+        let unknown = (
+            Some("k1".to_string()),
+            LogAccount::Unknown,
+            LogLine::Rejected(400),
+        );
+        let v = log.admit(unknown, now);
         assert_eq!((v.key, v.log), (overflow, None));
         assert_eq!(log.windows.len(), FEEDBACK_LOG_KEYS + 1);
         assert_eq!(LogAccount::Overflow.label(), "*");
