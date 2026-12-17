@@ -467,6 +467,7 @@ pub fn bootstrap(
 /// Compose the full HTTP surface with the three independent auth gates.
 pub fn build_router(s: &Services) -> Router {
     let max_body = s.config.current().server.max_body_bytes;
+    let feedback_log = crate::grants::FeedbackLog::shared();
     let grants = crate::grants::router(crate::grants::GrantState {
         config: s.config.clone(),
         db: s.db.clone(),
@@ -478,13 +479,22 @@ pub fn build_router(s: &Services) -> Router {
         http: s.http.clone(),
         project_retry: crate::grants::ProjectRetry::shared(),
         invalid_argument: s.invalid_argument.clone(),
-        feedback_log: crate::grants::FeedbackLog::shared(),
+        feedback_log: feedback_log.clone(),
     });
     let data_plane = pill_router_proxy::router(s.proxy.clone())
         .merge(http_router(s.acp.clone()))
         .merge(grants)
         .layer(from_fn_with_state(s.auth.clone(), api_gate))
-        .layer(axum::extract::DefaultBodyLimit::max(max_body));
+        .layer(axum::extract::DefaultBodyLimit::max(max_body))
+        // Outside the gate and the body limits: feedback 4xx answers the
+        // grants handler never saw are logged too.
+        .layer(from_fn_with_state(
+            crate::grants::FeedbackEdge {
+                log: feedback_log,
+                pool: s.pool.clone(),
+            },
+            crate::grants::feedback_edge_log,
+        ));
 
     let mcp = McpServer::new(s.control.clone())
         .router()

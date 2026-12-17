@@ -4720,8 +4720,15 @@ async fn feedback_rejections_log_one_redacted_line_per_key_and_status() {
     ] {
         assert!(l400.contains(want), "{want}: {l400}");
     }
+    assert!(
+        l400.contains("error=\"`outcome` must be one of `rate_limited`"),
+        "{l400}"
+    );
     let echo = one(&["status=400", "account=\"ag-b\""]);
-    assert!(echo.contains("invalid type"), "{echo}");
+    assert!(
+        echo.contains("error=\"invalid request: invalid type"),
+        "{echo}"
+    );
     assert!(echo.contains("[REDACTED]"), "{echo}");
     assert!(echo.contains("usage_present=false"), "{echo}");
     assert!(echo.contains("report_id_present=false"), "{echo}");
@@ -4769,4 +4776,137 @@ async fn a_repeated_report_id_is_logged_at_info_once() {
     );
     assert!(lines[0].contains("account=ag-a"), "{}", lines[0]);
     assert!(cap.lines("feedback rejected").is_empty());
+}
+
+#[tokio::test]
+async fn caller_text_in_a_rejection_is_logged_quoted_and_escaped() {
+    let (cap, _guard) = LogCapture::start();
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    let key = api_key(&h, "restricted", &[MODEL], None);
+    // The model is echoed into the 403's message.
+    let model = "ag/x\nfoo=bar \u{1b}[31m suppressed=0";
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-a", "outcome": "rate_limited", "model": model}),
+        &key,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "model_not_allowed");
+    let lines = cap.lines("feedback rejected");
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    let l = &lines[0];
+    assert!(
+        l.contains(
+            "error=\"model `ag/x foo=bar \\u{1b}[31m suppressed=0` is not allowed for this API key\""
+        ),
+        "{l}"
+    );
+    assert!(l.contains("error_type=\"model_not_allowed\""), "{l}");
+    assert!(l.trim_end().ends_with("overflow=false suppressed=0"), "{l}");
+    let all = cap.text();
+    assert!(!all.contains('\u{1b}'), "raw ESC logged:\n{all}");
+    assert!(
+        !all.lines().any(|l| l.starts_with("foo=bar")),
+        "forged line:\n{all}"
+    );
+}
+
+#[tokio::test]
+async fn feedback_rejections_before_the_handler_are_logged_too() {
+    let (cap, _guard) = LogCapture::start();
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let filler = "x".repeat(70 * 1024);
+    // 413: over the grant routes' 64 KiB body limit.
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "usage", "message": filler}))
+        .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text);
+
+    api_keys_on(&h);
+    let usage = json!({"account_id": "ag-a", "outcome": "usage", "usage": {"input": 1}});
+    // 401: an unknown key, then no key (same window: suppressed).
+    let bogus = "Bearer pr-bogus0123456789abcdefghij";
+    let r = post_as(&h, FEEDBACK, usage.clone(), bogus).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    let r = send(&h.app, json_req("POST", FEEDBACK, usage.clone(), &[])).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    // 429: a key over its per-minute limit, twice (suppressed).
+    let slow = api_key(&h, "slow", &[], Some(1));
+    let r = post_as(&h, FEEDBACK, usage.clone(), &slow).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    for _ in 0..2 {
+        let r = post_as(&h, FEEDBACK, usage.clone(), &slow).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    }
+    // A handler rejection is logged once, by the handler only.
+    let open = api_key(&h, "open", &[], None);
+    let r = post_as(
+        &h,
+        FEEDBACK,
+        json!({"account_id": "ag-a", "outcome": "bogus"}),
+        &open,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    // Other routes are not this log's business.
+    let r = post_as(&h, GRANT, json!({}), bogus).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+
+    let lines = cap.lines("feedback rejected");
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    let one = |needle: &str| {
+        let hits: Vec<_> = lines.iter().filter(|l| l.contains(needle)).collect();
+        assert_eq!(hits.len(), 1, "{needle}: {lines:#?}");
+        hits[0].clone()
+    };
+    let unknown = [
+        "account=\"-\"",
+        "outcome=\"-\"",
+        "usage_present=-",
+        "report_id_present=-",
+        "report_id_len=-",
+    ];
+    let l413 = one("status=413");
+    for want in unknown.iter().chain(&[
+        "error_type=\"request_too_large\"",
+        "api_key_id=\"-\"",
+        "error=\"-\"",
+    ]) {
+        assert!(l413.contains(want), "{want}: {l413}");
+    }
+    let l401 = one("status=401");
+    for want in unknown.iter().chain(&[
+        "error_type=\"authentication_error\"",
+        "error=\"invalid API key\"",
+        "api_key_id=\"-\"",
+        "suppressed=0",
+    ]) {
+        assert!(l401.contains(want), "{want}: {l401}");
+    }
+    let l429 = one("status=429");
+    for want in unknown.iter().chain(&[
+        "error_type=\"rate_limit_error\"",
+        "error=\"API key rate limit\"",
+        "api_key_id=\"key_",
+    ]) {
+        assert!(l429.contains(want), "{want}: {l429}");
+    }
+    let l400 = one("status=400");
+    assert!(l400.contains("account=\"ag-a\""), "{l400}");
+
+    // No key, token or body text anywhere in the output.
+    let all = cap.text();
+    for secret in [
+        "pr-bogus0123456789abcdefghij",
+        slow.strip_prefix("Bearer ").unwrap(),
+        open.strip_prefix("Bearer ").unwrap(),
+        &"x".repeat(64),
+    ] {
+        assert!(!all.contains(secret), "`{secret}` logged:\n{all}");
+    }
 }

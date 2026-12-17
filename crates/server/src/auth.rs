@@ -63,11 +63,25 @@ pub const LOGIN_FAILURES_PER_IP: usize = 10;
 pub const LOGIN_FAILURES_GLOBAL: usize = 200;
 
 fn json_error(status: StatusCode, kind: &str, message: &str) -> Response {
-    (
+    let mut r = (
         status,
         axum::Json(json!({"error": {"type": kind, "message": message}})),
     )
-        .into_response()
+        .into_response();
+    // Named to the feedback rejection log (never sent).
+    r.extensions_mut().insert(crate::grants::Rejection {
+        kind: kind.to_string(),
+        message: message.to_string(),
+    });
+    r
+}
+
+/// [`json_error`] naming the refused key's id to the feedback rejection log.
+fn key_error(key_id: &str, status: StatusCode, kind: &str, message: &str) -> Response {
+    let mut r = json_error(status, kind, message);
+    r.extensions_mut()
+        .insert(crate::grants::RejectedKey(key_id.to_string()));
+    r
 }
 
 /// Pull a presented credential from the usual headers.
@@ -407,14 +421,16 @@ pub async fn api_gate(
             };
             let now = auth.clock.now();
             if rec.expired_at(now) {
-                return json_error(
+                return key_error(
+                    &rec.id,
                     StatusCode::UNAUTHORIZED,
                     "authentication_error",
                     "API key expired",
                 );
             }
             if rec.over_cap(now) {
-                return json_error(
+                return key_error(
+                    &rec.id,
                     StatusCode::TOO_MANY_REQUESTS,
                     "budget_exceeded",
                     "API key monthly USD cap reached",
@@ -422,7 +438,8 @@ pub async fn api_gate(
             }
             if let Some(rpm) = rec.rate_limit_rpm.filter(|r| *r > 0) {
                 if !auth.rate_ok(&rec.id, rpm) {
-                    return json_error(
+                    return key_error(
+                        &rec.id,
                         StatusCode::TOO_MANY_REQUESTS,
                         "rate_limit_error",
                         "API key rate limit",
