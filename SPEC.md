@@ -132,12 +132,13 @@ Because `pill-router` may run headless on a remote server, every subscription pr
 Users can register any number of custom API providers and keys:
 - **Dialects:** `openai_chat`, `openai_responses`, `anthropic_messages`, `gemini_native`.
 - **Capabilities per provider:** base URL, encrypted API key (or multiple keys per provider), custom headers, model alias map (`canonical_model -> upstream_model`), optional param transforms (e.g., strip unsupported thinking fields, enforce standard service tier), rate-limit/retry HTTP status policy, circuit breaker thresholds, and **daily / monthly USD spend caps** (auto-trips to the next tier when hit).
-- **Pool strategies:**
-  - `strict_priority` (priority + circuit breaker; what `optimal_default` resolves to for API pools)
-  - `weighted_lb` (weighted round-robin / smooth weighted)
-  - `lowest_latency_ewma` (EWMA TTFT)
-  - `lowest_cost` (cheapest $/1M tokens)
-  - `least_active_sessions` (fewest concurrent in-flight streams)
+- **Pool strategies** (the tier's `strategy`; same names as §4):
+  - `strict_priority` (provider `priority`, then listed order; what `optimal_default` resolves to for API pools)
+  - `weighted_lb` (smooth weighted round-robin by provider `weight`)
+  - `lowest_latency_ewma` (lowest EWMA time to first token; a provider with no sample counts as the mean of the others)
+  - `lowest_cost` (cheapest blended $/1M tokens from `pricing`, input:output 3:1)
+  - `least_active_sessions` (fewest in-flight requests, then priority)
+  - Any other strategy on an API tier orders by priority. Under every strategy, a provider whose per-model circuit breaker is open or whose spend cap is reached is skipped.
 
 ---
 
@@ -165,7 +166,7 @@ Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, 
 - **Codex:** `soonest_7d_reset` + spend-cap awareness + reset-prep hints for accounts holding `restarts_week` credits.
 - **Antigravity:** `family_soonest_reset` (evaluates the exact family bucket for the requested model; auto-excludes `VALIDATION_REQUIRED` and ineligible tiers).
 - **Muse:** `most_remaining` (spreads across remaining allowance & concurrency).
-- **All selectable strategies:** `optimal_default` (the default; resolves per provider as above), `soonest_7d_reset`, `soonest_5h_reset`, `family_soonest_reset`, `most_remaining`, `least_active_sessions`, `strict_priority`, `weighted_lb`, `lowest_latency_ewma`, `lowest_cost`.
+- **All selectable strategies:** `optimal_default` (the default; resolves per provider as above, `strict_priority` for API pools), `soonest_7d_reset`, `soonest_5h_reset`, `family_soonest_reset`, `most_remaining`, `least_active_sessions`, `strict_priority`, `weighted_lb`, `lowest_latency_ewma`, `lowest_cost`. These are the exact wire names in config, Admin REST, MCP and the portal; parsing also accepts the legacy aliases `soonest7d_reset` / `soonest5h_reset`.
 
 ---
 
@@ -311,7 +312,7 @@ Built in React + TypeScript + Vite using `@ui-sdk/react` for accessible interact
 1. **Overview (Runway & All-Models Quotas):** Top plain-English runway hero ("3.8 days Claude · 5.2 days Codex · 87% cache hit"), urgent action strip (accounts needing sign-in or verification), and unified all-models capacity bars across every provider and model family.
 2. **Resets & Forecast:** Clean 7d/14d runway chart toggling `Without resets` vs `With smart resets`, global Auto-Consume pill (ON by default), and scannable **Reset Action Cards** (what it clears, expiry countdown, why the optimizer picked Wait / Spend now / Harvest, exact hours/USD gained, `Spend now` / `Auto` / `Hold` pills).
 3. **Models & Routes:** Visual stacked tier waterfall per canonical model, reorder tiers, pick routing strategy, click `Test route`.
-4. **Accounts & APIs:** Unified Accounts (Claude, Codex, Antigravity, Muse) with remote sign-in modal + Custom API Providers drawer (dialect, keys, aliases, LB strategy, spend cap).
+4. **Accounts & APIs:** Unified Accounts (Claude, Codex, Antigravity, Muse) with remote sign-in modal + Custom API Providers drawer (dialect, keys, aliases, spend cap). An API pool's strategy is picked on its route tier (Models & Routes).
 5. **Usage & Cache:** Cache hit rate breakdown, per-model internal burn inside shared buckets, subscription value harvested vs. paid API spend, live request/error log with upstream-vs-local badges.
 6. **Access & MCP:** Independent toggles for Data Plane keys, Web Portal password, MCP auth, plus one-click copyable MCP client configs.
 
