@@ -103,7 +103,7 @@ describe("Custom API drawer saves", () => {
 
   // Each test starts from the same saved provider, so any one passes run alone.
   beforeEach(async () => {
-    await seed({ weight: 3, priority: 5, pricing: { input_per_mtok: 3, output_per_mtok: 15, cache_read_per_mtok: 0.3 } })
+    await seed({ weight: 3, priority: 5, daily_cap_usd: 40, monthly_cap_usd: 600, pricing: { input_per_mtok: 3, output_per_mtok: 15, cache_read_per_mtok: 0.3 } })
   })
 
   async function openEdit() {
@@ -202,7 +202,15 @@ describe("Custom API drawer saves", () => {
     expect(body.weight).toBe(WEIGHT_MAX)
   })
 
-  const FIELDS = ["Priority", "Weight", "Input price, USD per 1M tokens", "Output price, USD per 1M tokens"]
+  const FIELDS = [
+    "Priority",
+    "Weight",
+    "Input price, USD per 1M tokens",
+    "Output price, USD per 1M tokens",
+    // An empty cap would otherwise become $0, and the router skips a provider at its cap.
+    "Daily cap, USD",
+    "Monthly cap, USD",
+  ]
 
   test.each(FIELDS)("Home and End in %s move the caret and leave the value alone", async (label) => {
     calls = stubFetchWithDemo()
@@ -226,6 +234,25 @@ describe("Custom API drawer saves", () => {
     await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true))
     const body = lastPut()
     for (const k of ["priority", "weight", "pricing"]) expect(k in body, k).toBe(false)
+  })
+
+  test.each(["Daily cap, USD", "Monthly cap, USD"])("Home and End in an empty %s keep it empty, so no cap is saved", async (label) => {
+    await seed({ daily_cap_usd: null, monthly_cap_usd: null })
+    calls = stubFetchWithDemo()
+    const { user, dlg } = await openEdit()
+    const field = within(dlg).getByLabelText(label) as HTMLInputElement
+    expect(field.value).toBe("")
+    await user.click(field)
+    await user.keyboard("{Home}{End}{Shift>}{Home}{End}{/Shift}")
+    expect(field.value).toBe("")
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true))
+    const body = lastPut()
+    expect(body.daily_cap_usd).toBeNull()
+    expect(body.monthly_cap_usd).toBeNull()
+    const p = await savedProvider()
+    expect(p.daily_cap_usd ?? null).toBeNull()
+    expect(p.monthly_cap_usd ?? null).toBeNull()
   })
 
   test("Shift+Arrow steps a price by a cent; a plain arrow by a millionth", async () => {

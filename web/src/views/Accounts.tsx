@@ -471,6 +471,7 @@ const PRICE_LARGE_STEP = 0.01
  * (`@ui-sdk/core` number-input-api.js:246-252); a prevented keydown skips that (`@ui-sdk/react` use-primitive.js:388-390).
  */
 function caretHomeEnd(event: KeyboardEvent<HTMLInputElement>) {
+  if (event.nativeEvent.isComposing) return
   if ((event.key !== "Home" && event.key !== "End") || event.ctrlKey || event.metaKey || event.altKey) return
   event.preventDefault()
   const input = event.currentTarget
@@ -624,7 +625,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
               <FieldLabel>Daily cap, USD</FieldLabel>
               <NumberInput value={daily} onValueChange={(v) => setDaily(v)} min={0} step={0.01}>
                 <NumberInputGroup>
-                  <NumberInputControl placeholder="No cap" />
+                  <NumberInputControl placeholder="No cap" onKeyDown={caretHomeEnd} />
                 </NumberInputGroup>
               </NumberInput>
             </Field>
@@ -632,7 +633,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
               <FieldLabel>Monthly cap, USD</FieldLabel>
               <NumberInput value={monthly} onValueChange={(v) => setMonthly(v)} min={0} step={0.01}>
                 <NumberInputGroup>
-                  <NumberInputControl placeholder="No cap" />
+                  <NumberInputControl placeholder="No cap" onKeyDown={caretHomeEnd} />
                 </NumberInputGroup>
               </NumberInput>
             </Field>
