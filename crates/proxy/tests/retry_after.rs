@@ -5,6 +5,7 @@
 
 mod common;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
@@ -12,9 +13,13 @@ use axum::response::Response;
 use axum::routing::post;
 use chrono::{Duration, Utc};
 use common::*;
+use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::routing::LockKind;
-use pill_router_core::{ManualClock, SharedClock};
+use pill_router_core::{AccountConfig, ManualClock, SharedClock};
+use pill_router_proxy::{
+    CanonicalRequest, CanonicalStream, ExecContext, ExecError, StreamEvent, SubscriptionBackend,
+};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -292,4 +297,142 @@ async fn an_open_breaker_after_the_lock_ran_out_sends_its_cooldown() {
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert_eq!(retry_after(&headers), Some(17), "{v}");
     assert_eq!(up.rec.count(), 1);
+}
+
+/// An Anthropic stream that ends a genuine empty turn: `end_turn` with zero
+/// output tokens. An empty completion sets no lock, strike or breaker
+/// failure, so the target that sent it may serve again at once.
+const EMPTY_END_TURN_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// Lock provider `id`'s pair for `MODEL` for `secs` seconds, as a transient
+/// upstream failure would.
+fn lock_pair(h: &Harness, id: &str, secs: i64) {
+    h.router.observe_rejection(
+        &format!("api:{id}:{MODEL}"),
+        LockKind::Transient,
+        Some(Duration::seconds(secs)),
+        None,
+        "overloaded",
+    );
+}
+
+#[tokio::test]
+async fn an_api_target_that_failed_without_a_lock_may_serve_now_so_no_hint() {
+    let clock = ManualClock::new(Utc::now());
+    let up = Upstream::default();
+    let url = up.spawn().await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "a"
+        dialect = "anthropic_messages"
+        base_url = "{url}"
+
+        [[api_providers]]
+        id = "b"
+        dialect = "anthropic_messages"
+        base_url = "{url}"
+
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["a", "b"] }}
+        "#
+    );
+    let h = harness(&toml, &clock);
+    h.add_key("b", "sk-test-b-000000001");
+    // `b` is out for 4s; `a` answers an empty completion, which leaves it
+    // free. A hint of 4 would send the client away while `a` could serve.
+    lock_pair(&h, "b", 4);
+    let empty = format!(
+        "every target failed; last error: empty completion from upstream \
+         (stop_reason=end_turn, output_tokens=0, body=sse, bytes={})",
+        EMPTY_END_TURN_SSE.len()
+    );
+    for (i, (path, body)) in dialects().into_iter().enumerate() {
+        up.queue.lock().push_back(sse(EMPTY_END_TURN_SSE));
+        let (st, headers, v) = ask(&h, path, body).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {v}");
+        assert_eq!(retry_after(&headers), None, "{path}: {v}");
+        assert_eq!(v, golden(path, "overloaded_error", &empty), "{path}");
+        assert_eq!(up.rec.count(), i + 1, "{path}: only `a` is tried");
+    }
+}
+
+/// Harness backend whose every account streams an empty completion.
+#[derive(Clone, Default)]
+struct EmptyBackend(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl SubscriptionBackend for EmptyBackend {
+    async fn execute(
+        &self,
+        account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        self.0.lock().push(account.id.clone());
+        let evs: Vec<Result<StreamEvent, ExecError>> = vec![
+            Ok(StreamEvent::MessageStart {
+                id: None,
+                model: None,
+            }),
+            Ok(StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        ];
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
+#[tokio::test]
+async fn a_subscription_target_that_failed_without_a_lock_may_serve_now_so_no_hint() {
+    let clock = ManualClock::new(Utc::now());
+    let up = Upstream::default();
+    let url = up.spawn().await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "b"
+        dialect = "anthropic_messages"
+        base_url = "{url}"
+
+        [[accounts]]
+        id = "s"
+        provider = "claude_code"
+
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["b"] }}
+        "#
+    );
+    let backend = EmptyBackend::default();
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone()) as SharedClock),
+            backend: Some(Arc::new(backend.clone())),
+        },
+    );
+    h.add_key("b", "sk-test-b-000000001");
+    // The API tier is out for 4s; the harness account answers an empty
+    // completion, which leaves it free to take the retry at once.
+    lock_pair(&h, "b", 4);
+    let (path, body) = &dialects()[0];
+    let (st, headers, v) = ask(&h, path, body.clone()).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(retry_after(&headers), None, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("every target failed; last error: empty completion from harness"),
+        "{v}"
+    );
+    assert_eq!(*backend.0.lock(), ["s"]);
+    assert_eq!(up.rec.count(), 0);
 }

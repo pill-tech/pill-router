@@ -181,7 +181,7 @@ pub enum SkipClears {
 impl SkipClears {
     /// When the first of two sets of targets may serve again: the earlier
     /// known time; unknown if either is; never only if both are.
-    pub fn and(self, other: SkipClears) -> SkipClears {
+    pub fn earliest(self, other: SkipClears) -> SkipClears {
         match (self, other) {
             (SkipClears::Unknown, _) | (_, SkipClears::Unknown) => SkipClears::Unknown,
             (SkipClears::At(a), SkipClears::At(b)) => SkipClears::At(a.min(b)),
@@ -445,7 +445,7 @@ impl ModelPoolRouter {
         now: DateTime<Utc>,
     ) -> SkipClears {
         skipped.iter().fold(SkipClears::Never, |acc, (key, why)| {
-            acc.and(self.skip_clears(cfg, canonical, key, why, now))
+            acc.earliest(self.skip_clears(cfg, canonical, key, why, now))
         })
     }
 
@@ -1644,11 +1644,11 @@ mod tests {
         let t = t0();
         let later = t + Duration::seconds(5);
         use SkipClears::*;
-        assert_eq!(Never.and(Never), Never);
-        assert_eq!(Never.and(At(t)), At(t));
-        assert_eq!(At(later).and(At(t)), At(t));
-        assert_eq!(At(t).and(Unknown), Unknown);
-        assert_eq!(Unknown.and(Never), Unknown);
+        assert_eq!(Never.earliest(Never), Never);
+        assert_eq!(Never.earliest(At(t)), At(t));
+        assert_eq!(At(later).earliest(At(t)), At(t));
+        assert_eq!(At(t).earliest(Unknown), Unknown);
+        assert_eq!(Unknown.earliest(Never), Unknown);
         assert_eq!(At(t).at(), Some(t));
         assert_eq!(Never.at(), None);
         assert_eq!(Unknown.at(), None);

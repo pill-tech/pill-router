@@ -4819,12 +4819,22 @@ fn empty_completion_response(
 /// quota window, a long hard lock) is no retry hint, so none is sent.
 pub(crate) const MAX_LOCAL_RETRY_AFTER_SECS: i64 = 300;
 
-/// `Retry-After` seconds from `now` until `at`: rounded up, at least 1, and
-/// `None` past [`MAX_LOCAL_RETRY_AFTER_SECS`].
+/// `Retry-After` seconds from `now` until `at`: rounded up exactly (any
+/// fraction of a second counts as one more), at least 1, and `None` past
+/// [`MAX_LOCAL_RETRY_AFTER_SECS`].
 pub(crate) fn local_retry_after_secs(now: DateTime<Utc>, at: DateTime<Utc>) -> Option<i64> {
-    let ms = (at - now).num_milliseconds().max(0);
-    let secs = ((ms + 999) / 1000).max(1);
-    (secs <= MAX_LOCAL_RETRY_AFTER_SECS).then_some(secs)
+    let left = at - now;
+    if left > ChronoDuration::seconds(MAX_LOCAL_RETRY_AFTER_SECS) {
+        return None;
+    }
+    // Truncates toward zero; bounded by the cap above, so no overflow.
+    let whole = left.num_seconds();
+    let secs = if left > ChronoDuration::seconds(whole) {
+        whole + 1
+    } else {
+        whole
+    };
+    Some(secs.max(1))
 }
 
 /// Add `Retry-After` to a local `503` when the targets that could serve are
@@ -4869,13 +4879,16 @@ fn retry_at_after_failures(
                 for id in providers {
                     let p = cfg.api_provider(id)?;
                     let upstream = p.upstream_model(&plan.model);
-                    clears = clears.and(match state.pool.peek_available(p, upstream) {
+                    clears = clears.earliest(match state.pool.peek_available(p, upstream) {
                         Ok(()) => return None,
                         Err(SkipReason::BreakerOpen) => state
                             .pool
                             .breaker_open_until(&p.id, upstream)
                             .map_or(SkipClears::Unknown, SkipClears::At),
-                        // Disabled, over a spend cap or keyless: no hint here.
+                        // Only a spend cap (daily or monthly) lands here: the
+                        // planner already skips disabled providers, `NoKeys`
+                        // is never built, and a keyless provider passes
+                        // `peek_available` above (so no hint at all).
                         Err(_) => SkipClears::Never,
                     });
                 }
@@ -4884,7 +4897,7 @@ fn retry_at_after_failures(
     }
     let skipped: Vec<_> = plan.tiers.iter().flat_map(|t| t.skipped.clone()).collect();
     clears
-        .and(state.router.skips_clear_at(cfg, model, &skipped))
+        .earliest(state.router.skips_clear_at(cfg, model, &skipped))
         .at()
 }
 
@@ -5390,6 +5403,35 @@ fn empty_log_label(decoded: bool, from: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_retry_after_rounds_up_exactly_within_the_cap() {
+        let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let after = |d: ChronoDuration| local_retry_after_secs(now, now + d);
+        let us = ChronoDuration::microseconds;
+        assert_eq!(after(ChronoDuration::seconds(4) + us(500)), Some(5));
+        assert_eq!(
+            after(ChronoDuration::seconds(4) + ChronoDuration::nanoseconds(1)),
+            Some(5)
+        );
+        assert_eq!(after(ChronoDuration::seconds(5)), Some(5));
+        assert_eq!(after(us(1)), Some(1));
+        assert_eq!(after(ChronoDuration::zero()), Some(1));
+        assert_eq!(after(ChronoDuration::seconds(-3)), Some(1));
+        assert_eq!(after(us(-500)), Some(1));
+        assert_eq!(after(ChronoDuration::seconds(300)), Some(300));
+        assert_eq!(after(ChronoDuration::seconds(300) + us(1)), None);
+        assert_eq!(after(ChronoDuration::days(365 * 100)), None);
+        // Far ends of the representable range: no panic, no overflow.
+        assert_eq!(
+            local_retry_after_secs(DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC),
+            None
+        );
+        assert_eq!(
+            local_retry_after_secs(DateTime::<Utc>::MAX_UTC, DateTime::<Utc>::MIN_UTC),
+            Some(1)
+        );
+    }
 
     fn drained_with(error: Option<ErrorKind>) -> Drained {
         let mut assembled = dialect::Assembled::default();
