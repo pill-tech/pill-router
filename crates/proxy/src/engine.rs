@@ -15,8 +15,8 @@ use pill_router_core::quota::{
 };
 use pill_router_core::routing::{
     AffinityDecision, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind,
-    MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey,
-    TierTarget, UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key,
+    MODEL_UNSUPPORTED, PlannedTierKind, RetryAt, RetryFloor, RouteError, RoutePlan, SessionGuard,
+    SessionKey, TierTarget, UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key,
     session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
@@ -47,7 +47,8 @@ use crate::oauth::{
 };
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
-    CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, sanitize_credit_message,
+    CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, SkipReason,
+    sanitize_credit_message, start_of_day, start_of_month,
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::sse::SseParser;
@@ -4814,6 +4815,127 @@ fn empty_completion_response(
     resp
 }
 
+/// Longest wait the router names in `Retry-After` on its own 503s. A longer
+/// one (a quota reset, a long hard lock) is no retry hint, and SDKs ignore
+/// large values anyway: such a 503 carries no header at all.
+pub(crate) const LOCAL_RETRY_AFTER_MAX_SECS: i64 = 300;
+
+/// `(seconds, milliseconds)` until `earliest`, both rounded up (seconds at
+/// least 1), or `None` when there is no such time, it has already come, or
+/// it is more than [`LOCAL_RETRY_AFTER_MAX_SECS`] away.
+fn local_retry_after_values(
+    earliest: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<(i64, i64)> {
+    let wait = earliest? - now;
+    let truncated = wait.num_milliseconds();
+    let ms = if wait > ChronoDuration::milliseconds(truncated) {
+        truncated.saturating_add(1)
+    } else {
+        truncated
+    };
+    if ms <= 0 {
+        return None;
+    }
+    // `ms > 0` here: whole seconds rounded up, at least 1.
+    let secs = ((ms - 1) / 1000 + 1).max(1);
+    (secs <= LOCAL_RETRY_AFTER_MAX_SECS).then_some((secs, ms))
+}
+
+/// Put `Retry-After` (whole seconds) and `retry-after-ms` on one of the
+/// router's own 503s, both or neither (see [`local_retry_after_values`]).
+/// `earliest` is when a target it passed over can serve again
+/// ([`RetryFloor::earliest`]), on the router's clock (`now`).
+pub(crate) fn local_retry_after(
+    resp: &mut Response,
+    earliest: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) {
+    if let Some((secs, ms)) = local_retry_after_values(earliest, now) {
+        let headers = resp.headers_mut();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        headers.insert(
+            header::HeaderName::from_static("retry-after-ms"),
+            HeaderValue::from(ms),
+        );
+    }
+}
+
+/// When an attempted subscription account can serve `model` again, as the
+/// planner would see it now: once its account lock, its (account, model)
+/// lock and any quota exhaustion have all run out. A hard pair lock (a plan
+/// refusal) or another cause no clock lifts (sign-in, validation) is never;
+/// an exhaustion with no known reset, or nothing holding it at all (it may
+/// serve again at any moment), is unknown.
+fn account_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> RetryAt {
+    let now = state.router.now();
+    let locks = state.router.locks();
+    let account = locks.get(&account_key(&acct.id), now);
+    let pair = locks.get(&account_model_key(&acct.id, model), now);
+    if pair.as_ref().is_some_and(|l| l.kind == LockKind::Hard) {
+        return RetryAt::Never;
+    }
+    let quota = pill_router_core::quota::with_plan_exclusions(
+        acct,
+        state.router.quotas().get(&acct.id),
+        now,
+    )
+    .map(|q| q.eligibility(model, now))
+    .filter(|e| !e.eligible)
+    .map(|e| RetryAt::of_ineligible(&e));
+    let reset = match quota {
+        Some(RetryAt::At(t)) => Some(t),
+        Some(other) => return other,
+        None => None,
+    };
+    account
+        .iter()
+        .chain(&pair)
+        .map(|l| l.until)
+        .chain(reset)
+        .max()
+        .map_or(RetryAt::Unknown, RetryAt::At)
+}
+
+/// When an attempted API provider can serve `upstream_model` again: once
+/// its provider-wide and per-model locks and that model's open breaker have
+/// all run out; unknown when none of them holds it.
+fn api_retry_at(state: &ProxyState, p: &ApiProviderConfig, upstream_model: &str) -> RetryAt {
+    let now = state.router.now();
+    let locks = state.router.locks();
+    let wide = locks.get(&api_key(&p.id), now);
+    let narrow = locks.get(&api_model_key(&p.id, upstream_model), now);
+    wide.iter()
+        .chain(&narrow)
+        .map(|l| l.until)
+        .chain(state.pool.breaker_open_until(&p.id, upstream_model))
+        .max()
+        .map_or(RetryAt::Unknown, RetryAt::At)
+}
+
+/// When an API provider the pool refused to admit can serve again: an open
+/// breaker's end (unknown while a half-open probe is in flight), the next
+/// UTC day or month for a spend cap, never when disabled or keyless.
+fn admit_retry_at(
+    state: &ProxyState,
+    p: &ApiProviderConfig,
+    upstream_model: &str,
+    reason: &SkipReason,
+) -> RetryAt {
+    let now = state.router.now();
+    match reason {
+        SkipReason::Disabled | SkipReason::NoKeys => RetryAt::Never,
+        SkipReason::BreakerOpen => state
+            .pool
+            .breaker_open_until(&p.id, upstream_model)
+            .map_or(RetryAt::Unknown, RetryAt::At),
+        SkipReason::DailyCap => RetryAt::At(start_of_day(now) + ChronoDuration::days(1)),
+        SkipReason::MonthlyCap => RetryAt::At(start_of_month(
+            start_of_month(now) + ChronoDuration::days(32),
+        )),
+    }
+}
+
 /// Run the full failover loop for one request.
 pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let guard = state.inflight.enter();
@@ -4847,7 +4969,13 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         Err(RouteError::UnknownModel(m)) => {
             return unknown_model_response(state, client, &m);
         }
-        Err(ref e @ RouteError::NoCapacity { ref skipped, .. }) => {
+        Err(
+            ref e @ RouteError::NoCapacity {
+                ref skipped,
+                ref retry_at,
+                ..
+            },
+        ) => {
             if let Some(reason) = model_unsupported_everywhere(skipped, &[], &HashMap::new()) {
                 // Every account's plan recently refused this model (and
                 // nothing else is enabled): the same 400 as the refusal
@@ -4863,12 +4991,14 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 "no_capacity",
                 &e.to_string(),
             );
-            return error_response(
+            let mut resp = error_response(
                 client,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overloaded_error",
                 &e.client_message(&ctx.model),
             );
+            local_retry_after(&mut resp, *retry_at, state.router.now());
+            return resp;
         }
     };
     log_affinity(&plan, ctx.session.as_ref());
@@ -4937,6 +5067,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         AffinityDecision::Failover { from, .. } => from.strip_prefix("acct:").map(str::to_string),
         _ => None,
     };
+    // When each target this request tried or passed over can serve again,
+    // for the `Retry-After` of a final 503 (see [`local_retry_after`]).
+    let mut retry = RetryFloor::default();
     for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
@@ -4953,6 +5086,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         // 503, its detail must be why the targets that could
                         // run the tools failed, never "tools unsupported".
                         tool_skips += 1;
+                        // It can never run the tools.
+                        retry.note(RetryAt::Never);
                         if is_sticky {
                             engine.note_sticky_fail(RouteSwitchReason::FailoverAttemptError);
                         }
@@ -4964,6 +5099,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     // Claude Code HTTP OAuth: every such account would refuse
                     // it alike. Skip without a request, lock or error event.
                     if claude_oauth && claude_oauth_transport_refused {
+                        retry.note(RetryAt::Never);
                         if is_sticky {
                             engine.note_sticky_fail(RouteSwitchReason::FailoverAttemptError);
                         }
@@ -4990,6 +5126,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 failed_sub.get_or_insert_with(|| acct.id.clone());
                             }
                             last = format!("{key} stayed locked past the wait budget");
+                            retry.note(account_retry_at(state, acct, &plan.model));
                             other_retryable |= !claude_oauth;
                             continue;
                         }
@@ -5009,6 +5146,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             failed_sub.get_or_insert_with(|| acct.id.clone());
                         }
                         last = l.reason.clone();
+                        retry.note(RetryAt::Never);
                         unsupported.insert(key, l.reason);
                         if client_tools {
                             tool_refusals += 1;
@@ -5056,6 +5194,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             // Never waited out or retried on this account.
                             Outcome::OAuthTransportRefused(e) => {
                                 claude_oauth_transport_refused = true;
+                                retry.note(RetryAt::Never);
                                 last = e;
                                 break;
                             }
@@ -5063,6 +5202,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             Outcome::ModelUnsupported { response, reason } => {
                                 last_unsupported = Some(response);
                                 last = reason.clone();
+                                retry.note(RetryAt::Never);
                                 unsupported.insert(key.clone(), reason);
                                 if client_tools {
                                     tool_refusals += 1;
@@ -5073,6 +5213,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             // stop once the cap is reached.
                             Outcome::Empty(e) => {
                                 other_retryable |= !claude_oauth;
+                                retry.note(account_retry_at(state, acct, &plan.model));
                                 empty_attempts += 1;
                                 if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                     return empty_completion_response(
@@ -5114,6 +5255,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 continue;
                             }
                         }
+                        // Only a failure that moves on (`Outcome::Next`)
+                        // gets here; its retry, if any, is behind us.
+                        retry.note(account_retry_at(state, acct, &plan.model));
                         break;
                     }
                 }
@@ -5126,18 +5270,19 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     considered += 1;
                     let is_sticky = sticky.as_deref() == Some(api_key(&id).as_str());
                     let estimate = estimate_cost_usd(&p.pricing, &ctx.body, ctx.body_len);
-                    let admission =
-                        match state.pool.admit(p, p.upstream_model(&plan.model), estimate) {
-                            Ok(a) => a,
-                            Err(reason) => {
-                                if is_sticky {
-                                    engine.note_sticky_fail(RouteSwitchReason::FailoverExhausted);
-                                }
-                                last = format!("provider `{id}` skipped: {}", reason.as_str());
-                                other_retryable = true;
-                                continue;
+                    let upstream_model = p.upstream_model(&plan.model);
+                    let admission = match state.pool.admit(p, upstream_model, estimate) {
+                        Ok(a) => a,
+                        Err(reason) => {
+                            retry.note(admit_retry_at(state, p, upstream_model, &reason));
+                            if is_sticky {
+                                engine.note_sticky_fail(RouteSwitchReason::FailoverExhausted);
                             }
-                        };
+                            last = format!("provider `{id}` skipped: {}", reason.as_str());
+                            other_retryable = true;
+                            continue;
+                        }
+                    };
                     engine.begin_attempt();
                     let outcome = engine.attempt_api(p, admission).await;
                     if is_sticky && !matches!(outcome, Outcome::Done(_) | Outcome::Client(_)) {
@@ -5157,6 +5302,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         Outcome::Client(r) => return r,
                         Outcome::Next(e) => {
                             other_retryable = true;
+                            retry.note(api_retry_at(state, p, upstream_model));
                             last = e;
                         }
                         // Only subscription accounts report plan refusals;
@@ -5166,6 +5312,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             if cfg!(debug_assertions) {
                                 unreachable!("API providers never report plan refusals");
                             }
+                            retry.note(RetryAt::Unknown);
                             last = reason;
                         }
                         // Only Claude Code HTTP OAuth reports this.
@@ -5174,10 +5321,12 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 unreachable!("API providers never report a transport refusal");
                             }
                             other_retryable = true;
+                            retry.note(RetryAt::Unknown);
                             last = e;
                         }
                         Outcome::Empty(e) => {
                             other_retryable = true;
+                            retry.note(api_retry_at(state, p, upstream_model));
                             empty_attempts += 1;
                             if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                 return empty_completion_response(
@@ -5257,7 +5406,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
             "no_capacity",
             &tool_capable_unavailable_message(&tool_capable_out),
         );
-        return error_response(
+        let mut resp = error_response(
             client,
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",
@@ -5267,6 +5416,10 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 ctx.model
             ),
         );
+        // Only the targets that could run the tools (and those tried).
+        retry.merge(plan.skipped_retry_floor(|k| tool_capable_out.iter().any(|(key, _)| key == k)));
+        local_retry_after(&mut resp, retry.earliest(), state.router.now());
+        return resp;
     }
     record_error(
         state,
@@ -5283,12 +5436,22 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     if credit.any() {
         return credit.response(client, &last);
     }
-    error_response(
+    let mut resp = error_response(
         client,
         StatusCode::SERVICE_UNAVAILABLE,
         "overloaded_error",
         &format!("every target failed; last error: {last}"),
-    )
+    );
+    // The targets the plan passed over (only those that could run the
+    // request's client-side tools, if it has any), with those tried: a
+    // waiting sticky lead keeps its skip in its tier, but it was tried.
+    let tool_capable = client_tools.then(|| tool_capable_skips(&cfg, &skipped, &chain));
+    retry.merge(plan.skipped_retry_floor(|k| match &tool_capable {
+        Some(out) => out.iter().any(|(key, _)| key == k),
+        None => !chain.iter().any(|c| c == k),
+    }));
+    local_retry_after(&mut resp, retry.earliest(), state.router.now());
+    resp
 }
 
 /// Message for an empty completion log line. Only an HTTP `upstream` body
@@ -6892,6 +7055,76 @@ mod tests {
         assert!(
             effort_retry_body(&chat_effort("turbo"), ApiDialect::OpenaiChat, EFFORT_400).is_none()
         );
+    }
+
+    #[test]
+    fn local_retry_after_rounds_up_and_caps() {
+        let now = Utc::now();
+        let at = |ms: i64| Some(now + ChronoDuration::milliseconds(ms));
+        assert_eq!(local_retry_after_values(at(999), now), Some((1, 999)));
+        assert_eq!(local_retry_after_values(at(1000), now), Some((1, 1000)));
+        assert_eq!(local_retry_after_values(at(1001), now), Some((2, 1001)));
+        assert_eq!(local_retry_after_values(at(5000), now), Some((5, 5000)));
+        // Sub-millisecond waits round up too.
+        let tiny = Some(now + ChronoDuration::microseconds(1));
+        assert_eq!(local_retry_after_values(tiny, now), Some((1, 1)));
+        // Already free (or no time at all): no header.
+        assert_eq!(local_retry_after_values(at(0), now), None);
+        assert_eq!(local_retry_after_values(at(-1500), now), None);
+        assert_eq!(local_retry_after_values(None, now), None);
+        // The cap: exactly 300s still counts; a millisecond more does not.
+        let cap = LOCAL_RETRY_AFTER_MAX_SECS * 1000;
+        assert_eq!(local_retry_after_values(at(cap), now), Some((300, cap)));
+        assert_eq!(local_retry_after_values(at(cap + 1), now), None);
+        assert_eq!(local_retry_after_values(at(3_600_000), now), None);
+    }
+
+    #[tokio::test]
+    async fn local_retry_after_adds_headers_and_never_touches_the_body() {
+        let now = Utc::now();
+        let msg = "no capacity for `m`: every tier is exhausted or ineligible";
+        for d in [
+            ApiDialect::OpenaiChat,
+            ApiDialect::OpenaiResponses,
+            ApiDialect::AnthropicMessages,
+            ApiDialect::GeminiNative,
+        ] {
+            let plain = error_response(d, StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", msg);
+            let mut hinted =
+                error_response(d, StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", msg);
+            local_retry_after(
+                &mut hinted,
+                Some(now + ChronoDuration::milliseconds(4200)),
+                now,
+            );
+            assert_eq!(hinted.status(), StatusCode::SERVICE_UNAVAILABLE, "{d:?}");
+            assert_eq!(hinted.headers()[header::RETRY_AFTER], "5", "{d:?}");
+            assert_eq!(hinted.headers()["retry-after-ms"], "4200", "{d:?}");
+            assert_eq!(
+                hinted.headers().get_all(header::RETRY_AFTER).iter().count(),
+                1
+            );
+            // Nothing else changes: the other headers and the body bytes.
+            let mut rest = hinted.headers().clone();
+            rest.remove(header::RETRY_AFTER);
+            rest.remove("retry-after-ms");
+            assert_eq!(&rest, plain.headers(), "{d:?}");
+            let golden = dialect::error_body(d, "overloaded_error", msg).to_string();
+            let plain = axum::body::to_bytes(plain.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let hinted = axum::body::to_bytes(hinted.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(hinted, plain, "{d:?}");
+            assert_eq!(hinted, golden.as_bytes(), "{d:?}");
+            // Out of range: no header at all.
+            let mut none =
+                error_response(d, StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", msg);
+            local_retry_after(&mut none, Some(now + ChronoDuration::seconds(301)), now);
+            assert!(none.headers().get(header::RETRY_AFTER).is_none(), "{d:?}");
+            assert!(none.headers().get("retry-after-ms").is_none(), "{d:?}");
+        }
     }
 
     #[test]

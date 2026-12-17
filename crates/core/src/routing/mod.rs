@@ -16,8 +16,8 @@ pub use org::{META_ORG_REF, OrgBoard};
 pub use priority::{PriorityBoard, RoutingPriority};
 pub use router::{
     AffinityDecision, BROKEN, Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED,
-    MODEL_UNSUPPORTED, ModelPoolRouter, PlannedTier, PlannedTierKind, RESTING, RouteError,
-    RoutePlan, SessionGuard, UNKNOWN_TARGET, account_key, account_model_key, api_key,
+    MODEL_UNSUPPORTED, ModelPoolRouter, PlannedTier, PlannedTierKind, RESTING, RetryAt, RetryFloor,
+    RouteError, RoutePlan, SessionGuard, UNKNOWN_TARGET, account_key, account_model_key, api_key,
     api_model_key, skip_is_harness_rejection,
 };
 pub use session::{

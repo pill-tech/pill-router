@@ -1,0 +1,650 @@
+//! The router's own 503s (`no_capacity`, `all_targets_failed`) say when to
+//! retry: `Retry-After` (whole seconds) and `retry-after-ms`, taken from when
+//! the earliest target it passed over can serve again (its lock, quota reset
+//! or open breaker), on the router's clock. A target that can never serve is
+//! ignored; one that may serve now (or at an unknown time) removes both
+//! headers, as does a wait over five minutes. Bodies, statuses and error
+//! types stay exactly as they were.
+
+mod common;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::routing::post;
+use chrono::{DateTime, Duration, Utc};
+use common::*;
+use futures::StreamExt;
+use parking_lot::Mutex;
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::routing::LockKind;
+use pill_router_core::{AccountConfig, ManualClock, SubscriptionProvider};
+use pill_router_proxy::{
+    CanonicalRequest, CanonicalStream, ErrorKind, ExecContext, ExecError, StreamEvent,
+    SubscriptionBackend,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const MODEL: &str = "claude-opus-5-5";
+const ALIAS: &str = "public-chat-alias";
+
+/// What the scripted harness answers for an account.
+#[derive(Clone)]
+enum Reply {
+    /// A rate limit, with the harness's own retry time if any.
+    RateLimited(Option<DateTime<Utc>>),
+    /// Busy: a decline that leaves no lock.
+    Busy,
+    /// Signed out: an auth error before any output.
+    SignedOut,
+    /// Out of quota until the given reset.
+    QuotaExhausted(Option<DateTime<Utc>>),
+    Text,
+}
+
+#[derive(Default)]
+struct Scripted {
+    replies: Mutex<HashMap<String, Reply>>,
+    calls: Mutex<HashMap<String, usize>>,
+}
+
+impl Scripted {
+    fn set(&self, account: &str, reply: Reply) {
+        self.replies.lock().insert(account.to_string(), reply);
+    }
+
+    fn calls(&self, account: &str) -> usize {
+        self.calls.lock().get(account).copied().unwrap_or(0)
+    }
+}
+
+#[async_trait]
+impl SubscriptionBackend for Scripted {
+    async fn execute(
+        &self,
+        account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        *self.calls.lock().entry(account.id.clone()).or_default() += 1;
+        let reply = self
+            .replies
+            .lock()
+            .get(&account.id)
+            .cloned()
+            .unwrap_or(Reply::Text);
+        match reply {
+            Reply::RateLimited(retry_at) => Err(ExecError::RateLimited { retry_at }),
+            Reply::Busy => Err(ExecError::Busy("harness busy".into())),
+            Reply::QuotaExhausted(reset_at) => Err(ExecError::QuotaExhausted { reset_at }),
+            Reply::SignedOut => Ok(futures::stream::iter(vec![
+                Ok(StreamEvent::MessageStart {
+                    id: None,
+                    model: None,
+                }),
+                Ok(StreamEvent::Error {
+                    kind: ErrorKind::Auth,
+                    message: "signed out".into(),
+                }),
+            ])
+            .boxed()),
+            Reply::Text => Ok(futures::stream::iter(vec![
+                Ok(StreamEvent::MessageStart {
+                    id: None,
+                    model: None,
+                }),
+                Ok(StreamEvent::TextDelta { text: "ok".into() }),
+                Ok(StreamEvent::Stop {
+                    reason: "end_turn".into(),
+                }),
+            ])
+            .boxed()),
+        }
+    }
+}
+
+struct Env {
+    h: Harness,
+    clock: ManualClock,
+    backend: Arc<Scripted>,
+}
+
+/// Claude Code accounts `ids` (with extra TOML lines per account) in one
+/// strict-priority subscription tier of [`MODEL`] (aliased [`ALIAS`]), on a
+/// manual clock.
+fn env(accounts: &[(&str, &str)]) -> Env {
+    let mut toml = String::new();
+    for (id, extra) in accounts {
+        toml.push_str(&format!(
+            "[[accounts]]\nid = \"{id}\"\nprovider = \"claude_code\"\n{extra}\n"
+        ));
+    }
+    toml.push_str(&format!(
+        r#"
+        [[models]]
+        model = "{MODEL}"
+        aliases = ["{ALIAS}"]
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        "#
+    ));
+    let clock = ManualClock::new(Utc::now());
+    let backend = Arc::new(Scripted::default());
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            backend: Some(backend.clone()),
+        },
+    );
+    Env { h, clock, backend }
+}
+
+/// Every data-plane chat endpoint with a minimal body for `model`.
+fn chat_requests(model: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        ("/v1/responses", json!({"model": model, "input": "hi"})),
+        (
+            "/v1/responses/compact",
+            json!({"model": model, "input": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": model, "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ]
+}
+
+async fn ask(h: &Harness) -> (StatusCode, HeaderMap, String) {
+    let (path, body) = chat_requests(MODEL).remove(0);
+    let (st, hd, b) = h.post(path, body).await;
+    (st, hd, String::from_utf8_lossy(&b).to_string())
+}
+
+/// The `(Retry-After, retry-after-ms)` pair, both plain integers sent once
+/// each, or `None` when neither is sent (never just one).
+fn hint(h: &HeaderMap) -> Option<(u64, u64)> {
+    let one = |name: &str| {
+        let all: Vec<_> = h.get_all(name).iter().collect();
+        assert!(all.len() <= 1, "{name} sent {} times", all.len());
+        all.first().map(|v| {
+            let v = v.to_str().unwrap();
+            assert!(
+                !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()),
+                "{name}: not a plain integer: {v:?}"
+            );
+            v.parse::<u64>().unwrap()
+        })
+    };
+    match (one(header::RETRY_AFTER.as_str()), one("retry-after-ms")) {
+        (Some(s), Some(ms)) => Some((s, ms)),
+        (None, None) => None,
+        other => panic!("Retry-After and retry-after-ms must come together: {other:?}"),
+    }
+}
+
+fn assert_no_capacity(st: StatusCode, body: &str) {
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("no capacity for"), "{body}");
+    assert!(body.contains("overloaded_error"), "{body}");
+}
+
+fn assert_all_failed(st: StatusCode, body: &str) {
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("every target failed"), "{body}");
+    assert!(body.contains("overloaded_error"), "{body}");
+}
+
+/// Exhaust `id`'s five-hour window, resetting at `reset` (unknown if `None`).
+fn exhaust(h: &Harness, id: &str, reset: Option<DateTime<Utc>>) {
+    let now = h.router.now();
+    let mut q = AccountQuota::new(id, SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        100.0,
+        reset,
+    ));
+    h.router.quotas().upsert(q);
+}
+
+fn secs(n: i64) -> Duration {
+    Duration::seconds(n)
+}
+
+/// 1. A 429 with no hint locks the only account for the default 5s: the
+///    failing request and the plan-time `no_capacity` after it say so, and
+///    the time counts down on the router's clock.
+#[tokio::test]
+async fn a_transient_lock_on_the_only_target_names_its_remaining_time() {
+    let e = env(&[("a", "")]);
+    e.backend.set("a", Reply::RateLimited(None));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((5, 5000)));
+
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((5, 5000)));
+    assert_eq!(e.backend.calls("a"), 1, "the lock kept it from upstream");
+
+    e.clock.advance(secs(3));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((2, 2000)));
+
+    // Past the lock the account serves again, with no hint on success.
+    e.clock.advance(secs(2));
+    e.backend.set("a", Reply::Text);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(hint(&hd), None);
+}
+
+/// 2. The upstream's own `Retry-After` reaches the client through the lock
+///    it set, as one value, never passed through separately.
+#[tokio::test]
+async fn the_upstream_retry_after_reaches_the_client_through_the_lock() {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    let mut r = json_resp(
+                        429,
+                        json!({"type": "error", "error": {
+                            "type": "rate_limit_error",
+                            "message": "slow down"
+                        }}),
+                    );
+                    r.headers_mut()
+                        .insert(header::RETRY_AFTER, "12".parse().unwrap());
+                    r
+                }
+            }
+        }),
+    );
+    let url = spawn(app).await;
+    let clock = ManualClock::new(Utc::now());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[api_providers]]
+            id = "p"
+            dialect = "anthropic_messages"
+            base_url = "{url}"
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["p"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            ..Default::default()
+        },
+    );
+    h.add_key("p", "sk-test-retry-after-000001");
+    let (st, hd, body) = ask(&h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((12, 12000)));
+
+    let (st, hd, body) = ask(&h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((12, 12000)));
+    assert_eq!(rec.count(), 1);
+
+    clock.advance(Duration::milliseconds(1500));
+    let (st, hd, body) = ask(&h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((11, 10500)));
+}
+
+/// 3. Every target fails for now in one request: the earliest lock wins.
+#[tokio::test]
+async fn all_targets_failed_names_the_earliest_lock() {
+    let e = env(&[("a", ""), ("b", "")]);
+    let now = e.h.router.now();
+    e.backend.set("a", Reply::RateLimited(Some(now + secs(8))));
+    e.backend.set("b", Reply::RateLimited(Some(now + secs(3))));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((3, 3000)));
+    assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (1, 1));
+
+    // Planned again: both skipped as locked, the earliest still wins.
+    e.clock.advance(secs(1));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((2, 2000)));
+}
+
+/// 4. A target that failed without a lock may serve at any moment: no hint.
+#[tokio::test]
+async fn a_target_that_may_serve_now_removes_the_header() {
+    let e = env(&[("a", ""), ("b", "")]);
+    e.backend.set("a", Reply::RateLimited(None));
+    e.backend.set("b", Reply::Busy);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), None);
+    // Again: `a` is skipped as locked, `b` is tried and declines again.
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), None);
+    assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (1, 2));
+}
+
+/// 5. A target nothing brings back (disabled) is ignored.
+#[tokio::test]
+async fn a_target_that_never_serves_is_ignored() {
+    let e = env(&[("a", ""), ("b", "enabled = false")]);
+    e.backend.set("a", Reply::RateLimited(None));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((5, 5000)));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((5, 5000)));
+    assert_eq!(e.backend.calls("b"), 0);
+}
+
+/// 6. A quota exhaustion with no known reset blocks the hint; with a known
+///    reset it competes with the locks.
+#[tokio::test]
+async fn an_unknown_quota_reset_blocks_the_header_and_a_known_one_counts() {
+    let e = env(&[("a", ""), ("b", "")]);
+    let now = e.h.router.now();
+    e.backend.set("a", Reply::RateLimited(Some(now + secs(90))));
+    exhaust(&e.h, "b", None);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), None);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), None);
+
+    exhaust(&e.h, "b", Some(now + secs(60)));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((60, 60000)));
+    // A reset after the lock ends: the lock wins.
+    exhaust(&e.h, "b", Some(now + secs(120)));
+    let (_, hd, _) = ask(&e.h).await;
+    assert_eq!(hint(&hd), Some((90, 90000)));
+    assert_eq!(e.backend.calls("b"), 0);
+}
+
+/// An account that failed in the request is judged as the planner would
+/// judge it next: signed out is never (not its 5-minute lock), and a quota
+/// exhaustion counts its reset.
+#[tokio::test]
+async fn a_tried_account_counts_as_the_planner_will_see_it() {
+    let e = env(&[("a", "")]);
+    // Polled, so the sign-in flag lands on its quota.
+    let now = e.h.router.now();
+    let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        10.0,
+        Some(now + Duration::hours(2)),
+    ));
+    e.h.router.quotas().upsert(q);
+    e.backend.set("a", Reply::SignedOut);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert!(e.h.router.locks().get("acct:a", now).is_some(), "locked");
+    assert_eq!(hint(&hd), None);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), None);
+
+    let e = env(&[("a", "")]);
+    let now = e.h.router.now();
+    e.backend
+        .set("a", Reply::QuotaExhausted(Some(now + secs(40))));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((40, 40000)));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((40, 40000)));
+}
+
+/// 7. Waits over five minutes are no retry hint: no header at all.
+#[tokio::test]
+async fn waits_past_the_cap_send_no_header() {
+    // Hard lock for the default hour.
+    let e = env(&[("a", "")]);
+    e.h.router
+        .observe_rejection("acct:a", LockKind::Hard, None, None, "quota");
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), None);
+
+    // Exactly the cap still counts; a second more does not.
+    for (wait, want) in [(300, Some((300, 300_000))), (301, None)] {
+        let e = env(&[("a", "")]);
+        e.h.router
+            .observe_rejection("acct:a", LockKind::Hard, Some(secs(wait)), None, "quota");
+        let (st, hd, body) = ask(&e.h).await;
+        assert_no_capacity(st, &body);
+        assert_eq!(hint(&hd), want, "{wait}s");
+    }
+
+    // A quota reset an hour out.
+    let e = env(&[("a", "")]);
+    exhaust(&e.h, "a", Some(e.h.router.now() + Duration::hours(1)));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), None);
+    assert_eq!(e.backend.calls("a"), 0);
+}
+
+/// 8. An API provider's open breaker counts until it lets requests through
+///    again, both when it opens in the request and when it refuses one.
+#[tokio::test]
+async fn an_open_breaker_names_when_it_closes() {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(
+                        500,
+                        json!({"type": "error", "error": {
+                            "type": "api_error",
+                            "message": "boom"
+                        }}),
+                    )
+                }
+            }
+        }),
+    );
+    let url = spawn(app).await;
+    let clock = ManualClock::new(Utc::now());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[api_providers]]
+            id = "p"
+            dialect = "anthropic_messages"
+            base_url = "{url}"
+            [api_providers.breaker]
+            failure_threshold = 1
+            cooldown_secs = 20
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["p"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            ..Default::default()
+        },
+    );
+    h.add_key("p", "sk-test-retry-after-000002");
+    // The failure locks the model for 5s and opens its breaker for 20s:
+    // it serves again once both have ended.
+    let (st, hd, body) = ask(&h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((20, 20000)));
+    assert_eq!(
+        h.state.pool.breaker_open_until("p", MODEL),
+        Some(h.router.now() + secs(20))
+    );
+
+    // The lock is over; the open breaker refuses admission.
+    clock.advance(secs(6));
+    let (st, hd, body) = ask(&h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((14, 14000)));
+    assert_eq!(rec.count(), 1, "the breaker kept it from upstream");
+}
+
+/// 10. For every client dialect the 503 body is byte-for-byte the one sent
+///     without the header (same status, type and message).
+#[tokio::test]
+async fn bodies_are_unchanged_in_every_dialect() {
+    let hinted = env(&[("a", "")]);
+    hinted
+        .h
+        .router
+        .observe_rejection("acct:a", LockKind::Transient, Some(secs(7)), None, "429");
+    let plain = env(&[("a", "enabled = false")]);
+    for (path, body) in chat_requests(MODEL) {
+        let (st1, hd1, b1) = hinted.h.post(path, body.clone()).await;
+        let (st2, hd2, b2) = plain.h.post(path, body).await;
+        assert_eq!(st1, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(st2, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(hint(&hd1), Some((7, 7000)), "{path}");
+        assert_eq!(hint(&hd2), None, "{path}");
+        assert_eq!(b1, b2, "{path}");
+        let v: Value = serde_json::from_slice(&b1).unwrap();
+        let kind = v["error"]["type"].as_str();
+        assert_eq!(kind, Some("overloaded_error"), "{path}: {v}");
+        // Same headers otherwise: no new retry or router headers.
+        let names = |h: &HeaderMap| {
+            let mut n: Vec<String> = h
+                .keys()
+                .map(|k| k.as_str().to_string())
+                .filter(|k| k != "retry-after" && k != "retry-after-ms")
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(&hd1), names(&hd2), "{path}");
+        assert!(hd1.get("x-should-retry").is_none(), "{path}");
+    }
+}
+
+/// 11. Asked by an alias, the hint names nothing but a number: no account,
+///     provider or canonical model. Image generation answers the same way.
+#[tokio::test]
+async fn hints_by_alias_name_nothing_and_images_get_them_too() {
+    let clock = ManualClock::new(Utc::now());
+    let backend = Arc::new(Scripted::default());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[accounts]]
+            id = "secret-acct-id"
+            provider = "claude_code"
+
+            [[api_providers]]
+            id = "secret-img-provider"
+            dialect = "openai_chat"
+            base_url = "http://127.0.0.1:9/v1"
+
+            [[models]]
+            model = "{MODEL}"
+            aliases = ["{ALIAS}"]
+            [[models.tiers]]
+            target = {{ kind = "subscription_pool", provider = "claude_code" }}
+
+            [[models]]
+            model = "canonical-img-sentinel"
+            aliases = ["public-img-alias"]
+            image_generation = true
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["secret-img-provider"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            backend: Some(backend),
+        },
+    );
+    h.router.observe_rejection(
+        "acct:secret-acct-id",
+        LockKind::Transient,
+        Some(secs(7)),
+        None,
+        "429",
+    );
+    h.router.observe_rejection(
+        "api:secret-img-provider",
+        LockKind::Transient,
+        Some(secs(9)),
+        None,
+        "429",
+    );
+    let mut asks = chat_requests(ALIAS)
+        .into_iter()
+        .map(|(p, b)| (p, b, (7, 7000)))
+        .collect::<Vec<_>>();
+    asks.push((
+        "/v1/images/generations",
+        json!({"model": "public-img-alias", "prompt": "a lighthouse"}),
+        (9, 9000),
+    ));
+    for (path, body, want) in asks {
+        let alias = body["model"].as_str().unwrap().to_string();
+        let (st, hd, b) = h.post(path, body).await;
+        let text = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {text}");
+        assert!(
+            text.contains(&format!(
+                "no capacity for `{alias}`: every tier is exhausted or ineligible"
+            )),
+            "{path}: {text}"
+        );
+        assert_eq!(hint(&hd), Some(want), "{path}");
+        for private in [
+            MODEL,
+            "canonical-img-sentinel",
+            "secret-acct-id",
+            "secret-img-provider",
+            "acct:",
+            "api:",
+        ] {
+            assert!(!text.contains(private), "{path}: body leaked {private}");
+            for (name, value) in &hd {
+                let v = value.to_str().unwrap_or_default();
+                assert!(
+                    !v.contains(private),
+                    "{path}: header {name} leaked {private}"
+                );
+            }
+        }
+    }
+}

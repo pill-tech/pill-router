@@ -178,6 +178,11 @@ pub struct RoutePlan {
     /// Where the route came from (explicit, discovered or wildcard).
     #[serde(default)]
     pub source: RouteSource,
+    /// When each target the plan skipped can serve again, in skip order
+    /// (feeds the router's own `Retry-After`). Never serialized: plan views
+    /// (`route_test`, MCP) are unchanged.
+    #[serde(skip)]
+    pub skipped_retry: Vec<(String, RetryAt)>,
 }
 
 impl RoutePlan {
@@ -196,6 +201,80 @@ impl RoutePlan {
         }
         out
     }
+
+    /// The [`RetryFloor`] of the skipped targets `keep` accepts.
+    pub fn skipped_retry_floor(&self, keep: impl Fn(&str) -> bool) -> RetryFloor {
+        let mut floor = RetryFloor::default();
+        for (key, at) in &self.skipped_retry {
+            if keep(key) {
+                floor.note(*at);
+            }
+        }
+        floor
+    }
+}
+
+/// When a target that cannot serve a request now can serve one again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAt {
+    /// At a known time (a lock ends, a quota window resets, a breaker
+    /// closes, a spend cap rolls over).
+    At(DateTime<Utc>),
+    /// Nothing on a clock brings it back (disabled, resting, broken, plan
+    /// refusal, ineligible, unknown target).
+    Never,
+    /// It may serve at any moment, or when is unknown (a failure that left
+    /// no lock, a quota exhaustion with no known reset).
+    Unknown,
+}
+
+impl RetryAt {
+    /// When an account ineligible for a model (`e.eligible == false`) can
+    /// serve it again: only quota exhaustion waits on a clock (its reset,
+    /// unknown without one); any other cause is never.
+    pub fn of_ineligible(e: &Eligibility) -> RetryAt {
+        let exhausted = e
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("EXHAUSTED:"));
+        if exhausted {
+            e.eligible_again_at.map_or(RetryAt::Unknown, RetryAt::At)
+        } else {
+            RetryAt::Never
+        }
+    }
+}
+
+/// Folds [`RetryAt`]s into the earliest time any target can serve again:
+/// `Never` targets are ignored, and any `Unknown` one means there is no such
+/// time (an immediate retry may succeed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetryFloor {
+    earliest: Option<DateTime<Utc>>,
+    unknown: bool,
+}
+
+impl RetryFloor {
+    pub fn note(&mut self, at: RetryAt) {
+        match at {
+            RetryAt::At(t) => self.earliest = Some(self.earliest.map_or(t, |e| e.min(t))),
+            RetryAt::Never => {}
+            RetryAt::Unknown => self.unknown = true,
+        }
+    }
+
+    pub fn merge(&mut self, other: RetryFloor) {
+        if let Some(t) = other.earliest {
+            self.note(RetryAt::At(t));
+        }
+        self.unknown |= other.unknown;
+    }
+
+    /// The earliest time a target can serve again: `None` when no target has
+    /// a known time, or when any may serve now or at an unknown time.
+    pub fn earliest(&self) -> Option<DateTime<Utc>> {
+        if self.unknown { None } else { self.earliest }
+    }
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,6 +285,10 @@ pub enum RouteError {
     NoCapacity {
         model: String,
         skipped: Vec<(String, String)>,
+        /// [`RetryFloor::earliest`] of the skipped targets: when one of them
+        /// can serve again, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<DateTime<Utc>>,
     },
 }
 
@@ -584,6 +667,8 @@ impl ModelPoolRouter {
         let mut transient: HashMap<String, (Candidate, u64)> = HashMap::new();
         // Why each sticky-able target was excluded.
         let mut excluded: HashMap<String, String> = HashMap::new();
+        // When each skipped target can serve again.
+        let mut skipped_retry: Vec<(String, RetryAt)> = Vec::new();
         let warm_ttl = Duration::seconds(cfg.affinity.effective_warm_cache_ttl_secs() as i64);
         let cap = cfg.affinity.max_warm_sessions_per_account;
         let smooths = route.tiers.iter().any(|t| match &t.target {
@@ -622,6 +707,7 @@ impl ModelPoolRouter {
                     for (order, acct) in members.into_iter().enumerate() {
                         let key = account_key(&acct.id);
                         if !acct.enabled {
+                            skipped_retry.push((key.clone(), RetryAt::Never));
                             skipped.push((key.clone(), DISABLED.to_string()));
                             excluded.insert(key, DISABLED.to_string());
                             continue;
@@ -630,6 +716,7 @@ impl ModelPoolRouter {
                         // it fails over (the binding is dropped).
                         let routing_priority = self.priorities.get(&acct.id);
                         if routing_priority.is_rest() {
+                            skipped_retry.push((key.clone(), RetryAt::Never));
                             skipped.push((key.clone(), RESTING.to_string()));
                             excluded.insert(key, RESTING.to_string());
                             continue;
@@ -638,6 +725,7 @@ impl ModelPoolRouter {
                         // session bound to it fails over.
                         if let Some(why) = self.health.excluded(&acct.id) {
                             let r = format!("{BROKEN}:{}", why.as_str());
+                            skipped_retry.push((key.clone(), RetryAt::Never));
                             skipped.push((key.clone(), r.clone()));
                             excluded.insert(key, r);
                             continue;
@@ -649,6 +737,7 @@ impl ModelPoolRouter {
                             .get(&account_model_key(&acct.id, &canonical), now);
                         if let Some(l) = model_lock.as_ref().filter(|l| l.kind == LockKind::Hard) {
                             let r = format!("{MODEL_UNSUPPORTED}:{}", l.reason);
+                            skipped_retry.push((key.clone(), RetryAt::Never));
                             skipped.push((key.clone(), r.clone()));
                             excluded.insert(key, r);
                             continue;
@@ -671,11 +760,13 @@ impl ModelPoolRouter {
                                 family_reset: None,
                                 exhausted_short_window_only: false,
                                 short_window_remaining_pct: None,
+                                eligible_again_at: None,
                                 buckets: Vec::new(),
                             },
                         };
                         if !elig.eligible {
                             let r = elig.reason.clone().unwrap_or_else(|| "INELIGIBLE".into());
+                            skipped_retry.push((key.clone(), RetryAt::of_ineligible(&elig)));
                             skipped.push((key.clone(), r.clone()));
                             excluded.insert(key, r);
                             continue;
@@ -692,8 +783,17 @@ impl ModelPoolRouter {
                         // The account-wide lock, then any (transient) lock
                         // on this model for this account, reported under the
                         // account's key.
-                        if let Some(lock) = self.locks.get(&key, now).or(model_lock) {
+                        let account_lock = self.locks.get(&key, now);
+                        // Free again once every lock on it has run out.
+                        let until = account_lock
+                            .iter()
+                            .chain(&model_lock)
+                            .map(|l| l.until)
+                            .max();
+                        if let Some(lock) = account_lock.or(model_lock) {
                             let r = format!("LOCKED:{:?}:{}", lock.kind, lock.reason);
+                            skipped_retry
+                                .push((key.clone(), RetryAt::At(until.unwrap_or(lock.until))));
                             if lock.kind == LockKind::Transient {
                                 let wait = lock.remaining(now).num_milliseconds().max(0) as u64;
                                 transient.insert(key.clone(), (cand, wait));
@@ -732,6 +832,7 @@ impl ModelPoolRouter {
                         let key = api_key(id);
                         match cfg.api_provider(id) {
                             Some(p) if !p.enabled => {
+                                skipped_retry.push((key.clone(), RetryAt::Never));
                                 skipped.push((key.clone(), DISABLED.into()));
                                 excluded.insert(key, DISABLED.into());
                             }
@@ -741,19 +842,28 @@ impl ModelPoolRouter {
                                 // reported under the provider's key so
                                 // session affinity sees a transient lock
                                 // and keeps the binding.
-                                let lock = self.locks.get(&key, now).or_else(|| {
-                                    self.locks
-                                        .get(&api_model_key(id, p.upstream_model(&canonical)), now)
-                                });
-                                if let Some(lock) = lock {
+                                let wide = self.locks.get(&key, now);
+                                let narrow = self
+                                    .locks
+                                    .get(&api_model_key(id, p.upstream_model(&canonical)), now);
+                                // Free again once both locks have run out.
+                                let until = wide.iter().chain(&narrow).map(|l| l.until).max();
+                                if let Some(lock) = wide.or(narrow) {
                                     let r = format!("LOCKED:{:?}:{}", lock.kind, lock.reason);
+                                    skipped_retry.push((
+                                        key.clone(),
+                                        RetryAt::At(until.unwrap_or(lock.until)),
+                                    ));
                                     skipped.push((key.clone(), r.clone()));
                                     excluded.insert(key, r);
                                 } else {
                                     ok.push(id.clone());
                                 }
                             }
-                            None => skipped.push((key, UNKNOWN_TARGET.into())),
+                            None => {
+                                skipped_retry.push((key.clone(), RetryAt::Never));
+                                skipped.push((key, UNKNOWN_TARGET.into()));
+                            }
                         }
                     }
                     tiers.push(PlannedTier {
@@ -822,9 +932,14 @@ impl ModelPoolRouter {
 
         if tiers.iter().all(PlannedTier::is_empty) {
             let skipped = tiers.iter().flat_map(|t| t.skipped.clone()).collect();
+            let mut floor = RetryFloor::default();
+            for (_, at) in &skipped_retry {
+                floor.note(*at);
+            }
             return Err(RouteError::NoCapacity {
                 model: canonical,
                 skipped,
+                retry_at: floor.earliest(),
             });
         }
 
@@ -835,6 +950,7 @@ impl ModelPoolRouter {
             tiers,
             sent_at: now,
             source,
+            skipped_retry,
         })
     }
 
@@ -1622,10 +1738,153 @@ mod tests {
     }
 
     #[test]
+    fn retry_floor_ignores_never_and_unknown_removes_the_time() {
+        let t = t0();
+        let fold = |ats: &[RetryAt]| {
+            let mut f = RetryFloor::default();
+            for a in ats {
+                f.note(*a);
+            }
+            f.earliest()
+        };
+        let later = t + Duration::seconds(9);
+        assert_eq!(fold(&[]), None);
+        assert_eq!(fold(&[RetryAt::Never, RetryAt::Never]), None);
+        assert_eq!(fold(&[RetryAt::At(later), RetryAt::Never]), Some(later));
+        assert_eq!(
+            fold(&[RetryAt::At(later), RetryAt::Never, RetryAt::At(t)]),
+            Some(t)
+        );
+        assert_eq!(fold(&[RetryAt::At(t), RetryAt::Unknown]), None);
+        assert_eq!(fold(&[RetryAt::Unknown, RetryAt::At(t)]), None);
+        // Merging keeps both rules.
+        let mut a = RetryFloor::default();
+        a.note(RetryAt::At(later));
+        let mut b = RetryFloor::default();
+        b.note(RetryAt::At(t));
+        a.merge(b);
+        assert_eq!(a.earliest(), Some(t));
+        let mut u = RetryFloor::default();
+        u.note(RetryAt::Unknown);
+        a.merge(u);
+        assert_eq!(a.earliest(), None);
+    }
+
+    #[test]
+    fn no_capacity_carries_when_the_earliest_skipped_target_frees_up() {
+        let (r, clock) = router();
+        let c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "a"
+            provider = "claude_code"
+            [[accounts]]
+            id = "b"
+            provider = "claude_code"
+            [[accounts]]
+            id = "c"
+            provider = "claude_code"
+            enabled = false
+
+            [[api_providers]]
+            id = "api"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+
+            [[models]]
+            model = "claude-opus-5-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code" }
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["api"] }
+            "#,
+        )
+        .unwrap();
+        let now = r.now();
+        let secs = Duration::seconds;
+        // a: account lock 20s, and a 40s pair lock: free once both end.
+        r.observe_rejection("acct:a", LockKind::Transient, Some(secs(20)), None, "429");
+        r.observe_rejection(
+            &account_model_key("a", M),
+            LockKind::Transient,
+            Some(secs(40)),
+            None,
+            "429",
+        );
+        // b: a 12s lock. c: disabled (never, ignored). api: a 30s model lock.
+        r.observe_rejection("acct:b", LockKind::Transient, Some(secs(12)), None, "429");
+        r.observe_rejection(
+            &api_model_key("api", M),
+            LockKind::Transient,
+            Some(secs(30)),
+            None,
+            "429",
+        );
+        let retry_at = |r: &ModelPoolRouter| match r.plan(&c, M, None) {
+            Err(RouteError::NoCapacity { retry_at, .. }) => retry_at,
+            other => panic!("expected no capacity, got {other:?}"),
+        };
+        assert_eq!(retry_at(&r), Some(now + secs(12)));
+        // b frees up: it is planned, so the plan carries the other skips.
+        clock.advance(secs(13));
+        let plan = r.plan(&c, M, None).unwrap();
+        assert_eq!(plan.chain(), vec!["acct:b"]);
+        assert_eq!(
+            plan.skipped_retry,
+            vec![
+                ("acct:a".to_string(), RetryAt::At(now + secs(40))),
+                ("acct:c".to_string(), RetryAt::Never),
+                ("api:api".to_string(), RetryAt::At(now + secs(30))),
+            ]
+        );
+        assert_eq!(
+            plan.skipped_retry_floor(|k| k != "api:api").earliest(),
+            Some(now + secs(40))
+        );
+        // Never serialized: plan views are unchanged.
+        let json = serde_json::to_value(&plan).unwrap();
+        assert!(json.get("skipped_retry").is_none(), "{json}");
+
+        // b runs out of its 5h window with no known reset: unknown, so no
+        // time at all.
+        let mut q = r.quotas().get("b").unwrap();
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            100.0,
+            None,
+        ));
+        r.quotas().upsert(q.clone());
+        assert_eq!(retry_at(&r), None);
+        // With a known reset 10s out: the earlier of that and the locks.
+        let reset = r.now() + secs(10);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            100.0,
+            Some(reset),
+        ));
+        r.quotas().upsert(q);
+        assert_eq!(retry_at(&r), Some(reset));
+        // An error without a time serializes as before.
+        let Err(e) = r.plan(&c, M, None) else {
+            panic!("expected no capacity")
+        };
+        let json = serde_json::to_value(&e).unwrap();
+        assert!(json.to_string().contains("retry_at"), "{json}");
+        let none = RouteError::NoCapacity {
+            model: M.into(),
+            skipped: Vec::new(),
+            retry_at: None,
+        };
+        let json = serde_json::to_value(&none).unwrap();
+        assert!(!json.to_string().contains("retry_at"), "{json}");
+    }
+
+    #[test]
     fn client_message_names_only_the_requested_model() {
         let e = RouteError::NoCapacity {
             model: "canonical-secret".into(),
             skipped: vec![("acct:a".into(), "DISABLED".into())],
+            retry_at: None,
         };
         let client = e.client_message("public-alias");
         assert_eq!(

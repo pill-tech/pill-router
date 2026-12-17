@@ -19,7 +19,8 @@ use crate::canonical::{
 };
 use crate::dialect;
 use crate::engine::{
-    DEFAULT_TRANSIENT_LOCK_SECS, auth_headers, json_response, reference_pricing, retry_hint,
+    DEFAULT_TRANSIENT_LOCK_SECS, auth_headers, json_response, local_retry_after, reference_pricing,
+    retry_hint,
 };
 use crate::state::{AccountLock, ProxyState};
 
@@ -843,8 +844,10 @@ pub async fn handle_images(
         Err(RouteError::UnknownModel(m)) => {
             return err(StatusCode::NOT_FOUND, &format!("unknown model `{m}`"));
         }
-        Err(e @ RouteError::NoCapacity { .. }) => {
-            return err(StatusCode::SERVICE_UNAVAILABLE, &e.client_message(&model));
+        Err(e @ RouteError::NoCapacity { retry_at, .. }) => {
+            let mut resp = err(StatusCode::SERVICE_UNAVAILABLE, &e.client_message(&model));
+            local_retry_after(&mut resp, retry_at, state.router.now());
+            return resp;
         }
     };
     if let Some(msg) = state.plan_subscription_refusal(&plan) {

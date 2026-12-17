@@ -384,6 +384,7 @@ impl AccountQuota {
             family_reset: None,
             exhausted_short_window_only: false,
             short_window_remaining_pct: None,
+            eligible_again_at: None,
             buckets: keys.clone(),
         };
         if self.needs_signin {
@@ -395,8 +396,15 @@ impl AccountQuota {
         }
         let mut short_exhausted = false;
         let mut long_exhausted = false;
+        // When every exhausted bucket is fresh again (the latest of their
+        // resets), and whether that time is unknown (an exhausted bucket with
+        // no reset ahead) or never comes (a cause no clock lifts).
+        let mut again: Option<DateTime<Utc>> = None;
+        let mut again_unknown = false;
+        let mut never = self.needs_signin || self.validation_required;
         for key in &keys {
             let Some(b) = self.bucket(key) else { continue };
+            never |= !b.eligible;
             if !b.eligible && e.eligible {
                 e.eligible = false;
                 e.reason = Some(
@@ -419,6 +427,10 @@ impl AccountQuota {
                     short_exhausted = true;
                 } else {
                     long_exhausted = true;
+                }
+                match b.resets_at.filter(|r| *r > now) {
+                    Some(r) => again = Some(again.map_or(r, |a| a.max(r))),
+                    None => again_unknown = true,
                 }
                 if e.eligible {
                     e.eligible = false;
@@ -444,11 +456,15 @@ impl AccountQuota {
             None
         };
         if let Some(fam) = missing {
+            never = true;
             e.remaining_pct = 0.0;
             if e.eligible {
                 e.eligible = false;
                 e.reason = Some(format!("INELIGIBLE:{fam}"));
             }
+        }
+        if !e.eligible && !never && !again_unknown {
+            e.eligible_again_at = again;
         }
         e
     }
@@ -479,6 +495,13 @@ pub struct Eligibility {
     /// `None` when it draws from none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_window_remaining_pct: Option<f64>,
+    /// When an account out only on exhausted quota can serve the model
+    /// again: the latest reset among the buckets exhausted at `now`. `None`
+    /// while it is eligible, when an exhausted bucket has no reset ahead
+    /// (unknown), or when something no reset lifts keeps it out too
+    /// (sign-in, validation, an ineligible bucket or a missing family).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligible_again_at: Option<DateTime<Utc>>,
     pub buckets: Vec<BucketKey>,
 }
 
@@ -1816,6 +1839,74 @@ mod tests {
         let keys = q.buckets_for("claude-fable-5-2");
         assert_eq!(keys.len(), 3);
         assert_eq!(q.buckets_for("claude-opus-5-5").len(), 2);
+    }
+
+    #[test]
+    fn eligible_again_at_is_the_latest_reset_of_the_exhausted_buckets() {
+        let t = now();
+        let five = BucketKey::new(BucketKind::FiveHour);
+        let week = BucketKey::new(BucketKind::SevenDay);
+        let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, t);
+        // Eligible: nothing to wait for.
+        q.upsert_bucket(QuotaBucket::new(
+            five.clone(),
+            40.0,
+            Some(t + Duration::hours(1)),
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            week.clone(),
+            40.0,
+            Some(t + Duration::days(2)),
+        ));
+        let e = q.eligibility("claude-opus-5-5", t);
+        assert!(e.eligible);
+        assert_eq!(e.eligible_again_at, None);
+        // One exhausted bucket: its reset.
+        q.upsert_bucket(QuotaBucket::new(
+            five.clone(),
+            100.0,
+            Some(t + Duration::hours(1)),
+        ));
+        let e = q.eligibility("claude-opus-5-5", t);
+        assert!(!e.eligible);
+        assert_eq!(e.eligible_again_at, Some(t + Duration::hours(1)));
+        // Two exhausted buckets: the later reset, whichever names the reason.
+        q.upsert_bucket(QuotaBucket::new(
+            week.clone(),
+            100.0,
+            Some(t + Duration::days(2)),
+        ));
+        let e = q.eligibility("claude-opus-5-5", t);
+        assert!(e.reason.as_deref().unwrap().starts_with("EXHAUSTED:"));
+        assert_eq!(e.eligible_again_at, Some(t + Duration::days(2)));
+        // An exhausted bucket with no reset ahead: unknown.
+        q.upsert_bucket(QuotaBucket::new(week.clone(), 100.0, None));
+        let e = q.eligibility("claude-opus-5-5", t);
+        assert!(!e.eligible);
+        assert_eq!(e.eligible_again_at, None);
+        // A reset already passed counts as fresh, not as exhausted.
+        q.upsert_bucket(QuotaBucket::new(
+            week.clone(),
+            100.0,
+            Some(t - Duration::minutes(1)),
+        ));
+        let e = q.eligibility("claude-opus-5-5", t);
+        assert_eq!(e.eligible_again_at, Some(t + Duration::hours(1)));
+        // Ineligible (no reset lifts it), even alongside an exhausted bucket.
+        let mut off = QuotaBucket::new(week.clone(), 0.0, Some(t + Duration::days(2)));
+        off.eligible = false;
+        off.ineligible_reason = Some(PLAN_NOT_INCLUDED.to_string());
+        q.upsert_bucket(off);
+        let e = q.eligibility("claude-opus-5-5", t);
+        assert!(!e.eligible);
+        assert_eq!(e.eligible_again_at, None);
+        // Needing sign-in is never lifted by a reset either.
+        let mut q = AccountQuota::new("b", SubscriptionProvider::ClaudeCode, t);
+        q.upsert_bucket(QuotaBucket::new(five, 100.0, Some(t + Duration::hours(1))));
+        q.needs_signin = true;
+        let e = q.eligibility("claude-opus-5-5", t);
+        assert!(!e.eligible);
+        assert_eq!(e.eligible_again_at, None);
     }
 
     #[test]

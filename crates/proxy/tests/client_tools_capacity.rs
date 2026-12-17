@@ -272,6 +272,74 @@ async fn locked_oauth_account_beside_acp_only_one_is_503_not_400() {
     }
 }
 
+/// `(Retry-After, retry-after-ms)` when both are sent.
+fn retry_hint(hd: &HeaderMap) -> Option<(u64, u64)> {
+    let get = |n: &str| {
+        hd.get(n)
+            .map(|v| v.to_str().unwrap().parse::<u64>().unwrap())
+    };
+    match (get("retry-after"), get("retry-after-ms")) {
+        (Some(s), Some(ms)) => Some((s, ms)),
+        (None, None) => None,
+        other => panic!("both or neither: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_client_tools_503_names_when_a_tool_capable_target_frees_up() {
+    // The ACP-only account is free but cannot run the tools: only the
+    // locked HTTP OAuth account counts.
+    let (anthropic, rec, _) = anthropic_mock().await;
+    let h = harness(&anthropic, true, None);
+    let now = h.router.now();
+    h.router.locks().observe_rejection(
+        "acct:oauth-acct",
+        LockKind::Transient,
+        now,
+        now + Duration::seconds(7),
+        PRIVATE_REASON,
+    );
+    let (st, hd, body) = ask(&h).await;
+    assert_retryable_503(&h, st, &body, "acct:oauth-acct", PRIVATE_REASON);
+    let (s, ms) = retry_hint(&hd).expect("a hint");
+    assert_eq!(s, 7, "{ms}");
+    assert!((6000..=7000).contains(&ms), "{ms}");
+    assert_eq!(rec.count(), 0);
+
+    // The HTTP OAuth account is tried and fails (locked 5s); the ACP-only
+    // account, locked for less, cannot run the tools: its earlier end is no
+    // hint for this request's generic 503.
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    let h = harness(&anthropic, true, None);
+    *fail.lock().unwrap() = Some((
+        500,
+        json!({"type": "error", "error": {"type": "api_error", "message": "boom"}}),
+    ));
+    let now = h.router.now();
+    h.router.locks().observe_rejection(
+        "acct:acp-acct",
+        LockKind::Transient,
+        now,
+        now + Duration::seconds(2),
+        PRIVATE_REASON,
+    );
+    let (st, hd, body) = ask(&h).await;
+    assert_eq!(st, 503, "{body}");
+    assert!(body.contains("every target failed"), "{body}");
+    assert_eq!(rec.count(), 1);
+    let (s, ms) = retry_hint(&hd).expect("a hint");
+    assert_eq!(s, 5, "{ms}");
+    assert!((4000..=5000).contains(&ms), "{ms}");
+
+    // Locked an hour: past the cap, no hint.
+    let (anthropic, _, _) = anthropic_mock().await;
+    let h = harness(&anthropic, true, None);
+    lock(&h, "acct:oauth-acct", LockKind::Transient, PRIVATE_REASON);
+    let (st, hd, body) = ask(&h).await;
+    assert_retryable_503(&h, st, &body, "acct:oauth-acct", PRIVATE_REASON);
+    assert_eq!(retry_hint(&hd), None);
+}
+
 #[tokio::test]
 async fn locked_api_tier_beside_acp_only_account_is_503_not_400() {
     for kind in [LockKind::Transient, LockKind::Hard] {

@@ -813,6 +813,20 @@ impl ApiProviderPool {
         }
     }
 
+    /// When the open breaker of upstream `model` on the provider lets a
+    /// request through again; `None` when it is not open with a known end
+    /// still ahead (closed, half-open, or an open one already due).
+    pub fn breaker_open_until(&self, id: &str, model: &str) -> Option<DateTime<Utc>> {
+        let now = self.now();
+        self.rt
+            .lock()
+            .get(id)
+            .and_then(|r| r.breakers.get(model))
+            .filter(|b| b.state == BreakerState::Open)
+            .and_then(|b| b.open_until)
+            .filter(|u| *u > now)
+    }
+
     /// Stored breaker state of upstream `model` on the provider.
     pub fn breaker_state(&self, id: &str, model: &str) -> BreakerState {
         self.rt
@@ -1184,6 +1198,25 @@ mod tests {
             pool.now(),
         );
         assert_eq!(health.breaker, BreakerState::HalfOpen);
+    }
+
+    #[test]
+    fn breaker_open_until_reports_only_an_open_breaker_still_ahead() {
+        let (pool, clock, p) = pool();
+        assert_eq!(pool.breaker_open_until(ID, "m"), None, "no breaker");
+        // Threshold 1, 30s cooldown: the first failure opens it.
+        pool.record_failure(&p, "m");
+        let until = pool.now() + Duration::seconds(30);
+        assert_eq!(pool.breaker_open_until(ID, "m"), Some(until));
+        assert_eq!(pool.breaker_open_until(ID, "other"), None, "per model");
+        // Due: the next admission probes it, so no end time is reported.
+        clock.advance(Duration::seconds(30));
+        assert_eq!(pool.breaker_open_until(ID, "m"), None);
+        let _probe = pool.admit(&p, "m", 0.0).expect("half-open probe");
+        assert_eq!(pool.breaker_open_until(ID, "m"), None, "half-open");
+        // An open breaker with no end time has none to report either.
+        force_open_without_end(&pool, ID, "n");
+        assert_eq!(pool.breaker_open_until(ID, "n"), None);
     }
 
     #[test]
