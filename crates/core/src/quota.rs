@@ -452,6 +452,30 @@ impl AccountQuota {
         }
         e
     }
+
+    /// When this account can serve `model` again, if it is out only because
+    /// windows the model draws from are used up and each of them names its
+    /// reset: the latest of those resets. `None` when it can serve now, or is
+    /// out for any other reason (sign-in, validation, a plan exclusion, no
+    /// window for the model, a used-up window with no known reset).
+    pub fn serves_again_at(&self, model: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if self.needs_signin || self.validation_required {
+            return None;
+        }
+        let mut latest: Option<DateTime<Utc>> = None;
+        for key in &self.buckets_for(model) {
+            let Some(b) = self.bucket(key) else { continue };
+            if !b.eligible {
+                return None;
+            }
+            if b.exhausted_at(now) {
+                // `exhausted_at` already treats a passed reset as fresh.
+                let r = b.resets_at?;
+                latest = Some(latest.map_or(r, |l| l.max(r)));
+            }
+        }
+        latest
+    }
 }
 
 fn min_opt(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {

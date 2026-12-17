@@ -16,7 +16,7 @@ use pill_router_core::quota::{
 use pill_router_core::routing::{
     AffinityDecision, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind,
     MODEL_UNSUPPORTED, PlannedTierKind, RouteError, RoutePlan, SessionGuard, SessionKey,
-    TierTarget, UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key,
+    SkipClears, TierTarget, UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key,
     session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
@@ -47,7 +47,8 @@ use crate::oauth::{
 };
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
-    CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, sanitize_credit_message,
+    CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, SkipReason,
+    sanitize_credit_message,
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::sse::SseParser;
@@ -4814,6 +4815,79 @@ fn empty_completion_response(
     resp
 }
 
+/// Longest `Retry-After` a local `503` carries. A longer wait (a used-up
+/// quota window, a long hard lock) is no retry hint, so none is sent.
+pub(crate) const MAX_LOCAL_RETRY_AFTER_SECS: i64 = 300;
+
+/// `Retry-After` seconds from `now` until `at`: rounded up, at least 1, and
+/// `None` past [`MAX_LOCAL_RETRY_AFTER_SECS`].
+pub(crate) fn local_retry_after_secs(now: DateTime<Utc>, at: DateTime<Utc>) -> Option<i64> {
+    let ms = (at - now).num_milliseconds().max(0);
+    let secs = ((ms + 999) / 1000).max(1);
+    (secs <= MAX_LOCAL_RETRY_AFTER_SECS).then_some(secs)
+}
+
+/// Add `Retry-After` to a local `503` when the targets that could serve are
+/// all out until a known time `at` within the cap. The body is untouched.
+fn with_local_retry_after(
+    state: &ProxyState,
+    mut resp: Response,
+    at: Option<DateTime<Utc>>,
+) -> Response {
+    if let Some(secs) = at.and_then(|at| local_retry_after_secs(state.router.now(), at)) {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    }
+    resp
+}
+
+/// When a request that just failed on every target may be retried: the
+/// earliest time one of the route's targets may serve again, if every
+/// target that could is out (locked, or its breaker open) until a known
+/// time. `None` when one may serve now or is out for an unknown time. Read
+/// from a dry-run plan taken now, so the locks the failures just installed
+/// (with any upstream `Retry-After` folded in) are what it reports.
+fn retry_at_after_failures(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    model: &str,
+) -> Option<DateTime<Utc>> {
+    let plan = match state.router.plan_readonly(cfg, model, None) {
+        Err(RouteError::NoCapacity { retry_at, .. }) => return retry_at,
+        Err(RouteError::UnknownModel(_)) => return None,
+        Ok(plan) => plan,
+    };
+    let mut clears = SkipClears::Never;
+    for tier in &plan.tiers {
+        match &tier.kind {
+            PlannedTierKind::Subscription { candidates, .. } => {
+                if !candidates.is_empty() {
+                    return None;
+                }
+            }
+            PlannedTierKind::Api { providers } => {
+                for id in providers {
+                    let p = cfg.api_provider(id)?;
+                    let upstream = p.upstream_model(&plan.model);
+                    clears = clears.and(match state.pool.peek_available(p, upstream) {
+                        Ok(()) => return None,
+                        Err(SkipReason::BreakerOpen) => state
+                            .pool
+                            .breaker_open_until(&p.id, upstream)
+                            .map_or(SkipClears::Unknown, SkipClears::At),
+                        // Disabled, over a spend cap or keyless: no hint here.
+                        Err(_) => SkipClears::Never,
+                    });
+                }
+            }
+        }
+    }
+    let skipped: Vec<_> = plan.tiers.iter().flat_map(|t| t.skipped.clone()).collect();
+    clears
+        .and(state.router.skips_clear_at(cfg, model, &skipped))
+        .at()
+}
+
 /// Run the full failover loop for one request.
 pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     let guard = state.inflight.enter();
@@ -4847,7 +4921,13 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         Err(RouteError::UnknownModel(m)) => {
             return unknown_model_response(state, client, &m);
         }
-        Err(ref e @ RouteError::NoCapacity { ref skipped, .. }) => {
+        Err(
+            ref e @ RouteError::NoCapacity {
+                ref skipped,
+                retry_at,
+                ..
+            },
+        ) => {
             if let Some(reason) = model_unsupported_everywhere(skipped, &[], &HashMap::new()) {
                 // Every account's plan recently refused this model (and
                 // nothing else is enabled): the same 400 as the refusal
@@ -4863,12 +4943,13 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 "no_capacity",
                 &e.to_string(),
             );
-            return error_response(
+            let resp = error_response(
                 client,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overloaded_error",
                 &e.client_message(&ctx.model),
             );
+            return with_local_retry_after(state, resp, retry_at);
         }
     };
     log_affinity(&plan, ctx.session.as_ref());
@@ -5283,12 +5364,16 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     if credit.any() {
         return credit.response(client, &last);
     }
-    error_response(
+    let resp = error_response(
         client,
         StatusCode::SERVICE_UNAVAILABLE,
         "overloaded_error",
         &format!("every target failed; last error: {last}"),
-    )
+    );
+    // The upstream's own `Retry-After` is never passed through: the lock it
+    // set already carries it.
+    let retry_at = retry_at_after_failures(state, &cfg, &ctx.model);
+    with_local_retry_after(state, resp, retry_at)
 }
 
 /// Message for an empty completion log line. Only an HTTP `upstream` body

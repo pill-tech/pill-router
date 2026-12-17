@@ -167,6 +167,40 @@ pub fn skip_is_harness_rejection(why: &str) -> bool {
             == Some(HARNESS_MODEL_REJECTED)
 }
 
+/// When a target a plan skipped (or a set of them) may serve again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipClears {
+    /// Not without an operator's change: no retry hint to give.
+    Never,
+    /// Once this time has passed.
+    At(DateTime<Utc>),
+    /// At some time nobody knows (it may be any moment).
+    Unknown,
+}
+
+impl SkipClears {
+    /// When the first of two sets of targets may serve again: the earlier
+    /// known time; unknown if either is; never only if both are.
+    pub fn and(self, other: SkipClears) -> SkipClears {
+        match (self, other) {
+            (SkipClears::Unknown, _) | (_, SkipClears::Unknown) => SkipClears::Unknown,
+            (SkipClears::At(a), SkipClears::At(b)) => SkipClears::At(a.min(b)),
+            (SkipClears::At(t), SkipClears::Never) | (SkipClears::Never, SkipClears::At(t)) => {
+                SkipClears::At(t)
+            }
+            (SkipClears::Never, SkipClears::Never) => SkipClears::Never,
+        }
+    }
+
+    /// The retry hint: a known time only.
+    pub fn at(self) -> Option<DateTime<Utc>> {
+        match self {
+            SkipClears::At(t) => Some(t),
+            SkipClears::Never | SkipClears::Unknown => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutePlan {
     pub model: String,
@@ -206,6 +240,12 @@ pub enum RouteError {
     NoCapacity {
         model: String,
         skipped: Vec<(String, String)>,
+        /// When the first skipped target may serve again, if every target
+        /// that ever could is out only until a known time (see
+        /// [`ModelPoolRouter::skips_clear_at`]). `None` when one is out for
+        /// an unknown time, or none could ever serve.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<DateTime<Utc>>,
     },
 }
 
@@ -376,6 +416,95 @@ impl ModelPoolRouter {
         self.resolve_route(cfg, model)?
             .route
             .harness_model_for(account)
+    }
+
+    /// When the first of `skipped` (a plan's skips for route `model`, as
+    /// [`PlannedTier::skipped`] names them) may serve again: the earliest
+    /// known end of a lock or used-up quota window. Unknown when any of them
+    /// is out for an unknown time (a used-up window with no known reset, a
+    /// broken account a probe may clear); never when none of them could
+    /// serve without an operator's change (disabled, resting, a missing
+    /// provider, a plan or harness that refuses the model, a sign-in).
+    pub fn skips_clear_at(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        skipped: &[(String, String)],
+    ) -> SkipClears {
+        let Some(resolved) = self.resolve_route(cfg, model) else {
+            return SkipClears::Unknown;
+        };
+        self.skips_clear_at_inner(cfg, &resolved.route.model, skipped, self.clock.now())
+    }
+
+    fn skips_clear_at_inner(
+        &self,
+        cfg: &RouterConfig,
+        canonical: &str,
+        skipped: &[(String, String)],
+        now: DateTime<Utc>,
+    ) -> SkipClears {
+        skipped.iter().fold(SkipClears::Never, |acc, (key, why)| {
+            acc.and(self.skip_clears(cfg, canonical, key, why, now))
+        })
+    }
+
+    /// When the target `key`, skipped for `why`, may serve route
+    /// `canonical` again.
+    fn skip_clears(
+        &self,
+        cfg: &RouterConfig,
+        canonical: &str,
+        key: &str,
+        why: &str,
+        now: DateTime<Utc>,
+    ) -> SkipClears {
+        if why == DISABLED || why == RESTING || why == UNKNOWN_TARGET {
+            return SkipClears::Never;
+        }
+        if why.starts_with(MODEL_UNSUPPORTED) {
+            return SkipClears::Never;
+        }
+        if why.starts_with(BROKEN) {
+            return SkipClears::Unknown;
+        }
+        // The latest end of the target-wide lock and the lock on this model:
+        // the target serves again only once both have run out.
+        let lock_until = |keys: [String; 2]| {
+            keys.iter()
+                .filter_map(|k| self.locks.get(k, now))
+                .map(|l| l.until)
+                .max()
+        };
+        if let Some(id) = key.strip_prefix("api:") {
+            let Some(p) = cfg.api_provider(id) else {
+                return SkipClears::Never;
+            };
+            return match lock_until([api_key(id), api_model_key(id, p.upstream_model(canonical))]) {
+                Some(t) => SkipClears::At(t),
+                None => SkipClears::Unknown,
+            };
+        }
+        let Some(acct) = key.strip_prefix("acct:").and_then(|id| cfg.account(id)) else {
+            return SkipClears::Unknown;
+        };
+        let locked = lock_until([
+            account_key(&acct.id),
+            account_model_key(&acct.id, canonical),
+        ]);
+        if why.starts_with("LOCKED:") {
+            return locked.map_or(SkipClears::Unknown, SkipClears::At);
+        }
+        // Out of quota: back once every used-up window has reset and any
+        // lock has run out too.
+        let quota = crate::quota::with_plan_exclusions(acct, self.quotas.get(&acct.id), now);
+        match quota.and_then(|q| q.serves_again_at(canonical, now)) {
+            Some(t) => SkipClears::At(locked.map_or(t, |l| l.max(t))),
+            None if why.starts_with("EXHAUSTED:") => SkipClears::Unknown,
+            // Signed out, validation, a plan exclusion or no quota for the
+            // model at all: only an operator brings it back.
+            None => SkipClears::Never,
+        }
     }
 
     pub fn quotas(&self) -> &Arc<QuotaGraph> {
@@ -821,10 +950,14 @@ impl ModelPoolRouter {
         }
 
         if tiers.iter().all(PlannedTier::is_empty) {
-            let skipped = tiers.iter().flat_map(|t| t.skipped.clone()).collect();
+            let skipped: Vec<_> = tiers.iter().flat_map(|t| t.skipped.clone()).collect();
+            let retry_at = self
+                .skips_clear_at_inner(cfg, &canonical, &skipped, now)
+                .at();
             return Err(RouteError::NoCapacity {
                 model: canonical,
                 skipped,
+                retry_at,
             });
         }
 
@@ -1418,6 +1551,109 @@ mod tests {
         assert_eq!(plan.chain(), vec!["acct:b", "acct:c", "acct:a", "api:api"]);
     }
 
+    /// Lock `key` from now for `secs`, as a rejection would.
+    fn lock_for(r: &ModelPoolRouter, key: &str, kind: LockKind, secs: i64) {
+        let now = r.now();
+        r.locks()
+            .observe_rejection(key, kind, now, now + Duration::seconds(secs), "x");
+    }
+
+    /// Use up `kind` on `account`, resetting at `reset`.
+    fn exhaust(r: &ModelPoolRouter, account: &str, kind: BucketKind, reset: Option<i64>) {
+        let mut q = r.quotas().get(account).unwrap();
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(kind),
+            100.0,
+            reset.map(|s| r.now() + Duration::seconds(s)),
+        ));
+        r.quotas().upsert(q);
+    }
+
+    fn retry_at(r: &ModelPoolRouter, c: &RouterConfig) -> Option<DateTime<Utc>> {
+        match r.plan(c, M, None) {
+            Err(RouteError::NoCapacity { retry_at, .. }) => retry_at,
+            other => panic!("expected no capacity, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_capacity_names_when_the_first_target_serves_again() {
+        let c = cfg();
+        let (r, _) = router();
+        let api_model = api_model_key("api", M);
+        // a: a 3s pair lock; b: a 2min window behind a 4min lock; c: a
+        // model its plan refuses (never); api: a 10s pair lock.
+        lock_for(&r, &account_model_key("a", M), LockKind::Transient, 3);
+        exhaust(&r, "b", BucketKind::FiveHour, Some(120));
+        lock_for(&r, "acct:b", LockKind::Hard, 240);
+        lock_for(&r, &account_model_key("c", M), LockKind::Hard, 300);
+        lock_for(&r, &api_model, LockKind::Transient, 10);
+        assert_eq!(retry_at(&r, &c), Some(r.now() + Duration::seconds(3)));
+        assert_eq!(
+            r.skips_clear_at(
+                &c,
+                "opus",
+                &[("acct:b".into(), "EXHAUSTED:five_hour".into())]
+            ),
+            SkipClears::At(r.now() + Duration::seconds(240))
+        );
+
+        // a signs out (never, without an operator): the next one is api.
+        r.quotas().set_flags("a", Some(true), None);
+        assert_eq!(retry_at(&r, &c), Some(r.now() + Duration::seconds(10)));
+
+        // A used-up window with no known reset may come back any moment:
+        // no hint at all, whatever the others say.
+        exhaust(&r, "a", BucketKind::SevenDay, None);
+        r.quotas().set_flags("a", Some(false), None);
+        assert_eq!(retry_at(&r, &c), None);
+    }
+
+    #[test]
+    fn no_capacity_with_nothing_that_could_ever_serve_names_no_time() {
+        let c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "a"
+            provider = "claude_code"
+            enabled = false
+            [[api_providers]]
+            id = "api"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            [[models]]
+            model = "claude-opus-5-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code" }
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["api"] }
+            "#,
+        )
+        .unwrap();
+        let (r, _) = router();
+        lock_for(&r, "api:api", LockKind::Transient, 2);
+        // A disabled account never serves: the lock alone sets the time.
+        assert_eq!(retry_at(&r, &c), Some(r.now() + Duration::seconds(2)));
+        // A provider-wide lock and a longer one on the model: both must end.
+        lock_for(&r, &api_model_key("api", M), LockKind::Transient, 6);
+        assert_eq!(retry_at(&r, &c), Some(r.now() + Duration::seconds(6)));
+    }
+
+    #[test]
+    fn skip_clears_combines_known_times_and_unknowns() {
+        let t = t0();
+        let later = t + Duration::seconds(5);
+        use SkipClears::*;
+        assert_eq!(Never.and(Never), Never);
+        assert_eq!(Never.and(At(t)), At(t));
+        assert_eq!(At(later).and(At(t)), At(t));
+        assert_eq!(At(t).and(Unknown), Unknown);
+        assert_eq!(Unknown.and(Never), Unknown);
+        assert_eq!(At(t).at(), Some(t));
+        assert_eq!(Never.at(), None);
+        assert_eq!(Unknown.at(), None);
+    }
+
     #[test]
     fn five_hour_exhaustion_spills_to_next_account() {
         let (r, _) = router();
@@ -1626,6 +1862,7 @@ mod tests {
         let e = RouteError::NoCapacity {
             model: "canonical-secret".into(),
             skipped: vec![("acct:a".into(), "DISABLED".into())],
+            retry_at: None,
         };
         let client = e.client_message("public-alias");
         assert_eq!(

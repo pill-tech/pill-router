@@ -813,6 +813,16 @@ impl ApiProviderPool {
         }
     }
 
+    /// When the open breaker of upstream `model` on the provider lets a
+    /// probe through again; `None` unless it is open now with a known end.
+    pub fn breaker_open_until(&self, id: &str, model: &str) -> Option<DateTime<Utc>> {
+        let now = self.now();
+        let g = self.rt.lock();
+        let b = g.get(id)?.breakers.get(model)?;
+        let until = b.open_until?;
+        (b.state == BreakerState::Open && until > now).then_some(until)
+    }
+
     /// Stored breaker state of upstream `model` on the provider.
     pub fn breaker_state(&self, id: &str, model: &str) -> BreakerState {
         self.rt
