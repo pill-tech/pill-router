@@ -4592,12 +4592,28 @@ async fn a_credential_that_cannot_be_read_lets_the_report_act_as_before() {
 }
 
 /// Everything logged on this thread while the guard lives (all levels).
+///
+/// One global subscriber writes each event to its own thread's capture, if
+/// any: a scoped (`set_default`) subscriber per test is unreliable here, as
+/// a parallel test can register a callsite while none is live and its
+/// cached interest then hides the event.
 #[derive(Clone, Default)]
 struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
-impl std::io::Write for LogCapture {
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<LogCapture>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Writes to the calling thread's [`LogCapture`], else nowhere.
+struct ThreadWriter;
+
+impl std::io::Write for ThreadWriter {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().extend_from_slice(b);
+        CAPTURE.with(|c| {
+            if let Some(cap) = c.borrow().as_ref() {
+                cap.0.lock().extend_from_slice(b);
+            }
+        });
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -4605,22 +4621,29 @@ impl std::io::Write for LogCapture {
     }
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
-    type Writer = LogCapture;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
+/// Ends this thread's capture.
+struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE.with(|c| c.borrow_mut().take());
     }
 }
 
 impl LogCapture {
-    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+    fn start() -> (Self, CaptureGuard) {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let sub = tracing_subscriber::fmt()
+                .with_writer(|| ThreadWriter)
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(sub).expect("one global subscriber");
+        });
         let cap = Self::default();
-        let sub = tracing_subscriber::fmt()
-            .with_writer(cap.clone())
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .finish();
-        (cap.clone(), tracing::subscriber::set_default(sub))
+        CAPTURE.with(|c| *c.borrow_mut() = Some(cap.clone()));
+        (cap, CaptureGuard)
     }
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock()).to_string()
