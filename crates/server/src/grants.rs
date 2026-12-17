@@ -30,12 +30,18 @@
 //! to.
 //!
 //! Every lease also remembers a non-reversible, in-memory stamp of the
-//! credential its token came from ([`CredentialStamp`]). Feedback naming a
-//! token leased from a credential the account no longer holds (signed in
-//! again, or removed and re-added under the same id) acts only for `ok` and
-//! `usage`: anything else is answered `locked: false` and changes nothing.
-//! Feedback with no leased token (older clients) has no stamp to compare and
-//! acts as before.
+//! Google account its token came from ([`CredentialStamp`]: the account's
+//! sign-in identity when known, else its grant). Feedback naming a token
+//! leased from a different Google account than the one the account id now
+//! holds (removed and re-added, or signed in again, as someone else), or
+//! from a credential since removed, is kept only when it is a record-only
+//! `usage` report. Any other outcome (`ok` included, which would lift the
+//! new sign-in's verification flag) is answered `locked: false`, writes no
+//! ledger row and changes nothing. With a known identity, signing the same
+//! Google account in again, or a renewal that rotates the refresh token,
+//! keeps its leases' reports landing; without one, both count as another
+//! sign-in. Feedback with no leased token (older clients) has no stamp to
+//! compare and acts as before.
 //!
 //! The feedback response's `locked` is true while any lock holds the account,
 //! or the account for the reported `model`, whatever the outcome reported and
@@ -177,20 +183,33 @@ pub struct LeaseRecord {
     /// API key of the caller (`None` when the data plane is open).
     pub api_key_id: Option<String>,
     pub expires_at: DateTime<Utc>,
-    /// The credential the token was issued from: feedback on it is only
-    /// acted on while the account still holds that credential.
+    /// Whose credential the token was issued from: feedback on it is only
+    /// acted on while the account still holds that Google account's.
     pub credential: CredentialStamp,
 }
 
-/// A non-reversible, in-memory fingerprint of the credential a lease was
-/// issued from ([`grant_fingerprint`]). Never logged, stored or returned:
-/// its `Debug` shows nothing.
+/// A non-reversible, in-memory fingerprint of the Google account a lease
+/// was issued from: its sign-in identity (`account_ref`, the OIDC email,
+/// else `sub`, which sign-in also uses to tell a re-sign-in of the same
+/// account apart) when the credential names one, else its grant
+/// ([`grant_fingerprint`], which changes with every new sign-in and with a
+/// rotated refresh token). Never logged, stored or returned: its `Debug`
+/// shows nothing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CredentialStamp(u64);
 
 impl CredentialStamp {
     pub fn of(cred: &OAuthCredential) -> Self {
-        Self(grant_fingerprint(cred))
+        match cred.account_ref.as_deref().filter(|r| !r.is_empty()) {
+            Some(identity) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                // Tagged, so an identity never hashes like a grant.
+                ("account_ref", identity).hash(&mut h);
+                Self(h.finish())
+            }
+            None => Self(grant_fingerprint(cred)),
+        }
     }
 }
 
@@ -431,8 +450,7 @@ impl InvalidArgumentTracker {
 /// the table while holding it. The feedback path ([`count_invalid_argument`])
 /// takes the tracker and the table one after the other, never one inside
 /// the other, so no thread ever waits on one while holding the other. Only
-/// clears take the tracker here: an install (which a pause made under the
-/// tracker would send) returns before touching it.
+/// clears take the tracker here: an install returns before touching it.
 pub struct InvalidArgumentLockObserver {
     tracker: Arc<Mutex<InvalidArgumentTracker>>,
     clock: pill_router_core::SharedClock,
@@ -451,10 +469,14 @@ impl LockObserver for InvalidArgumentLockObserver {
     fn on_change(&self, change: LockChange<'_>) {
         match change {
             LockChange::Installed { .. } => {}
-            // Per-model keys only: an account-wide key (`acct:{id}`) never
-            // names a pair, and the tracker holds nothing for other keys.
+            // Per-model keys (`acct:{id}:{model}`) only: an account-wide key
+            // (`acct:{id}`; account ids never hold a `:`) never names a
+            // pair, and the tracker holds nothing for other keys.
             LockChange::Cleared { target, lock } => {
-                if target.starts_with("acct:") {
+                if target
+                    .strip_prefix("acct:")
+                    .is_some_and(|rest| rest.contains(':'))
+                {
                     self.tracker.lock().lock_cleared(target, lock);
                 }
             }
@@ -774,9 +796,10 @@ fn study_fields(req: &FeedbackRequest, now: DateTime<Utc>) -> StudyFields {
     }
 }
 
-/// Whether `account_id` no longer holds the credential `stamp` was taken
-/// from: replaced, or gone. A vault read that fails counts as not replaced,
-/// so the report is acted on as it would have been without a stamp.
+/// Whether `account_id` no longer holds a credential of the Google account
+/// `stamp` was taken from: another account's, or none. A vault read that
+/// fails counts as not replaced, so the report is acted on as it would have
+/// been without a stamp.
 fn credential_replaced(s: &GrantState, account_id: &str, stamp: CredentialStamp) -> bool {
     match load_vault_credential(&s.db, &s.vault, AG, account_id) {
         Ok(Some(cred)) => CredentialStamp::of(&cred) != stamp,
@@ -2315,16 +2338,17 @@ async fn feedback(
             "unknown Antigravity account",
         );
     }
-    // A token leased from a credential the account no longer holds (signed
-    // in again, or removed and re-added under the same id) says nothing
-    // about the account now: only `ok` and `usage` reports still land. The
-    // answer is the same whatever the account's state.
-    if !matches!(outcome.as_str(), "ok" | OUTCOME_USAGE)
+    // A token leased from another Google account than the one this id now
+    // holds (removed and re-added, or signed in again, as someone else)
+    // says nothing about the account now: only record-only `usage` lands.
+    // Even `ok` does not, as it would lift the new sign-in's verification
+    // flag. The answer is the same whatever the account's state.
+    if outcome != OUTCOME_USAGE
         && lease
             .as_ref()
             .is_some_and(|l| credential_replaced(&s, &account_id, l.credential))
     {
-        tracing::debug!(account = %account_id, "feedback on a replaced credential ignored");
+        tracing::debug!(account = %account_id, "feedback on another sign-in's token ignored");
         return (
             StatusCode::OK,
             axum::Json(json!({"ok": true, "account_id": account_id, "locked": false})),
@@ -3416,6 +3440,27 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(60))
                 .expect("a worker is stuck: deadlock");
         }
+    }
+
+    #[test]
+    fn the_stamp_follows_the_google_account_when_it_is_known() {
+        let cred = |refresh: &str, identity: Option<&str>| OAuthCredential {
+            access_token: "a".into(),
+            refresh_token: Some(refresh.into()),
+            account_ref: identity.map(str::to_string),
+            ..Default::default()
+        };
+        let stamp = |r: &str, i: Option<&str>| CredentialStamp::of(&cred(r, i));
+        // Same Google account, new grant (a re-sign-in or a rotation): same.
+        assert_eq!(stamp("r1", Some("x@e")), stamp("r2", Some("x@e")));
+        // Another Google account, even on the same grant: different.
+        assert_ne!(stamp("r1", Some("x@e")), stamp("r1", Some("y@e")));
+        // No identity: the grant decides.
+        assert_eq!(stamp("r1", None), stamp("r1", Some("")));
+        assert_ne!(stamp("r1", None), stamp("r2", None));
+        // An identity never stamps like a grant with the same text.
+        assert_ne!(stamp("x@e", None), stamp("r1", Some("x@e")));
+        assert_eq!(format!("{:?}", stamp("r1", None)), "CredentialStamp(..)");
     }
 
     #[test]

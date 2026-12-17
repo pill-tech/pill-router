@@ -4298,14 +4298,17 @@ async fn a_removed_accounts_reports_and_tokens_never_reach_the_account_re_added_
     assert_eq!(r.body["locked"], false, "{}", r.text);
     assert!(model_lock(&h, "ag-a").is_none());
 
-    // Sessions still on the removed account's token: every outcome but `ok`
-    // and `usage` is dropped, with the same answer whatever the state.
+    // Sessions still on the removed account's token: every outcome but
+    // `usage` is dropped, with the same answer whatever the state, and
+    // leaves no ledger row.
+    let rows = ledger(&h, "ag-a").len();
     for outcome in [
         "quota_exhausted",
         "rate_limited",
         "invalid_argument",
         "validation_required",
         "unauthorized",
+        "ok",
     ] {
         let r = h
             .feedback(
@@ -4332,14 +4335,16 @@ async fn a_removed_accounts_reports_and_tokens_never_reach_the_account_re_added_
             .is_none_or(|q| !q.validation_required),
     );
     assert!(quota_locks(&h, "ag-a").is_empty());
-    // An `ok` on the old token still lands (as it always did).
+    assert_eq!(ledger(&h, "ag-a").len(), rows, "dropped reports left a row");
+    // A record-only `usage` report on it is still kept.
     let r = h
         .feedback(
-            json!({"account_id": "ag-a", "outcome": "ok", "model": MODEL,
-                         "access_token": old}),
+            json!({"account_id": "ag-a", "outcome": "usage", "model": MODEL,
+                         "access_token": old, "usage": {"input": 5}}),
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(ledger(&h, "ag-a").len(), rows + 1);
 
     // The re-added account is granted, and its own token's reports land.
     h.s.db
@@ -4402,5 +4407,186 @@ async fn feedback_without_a_leased_token_acts_as_before_a_re_sign_in() {
         .feedback(json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL}))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+}
+
+/// Store `id`'s credential for Google account `identity` (`account_ref`),
+/// valid for an hour.
+fn store_identity(h: &H, id: &str, access: &str, refresh: &str, identity: Option<&str>) {
+    h.store_cred(
+        id,
+        &OAuthCredential {
+            access_token: access.into(),
+            refresh_token: Some(refresh.into()),
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            account_ref: identity.map(str::to_string),
+            ..Default::default()
+        },
+    );
+}
+
+/// Lease `ag-a`'s token (its project already known): the token.
+async fn lease_ag_a(h: &H) -> String {
+    h.s.db
+        .set_account_meta("ag-a", META_PROJECT_ID, "proj-123")
+        .unwrap();
+    let r = h
+        .grant(json!({"model": MODEL, "exclude_accounts": ["ag-b"]}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+    r.body["access_token"].as_str().unwrap().to_string()
+}
+
+async fn quota_exhausted_on(h: &H, token: &str) -> Resp {
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "quota_exhausted",
+                         "model": MODEL, "access_token": token}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    r
+}
+
+#[tokio::test]
+async fn an_ok_on_another_sign_ins_token_never_lifts_the_new_verification_flag() {
+    use pill_router_acp::validation::{META_VALIDATION_OBSERVED, validation_latched_at};
+    let h = harness(&["ag-a", "ag-b"]).await;
+    store_identity(&h, "ag-a", "access-x", "refresh-x", Some("x@example.com"));
+    h.store_valid("ag-b");
+    let old = lease_ag_a(&h).await;
+    // ag-a now holds another Google account, which Google wants verified.
+    store_identity(&h, "ag-a", "access-y", "refresh-y", Some("y@example.com"));
+    let r = h
+        .feedback(
+            json!({"account_id": "ag-a", "outcome": "validation_required",
+                         "reason": VERIFY_BANNER}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let settled = (Utc::now() - Duration::seconds(120)).to_rfc3339();
+    h.s.db
+        .set_account_meta("ag-a", META_VALIDATION_OBSERVED, &settled)
+        .unwrap();
+    // A session still on the first account's token says all is well.
+    let r = h
+        .feedback(json!({"account_id": "ag-a", "outcome": "ok", "access_token": old}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": false})
+    );
+    assert!(validation_latched_at(&h.s.db, "ag-a").unwrap().is_some());
+    assert!(h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+    let r = h.grant(json!({"model": MODEL})).await;
+    assert_eq!(r.body["account_id"], "ag-b", "{}", r.text);
+}
+
+#[tokio::test]
+async fn signing_the_same_google_account_in_again_keeps_old_tokens_reports_landing() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    store_identity(&h, "ag-a", "access-x1", "refresh-x1", Some("x@example.com"));
+    h.store_valid("ag-b");
+    let old = lease_ag_a(&h).await;
+    // A new sign-in of the same Google account: a new grant, same identity.
+    store_identity(&h, "ag-a", "access-x2", "refresh-x2", Some("x@example.com"));
+    let r = quota_exhausted_on(&h, &old).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+}
+
+#[tokio::test]
+async fn another_google_account_under_the_same_id_drops_old_tokens_reports() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    store_identity(&h, "ag-a", "access-x", "refresh-x", Some("x@example.com"));
+    h.store_valid("ag-b");
+    let old = lease_ag_a(&h).await;
+    store_identity(&h, "ag-a", "access-y", "refresh-y", Some("y@example.com"));
+    let rows = ledger(&h, "ag-a").len();
+    let r = quota_exhausted_on(&h, &old).await;
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": false})
+    );
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .is_none()
+    );
+    assert_eq!(ledger(&h, "ag-a").len(), rows);
+}
+
+#[tokio::test]
+async fn a_renewal_that_rotates_the_refresh_token_keeps_old_tokens_reports_landing() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    store_identity(&h, "ag-a", "access-x1", "refresh-x1", Some("x@example.com"));
+    h.store_valid("ag-b");
+    let old = lease_ag_a(&h).await;
+    // The token is about to expire: the next grant renews it, and Google
+    // rotates the refresh token.
+    h.store_cred(
+        "ag-a",
+        &OAuthCredential {
+            access_token: "access-x1".into(),
+            refresh_token: Some("refresh-x1".into()),
+            expires_at: Some(Utc::now() + Duration::seconds(60)),
+            account_ref: Some("x@example.com".into()),
+            ..Default::default()
+        },
+    );
+    h.mock.reply(
+        "refresh-x1",
+        200,
+        json!({"access_token": "access-x2", "refresh_token": "refresh-x2",
+               "expires_in": 3599, "token_type": "Bearer"}),
+    );
+    let renewed = lease_ag_a(&h).await;
+    assert_eq!(renewed, "access-x2");
+    let v = load_vault_credential(&h.s.db, &h.s.vault, AG, "ag-a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.refresh_token.as_ref().unwrap().expose(), "refresh-x2");
+    let r = quota_exhausted_on(&h, &old).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_token_whose_credential_is_gone_is_dropped() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let old = lease_ag_a(&h).await;
+    // The stored account (and its credential) is gone; the config still
+    // names it.
+    assert!(h.s.db.delete_account("ag-a").unwrap());
+    let r = quota_exhausted_on(&h, &old).await;
+    assert_eq!(
+        r.body,
+        json!({"ok": true, "account_id": "ag-a", "locked": false})
+    );
+    assert!(
+        h.s.pool
+            .locks()
+            .get(&account_key("ag-a"), Utc::now())
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_credential_that_cannot_be_read_lets_the_report_act_as_before() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let old = lease_ag_a(&h).await;
+    h.s.db
+        .set_account_credential(
+            &h.s.vault,
+            "ag-a",
+            &pill_router_core::SecretString::new("not a credential"),
+            None,
+        )
+        .unwrap();
+    assert!(load_vault_credential(&h.s.db, &h.s.vault, AG, "ag-a").is_err());
+    let r = quota_exhausted_on(&h, &old).await;
     assert_eq!(r.body["locked"], true, "{}", r.text);
 }

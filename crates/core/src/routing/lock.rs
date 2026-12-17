@@ -61,7 +61,9 @@ pub enum LockChange<'a> {
         target: &'a str,
         lock: &'a QuotaLock,
     },
-    /// A lock was removed before it ran out. `lock` is the lock removed.
+    /// A lock was removed from the table. `lock` is the lock removed: usually
+    /// still running, but a clear can also remove one that has run out and
+    /// was still kept (observers holding a clock can tell).
     Cleared {
         target: &'a str,
         lock: &'a QuotaLock,
@@ -74,9 +76,10 @@ pub enum LockChange<'a> {
     PrefixCleared { prefix: &'a str },
 }
 
-/// Told about every lock install and early release (never about a lock
-/// simply running out). Called after the table's own locks are released,
-/// so it may read the table; it must not block for long.
+/// Told about every lock install, every removal of a lock from the table,
+/// and every prefix clear ([`LockChange`]); never about a lock simply
+/// running out. Called after the table's own locks are released, so it may
+/// read the table; it must not block for long.
 pub trait LockObserver: Send + Sync {
     fn on_change(&self, change: LockChange<'_>);
 }
@@ -666,12 +669,14 @@ mod tests {
         );
     }
 
-    /// Reads the table from inside `on_change`, as the contract allows.
+    /// Reads the table (locks and streaks) from inside `on_change`, as the
+    /// contract allows.
     struct Reader(Arc<QuotaLockTable>, parking_lot::Mutex<usize>);
 
     impl LockObserver for Reader {
         fn on_change(&self, _: LockChange<'_>) {
             let _ = self.0.snapshot(t(0));
+            let _ = self.0.transient_streak("acct:a:m");
             *self.1.lock() += 1;
         }
     }
@@ -681,8 +686,26 @@ mod tests {
         let table = Arc::new(QuotaLockTable::new());
         let reader = Arc::new(Reader(table.clone(), parking_lot::Mutex::new(0)));
         table.add_observer(reader.clone());
-        table.observe_rejection("acct:a:m", LockKind::Hard, t(0), t(60), "x");
-        table.clear_prefix("acct:a:");
-        assert_eq!(*reader.1.lock(), 3);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // On its own thread, so a change sent under the table's (not
+        // reentrant) locks fails the test instead of hanging it.
+        let worker = table.clone();
+        std::thread::spawn(move || {
+            worker.record_transient("acct:a:m", t(0), t(0));
+            worker.observe_rejection("acct:a:m", LockKind::Transient, t(0), t(30), "x");
+            worker.observe_rejection("acct:a:m", LockKind::Hard, t(1), t(60), "y");
+            worker.observe_success("acct:a:m", t(5));
+            worker.observe_rejection("acct:a:m", LockKind::Hard, t(6), t(60), "z");
+            worker.clear_hard_lock("acct:a:m", t(7));
+            worker.observe_rejection("acct:a:m", LockKind::Hard, t(8), t(60), "w");
+            worker.clear("acct:a:m");
+            worker.observe_rejection("acct:a:m", LockKind::Hard, t(9), t(60), "v");
+            worker.clear_prefix("acct:a:");
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("an observer ran under the table's locks: deadlock");
+        // 5 installs (one per lock and one change), 4 removals, 1 prefix.
+        assert_eq!(*reader.1.lock(), 10);
     }
 }
