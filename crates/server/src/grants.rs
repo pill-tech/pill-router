@@ -316,8 +316,10 @@ struct InvalidArgumentEntry {
     /// When the cooldown last installed ends. Reports before then are
     /// dropped: they come from sessions leased on the account before the
     /// pause, and must not escalate the same incident. The whole entry is
-    /// forgotten the moment the pair's lock is cleared (a sign-in or the
-    /// account's removal; see [`InvalidArgumentLockObserver`]).
+    /// forgotten when the pair's still-running lock is cleared (a sign-in,
+    /// the account's removal, or a clean turn on the pair), or, once the
+    /// cooldown has ended, by a sign-in or removal through `PrefixCleared`;
+    /// see [`InvalidArgumentLockObserver`].
     cooling_until: Option<DateTime<Utc>>,
 }
 

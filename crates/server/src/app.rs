@@ -57,7 +57,8 @@ pub struct Services {
     /// used for the grant endpoint's Cloud Code project lookups.
     pub http: reqwest::Client,
     /// The grant feedback's `invalid_argument` counts, kept in step with the
-    /// lock table (a cleared pair lock forgets its pair).
+    /// lock table (clearing a pair's still-running lock, or a prefix over its
+    /// account, forgets it).
     pub invalid_argument: Arc<parking_lot::Mutex<crate::grants::InvalidArgumentTracker>>,
 }
 
