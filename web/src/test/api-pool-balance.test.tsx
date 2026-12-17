@@ -1,14 +1,15 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { afterEach, describe, expect, test, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type { ApiProvider, Pricing, RouteTier } from "../api/types"
 import { STRATEGIES, strategyName } from "../lib/format"
-import { Accounts, NO_PRICING, balanceBody, balanceOf } from "../views/Accounts"
+import { Accounts, NO_PRICING, PRIORITY_MAX, PRIORITY_MIN, WEIGHT_MAX, balanceBody, balanceOf } from "../views/Accounts"
 import { strategyItems } from "../views/Routes"
 import { stubFetchWithDemo, type Call } from "./fetch-demo"
 
 const JARGON = /\b(ACP|SSE|SQLite|TOML|PKCE|CSRF|SSRF|mutex)\b/
+const TYPE_NAMES = /\b(i32|u32|integer|expected)\b/
 
 afterEach(() => {
   cleanup()
@@ -73,6 +74,22 @@ describe("Custom API load balancing fields", () => {
     expect(balanceBody(null, { ...balanceOf(null), weight: 2.7, priority: 1.9 })).toEqual({ weight: 2, priority: 1 })
     expect(balanceBody(null, { ...balanceOf(null), input: -4 })).toEqual({})
   })
+
+  test("priority and weight stay inside the router's limits", () => {
+    expect(balanceBody(null, { ...balanceOf(null), priority: 3_000_000_000 })).toEqual({ priority: PRIORITY_MAX })
+    expect(balanceBody(null, { ...balanceOf(null), priority: -3_000_000_000 })).toEqual({ priority: PRIORITY_MIN })
+    expect(balanceBody(null, { ...balanceOf(null), weight: 5_000_000_000 })).toEqual({ weight: WEIGHT_MAX })
+    expect(balanceBody(null, { ...balanceOf(null), priority: PRIORITY_MIN, weight: WEIGHT_MAX })).toEqual({ priority: -2147483648, weight: 4294967295 })
+  })
+
+  test("prices are kept to six decimals, with no drift", () => {
+    const body = balanceBody(null, { ...balanceOf(null), input: 0.07500000000000001, output: 0.00025 })
+    expect(body.pricing?.input_per_mtok).toBe(0.075)
+    expect(body.pricing?.output_per_mtok).toBe(0.00025)
+    // A saved price finer than six decimals isn't resent when left alone.
+    const fine = { id: "x", weight: 1, priority: 0, pricing: { ...NO_PRICING, input_per_mtok: 0.00000025 } } as unknown as ApiProvider
+    expect(balanceBody(fine, balanceOf(fine))).toEqual({})
+  })
 })
 
 describe("Custom API drawer saves", () => {
@@ -80,6 +97,14 @@ describe("Custom API drawer saves", () => {
   const lastPut = () => calls.filter((c) => c.method === "PUT" && c.url === "/api/providers/anthropic-api").at(-1)!.body as Record<string, unknown>
   const savedProvider = async () =>
     (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === "anthropic-api")!
+
+  const base = { name: "Anthropic API", dialect: "anthropic_messages", base_url: "https://api.anthropic.com", api_keys: [], model_aliases: {} }
+  const seed = (fields: Record<string, unknown>) => demoFetch("PUT", "/api/providers/anthropic-api", { ...base, ...fields })
+
+  // Each test starts from the same saved provider, so any one passes run alone.
+  beforeEach(async () => {
+    await seed({ weight: 3, priority: 5, pricing: { input_per_mtok: 3, output_per_mtok: 15, cache_read_per_mtok: 0.3 } })
+  })
 
   async function openEdit() {
     const user = userEvent.setup()
@@ -90,8 +115,6 @@ describe("Custom API drawer saves", () => {
   }
 
   test("saving untouched keeps weight, priority and prices", async () => {
-    const base = { name: "Anthropic API", dialect: "anthropic_messages", base_url: "https://api.anthropic.com", api_keys: [], model_aliases: {} }
-    await demoFetch("PUT", "/api/providers/anthropic-api", { ...base, weight: 3, priority: 5, pricing: { input_per_mtok: 3, output_per_mtok: 15, cache_read_per_mtok: 0.3 } })
     calls = stubFetchWithDemo()
     const { user, dlg } = await openEdit()
     expect((within(dlg).getByLabelText("Priority") as HTMLInputElement).value).toBe("5")
@@ -135,8 +158,65 @@ describe("Custom API drawer saves", () => {
     }
   })
 
+  test("a typed fraction-of-a-cent price saves exactly", async () => {
+    calls = stubFetchWithDemo()
+    const { user, dlg } = await openEdit()
+    const input = within(dlg).getByLabelText("Input price, USD per 1M tokens") as HTMLInputElement
+    const output = within(dlg).getByLabelText("Output price, USD per 1M tokens") as HTMLInputElement
+    await user.clear(input)
+    await user.type(input, "0.075")
+    await user.clear(output)
+    await user.type(output, "0.00025")
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true))
+    const pricing = lastPut().pricing as Pricing
+    expect(pricing.input_per_mtok).toBe(0.075)
+    expect(pricing.output_per_mtok).toBe(0.00025)
+    expect(pricing.cache_read_per_mtok).toBe(0.3)
+    expect((await savedProvider()).pricing?.input_per_mtok).toBe(0.075)
+  })
+
+  test("a config-set price under a cent shows in full and isn't resent", async () => {
+    await seed({ pricing: { input_per_mtok: 0.00025, output_per_mtok: 0.075 } })
+    calls = stubFetchWithDemo()
+    const { user, dlg } = await openEdit()
+    expect((within(dlg).getByLabelText("Input price, USD per 1M tokens") as HTMLInputElement).value).toBe("0.00025")
+    expect((within(dlg).getByLabelText("Output price, USD per 1M tokens") as HTMLInputElement).value).toBe("0.075")
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true))
+    expect("pricing" in lastPut()).toBe(false)
+    expect((await savedProvider()).pricing?.input_per_mtok).toBe(0.00025)
+  })
+
+  test("out-of-range priority and weight are held to the router's limits", async () => {
+    calls = stubFetchWithDemo()
+    const { user, dlg } = await openEdit()
+    await user.clear(within(dlg).getByLabelText("Priority"))
+    await user.type(within(dlg).getByLabelText("Priority"), "3000000000")
+    await user.clear(within(dlg).getByLabelText("Weight"))
+    await user.type(within(dlg).getByLabelText("Weight"), "5000000000")
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true))
+    const body = lastPut()
+    expect(body.priority).toBe(PRIORITY_MAX)
+    expect(body.weight).toBe(WEIGHT_MAX)
+  })
+
   test("the demo refuses a zero weight like the router", async () => {
-    const base = { name: "Anthropic API", dialect: "anthropic_messages", base_url: "https://api.anthropic.com", api_keys: [], model_aliases: {} }
-    await expect(demoFetch("PUT", "/api/providers/anthropic-api", { ...base, weight: 0 })).rejects.toThrow(/weight must be > 0/)
+    await expect(seed({ weight: 0 })).rejects.toThrow(/weight must be > 0/)
+  })
+
+  test("the demo refuses out-of-range priority and weight in plain English", async () => {
+    for (const fields of [{ priority: 2147483648 }, { priority: -2147483649 }, { priority: 1.5 }, { weight: 4294967296 }]) {
+      const err = await seed(fields).then(
+        () => null,
+        (e: unknown) => e as Error,
+      )
+      expect(err, JSON.stringify(fields)).toBeInstanceOf(Error)
+      expect(err!.message).not.toMatch(TYPE_NAMES)
+      expect(err!.message).not.toMatch(JARGON)
+    }
+    await expect(seed({ priority: PRIORITY_MIN, weight: WEIGHT_MAX })).resolves.toBeDefined()
+    await expect(seed({ priority: PRIORITY_MAX })).resolves.toBeDefined()
   })
 })

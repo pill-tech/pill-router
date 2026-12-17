@@ -2508,7 +2508,10 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     if (!PROVIDER_ID.test(id)) throw invalid("provider id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
     if (!b.base_url) throw invalid("missing field `base_url`")
     if (b.weight !== undefined && !(Number.isInteger(b.weight) && (b.weight as number) > 0)) throw invalid(`api provider \`${id}\` weight must be > 0`)
-    if (b.priority !== undefined && !Number.isInteger(b.priority)) throw invalid("`priority` must be a whole number")
+    if (b.weight !== undefined && (b.weight as number) > 4294967295) throw invalid("Weight can be at most 4,294,967,295")
+    if (b.priority !== undefined && !(Number.isInteger(b.priority) && (b.priority as number) >= -2147483648 && (b.priority as number) <= 2147483647)) {
+      throw invalid("Priority must be a whole number from -2,147,483,648 to 2,147,483,647")
+    }
     let p = state.providers.find((x) => x.id === id)
     if (!p) {
       p = seedProvider({ id, name: String(b.name ?? id), dialect: b.dialect as ApiProvider["dialect"], base_url: String(b.base_url), daily: null, monthly: null, today: 0, month: 0, ttft: 0, aliases: {}, hint: "" })

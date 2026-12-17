@@ -454,6 +454,16 @@ export function providerSlug(s: string): string {
 /** Prices a provider has before any are set. */
 export const NO_PRICING: Pricing = { input_per_mtok: 0, output_per_mtok: 0, cache_read_per_mtok: 0, cache_write_per_mtok: 0, per_image: 0 }
 
+/** The router's limits: priority is a signed 32-bit whole number, weight an unsigned one of at least 1. */
+export const PRIORITY_MIN = -2147483648
+export const PRIORITY_MAX = 2147483647
+export const WEIGHT_MIN = 1
+export const WEIGHT_MAX = 4294967295
+/** Prices are kept to millionths of a dollar per 1M tokens. */
+const PRICE_DIGITS = 6
+const PRICE_STEP = 0.000001
+const PRICE_FORMAT: Intl.NumberFormatOptions = { maximumFractionDigits: PRICE_DIGITS }
+
 /** The drawer's load-balancing fields; an empty one means the router's default. */
 export interface Balance {
   priority: number | null
@@ -473,14 +483,16 @@ export function balanceOf(p: ApiProvider | null): Balance {
 export function balanceBody(saved: ApiProvider | null, b: Balance): Pick<ProviderBody, "priority" | "weight" | "pricing"> {
   const out: Pick<ProviderBody, "priority" | "weight" | "pricing"> = {}
   const num = (v: number | null) => (v != null && Number.isFinite(v) ? v : null)
-  const priority = Math.trunc(num(b.priority) ?? 0)
+  const whole = (v: number | null, fallback: number, min: number, max: number) => Math.min(max, Math.max(min, Math.trunc(num(v) ?? fallback)))
+  const price = (v: number | null | undefined) => Number(Math.max(0, num(v ?? null) ?? 0).toFixed(PRICE_DIGITS))
+  const priority = whole(b.priority, 0, PRIORITY_MIN, PRIORITY_MAX)
   if (priority !== (saved?.priority ?? 0)) out.priority = priority
-  const weight = Math.max(1, Math.trunc(num(b.weight) ?? 1))
+  const weight = whole(b.weight, 1, WEIGHT_MIN, WEIGHT_MAX)
   if (weight !== (saved?.weight ?? 1)) out.weight = weight
   const prices = { ...NO_PRICING, ...saved?.pricing }
-  const input = Math.max(0, num(b.input) ?? 0)
-  const output = Math.max(0, num(b.output) ?? 0)
-  if (input !== prices.input_per_mtok || output !== prices.output_per_mtok) out.pricing = { ...prices, input_per_mtok: input, output_per_mtok: output }
+  const input = price(b.input)
+  const output = price(b.output)
+  if (input !== price(prices.input_per_mtok) || output !== price(prices.output_per_mtok)) out.pricing = { ...prices, input_per_mtok: input, output_per_mtok: output }
   return out
 }
 
@@ -607,7 +619,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
           <div className="form-row">
             <Field>
               <FieldLabel>Priority</FieldLabel>
-              <NumberInput value={balance.priority} onValueChange={(v) => setBalance((b) => ({ ...b, priority: v }))} step={1}>
+              <NumberInput value={balance.priority} onValueChange={(v) => setBalance((b) => ({ ...b, priority: v }))} min={PRIORITY_MIN} max={PRIORITY_MAX} step={1}>
                 <NumberInputGroup>
                   <NumberInputControl placeholder="0" />
                 </NumberInputGroup>
@@ -616,7 +628,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
             </Field>
             <Field>
               <FieldLabel>Weight</FieldLabel>
-              <NumberInput value={balance.weight} onValueChange={(v) => setBalance((b) => ({ ...b, weight: v }))} min={1} step={1}>
+              <NumberInput value={balance.weight} onValueChange={(v) => setBalance((b) => ({ ...b, weight: v }))} min={WEIGHT_MIN} max={WEIGHT_MAX} step={1}>
                 <NumberInputGroup>
                   <NumberInputControl placeholder="1" />
                 </NumberInputGroup>
@@ -626,7 +638,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
           <div className="form-row">
             <Field>
               <FieldLabel>Input price, USD per 1M tokens</FieldLabel>
-              <NumberInput value={balance.input} onValueChange={(v) => setBalance((b) => ({ ...b, input: v }))} min={0} step={0.01}>
+              <NumberInput value={balance.input} onValueChange={(v) => setBalance((b) => ({ ...b, input: v }))} min={0} step={PRICE_STEP} format={PRICE_FORMAT}>
                 <NumberInputGroup>
                   <NumberInputControl placeholder="0" />
                 </NumberInputGroup>
@@ -634,7 +646,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
             </Field>
             <Field>
               <FieldLabel>Output price, USD per 1M tokens</FieldLabel>
-              <NumberInput value={balance.output} onValueChange={(v) => setBalance((b) => ({ ...b, output: v }))} min={0} step={0.01}>
+              <NumberInput value={balance.output} onValueChange={(v) => setBalance((b) => ({ ...b, output: v }))} min={0} step={PRICE_STEP} format={PRICE_FORMAT}>
                 <NumberInputGroup>
                   <NumberInputControl placeholder="0" />
                 </NumberInputGroup>
