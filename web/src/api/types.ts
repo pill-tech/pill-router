@@ -887,8 +887,23 @@ export interface ProviderBody {
   model_aliases: Record<string, string>
   daily_cap_usd?: number | null
   monthly_cap_usd?: number | null
+  /** Left out, the saved weight stays. At least 1. */
+  weight?: number
+  /** Left out, the saved priority stays. Lower goes first. */
+  priority?: number
+  /** Replaces every saved price; left out, they all stay. */
+  pricing?: Pricing
   /** Left out, the saved discovery settings stay. */
   discovery?: ApiProviderDiscovery
+}
+
+/** USD prices of one API provider, per million tokens (and per image). */
+export interface Pricing {
+  input_per_mtok: number
+  output_per_mtok: number
+  cache_read_per_mtok: number
+  cache_write_per_mtok: number
+  per_image: number
 }
 
 /** Opt-in model discovery for one API provider. Empty `include` lets every model through. */
@@ -911,6 +926,8 @@ export interface ApiProvider {
   monthly_cap_usd: number | null
   weight: number
   priority: number
+  /** Missing on routers older than the portal's price fields. */
+  pricing?: Pricing
   keys: Array<{ id: string; hint: string }>
   health?: ProviderHealth
   /** Missing on routers older than model discovery. */

@@ -20,6 +20,7 @@ import type {
   SigninStartBody,
   OverviewResponse,
   PoolCapacitySnapshot,
+  Pricing,
   ProviderCapacity,
   Runway,
 } from "../api/types"
@@ -450,6 +451,39 @@ export function providerSlug(s: string): string {
     .replace(/-+$/, "")
 }
 
+/** Prices a provider has before any are set. */
+export const NO_PRICING: Pricing = { input_per_mtok: 0, output_per_mtok: 0, cache_read_per_mtok: 0, cache_write_per_mtok: 0, per_image: 0 }
+
+/** The drawer's load-balancing fields; an empty one means the router's default. */
+export interface Balance {
+  priority: number | null
+  weight: number | null
+  input: number | null
+  output: number | null
+}
+
+export function balanceOf(p: ApiProvider | null): Balance {
+  return { priority: p?.priority ?? null, weight: p?.weight ?? null, input: p?.pricing?.input_per_mtok ?? null, output: p?.pricing?.output_per_mtok ?? null }
+}
+
+/**
+ * The load-balancing fields to save: only those that differ from `saved`, so a save that leaves them alone keeps the
+ * router's values. A changed price keeps the other saved prices.
+ */
+export function balanceBody(saved: ApiProvider | null, b: Balance): Pick<ProviderBody, "priority" | "weight" | "pricing"> {
+  const out: Pick<ProviderBody, "priority" | "weight" | "pricing"> = {}
+  const num = (v: number | null) => (v != null && Number.isFinite(v) ? v : null)
+  const priority = Math.trunc(num(b.priority) ?? 0)
+  if (priority !== (saved?.priority ?? 0)) out.priority = priority
+  const weight = Math.max(1, Math.trunc(num(b.weight) ?? 1))
+  if (weight !== (saved?.weight ?? 1)) out.weight = weight
+  const prices = { ...NO_PRICING, ...saved?.pricing }
+  const input = Math.max(0, num(b.input) ?? 0)
+  const output = Math.max(0, num(b.output) ?? 0)
+  if (input !== prices.input_per_mtok || output !== prices.output_per_mtok) out.pricing = { ...prices, input_per_mtok: input, output_per_mtok: output }
+  return out
+}
+
 function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | null; open: boolean; onClose: () => void }) {
   const [id, setId] = useState("")
   const [name, setName] = useState("")
@@ -459,6 +493,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
   const [aliases, setAliases] = useState("")
   const [daily, setDaily] = useState<number | null>(null)
   const [monthly, setMonthly] = useState<number | null>(null)
+  const [balance, setBalance] = useState<Balance>(() => balanceOf(null))
   const [discover, setDiscover] = useState(false)
   const [include, setInclude] = useState("")
   const [exclude, setExclude] = useState("")
@@ -479,6 +514,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
     )
     setDaily(editing?.daily_cap_usd ?? null)
     setMonthly(editing?.monthly_cap_usd ?? null)
+    setBalance(balanceOf(editing))
     setDiscover(editing?.discovery?.enabled ?? false)
     setInclude((editing?.discovery?.include ?? []).join(", "))
     setExclude((editing?.discovery?.exclude ?? []).join(", "))
@@ -568,6 +604,43 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
               </NumberInput>
             </Field>
           </div>
+          <div className="form-row">
+            <Field>
+              <FieldLabel>Priority</FieldLabel>
+              <NumberInput value={balance.priority} onValueChange={(v) => setBalance((b) => ({ ...b, priority: v }))} step={1}>
+                <NumberInputGroup>
+                  <NumberInputControl placeholder="0" />
+                </NumberInputGroup>
+              </NumberInput>
+              <FieldDescription>Lower goes first</FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel>Weight</FieldLabel>
+              <NumberInput value={balance.weight} onValueChange={(v) => setBalance((b) => ({ ...b, weight: v }))} min={1} step={1}>
+                <NumberInputGroup>
+                  <NumberInputControl placeholder="1" />
+                </NumberInputGroup>
+              </NumberInput>
+            </Field>
+          </div>
+          <div className="form-row">
+            <Field>
+              <FieldLabel>Input price, USD per 1M tokens</FieldLabel>
+              <NumberInput value={balance.input} onValueChange={(v) => setBalance((b) => ({ ...b, input: v }))} min={0} step={0.01}>
+                <NumberInputGroup>
+                  <NumberInputControl placeholder="0" />
+                </NumberInputGroup>
+              </NumberInput>
+            </Field>
+            <Field>
+              <FieldLabel>Output price, USD per 1M tokens</FieldLabel>
+              <NumberInput value={balance.output} onValueChange={(v) => setBalance((b) => ({ ...b, output: v }))} min={0} step={0.01}>
+                <NumberInputGroup>
+                  <NumberInputControl placeholder="0" />
+                </NumberInputGroup>
+              </NumberInput>
+            </Field>
+          </div>
           <SwitchRow label="Discover models automatically" checked={discover} onChange={setDiscover} />
           {discover ? (
             <>
@@ -610,6 +683,7 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
                   model_aliases: parseAliases(aliases),
                   daily_cap_usd: daily ?? null,
                   monthly_cap_usd: monthly ?? null,
+                  ...balanceBody(editing, balance),
                   // Always sent, so turning discovery off is saved too.
                   discovery: { enabled: discover, include: splitList(include), exclude: splitList(exclude), models_path: modelsPath.trim() || null },
                 }

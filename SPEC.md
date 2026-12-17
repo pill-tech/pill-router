@@ -137,7 +137,7 @@ Users can register any number of custom API providers and keys:
   - `weighted_lb` (smooth weighted round-robin by provider `weight`)
   - `lowest_latency_ewma` (lowest EWMA time to first token; a provider with no sample counts as the mean of the others)
   - `lowest_cost` (cheapest blended $/1M tokens from `pricing`, input:output 3:1; a provider with no `pricing` counts as $0 and sorts first)
-  - `least_active_sessions` (fewest in-flight requests, then priority; on an API tier it is set through config, Admin REST or MCP only, as the portal picker doesn't offer it yet)
+  - `least_active_sessions` (fewest in-flight requests, then priority)
   - Any other strategy on an API tier orders by priority. Under every strategy, a provider whose per-model circuit breaker is open or whose spend cap is reached is skipped.
 
 ---
@@ -312,7 +312,7 @@ Built in React + TypeScript + Vite using `@ui-sdk/react` for accessible interact
 1. **Overview (Runway & All-Models Quotas):** Top plain-English runway hero ("3.8 days Claude · 5.2 days Codex · 87% cache hit"), urgent action strip (accounts needing sign-in or verification), and unified all-models capacity bars across every provider and model family.
 2. **Resets & Forecast:** Clean 7d/14d runway chart toggling `Without resets` vs `With smart resets`, global Auto-Consume pill (ON by default), and scannable **Reset Action Cards** (what it clears, expiry countdown, why the optimizer picked Wait / Spend now / Harvest, exact hours/USD gained, `Spend now` / `Auto` / `Hold` pills).
 3. **Models & Routes:** Visual stacked tier waterfall per canonical model, reorder tiers, pick routing strategy, click `Test route`.
-4. **Accounts & APIs:** Unified Accounts (Claude, Codex, Antigravity, Muse) with remote sign-in modal + Custom API Providers drawer (dialect, keys, aliases, spend cap). An API pool's strategy is picked on its route tier (Models & Routes).
+4. **Accounts & APIs:** Unified Accounts (Claude, Codex, Antigravity, Muse) with remote sign-in modal + Custom API Providers drawer (dialect, keys, aliases, spend caps, priority, weight, input / output price). An API pool's strategy is picked on its route tier (Models & Routes).
 5. **Usage & Cache:** Cache hit rate breakdown, per-model internal burn inside shared buckets, subscription value harvested vs. paid API spend, live request/error log with upstream-vs-local badges.
 6. **Access & MCP:** Independent toggles for Data Plane keys, Web Portal password, MCP auth, plus one-click copyable MCP client configs.
 

@@ -53,6 +53,7 @@ import type {
   ModelRoute,
   PlanDetails,
   PoolCapacitySnapshot,
+  Pricing,
   ProviderModel,
   ProviderModelsResponse,
   PreviewSkip,
@@ -856,6 +857,7 @@ function seedProvider(p: ProviderSeed): ApiProvider {
     monthly_cap_usd: p.monthly,
     weight: 1,
     priority: 0,
+    pricing: { input_per_mtok: 0, output_per_mtok: 0, cache_read_per_mtok: 0, cache_write_per_mtok: 0, per_image: 0 },
     keys: [{ id: `${p.id}-k1`, hint: p.hint }],
     discovery: p.discovery ?? { enabled: false },
     health: {
@@ -2505,6 +2507,8 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     if (!id) throw invalid("missing field `id`")
     if (!PROVIDER_ID.test(id)) throw invalid("provider id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
     if (!b.base_url) throw invalid("missing field `base_url`")
+    if (b.weight !== undefined && !(Number.isInteger(b.weight) && (b.weight as number) > 0)) throw invalid(`api provider \`${id}\` weight must be > 0`)
+    if (b.priority !== undefined && !Number.isInteger(b.priority)) throw invalid("`priority` must be a whole number")
     let p = state.providers.find((x) => x.id === id)
     if (!p) {
       p = seedProvider({ id, name: String(b.name ?? id), dialect: b.dialect as ApiProvider["dialect"], base_url: String(b.base_url), daily: null, monthly: null, today: 0, month: 0, ttft: 0, aliases: {}, hint: "" })
@@ -2531,6 +2535,10 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     }
     if ("daily_cap_usd" in b) p.daily_cap_usd = b.daily_cap_usd as number | null
     if ("monthly_cap_usd" in b) p.monthly_cap_usd = b.monthly_cap_usd as number | null
+    // Like the router: left out keeps the saved value; `pricing` replaces every price.
+    if (b.weight !== undefined) p.weight = b.weight as number
+    if (b.priority !== undefined) p.priority = b.priority as number
+    if (b.pricing && typeof b.pricing === "object") p.pricing = { input_per_mtok: 0, output_per_mtok: 0, cache_read_per_mtok: 0, cache_write_per_mtok: 0, per_image: 0, ...(b.pricing as Pricing) }
     for (const k of (b.api_keys as string[] | undefined) ?? []) {
       const hint = `${k.slice(0, 3)}…${k.slice(-4)}`
       p.keys.push({ id: `${id}-k${p.keys.length + 1}`, hint })

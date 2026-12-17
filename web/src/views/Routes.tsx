@@ -53,8 +53,9 @@ function tierTitle(t: RouteTier): string {
   return t.target.kind === "subscription_pool" ? providerName[t.target.provider] : "Custom APIs"
 }
 
-function strategyItems(t: RouteTier) {
-  const apiOnly: Strategy[] = ["strict_priority", "weighted_lb", "lowest_latency_ewma", "lowest_cost"]
+/** Strategies a tier offers; a Custom APIs tier offers the ones its pool can order by, in the router's order. */
+export function strategyItems(t: RouteTier) {
+  const apiOnly: Strategy[] = ["least_active_sessions", "strict_priority", "weighted_lb", "lowest_latency_ewma", "lowest_cost"]
   const list = t.target.kind === "api_provider_pool" ? (["optimal_default", ...apiOnly] as Strategy[]) : STRATEGIES
   return list.map((s) => ({ value: s, label: strategyName[s] }))
 }
