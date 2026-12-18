@@ -214,15 +214,61 @@ fn has_code(t: &str, code: &str) -> bool {
     })
 }
 
+/// Whether `c` can be part of a model id (`claude-x`, `a/b.c_d`).
+fn is_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
+}
+
+/// Whether `t` (lowercase) names `model` (lowercase) as an id of its own:
+/// not inside a longer id (`claude-x` but not `claude-x-2` or `a/claude-x`).
+fn names_model(t: &str, model: &str) -> bool {
+    t.match_indices(model).any(|(i, m)| {
+        let before = t[..i].chars().next_back();
+        let after = t[i + m.len()..].chars().next();
+        !before.is_some_and(is_id_char) && !after.is_some_and(is_id_char)
+    })
+}
+
+/// Whether `t` (lowercase) says the probed `model` does not exist, in one
+/// of the narrow harness wordings that name it: "model `x` not found" (any
+/// quoting or none), "model x does not exist", or an API `not_found_error`
+/// naming it. Never a broad "model" + "not found" match: a lost session or
+/// a missing file says nothing about the model.
+fn model_missing(t: &str, model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return false;
+    }
+    let said = ["", "'", "`", "\""].iter().any(|q| {
+        let named = format!("model {q}{m}{q}");
+        t.match_indices(&named).any(|(i, n)| {
+            let rest = &t[i + n.len()..];
+            let bounded = !rest.starts_with(is_id_char);
+            let rest = rest.trim_start_matches([' ', ':', ',']);
+            bounded && (rest.starts_with("not found") || rest.starts_with("does not exist"))
+        })
+    });
+    said || (t.contains("not_found_error") && names_model(t, &m))
+}
+
 /// Classify a probe's error text. Checked most specific first: a disabled
 /// model before an account suspension ("model X has been disabled" is not a
 /// terms-of-service matter), a suspension before a plain permission error.
-/// Bare status codes count only as numbers of their own.
+/// Bare status codes count only as numbers of their own. See
+/// [`classify_probe_error_for`] for a probe whose model is known.
 pub fn classify_probe_error(text: &str) -> ProbeErrorClass {
+    classify_probe_error_for(text, None)
+}
+
+/// [`classify_probe_error`] for a probe that ran `model` (when known): a
+/// harness saying that very model does not exist ("model `x` not found",
+/// "model x does not exist", an API `not_found_error` naming it) is
+/// `model_disabled` too.
+pub fn classify_probe_error_for(text: &str, model: Option<&str>) -> ProbeErrorClass {
     let t = text.to_ascii_lowercase();
     let any = |words: &[&str]| words.iter().any(|w| t.contains(w));
-    let model_words =
-        any(&[
+    let model_words = model.is_some_and(|m| model_missing(&t, m))
+        || any(&[
             "model not found",
             "model_not_found",
             "unknown model",
@@ -237,7 +283,8 @@ pub fn classify_probe_error(text: &str) -> ProbeErrorClass {
             "not enabled for",
             "does not have access to model",
             "unsupported model",
-        ]) || (t.contains("model") && t.contains("disabled") && !t.contains("account"));
+        ])
+        || (t.contains("model") && t.contains("disabled") && !t.contains("account"));
     if model_words {
         ProbeErrorClass::ModelDisabled
     } else if any(&[
@@ -336,12 +383,27 @@ impl ProbeResult {
         }
     }
 
-    /// A failed probe: `raw` is classified, then scrubbed and capped.
+    /// A failed probe: `raw` is classified (against `model`, see
+    /// [`classify_probe_error_for`]), then scrubbed and capped.
     pub fn failed(at: DateTime<Utc>, raw: &str, latency_ms: u64, model: Option<String>) -> Self {
+        let probed = model.clone();
+        Self::failed_on(at, raw, latency_ms, model, probed.as_deref())
+    }
+
+    /// [`Self::failed`], classified against `probed`: the model the failing
+    /// step ran on, which may be known when none was selected (`model`
+    /// `None`: the harness default the session named).
+    pub fn failed_on(
+        at: DateTime<Utc>,
+        raw: &str,
+        latency_ms: u64,
+        model: Option<String>,
+        probed: Option<&str>,
+    ) -> Self {
         Self {
             at,
             ok: false,
-            error_class: Some(classify_probe_error(raw)),
+            error_class: Some(classify_probe_error_for(raw, probed)),
             error: scrub_probe_error(raw),
             latency_ms,
             model,
@@ -950,7 +1012,8 @@ pub fn tenant_drain(members: &[DrainMember], min_seats: u32) -> Vec<DrainedDomai
 /// - Any other failure (a timeout, a harness error, a quota error on an
 ///   account that has served) says nothing about the account either: the
 ///   result is recorded, the state stays, and a broken, suspect or
-///   unverified account is probed again at the next backoff step.
+///   unverified account is probed again at the next backoff step (a
+///   manual probe keeps an earlier due time).
 pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) {
     let now = p.at;
     rec.last_probe = Some(p.clone());
@@ -1004,6 +1067,7 @@ pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) 
         return;
     }
     rec.probe_misses = rec.probe_misses.saturating_add(1);
+    let due = rec.probe_due_at;
     match rec.state {
         HealthState::Broken | HealthState::Suspect => next_step(rec),
         HealthState::Unverified => {
@@ -1011,6 +1075,13 @@ pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) 
             rec.probe_step = rec.probe_step.saturating_add(1);
         }
         HealthState::Healthy => rec.probe_due_at = None,
+    }
+    // As for `model_disabled`: a manual probe that decided nothing never
+    // pushes back an automatic one already due sooner.
+    if p.trigger.as_deref() == Some(PROBE_TRIGGER_MANUAL)
+        && let (Some(due), Some(next)) = (due, rec.probe_due_at)
+    {
+        rec.probe_due_at = Some(due.min(next));
     }
 }
 
@@ -1287,6 +1358,74 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(classify_probe_error(text), want, "{text}");
         }
+    }
+
+    #[test]
+    fn a_harness_saying_the_probed_model_does_not_exist_is_model_disabled() {
+        use ProbeErrorClass::*;
+        let cases: &[(&str, &str, ProbeErrorClass)] = &[
+            // The mock harness's `ghost-` turn error, and other quotings.
+            ("model `ghost-x` not found", "ghost-x", ModelDisabled),
+            ("Model 'claude-x' not found", "claude-x", ModelDisabled),
+            ("model \"claude-x\" not found", "CLAUDE-X", ModelDisabled),
+            ("model claude-x not found", "claude-x", ModelDisabled),
+            (
+                "The model `gpt-x` does not exist or you do not have access to it.",
+                "gpt-x",
+                ModelDisabled,
+            ),
+            (
+                r#"404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}"#,
+                "claude-x",
+                ModelDisabled,
+            ),
+            // Only the probed model, never another one or a longer id.
+            ("model `ghost-y` not found", "ghost-x", Unknown),
+            ("model `ghost-x-2` not found", "ghost-x", Unknown),
+            ("model `a/ghost-x` not found", "ghost-x", Unknown),
+            (
+                r#"{"type":"not_found_error","message":"model: claude-x-2"}"#,
+                "claude-x",
+                Unknown,
+            ),
+            // Never a broad "model" + "not found" match.
+            ("model x: session not found", "x", Unknown),
+            ("session not found for model x", "x", Unknown),
+            (
+                r#"{"type":"not_found_error","message":"file"}"#,
+                "x",
+                Unknown,
+            ),
+            // A decisive class still wins when the probed model is not named.
+            ("401 UNAUTHENTICATED", "x", Auth),
+            // Checked most specific first: naming the probed model as missing
+            // outranks a decisive class in the same text.
+            (
+                "401 UNAUTHENTICATED: model `x` not found",
+                "x",
+                ModelDisabled,
+            ),
+        ];
+        for (text, model, want) in cases {
+            assert_eq!(
+                classify_probe_error_for(text, Some(model)),
+                *want,
+                "{text} / {model}"
+            );
+            let p = ProbeResult::failed(t(0), text, 1, Some((*model).into()));
+            assert_eq!(p.error_class, Some(*want), "{text} / {model}");
+        }
+        // With no model known, the narrow wordings say nothing.
+        assert_eq!(classify_probe_error("model `ghost-x` not found"), Unknown);
+        assert_eq!(
+            classify_probe_error_for("model `ghost-x` not found", None),
+            Unknown
+        );
+        let p = ProbeResult::failed(t(0), "model `ghost-x` not found", 1, None);
+        assert_eq!(p.error_class, Some(Unknown));
+        // The harness default's name classifies it with no model selected.
+        let p = ProbeResult::failed_on(t(0), "model `ghost-x` not found", 1, None, Some("ghost-x"));
+        assert_eq!((p.error_class, p.model), (Some(ModelDisabled), None));
     }
 
     #[test]
@@ -1727,6 +1866,77 @@ mod tests {
         u.probe_due_at = Some(t(10));
         apply_probe(&mut u, &noauth(t(5), "auto"), &cfg);
         assert_eq!(u.probe_due_at, Some(t(5) + cfg.backoff(u.probe_step)));
+    }
+
+    #[test]
+    fn a_manual_probe_that_decides_nothing_never_pushes_back_a_due_one() {
+        let cfg = HealthConfig::default();
+        let manual = |at: DateTime<Utc>, text: &str| {
+            let mut p = ProbeResult::failed(at, text, 5, None);
+            p.trigger = Some(PROBE_TRIGGER_MANUAL.into());
+            p
+        };
+        // A timeout, a harness error, or a quota error on an account that
+        // has served: in every flagged or unverified state, an automatic
+        // re-check already due sooner stays where it is.
+        for text in [
+            "probe timed out after 90s",
+            "internal failure",
+            "429 rate limit",
+        ] {
+            for (state, reason) in [
+                (HealthState::Broken, Some(HealthReason::ProbeFailed)),
+                (HealthState::Suspect, Some(HealthReason::NeverServed)),
+                (HealthState::Unverified, None),
+            ] {
+                let mut rec = HealthRecord::new("a", t(0));
+                rec.last_success_at = Some(t(1));
+                rec.set_state(state, reason, t(0));
+                rec.probe_step = 1;
+                rec.probe_due_at = Some(t(10));
+                let p = manual(t(5), text);
+                assert!(
+                    matches!(
+                        p.error_class,
+                        Some(ProbeErrorClass::Unknown | ProbeErrorClass::Quota)
+                    ),
+                    "{text}"
+                );
+                apply_probe(&mut rec, &p, &cfg);
+                assert_eq!((rec.state, rec.reason), (state, reason), "{text}");
+                assert_eq!(rec.probe_due_at, Some(t(10)), "{text} {state:?}");
+                assert_eq!(rec.probe_misses, 1, "{text}");
+                // The step still moves on, as for an automatic one.
+                assert_eq!(rec.probe_step, 2, "{text} {state:?}");
+            }
+        }
+        // A later due time is brought forward; none due plans the next.
+        let mut b = HealthRecord::new("b", t(0));
+        b.set_state(HealthState::Broken, Some(HealthReason::ProbeFailed), t(0));
+        b.probe_due_at = Some(t(5) + Duration::days(3));
+        apply_probe(&mut b, &manual(t(5), "internal failure"), &cfg);
+        assert_eq!(b.probe_due_at, Some(t(5) + cfg.backoff(1)));
+        b.probe_due_at = None;
+        apply_probe(&mut b, &manual(t(5), "internal failure"), &cfg);
+        assert_eq!(b.probe_due_at, Some(t(5) + cfg.backoff(2)));
+        // An automatic one plans the next step as before, due or not.
+        b.probe_due_at = Some(t(10));
+        let mut auto = ProbeResult::failed(t(5), "internal failure", 5, None);
+        auto.trigger = Some("auto".into());
+        apply_probe(&mut b, &auto, &cfg);
+        assert_eq!(b.probe_due_at, Some(t(5) + cfg.backoff(3)));
+        // Healthy: still nothing planned.
+        let mut h = HealthRecord::new("h", t(0));
+        h.set_state(HealthState::Healthy, None, t(0));
+        apply_probe(&mut h, &manual(t(5), "probe timed out after 90s"), &cfg);
+        assert_eq!((h.state, h.probe_due_at), (HealthState::Healthy, None));
+        // A decisive one still plans its own re-check.
+        let mut d = HealthRecord::new("d", t(0));
+        d.start_epoch(t(0));
+        d.probe_due_at = Some(t(10));
+        apply_probe(&mut d, &manual(t(5), "401 UNAUTHENTICATED"), &cfg);
+        assert_eq!(d.state, HealthState::Broken);
+        assert_eq!(d.probe_due_at, Some(t(5) + cfg.backoff(0)));
     }
 
     #[test]
