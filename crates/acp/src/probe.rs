@@ -20,8 +20,9 @@
 //!
 //! Which model runs is a [`ProbeModels`]: the harness default, one exact
 //! model, or an ordered candidate list. With candidates, the ones the new
-//! session does not advertise (when it advertises a model list) are
-//! skipped, and a model the harness rejects (a [`ProbeErrorClass::ModelDisabled`]
+//! session does not advertise are skipped when its model list offers at
+//! least one of them (see [`offers`]; a list offering none leaves them all,
+//! in order), and a model the harness rejects (a [`ProbeErrorClass::ModelDisabled`]
 //! error from `session/new`, the selection or the turn) gives way to the
 //! next one in the same session, at most [`MAX_PROBE_MODEL_TRIES`] models
 //! in all, inside the one timeout. A candidate list never falls back to the
@@ -44,7 +45,7 @@ use futures::future::BoxFuture;
 use pill_router_core::AccountConfig;
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::account_health::{ProbeErrorClass, ProbeResult, classify_probe_error};
-use pill_router_core::catalog::CANONICAL_EFFORTS;
+use pill_router_core::catalog::{CANONICAL_EFFORTS, effort_base};
 use serde_json::{Value, json};
 
 use crate::error::AcpError;
@@ -76,9 +77,9 @@ pub enum ProbeModels {
     /// Exactly this model, as a caller asked: no advertised-model check and
     /// no fallback (the harness decides).
     Exact(String),
-    /// These models, most preferred first (never empty): skipped when the
-    /// session advertises a model list without them, and on a model
-    /// rejection the next one is tried (see the module docs).
+    /// These models, most preferred first (never empty): the ones the
+    /// session's model list does not offer are skipped when it offers any,
+    /// and on a model rejection the next one is tried (see the module docs).
     Candidates(Vec<String>),
 }
 
@@ -176,24 +177,24 @@ pub fn advertised_models(created: &Value) -> Option<Vec<String>> {
 }
 
 /// Whether `advertised` offers `model`: the same id (ignoring case), also
-/// when either side carries a `/<effort>` suffix (one advertised entry per
-/// effort).
+/// when either side carries an effort, as a `/<effort>` suffix (one entry
+/// per effort) or a `-<effort>` suffix (the Antigravity variant form, see
+/// [`effort_base`]): a session listing the bare `gemini-4-neon` (effort set
+/// apart) offers `gemini-4-neon-low`.
 pub fn offers(advertised: &[String], model: &str) -> bool {
-    fn base(id: &str) -> &str {
-        match id.rsplit_once('/') {
-            Some((m, e))
-                if !m.is_empty()
-                    && CANONICAL_EFFORTS.contains(&e.to_ascii_lowercase().as_str()) =>
-            {
-                m
-            }
-            _ => id,
-        }
+    fn base(id: &str) -> String {
+        let id = id.trim().to_ascii_lowercase();
+        let id = match id.rsplit_once('/') {
+            Some((m, e)) if !m.is_empty() && CANONICAL_EFFORTS.contains(&e) => m,
+            _ => id.as_str(),
+        };
+        effort_base(id).to_string()
     }
+    let model_base = base(model);
     let model = model.trim();
     advertised.iter().any(|a| {
         let a = a.trim();
-        a.eq_ignore_ascii_case(model) || base(a).eq_ignore_ascii_case(base(model))
+        a.eq_ignore_ascii_case(model) || base(a) == model_base
     })
 }
 
@@ -232,11 +233,16 @@ async fn run_turn(
             (q, true)
         }
     };
-    let all = queue.clone();
-    let mut tries = 0usize;
+    // Every model sent to the harness so far, in order (at most
+    // MAX_PROBE_MODEL_TRIES).
+    let mut tried: Vec<String> = Vec::new();
     // Give up on the current model for the next one, when allowed.
-    let next_model = |queue: &mut Vec<String>, tries: usize, text: &str| -> bool {
-        if fallback && queue.len() > 1 && tries < MAX_PROBE_MODEL_TRIES && model_rejected(text) {
+    let next_model = |queue: &mut Vec<String>, tried: &[String], text: &str| -> bool {
+        if fallback
+            && queue.len() > 1
+            && tried.len() < MAX_PROBE_MODEL_TRIES
+            && model_rejected(text)
+        {
             let gone = queue.remove(0);
             tracing::debug!(account = %account.id, model = %gone, "probe: model rejected, trying the next one");
             true
@@ -286,7 +292,7 @@ async fn run_turn(
     let created = loop {
         let model = queue.first().cloned();
         *ran = model.clone();
-        tries += 1;
+        tried.extend(model.clone());
         let mut params = json!({"cwd": cwd, "mcpServers": []});
         if let Some(m) = &model {
             params["model"] = json!(m);
@@ -297,7 +303,7 @@ async fn run_turn(
         lease.opening = false;
         match created {
             Ok(c) => break c,
-            Err(e) if next_model(&mut queue, tries, &e.message) => continue,
+            Err(e) if next_model(&mut queue, &tried, &e.message) => continue,
             Err(e) => return Err(e.message),
         }
     };
@@ -310,14 +316,25 @@ async fn run_turn(
     };
     lease.child_sid = Some(sid.clone());
 
-    // Only models the session offers, when it lists them.
-    if fallback && let Some(adv) = advertised_models(&created) {
-        queue.retain(|m| offers(&adv, m));
+    if fallback {
+        // Only the models the session offers, when it lists any of them;
+        // a list naming none of them (aliases, ids it accepts unlisted)
+        // leaves the order as it is and the harness decides.
+        if let Some(adv) = advertised_models(&created) {
+            let offered: Vec<String> = queue.iter().filter(|m| offers(&adv, m)).cloned().collect();
+            if !offered.is_empty() {
+                queue = offered;
+            }
+        }
+        // Never more than MAX_PROBE_MODEL_TRIES models in all: the model
+        // the session was opened on counts once, every other one more.
+        let current = usize::from(queue.first() == ran.as_ref());
+        queue.truncate(current + MAX_PROBE_MODEL_TRIES.saturating_sub(tried.len()));
         if queue.is_empty() {
-            *ran = None;
             return Err(format!(
-                "model is not available: this account offers none of the probe models ({})",
-                all.join(", ")
+                "model is not available: the probe tried its limit of {} models ({}), each refused or not offered by the session",
+                MAX_PROBE_MODEL_TRIES,
+                tried.join(", ")
             ));
         }
     }
@@ -329,7 +346,7 @@ async fn run_turn(
         let model = queue.first().cloned();
         if *ran != model {
             *ran = model.clone();
-            tries += 1;
+            tried.extend(model.clone());
         }
         match attempt(
             &child,
@@ -344,7 +361,7 @@ async fn run_turn(
         .await
         {
             Ok(()) => return Ok(()),
-            Err(text) if next_model(&mut queue, tries, &text) => continue,
+            Err(text) if next_model(&mut queue, &tried, &text) => continue,
             Err(text) => return Err(text),
         }
     }

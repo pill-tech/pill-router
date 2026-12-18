@@ -242,6 +242,11 @@ impl ControlPlane {
                     "the test turn stopped before it finished".into(),
                 ));
             }
+            Err(ProbeRefusal::ModelNotAllowed(m)) if m.is_empty() => {
+                return Err(ControlError::Invalid(
+                    "model is not a valid model id (1-256 printable characters)".into(),
+                ));
+            }
             Err(ProbeRefusal::ModelNotAllowed(m)) => {
                 return Err(ControlError::Invalid(format!(
                     "model `{m}` is not one account `{id}`'s plan includes"

@@ -739,7 +739,7 @@ async fn a_workspace_probe_never_asks_for_a_model_its_plan_excludes() {
     assert_eq!(r.model.as_deref(), Some("gemini-3-flash-lite"));
 }
 
-/// The pill-hub shape: a stale `flash` route the harness no longer offers
+/// A deployment's shape: a stale `flash` route the harness no longer offers
 /// next to the current `neon` ones.
 fn hub_routes(c: &mut RouterConfig) {
     c.models = vec![
@@ -833,15 +833,33 @@ async fn an_explicit_probe_model_runs_exactly_and_only_when_the_plan_includes_it
             ProbeModels::Exact("gemini-unrouted".into()),
         ]
     );
-    // One the plan excludes, or a blank one, is refused before any probe.
-    for m in ["claude-sonnet-x", "gpt-x", "  "] {
+    // One the plan excludes is refused before any probe.
+    for m in ["claude-sonnet-x", "gpt-x"] {
         assert!(matches!(
             fx.monitor
                 .probe_now_on("ws-e", TRIGGER_MANUAL, Some(m))
                 .await
                 .unwrap_err(),
-            ProbeRefusal::ModelNotAllowed(_)
+            ProbeRefusal::ModelNotAllowed(ref n) if n == m
         ));
+    }
+    // So is no model id at all, never echoed back.
+    let long = format!("gemini-{}", "x".repeat(256));
+    for m in [
+        "  ",
+        "gemini-4-neon?x=1",
+        "gemini/../x",
+        "gemini 4",
+        long.as_str(),
+    ] {
+        assert_eq!(
+            fx.monitor
+                .probe_now_on("ws-e", TRIGGER_MANUAL, Some(m))
+                .await
+                .unwrap_err(),
+            ProbeRefusal::ModelNotAllowed(String::new()),
+            "{m}"
+        );
     }
     assert_eq!(fx.prober.calls.lock().len(), 2);
 }

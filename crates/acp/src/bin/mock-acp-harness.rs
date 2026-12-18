@@ -56,7 +56,9 @@
 //! A turn on a session whose model starts with `ghost-` fails before any
 //! output with an error naming that model as not found; one starting with
 //! `flaky-` fails with `internal failure` (naming no model), one starting
-//! with `noauth-` with the same authentication-method error.
+//! with `noauth-` with the same authentication-method error. With
+//! `$HOME/mock-new-noauth` present, `session/new` asked for a model starting
+//! with `noauth-` is refused with that error too (no session is made).
 //! `mock-set-model-error` makes it fail instead: a JSON-RPC error code,
 //! `quota` for a usage-limit error, `exit` to exit the harness process, or
 //! `hang` to never answer.
@@ -459,13 +461,22 @@ fn main() {
                     quota_error(&mut out, &id);
                     continue;
                 }
-                next_session += 1;
-                let sid = format!("mock-{next_session}");
                 let model = params
                     .get("model")
                     .or_else(|| params.pointer("/_meta/model"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                if let Some(m) = model.as_deref().filter(|m| m.starts_with("noauth-"))
+                    && flag_file("mock-new-noauth")
+                {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": noauth_message(m)}}),
+                    );
+                    continue;
+                }
+                next_session += 1;
+                let sid = format!("mock-{next_session}");
                 let cwd = params
                     .get("cwd")
                     .and_then(Value::as_str)

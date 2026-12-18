@@ -37,6 +37,7 @@ use pill_router_core::account_health::{
     HealthReason, HealthRecord, HealthState, ProbeResult, apply_probe, attempts_from_ledger,
     broken_counts_as_failing, evaluate_account, scrub_probe_error_known, tenant_drain,
 };
+use pill_router_core::catalog::discovered_model_id_ok;
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, record, summary_account_health,
 };
@@ -106,7 +107,8 @@ pub enum ProbeRefusal {
     /// Workspace seat with no Gemini route).
     NoAllowedModel,
     /// The model a caller asked for is not one the account's plan includes
-    /// (or is blank).
+    /// (empty: not a model id at all, e.g. blank, over 256 bytes, or holding
+    /// `..`, `?`, `#`, `%`, `\`, `"` or non-printable bytes).
     ModelNotAllowed(String),
     /// The probe itself failed to run to its end (its task stopped).
     Failed,
@@ -726,8 +728,9 @@ impl HealthMonitor {
         model: &str,
     ) -> Result<ProbeModels, ProbeRefusal> {
         let m = model.trim();
-        if m.is_empty() {
-            return Err(ProbeRefusal::ModelNotAllowed(model.to_string()));
+        // Never stored or echoed back when it is no model id at all.
+        if !discovered_model_id_ok(m) {
+            return Err(ProbeRefusal::ModelNotAllowed(String::new()));
         }
         let served = self.served_models(acct);
         if let Some((_, hm)) = served.iter().find(|(c, _)| c.eq_ignore_ascii_case(m)) {

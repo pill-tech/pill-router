@@ -226,8 +226,7 @@ pub fn classify_probe_error(text: &str) -> ProbeErrorClass {
             "model is not available",
             "not available for your plan",
             // Antigravity: "Model 'x' is not available for the current
-            // authentication method."
-            "not available for the current authentication method",
+            // authentication method." (also covers a shortened "auth").
             "not available for the current auth",
             "not supported for this account",
             "model disabled",
@@ -311,7 +310,8 @@ pub struct ProbeResult {
     /// Scrubbed, at most [`PROBE_ERROR_MAX`] characters.
     pub error: Option<String>,
     pub latency_ms: u64,
-    /// The model the probe asked for, when it chose one.
+    /// The model the probe ran (or tried last, when none answered), when it
+    /// chose one.
     #[serde(default)]
     pub model: Option<String>,
     /// `auto` (after sign-in or re-enable), `recheck` (a broken account's
