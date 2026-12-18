@@ -578,7 +578,18 @@ export function balanceBody(saved: ApiProvider | null, b: Balance): Pick<Provide
   return out
 }
 
-function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | null; open: boolean; onClose: () => void }) {
+function ProviderDialog({
+  editing,
+  open,
+  onClose,
+  takenIds = [],
+}: {
+  editing: ApiProvider | null
+  open: boolean
+  onClose: () => void
+  /** IDs already saved. Adding one of them would replace that API, so Add refuses it. */
+  takenIds?: readonly string[]
+}) {
   const [id, setId] = useState("")
   const [name, setName] = useState("")
   const [dialect, setDialect] = useState<Dialect>("openai_chat")
@@ -617,7 +628,14 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
   }, [open, editing])
 
   const finalId = editing ? editing.id : id.trim() || providerSlug(name)
-  const idError = !editing && finalId && !PROVIDER_ID.test(finalId) ? "Lowercase letters, digits, - and _; up to 64, starting with a letter or digit" : null
+  const idError =
+    editing || !finalId
+      ? null
+      : !PROVIDER_ID.test(finalId)
+        ? "Lowercase letters, digits, - and _; up to 64, starting with a letter or digit"
+        : takenIds.includes(finalId)
+          ? "An API with this ID already exists"
+          : null
 
   return (
     <Dialog
@@ -753,7 +771,8 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
               disabled={!finalId || !!idError || !baseUrl.trim() || (!editing && !key.trim())}
               onClick={async () => {
                 setError(null)
-                // An emptied cap is sent as null so the router clears it.
+                // Edit sends an emptied cap as null so the router clears it. Add leaves an empty cap out, so adding
+                // with a saved ID can never clear that API's cap.
                 const body: ProviderBody = {
                   id: finalId,
                   name: name.trim() || finalId,
@@ -761,8 +780,8 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
                   base_url: baseUrl.trim(),
                   api_keys: key.trim() ? [key.trim()] : [],
                   model_aliases: parseAliases(aliases),
-                  daily_cap_usd: daily ?? null,
-                  monthly_cap_usd: monthly ?? null,
+                  ...(editing || daily != null ? { daily_cap_usd: daily } : {}),
+                  ...(editing || monthly != null ? { monthly_cap_usd: monthly } : {}),
                   ...balanceBody(editing, balance),
                   // Always sent, so turning discovery off is saved too.
                   discovery: { enabled: discover, include: splitList(include), exclude: splitList(exclude), models_path: modelsPath.trim() || null },
@@ -1101,7 +1120,12 @@ export function Accounts() {
       <AccountDrawer account={opened} cap={opened ? caps.get(opened.id) : undefined} now={now} onClose={() => setOpenId(null)} onSignin={startSignin} onRename={setRenaming} />
       <SigninDialog seed={signin} readiness={signinProviders.data?.providers ?? []} onClose={() => setSignin(null)} />
       <RenameDialog account={renaming} onClose={() => setRenaming(null)} />
-      <ProviderDialog open={provDialog.open} editing={provDialog.editing} onClose={() => setProvDialog({ open: false, editing: null })} />
+      <ProviderDialog
+        open={provDialog.open}
+        editing={provDialog.editing}
+        takenIds={providers.data?.providers.map((p) => p.id)}
+        onClose={() => setProvDialog({ open: false, editing: null })}
+      />
     </>
   )
 }
