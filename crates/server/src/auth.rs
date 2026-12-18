@@ -297,6 +297,19 @@ impl AuthState {
         true
     }
 
+    /// Whole seconds until `key_id`'s oldest request leaves the 1-minute
+    /// window (at least 1): the `Retry-After` for a refused request.
+    fn rate_retry_after(&self, key_id: &str) -> i64 {
+        let now = self.clock.now();
+        let g = self.inner.rate.lock();
+        let left = g
+            .get(key_id)
+            .and_then(|q| q.front())
+            .map_or(Duration::zero(), |t| *t + Duration::minutes(1) - now);
+        let ms = left.num_milliseconds().max(0);
+        ((ms + 999) / 1000).clamp(1, 60)
+    }
+
     pub fn session_cookie(&self, token: &str, expires: DateTime<Utc>) -> HeaderValue {
         let secure = self
             .config
@@ -378,6 +391,30 @@ impl CallerPolicy for AuthState {
     }
 }
 
+/// Codex web search (`/v1/alpha/search`): its key limits answer `503`, never
+/// `429`, which older gateways read as a lock on the turn's model.
+fn is_search(req: &Request<Body>) -> bool {
+    req.uri().path() == "/v1/alpha/search"
+}
+
+/// A web search refused by the presented key's own limit (`what`): `503
+/// overloaded_error` with the router's text (no key, no spend), plus
+/// `Retry-After` when the limit lifts on its own soon (`retry_after_s`).
+fn search_key_unavailable(key_id: &str, what: &str, retry_after_s: Option<i64>) -> Response {
+    let mut r = key_error(
+        key_id,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "overloaded_error",
+        &format!("web search is unavailable: this API key reached its {what}; retry later"),
+    );
+    if let Some(s) = retry_after_s
+        && let Ok(v) = HeaderValue::from_str(&s.to_string())
+    {
+        r.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    r
+}
+
 /// Data plane gate for `/v1/*` and `/acp*`.
 pub async fn api_gate(
     State(auth): State<AuthState>,
@@ -429,6 +466,9 @@ pub async fn api_gate(
                 );
             }
             if rec.over_cap(now) {
+                if is_search(&req) {
+                    return search_key_unavailable(&rec.id, "monthly USD cap", None);
+                }
                 return key_error(
                     &rec.id,
                     StatusCode::TOO_MANY_REQUESTS,
@@ -439,6 +479,10 @@ pub async fn api_gate(
             if let Some(rpm) = rec.rate_limit_rpm.filter(|r| *r > 0)
                 && !auth.rate_ok(&rec.id, rpm)
             {
+                if is_search(&req) {
+                    let wait = auth.rate_retry_after(&rec.id);
+                    return search_key_unavailable(&rec.id, "rate limit", Some(wait));
+                }
                 return key_error(
                     &rec.id,
                     StatusCode::TOO_MANY_REQUESTS,

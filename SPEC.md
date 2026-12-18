@@ -205,8 +205,8 @@ Codex 0.179+ runs its standalone web search (`web.run`) as one non-streaming JSO
 - **Routing:** by the body's top-level `model`, through the same aliases, allowlists, pools, health and failover as `/v1/responses`. The session's binding is read (a bound account goes first) but never changed: planning is read-only, and a search commits no binding, prefix-diagnostics lane or account-switch event.
 - **Targets:** Codex HTTP OAuth accounts call `/backend-api/codex/alpha/search` with the client's `originator`, `version` and `user-agent` (else `codex_cli_rs`, `pollers.codex_client_version` or `0.179.0`, and `codex_cli_rs/{version}`). Enabled OpenAI Responses API providers call `{base_url}/alpha/search`. Every other dialect, ACP-only account and harness backend is skipped ("web search is not supported …").
 - **Body:** passed through as sent except `model`: no Codex `/responses` normalization, no provider transforms, no effort clamp. The reply (`output`, `encrypted_output`, `results`) is returned as received.
-- **Failures stay with the request.** A failed search never sets `needs_signin`, never locks the account, the `(account, model)` pair or the API model, opens no breaker, records no credit note, never reads or applies the reply's `x-codex-*` rate-limit headers, never refreshes a token after a 401, never caches the model as unknown, and never learns or applies an effort clamp. `/v1/responses` and `/v1/responses/compact` are unaffected. A rate limit, overload or network failure locks only the target's search key (`search:acct:{id}`, `search:api:{provider}:{model}`; upstream `Retry-After`, else 5 s), so repeated searches back off from that target alone. Every failure, a 404/405/501 (no search endpoint) included, fails over to the next target; the operator error log records `search_auth`, `search_refused`, `search_no_endpoint`, `search_bad_request` or `search_unavailable`.
-- **Client answers.** A search never answers `401`, `402` or `429`, and never relays upstream text: older gateways read those statuses as a sign-out of the router, a spent credit lock or a model lock. The body is the router's own OpenAI-shaped error naming the client's model.
+- **Failures stay with the request.** A failed search never sets `needs_signin` (an account with no stored credential is still flagged, as on every endpoint: that is a fact about the account, not the search), never locks the account, the `(account, model)` pair or the API model, opens no breaker, records no credit note, never reads or applies the reply's `x-codex-*` rate-limit headers, never refreshes a token after a 401, never caches the model as unknown, and never learns or applies an effort clamp. `/v1/responses` and `/v1/responses/compact` are unaffected. A rate limit, overload or network failure locks only the target's search key (`search:acct:{id}`, `search:api:{provider}:{model}`; upstream `Retry-After`, else 5 s), so repeated searches back off from that target alone. Every failure, a 404/405/501 (no search endpoint) included, fails over to the next target; the operator error log records `search_auth`, `search_refused`, `search_no_endpoint`, `search_bad_request` or `search_unavailable`.
+- **Client answers.** Past the router's own key gate (below), a search never answers `401`, `402` or `429`, and never relays upstream text: older gateways read those statuses as a sign-out of the router, a spent credit lock or a model lock. The gate itself never answers a search `429`. The body is the router's own OpenAI-shaped error naming the client's model.
 
 | When no target serves the search | Status | `error.type` |
 | --- | --- | --- |
@@ -216,7 +216,17 @@ Codex 0.179+ runs its standalone web search (`web.run`) as one non-streaming JSO
 | No target on the route could ever serve search (none capable, or only disabled, resting, broken or plan-refused ones) | `400` | `invalid_request_error` |
 | Malformed JSON or no `model` | `400` | `invalid_request_error` |
 
-A final guard rewrites any `401`/`402` that would still reach the client to `502` and any `429` to `503` (keeping `Retry-After`). Out of scope: the router's own data-plane auth gate answers `401` for a missing or wrong router API key before any routing, as on every `/v1/*` endpoint; it is a real failure of that key. The router's own local refusals answer as on `/v1/responses`: a key's model allowlist or the remote-subscription refusal (`403`), and an unknown model (`404`).
+A final guard rewrites any `401`/`402` that would still reach the client to `502` and any `429` to `503` (keeping `Retry-After`).
+
+The router's own data-plane key gate runs before any routing. For a search it answers:
+
+| Gate check | Status | `error.type` |
+| --- | --- | --- |
+| Missing, wrong or expired router API key (a real failure of that key, as on every `/v1/*` endpoint) | `401` | `authentication_error` |
+| Key over its `rate_limit_rpm` | `503` + `Retry-After` (seconds until the key's oldest request leaves the 1-minute window) | `overloaded_error` |
+| Key over its monthly USD cap | `503`, no `Retry-After` (the cap lifts only at the UTC month's rollover or when the operator raises it; no honest short wait exists) | `overloaded_error` |
+
+Both `503`s carry the router's own text and never the key or its spend. Every other path (`/v1/responses`, `/v1/responses/compact`, …) keeps the gate's `429 rate_limit_error` and `429 budget_exceeded`. The router's other local refusals answer as on `/v1/responses`: a key's model allowlist or the remote-subscription refusal (`403`), and an unknown model (`404`).
 
 ---
 

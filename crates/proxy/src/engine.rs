@@ -556,7 +556,7 @@ fn search_unsupported_response(
     canonical: &str,
 ) -> Response {
     let why = "its route has no Codex subscription account (with HTTP OAuth) or OpenAI \
-               Responses API provider";
+               Responses API provider that can serve it";
     record_error(
         state,
         ErrorProvenance::Local,
@@ -4976,7 +4976,9 @@ impl<'a> Engine<'a> {
     /// fallback can treat it as the original 429.
     async fn run_backend(&mut self, acct: &'a AccountConfig) -> Result<Outcome, String> {
         let key = account_key(&acct.id);
-        if self.ctx.endpoint.is_json_passthrough() {
+        // Search skips before anything is recorded; compaction keeps its old
+        // order (the `no_backend` row first).
+        if self.ctx.endpoint == Endpoint::Search {
             return Ok(Outcome::Next(
                 self.ctx.endpoint.unsupported("through the harness backend"),
             ));
@@ -4993,6 +4995,11 @@ impl<'a> Engine<'a> {
             );
             return Ok(Outcome::Next("no subscription backend configured".into()));
         };
+        if self.ctx.endpoint.is_json_passthrough() {
+            return Ok(Outcome::Next(
+                self.ctx.endpoint.unsupported("through the harness backend"),
+            ));
+        }
         let mut req = match self
             .canonical()
             .and_then(|c| c.check_image_urls().map(|()| c))

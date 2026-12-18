@@ -233,10 +233,15 @@ fn codex_then_api_harness(codex: &str, api: &str) -> Harness {
 
 /// OpenAI Responses API providers `ids` (one upstream each), in order.
 fn api_harness(providers: &[(&str, &str)]) -> Harness {
+    api_harness_with(providers, "")
+}
+
+/// [`api_harness`], with `extra` TOML lines on every provider.
+fn api_harness_with(providers: &[(&str, &str)], extra: &str) -> Harness {
     let mut toml = String::new();
     for (id, base) in providers {
         toml.push_str(&format!(
-            "[[api_providers]]\nid = \"{id}\"\ndialect = \"openai_responses\"\nbase_url = \"{base}/v1\"\n"
+            "[[api_providers]]\nid = \"{id}\"\ndialect = \"openai_responses\"\nbase_url = \"{base}/v1\"\n{extra}"
         ));
     }
     let ids: Vec<String> = providers
@@ -443,9 +448,13 @@ async fn api_search_never_answers_401_402_or_429() {
         assert_eq!(st, 200, "{status}: {}", text(&b));
     }
 
-    // Every target rate-limited: a 503 that names the earliest retry.
+    // Every target rate-limited: a 503 that names the earliest retry. One
+    // failure would open a shared breaker, so a closed one proves none is fed.
     let (a, b) = (Upstream::default(), Upstream::default());
-    let h = api_harness(&[("a", &a.spawn().await), ("b", &b.spawn().await)]);
+    let h = api_harness_with(
+        &[("a", &a.spawn().await), ("b", &b.spawn().await)],
+        "breaker = { failure_threshold = 1 }\n",
+    );
     a.fail_search_with(
         429,
         &format!(r#"{{"error":{{"message":"{SECRET}"}}}}"#),
@@ -684,6 +693,26 @@ async fn a_search_served_elsewhere_keeps_the_session_binding() {
         .await;
     assert_eq!(st, 200, "{}", text(&b));
     assert_eq!((codex.responses.count(), api.responses.count()), (2, 0));
+}
+
+// ------------------------------------------------------------------ M3
+
+#[tokio::test]
+async fn a_search_takes_no_prefix_diagnostics_lane() {
+    let up = Upstream::default();
+    let h = api_harness(&[("oa", &up.spawn().await)]);
+    let session = [("x-pill-thread-id", "thread-search-2")];
+    let (st, _, b) = h
+        .post_with("/v1/alpha/search", search_req(API_MODEL), &session)
+        .await;
+    assert_eq!(st, 200, "{}", text(&b));
+    assert!(h.state.cache_prefixes.is_empty());
+    // The same session's turn does take one, so the check above can fail.
+    let (st, _, b) = h
+        .post_with("/v1/responses", responses_req(API_MODEL), &session)
+        .await;
+    assert_eq!(st, 200, "{}", text(&b));
+    assert!(!h.state.cache_prefixes.is_empty());
 }
 
 // ------------------------------------------------------------------ M1
