@@ -236,5 +236,11 @@ async fn an_empty_key_is_refused_before_anything_is_saved_so_a_retry_adds() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(provider(&h, "retry").await["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        provider(&h, "retry").await["keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
