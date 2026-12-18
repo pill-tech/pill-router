@@ -442,7 +442,8 @@ fn client_tools_unsupported_response(
     model: &str,
 ) -> Response {
     let msg = "client-side `tools` are not supported on subscription (ACP harness) routes; \
-               connect via ACP (/acp) or add an API provider tier to this model";
+               connect via ACP (/acp), or add an API provider tier to this model \
+               (or re-enable one, or raise its $0 spend cap)";
     record_error(
         state,
         ErrorProvenance::Local,
@@ -5551,14 +5552,17 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     }
     // Client-side tools only an ACP harness candidate was left to refuse:
     // a 400 only when no target that could run them is merely out of
-    // service for now (exhausted or locked, skipped by the plan). An API
-    // provider a $0 spend cap pauses, locked or not, reads as disabled
-    // here: it never comes back by waiting, so it never turns the 400 into
-    // a 503 (a cap it merely reached does). Then
+    // service for now (exhausted or locked, skipped by the plan). Then
     // nothing upstream was tried and the request is retryable: a 503 like
-    // the plan-time no-capacity answer. The ledger names those targets and
-    // why; the client text names only the model it asked for, never
-    // account ids or other requests' upstream errors.
+    // the plan-time no-capacity answer. An API provider a $0 spend cap
+    // pauses, locked or not, reads as disabled here: it never comes back by
+    // waiting, so it never turns the 400 into a 503. A nonzero cap it has
+    // merely reached never counts in `never_admitted`: its refusal reads
+    // `RetryAt::At` (the cap's rollover; `Unknown` while reservations are
+    // in flight), so the request ends in the every-target-failed 503, not
+    // in this block. The ledger names those targets and why; the client
+    // text names only the model it asked for, never account ids or other
+    // requests' upstream errors.
     // What this request's shape rules out, for the `Retry-After` below.
     let shape = RequestShape {
         client_tools,
@@ -7344,12 +7348,17 @@ mod tests {
             id = "p"
             dialect = "anthropic_messages"
             base_url = "https://example.invalid"
+            [[api_providers]]
+            id = "paused"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            daily_cap_usd = 0.0
             "#,
         )
         .unwrap();
         let locked = "LOCKED:Transient:429";
         // (key, why, [no tools, tools] x [not refused, refused]).
-        let table: [(&str, &str, [[bool; 2]; 2]); 6] = [
+        let table: [(&str, &str, [[bool; 2]; 2]); 7] = [
             // ACP-only: no tools; out once one refused (a harness declines
             // every shape Anthropic refuses over HTTP OAuth).
             ("acct:acp", locked, [[true, false], [false, false]]),
@@ -7362,6 +7371,9 @@ mod tests {
             ("api:p", locked, [[true, true], [true, true]]),
             // An unknown API target cannot run tools.
             ("api:p", UNKNOWN_TARGET, [[true, true], [false, false]]),
+            // An API provider a $0 spend cap pauses, even locked, reads as
+            // disabled for tools: it may serve a tool-free request only.
+            ("api:paused", locked, [[true, true], [false, false]]),
         ];
         for (key, why, want) in table {
             for (t, client_tools) in [false, true].into_iter().enumerate() {
