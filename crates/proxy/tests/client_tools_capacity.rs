@@ -20,7 +20,7 @@ use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{
     AffinityDecision, LockKind, SessionKey, SessionKeySource, account_model_key,
 };
-use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{ManualClock, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::CreditWarningKind;
 use serde_json::{Value, json};
@@ -278,14 +278,26 @@ fn assert_retryable_503(h: &Harness, st: u16, body: &str, target: &str, ledger_r
 }
 
 fn assert_client_tools_400(h: &Harness, st: u16, body: &str) {
-    assert_eq!(st, 400, "{body}");
+    assert_client_tools_400_for(h, st, body, "");
+}
+
+/// [`assert_client_tools_400`] naming the case (`label`) in every failure.
+fn assert_client_tools_400_for(h: &Harness, st: u16, body: &str, label: &str) {
+    assert_eq!(st, 400, "{label}: {body}");
     assert!(
         body.contains("client-side `tools` are not supported"),
-        "{body}"
+        "{label}: {body}"
     );
-    assert_eq!(errors_of_kind(h, "client_tools_unsupported").len(), 1);
-    assert!(errors_of_kind(h, "all_targets_failed").is_empty());
-    assert!(errors_of_kind(h, "no_capacity").is_empty());
+    assert_eq!(
+        errors_of_kind(h, "client_tools_unsupported").len(),
+        1,
+        "{label}"
+    );
+    assert!(
+        errors_of_kind(h, "all_targets_failed").is_empty(),
+        "{label}"
+    );
+    assert!(errors_of_kind(h, "no_capacity").is_empty(), "{label}");
 }
 
 #[tokio::test]
@@ -796,6 +808,16 @@ fn refusal_harness(anthropic: &str, second_http_oauth: bool) -> Harness {
 /// tier, in order, then the API tier [`API`], on a manual clock. Each HTTP
 /// OAuth account has a stored credential.
 fn claude_code_harness(anthropic: &str, accounts: &[(&str, bool)]) -> Harness {
+    claude_code_harness_with_api(anthropic, accounts, "")
+}
+
+/// [`claude_code_harness`] with `api_extra` (TOML lines such as a spend cap)
+/// in [`API`]'s table.
+fn claude_code_harness_with_api(
+    anthropic: &str,
+    accounts: &[(&str, bool)],
+    api_extra: &str,
+) -> Harness {
     let mut toml = format!(
         r#"
         [pollers]
@@ -818,6 +840,7 @@ fn claude_code_harness(anthropic: &str, accounts: &[(&str, bool)]) -> Harness {
         id = "{API}"
         dialect = "anthropic_messages"
         base_url = "{anthropic}"
+        {api_extra}
         [[models]]
         model = "{MODEL}"
         [[models.tiers]]
@@ -1004,4 +1027,275 @@ async fn a_claude_oauth_account_tried_before_the_refusal_is_no_hint() {
         errors_of_kind(&h, "oauth_terse_429_unfallbackable").len(),
         1
     );
+}
+
+/// C6. After a Claude Code HTTP OAuth shape refusal, an API provider the
+/// pool refuses with no retry time (a $0 daily or monthly spend cap pauses
+/// it) gives a retry nothing, as a disabled one does: the refusal is the
+/// non-retryable 400, with or without tools, and the provider is never
+/// called. Control: a reached $5 daily cap frees up at the next UTC day, so
+/// the same refusal stays a retryable 503 (the next UTC day: usually past
+/// the 300 s limit, so not asserted).
+#[tokio::test]
+async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
+    for api_extra in [
+        "daily_cap_usd = 0.0",
+        "monthly_cap_usd = 0.0",
+        "daily_cap_usd = 5.0\nmonthly_cap_usd = 0.0",
+        "enabled = false",
+    ] {
+        for (label, req) in [
+            ("tools", tools_request(MODEL)),
+            ("no tools", unparseable_request()),
+        ] {
+            let (anthropic, rec, fail) = anthropic_mock().await;
+            *fail.lock().unwrap() = Some(terse_429());
+            let h = claude_code_harness_with_api(
+                &anthropic,
+                &[(OAUTH, true), (SECOND, true)],
+                api_extra,
+            );
+            let (st, hd, body) = post_messages(&h, req).await;
+            assert_eq!(st, 400, "{api_extra} / {label}: {body}");
+            assert_eq!(
+                hd["x-pill-router-error"], "oauth_terse_429_unsupported",
+                "{api_extra} / {label}"
+            );
+            assert_eq!(hd["x-should-retry"], "false", "{api_extra} / {label}");
+            assert_eq!(retry_hint(&hd), None, "{api_extra} / {label}");
+            assert_eq!(
+                rec.count(),
+                1,
+                "{api_extra} / {label}: only the first account is called"
+            );
+        }
+    }
+
+    // Control: a reached $5 daily cap is only for now.
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    *fail.lock().unwrap() = Some(terse_429());
+    let h = claude_code_harness_with_api(
+        &anthropic,
+        &[(OAUTH, true), (SECOND, true)],
+        "daily_cap_usd = 5.0",
+    );
+    h.state
+        .ledger
+        .record(&UsageRecord {
+            ts: h.router.now(),
+            model: MODEL.into(),
+            target: format!("api:{API}"),
+            requests: 1,
+            actual_api_usd: 5.0,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(h.state.pool.spend_today(API) >= 5.0);
+    let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
+    assert_all_failed_503(st, &body);
+    assert!(hd.get("x-pill-router-error").is_none(), "{body}");
+    assert_ne!(
+        hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
+        Some("false"),
+        "{body}"
+    );
+    assert_eq!(rec.count(), 1);
+}
+
+/// C6b. A paused API provider the plan skipped as locked (the lock began
+/// before its cap went to $0) is no retry target either: no lock end brings
+/// it back, so the refusal is the non-retryable 400 and the provider is
+/// never called. Control: a locked API whose $5 daily cap is not reached
+/// frees up when its lock ends, so the refusal stays a retryable 503 naming
+/// that lock.
+#[tokio::test]
+async fn after_a_claude_oauth_shape_refusal_a_locked_paused_api_is_no_retry() {
+    for api_extra in ["daily_cap_usd = 0.0", "monthly_cap_usd = 0.0"] {
+        for (label, req) in [
+            ("tools", tools_request(MODEL)),
+            ("no tools", unparseable_request()),
+        ] {
+            let (anthropic, rec, fail) = anthropic_mock().await;
+            *fail.lock().unwrap() = Some(terse_429());
+            let h = claude_code_harness_with_api(
+                &anthropic,
+                &[(OAUTH, true), (SECOND, true)],
+                api_extra,
+            );
+            lock_for(&h, &format!("api:{API}"), 60);
+            let (st, hd, body) = post_messages(&h, req).await;
+            assert_eq!(st, 400, "{api_extra} / {label}: {body}");
+            assert_eq!(
+                hd["x-pill-router-error"], "oauth_terse_429_unsupported",
+                "{api_extra} / {label}"
+            );
+            assert_eq!(hd["x-should-retry"], "false", "{api_extra} / {label}");
+            assert_eq!(retry_hint(&hd), None, "{api_extra} / {label}");
+            assert_eq!(
+                rec.count(),
+                1,
+                "{api_extra} / {label}: only the first account is called"
+            );
+        }
+    }
+
+    // Control: a locked API with a nonzero cap is only out for now.
+    for (label, req) in [
+        ("tools", tools_request(MODEL)),
+        ("no tools", unparseable_request()),
+    ] {
+        let (anthropic, rec, fail) = anthropic_mock().await;
+        *fail.lock().unwrap() = Some(terse_429());
+        let h = claude_code_harness_with_api(
+            &anthropic,
+            &[(OAUTH, true), (SECOND, true)],
+            "daily_cap_usd = 5.0",
+        );
+        lock_for(&h, &format!("api:{API}"), 60);
+        let (st, hd, body) = post_messages(&h, req).await;
+        assert_all_failed_503(st, &body);
+        assert!(hd.get("x-pill-router-error").is_none(), "{label}: {body}");
+        assert_ne!(
+            hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
+            Some("false"),
+            "{label}: {body}"
+        );
+        assert_eq!(retry_hint(&hd), Some((60, 60000)), "{label}");
+        assert_eq!(rec.count(), 1, "{label}");
+    }
+}
+
+// ------------------------------------- a paused API reads as a disabled one
+
+/// D1. ACP-only Claude Code accounts (which cannot run client tools) beside
+/// an API provider a $0 daily or monthly spend cap pauses: no wait brings
+/// that provider back, so like a disabled one it leaves the tools request
+/// nothing that could run them. The answer is `client_tools_unsupported`
+/// (a non-retryable 400, no `Retry-After`), whether the pool refused the
+/// provider or the plan skipped it as locked, and nothing upstream is
+/// called. A disabled provider, locked or not, gives the same 400.
+#[tokio::test]
+async fn acp_only_accounts_beside_a_paused_api_is_the_client_tools_400() {
+    for api_extra in [
+        "daily_cap_usd = 0.0",
+        "monthly_cap_usd = 0.0",
+        "daily_cap_usd = 5.0\nmonthly_cap_usd = 0.0",
+        "enabled = false",
+    ] {
+        for locked in [false, true] {
+            let (anthropic, rec, _) = anthropic_mock().await;
+            let h = claude_code_harness_with_api(
+                &anthropic,
+                &[(ACP, false), (SECOND, false)],
+                api_extra,
+            );
+            if locked {
+                lock_for(&h, &format!("api:{API}"), 60);
+            }
+            let label = format!("{api_extra} / locked {locked}");
+            let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
+            assert_client_tools_400_for(&h, st, &body, &label);
+            assert_eq!(retry_hint(&hd), None, "{label}");
+            assert_eq!(rec.count(), 0, "{label}");
+        }
+    }
+}
+
+/// D2. Control for D1: a $5 daily cap the API provider has reached frees up
+/// at the next UTC day, so beside ACP-only accounts the tools request stays
+/// a retryable 503, never the 400, and the provider is not called.
+#[tokio::test]
+async fn acp_only_accounts_beside_a_reached_nonzero_cap_stay_a_retryable_503() {
+    let (anthropic, rec, _) = anthropic_mock().await;
+    let h = claude_code_harness_with_api(
+        &anthropic,
+        &[(ACP, false), (SECOND, false)],
+        "daily_cap_usd = 5.0",
+    );
+    h.state
+        .ledger
+        .record(&UsageRecord {
+            ts: h.router.now(),
+            model: MODEL.into(),
+            target: format!("api:{API}"),
+            requests: 1,
+            actual_api_usd: 5.0,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(h.state.pool.spend_today(API) >= 5.0);
+    let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
+    assert_all_failed_503(st, &body);
+    assert!(!body.contains("not supported"), "{body}");
+    assert!(hd.get("x-pill-router-error").is_none(), "{body}");
+    assert_ne!(
+        hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
+        Some("false"),
+        "{body}"
+    );
+    assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
+    assert_eq!(rec.count(), 0);
+}
+
+/// D3. D1 with a tool-capable target merely out for now: beside ACP-only
+/// accounts and an API provider a $0 daily cap pauses (locked or not), the
+/// Claude Code HTTP OAuth account [`OAUTH`] is locked for 60 s. The paused
+/// provider reads as disabled, but the locked account will serve the tools
+/// again, so the answer is the retryable client-tools `no_capacity` 503
+/// with that account's 60 s hint, never the 400, and nothing upstream is
+/// called.
+#[tokio::test]
+async fn acp_only_accounts_beside_a_paused_api_and_a_locked_oauth_account_is_a_503() {
+    for api_locked in [false, true] {
+        let label = format!("daily_cap_usd = 0.0 / API locked {api_locked}");
+        let (anthropic, rec, _) = anthropic_mock().await;
+        let h = claude_code_harness_with_api(
+            &anthropic,
+            &[(ACP, false), (SECOND, false), (OAUTH, true)],
+            "daily_cap_usd = 0.0",
+        );
+        lock_for(&h, &format!("acct:{OAUTH}"), 60);
+        if api_locked {
+            lock_for(&h, &format!("api:{API}"), 60);
+        }
+        let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
+        assert_eq!(st, 503, "{label}: {body}");
+        assert!(
+            body.contains(&format!(
+                "no capacity for `{MODEL}` with client-side `tools`: every target that can run \
+                 them is exhausted or locked for now"
+            )),
+            "{label}: {body}"
+        );
+        assert!(!body.contains("not supported"), "{label}: {body}");
+        for private in [OAUTH, API, "acct:", "api:", PRIVATE_REASON] {
+            assert!(
+                !body.contains(private),
+                "{label}: leaked `{private}`: {body}"
+            );
+        }
+        assert_eq!(retry_hint(&hd), Some((60, 60000)), "{label}");
+        assert_ne!(
+            hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
+            Some("false"),
+            "{label}: {body}"
+        );
+        assert!(hd.get("x-pill-router-error").is_none(), "{label}: {body}");
+        let ledger = errors_of_kind(&h, "no_capacity");
+        assert_eq!(ledger.len(), 1, "{label}: {ledger:?}");
+        assert_eq!(ledger[0].status, Some(503), "{label}: {ledger:?}");
+        assert!(
+            ledger[0].message.contains(&format!("acct:{OAUTH}")),
+            "{label}: {ledger:?}"
+        );
+        assert!(
+            errors_of_kind(&h, "client_tools_unsupported").is_empty(),
+            "{label}"
+        );
+        assert!(
+            errors_of_kind(&h, "all_targets_failed").is_empty(),
+            "{label}"
+        );
+        assert_eq!(rec.count(), 0, "{label}");
+    }
 }

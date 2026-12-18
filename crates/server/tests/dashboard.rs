@@ -5,7 +5,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Datelike, Duration, Utc};
+use chrono::{DateTime, Datelike, Days, Duration, Months, Utc};
 use serde_json::{Value, json};
 
 use common::*;
@@ -52,6 +52,36 @@ fn find<'a>(arr: &'a Value, field: &str, want: &str) -> &'a Value {
         .iter()
         .find(|x| x[field] == want)
         .unwrap_or_else(|| panic!("no {field}={want} in {arr}"))
+}
+
+/// A skip's `resets_at`, checked against `want` computed from the clock on
+/// both sides of the request (so a test crossing midnight cannot flake).
+fn assert_resets_at(
+    skip: &Value,
+    before: DateTime<Utc>,
+    after: DateTime<Utc>,
+    want: impl Fn(DateTime<Utc>) -> DateTime<Utc>,
+) {
+    let got: DateTime<Utc> = skip["resets_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no resets_at: {skip}"))
+        .parse()
+        .unwrap();
+    assert!(got == want(before) || got == want(after), "{skip}");
+}
+
+fn next_utc_midnight(t: DateTime<Utc>) -> DateTime<Utc> {
+    (t.date_naive() + Days::new(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+}
+
+fn next_utc_month(t: DateTime<Utc>) -> DateTime<Utc> {
+    (t.date_naive().with_day(1).unwrap() + Months::new(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
 }
 
 #[tokio::test]
@@ -272,12 +302,26 @@ async fn route_preview_reads_a_zero_spend_cap_as_paused() {
             ..Default::default()
         })
         .unwrap();
+    // It frees at the next UTC midnight, when the day's spend rolls over.
     set_caps(Some(5.0), None);
+    let before = h.services.pool.now();
     let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    let after = h.services.pool.now();
     let skip = mock_skip(&r.body);
     assert_eq!(skip["reason"], "DAILY_SPEND_CAP");
     assert_eq!(skip["plain_reason"], "Spend cap reached");
-    assert!(skip["resets_at"].is_null(), "{skip}");
+    assert_resets_at(&skip, before, after, next_utc_midnight);
+
+    // A reached $5 monthly cap frees on the 1st of next month (UTC).
+    set_caps(None, Some(5.0));
+    let before = h.services.pool.now();
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    let after = h.services.pool.now();
+    assert!(!err, "{t}");
+    let skip = mock_skip(&v);
+    assert_eq!(skip["reason"], "MONTHLY_SPEND_CAP");
+    assert_eq!(skip["plain_reason"], "Spend cap reached");
+    assert_resets_at(&skip, before, after, next_utc_month);
 
     // ...but with a $0 monthly cap behind it the provider is paused, even
     // though the daily cap is the one that tripped.
@@ -287,6 +331,280 @@ async fn route_preview_reads_a_zero_spend_cap_as_paused() {
     let skip = mock_skip(&v);
     assert_eq!(skip["reason"], "DAILY_SPEND_CAP");
     assert_eq!(skip["plain_reason"], "Paused");
+    assert!(skip["resets_at"].is_null(), "{skip}");
+}
+
+#[tokio::test]
+async fn route_preview_reads_a_locked_zero_cap_api_as_paused_and_disabled_wins() {
+    use pill_router_core::routing::{LockKind, api_key, api_model_key};
+    let h = harness().await;
+    set_cc_quota(&h, 0.0, 100.0);
+    let set_api = |enabled: bool, daily: Option<f64>| {
+        h.services
+            .config
+            .update(|c| {
+                c.api_providers[0].enabled = enabled;
+                c.api_providers[0].daily_cap_usd = daily;
+                c.api_providers[0].monthly_cap_usd = None;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let mock_skip = |v: &Value| find(&v["skipped"], "target", "api:mock").clone();
+
+    // A router lock from before the pause: the router reports the lock
+    // before the pool ever sees the spend cap.
+    let now = h.services.pool.now();
+    let until = now + Duration::hours(1);
+    h.services.pool.locks().observe_rejection(
+        &api_key("mock"),
+        LockKind::Hard,
+        now,
+        until,
+        "usage limit",
+    );
+
+    // Without a $0 cap the lock reads as a lock, ending when it ends.
+    set_api(true, None);
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let skip = mock_skip(&r.body);
+    assert!(
+        skip["reason"].as_str().unwrap().starts_with("LOCKED:"),
+        "{skip}"
+    );
+    assert_eq!(skip["plain_reason"], "Temporarily locked");
+    let ends: DateTime<Utc> = skip["resets_at"].as_str().unwrap().parse().unwrap();
+    assert_eq!(ends, until);
+
+    // With a $0 cap it is paused: nothing to wait for once the lock ends.
+    set_api(true, Some(0.0));
+    for v in [
+        send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[]))
+            .await
+            .body,
+        tool(&h, "route_preview", json!({"model": "claude-opus-5-5"}))
+            .await
+            .1,
+    ] {
+        let skip = mock_skip(&v);
+        assert!(
+            skip["reason"].as_str().unwrap().starts_with("LOCKED:"),
+            "{skip}"
+        );
+        assert_eq!(skip["plain_reason"], "Paused");
+        assert!(skip["resets_at"].is_null(), "{skip}");
+    }
+
+    // Disabled wins over a $0 cap, lock or not.
+    set_api(false, Some(0.0));
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    assert!(!err, "{t}");
+    let skip = mock_skip(&v);
+    assert_eq!(skip["reason"], "DISABLED");
+    assert_eq!(skip["plain_reason"], "Disabled");
+    assert!(skip["resets_at"].is_null(), "{skip}");
+    h.services.pool.locks().clear(&api_key("mock"));
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    let skip = mock_skip(&r.body);
+    assert_eq!(skip["reason"], "DISABLED");
+    assert_eq!(skip["plain_reason"], "Disabled");
+    assert!(skip["resets_at"].is_null(), "{skip}");
+
+    // A lock on this model only (no provider-wide lock) on an enabled $0-cap
+    // API reads as paused too: the lock still names the skip, with no time.
+    let upstream = h
+        .services
+        .config
+        .current()
+        .api_provider("mock")
+        .unwrap()
+        .upstream_model("claude-opus-5-5")
+        .to_string();
+    let narrow = api_model_key("mock", &upstream);
+    h.services
+        .pool
+        .locks()
+        .observe_rejection(&narrow, LockKind::Hard, now, until, "usage limit");
+    set_api(true, Some(0.0));
+    for v in [
+        send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[]))
+            .await
+            .body,
+        tool(&h, "route_preview", json!({"model": "claude-opus-5-5"}))
+            .await
+            .1,
+    ] {
+        let skip = mock_skip(&v);
+        assert!(
+            skip["reason"].as_str().unwrap().starts_with("LOCKED:"),
+            "{skip}"
+        );
+        assert_eq!(skip["plain_reason"], "Paused");
+        assert!(skip["resets_at"].is_null(), "{skip}");
+    }
+    h.services.pool.locks().clear(&narrow);
+}
+
+/// A skip's `resets_at` as a time.
+fn resets_at(skip: &Value) -> DateTime<Utc> {
+    skip["resets_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no resets_at: {skip}"))
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn route_preview_dates_a_lock_on_only_this_model_as_the_router_does() {
+    use pill_router_core::routing::{LockKind, account_model_key, api_key, api_model_key};
+    let h = harness().await;
+    let upstream = h
+        .services
+        .config
+        .current()
+        .api_provider("mock")
+        .unwrap()
+        .upstream_model("claude-opus-5-5")
+        .to_string();
+    let narrow = api_model_key("mock", &upstream);
+    let locks = h.services.pool.locks();
+    let now = h.services.pool.now();
+
+    // An API locked for this model only (no provider-wide lock, no $0 cap):
+    // the router frees it when that lock ends.
+    set_cc_quota(&h, 0.0, 100.0);
+    let narrow_until = now + Duration::minutes(90);
+    locks.observe_rejection(&narrow, LockKind::Hard, now, narrow_until, "usage limit");
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    assert!(!err, "{t}");
+    let skip = find(&v["skipped"], "target", "api:mock");
+    assert!(
+        skip["reason"].as_str().unwrap().starts_with("LOCKED:"),
+        "{skip}"
+    );
+    assert_eq!(skip["plain_reason"], "Temporarily locked");
+    assert_eq!(resets_at(skip), narrow_until);
+
+    // A shorter provider-wide lock on top: still free only once both end.
+    locks.observe_rejection(
+        &api_key("mock"),
+        LockKind::Hard,
+        now,
+        now + Duration::minutes(30),
+        "usage limit",
+    );
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(
+        resets_at(find(&r.body["skipped"], "target", "api:mock")),
+        narrow_until
+    );
+    locks.clear(&api_key("mock"));
+    locks.clear(&narrow);
+
+    // A subscription account with a short lock on this model only.
+    set_cc_quota(&h, 10.0, 30.0);
+    let model_until = now + Duration::minutes(20);
+    locks.observe_rejection(
+        &account_model_key("cc-1", "claude-opus-5-5"),
+        LockKind::Transient,
+        now,
+        model_until,
+        "429",
+    );
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    let skip = find(&r.body["skipped"], "target", "acct:cc-1");
+    assert!(
+        skip["reason"].as_str().unwrap().starts_with("LOCKED:"),
+        "{skip}"
+    );
+    assert_eq!(resets_at(skip), model_until);
+}
+
+#[tokio::test]
+async fn route_preview_dates_exhausted_windows_by_the_latest_reset() {
+    use pill_router_core::routing::{LockKind, account_key};
+    let h = harness().await;
+    let now = h.services.pool.now();
+    let five = now + Duration::hours(2);
+    let week = now + Duration::hours(100);
+    let set = |five_reset: Option<DateTime<Utc>>, week_reset: Option<DateTime<Utc>>| {
+        let mut q = AccountQuota::new("cc-1", SubscriptionProvider::ClaudeCode, now);
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::FiveHour),
+            100.0,
+            five_reset,
+        ));
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(BucketKind::SevenDay),
+            100.0,
+            week_reset,
+        ));
+        h.services.pool.quotas().upsert(q);
+    };
+    let cc_skip = |v: &Value| find(&v["skipped"], "target", "acct:cc-1").clone();
+
+    // Both windows spent: the 5h window is named first, but the account is
+    // only admitted again once the week resets too.
+    set(Some(five), Some(week));
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    assert!(!err, "{t}");
+    let skip = cc_skip(&v);
+    assert_eq!(skip["reason"], "EXHAUSTED:five_hour");
+    assert_eq!(skip["plain_reason"], "5h window full");
+    assert_eq!(resets_at(&skip), week);
+
+    // The same when nothing can serve (no-capacity plan).
+    h.services
+        .config
+        .update(|c| {
+            c.api_providers[0].enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    assert!(!err, "{t}");
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(resets_at(&cc_skip(&v)), week);
+    h.services
+        .config
+        .update(|c| {
+            c.api_providers[0].enabled = true;
+            Ok(())
+        })
+        .unwrap();
+
+    // One spent window with no known reset: the router knows no time.
+    set(Some(five), None);
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let skip = cc_skip(&r.body);
+    assert_eq!(skip["reason"], "EXHAUSTED:five_hour");
+    assert!(skip["resets_at"].is_null(), "{skip}");
+
+    // Only the 5h window spent, but a lock that outlasts its reset: free
+    // once the lock ends, as the router reads it.
+    let mut q = AccountQuota::new("cc-1", SubscriptionProvider::ClaudeCode, now);
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(BucketKind::FiveHour),
+        100.0,
+        Some(five),
+    ));
+    h.services.pool.quotas().upsert(q);
+    let lock_until = now + Duration::hours(3);
+    h.services.pool.locks().observe_rejection(
+        &account_key("cc-1"),
+        LockKind::Transient,
+        now,
+        lock_until,
+        "429",
+    );
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    assert!(!err, "{t}");
+    let skip = cc_skip(&v);
+    assert_eq!(skip["reason"], "EXHAUSTED:five_hour");
+    assert_eq!(resets_at(&skip), lock_until);
 }
 
 #[tokio::test]

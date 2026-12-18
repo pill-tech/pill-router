@@ -29,6 +29,7 @@ import {
   STRATEGIES,
   ago,
   capSkip,
+  capUsd,
   clamp,
   isLive,
   pct,
@@ -129,7 +130,7 @@ export function TierMembers({ tier, model, accounts, providers }: { tier: RouteT
                 </span>
               ) : null}
             </span>
-            <span className="mu">{p?.daily_cap_usd != null ? `${usd(p.daily_cap_usd, 0)} daily cap` : "No cap"}</span>
+            <span className="mu">{p?.daily_cap_usd != null ? `${capUsd(p.daily_cap_usd)} daily cap` : "No cap"}</span>
             <span className="r" title={skip?.title}>
               {status}
             </span>

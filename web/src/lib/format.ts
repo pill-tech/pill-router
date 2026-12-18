@@ -138,6 +138,15 @@ export function usd(n: number, digits?: number): string {
   return `$${n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`
 }
 
+/**
+ * A spend cap, judged on its whole cents: a cap that rounds to whole dollars prints "$20", any other cap prints its
+ * cents ("$0.30"). A non-zero cap under half a cent prints "$0.00", so a live cap never reads "$0"; `-0` prints "$0".
+ */
+export function capUsd(n: number): string {
+  const c = Math.round(n * 100)
+  return usd(n || 0, c % 100 === 0 && (c !== 0 || n === 0) ? 0 : 2)
+}
+
 export function compact(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
@@ -326,11 +335,12 @@ export function pausedTitle(p: Pick<CapFields, "daily_cap_usd" | "monthly_cap_us
 
 /**
  * A $0 cap is always reached and never rolls over, so its spend-cap skip reads Paused, with the caps at $0 as hover
- * text, even when the other cap is the one that tripped. Any other skip, a reached non-zero cap or a disabled API keeps
- * `skipReason`.
+ * text, even when the other cap is the one that tripped. So does a router lock from before the pause (`LOCKED*`), as
+ * the router's `route_preview` reads it. Any other skip, a reached non-zero cap or a disabled API keeps `skipReason`.
  */
 export function capSkip(p: CapFields | undefined, code: string): { text: string; title?: string; paused: boolean } {
-  const title = p?.enabled && SPEND_CAP_SKIPS.has(code) ? pausedTitle(p) : undefined
+  const held = SPEND_CAP_SKIPS.has(code) || code.startsWith("LOCKED")
+  const title = p?.enabled && held ? pausedTitle(p) : undefined
   return title ? { text: "Paused", title, paused: true } : { text: skipReason(code), paused: false }
 }
 

@@ -37,7 +37,7 @@ import {
   providerLabel,
   type Lane,
 } from "../lib/capacity"
-import { accountName, ago, hours, laneName, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
+import { accountName, ago, capUsd, hours, laneName, pausedTitle, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
 import { givesBackWeekly, reportSpend, resetEffect, resetOutlook, scheduledAt, spendReset } from "../lib/resets"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
@@ -553,14 +553,22 @@ function NextUnlocks({ unlocks, now }: { unlocks: ForecastUnlock[]; now: number 
   )
 }
 
-function SpendBar({ spent, cap, what }: { spent: number; cap: number | null; what: string }) {
+function SpendBar({ spent, cap, what }: { spent: number; cap: number | null; what: "daily" | "monthly" }) {
   if (cap == null) return <span className="mu">{usd(spent)} · no cap</span>
   const ratio = cap > 0 ? (spent / cap) * 100 : 0
+  // A $0 cap is always reached: no bar to fill. Each cell names only its own cap.
+  const paused = pausedTitle(what === "daily" ? { daily_cap_usd: cap, monthly_cap_usd: null } : { daily_cap_usd: null, monthly_cap_usd: cap })
   return (
     <span className="spend">
-      <Bar value={ratio} low={ratio >= 80} label={`${Math.round(ratio)}% of ${what} cap`} />
+      {paused ? (
+        <span className="tag tag-mu" title={paused}>
+          Paused
+        </span>
+      ) : (
+        <Bar value={ratio} low={ratio >= 80} label={`${Math.round(ratio)}% of ${what} cap`} />
+      )}
       <span className="num">
-        {usd(spent)} of {usd(cap, 0)}
+        {usd(spent)} of {capUsd(cap)}
       </span>
     </span>
   )

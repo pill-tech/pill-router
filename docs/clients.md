@@ -49,7 +49,10 @@ lists configured and discovered models, never wildcards.
 
 **Tools over HTTP.** Subscription accounts serve through their official ACP harness by default,
 and the harness runs its own tools. A `/v1/*` request that carries client-side `tools` (coding
-CLIs send them by default) gets `400` when the model has only ACP subscription tiers. For a coding
+CLIs send them by default) gets `400` when the model has only ACP subscription tiers, or when its
+other targets can never run them: disabled, or an API provider paused by a $0 spend cap (locked or
+not). While a target that can run them is only out for now (locked, used up, or past a nonzero
+spend cap until it rolls over), the answer is a retryable `503` instead. For a coding
 CLI over `/v1/*`, give the model an API provider tier, or turn on **HTTP OAuth**
 (`http_oauth_enabled = true`) for a Claude Code or Codex account. A Claude Code account added by
 sign-in starts with it on, unless the sign-in passes `http_oauth_enabled: false`. Antigravity and
@@ -63,7 +66,8 @@ the ACP harness cannot take over), the router skips the remaining Claude Code HT
 without locking them and still fails over to any configured API provider tier; when no non-OAuth
 target can serve, it returns a non-retryable `400` (`x-pill-router-error: oauth_terse_429_unsupported`,
 `x-should-retry: false`), or a retryable `503` (which may carry `Retry-After` and
-`retry-after-ms`) if a fallback provider is only temporarily unavailable. A real quota rejection
+`retry-after-ms`) if a fallback provider is only temporarily unavailable. An API provider paused by
+a $0 spend cap counts as unavailable for good, like a disabled one. A real quota rejection
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
 usual lock and failover apply.
 

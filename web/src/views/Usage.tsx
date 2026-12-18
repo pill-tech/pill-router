@@ -3,7 +3,7 @@ import { isDemo } from "../api/client"
 import type { Account, ApiProvider, ErrorsResponse, UsageGroup, UsageResponse, UsageSeries } from "../api/types"
 import { UsageChart, type UsageMetric } from "../components/UsageChart"
 import { Bar, BlockError, Empty, Loading, ReloadNotice, Seg, Skel, Stamp } from "../components/ui"
-import { compact, ratioPct, targetName, usd, when } from "../lib/format"
+import { capUsd, compact, pausedTitle, ratioPct, targetName, usd, when } from "../lib/format"
 import { useNow, useResource } from "../lib/resource"
 
 type Window = "24" | "168" | "720"
@@ -184,18 +184,30 @@ export function Usage() {
               const today = p.health?.spend_today_usd ?? 0
               const month = p.health?.spend_month_usd ?? 0
               const ratio = p.daily_cap_usd ? (today / p.daily_cap_usd) * 100 : 0
+              // A $0 cap, daily or monthly, is always reached: the API is Paused, whatever the other cap says.
+              const paused = pausedTitle(p)
               return (
                 <div className="row cap-row" key={p.id}>
                   <span className="t">
                     <b>{p.name || p.id}</b>
                   </span>
-                  <span className="bar-cell">{p.daily_cap_usd ? <Bar value={ratio} low={ratio >= 80} label={`${Math.round(ratio)}% of daily cap`} /> : <span className="mu">No daily cap</span>}</span>
+                  <span className="bar-cell">
+                    {paused ? (
+                      <span className="tag tag-mu" title={paused}>
+                        Paused
+                      </span>
+                    ) : p.daily_cap_usd ? (
+                      <Bar value={ratio} low={ratio >= 80} label={`${Math.round(ratio)}% of daily cap`} />
+                    ) : (
+                      <span className="mu">No daily cap</span>
+                    )}
+                  </span>
                   <span className="r fig">
                     {usd(today)}
-                    {p.daily_cap_usd != null ? ` of ${usd(p.daily_cap_usd, 0)}` : ""}
+                    {p.daily_cap_usd != null ? ` of ${capUsd(p.daily_cap_usd)}` : ""}
                     <span>
                       {usd(month)}
-                      {p.monthly_cap_usd != null ? ` of ${usd(p.monthly_cap_usd, 0)}` : ""} this month
+                      {p.monthly_cap_usd != null ? ` of ${capUsd(p.monthly_cap_usd)}` : ""} this month
                     </span>
                   </span>
                 </div>

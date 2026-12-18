@@ -2,8 +2,8 @@
 
 use pill_router_core::catalog::RouteSource;
 use pill_router_core::routing::{
-    AffinityDecision, ModelPoolRouter, ModelRoute, PlannedTierKind, RoutePlan, RoutingStrategy,
-    SessionKey, SessionKeySource,
+    AffinityDecision, ModelPoolRouter, ModelRoute, PlannedTierKind, RetryAt, RoutePlan,
+    RoutingStrategy, SessionKey, SessionKeySource,
 };
 use pill_router_core::{CallerIdentity, RouterConfig};
 use serde::Serialize;
@@ -38,6 +38,14 @@ pub struct RouteTestReport {
     pub plan: Option<RoutePlan>,
     pub api_tiers: Vec<ApiTierReport>,
     pub skipped: Vec<(String, String)>,
+    /// When the router would next admit each target it skipped, in skip
+    /// order: the router plan's own [`RoutePlan::skipped_retry`] (also on a
+    /// no-capacity plan). The proxy's `Retry-After` can put a locked API
+    /// further out, to the end of an open breaker, and this does not count
+    /// that. API pool skips (`api_tiers[].pool_skipped`) are not in it.
+    /// Never serialized.
+    #[serde(skip)]
+    pub skipped_retry: Vec<(String, RetryAt)>,
     pub providers: Vec<ProviderHealth>,
 }
 
@@ -97,23 +105,32 @@ fn route_test_with_cfg(
         Vec::new()
     };
     match state.router.plan_readonly(cfg, model, key.as_ref()) {
-        Err(e) => RouteTestReport {
-            model: model.to_string(),
-            session: session.map(str::to_string),
-            ok: false,
-            error: Some(e.to_string()),
-            source: None,
-            affinity: None,
-            chain: Vec::new(),
-            selected: None,
-            plan: None,
-            api_tiers: Vec::new(),
-            skipped: match e {
-                pill_router_core::routing::RouteError::NoCapacity { skipped, .. } => skipped,
-                _ => Vec::new(),
-            },
-            providers,
-        },
+        Err(e) => {
+            let error = Some(e.to_string());
+            let (skipped, skipped_retry) = match e {
+                pill_router_core::routing::RouteError::NoCapacity {
+                    skipped,
+                    skipped_retry,
+                    ..
+                } => (skipped, skipped_retry),
+                _ => (Vec::new(), Vec::new()),
+            };
+            RouteTestReport {
+                model: model.to_string(),
+                session: session.map(str::to_string),
+                ok: false,
+                error,
+                source: None,
+                affinity: None,
+                chain: Vec::new(),
+                selected: None,
+                plan: None,
+                api_tiers: Vec::new(),
+                skipped,
+                skipped_retry,
+                providers,
+            }
+        }
         Ok(plan) => {
             let mut chain = Vec::new();
             let mut api_tiers = Vec::new();
@@ -152,6 +169,8 @@ fn route_test_with_cfg(
             // A sticky target waiting out a short lock leads the plan but
             // keeps its skip in its own tier: it is not skipped.
             skipped.retain(|(k, _)| !chain.contains(k));
+            let mut skipped_retry = plan.skipped_retry.clone();
+            skipped_retry.retain(|(k, _)| !chain.contains(k));
             RouteTestReport {
                 model: plan.model.clone(),
                 session: session.map(str::to_string),
@@ -164,6 +183,7 @@ fn route_test_with_cfg(
                 plan: Some(plan),
                 api_tiers,
                 skipped,
+                skipped_retry,
                 providers,
             }
         }

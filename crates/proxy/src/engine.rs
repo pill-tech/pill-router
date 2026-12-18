@@ -48,7 +48,7 @@ use crate::oauth::{
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
     CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, SkipReason,
-    sanitize_credit_message, start_of_day, start_of_month,
+    sanitize_credit_message,
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::sse::SseParser;
@@ -208,7 +208,8 @@ fn model_unsupported_everywhere(
 /// The plan-skipped targets (`(key, reason)`) that could run client-side
 /// `tools` but are only out of service for now: locked, exhausted or
 /// otherwise ineligible. A disabled or unknown target, an account whose plan
-/// refused this model, and an ACP-only account (no HTTP OAuth) never count;
+/// refused this model, an ACP-only account (no HTTP OAuth) and an API
+/// provider a $0 spend cap pauses ([`can_run_client_tools`]) never count;
 /// nor does a skip of a target in `remaining` (the planned chain), such as a
 /// sticky account waiting out a short lock: it was tried (or tool-skipped)
 /// on this request, as in [`refusal_reasons`]. Each key appears once, at its
@@ -234,13 +235,16 @@ fn tool_capable_skips<'a>(
 
 /// Whether target `key`, skipped by the plan for `why`, could run a
 /// request's client-side `tools` once it is back in service: an HTTP OAuth
-/// account or a known API provider. An ACP-only account never can.
+/// account or a known API provider. An ACP-only account never can, nor can
+/// an API provider a $0 spend cap pauses ([`paused_by_cap`]): like a
+/// disabled one, it is never back in service until someone raises the cap,
+/// whether or not it is also locked.
 fn can_run_client_tools(cfg: &RouterConfig, key: &str, why: &str) -> bool {
     if let Some(id) = key.strip_prefix("acct:") {
         cfg.account(id)
             .is_some_and(|a| crate::oauth::http_oauth_allowed(a).is_ok())
-    } else if key.starts_with("api:") {
-        why != UNKNOWN_TARGET
+    } else if let Some(id) = key.strip_prefix("api:") {
+        why != UNKNOWN_TARGET && !cfg.api_provider(id).is_some_and(paused_by_cap)
     } else {
         false
     }
@@ -438,7 +442,8 @@ fn client_tools_unsupported_response(
     model: &str,
 ) -> Response {
     let msg = "client-side `tools` are not supported on subscription (ACP harness) routes; \
-               connect via ACP (/acp) or add an API provider tier to this model";
+               connect via ACP (/acp), or add an API provider tier to this model \
+               (or re-enable one, or raise its $0 spend cap)";
     record_error(
         state,
         ErrorProvenance::Local,
@@ -5039,18 +5044,10 @@ fn admit_retry_at(
         // A paused provider ($0 cap) stays refused past any roll-over,
         // until someone raises the cap.
         SkipReason::DailyCap | SkipReason::MonthlyCap if paused_by_cap(p) => RetryAt::Never,
-        SkipReason::DailyCap => match p.daily_cap_usd {
-            Some(cap) if state.pool.spend_today(&p.id) >= cap => {
-                RetryAt::At(start_of_day(now) + ChronoDuration::days(1))
-            }
-            _ => RetryAt::Unknown,
-        },
-        SkipReason::MonthlyCap => match p.monthly_cap_usd {
-            Some(cap) if state.pool.spend_month(&p.id) >= cap => RetryAt::At(start_of_month(
-                start_of_month(now) + ChronoDuration::days(32),
-            )),
-            _ => RetryAt::Unknown,
-        },
+        SkipReason::DailyCap | SkipReason::MonthlyCap => state
+            .pool
+            .cap_resets_at(p, reason, now)
+            .map_or(RetryAt::Unknown, RetryAt::At),
     }
 }
 
@@ -5176,6 +5173,10 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         engine.canonical_ref().map_or(0, |c| c.tools.len())
     });
     let (mut considered, mut tool_skips) = (0usize, 0usize);
+    // API providers the pool refused for good (paused by a $0 spend cap,
+    // or disabled): like a disabled one the plan skipped, they never count
+    // against the client-tools 400 below.
+    let mut never_admitted = 0usize;
     // Tool-capable (HTTP OAuth) candidates whose plan refused this model
     // during this request: like the ACP-only skips, they cannot serve it.
     let mut tool_refusals = 0usize;
@@ -5196,7 +5197,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // A target other than a Claude Code HTTP OAuth account failed for now
     // (it was locked, ran empty, or was skipped as out of service), so a
     // retry may succeed: a refused request then still ends in a retryable
-    // 503, never a 400.
+    // 503, never a 400. An API provider the pool refused with no retry time
+    // at all (paused by a $0 spend cap) does not count.
     let mut other_retryable = false;
     // The subscription account this request moves off, for the account
     // switch event: the session's account that could not serve, else the
@@ -5422,12 +5424,16 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     let admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
-                            retry.note(admit_retry_at(state, p, upstream_model, &reason));
+                            let at = admit_retry_at(state, p, upstream_model, &reason);
+                            retry.note(at);
                             if is_sticky {
                                 engine.note_sticky_fail(RouteSwitchReason::FailoverExhausted);
                             }
                             last = format!("provider `{id}` skipped: {}", reason.as_str());
-                            other_retryable = true;
+                            // A provider that can never serve again (paused
+                            // by a $0 cap, or disabled) gives a retry nothing.
+                            other_retryable |= at != RetryAt::Never;
+                            never_admitted += usize::from(at == RetryAt::Never);
                             continue;
                         }
                     };
@@ -5523,8 +5529,11 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // nothing else could serve it: no other target failed only for now, and
     // none that could take the request (an API provider, or another
     // provider's HTTP OAuth account) was skipped by the plan as out of
-    // service. A retry would only be refused again: a non-retryable 400. The
-    // refusal itself is already recorded, so nothing more is.
+    // service. An API provider a $0 spend cap pauses is no such target even
+    // when the plan skipped it as locked: like a disabled one, no wait
+    // brings it back ([`can_run_client_tools`] leaves it out). A retry would
+    // only be refused again: a non-retryable 400. The refusal itself is
+    // already recorded, so nothing more is.
     if claude_oauth_transport_refused
         && !other_retryable
         && !tool_capable_skips(&cfg, &skipped, &chain)
@@ -5537,9 +5546,15 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // a 400 only when no target that could run them is merely out of
     // service for now (exhausted or locked, skipped by the plan). Then
     // nothing upstream was tried and the request is retryable: a 503 like
-    // the plan-time no-capacity answer. The ledger names those targets and
-    // why; the client text names only the model it asked for, never
-    // account ids or other requests' upstream errors.
+    // the plan-time no-capacity answer. An API provider a $0 spend cap
+    // pauses, locked or not, reads as disabled here: it never comes back by
+    // waiting, so it never turns the 400 into a 503. A nonzero cap it has
+    // merely reached never counts in `never_admitted`: its refusal reads
+    // `RetryAt::At` (the cap's rollover; `Unknown` while reservations are
+    // in flight), so the request ends in the every-target-failed 503, not
+    // in this block. The ledger names those targets and why; the client
+    // text names only the model it asked for, never account ids or other
+    // requests' upstream errors.
     // What this request's shape rules out, for the `Retry-After` below.
     let shape = RequestShape {
         client_tools,
@@ -5550,7 +5565,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     if !claude_oauth_transport_refused {
         retry.merge(cc_oauth_retry);
     }
-    if tool_skips > 0 && tool_skips + tool_refusals == considered {
+    if tool_skips > 0 && tool_skips + tool_refusals + never_admitted == considered {
         let tool_capable_out = tool_capable_skips(&cfg, &skipped, &chain);
         if tool_capable_out.is_empty() {
             return client_tools_unsupported_response(state, client, &plan.model);
@@ -5645,6 +5660,7 @@ fn empty_log_label(decoded: bool, from: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pool::start_of_day;
 
     fn drained_with(error: Option<ErrorKind>) -> Drained {
         let mut assembled = dialect::Assembled::default();
@@ -7325,12 +7341,17 @@ mod tests {
             id = "p"
             dialect = "anthropic_messages"
             base_url = "https://example.invalid"
+            [[api_providers]]
+            id = "paused"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            daily_cap_usd = 0.0
             "#,
         )
         .unwrap();
         let locked = "LOCKED:Transient:429";
         // (key, why, [no tools, tools] x [not refused, refused]).
-        let table: [(&str, &str, [[bool; 2]; 2]); 6] = [
+        let table: [(&str, &str, [[bool; 2]; 2]); 7] = [
             // ACP-only: no tools; out once one refused (a harness declines
             // every shape Anthropic refuses over HTTP OAuth).
             ("acct:acp", locked, [[true, false], [false, false]]),
@@ -7343,6 +7364,9 @@ mod tests {
             ("api:p", locked, [[true, true], [true, true]]),
             // An unknown API target cannot run tools.
             ("api:p", UNKNOWN_TARGET, [[true, true], [false, false]]),
+            // An API provider a $0 spend cap pauses, even locked, reads as
+            // disabled for tools: it may serve a tool-free request only.
+            ("api:paused", locked, [[true, true], [false, false]]),
         ];
         for (key, why, want) in table {
             for (t, client_tools) in [false, true].into_iter().enumerate() {
