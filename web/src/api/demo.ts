@@ -14,7 +14,7 @@ import {
   runwayFor,
   tierWeight,
 } from "../lib/capacity"
-import { PROVIDERS, healthReason, laneName, providerName } from "../lib/format"
+import { PROVIDERS, healthReason, laneName, pausedTitle, providerName } from "../lib/format"
 import { runwayLabel, sortRunway } from "../lib/runway"
 import { ApiError, networkError } from "./errors"
 import type {
@@ -1651,6 +1651,8 @@ function snapshot(): PoolCapacitySnapshot {
 
 // ---------------------------------------------------------------- route preview
 
+const SPEND_CAP_CODES = new Set(["DAILY_SPEND_CAP", "MONTHLY_SPEND_CAP"])
+
 /** Mirrors the router's `plain_skip_reason`. */
 function plainSkip(code: string): string {
   const upper = code.toUpperCase()
@@ -1697,8 +1699,11 @@ function preview(model: string, caps: AccountCapacity[], session?: string): Rout
     if (skipped.some((x) => x.target === key)) return
     const api = key.startsWith("api:")
     const id = key.slice(api ? 4 : 5)
-    const label = api ? (state.providers.find((p) => p.id === id)?.name ?? id) : (byId.get(id)?.label ?? id)
-    skipped.push({ target: key, kind: api ? "api" : "subscription", id, label, reason: code, plain_reason: plainSkip(code), resets_at: resets })
+    const prov = api ? state.providers.find((p) => p.id === id) : undefined
+    const label = api ? (prov?.name ?? id) : (byId.get(id)?.label ?? id)
+    // A $0 cap is always reached: the router reads that API's spend-cap skip as Paused.
+    const zeroCap = !!prov && SPEND_CAP_CODES.has(code) && !!pausedTitle(prov)
+    skipped.push({ target: key, kind: api ? "api" : "subscription", id, label, reason: code, plain_reason: zeroCap ? "Paused" : plainSkip(code), resets_at: resets })
   }
   for (const key of report.chain) {
     if (!key.startsWith("acct:")) {
@@ -1718,6 +1723,8 @@ function preview(model: string, caps: AccountCapacity[], session?: string): Rout
     else skip(key, c.state === "disabled" ? "DISABLED" : "NEEDS_SIGNIN", null)
   }
   for (const [key, code] of report.skipped) skip(key, code, null)
+  // Like the router, pool skips sit in each API tier under the bare id, not in `skipped`.
+  for (const t of report.api_tiers) for (const [id, code] of t.pool_skipped) skip(`api:${id}`, code, null)
   const view = (key: string): PreviewTarget => {
     if (key.startsWith("api:")) {
       const id = key.slice(4)
@@ -2126,7 +2133,6 @@ function routeTest(model: string, session?: string): RouteTestReport {
         else order.push(id)
       }
       chain.push(...order.map((id) => `api:${id}`))
-      skipped.push(...pool_skipped.map(([id, r]) => [`api:${id}`, r] as [string, string]))
       api_tiers.push({ tier_index: i, strategy: t.strategy, order, pool_skipped })
       tiers.push({ tier_index: i, strategy: t.strategy, providers: t.target.providers, skipped: [] })
     }

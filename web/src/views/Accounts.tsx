@@ -30,7 +30,7 @@ import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
 import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
-import { HEALTH_REASON_WORD, PROVIDERS, dialectName, plural, providerName, skipReason, statusLabel, usd, when } from "../lib/format"
+import { HEALTH_REASON_WORD, PROVIDERS, capSkip, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
 import { domainKey, drainedDomains, type DomainDrain } from "../lib/health"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { navigate, useQuery } from "../lib/router"
@@ -810,8 +810,6 @@ function ProviderDialog({
 
 const modelsWord = (n: number) => (n === 1 ? "1 model" : `${n} models`)
 
-const SPEND_CAP_SKIPS = new Set(["DAILY_SPEND_CAP", "MONTHLY_SPEND_CAP"])
-
 /**
  * The API row's status tag. A $0 cap is Paused: it stands in for "cap reached" (a $0 cap is always reached and never
  * rolls over, even when the other cap is the one that tripped) and for Healthy or no health yet. Live health on an
@@ -827,8 +825,9 @@ export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; tit
   const paused = pausedBy ? { text: "Paused", crit: false, title: pausedBy, paused: true } : null
   if (!h) return paused ?? { text: "—", crit: false }
   if (h.skip_reason && h.skip_reason !== "BREAKER_OPEN") {
-    if (paused && SPEND_CAP_SKIPS.has(h.skip_reason)) return paused
-    return { text: skipReason(h.skip_reason), crit: true }
+    const skip = capSkip(p, h.skip_reason)
+    if (skip.paused && paused) return paused
+    return { text: skip.text, crit: true }
   }
   const models = h.model_breakers ?? []
   if (models.length > 0) {
@@ -882,12 +881,6 @@ export function discoveryTitle(p: ApiProvider): string | undefined {
   const exc = p.discovery?.exclude ?? []
   const parts = [inc.length ? `Includes ${inc.join(", ")}` : "", exc.length ? `Excludes ${exc.join(", ")}` : ""].filter(Boolean)
   return parts.length ? parts.join("; ") : undefined
-}
-
-/** Hover text for the Paused tag: the caps at $0, or nothing when none is. */
-export function pausedTitle(p: ApiProvider): string | undefined {
-  const caps = [p.daily_cap_usd === 0 ? "Daily cap $0" : "", p.monthly_cap_usd === 0 ? "Monthly cap $0" : ""].filter(Boolean)
-  return caps.length ? caps.join(" · ") : undefined
 }
 
 export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
