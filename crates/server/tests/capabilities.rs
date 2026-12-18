@@ -798,3 +798,127 @@ async fn body_holds_no_secrets_or_account_identity() {
         );
     }
 }
+
+/// Path of the workspace's mock ACP harness binary (see `acp_bridge.rs`):
+/// found next to this test executable, else built on demand.
+fn mock_bin() -> String {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let name = format!("mock-acp-harness{}", std::env::consts::EXE_SUFFIX);
+        let find = || {
+            let exe = std::env::current_exe().unwrap();
+            let mut roots: Vec<PathBuf> = exe.ancestors().map(PathBuf::from).collect();
+            if let Ok(t) = std::env::var("CARGO_TARGET_DIR") {
+                roots.push(PathBuf::from(t).join("debug"));
+            }
+            roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug"));
+            roots
+                .into_iter()
+                .map(|d| d.join(&name))
+                .find(|p| p.is_file())
+        };
+        if let Some(p) = find() {
+            return p.display().to_string();
+        }
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let status = std::process::Command::new(cargo)
+            .args([
+                "build",
+                "-p",
+                "pill-router-acp",
+                "--bin",
+                "mock-acp-harness",
+            ])
+            .status()
+            .expect("build mock harness");
+        assert!(status.success(), "building mock-acp-harness failed");
+        find()
+            .expect("mock-acp-harness not found after building it")
+            .display()
+            .to_string()
+    })
+    .clone()
+}
+
+/// A Gemini model released after this code (`gemini-4-helium`) reaches
+/// `/v1/capabilities` after one catalog pass, with no config edit: the pass
+/// lists each Antigravity account through its ACP probe (`initialize` and
+/// `session/new` only), so the model carries the grant wire, its effort
+/// ladder, and a place in the grant broker's model list.
+#[tokio::test]
+async fn a_new_antigravity_model_reaches_capabilities_after_one_catalog_pass() {
+    let h = harness().await;
+    let dir = h._dir.path();
+    let log = dir.join("ag-debug.log");
+    std::fs::write(
+        &log,
+        "CCPA fetchAvailableModels raw response: {\"models\": {\
+         \"gemini-4-neon\": {\"quotaInfo\": {\"remainingFraction\": 0.5}},\
+         \"gemini-4-helium\": {\"displayName\": \"Gemini 4 Helium\", \"quotaInfo\": {\"remainingFraction\": 1}}}}\n",
+    )
+    .unwrap();
+    let opts = dir.join("ag-config-options.json");
+    std::fs::write(
+        &opts,
+        json!([{"id": "model", "category": "model", "options": [
+            {"value": "gemini-4-helium/low"},
+            {"value": "gemini-4-helium/medium"},
+            {"value": "gemini-4-helium/high"},
+            {"value": "gemini-4-neon"}
+        ]}])
+        .to_string(),
+    )
+    .unwrap();
+    h.s.config
+        .update(|c| {
+            c.harness.binaries.insert(
+                AG,
+                pill_router_core::config::HarnessBinary {
+                    path: mock_bin(),
+                    args: vec![
+                        "--mock-ag-debug".into(),
+                        log.display().to_string(),
+                        "--mock-config-options".into(),
+                        opts.display().to_string(),
+                    ],
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Not listed before the pass.
+    let b = h.caps_ok(&[]).await;
+    assert!(!ids(&b).contains(&"gemini-4-helium".to_string()), "{b}");
+
+    let s =
+        h.s.catalog_sync
+            .refresh(&pill_router_acp::RefreshScope::default())
+            .await
+            .unwrap();
+    for id in [AG1, AG2] {
+        assert!(
+            s.refreshed_sources.iter().any(|r| r.source_id == id),
+            "{id}: {s:?}"
+        );
+        assert!(
+            !s.passive_sources.iter().any(|p| p.source_id == id),
+            "{s:?}"
+        );
+    }
+
+    let b = h.caps_ok(&[]).await;
+    let helium = model(&b, "gemini-4-helium");
+    assert_eq!(helium["available"], true, "{helium}");
+    assert_eq!(helium["wires"], json!(["antigravity_grant"]));
+    assert_eq!(helium["recommended_harnesses"], json!(["antigravity"]));
+    assert_eq!(helium["efforts"], json!(["low", "medium", "high"]));
+    let broker = b["grant_brokers"]["antigravity"]["models"]
+        .as_array()
+        .unwrap();
+    assert!(broker.contains(&json!("gemini-4-helium")), "{b}");
+    // The explicit neon route still wins over the discovered one.
+    assert_eq!(ids(&b).iter().filter(|m| *m == "gemini-4-neon").count(), 1);
+}
