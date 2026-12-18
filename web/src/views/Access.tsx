@@ -408,17 +408,17 @@ export function Access() {
         ) : (
           <div className="rows">
             {tokens.data.tokens.map((t) => (
-              <div className="row key-row" key={t.id}>
+              <div className="row key-row token-row" key={t.id}>
                 <span className="t">
                   <b>{t.name}</b>
                   <span className="sub">
                     <span className="mono">{t.token_hint}</span> · created {ago(t.created_at, now)}
                   </span>
                 </span>
-                <span className="opt">
+                <span className="opt key-meta">
                   <span className={t.scope === "admin" ? "tag tag-line" : "tag tag-mu"}>{t.scope === "admin" ? "Admin" : "Read only"}</span>
                 </span>
-                <span className="opt mu">{t.expires_at ? `Expires ${dayMonth(t.expires_at)}` : "No expiry"}</span>
+                <span className="opt key-meta mu">{t.expires_at ? `Expires ${dayMonth(t.expires_at)}` : "No expiry"}</span>
                 <span className="acts">
                   <Confirm
                     trigger="Revoke"
