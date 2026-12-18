@@ -2565,6 +2565,16 @@ pre.snippet {
     grid-row: 2;
     white-space: nowrap;
   }
+  /* MCP tokens: scope tag and expiry share the meta line under the name. */
+  .token-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .token-row .t {
+    grid-column: 1 / 3;
+  }
+  .token-row .key-meta {
+    grid-column: auto;
+  }
   .kv {
     grid-template-columns: 1fr;
     gap: 2px;

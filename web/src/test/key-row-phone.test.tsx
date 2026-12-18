@@ -75,3 +75,47 @@ describe("Access › API key row keeps spend/cap or expiry on phones", () => {
     expect(css.replace(phone, "")).not.toContain("key-meta")
   })
 })
+
+describe("Access › MCP token row keeps scope and expiry on phones", () => {
+  test("token rows carry token-row and both optional cells carry key-meta", async () => {
+    stubFetchWithDemo()
+    render(<Access />)
+    const ops = (await screen.findByText("Ops agent")).closest(".key-row") as HTMLElement
+    const dash = screen.getByText("Dashboard").closest(".key-row") as HTMLElement
+    const ci = screen.getByText("CI runner").closest(".key-row") as HTMLElement
+
+    for (const row of [ops, dash]) {
+      expect(row.classList.contains("token-row")).toBe(true)
+      const opts = [...row.querySelectorAll(".opt")]
+      expect(opts).toHaveLength(2)
+      for (const cell of opts) expect(cell.classList.contains("key-meta")).toBe(true)
+    }
+
+    const [opsScope, opsExpiry] = [...ops.querySelectorAll(".opt")]
+    expect(opsScope!.querySelector(".tag.tag-line")!.textContent).toBe("Admin")
+    expect(opsExpiry!.textContent).toBe("No expiry")
+
+    const [dashScope, dashExpiry] = [...dash.querySelectorAll(".opt")]
+    expect(dashScope!.querySelector(".tag.tag-mu")!.textContent).toBe("Read only")
+    expect(dashExpiry!.textContent).toMatch(/^Expires /)
+
+    expect(ci.classList.contains("token-row")).toBe(false)
+  })
+
+  test("at ≤768px the scope tag and expiry share row 2 under the name; token-row is phone-only", () => {
+    const css = new TextDecoder()
+      .decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname)))
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+    const phone = mediaBlock(css, "(max-width: 768px)", ".token-row")
+
+    expect(phone).toMatch(/\.token-row \{\s*grid-template-columns: auto minmax\(0, 1fr\) auto;\s*\}/)
+    expect(phone).toMatch(/\.token-row \.t \{\s*grid-column: 1 \/ 3;\s*\}/)
+    expect(phone).toMatch(/\.token-row \.key-meta \{\s*grid-column: auto;\s*\}/)
+    // Same specificity as the key-row rules, so each must come after its counterpart to win.
+    expect(phone.indexOf(".token-row .key-meta")).toBeGreaterThan(phone.indexOf(".key-row .key-meta {"))
+    expect(phone.indexOf(".token-row {")).toBeGreaterThan(phone.indexOf(".key-row {"))
+
+    // Tablet and desktop keep the four-column row.
+    expect(css.replace(phone, "")).not.toContain("token-row")
+  })
+})
