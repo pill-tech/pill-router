@@ -1,9 +1,10 @@
 import { cleanup, render, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, describe, expect, test, vi } from "vitest"
-import type { ApiProvider, ProviderHealth, RouteTestReport, RouteTier } from "../api/types"
+import { demoFetch } from "../api/demo"
+import type { ApiProvider, ProviderHealth, RoutePreview, RouteTestReport, RouteTier } from "../api/types"
 import { capSkip } from "../lib/format"
-import { Routes, TierMembers } from "../views/Routes"
+import { Routes, TierMembers, routeSkips } from "../views/Routes"
 import { stubFetchWithDemo } from "./fetch-demo"
 
 afterEach(() => {
@@ -113,43 +114,95 @@ describe("capSkip", () => {
   })
 })
 
-describe("Routes test: Moved off and Skipped read Paused for a $0-cap API", () => {
+describe("routeSkips", () => {
+  const base = { skipped: [] as Array<[string, string]>, api_tiers: [] as RouteTestReport["api_tiers"] }
+  const apiTier = (pool_skipped: Array<[string, string]>) => ({ tier_index: 1, strategy: "optimal_default" as const, order: [], pool_skipped })
+
+  test("lists the planner's skips, then each API pool's skips keyed api:<id>", () => {
+    const r = { ...base, skipped: [["acct:a", "DISABLED"]] as Array<[string, string]>, api_tiers: [apiTier([["zero", "DAILY_SPEND_CAP"]]), apiTier([["five", "BREAKER_OPEN"]])] }
+    expect(routeSkips(r)).toEqual([
+      ["acct:a", "DISABLED"],
+      ["api:zero", "DAILY_SPEND_CAP"],
+      ["api:five", "BREAKER_OPEN"],
+    ])
+  })
+
+  test("a target skipped twice is listed once, first reason wins", () => {
+    const r = { ...base, skipped: [["api:zero", "LOCKED:Transient"]] as Array<[string, string]>, api_tiers: [apiTier([["zero", "DAILY_SPEND_CAP"]]), apiTier([["zero", "MONTHLY_SPEND_CAP"]])] }
+    expect(routeSkips(r)).toEqual([["api:zero", "LOCKED:Transient"]])
+  })
+})
+
+describe("Routes test: Skipped reads Paused for a $0-cap API", () => {
   const providers = [
     skipped("DAILY_SPEND_CAP", { daily_cap_usd: 0 }, { id: "zero", name: "Zero API" }),
     skipped("DAILY_SPEND_CAP", { daily_cap_usd: 5 }, { id: "five", name: "Five API" }),
-    skipped("MONTHLY_SPEND_CAP", { daily_cap_usd: 20, monthly_cap_usd: 0 }, { id: "month", name: "Month API" }),
   ]
+  // The router's shape: the planner's skips in `skipped`, spend-cap skips in the API tier's `pool_skipped` under the bare id.
   const report: RouteTestReport = {
     model: "claude-opus-5-5",
-    session: "s-1",
+    session: null,
     ok: true,
     error: null,
-    affinity: { decision: "failover", from: "api:month", reason: "MONTHLY_SPEND_CAP" },
+    affinity: { decision: "none" },
     chain: ["acct:cc-max-3"],
     selected: "acct:cc-max-3",
     plan: null,
-    api_tiers: [],
-    skipped: [
-      ["api:zero", "DAILY_SPEND_CAP"],
-      ["api:five", "DAILY_SPEND_CAP"],
-      ["acct:cc-max-2", "DAILY_SPEND_CAP"],
+    skipped: [["acct:cc-max-2", "DISABLED"]],
+    api_tiers: [
+      {
+        tier_index: 1,
+        strategy: "optimal_default",
+        order: [],
+        pool_skipped: [
+          ["zero", "DAILY_SPEND_CAP"],
+          ["five", "DAILY_SPEND_CAP"],
+          ["gone", "MONTHLY_SPEND_CAP"],
+        ],
+      },
     ],
   }
 
-  test("a $0-cap API reads Paused; a $5 cap and an account keep cap reached", async () => {
+  test("a $0-cap API reads Paused; a $5 cap and a removed API keep cap reached", async () => {
     stubFetchWithDemo({ "POST /api/route/test": report, "GET /api/providers": { providers } })
     window.history.replaceState(null, "", "/routes?model=claude-opus-5-5")
     const user = userEvent.setup()
     render(<Routes />)
     await user.click(await screen.findByRole("button", { name: "Test route" }, { timeout: 5000 }))
-    await screen.findByText("Moved off Month API: Paused")
     const list = within((await screen.findByText("Skipped", { selector: "dt" })).nextElementSibling as HTMLElement)
     const reason = (who: string) => list.getByText(who, { exact: false }).querySelector(".mu")!
-    expect(reason("Zero API").textContent).toBe("· Paused")
+    expect(list.getAllByText(/·/).map((el) => el.parentElement!.textContent)).toEqual([
+      "Claude Max #2 · Disabled",
+      "Zero API · Paused",
+      "Five API · Daily cap reached",
+      "gone · Monthly cap reached",
+    ])
     expect(reason("Zero API")).toHaveAttribute("title", "Daily cap $0")
-    expect(reason("Five API").textContent).toBe("· Daily cap reached")
     expect(reason("Five API")).not.toHaveAttribute("title")
-    // An account key never resolves to an API, so it keeps the router's wording.
-    expect(reason("Claude Max #2").textContent).toBe("· Daily cap reached")
+    // An API the router lists but the portal no longer knows keeps the router's wording under its bare id.
+    expect(reason("gone")).not.toHaveAttribute("title")
+  })
+})
+
+describe("demo matches the router for a $0-cap API", () => {
+  const base = { name: "Anthropic API", dialect: "anthropic_messages", base_url: "https://api.anthropic.com", api_keys: [], model_aliases: {} }
+  const seed = (caps: Partial<ApiProvider>) => demoFetch("PUT", "/api/providers/anthropic-api", { ...base, daily_cap_usd: 40, monthly_cap_usd: 600, ...caps })
+  afterEach(() => seed({}))
+
+  test("route test keeps pool skips in the API tier, never in skipped", async () => {
+    await seed({ daily_cap_usd: 0 })
+    const r = await demoFetch<RouteTestReport>("POST", "/api/route/test", { model: "claude-opus-5-5" })
+    expect(r.skipped.filter(([k]) => k.startsWith("api:"))).toEqual([])
+    expect(r.api_tiers.flatMap((t) => t.pool_skipped)).toContainEqual(["anthropic-api", "DAILY_SPEND_CAP"])
+  })
+
+  test.each([
+    [{ daily_cap_usd: 0 }, "Paused"],
+    [{ monthly_cap_usd: 0 }, "Paused"],
+    [{ daily_cap_usd: 10 }, "Spend cap reached"],
+  ] as const)("route preview at %o reads %s", async (caps, plain) => {
+    await seed(caps)
+    const pv = await demoFetch<RoutePreview>("GET", "/api/route/preview?model=claude-opus-5-5")
+    expect(pv.skipped.find((x) => x.target === "api:anthropic-api")).toMatchObject({ kind: "api", reason: expect.stringMatching(/_SPEND_CAP$/), plain_reason: plain, resets_at: null })
   })
 })

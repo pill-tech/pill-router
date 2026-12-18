@@ -32,6 +32,7 @@ import {
   isLive,
   pct,
   providerName,
+  skipReason,
   statusLabel,
   strategyName,
   targetName,
@@ -566,6 +567,16 @@ function SourceValue({ source, accounts, providers }: { source: RouteSource; acc
   )
 }
 
+/**
+ * Every skip a route test reports: the planner's, then each API pool's (spend caps, open breakers), keyed `api:<id>`.
+ * A target skipped in more than one place is listed once, first reason wins (as the MCP route preview lists them).
+ */
+export function routeSkips(report: Pick<RouteTestReport, "skipped" | "api_tiers">): Array<[string, string]> {
+  const seen = new Set<string>()
+  const pool = report.api_tiers.flatMap((t) => t.pool_skipped.map(([id, r]): [string, string] => [`api:${id}`, r]))
+  return [...report.skipped, ...pool].filter(([k]) => !seen.has(k) && !!seen.add(k))
+}
+
 function TestRoute({ model, accounts, providers }: { model: string | null; accounts: Account[]; providers: ApiProvider[] }) {
   const [target, setTarget] = useState(model ?? "")
   const [session, setSession] = useState("")
@@ -581,6 +592,7 @@ function TestRoute({ model, accounts, providers }: { model: string | null; accou
   const skipOf = (k: string, code: string) => capSkip(k.startsWith("api:") ? providers.find((p) => p.id === k.slice(4)) : undefined, code)
   const asked = target.trim()
   const aff = report?.affinity
+  const skips = report ? routeSkips(report) : []
   return (
     <section className="sec" aria-labelledby="test-h">
       <div className="sec-h">
@@ -679,13 +691,13 @@ function TestRoute({ model, accounts, providers }: { model: string | null; accou
                       ? `Waits ${Math.round(aff.wait_ms / 100) / 10}s for ${name(aff.target)} to keep its cache`
                       : aff.decision === "cold_rotation"
                         ? `Moves from ${name(aff.from)} to ${name(aff.to)} (cache gone cold)`
-                        : `Moved off ${name(aff.from)}: ${skipOf(aff.from, aff.reason).text}`}
+                        : `Moved off ${name(aff.from)}: ${skipReason(aff.reason)}`}
             </dd>
-            {report.skipped.length > 0 ? (
+            {skips.length > 0 ? (
               <>
                 <dt>Skipped</dt>
                 <dd>
-                  {report.skipped.map(([k, r]) => {
+                  {skips.map(([k, r]) => {
                     const skip = skipOf(k, r)
                     return (
                       <div key={k}>
