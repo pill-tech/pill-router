@@ -322,4 +322,15 @@ describe("demo dates a skipped account like the router", () => {
   test("a window whose reset has passed is fresh again", () => {
     expect(accountRetryAt(acct([b("five_hour", 100, -1), b("seven_day", 100, 30)]), "gpt-6-astra", now, null)).toBe(iso(30))
   })
+
+  test("route preview dates a spent family window by its own reset", async () => {
+    const { accounts } = await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
+    const reset = (id: string, key: string) => accounts.find((a) => a.id === id)?.buckets.find((x) => x.key === key)?.resets_at ?? null
+    const pv = await demoFetch<RoutePreview>("GET", "/api/route/preview?model=gemini-4-neon")
+    const skipAt = (id: string) => pv.skipped.find((x) => x.target === `acct:${id}`)?.resets_at ?? null
+    for (const [id, key] of [["ag-ultra-5", "family_five_hour:gemini"], ["ag-ultra-7", "family_seven_day:gemini"]] as const) {
+      expect(reset(id, key)).not.toBeNull()
+      expect(Date.parse(skipAt(id) ?? "")).toBe(Date.parse(reset(id, key)!))
+    }
+  })
 })

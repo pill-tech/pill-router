@@ -1706,8 +1706,9 @@ export function capResetsAt(p: ApiProvider | undefined, code: string, now = Date
 
 /**
  * Like the router (`RetryAt` in `route_preview`): when a subscription account skipped for spent quota or a lock serves
- * `model` again. Every window it has spent for the model must be fresh (the latest reset; unknown if one has none) and
- * its lock run out. A window the plan doesn't serve never comes back.
+ * `model` again. Its spent 5h, weekly, spend-cap and own-family windows must be fresh (the latest reset; unknown if one
+ * has none) and its lock run out. A window the plan doesn't serve never comes back. Scoped weekly windows are left out:
+ * the demo never skips an account for one.
  */
 export function accountRetryAt(a: Pick<Account, "buckets" | "lock"> | undefined, model: string, now: number, fallback: string | null): string | null {
   if (!a) return fallback
