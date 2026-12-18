@@ -19,13 +19,15 @@ function mediaBlock(css: string, query: string, marker: string): string {
     const at = css.indexOf(`@media ${query}`, from)
     if (at < 0) throw new Error(`no @media ${query} block holds ${marker}`)
     const open = css.indexOf("{", at)
+    if (open < 0) throw new Error(`@media ${query} has no block`)
     let depth = 1
     let i = open + 1
-    while (depth > 0) {
+    while (depth > 0 && i < css.length) {
       if (css[i] === "{") depth++
       else if (css[i] === "}") depth--
       i++
     }
+    if (depth > 0) throw new Error(`unclosed @media ${query} block`)
     const body = css.slice(open + 1, i - 1)
     if (body.includes(marker)) return body
     from = i
