@@ -138,9 +138,13 @@ export function usd(n: number, digits?: number): string {
   return `$${n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`
 }
 
-/** A spend cap: whole dollars as "$20", any other cap with its cents ("$0.30"), so a live cap never reads "$0". */
+/**
+ * A spend cap, judged on its whole cents: a cap that rounds to whole dollars prints "$20", any other cap prints its
+ * cents ("$0.30"). A non-zero cap under half a cent prints "$0.00", so a live cap never reads "$0"; `-0` prints "$0".
+ */
 export function capUsd(n: number): string {
-  return usd(n, Number.isInteger(n) ? 0 : 2)
+  const c = Math.round(n * 100)
+  return usd(n || 0, c % 100 === 0 && (c !== 0 || n === 0) ? 0 : 2)
 }
 
 export function compact(n: number): string {
