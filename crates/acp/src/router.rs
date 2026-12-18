@@ -91,7 +91,7 @@ const HEADLESS_MODES: [&str; 3] = ["plan", "read-only", "default"];
 
 /// The `configOptions` entry of a `session/new` result for `category`
 /// (matched on `category`, else on `id`).
-fn config_option<'a>(session_new: &'a Value, category: &str) -> Option<&'a Value> {
+pub(crate) fn config_option<'a>(session_new: &'a Value, category: &str) -> Option<&'a Value> {
     let opts = session_new.get("configOptions")?.as_array()?;
     opts.iter()
         .find(|o| o.get("category").and_then(Value::as_str) == Some(category))
@@ -102,7 +102,7 @@ fn config_option<'a>(session_new: &'a Value, category: &str) -> Option<&'a Value
 }
 
 /// Values a select config option offers (flat or grouped `options`).
-fn config_option_values(opt: &Value) -> Vec<&str> {
+pub(crate) fn config_option_values(opt: &Value) -> Vec<&str> {
     let mut out = Vec::new();
     for o in opt
         .get("options")

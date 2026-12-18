@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use pill_router_acp::ProbeModels;
 use pill_router_acp::account_identity::META_WORKSPACE_DOMAIN;
 use pill_router_acp::health::{
     HealthMonitor, ProbeRefusal, Prober, TRIGGER_MANUAL, TRIGGER_RECHECK,
@@ -42,7 +43,7 @@ fn at(hhmm: &str) -> DateTime<Utc> {
 #[derive(Default)]
 struct FakeProber {
     script: Mutex<VecDeque<bool>>,
-    calls: Mutex<Vec<(String, bool, Option<String>)>>,
+    calls: Mutex<Vec<(String, bool, ProbeModels)>>,
     unsupported: Option<SubscriptionProvider>,
     delay_ms: u64,
 }
@@ -56,12 +57,14 @@ impl Prober for FakeProber {
     async fn probe(
         &self,
         account: &AccountConfig,
-        model: Option<String>,
+        models: ProbeModels,
         _timeout: std::time::Duration,
     ) -> ProbeResult {
+        // The fake runs the first model it is given.
+        let model = models.first().map(str::to_string);
         self.calls
             .lock()
-            .push((account.id.clone(), account.enabled, model.clone()));
+            .push((account.id.clone(), account.enabled, models));
         if self.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
         }
@@ -734,6 +737,113 @@ async fn a_workspace_probe_never_asks_for_a_model_its_plan_excludes() {
     });
     let (r, _) = fx.monitor.probe_now("ws-g", TRIGGER_MANUAL).await.unwrap();
     assert_eq!(r.model.as_deref(), Some("gemini-3-flash-lite"));
+}
+
+/// The pill-hub shape: a stale `flash` route the harness no longer offers
+/// next to the current `neon` ones.
+fn hub_routes(c: &mut RouterConfig) {
+    c.models = vec![
+        route("claude-sonnet-x", SubscriptionProvider::Antigravity),
+        route("gemini-3.8-flash-high", SubscriptionProvider::Antigravity),
+        route("gemini-4-neon-low", SubscriptionProvider::Antigravity),
+        route("gemini-4-neon-high", SubscriptionProvider::Antigravity),
+    ];
+}
+
+fn candidates(fx: &Fx, id: &str) -> ProbeModels {
+    fx.monitor.probe_model(&fx.acct(id)).unwrap()
+}
+
+#[tokio::test]
+async fn probe_candidates_are_ordered_override_then_preferred_then_the_rest() {
+    let personal = account("ag-p", SubscriptionProvider::Antigravity, "");
+    let fx = fixture(vec![(personal.clone(), None)], hub_routes);
+    // flash first (the lightest preferred), then the other Gemini routes,
+    // then whatever else serves the account.
+    assert_eq!(
+        candidates(&fx, "ag-p"),
+        ProbeModels::Candidates(vec![
+            "gemini-3.8-flash-high".into(),
+            "gemini-4-neon-low".into(),
+            "gemini-4-neon-high".into(),
+            "claude-sonnet-x".into(),
+        ])
+    );
+    // A configured probe model leads (never twice).
+    let fx = fixture(vec![(personal, None)], |c| {
+        hub_routes(c);
+        c.health
+            .probe_models
+            .insert("antigravity".into(), "gemini-4-neon-low".into());
+    });
+    assert_eq!(
+        candidates(&fx, "ag-p"),
+        ProbeModels::Candidates(vec![
+            "gemini-4-neon-low".into(),
+            "gemini-3.8-flash-high".into(),
+            "gemini-4-neon-high".into(),
+            "claude-sonnet-x".into(),
+        ])
+    );
+    // A Workspace seat: Gemini only, never the harness default.
+    let fx = fixture(vec![(ws("ws-h"), Some(TENANT_B))], hub_routes);
+    assert_eq!(
+        candidates(&fx, "ws-h"),
+        ProbeModels::Candidates(vec![
+            "gemini-3.8-flash-high".into(),
+            "gemini-4-neon-low".into(),
+            "gemini-4-neon-high".into(),
+        ])
+    );
+    // A personal account with no preferred route runs its harness default.
+    let fx = fixture(
+        vec![(account("cc-o", SubscriptionProvider::ClaudeCode, ""), None)],
+        |c| c.models = vec![route("claude-opus-x", SubscriptionProvider::ClaudeCode)],
+    );
+    assert_eq!(candidates(&fx, "cc-o"), ProbeModels::HarnessDefault);
+    // The candidates reach the prober as they are.
+    let fx = fixture(vec![(ws("ws-h"), Some(TENANT_B))], hub_routes);
+    fx.monitor.probe_now("ws-h", TRIGGER_MANUAL).await.unwrap();
+    assert_eq!(fx.prober.calls.lock()[0].2, candidates(&fx, "ws-h"));
+}
+
+#[tokio::test]
+async fn an_explicit_probe_model_runs_exactly_and_only_when_the_plan_includes_it() {
+    let fx = fixture(vec![(ws("ws-e"), Some(TENANT_B))], hub_routes);
+    // A routed model or a harness model id the plan includes: exactly that.
+    let (r, _) = fx
+        .monitor
+        .probe_now_on("ws-e", TRIGGER_MANUAL, Some("gemini-4-neon-low"))
+        .await
+        .unwrap();
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    fx.monitor
+        .probe_now_on("ws-e", TRIGGER_MANUAL, Some(" gemini-unrouted "))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.prober
+            .calls
+            .lock()
+            .iter()
+            .map(|c| c.2.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            ProbeModels::Exact("gemini-4-neon-low".into()),
+            ProbeModels::Exact("gemini-unrouted".into()),
+        ]
+    );
+    // One the plan excludes, or a blank one, is refused before any probe.
+    for m in ["claude-sonnet-x", "gpt-x", "  "] {
+        assert!(matches!(
+            fx.monitor
+                .probe_now_on("ws-e", TRIGGER_MANUAL, Some(m))
+                .await
+                .unwrap_err(),
+            ProbeRefusal::ModelNotAllowed(_)
+        ));
+    }
+    assert_eq!(fx.prober.calls.lock().len(), 2);
 }
 
 #[tokio::test]

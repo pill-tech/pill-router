@@ -18,6 +18,15 @@
 //!   prompts are cancelled, file access is denied), so it can never hang on
 //!   a question nobody answers.
 //!
+//! Which model runs is a [`ProbeModels`]: the harness default, one exact
+//! model, or an ordered candidate list. With candidates, the ones the new
+//! session does not advertise (when it advertises a model list) are
+//! skipped, and a model the harness rejects (a [`ProbeErrorClass::ModelDisabled`]
+//! error from `session/new`, the selection or the turn) gives way to the
+//! next one in the same session, at most [`MAX_PROBE_MODEL_TRIES`] models
+//! in all, inside the one timeout. A candidate list never falls back to the
+//! harness default.
+//!
 //! A turn fails when `session/new`, the model selection or `session/prompt`
 //! returns an error, or when the harness reports a limit or asks for
 //! account verification inside the turn (an error frame or Antigravity's
@@ -34,7 +43,8 @@ use chrono::Utc;
 use futures::future::BoxFuture;
 use pill_router_core::AccountConfig;
 use pill_router_core::SubscriptionProvider;
-use pill_router_core::account_health::{ProbeErrorClass, ProbeResult};
+use pill_router_core::account_health::{ProbeErrorClass, ProbeResult, classify_probe_error};
+use pill_router_core::catalog::CANONICAL_EFFORTS;
 use serde_json::{Value, json};
 
 use crate::error::AcpError;
@@ -43,7 +53,8 @@ use crate::protocol::{
     HARNESS_VALIDATION_SUMMARY, RpcError, codes, harness_validation_banner, methods, quota_signal,
 };
 use crate::router::{
-    HeadlessModeSelect, ModelSelect, ScratchDir, headless_mode_select, model_select,
+    HeadlessModeSelect, ModelSelect, ScratchDir, config_option, config_option_values,
+    headless_mode_select, model_select,
 };
 
 /// What the probe asks the model.
@@ -53,35 +64,85 @@ pub const PROBE_PROMPT: &str = "Reply with the single word OK.";
 /// sessions); a harness that does not answer just keeps its default mode.
 const MODE_SELECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Most models one probe tries (the first included).
+pub const MAX_PROBE_MODEL_TRIES: usize = 3;
+
+/// Which model a probe runs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProbeModels {
+    /// The harness's own default model (nothing is selected).
+    #[default]
+    HarnessDefault,
+    /// Exactly this model, as a caller asked: no advertised-model check and
+    /// no fallback (the harness decides).
+    Exact(String),
+    /// These models, most preferred first (never empty): skipped when the
+    /// session advertises a model list without them, and on a model
+    /// rejection the next one is tried (see the module docs).
+    Candidates(Vec<String>),
+}
+
+impl ProbeModels {
+    /// The model tried first (`None`: the harness default).
+    pub fn first(&self) -> Option<&str> {
+        match self {
+            Self::HarnessDefault => None,
+            Self::Exact(m) => Some(m),
+            Self::Candidates(c) => c.first().map(String::as_str),
+        }
+    }
+}
+
 /// Run one isolated test turn on `account` (see the module docs).
 ///
-/// `model` is selected in the harness when given (else the harness's own
-/// default runs). The whole probe, harness start included, is bounded by
-/// `timeout`. `at` is when the probe started and `latency_ms` how long the
-/// turn took, up to its answer, error or timeout (the session teardown that
-/// follows is not counted). `trigger` is left for the caller to set.
+/// `model` is selected in the harness when given (exactly that model, no
+/// fallback), else the harness's own default runs. See
+/// [`probe_account_with`].
 pub async fn probe_account(
     harness: &Arc<HarnessManager>,
     account: &AccountConfig,
     model: Option<&str>,
     timeout: Duration,
 ) -> ProbeResult {
+    let models = match model {
+        Some(m) => ProbeModels::Exact(m.to_string()),
+        None => ProbeModels::HarnessDefault,
+    };
+    probe_account_with(harness, account, &models, timeout).await
+}
+
+/// Run one isolated test turn on `account` on `models` (see the module
+/// docs). The whole probe, harness start included, is bounded by
+/// `timeout`. `at` is when the probe started and `latency_ms` how long the
+/// turn took, up to its answer, error or timeout (the session teardown that
+/// follows is not counted). `model` is the model that ran last (the one
+/// that answered, or the last one tried), `None` when none was selected.
+/// `trigger` is left for the caller to set.
+pub async fn probe_account_with(
+    harness: &Arc<HarnessManager>,
+    account: &AccountConfig,
+    models: &ProbeModels,
+    timeout: Duration,
+) -> ProbeResult {
     let at = Utc::now();
     let started = Instant::now();
     let mut lease: Option<ProbeLease> = None;
-    let outcome =
-        tokio::time::timeout(timeout, run_turn(harness, account, model, &mut lease)).await;
+    let mut ran: Option<String> = None;
+    let outcome = tokio::time::timeout(
+        timeout,
+        run_turn(harness, account, models, &mut lease, &mut ran),
+    )
+    .await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(lease) = lease {
         lease.finish().await;
     }
-    let model = model.map(str::to_string);
     match outcome {
-        Ok(Ok(())) => ProbeResult::passed(at, latency_ms, model),
-        Ok(Err(text)) => ProbeResult::failed(at, &text, latency_ms, model),
+        Ok(Ok(())) => ProbeResult::passed(at, latency_ms, ran),
+        Ok(Err(text)) => ProbeResult::failed(at, &text, latency_ms, ran),
         Err(_) => {
             let text = format!("probe timed out after {}s", timeout.as_secs());
-            let mut r = ProbeResult::failed(at, &text, latency_ms, model);
+            let mut r = ProbeResult::failed(at, &text, latency_ms, ran);
             // Never read as an HTTP status (e.g. "after 429s").
             r.error_class = Some(ProbeErrorClass::Unknown);
             r
@@ -89,15 +150,101 @@ pub async fn probe_account(
     }
 }
 
+/// The model ids a `session/new` result advertises: `models.availableModels`
+/// ids and the values of its model config option, without the `default`
+/// placeholder. `None` when it advertises none (nothing to check against).
+pub fn advertised_models(created: &Value) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for m in created
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(id) = ["modelId", "id"]
+            .iter()
+            .find_map(|k| m.get(*k).and_then(Value::as_str))
+        {
+            out.push(id.to_string());
+        }
+    }
+    if let Some(opt) = config_option(created, "model") {
+        out.extend(config_option_values(opt).into_iter().map(str::to_string));
+    }
+    out.retain(|m| !m.trim().is_empty() && !m.trim().eq_ignore_ascii_case("default"));
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether `advertised` offers `model`: the same id (ignoring case), also
+/// when either side carries a `/<effort>` suffix (one advertised entry per
+/// effort).
+pub fn offers(advertised: &[String], model: &str) -> bool {
+    fn base(id: &str) -> &str {
+        match id.rsplit_once('/') {
+            Some((m, e))
+                if !m.is_empty()
+                    && CANONICAL_EFFORTS.contains(&e.to_ascii_lowercase().as_str()) =>
+            {
+                m
+            }
+            _ => id,
+        }
+    }
+    let model = model.trim();
+    advertised.iter().any(|a| {
+        let a = a.trim();
+        a.eq_ignore_ascii_case(model) || base(a).eq_ignore_ascii_case(base(model))
+    })
+}
+
+/// Whether a failed step's error says the model is not available, so the
+/// next candidate may be tried.
+fn model_rejected(text: &str) -> bool {
+    classify_probe_error(text) == ProbeErrorClass::ModelDisabled
+}
+
 /// The turn itself. `Err` carries the raw error text. The harness session
 /// is parked in `slot` as soon as it exists, so the caller tears it down
-/// whether this finishes or is cut off by the timeout.
+/// whether this finishes or is cut off by the timeout; `ran` always holds
+/// the model being tried.
 async fn run_turn(
     harness: &Arc<HarnessManager>,
     account: &AccountConfig,
-    model: Option<&str>,
+    models: &ProbeModels,
     slot: &mut Option<ProbeLease>,
+    ran: &mut Option<String>,
 ) -> Result<(), String> {
+    // The models still to try, the current one first; `fallback`: later
+    // ones may follow a model rejection and unadvertised ones are skipped.
+    let (mut queue, fallback): (Vec<String>, bool) = match models {
+        ProbeModels::HarnessDefault => (Vec::new(), false),
+        ProbeModels::Exact(m) => (vec![m.clone()], false),
+        ProbeModels::Candidates(c) => {
+            let mut q: Vec<String> = Vec::new();
+            for m in c.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+                if !q.iter().any(|x| x == m) {
+                    q.push(m.to_string());
+                }
+            }
+            if q.is_empty() {
+                return Err("model is not available: no probe model to try".into());
+            }
+            (q, true)
+        }
+    };
+    let all = queue.clone();
+    let mut tries = 0usize;
+    // Give up on the current model for the next one, when allowed.
+    let next_model = |queue: &mut Vec<String>, tries: usize, text: &str| -> bool {
+        if fallback && queue.len() > 1 && tries < MAX_PROBE_MODEL_TRIES && model_rejected(text) {
+            let gone = queue.remove(0);
+            tracing::debug!(account = %account.id, model = %gone, "probe: model rejected, trying the next one");
+            true
+        } else {
+            false
+        }
+    };
+
     // Never inside the data directory (account homes, the vault key).
     let scratch = {
         let cfg = harness.config().current();
@@ -134,14 +281,26 @@ async fn run_turn(
         scratch: Some(scratch),
     });
 
-    let mut params = json!({"cwd": cwd, "mcpServers": []});
-    if let Some(m) = model {
-        params["model"] = json!(m);
-        params["_meta"] = json!({"model": m});
-    }
-    let created = child.request(methods::SESSION_NEW, params, None).await;
-    lease.opening = false;
-    let created = created.map_err(|e| e.message)?;
+    // A session asked for the first model; one that refuses it is retried
+    // on the next (it holds no session to close).
+    let created = loop {
+        let model = queue.first().cloned();
+        *ran = model.clone();
+        tries += 1;
+        let mut params = json!({"cwd": cwd, "mcpServers": []});
+        if let Some(m) = &model {
+            params["model"] = json!(m);
+            params["_meta"] = json!({"model": m});
+        }
+        lease.opening = true;
+        let created = child.request(methods::SESSION_NEW, params, None).await;
+        lease.opening = false;
+        match created {
+            Ok(c) => break c,
+            Err(e) if next_model(&mut queue, tries, &e.message) => continue,
+            Err(e) => return Err(e.message),
+        }
+    };
     let Some(sid) = created
         .get("sessionId")
         .and_then(Value::as_str)
@@ -151,12 +310,68 @@ async fn run_turn(
     };
     lease.child_sid = Some(sid.clone());
 
+    // Only models the session offers, when it lists them.
+    if fallback && let Some(adv) = advertised_models(&created) {
+        queue.retain(|m| offers(&adv, m));
+        if queue.is_empty() {
+            *ran = None;
+            return Err(format!(
+                "model is not available: this account offers none of the probe models ({})",
+                all.join(", ")
+            ));
+        }
+    }
+
+    let mut mode_set = false;
+    let mut rx = None;
+    let provider = account.provider;
+    loop {
+        let model = queue.first().cloned();
+        if *ran != model {
+            *ran = model.clone();
+            tries += 1;
+        }
+        match attempt(
+            &child,
+            &sid,
+            &created,
+            model.as_deref(),
+            &mut mode_set,
+            &mut rx,
+            lease,
+            provider,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(text) if next_model(&mut queue, tries, &text) => continue,
+            Err(text) => return Err(text),
+        }
+    }
+}
+
+/// One model's turn on the probe session: select `model` (when given), set
+/// the read-only mode (once per session), then run the prompt. `Err`
+/// carries the raw error text.
+#[allow(clippy::too_many_arguments)]
+async fn attempt(
+    child: &Arc<AcpChild>,
+    sid: &str,
+    created: &Value,
+    model: Option<&str>,
+    mode_set: &mut bool,
+    rx: &mut Option<tokio::sync::mpsc::Receiver<ChildEvent>>,
+    lease: &mut ProbeLease,
+    provider: SubscriptionProvider,
+) -> Result<(), String> {
     if let Some(m) = model {
-        select_model(&child, &sid, &created, m)
+        select_model(child, sid, created, m)
             .await
             .map_err(|e| e.message)?;
     }
-    if let Some(mode) = headless_mode_select(&created) {
+    if !std::mem::replace(mode_set, true)
+        && let Some(mode) = headless_mode_select(created)
+    {
         let (method, params) = match mode {
             HeadlessModeSelect::SetMode(m) => (
                 methods::SESSION_SET_MODE,
@@ -172,8 +387,8 @@ async fn run_turn(
             .await;
     }
 
-    // Subscribed before the prompt goes out, so no update is missed.
-    let mut rx = child.subscribe(&sid);
+    // Subscribed before the first prompt goes out, so no update is missed.
+    let rx = rx.get_or_insert_with(|| child.subscribe(sid));
     let mut params = json!({
         "sessionId": sid,
         "prompt": [{"type": "text", "text": PROBE_PROMPT}],
@@ -184,13 +399,12 @@ async fn run_turn(
     lease.cancel_first = true;
     let prompt = child.request(methods::SESSION_PROMPT, params, None);
     tokio::pin!(prompt);
-    let provider = account.provider;
     let mut signal: Option<String> = None;
     let answer = loop {
         tokio::select! {
             r = &mut prompt => break r,
             ev = rx.recv() => match ev {
-                Some(ev) => on_event(&child, provider, ev, &mut signal),
+                Some(ev) => on_event(child, provider, ev, &mut signal),
                 // Unsubscribed elsewhere: only the answer is left.
                 None => break (&mut prompt).await,
             },
@@ -199,7 +413,7 @@ async fn run_turn(
     lease.cancel_first = false;
     // Every update the harness sent before its answer is already queued.
     while let Ok(ev) = rx.try_recv() {
-        on_event(&child, provider, ev, &mut signal);
+        on_event(child, provider, ev, &mut signal);
     }
     if let Some(text) = signal {
         return Err(text);

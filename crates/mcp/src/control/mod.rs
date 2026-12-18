@@ -216,7 +216,12 @@ impl ControlPlane {
         use pill_router_acp::health::{ProbeRefusal, TRIGGER_MANUAL};
         let id: String = arg(&args, "account_id")?;
         validate_resource_id("account", &id)?;
-        let (result, _) = match self.health.probe_now(&id, TRIGGER_MANUAL).await {
+        let model: Option<String> = opt_arg(&args, "model")?;
+        let (result, _) = match self
+            .health
+            .probe_now_on(&id, TRIGGER_MANUAL, model.as_deref())
+            .await
+        {
             Ok(r) => r,
             Err(ProbeRefusal::UnknownAccount) => {
                 return Err(ControlError::NotFound(format!("account `{id}`")));
@@ -236,6 +241,11 @@ impl ControlPlane {
                 return Err(ControlError::Internal(
                     "the test turn stopped before it finished".into(),
                 ));
+            }
+            Err(ProbeRefusal::ModelNotAllowed(m)) => {
+                return Err(ControlError::Invalid(format!(
+                    "model `{m}` is not one account `{id}`'s plan includes"
+                )));
             }
             Err(ProbeRefusal::NoAllowedModel) => {
                 return Err(ControlError::Conflict(format!(

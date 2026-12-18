@@ -50,10 +50,13 @@
 //! - `__echo_cwd__`: the reply includes `cwd=<cwd from session/new>`.
 //!
 //! `session/set_model` switches the session's model (echoed by `__echo_model__`);
-//! a `modelId` starting with `bad-` is rejected with an invalid-params error.
+//! a `modelId` starting with `bad-` is rejected with an invalid-params error,
+//! one starting with `noauth-` with Antigravity's "Model '<id>' is not
+//! available for the current authentication method." (`-32603`).
 //! A turn on a session whose model starts with `ghost-` fails before any
 //! output with an error naming that model as not found; one starting with
-//! `flaky-` fails with `internal failure` (naming no model).
+//! `flaky-` fails with `internal failure` (naming no model), one starting
+//! with `noauth-` with the same authentication-method error.
 //! `mock-set-model-error` makes it fail instead: a JSON-RPC error code,
 //! `quota` for a usage-limit error, `exit` to exit the harness process, or
 //! `hang` to never answer.
@@ -143,6 +146,11 @@ fn config_options() -> Option<Value> {
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_array)
+}
+
+/// Antigravity's refusal of a model the sign-in method does not offer.
+fn noauth_message(model: &str) -> String {
+    format!("Model '{model}' is not available for the current authentication method.")
 }
 
 fn flag_file(name: &str) -> bool {
@@ -509,9 +517,14 @@ fn main() {
                 let home_s = home().display().to_string();
                 let (model, cwd) = sessions.get(&sid).cloned().unwrap_or((None, String::new()));
                 let session_model = model.as_deref().unwrap_or_default();
-                if session_model.starts_with("ghost-") || session_model.starts_with("flaky-") {
+                if session_model.starts_with("ghost-")
+                    || session_model.starts_with("flaky-")
+                    || session_model.starts_with("noauth-")
+                {
                     let message = if session_model.starts_with("ghost-") {
                         format!("model `{session_model}` not found")
+                    } else if session_model.starts_with("noauth-") {
+                        noauth_message(session_model)
                     } else {
                         "internal failure".to_string()
                     };
@@ -718,6 +731,13 @@ fn main() {
                     send(
                         &mut out,
                         json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": format!("invalid model: {model}")}}),
+                    );
+                    continue;
+                }
+                if model.starts_with("noauth-") {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": noauth_message(&model)}}),
                     );
                     continue;
                 }

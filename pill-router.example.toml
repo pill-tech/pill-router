@@ -118,7 +118,7 @@ interval_secs = 300
 # probe_daily_cap = 4                # automatic probes per account per UTC day
 # probe_backoff_hours = [5, 10, 24]  # re-probes of broken / suspect accounts; the last step repeats
 # probe_timeout_secs = 90
-# [health.probe_models]              # model each provider's probe asks for, when the plan includes it
+# [health.probe_models]              # model each provider's probe tries first, when the plan includes it
 # antigravity = "gemini-3-flash"
 
 # Banked-reset auto-consume is ON by default.

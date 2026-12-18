@@ -51,6 +51,16 @@ fn object_body(body: Value) -> Result<Value, Response> {
     }
 }
 
+/// An optional JSON object body: empty (or only whitespace) is `{}`.
+fn optional_object_body(body: &[u8]) -> Result<Value, Response> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice::<Value>(body)
+        .map_err(|_| err(ControlError::Invalid("request body must be JSON".into())))
+        .and_then(object_body)
+}
+
 fn respond(r: Result<Value, ControlError>) -> Response {
     match r {
         Ok(v) => ok(v),
@@ -238,16 +248,9 @@ async fn models(State(s): State<AdminState>) -> Response {
 /// `POST /api/models/refresh`: optional JSON body
 /// `{"source_kind"?, "source_id"?}` (an empty body refreshes every source).
 async fn models_refresh(State(s): State<AdminState>, body: axum::body::Bytes) -> Response {
-    let body = if body.iter().all(u8::is_ascii_whitespace) {
-        json!({})
-    } else {
-        let parsed = serde_json::from_slice::<Value>(&body)
-            .map_err(|_| err(ControlError::Invalid("request body must be JSON".into())))
-            .and_then(object_body);
-        match parsed {
-            Ok(b) => b,
-            Err(r) => return r,
-        }
+    let body = match optional_object_body(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
     };
     respond(s.control.models_catalog_refresh(body).await)
 }
@@ -323,9 +326,19 @@ async fn account_health(State(s): State<AdminState>, Path(id): Path<String>) -> 
 }
 
 /// One isolated validation turn on the account (POST only, so the portal's
-/// CSRF guard applies as it does to `/health`).
-async fn account_probe(State(s): State<AdminState>, Path(id): Path<String>) -> Response {
-    respond(s.control.account_probe(json!({"account_id": id})).await)
+/// CSRF guard applies as it does to `/health`). Optional JSON body
+/// `{"model"?}` (an empty body probes on the plan's own models).
+async fn account_probe(
+    State(s): State<AdminState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mut body = match optional_object_body(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    body["account_id"] = json!(id);
+    respond(s.control.account_probe(body).await)
 }
 
 /// A live health check changes state (it probes the provider), so it is
