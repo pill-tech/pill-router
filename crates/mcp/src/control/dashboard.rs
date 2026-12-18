@@ -13,10 +13,10 @@ use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::RouterConfig;
 use pill_router_core::provider::antigravity_family;
 use pill_router_core::quota::{
-    ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, AccountQuota, BucketKey, PLAN_NOT_INCLUDED,
+    ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, AccountQuota, PLAN_NOT_INCLUDED,
     antigravity_lane_of, is_workspace_plan_tier,
 };
-use pill_router_core::routing::{LockKind, PlannedTierKind, TierTarget, account_key};
+use pill_router_core::routing::{LockKind, PlannedTierKind, RetryAt, TierTarget, account_key};
 use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
 use pill_router_planner::{
     AccountCapacity, AccountState, ApiProviderSpend, Calibration, FamilyShares, ForecastOptions,
@@ -418,35 +418,39 @@ impl ControlPlane {
         }
     }
 
-    /// When a skipped target's blocking window, lock or reached spend cap
-    /// ends, if known.
-    fn skip_resets_at(&self, cfg: &RouterConfig, key: &str, code: &str) -> Option<DateTime<Utc>> {
+    /// When the router would next admit a target it skipped: the time the
+    /// router itself recorded for it (`RetryAt::At`), so a lock on only
+    /// this model, or several exhausted windows, read exactly as routing
+    /// reads them. `None` when the router knows no time (never, or unknown)
+    /// or that time has passed.
+    fn router_skip_resets_at(
+        &self,
+        report: &pill_router_proxy::RouteTestReport,
+        key: &str,
+    ) -> Option<DateTime<Utc>> {
         let now = self.clock.now();
-        let (kind, id) = split_target(key);
-        if code.starts_with("LOCKED") {
-            return self.router.locks().get(key, now).map(|l| l.until);
+        match report.skipped_retry.iter().find(|(k, _)| k == key)?.1 {
+            RetryAt::At(t) if t > now => Some(t),
+            _ => None,
         }
-        if kind == "api" {
-            let reason = match code {
-                "DAILY_SPEND_CAP" => SkipReason::DailyCap,
-                "MONTHLY_SPEND_CAP" => SkipReason::MonthlyCap,
-                _ => return None,
-            };
-            return self
-                .proxy
-                .pool
-                .cap_resets_at(cfg.api_provider(id)?, &reason, now);
-        }
-        if kind != "subscription" {
-            return None;
-        }
-        let bucket: BucketKey = code.strip_prefix("EXHAUSTED:")?.parse().ok()?;
-        self.router
-            .quotas()
-            .get(id)?
-            .bucket(&bucket)?
-            .resets_at
-            .filter(|r| *r > now)
+    }
+
+    /// When an API provider the pool skipped for a reached spend cap is
+    /// under its caps again, if known.
+    fn pool_skip_resets_at(
+        &self,
+        cfg: &RouterConfig,
+        id: &str,
+        code: &str,
+    ) -> Option<DateTime<Utc>> {
+        let reason = match code {
+            "DAILY_SPEND_CAP" => SkipReason::DailyCap,
+            "MONTHLY_SPEND_CAP" => SkipReason::MonthlyCap,
+            _ => return None,
+        };
+        self.proxy
+            .pool
+            .cap_resets_at(cfg.api_provider(id)?, &reason, self.clock.now())
     }
 
     /// Route preview built from a read-only route test plus live capacity.
@@ -460,7 +464,7 @@ impl ControlPlane {
     ) -> Value {
         let mut skipped: Vec<Value> = Vec::new();
         let mut listed: HashSet<String> = HashSet::new();
-        let mut push_skip = |key: String, code: &str| {
+        let mut push_skip = |key: String, code: &str, resets_at: Option<DateTime<Utc>>| {
             // A target skipped in more than one tier is listed once.
             if !listed.insert(key.clone()) {
                 return;
@@ -479,15 +483,16 @@ impl ControlPlane {
                 "label": label,
                 "reason": code,
                 "plain_reason": if paused { "Paused" } else { plain_skip_reason(code) },
-                "resets_at": if paused { None } else { self.skip_resets_at(cfg, &key, code) },
+                "resets_at": if paused { None } else { resets_at },
             }));
         };
         for (key, code) in &report.skipped {
-            push_skip(key.clone(), code);
+            push_skip(key.clone(), code, self.router_skip_resets_at(&report, key));
         }
         for tier in &report.api_tiers {
             for (id, code) in &tier.pool_skipped {
-                push_skip(pill_router_core::routing::api_key(id), code);
+                let resets_at = self.pool_skip_resets_at(cfg, id, code);
+                push_skip(pill_router_core::routing::api_key(id), code, resets_at);
             }
         }
         let next = report
