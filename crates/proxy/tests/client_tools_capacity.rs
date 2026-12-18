@@ -1022,7 +1022,8 @@ async fn a_claude_oauth_account_tried_before_the_refusal_is_no_hint() {
 /// it) gives a retry nothing, as a disabled one does: the refusal is the
 /// non-retryable 400, with or without tools, and the provider is never
 /// called. Control: a reached $5 daily cap frees up at the next UTC day, so
-/// the same refusal stays a retryable 503 (hours away, so with no hint).
+/// the same refusal stays a retryable 503 (the next UTC day: usually past
+/// the 300 s limit, so not asserted).
 #[tokio::test]
 async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
     for api_extra in [
@@ -1087,4 +1088,67 @@ async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
         "{body}"
     );
     assert_eq!(rec.count(), 1);
+}
+
+/// C6b. A paused API provider the plan skipped as locked (the lock began
+/// before its cap went to $0) is no retry target either: no lock end brings
+/// it back, so the refusal is the non-retryable 400 and the provider is
+/// never called. Control: a locked API whose $5 daily cap is not reached
+/// frees up when its lock ends, so the refusal stays a retryable 503 naming
+/// that lock.
+#[tokio::test]
+async fn after_a_claude_oauth_shape_refusal_a_locked_paused_api_is_no_retry() {
+    for api_extra in ["daily_cap_usd = 0.0", "monthly_cap_usd = 0.0"] {
+        for (label, req) in [
+            ("tools", tools_request(MODEL)),
+            ("no tools", unparseable_request()),
+        ] {
+            let (anthropic, rec, fail) = anthropic_mock().await;
+            *fail.lock().unwrap() = Some(terse_429());
+            let h = claude_code_harness_with_api(
+                &anthropic,
+                &[(OAUTH, true), (SECOND, true)],
+                api_extra,
+            );
+            lock_for(&h, &format!("api:{API}"), 60);
+            let (st, hd, body) = post_messages(&h, req).await;
+            assert_eq!(st, 400, "{api_extra} / {label}: {body}");
+            assert_eq!(
+                hd["x-pill-router-error"], "oauth_terse_429_unsupported",
+                "{api_extra} / {label}"
+            );
+            assert_eq!(hd["x-should-retry"], "false", "{api_extra} / {label}");
+            assert_eq!(retry_hint(&hd), None, "{api_extra} / {label}");
+            assert_eq!(
+                rec.count(),
+                1,
+                "{api_extra} / {label}: only the first account is called"
+            );
+        }
+    }
+
+    // Control: a locked API with a nonzero cap is only out for now.
+    for (label, req) in [
+        ("tools", tools_request(MODEL)),
+        ("no tools", unparseable_request()),
+    ] {
+        let (anthropic, rec, fail) = anthropic_mock().await;
+        *fail.lock().unwrap() = Some(terse_429());
+        let h = claude_code_harness_with_api(
+            &anthropic,
+            &[(OAUTH, true), (SECOND, true)],
+            "daily_cap_usd = 5.0",
+        );
+        lock_for(&h, &format!("api:{API}"), 60);
+        let (st, hd, body) = post_messages(&h, req).await;
+        assert_all_failed_503(st, &body);
+        assert!(hd.get("x-pill-router-error").is_none(), "{label}: {body}");
+        assert_ne!(
+            hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
+            Some("false"),
+            "{label}: {body}"
+        );
+        assert_eq!(retry_hint(&hd), Some((60, 60000)), "{label}");
+        assert_eq!(rec.count(), 1, "{label}");
+    }
 }

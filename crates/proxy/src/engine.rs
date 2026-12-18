@@ -5527,13 +5527,21 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // nothing else could serve it: no other target failed only for now, and
     // none that could take the request (an API provider, or another
     // provider's HTTP OAuth account) was skipped by the plan as out of
-    // service. A retry would only be refused again: a non-retryable 400. The
-    // refusal itself is already recorded, so nothing more is.
+    // service. An API provider a $0 spend cap pauses is no such target even
+    // when the plan skipped it as locked: like a disabled one, no wait
+    // brings it back. A retry would only be refused again: a non-retryable
+    // 400. The refusal itself is already recorded, so nothing more is.
     if claude_oauth_transport_refused
         && !other_retryable
         && !tool_capable_skips(&cfg, &skipped, &chain)
             .iter()
-            .any(|(key, _)| !is_claude_code_account(&cfg, key))
+            .any(|(key, _)| {
+                !is_claude_code_account(&cfg, key)
+                    && !key
+                        .strip_prefix("api:")
+                        .and_then(|id| cfg.api_provider(id))
+                        .is_some_and(paused_by_cap)
+            })
     {
         return oauth_transport_refused_response(client, &ctx.model, client_tools);
     }
