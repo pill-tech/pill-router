@@ -497,7 +497,7 @@ function stepKey(event: KeyboardEvent<HTMLInputElement>) {
  * Keys in a cap field: Home/End move the caret, and an empty one ("No cap") doesn't step, since stepping starts from 0
  * (`@ui-sdk/core` number-input-api.js:144) and a $0 cap pauses the API. The wheel only steps when `wheel` is set
  * (number-input-api.js:48, 261), and the field has no step buttons or scrub area. An agent's step or set goes through
- * the agent bridge instead, so an empty field is marked `data-agent-confirm` (see CapField).
+ * the agent bridge instead, where the field's `data-agent-confirm` asks the person (see CapField).
  */
 function capKeyDown(empty: boolean) {
   return (event: KeyboardEvent<HTMLInputElement>) => {
@@ -507,9 +507,10 @@ function capKeyDown(empty: boolean) {
 }
 
 /**
- * A spending cap: empty is no cap, $0 pauses the API. While empty, the input is `data-agent-confirm`: an agent's
- * `increment`/`decrement` steps from 0 (number-input-api.js:144, 167-176), so any agent change out of "No cap" needs
- * the person at the screen.
+ * A spending cap: empty is no cap, $0 pauses the API. The input is always `data-agent-confirm`, so any agent change
+ * needs the person at the screen: clearing a cap or raising it loosens the spend guard, and from empty an agent's
+ * `increment`/`decrement` steps from 0 (number-input-api.js:144, 167-176). The bridge reads the mark before each step
+ * and can't see the value it would set, so the mark doesn't depend on the value. The person's own typing never asks.
  */
 function CapField({
   label,
@@ -518,7 +519,7 @@ function CapField({
   onChange,
 }: {
   label: string
-  /** What an agent asks the person before setting this cap from empty. */
+  /** What an agent asks the person before changing this cap. */
   agentNote: string
   value: number | null
   onChange: (v: number | null) => void
@@ -532,7 +533,7 @@ function CapField({
           <NumberInputControl
             placeholder="No cap"
             onKeyDown={capKeyDown(empty)}
-            data-agent-confirm={empty ? agentNote : undefined}
+            data-agent-confirm={agentNote}
           />
         </NumberInputGroup>
       </NumberInput>
@@ -680,8 +681,8 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
             <FieldDescription>One per line: route model = upstream model</FieldDescription>
           </Field>
           <div className="form-row">
-            <CapField label="Daily cap, USD" agentNote="Sets a daily spending cap where there is none" value={daily} onChange={setDaily} />
-            <CapField label="Monthly cap, USD" agentNote="Sets a monthly spending cap where there is none" value={monthly} onChange={setMonthly} />
+            <CapField label="Daily cap, USD" agentNote="Changes the daily spending cap" value={daily} onChange={setDaily} />
+            <CapField label="Monthly cap, USD" agentNote="Changes the monthly spending cap" value={monthly} onChange={setMonthly} />
           </div>
           <div className="form-row">
             <Field>
@@ -794,8 +795,11 @@ const SPEND_CAP_SKIPS = new Set(["DAILY_SPEND_CAP", "MONTHLY_SPEND_CAP"])
 
 /**
  * The API row's status tag. A $0 cap is Paused: it stands in for "cap reached" (a $0 cap is always reached and never
- * rolls over, even when the other cap is the one that tripped) and for Healthy or no health yet. Disabled, a breaker
- * and degraded models keep their own tag, and the row adds Paused beside them.
+ * rolls over, even when the other cap is the one that tripped) and for Healthy or no health yet. Live health on an
+ * enabled API at a $0 cap always carries a spend-cap skip (pool.rs `peek_provider_available` checks caps right after
+ * Disabled), so Paused stands in for breaker and model tags too. Disabled keeps its own tag. Only health without a
+ * spend-cap skip keeps another tag and gets Paused beside it from the row: test fixtures with a breaker or degraded
+ * models, and the demo's keyless APIs (`NO_KEYS`).
  */
 export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; title?: string; models?: string[]; paused?: boolean } {
   const h = p.health
@@ -869,7 +873,8 @@ export function pausedTitle(p: ApiProvider): string | undefined {
 
 export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
   const b = breakerLabel(p)
-  // Beside a tag that isn't Paused itself (a breaker, degraded models or another skip); never on a disabled API.
+  // Beside a tag that isn't Paused itself; never on a disabled API. Live $0-cap health always carries a spend-cap skip
+  // (see breakerLabel), so this only shows on health without one: fixtures and the demo's keyless APIs.
   const paused = p.enabled && !b.paused ? pausedTitle(p) : undefined
   const h = p.health
   const name = p.name || p.id
