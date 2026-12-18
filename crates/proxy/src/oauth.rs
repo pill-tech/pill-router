@@ -43,13 +43,36 @@ pub struct OAuthTarget {
     pub headers: Vec<(String, String)>,
 }
 
+/// Which Codex OAuth endpoint (under `/backend-api/codex`) a request goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexRoute {
+    /// `/responses`: streamed, unstored turns (the body is normalized).
+    Responses,
+    /// `/responses/compact`: server-side compaction, JSON passed through.
+    Compact,
+    /// `/alpha/search`: Codex's standalone web search, JSON passed through.
+    Search,
+}
+
+impl CodexRoute {
+    /// The path below `/backend-api/codex`.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            CodexRoute::Responses => "/responses",
+            CodexRoute::Compact => "/responses/compact",
+            CodexRoute::Search => "/alpha/search",
+        }
+    }
+}
+
 /// Build the endpoint, dialect and headers for an opted-in subscription account.
+/// `route` picks the Codex endpoint; Claude Code always uses `/v1/messages`.
 pub fn oauth_target(
     account: &AccountConfig,
     cred: &OAuthCredential,
     pollers: &PollerConfig,
     client_betas: Option<&str>,
-    compact: bool,
+    route: CodexRoute,
 ) -> Result<OAuthTarget, CoreError> {
     http_oauth_allowed(account)?;
     let bearer = format!("Bearer {}", cred.access_token.expose());
@@ -78,15 +101,11 @@ pub fn oauth_target(
             if let Some(acct) = &cred.account_ref {
                 headers.push(("chatgpt-account-id".into(), acct.clone()));
             }
-            let suffix = if compact {
-                "/responses/compact"
-            } else {
-                "/responses"
-            };
             Ok(OAuthTarget {
                 url: format!(
-                    "{}/backend-api/codex{suffix}",
-                    pollers.openai_base_url.trim_end_matches('/')
+                    "{}/backend-api/codex{}",
+                    pollers.openai_base_url.trim_end_matches('/'),
+                    route.suffix()
                 ),
                 dialect: ApiDialect::OpenaiResponses,
                 headers,
@@ -108,11 +127,12 @@ const REASONING_ENCRYPTED_CONTENT: &str = "reasoning.encrypted_content";
 
 /// Apply provider-specific body rules to an outgoing HTTP OAuth request body.
 ///
-/// Only non-compact Codex requests are changed (see
-/// [`normalize_codex_responses_body`]). Compaction (`/responses/compact`) and
-/// every other provider are left exactly as built.
-pub fn normalize_oauth_body(provider: SubscriptionProvider, compact: bool, body: &mut Value) {
-    if provider == SubscriptionProvider::Codex && !compact {
+/// Only Codex `/responses` requests are changed (see
+/// [`normalize_codex_responses_body`]). Compaction (`/responses/compact`),
+/// web search (`/alpha/search`) and every other provider are left exactly as
+/// built.
+pub fn normalize_oauth_body(provider: SubscriptionProvider, route: CodexRoute, body: &mut Value) {
+    if provider == SubscriptionProvider::Codex && route == CodexRoute::Responses {
         normalize_codex_responses_body(body);
     }
 }
@@ -915,7 +935,7 @@ mod tests {
             "temperature": 0.2
         });
         let input = b["input"].clone();
-        normalize_oauth_body(SubscriptionProvider::Codex, false, &mut b);
+        normalize_oauth_body(SubscriptionProvider::Codex, CodexRoute::Responses, &mut b);
         assert_eq!(b["stream"], json!(true));
         assert_eq!(b["store"], json!(false));
         assert_eq!(b["instructions"], json!(""));
@@ -1052,7 +1072,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_and_other_providers_are_untouched() {
+    fn compact_search_and_other_providers_are_untouched() {
         let original = json!({
             "model": "m",
             "input": "x",
@@ -1063,16 +1083,17 @@ mod tests {
             "max_tokens": 10
         });
         let cases = [
-            (SubscriptionProvider::Codex, true),
-            (SubscriptionProvider::ClaudeCode, false),
-            (SubscriptionProvider::ClaudeCode, true),
-            (SubscriptionProvider::Antigravity, false),
-            (SubscriptionProvider::Muse, false),
+            (SubscriptionProvider::Codex, CodexRoute::Compact),
+            (SubscriptionProvider::Codex, CodexRoute::Search),
+            (SubscriptionProvider::ClaudeCode, CodexRoute::Responses),
+            (SubscriptionProvider::ClaudeCode, CodexRoute::Compact),
+            (SubscriptionProvider::Antigravity, CodexRoute::Responses),
+            (SubscriptionProvider::Muse, CodexRoute::Responses),
         ];
-        for (p, compact) in cases {
+        for (p, route) in cases {
             let mut b = original.clone();
-            normalize_oauth_body(p, compact, &mut b);
-            assert_eq!(b, original, "{p} compact={compact} must not change");
+            normalize_oauth_body(p, route, &mut b);
+            assert_eq!(b, original, "{p} {route:?} must not change");
         }
         let mut not_object = json!(["x"]);
         normalize_codex_responses_body(&mut not_object);
@@ -1090,7 +1111,7 @@ mod tests {
     #[test]
     fn codex_string_input_is_wrapped_into_one_user_message() {
         let mut b = json!({"model": "m", "input": "Reply with the single word OK."});
-        normalize_oauth_body(SubscriptionProvider::Codex, false, &mut b);
+        normalize_oauth_body(SubscriptionProvider::Codex, CodexRoute::Responses, &mut b);
         assert_eq!(b["input"], wrapped("Reply with the single word OK."));
         assert_eq!(b["stream"], json!(true));
         assert_eq!(b["store"], json!(false));
@@ -1134,15 +1155,16 @@ mod tests {
     #[test]
     fn string_input_is_untouched_for_compact_and_other_providers() {
         let cases = [
-            (SubscriptionProvider::Codex, true),
-            (SubscriptionProvider::ClaudeCode, false),
-            (SubscriptionProvider::Antigravity, false),
-            (SubscriptionProvider::Muse, false),
+            (SubscriptionProvider::Codex, CodexRoute::Compact),
+            (SubscriptionProvider::Codex, CodexRoute::Search),
+            (SubscriptionProvider::ClaudeCode, CodexRoute::Responses),
+            (SubscriptionProvider::Antigravity, CodexRoute::Responses),
+            (SubscriptionProvider::Muse, CodexRoute::Responses),
         ];
-        for (p, compact) in cases {
+        for (p, route) in cases {
             let mut b = json!({"model": "m", "input": "hello"});
-            normalize_oauth_body(p, compact, &mut b);
-            assert_eq!(b["input"], json!("hello"), "{p} compact={compact}");
+            normalize_oauth_body(p, route, &mut b);
+            assert_eq!(b["input"], json!("hello"), "{p} {route:?}");
         }
     }
 }

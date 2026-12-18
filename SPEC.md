@@ -15,7 +15,7 @@
 | --- | --- |
 | `crates/core` | Config, single-writer SQLite WAL + lockfile, AES-256-GCM credential vault, canonical model routes, Quota Bucket Graph, internal per-model burn ledger, session affinity store (monotonic lock guard), family-scoped thought-signature store. |
 | `crates/planner` | Capacity calibration (API-equivalent $/tier), 24h/7d hour-of-day demand model, multi-account hourly simulator, Horizon Beam-Search Reset Optimizer, reset-prep routing hints, idempotent redemption ledger. |
-| `crates/proxy` | HTTP data plane (`/v1/messages`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/models`), custom API provider pool (failover, weighted LB, EWMA latency, lowest cost, $ budget caps, circuit breakers), protocol translation, thinking/signature preservation, empty/SSE-error failover, remote image prefetch, opt-in Claude/Codex OAuth HTTP executors. |
+| `crates/proxy` | HTTP data plane (`/v1/messages`, `/v1/responses`, `/v1/responses/compact`, `/v1/alpha/search`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/models`), custom API provider pool (failover, weighted LB, EWMA latency, lowest cost, $ budget caps, circuit breakers), protocol translation, thinking/signature preservation, empty/SSE-error failover, remote image prefetch, opt-in Claude/Codex OAuth HTTP executors. |
 | `crates/acp` | ACP-first subscription router (stdio, HTTP-SSE, WebSocket ingress), isolated per-account harness homes (`claude`, `codex`, `antigravity`, `muse acp`), remote OAuth/device sign-in state machine, live quota pollers. |
 | `crates/mcp` | Hosted Streamable HTTP MCP server (`/mcp`) + local stdio bridge (`pill-router mcp-stdio`) exposing full control-plane parity with strict secret redaction. |
 | `crates/server` | `pill-router` binary, Axum server, three independent optional auth gates, hot config reload, graceful drain, embedded Web Portal (`rust-embed`), CLI (`serve`, `mcp-stdio`, `doctor`, `version`). |
@@ -191,6 +191,7 @@ Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, 
 4. **Server-Side Compaction:**
    - First-class `/v1/responses/compact` support including headerless response classification (sniffs initial bytes for SSE vs JSON without losing bytes).
    - Preserves Anthropic compaction headers/betas and streaming/non-streaming semantics.
+   - Codex standalone web search (`web.run`, Codex 0.179+) at `POST /v1/alpha/search`: non-streaming JSON routed by its top-level `model` through the same aliases, pools, affinity, health and failover as `/v1/responses`. Codex OAuth accounts call `/backend-api/codex/alpha/search`; OpenAI Responses API providers call `{base_url}/alpha/search`. The body passes through untouched except `model` (no Codex `/responses` normalization, no provider transforms), and the reply (`output`, `encrypted_output`, `results`) is returned as received. Every other provider dialect, ACP-only account and harness backend is skipped ("web search is not supported …"); when nothing can serve it the client gets a 4xx/5xx in the OpenAI error shape.
 5. **Image Generation & Multimodal:**
    - Dedicated `/v1/images/generations` plus chat-embedded image generation models.
    - Automatic remote image URL → base64 prefetch for upstream providers that cannot fetch remote URLs.

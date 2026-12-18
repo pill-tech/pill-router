@@ -29,6 +29,7 @@ pub fn router(state: ProxyState) -> Router {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/responses", post(responses))
         .route("/v1/responses/compact", post(compact))
+        .route("/v1/alpha/search", post(search))
         .route("/v1/images/generations", post(images))
         .route("/v1/models", get(models))
         .route("/v1/capabilities", get(capabilities))
@@ -83,7 +84,7 @@ async fn dispatch(
             .map(str::to_string)
     };
     let session = extract_session_key(None, lookup, Some(&value));
-    let client_stream = endpoint != Endpoint::Compact
+    let client_stream = !endpoint.is_json_passthrough()
         && value
             .get("stream")
             .and_then(Value::as_bool)
@@ -139,6 +140,17 @@ async fn compact(
     b: Bytes,
 ) -> Response {
     dispatch(s, Endpoint::Compact, h, c.map(|e| e.0), b).await
+}
+
+/// Codex's standalone web search (`web.run`): non-streaming JSON, routed by
+/// its top-level `model` like `/v1/responses`.
+async fn search(
+    State(s): State<ProxyState>,
+    h: HeaderMap,
+    c: Option<Extension<CallerIdentity>>,
+    b: Bytes,
+) -> Response {
+    dispatch(s, Endpoint::Search, h, c.map(|e| e.0), b).await
 }
 
 async fn images(

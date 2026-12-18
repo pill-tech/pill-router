@@ -1,8 +1,8 @@
 //! pill-router HTTP data plane.
 //!
 //! - `/v1/messages`, `/v1/chat/completions`, `/v1/responses`,
-//!   `/v1/responses/compact`, `/v1/images/generations`, `/v1/models`,
-//!   `/v1/capabilities`
+//!   `/v1/responses/compact`, `/v1/alpha/search`, `/v1/images/generations`,
+//!   `/v1/models`, `/v1/capabilities`
 //! - custom API provider pool (failover, weighted LB, EWMA latency, lowest cost,
 //!   least active, breakers, daily/monthly spend caps)
 //! - protocol translation with thinking and family-scoped signature preservation
