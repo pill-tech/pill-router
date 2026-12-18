@@ -252,6 +252,11 @@ impl ControlPlane {
                     "model `{m}` is not one account `{id}`'s plan includes"
                 )));
             }
+            Err(ProbeRefusal::ModelNotServed(m)) => {
+                return Err(ControlError::Invalid(format!(
+                    "model `{m}` is not one account `{id}` serves"
+                )));
+            }
             Err(ProbeRefusal::NoAllowedModel) => {
                 return Err(ControlError::Conflict(format!(
                     "account `{id}` serves no model its plan includes, so it cannot be tested"

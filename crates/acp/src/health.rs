@@ -37,7 +37,7 @@ use pill_router_core::account_health::{
     HealthReason, HealthRecord, HealthState, ProbeResult, apply_probe, attempts_from_ledger,
     broken_counts_as_failing, evaluate_account, scrub_probe_error_known, tenant_drain,
 };
-use pill_router_core::catalog::discovered_model_id_ok;
+use pill_router_core::catalog::{DiscoveredSourceKind, discovered_model_id_ok};
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, record, summary_account_health,
 };
@@ -48,7 +48,7 @@ use pill_router_core::{AccountConfig, ConfigStore, CoreResult, Database, Subscri
 use crate::account_identity::META_WORKSPACE_DOMAIN;
 use crate::antigravity_project::META_PROJECT_ID;
 use crate::harness::HarnessManager;
-use crate::probe::ProbeModels;
+use crate::probe::{ProbeModels, offers, probe_rank};
 
 /// A change of a non-broken account's state is written to the activity log
 /// at most this often (changes into or out of `broken` always are).
@@ -110,6 +110,10 @@ pub enum ProbeRefusal {
     /// (empty: not a model id at all, e.g. blank, over 256 bytes, or holding
     /// `..`, `?`, `#`, `%`, `\`, `"` or non-printable bytes).
     ModelNotAllowed(String),
+    /// The model a caller asked for is one the plan includes, but the
+    /// account does not serve it: no routed model serving the account is
+    /// (or runs as) it, and the account's own model list does not offer it.
+    ModelNotServed(String),
     /// The probe itself failed to run to its end (its task stopped).
     Failed,
 }
@@ -648,14 +652,26 @@ impl HealthMonitor {
     }
 
     /// The models a probe of `acct` tries, in order, always ones its plan
-    /// includes: `[health.probe_models]` (when the plan includes it), then
-    /// the routed models serving it by the provider's preference (lightest
-    /// first), then the other routed models serving it. The probe skips the
-    /// ones its session does not offer and moves on after a model rejection
-    /// ([`crate::probe`]). With no configured model and no preferred route,
-    /// the harness's own default runs, never on a Workspace seat (its
-    /// default may be a model the plan excludes): there every routed model
-    /// is a candidate, and none is [`ProbeRefusal::NoAllowedModel`].
+    /// includes, and always the same for the same config and catalogue:
+    ///
+    /// 1. `[health.probe_models]` for the provider (when the plan includes
+    ///    it);
+    /// 2. with the account's own model list known (its discovered
+    ///    catalogue, [`Self::catalogue`]): the routed models serving it that
+    ///    the list offers and the list's other models, by the provider's
+    ///    preference (routed ones first within a rank), then the remaining
+    ///    routed models;
+    /// 3. otherwise the routed models serving it by the provider's
+    ///    preference (lightest first, [`crate::probe::probe_preference`]),
+    ///    then the other routed models serving it.
+    ///
+    /// The probe skips the ones its session does not offer and moves on
+    /// after a model rejection ([`crate::probe`]). With no configured model,
+    /// no model list and no preferred route, the harness's own default runs
+    /// (the probe then falls back to the session's own models if the harness
+    /// refuses it), never on a Workspace seat (its default may be a model
+    /// the plan excludes): there every routed model is a candidate, and none
+    /// is [`ProbeRefusal::NoAllowedModel`].
     pub fn probe_model(&self, acct: &AccountConfig) -> Result<ProbeModels, ProbeRefusal> {
         let cfg = self.config.current();
         fn push(out: &mut Vec<String>, m: &str) {
@@ -675,33 +691,78 @@ impl HealthMonitor {
         {
             push(&mut out, m);
         }
-        // (canonical, harness model) of each route serving the account.
+        // The harness model of each route serving the account: preferred
+        // ones first (lightest first), then the rest in route order.
         let served = self.served_models(acct);
-        let prefs: &[&str] = match acct.provider {
-            SubscriptionProvider::Antigravity => &["flash-lite", "flash", "gemini"],
-            SubscriptionProvider::ClaudeCode => &["haiku", "sonnet"],
-            SubscriptionProvider::Codex => &["mini", "spark"],
-            SubscriptionProvider::Muse => &[],
-        };
+        let mut routed: Vec<String> = Vec::new();
         let mut preferred = false;
-        for p in prefs {
+        for p in crate::probe::probe_preference(acct.provider) {
             for (c, hm) in &served {
                 if c.to_ascii_lowercase().contains(p) {
                     preferred = true;
-                    push(&mut out, hm);
+                    push(&mut routed, hm);
                 }
             }
         }
-        if out.is_empty() && !preferred && !workspace_plan(acct) {
-            return Ok(ProbeModels::HarnessDefault);
-        }
         for (_, hm) in &served {
-            push(&mut out, hm);
+            push(&mut routed, hm);
+        }
+        let catalogue = self.catalogue(acct);
+        if catalogue.is_empty() {
+            if out.is_empty() && !preferred && !workspace_plan(acct) {
+                return Ok(ProbeModels::HarnessDefault);
+            }
+            for m in &routed {
+                push(&mut out, m);
+            }
+        } else {
+            // The account's own models: the routed ones its list offers,
+            // then the list's others (one per model, whatever the effort
+            // form), by preference; routed ones first within a rank.
+            let mut own: Vec<String> = Vec::new();
+            for m in routed.iter().filter(|m| offers(&catalogue, m)) {
+                push(&mut own, m);
+            }
+            for m in &catalogue {
+                if !offers(&own, m) {
+                    push(&mut own, m);
+                }
+            }
+            own.sort_by_key(|m| probe_rank(acct.provider, m));
+            for m in own.iter().chain(&routed) {
+                push(&mut out, m);
+            }
         }
         if out.is_empty() {
             return Err(ProbeRefusal::NoAllowedModel);
         }
         Ok(ProbeModels::Candidates(out))
+    }
+
+    /// The account's own model list: the text models its harness was seen
+    /// to offer (discovered catalogue rows of this account), only ones its
+    /// plan includes, by [`crate::probe::probe_preference`] then id.
+    pub fn catalogue(&self, acct: &AccountConfig) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in self.pool.catalog().discovered() {
+            let m = r.model_id.trim();
+            if r.source_kind != DiscoveredSourceKind::Subscription
+                || r.source_id != acct.id
+                || r.image_generation
+                || !discovered_model_id_ok(m)
+                || m.eq_ignore_ascii_case("default")
+                || out.iter().any(|x| x.eq_ignore_ascii_case(m))
+                || !self.plan_allows(acct, m)
+            {
+                continue;
+            }
+            out.push(m.to_string());
+        }
+        out.sort_by(|a, b| {
+            (probe_rank(acct.provider, a), a.to_ascii_lowercase())
+                .cmp(&(probe_rank(acct.provider, b), b.to_ascii_lowercase()))
+        });
+        out
     }
 
     /// (canonical, harness model) of each routed model serving `acct` that
@@ -719,9 +780,11 @@ impl HealthMonitor {
             .collect()
     }
 
-    /// The model a caller asked a probe of `acct` to run: a routed model
-    /// serving it (by name, run as its harness model) or a harness model
-    /// id, either way one its plan includes. Runs exactly as asked.
+    /// The model a caller asked a probe of `acct` to run, exactly as asked
+    /// (never another one): a routed model serving it (by name, run as its
+    /// harness model) or a model id it serves (a routed model serving it
+    /// runs as that id, or its own model list offers it), either way one
+    /// its plan includes. Anything else is refused before any probe.
     fn explicit_probe_model(
         &self,
         acct: &AccountConfig,
@@ -736,10 +799,14 @@ impl HealthMonitor {
         if let Some((_, hm)) = served.iter().find(|(c, _)| c.eq_ignore_ascii_case(m)) {
             return Ok(ProbeModels::Exact(hm.clone()));
         }
-        if self.plan_allows(acct, m) {
+        if !self.plan_allows(acct, m) {
+            return Err(ProbeRefusal::ModelNotAllowed(m.to_string()));
+        }
+        let harness_models: Vec<String> = served.into_iter().map(|(_, hm)| hm).collect();
+        if offers(&harness_models, m) || offers(&self.catalogue(acct), m) {
             Ok(ProbeModels::Exact(m.to_string()))
         } else {
-            Err(ProbeRefusal::ModelNotAllowed(m.to_string()))
+            Err(ProbeRefusal::ModelNotServed(m.to_string()))
         }
     }
 
@@ -834,6 +901,7 @@ impl HealthMonitor {
         tracing::info!(
             account = %acct.id,
             ok = result.ok,
+            model = result.model.as_deref().unwrap_or("(harness default)"),
             class = result.error_class.map(|c| c.as_str()).unwrap_or(""),
             latency_ms = result.latency_ms,
             state = rec.state.as_str(),

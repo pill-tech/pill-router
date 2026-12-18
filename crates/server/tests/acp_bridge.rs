@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use common::*;
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::HarnessBinary;
+use pill_router_core::routing::TierTarget;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -997,7 +998,45 @@ async fn account_probe_takes_an_optional_model_body() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["ok"], true, "{}", r.text);
     assert_eq!(r.body["model"], "claude-opus-5-5", "{}", r.text);
-    // One the harness refuses fails the probe, with no fallback.
+    // One the account does not serve (no route serving it runs it, and its
+    // own model list does not offer it): 400, before any turn, never
+    // another model.
+    let r = send(
+        &h.app,
+        json_req("POST", uri, json!({"model": "noauth-x"}), &[]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "invalid_request", "{}", r.text);
+    assert!(
+        r.body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("noauth-x") && m.contains("serves")),
+        "{}",
+        r.text
+    );
+    // Routed to it, it runs exactly; the harness refuses it and the probe
+    // fails, with no fallback.
+    h.services
+        .config
+        .update(|c| {
+            let mut r = c
+                .models
+                .iter()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap()
+                .clone();
+            r.model = "noauth-x".into();
+            r.aliases.clear();
+            for t in &mut r.tiers {
+                if let TierTarget::SubscriptionPool { harness_model, .. } = &mut t.target {
+                    *harness_model = Some("noauth-x".into());
+                }
+            }
+            c.models.push(r);
+            Ok(())
+        })
+        .unwrap();
     let r = send(
         &h.app,
         json_req("POST", uri, json!({"model": "noauth-x"}), &[]),

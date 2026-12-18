@@ -937,12 +937,16 @@ pub fn tenant_drain(members: &[DrainMember], min_seats: u32) -> Vec<DrainedDomai
 ///   error on an account with no success on record (the seat that never
 ///   served): `broken PROBE_FAILED` (an account already broken keeps its
 ///   reason and moves one backoff step on).
+/// - Failed as `model_disabled` (a model the harness would not run for
+///   this account, e.g. "not available for the current authentication
+///   method"): a miss of the probe's model choice, never evidence about the
+///   account. The result is recorded; the state, the miss count and the
+///   backoff step stay; a broken, suspect or unverified account is probed
+///   again at its current step.
 /// - Any other failure (a timeout, a harness error, a quota error on an
-///   account that has served, a model the harness would not run, which is
-///   about the probe's model choice, not the account) says nothing about
-///   the account: the result is recorded, the state stays, and a broken,
-///   suspect or unverified account is probed again at the next backoff
-///   step.
+///   account that has served) says nothing about the account either: the
+///   result is recorded, the state stays, and a broken, suspect or
+///   unverified account is probed again at the next backoff step.
 pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) {
     let now = p.at;
     rec.last_probe = Some(p.clone());
@@ -957,6 +961,18 @@ pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) 
         return;
     }
     let class = p.error_class.unwrap_or(ProbeErrorClass::Unknown);
+    if class == ProbeErrorClass::ModelDisabled {
+        // A model the account cannot run (e.g. "not available for the
+        // current authentication method") is a miss of the probe's model
+        // choice, not evidence about the account: the state, the miss
+        // count and the backoff step stay; a flagged or unverified account
+        // is simply asked again at its current step.
+        rec.probe_due_at = match rec.state {
+            HealthState::Healthy => None,
+            _ => Some(now + cfg.backoff(rec.probe_step)),
+        };
+        return;
+    }
     let decisive = match class {
         ProbeErrorClass::Auth | ProbeErrorClass::Permission | ProbeErrorClass::TosSuspended => true,
         ProbeErrorClass::Quota => !rec.has_served(),

@@ -142,7 +142,7 @@ pub const TOOLS: &[ToolDef] = &[
         schema: || {
             json!({"type": "object", "required": ["account_id"], "properties": {
                 "account_id": {"type": "string"},
-                "model": {"type": "string", "description": "Run exactly this model, no fallback: a routed model serving the account or a harness model id, one its plan includes."}
+                "model": {"type": "string", "description": "Run exactly this model, no fallback: a routed model serving the account or a model id the account serves (its routes or its own model list), one its plan includes; anything else is refused."}
             }})
         },
     },

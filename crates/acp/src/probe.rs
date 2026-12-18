@@ -19,7 +19,12 @@
 //!   a question nobody answers.
 //!
 //! Which model runs is a [`ProbeModels`]: the harness default, one exact
-//! model, or an ordered candidate list. With candidates, the ones the new
+//! model, or an ordered candidate list. When the harness default itself is
+//! refused as a model the account cannot run (a `model_disabled` error,
+//! e.g. Antigravity's "not available for the current authentication
+//! method"), the models the session advertises are tried next, by
+//! [`probe_preference`] (never the refused one again), within the same
+//! [`MAX_PROBE_MODEL_TRIES`]. With candidates, the ones the new
 //! session does not advertise are skipped when its model list offers at
 //! least one of them (see [`offers`]; a list offering none leaves them all,
 //! in order), and a model the harness rejects (a [`ProbeErrorClass::ModelDisabled`]
@@ -68,10 +73,33 @@ const MODE_SELECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most models one probe tries (the first included).
 pub const MAX_PROBE_MODEL_TRIES: usize = 3;
 
+/// Model-id fragments a probe prefers, lightest first, for `provider`: a
+/// candidate's rank is the first fragment its id contains (none: last).
+pub fn probe_preference(provider: SubscriptionProvider) -> &'static [&'static str] {
+    match provider {
+        SubscriptionProvider::Antigravity => &["flash-lite", "flash", "gemini"],
+        SubscriptionProvider::ClaudeCode => &["haiku", "sonnet"],
+        SubscriptionProvider::Codex => &["mini", "spark"],
+        SubscriptionProvider::Muse => &[],
+    }
+}
+
+/// `model`'s rank by [`probe_preference`] (lower first).
+pub fn probe_rank(provider: SubscriptionProvider, model: &str) -> usize {
+    let m = model.to_ascii_lowercase();
+    let prefs = probe_preference(provider);
+    prefs
+        .iter()
+        .position(|p| m.contains(p))
+        .unwrap_or(prefs.len())
+}
+
 /// Which model a probe runs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ProbeModels {
-    /// The harness's own default model (nothing is selected).
+    /// The harness's own default model (nothing is selected); if the
+    /// harness refuses it as a model the account cannot run, the session's
+    /// advertised models follow (see the module docs).
     #[default]
     HarnessDefault,
     /// Exactly this model, as a caller asked: no advertised-model check and
@@ -233,16 +261,20 @@ async fn run_turn(
             (q, true)
         }
     };
+    let mut fallback = fallback;
     // Every model sent to the harness so far, in order (at most
-    // MAX_PROBE_MODEL_TRIES).
+    // MAX_PROBE_MODEL_TRIES, `budget` once a refused harness default took
+    // one of them).
     let mut tried: Vec<String> = Vec::new();
+    let mut budget = MAX_PROBE_MODEL_TRIES;
     // Give up on the current model for the next one, when allowed.
-    let next_model = |queue: &mut Vec<String>, tried: &[String], text: &str| -> bool {
-        if fallback
-            && queue.len() > 1
-            && tried.len() < MAX_PROBE_MODEL_TRIES
-            && model_rejected(text)
-        {
+    let next_model = |fallback: bool,
+                      budget: usize,
+                      queue: &mut Vec<String>,
+                      tried: &[String],
+                      text: &str|
+     -> bool {
+        if fallback && queue.len() > 1 && tried.len() < budget && model_rejected(text) {
             let gone = queue.remove(0);
             tracing::debug!(account = %account.id, model = %gone, "probe: model rejected, trying the next one");
             true
@@ -303,7 +335,7 @@ async fn run_turn(
         lease.opening = false;
         match created {
             Ok(c) => break c,
-            Err(e) if next_model(&mut queue, &tried, &e.message) => continue,
+            Err(e) if next_model(fallback, budget, &mut queue, &tried, &e.message) => continue,
             Err(e) => return Err(e.message),
         }
     };
@@ -348,6 +380,21 @@ async fn run_turn(
         .and_then(Value::as_str)
         .map(str::to_string);
     let provider = account.provider;
+    // What follows a refused harness default: the session's own models by
+    // preference (then as listed), never the one it opened on.
+    let mut after_default: Vec<String> = Vec::new();
+    if matches!(models, ProbeModels::HarnessDefault)
+        && let Some(adv) = advertised_models(&created)
+    {
+        for m in adv {
+            let refused = on.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&m));
+            if !refused && !after_default.iter().any(|x| x.eq_ignore_ascii_case(&m)) {
+                after_default.push(m);
+            }
+        }
+        after_default.sort_by_key(|m| probe_rank(provider, m));
+        after_default.truncate(MAX_PROBE_MODEL_TRIES - 1);
+    }
     loop {
         let model = queue.first().cloned();
         if *ran != model {
@@ -368,7 +415,16 @@ async fn run_turn(
         .await
         {
             Ok(()) => return Ok(()),
-            Err(text) if next_model(&mut queue, &tried, &text) => continue,
+            Err(text) if next_model(fallback, budget, &mut queue, &tried, &text) => continue,
+            // The harness default refused: the session's own models follow
+            // (the default counts as one try).
+            Err(text) if model.is_none() && !after_default.is_empty() && model_rejected(&text) => {
+                tracing::debug!(account = %account.id, "probe: harness default model rejected, trying the advertised ones");
+                queue = std::mem::take(&mut after_default);
+                budget = MAX_PROBE_MODEL_TRIES - 1;
+                fallback = true;
+                continue;
+            }
             Err(text) => return Err(text),
         }
     }
