@@ -351,7 +351,8 @@ pub struct CatalogSync {
     acp_probed: Mutex<HashMap<String, Instant>>,
     /// Per ACP-only account whose probes keep failing: when the pass of the
     /// last failure started, and how many failed in a row (background
-    /// passes skip it for [`acp_retry_after`]). A listing clears it.
+    /// passes skip it for [`acp_retry_after`]). A listing clears it, as do a
+    /// sign-in and a re-enable ([`Self::clear_probe_backoff`]).
     acp_failed: Mutex<HashMap<String, (Instant, u32)>>,
     source_timeout: Mutex<Duration>,
     acp_source_timeout: Mutex<Duration>,
@@ -394,6 +395,19 @@ impl CatalogSync {
     /// Per-source budget of ACP-only sources (tests shorten it).
     pub fn set_acp_source_timeout(&self, t: Duration) {
         *self.acp_source_timeout.lock() = t;
+    }
+
+    /// Forget the failed probes of ACP-only account `id`, so the next
+    /// background pass may probe it again at once (not waiting out the
+    /// backoff). Called when the account is signed in or re-enabled.
+    pub fn clear_probe_backoff(&self, id: &str) {
+        self.acp_failed.lock().remove(id);
+    }
+
+    /// Whether background passes are backing off ACP-only account `id`
+    /// after failed probes: how many failed in a row (tests check it).
+    pub fn probe_failures(&self, id: &str) -> u32 {
+        self.acp_failed.lock().get(id).map_or(0, |(_, n)| *n)
     }
 
     /// When the last pass finished.

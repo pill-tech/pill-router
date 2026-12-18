@@ -598,8 +598,8 @@ async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() 
     assert_eq!(spawned(), 2);
 }
 
-/// A background probe that failed (or was cut short) does not count as the
-/// hour's probe: the next background pass probes the account again.
+/// A background probe that failed (timed out included) does not count as
+/// the hour's probe: the next background pass probes the account again.
 #[tokio::test]
 async fn a_failed_probe_is_retried_on_the_next_background_pass() {
     let e = ag_env(&["ag1"]);
@@ -659,14 +659,17 @@ async fn failing_probes_back_off_and_a_manual_refresh_always_probes() {
     let all = pill_router_acp::RefreshScope::default();
     let s = sync.refresh(&all).await.unwrap();
     assert_eq!(s.errors.len(), 1, "{s:?}");
+    assert_eq!(sync.probe_failures("ag1"), 3);
     let s = sync.refresh_background().await;
     assert!(!probed(&s), "{s:?}");
-    // Signed in again: a manual refresh lists it, and the background pass
-    // then leaves it for the hour, as after any listing.
+    // Signed in again: a manual refresh lists it, which clears the backoff,
+    // and the background pass then leaves it for the hour, as after any
+    // listing.
     let methods = use_agy_probe(&e, HELIUM_LOG, &[]);
     let s = sync.refresh(&all).await.unwrap();
     assert!(s.errors.is_empty(), "{s:?}");
     assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
+    assert_eq!(sync.probe_failures("ag1"), 0);
     let s = sync.refresh_background().await;
     assert!(!probed(&s), "{s:?}");
     assert_eq!(
@@ -676,6 +679,45 @@ async fn failing_probes_back_off_and_a_manual_refresh_always_probes() {
             .count(),
         1
     );
+}
+
+/// A sign-in or re-enable clears the failed-probe backoff
+/// ([`pill_router_acp::CatalogSync::clear_probe_backoff`]): after two
+/// failures in a row the background passes leave the account alone, and
+/// once cleared the next background pass probes it again.
+#[tokio::test]
+async fn clearing_the_probe_backoff_lets_the_next_background_pass_probe() {
+    let e = ag_env(&["ag1", "ag2"]);
+    store(&e, "ag1");
+    store(&e, "ag2");
+    use_probe_log(&e, "Launching browser login flow\n", &[]);
+    let sync = catalog_sync_with(&e, probe_only_poller(&e));
+    sync.set_acp_source_timeout(std::time::Duration::from_secs(20));
+    let probed = |s: &pill_router_acp::RefreshSummary, id: &str| {
+        s.errors.iter().any(|r| r.source_id == id)
+            || s.refreshed_sources.iter().any(|r| r.source_id == id)
+    };
+    for _ in 0..2 {
+        let s = sync.refresh_background().await;
+        assert!(probed(&s, "ag1") && probed(&s, "ag2"), "{s:?}");
+    }
+    assert_eq!(sync.probe_failures("ag1"), 2);
+    let s = sync.refresh_background().await;
+    assert!(!probed(&s, "ag1") && !probed(&s, "ag2"), "{s:?}");
+    // Cleared for ag1 only (an unknown id is a no-op).
+    sync.clear_probe_backoff("ag1");
+    sync.clear_probe_backoff("nope");
+    assert_eq!(sync.probe_failures("ag1"), 0);
+    assert_eq!(sync.probe_failures("ag2"), 2);
+    let s = sync.refresh_background().await;
+    assert!(probed(&s, "ag1"), "{s:?}");
+    assert!(!probed(&s, "ag2"), "{s:?}");
+    assert_eq!(s.errors[0].message, "account needs to sign in");
+    // Failing again starts a new count: retried once more before backing off.
+    assert_eq!(sync.probe_failures("ag1"), 1);
+    let s = sync.refresh_background().await;
+    assert!(probed(&s, "ag1"), "{s:?}");
+    assert_eq!(sync.probe_failures("ag1"), 2);
 }
 
 /// Model switches that answer slowly end at the switch budget: the probe

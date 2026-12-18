@@ -393,12 +393,18 @@ pub fn bootstrap(
     }
     {
         let health = Arc::downgrade(&health);
+        let catalog_sync = Arc::downgrade(&catalog_sync);
         signin.set_on_signed_in(Arc::new(
             move |id: &str, now: chrono::DateTime<chrono::Utc>| {
                 if let Some(h) = health.upgrade()
                     && let Err(e) = h.start_epoch(id, now)
                 {
                     tracing::warn!(account = %id, error = %e, "could not start a health epoch");
+                }
+                // A fresh sign-in: the next catalog pass probes the account
+                // again rather than waiting out its failed-probe backoff.
+                if let Some(s) = catalog_sync.upgrade() {
+                    s.clear_probe_backoff(id);
                 }
             },
         ));

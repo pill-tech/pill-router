@@ -319,6 +319,9 @@ impl ControlPlane {
                 if let Err(e) = self.health.start_epoch(&id, self.clock.now()) {
                     tracing::warn!(account = %id, error = %e, "could not start a health epoch");
                 }
+                // The next catalog pass probes it again, not waiting out
+                // its failed-probe backoff.
+                self.catalog_sync.clear_probe_backoff(&id);
             }
             if was_enabled != Some(e) {
                 // Only a real toggle rewrites the status: enabling an account
