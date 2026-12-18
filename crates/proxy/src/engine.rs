@@ -41,7 +41,7 @@ use crate::diagnostics::{
 use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, gemini};
 use crate::oauth::{
-    UnifiedRateLimit, infer_scoped_weekly_rejection, is_anthropic_terse_oauth_429,
+    CodexRoute, UnifiedRateLimit, infer_scoped_weekly_rejection, is_anthropic_terse_oauth_429,
     mark_scoped_weekly_exhausted, normalize_oauth_body, oauth_target, parse_codex_headers,
     parse_unified_headers,
 };
@@ -106,6 +106,8 @@ pub enum Endpoint {
     ChatCompletions,
     Responses,
     Compact,
+    /// `/v1/alpha/search`: Codex's standalone web search (`web.run`).
+    Search,
 }
 
 impl Endpoint {
@@ -113,8 +115,39 @@ impl Endpoint {
         match self {
             Endpoint::Messages => ApiDialect::AnthropicMessages,
             Endpoint::ChatCompletions => ApiDialect::OpenaiChat,
-            Endpoint::Responses | Endpoint::Compact => ApiDialect::OpenaiResponses,
+            Endpoint::Responses | Endpoint::Compact | Endpoint::Search => {
+                ApiDialect::OpenaiResponses
+            }
         }
+    }
+
+    /// A non-streaming OpenAI Responses side endpoint (compaction, web
+    /// search): its JSON body goes upstream as sent (only `model` is
+    /// rewritten) and its JSON reply comes back as received. Only an OpenAI
+    /// Responses upstream can serve it; never a translation or a harness.
+    pub fn is_json_passthrough(&self) -> bool {
+        matches!(self, Endpoint::Compact | Endpoint::Search)
+    }
+
+    /// The Codex OAuth endpoint this request goes to.
+    pub fn codex_route(&self) -> CodexRoute {
+        match self {
+            Endpoint::Compact => CodexRoute::Compact,
+            Endpoint::Search => CodexRoute::Search,
+            Endpoint::Messages | Endpoint::ChatCompletions | Endpoint::Responses => {
+                CodexRoute::Responses
+            }
+        }
+    }
+
+    /// Why a target that cannot serve this endpoint was skipped, for the
+    /// side endpoints (see [`Self::is_json_passthrough`]).
+    fn unsupported(&self, on: &str) -> String {
+        let what = match self {
+            Endpoint::Search => "web search",
+            _ => "compaction",
+        };
+        format!("{what} is not supported {on}")
     }
 }
 
@@ -473,6 +506,50 @@ fn client_tools_unsupported_response(
         StatusCode::BAD_REQUEST,
         "invalid_request_error",
         msg,
+    )
+}
+
+/// Whether any target of `plan` (tried or passed over) could ever serve web
+/// search: an opted-in Codex HTTP OAuth account or an OpenAI Responses API
+/// provider. Lock and quota state play no part: a capable target that is
+/// merely out for now still ends in the retryable 503.
+fn route_can_search(cfg: &RouterConfig, plan: &RoutePlan) -> bool {
+    let skipped = plan.skipped_retry.iter().map(|(k, _)| k.clone());
+    plan.chain().into_iter().chain(skipped).any(|key| {
+        if let Some(id) = key.strip_prefix("acct:") {
+            cfg.account(id).is_some_and(|a| {
+                a.provider == SubscriptionProvider::Codex
+                    && crate::oauth::http_oauth_allowed(a).is_ok()
+            })
+        } else if let Some(id) = key.strip_prefix("api:") {
+            cfg.api_provider(id)
+                .is_some_and(|p| p.dialect == ApiDialect::OpenaiResponses)
+        } else {
+            false
+        }
+    })
+}
+
+/// The 400 for web search on a route nothing on it could ever serve.
+fn search_unsupported_response(state: &ProxyState, client: ApiDialect, model: &str) -> Response {
+    let msg = format!(
+        "web search is not supported for model `{model}`: its route has no Codex \
+         subscription account (with HTTP OAuth) or OpenAI Responses API provider"
+    );
+    record_error(
+        state,
+        ErrorProvenance::Local,
+        model,
+        None,
+        Some(400),
+        "search_unsupported",
+        &msg,
+    );
+    error_response(
+        client,
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        &msg,
     )
 }
 
@@ -1985,7 +2062,8 @@ fn api_url(
     let base = p.base_url.trim_end_matches('/');
     Some(match (p.dialect, endpoint) {
         (ApiDialect::OpenaiResponses, Endpoint::Compact) => format!("{base}/responses/compact"),
-        (_, Endpoint::Compact) => return None,
+        (ApiDialect::OpenaiResponses, Endpoint::Search) => format!("{base}/alpha/search"),
+        (_, Endpoint::Compact | Endpoint::Search) => return None,
         (ApiDialect::AnthropicMessages, _) => format!("{base}/v1/messages"),
         (ApiDialect::OpenaiChat, _) => format!("{base}/chat/completions"),
         (ApiDialect::OpenaiResponses, _) => format!("{base}/responses"),
@@ -3439,7 +3517,7 @@ impl<'a> Engine<'a> {
         if !passthrough_body || upstream != self.client() {
             return Mode::Translate;
         }
-        if self.ctx.endpoint == Endpoint::Compact {
+        if self.ctx.endpoint.is_json_passthrough() {
             return Mode::Passthrough;
         }
         // Raw bytes would carry foreign-family signatures to the client
@@ -3500,7 +3578,7 @@ impl<'a> Engine<'a> {
                     .http_source(resp, dialect, timeouts, deadline, mask)
                     .await
                     .map_err(|e| (ErrorKind::Transient, None, HeaderMap::new(), e))?;
-                let require_progress = self.ctx.endpoint != Endpoint::Compact;
+                let require_progress = !self.ctx.endpoint.is_json_passthrough();
                 match peek(&mut source, require_progress, started, deadline).await {
                     Peek::Committed {
                         buffered,
@@ -3641,14 +3719,19 @@ impl<'a> Engine<'a> {
             api: Some(p),
             account: None,
         };
-        let passthrough = p.dialect == self.client() && !p.transforms.inline_remote_images;
+        // Web search has its own request schema: the provider's transforms
+        // (written for Responses turns) never touch it, and it is never
+        // translated (`api_url` already refused every other dialect).
+        let search = self.ctx.endpoint == Endpoint::Search;
+        let inline_images = p.transforms.inline_remote_images && !search;
+        let passthrough = p.dialect == self.client() && !inline_images;
         let (mut body, defaulted) = match self
             .upstream_body(
                 p.dialect,
                 &upstream_model,
                 target.family(),
                 passthrough,
-                p.transforms.inline_remote_images,
+                inline_images,
             )
             .await
         {
@@ -3671,7 +3754,7 @@ impl<'a> Engine<'a> {
                 ));
             }
         };
-        let defaulted = prepare_api_body(&mut body, p, &upstream_model, defaulted);
+        let defaulted = !search && prepare_api_body(&mut body, p, &upstream_model, defaulted);
         // A requested effort this provider's model recently rejected, and
         // then served at a supported one, is sent at that one straight away.
         let config_rev = self.config_rev;
@@ -4052,7 +4135,8 @@ impl<'a> Engine<'a> {
     /// harness backend cannot run, so it never falls back there.
     async fn attempt_oauth(&mut self, acct: &'a AccountConfig, client_tools: bool) -> Outcome {
         let key = account_key(&acct.id);
-        let compact = self.ctx.endpoint == Endpoint::Compact;
+        // Compaction or web search: JSON passthrough no harness can take.
+        let compact = self.ctx.endpoint.is_json_passthrough();
         // Only a request the harness can serve may take any terse-429 path
         // (the body must also parse to the neutral form, checked last).
         let harness_ok = acct.provider == SubscriptionProvider::ClaudeCode
@@ -4098,7 +4182,7 @@ impl<'a> Engine<'a> {
                 cred,
                 &self.cfg.pollers,
                 self.ctx.anthropic_beta.as_deref(),
-                compact,
+                self.ctx.endpoint.codex_route(),
             )
         };
         let mut ot = match build(&cred) {
@@ -4106,7 +4190,7 @@ impl<'a> Engine<'a> {
             Err(e) => return Outcome::Next(e.to_string()),
         };
         if compact && ot.dialect != ApiDialect::OpenaiResponses {
-            return Outcome::Next("compaction is not supported on this account type".into());
+            return Outcome::Next(self.ctx.endpoint.unsupported("on this account type"));
         }
         let target = Target {
             key: key.clone(),
@@ -4140,7 +4224,7 @@ impl<'a> Engine<'a> {
         // both the passthrough and the translated body. A non-streaming client
         // still gets JSON because `mode_for` then picks `Mode::Translate` and
         // `commit` assembles the SSE reply.
-        normalize_oauth_body(acct.provider, compact, &mut body);
+        normalize_oauth_body(acct.provider, self.ctx.endpoint.codex_route(), &mut body);
         let beta = ot
             .headers
             .iter()
@@ -4478,9 +4562,9 @@ impl<'a> Engine<'a> {
             );
             return Ok(Outcome::Next("no subscription backend configured".into()));
         };
-        if self.ctx.endpoint == Endpoint::Compact {
+        if self.ctx.endpoint.is_json_passthrough() {
             return Ok(Outcome::Next(
-                "compaction is not supported through the harness backend".into(),
+                self.ctx.endpoint.unsupported("through the harness backend"),
             ));
         }
         let mut req = match self
@@ -5159,6 +5243,10 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     log_affinity(&plan, ctx.session.as_ref());
     if let Some(msg) = state.plan_subscription_refusal(&plan) {
         return error_response(client, StatusCode::FORBIDDEN, "permission_error", &msg);
+    }
+    if ctx.endpoint == Endpoint::Search && !route_can_search(&cfg, &plan) {
+        // The client's own name for the model, never the canonical route.
+        return search_unsupported_response(state, client, &ctx.model);
     }
     let mut engine = Engine {
         state,
@@ -5861,6 +5949,51 @@ mod tests {
             "transforms": transforms
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn search_url_only_on_openai_responses_providers() {
+        let url = |d: &str, e: Endpoint| api_url(&provider(d, json!({})), e, "m", false);
+        assert_eq!(
+            url("openai_responses", Endpoint::Search).as_deref(),
+            Some("http://upstream.invalid/alpha/search")
+        );
+        assert_eq!(
+            url("openai_responses", Endpoint::Compact).as_deref(),
+            Some("http://upstream.invalid/responses/compact")
+        );
+        for d in ["openai_chat", "anthropic_messages", "gemini_native"] {
+            assert_eq!(url(d, Endpoint::Search), None, "{d}");
+            assert_eq!(url(d, Endpoint::Compact), None, "{d}");
+        }
+    }
+
+    #[test]
+    fn search_endpoint_is_non_streaming_responses_passthrough() {
+        assert_eq!(
+            Endpoint::Search.client_dialect(),
+            ApiDialect::OpenaiResponses
+        );
+        assert!(Endpoint::Search.is_json_passthrough());
+        assert!(Endpoint::Compact.is_json_passthrough());
+        assert!(!Endpoint::Responses.is_json_passthrough());
+        assert_eq!(Endpoint::Search.codex_route(), CodexRoute::Search);
+        assert_eq!(Endpoint::Compact.codex_route(), CodexRoute::Compact);
+        for e in [
+            Endpoint::Messages,
+            Endpoint::ChatCompletions,
+            Endpoint::Responses,
+        ] {
+            assert_eq!(e.codex_route(), CodexRoute::Responses);
+        }
+        assert_eq!(
+            Endpoint::Search.unsupported("on this account type"),
+            "web search is not supported on this account type"
+        );
+        assert_eq!(
+            Endpoint::Compact.unsupported("through the harness backend"),
+            "compaction is not supported through the harness backend"
+        );
     }
 
     #[test]
