@@ -65,6 +65,79 @@ impl CodexRoute {
     }
 }
 
+/// The Codex CLI version a web search reports when neither the client nor
+/// `pollers.codex_client_version` names one: the first Codex release that
+/// calls `/alpha/search` (`web.run`).
+pub const CODEX_SEARCH_CLIENT_VERSION: &str = "0.179.0";
+
+/// The Codex originator a web search reports when the client names none.
+pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
+
+/// Longest client header value forwarded upstream.
+const MAX_CLIENT_HEADER_LEN: usize = 256;
+
+/// The Codex client's own `originator`, `version` and `user-agent` headers,
+/// as the client sent them (visible ASCII, bounded), for web search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexClientHeaders {
+    pub originator: Option<String>,
+    pub version: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl CodexClientHeaders {
+    /// Read them from the client's request headers.
+    pub fn from_headers(h: &HeaderMap) -> Self {
+        let get = |name: &str| {
+            h.get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.len() <= MAX_CLIENT_HEADER_LEN)
+                .map(str::to_string)
+        };
+        Self {
+            originator: get("originator"),
+            version: get("version"),
+            user_agent: get("user-agent"),
+        }
+    }
+}
+
+/// `originator`, `version` and `user-agent` for a Codex web search: the
+/// client's own values, else `codex_cli_rs`, `pollers.codex_client_version`
+/// (or [`CODEX_SEARCH_CLIENT_VERSION`]) and `codex_cli_rs/{version}`, as
+/// the Codex model list fetch reports them.
+pub fn codex_client_headers(
+    client: &CodexClientHeaders,
+    pollers: &PollerConfig,
+) -> Vec<(String, String)> {
+    let version = client
+        .version
+        .clone()
+        .or_else(|| {
+            pollers
+                .codex_client_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| CODEX_SEARCH_CLIENT_VERSION.to_string());
+    let originator = client
+        .originator
+        .clone()
+        .unwrap_or_else(|| CODEX_ORIGINATOR.to_string());
+    let user_agent = client
+        .user_agent
+        .clone()
+        .unwrap_or_else(|| format!("{CODEX_ORIGINATOR}/{version}"));
+    vec![
+        ("originator".into(), originator),
+        ("version".into(), version),
+        ("user-agent".into(), user_agent),
+    ]
+}
+
 /// Build the endpoint, dialect and headers for an opted-in subscription account.
 /// `route` picks the Codex endpoint; Claude Code always uses `/v1/messages`.
 pub fn oauth_target(
@@ -700,6 +773,40 @@ impl RateLimitApplier {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn codex_search_headers_forward_the_client_or_fall_back() {
+        let get = |hs: &[(String, String)], k: &str| {
+            hs.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        let mut pollers = PollerConfig::default();
+        let hs = codex_client_headers(&CodexClientHeaders::default(), &pollers);
+        assert_eq!(get(&hs, "originator"), "codex_cli_rs");
+        assert_eq!(get(&hs, "version"), CODEX_SEARCH_CLIENT_VERSION);
+        assert_eq!(get(&hs, "user-agent"), "codex_cli_rs/0.179.0");
+        pollers.codex_client_version = Some(" 0.181.0 ".into());
+        let hs = codex_client_headers(&CodexClientHeaders::default(), &pollers);
+        assert_eq!(get(&hs, "version"), "0.181.0");
+        assert_eq!(get(&hs, "user-agent"), "codex_cli_rs/0.181.0");
+
+        let mut h = HeaderMap::new();
+        h.insert("originator", "codex_exec".parse().unwrap());
+        h.insert("version", "0.179.2".parse().unwrap());
+        h.insert("user-agent", "codex_exec/0.179.2 (Linux)".parse().unwrap());
+        let client = CodexClientHeaders::from_headers(&h);
+        let hs = codex_client_headers(&client, &pollers);
+        assert_eq!(get(&hs, "originator"), "codex_exec");
+        assert_eq!(get(&hs, "version"), "0.179.2");
+        assert_eq!(get(&hs, "user-agent"), "codex_exec/0.179.2 (Linux)");
+        // Blank or oversized values are not forwarded.
+        h.insert("version", " ".parse().unwrap());
+        h.insert("originator", "x".repeat(300).parse().unwrap());
+        let client = CodexClientHeaders::from_headers(&h);
+        assert_eq!((client.version, client.originator), (None, None));
+    }
 
     const TERSE: &str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Error"}}"#;
 

@@ -952,6 +952,31 @@ async fn codex_search_goes_to_alpha_search_unnormalized() {
     let hdrs = rec.last_headers();
     assert_eq!(hdrs["authorization"], "Bearer at-oauth-test-0001");
     assert_eq!(hdrs["chatgpt-account-id"], "org-123");
+    // No client headers: Codex's own defaults.
+    assert_eq!(hdrs["originator"], "codex_cli_rs");
+    assert_eq!(hdrs["version"], "0.179.0");
+    assert_eq!(hdrs["user-agent"], "codex_cli_rs/0.179.0");
+
+    // The client's own Codex headers are forwarded as sent.
+    let (status, _, body) = h
+        .post_with(
+            "/v1/alpha/search",
+            req,
+            &[
+                ("originator", "codex_cli_rs"),
+                ("version", "0.179.3"),
+                ("user-agent", "codex_cli_rs/0.179.3 (Linux; x86_64) term"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let hdrs = rec.last_headers();
+    assert_eq!(hdrs["originator"], "codex_cli_rs");
+    assert_eq!(hdrs["version"], "0.179.3");
+    assert_eq!(
+        hdrs["user-agent"],
+        "codex_cli_rs/0.179.3 (Linux; x86_64) term"
+    );
 }
 
 #[tokio::test]
