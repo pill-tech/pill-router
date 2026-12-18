@@ -373,7 +373,7 @@ export function Access() {
                   </span>
                 </span>
                 <span className="opt mu">{k.allowed_models.length ? `${k.allowed_models.length} model${k.allowed_models.length > 1 ? "s" : ""}` : "All models"}</span>
-                <span className="opt mu num">{k.monthly_cap_usd != null ? `${usd(spentThisMonth(k, now))} of ${capUsd(k.monthly_cap_usd)}` : k.expires_at ? `Expires ${dayMonth(k.expires_at)}` : "No expiry"}</span>
+                <span className="opt key-meta mu num">{k.monthly_cap_usd != null ? `${usd(spentThisMonth(k, now))} of ${capUsd(k.monthly_cap_usd)}` : k.expires_at ? `Expires ${dayMonth(k.expires_at)}` : "No expiry"}</span>
                 <span className="acts">
                   <Confirm
                     trigger="Revoke"
