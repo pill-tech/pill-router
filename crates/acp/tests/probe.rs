@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Env, env};
-use pill_router_acp::probe_account;
+use pill_router_acp::{MAX_PROBE_MODEL_TRIES, ProbeModels, probe_account, probe_account_with};
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::account_health::{PROBE_ERROR_MAX, ProbeErrorClass, ProbeResult};
 use pill_router_core::config::AccountConfig;
@@ -65,7 +65,13 @@ fn assert_failed(r: &ProbeResult, class: ProbeErrorClass) {
 
 /// The probe's one harness session was closed and nothing stays counted.
 fn assert_closed(e: &Env, id: &str) {
-    assert_eq!(count(e, id, "session/new"), 1);
+    assert_closed_after(e, id, 1);
+}
+
+/// [`assert_closed`] after `news` `session/new` requests (all but the last
+/// one refused, so the harness made one session).
+fn assert_closed_after(e: &Env, id: &str, news: usize) {
+    assert_eq!(count(e, id, "session/new"), news);
     assert_eq!(
         lines(e, id, "mock-closed-sessions"),
         vec!["mock-1".to_string()]
@@ -252,4 +258,295 @@ async fn dropping_the_probe_still_tears_the_session_down() {
     let child = e.harness.current("a1").expect("harness stays warm");
     wait_for("session count released", || child.active_sessions() == 0).await;
     assert_eq!(child.abnormal_unclosed_sessions(), 0);
+}
+
+fn write(e: &Env, id: &str, name: &str, text: &str) {
+    let h = home(e, id);
+    std::fs::create_dir_all(&h).unwrap();
+    std::fs::write(h.join(name), text).unwrap();
+}
+
+/// The session advertises a model option offering `values` (`current` set).
+fn advertise(e: &Env, id: &str, current: &str, values: &[&str]) {
+    let options: Vec<serde_json::Value> = values
+        .iter()
+        .map(|v| serde_json::json!({"value": v, "name": v}))
+        .collect();
+    let opts = serde_json::json!([{
+        "id": "model", "category": "model", "type": "select",
+        "currentValue": current, "options": options,
+    }]);
+    write(e, id, "mock-config-options", &opts.to_string());
+}
+
+fn candidates(models: &[&str]) -> ProbeModels {
+    ProbeModels::Candidates(models.iter().map(|m| m.to_string()).collect())
+}
+
+#[tokio::test]
+async fn candidates_the_session_does_not_offer_are_skipped() {
+    // A stale `flash` route first; the session offers only `neon` models.
+    let e = env("strict_priority");
+    advertise(
+        &e,
+        "a1",
+        "gemini-4-neon-high",
+        &["gemini-4-neon-low", "gemini-4-neon-high"],
+    );
+    let models = candidates(&["gemini-3.8-flash-high", "gemini-4-neon-low"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(
+        lines(&e, "a1", "mock-set-config-option"),
+        vec!["model=gemini-4-neon-low".to_string()]
+    );
+    assert_eq!(count(&e, "a1", "session/set_model"), 0);
+    assert_eq!(count(&e, "a1", "session/prompt"), 1);
+    assert_closed(&e, "a1");
+}
+
+/// Antigravity's own shape (agy 1.5.2): the model option lists bare model
+/// ids and the effort is a separate `thinking_level` option.
+fn advertise_agy(e: &Env, id: &str) {
+    let opts = serde_json::json!([
+        {
+            "id": "model", "category": "model", "type": "select",
+            "currentValue": "gemini-4-neon",
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
+            ],
+        },
+        {
+            "id": "thinking_level", "category": "thought_level", "type": "select",
+            "currentValue": "high",
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
+            ],
+        },
+    ]);
+    write(e, id, "mock-config-options", &opts.to_string());
+}
+
+#[tokio::test]
+async fn an_effort_variant_of_a_bare_advertised_model_is_offered() {
+    // A stale `flash` route first, then a `neon` route at an effort the
+    // list does not spell out: the bare `gemini-4-neon` offers it.
+    let e = env("strict_priority");
+    advertise_agy(&e, "a1");
+    let models = candidates(&["gemini-3.8-flash-high", "gemini-4-neon-low"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    // Not a listed value: selected through `session/set_model`, once.
+    assert_eq!(count(&e, "a1", "session/set_model"), 1);
+    assert!(lines(&e, "a1", "mock-set-config-option").is_empty());
+    assert_eq!(count(&e, "a1", "session/prompt"), 1);
+    assert_closed(&e, "a1");
+
+    // Led by a `[health.probe_models]` pin in the same variant form.
+    let e = env("strict_priority");
+    advertise_agy(&e, "a1");
+    let models = candidates(&[
+        "gemini-4-neon-low",
+        "gemini-3.8-flash-high",
+        "gemini-4-carbon-high",
+    ]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(count(&e, "a1", "session/set_model"), 1);
+    assert_eq!(count(&e, "a1", "session/prompt"), 1);
+    assert_closed(&e, "a1");
+}
+
+#[test]
+fn offers_matches_ids_across_effort_forms() {
+    use pill_router_acp::probe::offers;
+    let adv = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let bare = adv(&["gemini-4-neon", "gemini-4-carbon"]);
+    assert!(offers(&bare, "gemini-4-neon-low"));
+    assert!(offers(&bare, "Gemini-4-Neon-HIGH"));
+    assert!(offers(&bare, "gemini-4-neon/xhigh"));
+    assert!(offers(&bare, "gemini-4-carbon"));
+    assert!(!offers(&bare, "gemini-3.8-flash-high"));
+    assert!(!offers(&bare, "gemini-4-neonhigh"));
+    // Either side may carry the effort.
+    assert!(offers(&adv(&["gemini-4-neon-high"]), "gemini-4-neon"));
+    assert!(offers(&adv(&["gpt-x/high", "gpt-x/low"]), "gpt-x-medium"));
+    assert!(!offers(
+        &adv(&["gemini-4-neon-high"]),
+        "gemini-4-carbon-high"
+    ));
+}
+
+#[tokio::test]
+async fn a_list_offering_no_candidate_still_tries_them_in_order() {
+    // The session lists none of them (aliases, ids it accepts unlisted):
+    // each is tried in turn, the harness deciding, never its default.
+    let e = env("strict_priority");
+    advertise(&e, "a1", "gemini-4-carbon", &["gemini-4-carbon"]);
+    let models = candidates(&["noauth-a", "noauth-b", "gemini-4-neon-low"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(count(&e, "a1", "session/set_model"), 3);
+    assert_eq!(count(&e, "a1", "session/prompt"), 1);
+    assert_closed(&e, "a1");
+
+    // All refused: model_disabled, naming the last one tried.
+    let e = env("strict_priority");
+    advertise(&e, "a1", "gemini-4-carbon", &["gemini-4-carbon"]);
+    let models = candidates(&["noauth-a", "noauth-b"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    assert_eq!(r.model.as_deref(), Some("noauth-b"));
+    assert_eq!(count(&e, "a1", "session/set_model"), 2);
+    assert_eq!(count(&e, "a1", "session/prompt"), 0);
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
+async fn a_session_refused_for_its_model_is_reopened_on_the_next_candidate() {
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-new-noauth", "");
+    let models = candidates(&["noauth-1", "noauth-2", "gemini-4-neon-low"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(count(&e, "a1", "session/prompt"), 1);
+    assert_closed_after(&e, "a1", 3);
+}
+
+#[tokio::test]
+async fn models_refused_by_session_new_count_toward_the_three() {
+    // `session/new` refuses two models and opens on a third the session's
+    // list then drops: a fourth model is never sent.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-new-noauth", "");
+    advertise_agy(&e, "a1");
+    let models = candidates(&[
+        "noauth-1",
+        "noauth-2",
+        "gemini-3.8-flash-high",
+        "gemini-4-neon-low",
+    ]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    let error = r.error.as_deref().unwrap();
+    assert!(
+        error.contains("noauth-1")
+            && error.contains("noauth-2")
+            && error.contains("gemini-3.8-flash-high")
+            && !error.contains("gemini-4-neon-low"),
+        "{error}"
+    );
+    assert_eq!(r.model.as_deref(), Some("gemini-3.8-flash-high"));
+    assert_eq!(count(&e, "a1", "session/set_model"), 0);
+    assert!(lines(&e, "a1", "mock-set-config-option").is_empty());
+    assert_eq!(count(&e, "a1", "session/prompt"), 0);
+    assert_closed_after(&e, "a1", 3);
+}
+
+#[tokio::test]
+async fn a_rejected_model_gives_way_to_the_next_candidate_in_the_same_session() {
+    // No advertised list: the harness itself refuses the stale model.
+    let e = env("strict_priority");
+    let models = candidates(&["noauth-flash-high", "gemini-4-neon-low"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(count(&e, "a1", "session/set_model"), 2);
+    assert_eq!(count(&e, "a1", "session/prompt"), 1);
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
+async fn a_turn_refusing_its_model_gives_way_to_the_next_candidate() {
+    // The session starts on the stale model (so nothing is selected) and
+    // only the turn refuses it.
+    let e = env("strict_priority");
+    advertise(
+        &e,
+        "a1",
+        "noauth-flash-high",
+        &["noauth-flash-high", "gemini-4-neon-low"],
+    );
+    let models = candidates(&["noauth-flash-high", "gemini-4-neon-low"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(count(&e, "a1", "session/prompt"), 2);
+    assert_eq!(
+        lines(&e, "a1", "mock-set-config-option"),
+        vec!["model=gemini-4-neon-low".to_string()]
+    );
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
+async fn a_candidate_the_session_opened_on_is_selected_again_after_another_was_refused() {
+    // The session opens on the second candidate; the first is selected and
+    // its turn refused, so the second must be selected back, not assumed.
+    let e = env("strict_priority");
+    advertise(
+        &e,
+        "a1",
+        "gemini-4-neon-low",
+        &["noauth-flash-high", "gemini-4-neon-low"],
+    );
+    let models = candidates(&["noauth-flash-high", "gemini-4-neon-low"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(
+        lines(&e, "a1", "mock-set-config-option"),
+        vec![
+            "model=noauth-flash-high".to_string(),
+            "model=gemini-4-neon-low".to_string()
+        ]
+    );
+    assert_eq!(count(&e, "a1", "session/prompt"), 2);
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
+async fn at_most_three_models_are_tried() {
+    let e = env("strict_priority");
+    let models = candidates(&["noauth-1", "noauth-2", "noauth-3", "gemini-4-neon-low"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    assert_eq!(MAX_PROBE_MODEL_TRIES, 3);
+    assert_eq!(count(&e, "a1", "session/set_model"), 3);
+    assert_eq!(r.model.as_deref(), Some("noauth-3"));
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap()
+            .contains("not available for the current authentication method"),
+        "{r:?}"
+    );
+    assert_eq!(count(&e, "a1", "session/prompt"), 0);
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
+async fn an_exact_model_is_neither_checked_against_the_list_nor_replaced() {
+    let e = env("strict_priority");
+    advertise(&e, "a1", "gemini-4-neon-low", &["gemini-4-neon-low"]);
+    // Not advertised, but asked for: the harness decides.
+    let r = probe_account(&e.harness, &account(&e, "a1"), Some(MODEL), TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some(MODEL));
+    // Refused: no fallback.
+    let e = env("strict_priority");
+    let r = probe_account(&e.harness, &account(&e, "a1"), Some("noauth-x"), TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    assert_eq!(r.model.as_deref(), Some("noauth-x"));
+    assert_eq!(count(&e, "a1", "session/set_model"), 1);
+    assert_eq!(count(&e, "a1", "session/prompt"), 0);
+    assert_closed(&e, "a1");
 }

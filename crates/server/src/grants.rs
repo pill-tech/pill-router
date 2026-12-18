@@ -84,7 +84,7 @@ use pill_router_acp::pollers::{
     GRANT_PROJECT_DEADLINE, ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
 };
 use pill_router_acp::{AcpError, AcpResult, HarnessManager, account_home};
-use pill_router_core::catalog::RouteSource;
+use pill_router_core::catalog::{RouteSource, effort_base};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, is_duplicate_hard_lock,
@@ -1122,9 +1122,6 @@ fn catalog_view(
     view
 }
 
-/// Effort suffixes a client may append to a model name (`<base>-<effort>`).
-const EFFORT_SUFFIXES: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
-
 /// Whether `route` is a chat route with a subscription tier served by
 /// Antigravity accounts. Image routes never count: a leased token is good for
 /// every Antigravity chat model, so a key allowed only an image route must
@@ -1134,19 +1131,6 @@ fn serves_antigravity(route: &pill_router_core::routing::ModelRoute) -> bool {
         && route.tiers.iter().any(
             |t| matches!(&t.target, TierTarget::SubscriptionPool { provider, .. } if *provider == AG),
         )
-}
-
-/// `model` without a trailing `-<effort>` suffix.
-fn effort_base(model: &str) -> &str {
-    EFFORT_SUFFIXES
-        .iter()
-        .find_map(|e| {
-            model
-                .strip_suffix(e)
-                .and_then(|m| m.strip_suffix('-'))
-                .filter(|m| !m.is_empty())
-        })
-        .unwrap_or(model)
 }
 
 /// The route serving `model` on Antigravity accounts: its own route (name or
@@ -3587,16 +3571,6 @@ mod tests {
         // Unpolled accounts stay leasable.
         let v = overall_verdict(&quota(Vec::new()), &["claude-opus-5-5"], now);
         assert!(v.eligible);
-    }
-
-    #[test]
-    fn effort_suffixes_are_stripped_once() {
-        assert_eq!(effort_base("gemini-4-neon-xhigh"), "gemini-4-neon");
-        assert_eq!(effort_base("gemini-4-neon-high"), "gemini-4-neon");
-        assert_eq!(effort_base("ag/gemini-4-neon-minimal"), "ag/gemini-4-neon");
-        assert_eq!(effort_base("gemini-4-neon"), "gemini-4-neon");
-        assert_eq!(effort_base("high"), "high");
-        assert_eq!(effort_base("gemini-4-neonhigh"), "gemini-4-neonhigh");
     }
 
     #[test]

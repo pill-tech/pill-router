@@ -137,9 +137,14 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "account_probe",
-        description: "Run one isolated validation turn on an account (disabled accounts too): a throwaway session outside the pool that never touches grants, affinity, locks, usage or demand. Returns {ok, error_class, error, latency_ms} and updates the account's health.",
+        description: "Run one isolated validation turn on an account (disabled accounts too): a throwaway session outside the pool that never touches grants, affinity, locks, usage or demand. Returns {ok, error_class, error, latency_ms, model} and updates the account's health. Without `model` it tries the plan's models the session offers, moving on after a model rejection (at most 3).",
         admin: true,
-        schema: || json!({"type": "object", "required": ["account_id"], "properties": {"account_id": {"type": "string"}}}),
+        schema: || {
+            json!({"type": "object", "required": ["account_id"], "properties": {
+                "account_id": {"type": "string"},
+                "model": {"type": "string", "description": "Run exactly this model, no fallback: a routed model serving the account or a harness model id, one its plan includes."}
+            }})
+        },
     },
     ToolDef {
         name: "account_toggle",

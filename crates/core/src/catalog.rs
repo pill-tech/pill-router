@@ -282,6 +282,24 @@ pub const CANONICAL_EFFORTS: [&str; 9] = [
     "persistent",
 ];
 
+/// Effort suffixes a model name may carry (`<base>-<effort>`, the
+/// Antigravity variant form).
+pub const EFFORT_SUFFIXES: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// `model` without a trailing `-<effort>` suffix (one of
+/// [`EFFORT_SUFFIXES`], stripped once; case-sensitive).
+pub fn effort_base(model: &str) -> &str {
+    EFFORT_SUFFIXES
+        .iter()
+        .find_map(|e| {
+            model
+                .strip_suffix(e)
+                .and_then(|m| m.strip_suffix('-'))
+                .filter(|m| !m.is_empty())
+        })
+        .unwrap_or(model)
+}
+
 /// Longest effort name accepted.
 pub const MAX_EFFORT_LEN: usize = 32;
 
@@ -1266,6 +1284,16 @@ fn discovered_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_suffixes_are_stripped_once() {
+        assert_eq!(effort_base("gemini-4-neon-xhigh"), "gemini-4-neon");
+        assert_eq!(effort_base("gemini-4-neon-high"), "gemini-4-neon");
+        assert_eq!(effort_base("ag/gemini-4-neon-minimal"), "ag/gemini-4-neon");
+        assert_eq!(effort_base("gemini-4-neon"), "gemini-4-neon");
+        assert_eq!(effort_base("high"), "high");
+        assert_eq!(effort_base("gemini-4-neonhigh"), "gemini-4-neonhigh");
+    }
 
     fn t0() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")

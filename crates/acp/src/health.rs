@@ -37,6 +37,7 @@ use pill_router_core::account_health::{
     HealthReason, HealthRecord, HealthState, ProbeResult, apply_probe, attempts_from_ledger,
     broken_counts_as_failing, evaluate_account, scrub_probe_error_known, tenant_drain,
 };
+use pill_router_core::catalog::discovered_model_id_ok;
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, record, summary_account_health,
 };
@@ -47,6 +48,7 @@ use pill_router_core::{AccountConfig, ConfigStore, CoreResult, Database, Subscri
 use crate::account_identity::META_WORKSPACE_DOMAIN;
 use crate::antigravity_project::META_PROJECT_ID;
 use crate::harness::HarnessManager;
+use crate::probe::ProbeModels;
 
 /// A change of a non-broken account's state is written to the activity log
 /// at most this often (changes into or out of `broken` always are).
@@ -66,7 +68,7 @@ pub trait Prober: Send + Sync {
     async fn probe(
         &self,
         account: &AccountConfig,
-        model: Option<String>,
+        models: ProbeModels,
         timeout: std::time::Duration,
     ) -> ProbeResult;
 }
@@ -86,10 +88,10 @@ impl Prober for HarnessProber {
     async fn probe(
         &self,
         account: &AccountConfig,
-        model: Option<String>,
+        models: ProbeModels,
         timeout: std::time::Duration,
     ) -> ProbeResult {
-        crate::probe::probe_account(&self.harness, account, model.as_deref(), timeout).await
+        crate::probe::probe_account_with(&self.harness, account, &models, timeout).await
     }
 }
 
@@ -104,6 +106,10 @@ pub enum ProbeRefusal {
     /// The account's plan includes no model a probe could ask for (a
     /// Workspace seat with no Gemini route).
     NoAllowedModel,
+    /// The model a caller asked for is not one the account's plan includes
+    /// (empty: not a model id at all, e.g. blank, over 256 bytes, or holding
+    /// `..`, `?`, `#`, `%`, `\`, `"` or non-printable bytes).
+    ModelNotAllowed(String),
     /// The probe itself failed to run to its end (its task stopped).
     Failed,
 }
@@ -641,13 +647,24 @@ impl HealthMonitor {
         })
     }
 
-    /// The model a probe of `acct` asks for, always one its plan includes:
-    /// `[health.probe_models]` (when the plan includes it), else the
-    /// lightest routed model serving it. `Ok(None)` runs the harness's own
-    /// default, never on a Workspace seat (its default may be a model the
-    /// plan excludes).
-    pub fn probe_model(&self, acct: &AccountConfig) -> Result<Option<String>, ProbeRefusal> {
+    /// The models a probe of `acct` tries, in order, always ones its plan
+    /// includes: `[health.probe_models]` (when the plan includes it), then
+    /// the routed models serving it by the provider's preference (lightest
+    /// first), then the other routed models serving it. The probe skips the
+    /// ones its session does not offer and moves on after a model rejection
+    /// ([`crate::probe`]). With no configured model and no preferred route,
+    /// the harness's own default runs, never on a Workspace seat (its
+    /// default may be a model the plan excludes): there every routed model
+    /// is a candidate, and none is [`ProbeRefusal::NoAllowedModel`].
+    pub fn probe_model(&self, acct: &AccountConfig) -> Result<ProbeModels, ProbeRefusal> {
         let cfg = self.config.current();
+        fn push(out: &mut Vec<String>, m: &str) {
+            let m = m.trim();
+            if !m.is_empty() && !out.iter().any(|x| x == m) {
+                out.push(m.to_string());
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
         if let Some(m) = cfg
             .health
             .probe_models
@@ -656,11 +673,42 @@ impl HealthMonitor {
             .filter(|m| !m.is_empty())
             && self.plan_allows(acct, m)
         {
-            return Ok(Some(m.to_string()));
+            push(&mut out, m);
         }
         // (canonical, harness model) of each route serving the account.
-        let served: Vec<(String, String)> = self
-            .pool
+        let served = self.served_models(acct);
+        let prefs: &[&str] = match acct.provider {
+            SubscriptionProvider::Antigravity => &["flash-lite", "flash", "gemini"],
+            SubscriptionProvider::ClaudeCode => &["haiku", "sonnet"],
+            SubscriptionProvider::Codex => &["mini", "spark"],
+            SubscriptionProvider::Muse => &[],
+        };
+        let mut preferred = false;
+        for p in prefs {
+            for (c, hm) in &served {
+                if c.to_ascii_lowercase().contains(p) {
+                    preferred = true;
+                    push(&mut out, hm);
+                }
+            }
+        }
+        if out.is_empty() && !preferred && !workspace_plan(acct) {
+            return Ok(ProbeModels::HarnessDefault);
+        }
+        for (_, hm) in &served {
+            push(&mut out, hm);
+        }
+        if out.is_empty() {
+            return Err(ProbeRefusal::NoAllowedModel);
+        }
+        Ok(ProbeModels::Candidates(out))
+    }
+
+    /// (canonical, harness model) of each routed model serving `acct` that
+    /// its plan includes, in route order.
+    fn served_models(&self, acct: &AccountConfig) -> Vec<(String, String)> {
+        let cfg = self.config.current();
+        self.pool
             .effective_models(&cfg)
             .into_iter()
             .filter_map(|r| {
@@ -668,26 +716,30 @@ impl HealthMonitor {
                 (!hm.trim().is_empty()).then_some((r.route.model.clone(), hm))
             })
             .filter(|(canonical, _)| self.plan_allows(acct, canonical))
-            .collect();
-        let prefs: &[&str] = match acct.provider {
-            SubscriptionProvider::Antigravity => &["flash-lite", "flash", "gemini"],
-            SubscriptionProvider::ClaudeCode => &["haiku", "sonnet"],
-            SubscriptionProvider::Codex => &["mini", "spark"],
-            SubscriptionProvider::Muse => &[],
-        };
-        let pick = prefs.iter().find_map(|p| {
-            served
-                .iter()
-                .find(|(c, _)| c.to_ascii_lowercase().contains(p))
-                .map(|(_, hm)| hm.clone())
-        });
-        match pick {
-            Some(m) => Ok(Some(m)),
-            None if workspace_plan(acct) => served
-                .first()
-                .map(|(_, hm)| Some(hm.clone()))
-                .ok_or(ProbeRefusal::NoAllowedModel),
-            None => Ok(None),
+            .collect()
+    }
+
+    /// The model a caller asked a probe of `acct` to run: a routed model
+    /// serving it (by name, run as its harness model) or a harness model
+    /// id, either way one its plan includes. Runs exactly as asked.
+    fn explicit_probe_model(
+        &self,
+        acct: &AccountConfig,
+        model: &str,
+    ) -> Result<ProbeModels, ProbeRefusal> {
+        let m = model.trim();
+        // Never stored or echoed back when it is no model id at all.
+        if !discovered_model_id_ok(m) {
+            return Err(ProbeRefusal::ModelNotAllowed(String::new()));
+        }
+        let served = self.served_models(acct);
+        if let Some((_, hm)) = served.iter().find(|(c, _)| c.eq_ignore_ascii_case(m)) {
+            return Ok(ProbeModels::Exact(hm.clone()));
+        }
+        if self.plan_allows(acct, m) {
+            Ok(ProbeModels::Exact(m.to_string()))
+        } else {
+            Err(ProbeRefusal::ModelNotAllowed(m.to_string()))
         }
     }
 
@@ -701,6 +753,17 @@ impl HealthMonitor {
         account_id: &str,
         trigger: &str,
     ) -> Result<(ProbeResult, HealthRecord), ProbeRefusal> {
+        self.probe_now_on(account_id, trigger, None).await
+    }
+
+    /// [`Self::probe_now`] on the model a caller asked for, when given (see
+    /// [`ProbeRefusal::ModelNotAllowed`]): that model only, no fallback.
+    pub async fn probe_now_on(
+        self: &Arc<Self>,
+        account_id: &str,
+        trigger: &str,
+        model: Option<&str>,
+    ) -> Result<(ProbeResult, HealthRecord), ProbeRefusal> {
         let cfg = self.config.current();
         let acct = cfg
             .account(account_id)
@@ -709,7 +772,10 @@ impl HealthMonitor {
         if !self.prober.supports(acct.provider) {
             return Err(ProbeRefusal::Unsupported(acct.provider));
         }
-        let model = self.probe_model(&acct)?;
+        let models = match model {
+            Some(m) => self.explicit_probe_model(&acct, m)?,
+            None => self.probe_model(&acct)?,
+        };
         if !self.inflight.lock().insert(acct.id.clone()) {
             return Err(ProbeRefusal::Busy);
         }
@@ -723,7 +789,7 @@ impl HealthMonitor {
         let task = tokio::spawn(async move {
             let _guard = guard;
             let started = me.pool.now();
-            let mut result = me.prober.probe(&acct, model, timeout).await;
+            let mut result = me.prober.probe(&acct, models, timeout).await;
             // Times on the router's clock (the prober's own may differ).
             result.at = started;
             result.trigger = Some(trigger);

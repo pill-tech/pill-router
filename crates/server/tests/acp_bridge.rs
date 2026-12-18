@@ -961,3 +961,71 @@ async fn image_wildcard_miss_is_not_cached_while_an_account_was_skipped() {
     assert!(!pool.catalog().is_negative("bad-img-1", now));
     assert!(pool.locks().get("acct:cc-1", now).is_none());
 }
+
+fn raw_req(
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> axum::http::Request<axum::body::Body> {
+    let mut b = axum::http::Request::builder().method("POST").uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    b.body(axum::body::Body::from(body.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn account_probe_takes_an_optional_model_body() {
+    let h = acp_harness().await;
+    let uri = "/api/accounts/cc-1/probe";
+    // No body at all (the CSRF header instead of a JSON content type): the
+    // plan's own choice, here the harness default.
+    let r = send(&h.app, raw_req(uri, &[("x-pill-router-csrf", "1")], "")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["ok"], true, "{}", r.text);
+    assert!(r.body["model"].is_null(), "{}", r.text);
+    // An empty JSON object, unknown fields ignored: the same.
+    let r = send(&h.app, json_req("POST", uri, json!({"extra": 1}), &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["ok"], true, "{}", r.text);
+    // An explicit model runs exactly.
+    let r = send(
+        &h.app,
+        json_req("POST", uri, json!({"model": "claude-opus-5-5"}), &[]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["ok"], true, "{}", r.text);
+    assert_eq!(r.body["model"], "claude-opus-5-5", "{}", r.text);
+    // One the harness refuses fails the probe, with no fallback.
+    let r = send(
+        &h.app,
+        json_req("POST", uri, json!({"model": "noauth-x"}), &[]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["ok"], false, "{}", r.text);
+    assert_eq!(r.body["error_class"], "model_disabled", "{}", r.text);
+    assert_eq!(r.body["model"], "noauth-x", "{}", r.text);
+    // A blank or non-string model, or a body that is not a JSON object: 400.
+    for body in [r#"{"model": "  "}"#, r#"{"model": 5}"#, "[1]", "not json"] {
+        let r = send(
+            &h.app,
+            raw_req(uri, &[("content-type", "application/json")], body),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.text);
+        assert_eq!(
+            r.body["error"]["type"], "invalid_request",
+            "{body}: {}",
+            r.text
+        );
+    }
+    // The CSRF guard still applies.
+    let r = send(
+        &h.app,
+        raw_req(uri, &[("content-type", "text/plain")], r#"{"model":"x"}"#),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", r.text);
+}

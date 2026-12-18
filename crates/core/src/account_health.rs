@@ -225,6 +225,9 @@ pub fn classify_probe_error(text: &str) -> ProbeErrorClass {
             "unknown model",
             "model is not available",
             "not available for your plan",
+            // Antigravity: "Model 'x' is not available for the current
+            // authentication method." (also covers a shortened "auth").
+            "not available for the current auth",
             "not supported for this account",
             "model disabled",
             "model is disabled",
@@ -307,7 +310,8 @@ pub struct ProbeResult {
     /// Scrubbed, at most [`PROBE_ERROR_MAX`] characters.
     pub error: Option<String>,
     pub latency_ms: u64,
-    /// The model the probe asked for, when it chose one.
+    /// The model the probe ran (or tried last, when none answered), when it
+    /// chose one.
     #[serde(default)]
     pub model: Option<String>,
     /// `auto` (after sign-in or re-enable), `recheck` (a broken account's
@@ -933,13 +937,12 @@ pub fn tenant_drain(members: &[DrainMember], min_seats: u32) -> Vec<DrainedDomai
 ///   error on an account with no success on record (the seat that never
 ///   served): `broken PROBE_FAILED` (an account already broken keeps its
 ///   reason and moves one backoff step on).
-/// - Failed because the account lacks the model (its plan's own model, see
-///   the probe's model choice): `suspect PROBE_FAILED`, re-probed on the
-///   backoff (an account already broken moves one step on).
 /// - Any other failure (a timeout, a harness error, a quota error on an
-///   account that has served) says nothing about the account: the result
-///   is recorded, the state stays, and a broken, suspect or unverified
-///   account is probed again at the next backoff step.
+///   account that has served, a model the harness would not run, which is
+///   about the probe's model choice, not the account) says nothing about
+///   the account: the result is recorded, the state stays, and a broken,
+///   suspect or unverified account is probed again at the next backoff
+///   step.
 pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) {
     let now = p.at;
     rec.last_probe = Some(p.clone());
@@ -976,18 +979,13 @@ pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) 
         return;
     }
     rec.probe_misses = rec.probe_misses.saturating_add(1);
-    match (class, rec.state) {
-        (_, HealthState::Broken) | (_, HealthState::Suspect) => next_step(rec),
-        (ProbeErrorClass::ModelDisabled, _) => {
-            rec.set_state(HealthState::Suspect, Some(HealthReason::ProbeFailed), now);
-            rec.probe_step = 0;
-            rec.probe_due_at = Some(now + cfg.backoff(0));
-        }
-        (_, HealthState::Unverified) => {
+    match rec.state {
+        HealthState::Broken | HealthState::Suspect => next_step(rec),
+        HealthState::Unverified => {
             rec.probe_due_at = Some(now + cfg.backoff(rec.probe_step));
             rec.probe_step = rec.probe_step.saturating_add(1);
         }
-        (_, HealthState::Healthy) => rec.probe_due_at = None,
+        HealthState::Healthy => rec.probe_due_at = None,
     }
 }
 
@@ -1251,6 +1249,14 @@ mod tests {
             ("upstream error id 14290", Unknown),
             ("request 4013 failed", Unknown),
             ("This model is not available for your plan", ModelDisabled),
+            (
+                "Model 'gemini-3.8-flash-high' is not available for the current authentication method.",
+                ModelDisabled,
+            ),
+            (
+                "model x is not available for the current auth",
+                ModelDisabled,
+            ),
             ("connection reset by peer", Unknown),
         ];
         for (text, want) in cases {
@@ -1584,15 +1590,38 @@ mod tests {
         );
         assert_eq!((rec.state, rec.reason), (HealthState::Healthy, None));
         assert_eq!(rec.probe_due_at, None);
-        // A model the account lacks: suspect, re-probed on the backoff.
+        // A model the harness would not run says nothing about the
+        // account: recorded, nothing changes.
+        for text in [
+            "model not found: x",
+            "Model 'gemini-3.8-flash-high' is not available for the current authentication method.",
+        ] {
+            apply_probe(&mut rec, &ProbeResult::failed(t(40), text, 5, None), &cfg);
+            assert_eq!(
+                rec.last_probe.as_ref().unwrap().error_class,
+                Some(ProbeErrorClass::ModelDisabled)
+            );
+            assert_eq!((rec.state, rec.reason), (HealthState::Healthy, None));
+            assert_eq!(rec.probe_due_at, None);
+        }
+        // Nor does it flag an account not yet verified.
+        let mut u = HealthRecord::new("u", t(0));
+        u.set_state(HealthState::Unverified, None, t(0));
+        apply_probe(
+            &mut u,
+            &ProbeResult::failed(t(40), "model not found: x", 5, None),
+            &cfg,
+        );
+        assert_eq!((u.state, u.reason), (HealthState::Unverified, None));
+        // Flag it for real for the backoff checks below.
         apply_probe(
             &mut rec,
-            &ProbeResult::failed(t(40), "model not found: x", 5, None),
+            &ProbeResult::failed(t(40), "403 PERMISSION_DENIED", 5, None),
             &cfg,
         );
         assert_eq!(
             (rec.state, rec.reason),
-            (HealthState::Suspect, Some(HealthReason::ProbeFailed))
+            (HealthState::Broken, Some(HealthReason::ProbeFailed))
         );
         assert_eq!(rec.probe_due_at, Some(t(40) + Duration::hours(5)));
         // An inconclusive re-check of a flagged account moves one step on:
