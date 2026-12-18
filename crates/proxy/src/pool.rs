@@ -596,27 +596,38 @@ impl ApiProviderPool {
 
     /// When a reached spend cap frees the provider again: the next UTC
     /// midnight for the daily cap, the 1st of next month (UTC) for the
-    /// monthly one, as spend is counted per calendar day and month. `None`
-    /// for any other reason, or while recorded spend alone has not reached
-    /// the cap (the refusal then comes from in-flight reservations, which
-    /// can settle within seconds).
+    /// monthly one, as spend is counted per calendar day and month. When
+    /// both caps are reached, the later of the two, whichever one `reason`
+    /// names: the provider stays refused until both have rolled over.
+    /// `None` for any other reason, or while recorded spend alone has not
+    /// reached the named cap (the refusal then comes from in-flight
+    /// reservations, which can settle within seconds).
+    ///
+    /// A $0 (or negative) cap is reached by any spend, so this still returns
+    /// a roll-over time for it, though no roll-over frees a paused provider.
+    /// Callers must check for a pause first (`paused_by_cap` in the engine,
+    /// `preview_paused` in the dashboard) and report no time for it.
     pub fn cap_resets_at(
         &self,
         p: &ApiProviderConfig,
         reason: &SkipReason,
         now: DateTime<Utc>,
     ) -> Option<DateTime<Utc>> {
-        match reason {
-            SkipReason::DailyCap => p
-                .daily_cap_usd
-                .filter(|&cap| self.spend_today(&p.id) >= cap)
-                .map(|_| start_of_day(now) + Duration::days(1)),
-            SkipReason::MonthlyCap => p
-                .monthly_cap_usd
-                .filter(|&cap| self.spend_month(&p.id) >= cap)
-                .map(|_| start_of_month(start_of_month(now) + Duration::days(32))),
-            _ => None,
-        }
+        let day = p
+            .daily_cap_usd
+            .filter(|&cap| self.spend_today(&p.id) >= cap)
+            .map(|_| start_of_day(now) + Duration::days(1));
+        let month = p
+            .monthly_cap_usd
+            .filter(|&cap| self.spend_month(&p.id) >= cap)
+            .map(|_| start_of_month(start_of_month(now) + Duration::days(32)));
+        let named = match reason {
+            SkipReason::DailyCap => day,
+            SkipReason::MonthlyCap => month,
+            _ => return None,
+        };
+        // `None` orders below any `Some`, so this is the later reached reset.
+        named.and(day.max(month))
     }
 
     /// Non-mutating provider-wide availability: disabled and spend caps only,
@@ -1229,13 +1240,14 @@ mod tests {
             next_year
         );
 
-        // Mid-month: the day ends first, the month on the 1st.
+        // Mid-month with both caps reached: midnight frees only the day, so
+        // either reason waits for the 1st.
         let now = at("2027-02-14T10:00:00Z");
         clock.set(now);
         spend(&pool, now, 5.0);
         assert_eq!(
             pool.cap_resets_at(&p, &SkipReason::DailyCap, now),
-            Some(at("2027-02-15T00:00:00Z"))
+            Some(at("2027-03-01T00:00:00Z"))
         );
         assert_eq!(
             pool.cap_resets_at(&p, &SkipReason::MonthlyCap, now),
@@ -1254,6 +1266,37 @@ mod tests {
             SkipReason::NoKeys,
         ] {
             assert_eq!(pool.cap_resets_at(&p, &r, now), None, "{}", r.as_str());
+        }
+    }
+
+    #[test]
+    fn both_caps_reached_reset_at_the_later_boundary() {
+        let (pool, clock, mut p) = pool();
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let now = at("2027-02-14T10:00:00Z");
+        clock.set(now);
+        p.daily_cap_usd = Some(5.0);
+        p.monthly_cap_usd = Some(50.0);
+
+        // Daily cap only: back at the next UTC midnight.
+        spend(&pool, at("2027-02-03T09:00:00Z"), 40.0);
+        spend(&pool, now, 5.0);
+        assert_eq!(
+            pool.cap_resets_at(&p, &SkipReason::DailyCap, now),
+            Some(at("2027-02-15T00:00:00Z"))
+        );
+        assert_eq!(pool.cap_resets_at(&p, &SkipReason::MonthlyCap, now), None);
+
+        // Both reached: midnight still leaves the monthly cap refusing, so
+        // the daily skip names the 1st of next month too.
+        spend(&pool, now, 5.0);
+        for r in [SkipReason::DailyCap, SkipReason::MonthlyCap] {
+            assert_eq!(
+                pool.cap_resets_at(&p, &r, now),
+                Some(at("2027-03-01T00:00:00Z")),
+                "{}",
+                r.as_str()
+            );
         }
     }
 
