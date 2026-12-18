@@ -844,8 +844,9 @@ fn mock_bin() -> String {
 
 /// A Gemini model released after this code (`gemini-4-helium`) reaches
 /// `/v1/capabilities` after one catalog pass, with no config edit: the pass
-/// lists each Antigravity account through its ACP probe (`initialize` and
-/// `session/new` only), so the model carries the grant wire, its effort
+/// lists each Antigravity account through its ACP probe (`initialize`,
+/// `session/new` and model switches, never a prompt), so the model carries
+/// the grant wire, its effort
 /// ladder, and a place in the grant broker's model list.
 #[tokio::test]
 async fn a_new_antigravity_model_reaches_capabilities_after_one_catalog_pass() {

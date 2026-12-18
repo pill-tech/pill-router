@@ -30,9 +30,14 @@
 //! its effort options; never a prompt. Its two lists are stored apart: the
 //! server's `fetchAvailableModels` list replaces the account's poll rows
 //! (only when it gave one); the offered models are added or refreshed as
-//! passive rows. A background pass probes an account at most once per
-//! [`ACP_BACKGROUND_PROBE_EVERY`]; a manual refresh always probes. Without
-//! an Antigravity poller or server, the accounts stay passive.
+//! passive rows. Each source's answer is stored as soon as it arrives,
+//! inside its kind's lock, so a slow probe never delays an HTTP list. A
+//! background pass probes an account again only once a probe of it has
+//! listed models within [`ACP_BACKGROUND_PROBE_EVERY`] (or half of
+//! `catalog.stale_ttl_secs`, when that is shorter, so rows never go stale
+//! between probes); a probe that failed is retried on the next pass, and a
+//! manual refresh always probes. Without an Antigravity poller or server,
+//! the accounts stay passive.
 //!
 //! **Muse** accounts are never asked over HTTP either: their models arrive
 //! passively, from the models a harness offers in `session/new`.
@@ -100,7 +105,8 @@ pub const SYNC_SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 /// poller's probe slots before its own timeout starts.
 pub const ACP_SOURCE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Least wait before a background pass probes the same ACP-only account
-/// again (a manual refresh always probes).
+/// again after a probe that listed its models (a manual refresh always
+/// probes). Capped at half of `catalog.stale_ttl_secs`.
 pub const ACP_BACKGROUND_PROBE_EVERY: Duration = Duration::from_secs(3600);
 /// Largest model-list body read.
 pub const MAX_LIST_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -313,6 +319,10 @@ impl Source {
 /// only be learned passively (nothing to probe it with here).
 type AcpListed = Result<Option<ListedModels>, String>;
 
+/// One listed source's stored outcome: how many models it listed, or why
+/// not, in plain words.
+type Stored = Result<usize, String>;
+
 /// Plain words for an ACP-only account whose probe did not answer in time.
 const ACP_TIMED_OUT: &str = "the Antigravity server did not answer in time";
 /// Plain words for any other failed ACP-only listing (the details are logged).
@@ -332,8 +342,8 @@ pub struct CatalogSync {
     /// One ACP listing at a time, apart from the HTTP one: a refresh with
     /// no ACP-only source never waits on a probe.
     acp_pass: tokio::sync::Mutex<()>,
-    /// When each ACP-only account was last probed (background passes skip
-    /// it for [`ACP_BACKGROUND_PROBE_EVERY`]).
+    /// When a probe of each ACP-only account last listed its models
+    /// (background passes skip it for [`ACP_BACKGROUND_PROBE_EVERY`]).
     acp_probed: Mutex<HashMap<String, Instant>>,
     source_timeout: Mutex<Duration>,
     acp_source_timeout: Mutex<Duration>,
@@ -417,15 +427,16 @@ impl CatalogSync {
     }
 
     /// A background pass over every source (what [`Self::spawn`] runs): like
-    /// [`Self::refresh`], except that ACP-only accounts probed within
-    /// [`ACP_BACKGROUND_PROBE_EVERY`] are skipped.
+    /// [`Self::refresh`], except that ACP-only accounts a probe listed
+    /// within [`ACP_BACKGROUND_PROBE_EVERY`] are skipped.
     pub async fn refresh_background(&self) -> RefreshSummary {
         let cfg = self.config.current();
         self.run_pass(&cfg, &RefreshScope::default(), true).await
     }
 
-    /// One pass over `scope`. `background`: ACP-only accounts probed within
-    /// [`ACP_BACKGROUND_PROBE_EVERY`] are skipped (left out of the summary).
+    /// One pass over `scope`. `background`: ACP-only accounts a probe listed
+    /// within [`ACP_BACKGROUND_PROBE_EVERY`] are skipped (left out of the
+    /// summary).
     async fn run_pass(
         &self,
         cfg: &RouterConfig,
@@ -473,48 +484,28 @@ impl CatalogSync {
         }
 
         // HTTP sources and ACP probes run side by side, each under its own
-        // lock and at its own width, so slow probes never hold back a list.
+        // lock and at its own width, and each source is stored as soon as it
+        // answers: slow probes never hold back a list.
         let (http_results, acp_results) = futures::join!(
             self.list_http_sources(cfg, sources),
-            self.list_acp_accounts(acp_accounts, background),
+            self.list_acp_accounts(cfg, acp_accounts, background),
         );
 
-        let now = self.pool.now();
-        for (src, listed) in http_results {
-            // Invalid ids are dropped before anything is replaced: a list
-            // with no usable id (empty, or all garbage) keeps every row.
-            let outcome = listed.and_then(|models| {
-                match self
-                    .pool
-                    .catalog()
-                    .replace_discovery(&self.db, src.kind(), src.id(), models, now)
-                {
-                    Ok(0) => Err("listed no usable models".to_string()),
-                    Ok(n) => Ok(n),
-                    Err(e) => {
-                        tracing::warn!(source = %src.id(), error = %e, "could not store discovered models");
-                        Err("could not store the model list".to_string())
-                    }
-                }
-            });
-            record_outcome(&mut summary, src.kind(), src.id(), outcome);
+        for (kind, id, outcome) in http_results {
+            record_outcome(&mut summary, kind, &id, outcome);
         }
         let kind = DiscoveredSourceKind::Subscription;
-        for (a, listed) in acp_results {
-            let outcome = match listed {
-                Ok(None) => {
-                    summary.passive_sources.push(PassiveSource {
-                        source_kind: kind,
-                        source_id: a.id.clone(),
-                        provider: a.provider,
-                    });
-                    continue;
-                }
-                Ok(Some(listed)) => self.store_listed(&a, listed, now),
-                Err(e) => Err(e),
-            };
-            record_outcome(&mut summary, kind, &a.id, outcome);
+        for (a, outcome) in acp_results {
+            match outcome {
+                Some(outcome) => record_outcome(&mut summary, kind, &a.id, outcome),
+                None => summary.passive_sources.push(PassiveSource {
+                    source_kind: kind,
+                    source_id: a.id.clone(),
+                    provider: a.provider,
+                }),
+            }
         }
+        let now = self.pool.now();
         summary
             .refreshed_sources
             .sort_by(|a, b| (a.source_kind, &a.source_id).cmp(&(b.source_kind, &b.source_id)));
@@ -538,12 +529,13 @@ impl CatalogSync {
 
     /// List every HTTP source, [`SYNC_CONCURRENCY`] at a time, each within
     /// the per-source budget, under the HTTP lock (not taken when there is
-    /// nothing to list).
+    /// nothing to list), storing each list as it arrives (still under the
+    /// lock, so a later pass never overwrites it with an older list).
     async fn list_http_sources(
         &self,
         cfg: &RouterConfig,
         sources: Vec<Source>,
-    ) -> Vec<(Source, Result<Vec<DiscoveredEntry>, String>)> {
+    ) -> Vec<(DiscoveredSourceKind, String, Stored)> {
         if sources.is_empty() {
             return Vec::new();
         }
@@ -555,52 +547,86 @@ impl CatalogSync {
                     Ok(r) => r,
                     Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
                 };
-                (src, listed)
+                let outcome = listed.and_then(|models| self.store_http(&src, models));
+                (src.kind(), src.id().to_string(), outcome)
             })
             .buffer_unordered(SYNC_CONCURRENCY)
             .collect()
             .await
     }
 
+    /// Store one HTTP source's list: it replaces the source's poll rows.
+    /// Invalid ids are dropped before anything is replaced: a list with no
+    /// usable id (empty, or all garbage) keeps every row.
+    fn store_http(&self, src: &Source, models: Vec<DiscoveredEntry>) -> Stored {
+        let now = self.pool.now();
+        match self
+            .pool
+            .catalog()
+            .replace_discovery(&self.db, src.kind(), src.id(), models, now)
+        {
+            Ok(0) => Err("listed no usable models".to_string()),
+            Ok(n) => Ok(n),
+            Err(e) => {
+                tracing::warn!(source = %src.id(), error = %e, "could not store discovered models");
+                Err("could not store the model list".to_string())
+            }
+        }
+    }
+
     /// Probe every ACP-only account, as many at a time as the poller has
     /// probe slots, each within [`ACP_SOURCE_TIMEOUT`] (its wait for a slot
     /// included), under the ACP lock (not taken when there is nothing to
-    /// probe). A `background` pass skips accounts probed within
-    /// [`ACP_BACKGROUND_PROBE_EVERY`].
+    /// probe), storing each account's lists as its probe ends. A
+    /// `background` pass skips accounts a probe listed within
+    /// [`acp_probe_every`]; an account is only stamped once its probe
+    /// listed something, so a failed, timed-out or cut-short probe is
+    /// retried on the next pass. `None`: the account stays passive.
     async fn list_acp_accounts(
         &self,
+        cfg: &RouterConfig,
         accounts: Vec<AccountConfig>,
         background: bool,
-    ) -> Vec<(AccountConfig, AcpListed)> {
+    ) -> Vec<(AccountConfig, Option<Stored>)> {
         if accounts.is_empty() {
             return Vec::new();
         }
         let _pass = self.acp_pass.lock().await;
-        let accounts: Vec<AccountConfig> = {
-            let mut probed = self.acp_probed.lock();
+        let accounts: Vec<AccountConfig> = if background {
+            let every = acp_probe_every(cfg);
+            let probed = self.acp_probed.lock();
             let now = Instant::now();
             accounts
                 .into_iter()
                 .filter(|a| {
-                    let due = !background
-                        || probed
-                            .get(&a.id)
-                            .is_none_or(|at| now.duration_since(*at) >= ACP_BACKGROUND_PROBE_EVERY);
-                    if due {
-                        probed.insert(a.id.clone(), now);
-                    }
-                    due
+                    probed
+                        .get(&a.id)
+                        .is_none_or(|at| now.duration_since(*at) >= every)
                 })
                 .collect()
+        } else {
+            accounts
         };
         let timeout = *self.acp_source_timeout.lock();
         futures::stream::iter(accounts)
             .map(|a| async move {
-                let listed = match tokio::time::timeout(timeout, self.list_acp_account(&a)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(ACP_TIMED_OUT.to_string()),
+                let listed: AcpListed =
+                    match tokio::time::timeout(timeout, self.list_acp_account(&a)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(ACP_TIMED_OUT.to_string()),
+                    };
+                let outcome = match listed {
+                    Ok(None) => None,
+                    Ok(Some(listed)) => {
+                        let stored = self.store_listed(&a, listed, self.pool.now());
+                        if stored.is_ok() {
+                            self.acp_probed.lock().insert(a.id.clone(), Instant::now());
+                        }
+                        Some(stored)
+                    }
+                    Err(e) => Some(Err(e)),
                 };
-                (a, listed)
+                (a, outcome)
             })
             .buffer_unordered(ANTIGRAVITY_PROBE_CONCURRENCY)
             .collect()
@@ -611,12 +637,7 @@ impl CatalogSync {
     /// account's poll rows (only when it gave one); the offered models are
     /// added or refreshed as passive rows, never removing anything. The
     /// number of distinct usable ids it listed.
-    fn store_listed(
-        &self,
-        a: &AccountConfig,
-        listed: ListedModels,
-        now: DateTime<Utc>,
-    ) -> Result<usize, String> {
+    fn store_listed(&self, a: &AccountConfig, listed: ListedModels, now: DateTime<Utc>) -> Stored {
         let catalog = self.pool.catalog();
         let kind = DiscoveredSourceKind::Subscription;
         let ids: std::collections::BTreeSet<String> = listed
@@ -882,6 +903,16 @@ impl CatalogSync {
             }
         })
     }
+}
+
+/// How long a background pass leaves an ACP-only account a probe listed:
+/// [`ACP_BACKGROUND_PROBE_EVERY`], or half of `catalog.stale_ttl_secs` when
+/// that is shorter (its rows must never go stale between probes), and never
+/// under [`MIN_POLL_INTERVAL`].
+fn acp_probe_every(cfg: &RouterConfig) -> Duration {
+    ACP_BACKGROUND_PROBE_EVERY
+        .min(Duration::from_secs(cfg.catalog.stale_ttl_secs / 2))
+        .max(MIN_POLL_INTERVAL)
 }
 
 /// Add one source's outcome to `summary` (logging a failure).

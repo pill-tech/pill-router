@@ -585,6 +585,16 @@ impl ModelCatalog {
     /// Insert or refresh rows (an existing row keeps its `first_seen_at`).
     /// A newly discovered model leaves the negative cache.
     pub fn upsert_models(&self, models: impl IntoIterator<Item = DiscoveredModel>) {
+        self.upsert_models_with(models, false);
+    }
+
+    /// [`Self::upsert_models`]; with `keep_efforts`, a row bringing no
+    /// efforts keeps the existing row's efforts and default.
+    fn upsert_models_with(
+        &self,
+        models: impl IntoIterator<Item = DiscoveredModel>,
+        keep_efforts: bool,
+    ) {
         let mut ids = BTreeSet::new();
         {
             let mut g = self.discovered.write();
@@ -596,6 +606,10 @@ impl ModelCatalog {
                 let rows = g.entry(m.model_id.clone()).or_default();
                 if let Some(old) = rows.get(&key) {
                     m.first_seen_at = m.first_seen_at.min(old.first_seen_at);
+                    if keep_efforts && m.efforts.is_empty() {
+                        m.efforts = old.efforts.clone();
+                        m.default_effort = old.default_effort.clone();
+                    }
                 }
                 ids.insert(m.model_id.clone());
                 rows.insert(key, m);
@@ -898,7 +912,12 @@ impl ModelCatalog {
     /// Add or refresh the passive rows of `source_id` (models a harness
     /// offered in `session/new`): persisted first, then served. Never
     /// touches the source's poll rows, and rows it did not list keep
-    /// routing until stale.
+    /// routing until stale. An entry with no efforts keeps the efforts and
+    /// default its row already has: most writers read the efforts of the
+    /// session's current model only (a quota poll's probe, a routed
+    /// `session/new`), and must not clear what a catalog probe read for the
+    /// others. (So a model that stops advertising efforts keeps its last
+    /// ones until its row goes stale.)
     pub fn upsert_discovery(
         &self,
         db: &Database,
@@ -912,9 +931,9 @@ impl ModelCatalog {
             return Ok(0);
         }
         let _store = self.store.lock();
-        db.upsert_discovered_models(&rows)?;
+        db.upsert_discovered_models_keeping_efforts(&rows)?;
         let n = rows.len();
-        self.upsert_models(rows);
+        self.upsert_models_with(rows, true);
         Ok(n)
     }
 
