@@ -37,7 +37,7 @@ import {
   providerLabel,
   type Lane,
 } from "../lib/capacity"
-import { accountName, ago, hours, laneName, pausedTitle, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
+import { accountName, ago, capUsd, hours, laneName, pausedTitle, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
 import { givesBackWeekly, reportSpend, resetEffect, resetOutlook, scheduledAt, spendReset } from "../lib/resets"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
@@ -568,7 +568,7 @@ function SpendBar({ spent, cap, what }: { spent: number; cap: number | null; wha
         <Bar value={ratio} low={ratio >= 80} label={`${Math.round(ratio)}% of ${what} cap`} />
       )}
       <span className="num">
-        {usd(spent)} of {usd(cap, 0)}
+        {usd(spent)} of {capUsd(cap)}
       </span>
     </span>
   )
