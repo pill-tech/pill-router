@@ -1557,7 +1557,8 @@ textarea.input {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.m.m-api .r {
+/* Only today's spend stays on one line; skip, breaker and Missing labels wrap in their 112px column. */
+.m.m-api .r.spend {
   white-space: nowrap;
 }
 .pills {

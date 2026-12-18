@@ -83,7 +83,7 @@ describe("Forecast › Paid API prints the cap with its cents", () => {
 })
 
 describe("Accounts › API row prints the cap with its cents", () => {
-  test.each(CASES)("a %s daily and monthly cap reads %s daily · %s monthly", async (cap, text) => {
+  test.each(CASES)("a %s daily and monthly cap reads %s daily and monthly", async (cap, text) => {
     const { container } = render(<ProviderRow p={await apiWith(cap)} onEdit={() => {}} />)
     expect(container.querySelector(".c2.fig span")!.textContent).toBe(`${text} daily · ${text} monthly`)
     expect(within(container).queryAllByText("Paused").length > 0).toBe(cap === 0)

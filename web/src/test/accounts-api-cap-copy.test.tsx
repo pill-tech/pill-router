@@ -84,6 +84,7 @@ describe("Accounts › API row Spend cell: today's spend over the caps", () => {
   test.each([
     [{ daily_cap_usd: 0, monthly_cap_usd: null }, "$0 daily cap"],
     [{ daily_cap_usd: null, monthly_cap_usd: 0 }, "$0 monthly cap"],
+    [{ daily_cap_usd: 20, monthly_cap_usd: 0 }, "$20 daily · $0 monthly"],
   ] as const)("%o keeps one muted Paused tag beside %s", (caps, text) => {
     const { container, cap } = spendCell(provider(caps))
     expect(cap.textContent).toBe(text)

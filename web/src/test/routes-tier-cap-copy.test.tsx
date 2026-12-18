@@ -172,6 +172,38 @@ describe("Routes tier rows: a healthy API's status names today's spend", () => {
   })
 })
 
+describe("Routes tier rows: only the spend label is held to one line", () => {
+  const open = (): ApiProvider => {
+    const p = provider({ daily_cap_usd: 20, monthly_cap_usd: null })
+    return { ...p, health: { ...p.health!, model_breakers: [{ model: "model-a", breaker: "open" as const, open_until: null, consecutive_failures: 3, probe_in_flight: false }] } }
+  }
+
+  test("a healthy API's spend status carries the spend class", () => {
+    const { status } = memberRow(provider({ daily_cap_usd: 100, monthly_cap_usd: 1000 }))
+    expect(status.textContent).toBe("$0.00 today")
+    expect(status).toHaveClass("r", "spend")
+  })
+
+  test.each([
+    ["Monthly cap reached", () => provider({ daily_cap_usd: 100, monthly_cap_usd: 1000 }, "MONTHLY_SPEND_CAP")],
+    ["Daily cap reached", () => provider({ daily_cap_usd: 20, monthly_cap_usd: null }, "DAILY_SPEND_CAP")],
+    ["Paused", () => provider({ daily_cap_usd: 0, monthly_cap_usd: null }, "DAILY_SPEND_CAP")],
+    ["Breaker open", open],
+  ] as const)("%s wraps like main: no spend class", (text, make) => {
+    const { status } = memberRow(make())
+    expect(status.textContent).toBe(text)
+    expect(status).toHaveClass("r")
+    expect(status).not.toHaveClass("spend")
+  })
+
+  test("Missing wraps like main: no spend class", () => {
+    const { container } = render(<TierMembers tier={tier} model="model-a" accounts={[]} providers={[]} />)
+    const status = container.querySelector(".m .r")!
+    expect(status.textContent).toBe("Missing")
+    expect(status).not.toHaveClass("spend")
+  })
+})
+
 describe("capParts", () => {
   test.each([
     [{ daily_cap_usd: 40, monthly_cap_usd: 600 }, ["$40 daily", "$600 monthly"]],
