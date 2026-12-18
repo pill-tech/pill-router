@@ -1,7 +1,7 @@
 //! The model pool router: turns `(model, session)` into an ordered failover plan.
 
 use chrono::{DateTime, Duration, Utc};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ use super::{RoutingStrategy, TierTarget};
 use crate::account_health::{HealthBoard, account_of_key};
 use crate::catalog::{ModelCatalog, ResolvedRoute, RouteSource};
 use crate::clock::SharedClock;
-use crate::config::{AccountConfig, RouterConfig};
+use crate::config::{AccountConfig, ApiProviderConfig, RouterConfig};
 use crate::provider::SubscriptionProvider;
 use crate::quota::{DISABLED, Eligibility, QuotaGraph};
 
@@ -40,6 +40,22 @@ pub fn account_model_key(account_id: &str, canonical_model: &str) -> String {
 pub fn api_key(id: &str) -> String {
     format!("api:{id}")
 }
+
+/// Why the API provider pool would turn a provider away right now for one
+/// upstream model (a spend cap, an open breaker), from [`ApiPoolGate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiPoolSkip {
+    /// The pool's skip code (`MONTHLY_SPEND_CAP`, `BREAKER_OPEN`, ...).
+    pub reason: String,
+    /// The provider comes back on its own soon (an open breaker), so a
+    /// session bound to it keeps its binding, as for a transient lock.
+    pub keeps_binding: bool,
+}
+
+/// Read-only check of the API provider pool, which lives outside the router:
+/// `Some` when the pool would skip `provider` for `upstream_model` now. It
+/// must not change any state (it also runs for dry-run plans).
+pub type ApiPoolGate = Arc<dyn Fn(&ApiProviderConfig, &str) -> Option<ApiPoolSkip> + Send + Sync>;
 
 /// Lock key for one upstream model on a custom API provider: transient locks
 /// and failure streaks are scoped here so one failing model never takes its
@@ -396,6 +412,7 @@ pub struct ModelPoolRouter {
     priorities: Arc<PriorityBoard>,
     orgs: Arc<OrgBoard>,
     health: Arc<HealthBoard>,
+    api_pool_gate: RwLock<Option<ApiPoolGate>>,
 }
 
 impl ModelPoolRouter {
@@ -413,7 +430,26 @@ impl ModelPoolRouter {
             priorities: Arc::new(PriorityBoard::new()),
             orgs: Arc::new(OrgBoard::new()),
             health: Arc::new(HealthBoard::new()),
+            api_pool_gate: RwLock::new(None),
         }
+    }
+
+    /// Let session affinity see the API provider pool: a session bound to a
+    /// provider the pool would skip (spend cap, open breaker) moves off it
+    /// ([`AffinityDecision::Failover`]) instead of reporting a hit the pool
+    /// then turns away.
+    pub fn set_api_pool_gate(&self, gate: ApiPoolGate) {
+        *self.api_pool_gate.write() = Some(gate);
+    }
+
+    /// Why the pool would skip API target `target` (`api:<id>`) for
+    /// canonical `model` now, if it would. `None` for any other target, an
+    /// unknown provider, or when no gate is set.
+    fn api_pool_skip(&self, cfg: &RouterConfig, model: &str, target: &str) -> Option<ApiPoolSkip> {
+        let id = target.strip_prefix("api:")?;
+        let p = cfg.api_provider(id)?;
+        let gate = self.api_pool_gate.read().clone()?;
+        gate(p, p.upstream_model(model))
     }
 
     /// Live account health (broken accounts excluded, unverified and suspect
@@ -1006,6 +1042,7 @@ impl ModelPoolRouter {
             excluded,
             cfg.affinity.short_lock_wait_ms,
             readonly,
+            || self.api_pool_skip(cfg, model, target),
         );
         if !cfg.affinity.prefer_same_org_failover || !warm {
             return d;
@@ -1106,6 +1143,7 @@ impl ModelPoolRouter {
         excluded: &HashMap<String, String>,
         short_lock_wait_ms: u64,
         readonly: bool,
+        pool_skip: impl FnOnce() -> Option<ApiPoolSkip>,
     ) -> AffinityDecision {
         // Healthy sticky target: pull it out of its tier and lead with it.
         for t in tiers.iter_mut() {
@@ -1134,6 +1172,19 @@ impl ModelPoolRouter {
                 }
                 PlannedTierKind::Api { providers } => {
                     if let Some(pos) = providers.iter().position(|p| api_key(p) == target) {
+                        // The router has no lock on it, but the pool would
+                        // still skip it (spend cap, open breaker): move off
+                        // it rather than lead with a target nothing sends to.
+                        // It stays in its tier, where the pool skips it.
+                        if let Some(skip) = pool_skip() {
+                            if !readonly && !skip.keeps_binding {
+                                self.affinity.unbind(model, session);
+                            }
+                            return AffinityDecision::Failover {
+                                from: target.to_string(),
+                                reason: skip.reason,
+                            };
+                        }
                         let p = providers.remove(pos);
                         let lead = PlannedTier {
                             tier_index: None,
@@ -2461,6 +2512,78 @@ mod tests {
             "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_sticky_api_the_pool_skips_moves_off_instead_of_hitting() {
+        use std::sync::atomic::{AtomicU8, Ordering as AtOrd};
+        let (r, _) = router();
+        let c = api_models_cfg();
+        // 0: pool admits everything; 1: `shared` at its spend cap;
+        // 2: `shared`'s breaker for `model-a` open.
+        let mode = Arc::new(AtomicU8::new(1));
+        let gate_mode = mode.clone();
+        r.set_api_pool_gate(Arc::new(move |p: &ApiProviderConfig, model: &str| {
+            match (gate_mode.load(AtOrd::SeqCst), p.id.as_str(), model) {
+                (1, "shared", _) => Some(ApiPoolSkip {
+                    reason: "MONTHLY_SPEND_CAP".into(),
+                    keeps_binding: false,
+                }),
+                (2, "shared", "model-a") => Some(ApiPoolSkip {
+                    reason: "BREAKER_OPEN".into(),
+                    keeps_binding: true,
+                }),
+                _ => None,
+            }
+        }));
+        let s = sess("s1");
+        let bound = || {
+            r.affinity()
+                .peek("model-a", "s1", r.now(), Duration::hours(1))
+        };
+        let moved_off = |reason: &str| AffinityDecision::Failover {
+            from: "api:shared".into(),
+            reason: reason.into(),
+        };
+
+        // Spend cap: a dry run moves off and keeps the binding; the live
+        // plan moves off and drops it. Neither leads with `shared`.
+        r.bind("model-a", &s, "api:shared");
+        let dry = r.plan_readonly(&c, "model-a", Some(&s)).unwrap();
+        assert_eq!(dry.affinity, moved_off("MONTHLY_SPEND_CAP"));
+        assert!(dry.tiers.iter().all(|t| t.tier_index.is_some()));
+        assert_eq!(bound().as_deref(), Some("api:shared"));
+        let live = r.plan(&c, "model-a", Some(&s)).unwrap();
+        assert_eq!(live.affinity, dry.affinity);
+        assert_eq!(live.chain(), dry.chain());
+        assert_eq!(bound(), None);
+
+        // Open breaker: moves off but keeps the binding, as a short lock does.
+        mode.store(2, AtOrd::SeqCst);
+        r.bind("model-a", &s, "api:shared");
+        let live = r.plan(&c, "model-a", Some(&s)).unwrap();
+        assert_eq!(live.affinity, moved_off("BREAKER_OPEN"));
+        assert_eq!(bound().as_deref(), Some("api:shared"));
+        // The breaker is per upstream model: model-b still sticks.
+        r.bind("model-b", &s, "api:shared");
+        assert_eq!(
+            r.plan(&c, "model-b", Some(&s)).unwrap().affinity,
+            AffinityDecision::Hit {
+                target: "api:shared".into()
+            }
+        );
+
+        // Pool admits it again: a plain hit that leads the plan.
+        mode.store(0, AtOrd::SeqCst);
+        let plan = r.plan(&c, "model-a", Some(&s)).unwrap();
+        assert_eq!(
+            plan.affinity,
+            AffinityDecision::Hit {
+                target: "api:shared".into()
+            }
+        );
+        assert_eq!(plan.chain().first().map(String::as_str), Some("api:shared"));
+        assert_eq!(plan.tiers[0].tier_index, None);
     }
 
     #[test]

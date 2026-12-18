@@ -320,6 +320,87 @@ async fn route_test_is_a_pure_dry_run_and_predicts_the_live_pick() {
     }
 }
 
+/// A session bound to a provider paused by a $0 spend cap: the router has no
+/// lock on it, but the pool skips it. The route test must not say the session
+/// sticks to it: it moves off it (the pool's reason), the selection is the
+/// next target, and the live request is served there and rebinds the session.
+#[tokio::test]
+async fn session_bound_to_a_zero_cap_api_moves_off_it_in_route_test_and_live() {
+    let (rz, rn) = (Recorder::default(), Recorder::default());
+    let (z, n) = (
+        spawn(ok_upstream(rz.clone(), "from-zero")).await,
+        spawn(ok_upstream(rn.clone(), "from-next")).await,
+    );
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "zero"
+        dialect = "anthropic_messages"
+        base_url = "{z}"
+        monthly_cap_usd = 0.0
+
+        [[api_providers]]
+        id = "next"
+        dialect = "anthropic_messages"
+        base_url = "{n}"
+
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["zero"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["next"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    let sess = pill_router_core::routing::SessionKey {
+        value: "s-zero".into(),
+        source: pill_router_core::routing::SessionKeySource::Header,
+        field: "x-session-id".into(),
+    };
+    h.router.bind(OPUS, &sess, "api:zero");
+    let bound = || {
+        h.router
+            .affinity()
+            .peek(OPUS, "s-zero", h.router.now(), Duration::hours(1))
+    };
+
+    let r = pill_router_proxy::route_test(&h.state, OPUS, Some("s-zero")).await;
+    assert_eq!(
+        r.affinity,
+        Some(pill_router_core::routing::AffinityDecision::Failover {
+            from: "api:zero".into(),
+            reason: SkipReason::MonthlyCap.as_str().into(),
+        })
+    );
+    assert_eq!(r.selected.as_deref(), Some("api:next"));
+    assert!(
+        r.api_tiers
+            .iter()
+            .any(|t| t.pool_skipped == vec![("zero".to_string(), "MONTHLY_SPEND_CAP".to_string())])
+    );
+    // The dry run left the binding alone.
+    assert_eq!(bound().as_deref(), Some("api:zero"));
+
+    let (s, _, body) = h
+        .post_with("/v1/messages", req(), &[("x-session-id", "s-zero")])
+        .await;
+    assert_eq!(s, 200);
+    assert!(String::from_utf8_lossy(&body).contains("from-next"));
+    assert_eq!((rz.count(), rn.count()), (0, 1));
+    assert_eq!(bound().as_deref(), Some("api:next"));
+
+    // Now bound to the provider that serves: a plain hit.
+    let r = pill_router_proxy::route_test(&h.state, OPUS, Some("s-zero")).await;
+    assert_eq!(
+        r.affinity,
+        Some(pill_router_core::routing::AffinityDecision::Hit {
+            target: "api:next".into()
+        })
+    );
+    assert_eq!(r.selected.as_deref(), Some("api:next"));
+}
+
 #[tokio::test]
 async fn monthly_and_daily_spend_caps_trip_to_next_tier() {
     let (rp, rf) = (Recorder::default(), Recorder::default());

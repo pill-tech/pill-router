@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type { ApiProvider, ProviderHealth, RoutePreview, RouteTestReport, RouteTier } from "../api/types"
 import { capSkip } from "../lib/format"
-import { Routes, TierMembers, routeSkips } from "../views/Routes"
+import { Routes, TierMembers, routeSkips, sessionText } from "../views/Routes"
 import { stubFetchWithDemo } from "./fetch-demo"
 
 afterEach(() => {
@@ -204,5 +204,66 @@ describe("demo matches the router for a $0-cap API", () => {
     await seed(caps)
     const pv = await demoFetch<RoutePreview>("GET", "/api/route/preview?model=claude-opus-5-5")
     expect(pv.skipped.find((x) => x.target === "api:anthropic-api")).toMatchObject({ kind: "api", reason: expect.stringMatching(/_SPEND_CAP$/), plain_reason: plain, resets_at: null })
+  })
+})
+
+describe("Routes test: a session stuck to a $0-cap API moves off it", () => {
+  const providers = [skipped("MONTHLY_SPEND_CAP", { monthly_cap_usd: 0 }, { id: "zero", name: "Zero API" }), provider({ id: "next", name: "Next API" })]
+  const report = (affinity: RouteTestReport["affinity"]): RouteTestReport => ({
+    model: "claude-opus-5-5",
+    session: "s1",
+    ok: true,
+    error: null,
+    affinity,
+    chain: ["api:next"],
+    selected: "api:next",
+    plan: null,
+    skipped: [],
+    api_tiers: [
+      { tier_index: 0, strategy: "optimal_default", order: [], pool_skipped: [["zero", "MONTHLY_SPEND_CAP"]] },
+      { tier_index: 1, strategy: "optimal_default", order: ["next"], pool_skipped: [] },
+    ],
+  })
+
+  test.each([
+    // The router's answer: it moves off the API the pool skips.
+    ["the router moves off it", { decision: "failover", from: "api:zero", reason: "MONTHLY_SPEND_CAP" }],
+    // An older router still says hit: the Skipped list wins.
+    ["an older router says hit", { decision: "hit", target: "api:zero" }],
+  ] as const)("%s: Session reads Moved off Zero API: Paused", async (_, affinity) => {
+    stubFetchWithDemo({ "POST /api/route/test": report(affinity), "GET /api/providers": { providers } })
+    window.history.replaceState(null, "", "/routes?model=claude-opus-5-5")
+    const user = userEvent.setup()
+    render(<Routes />)
+    await user.type(await screen.findByRole("textbox", { name: "Session key" }, { timeout: 5000 }), "s1")
+    await user.click(screen.getByRole("button", { name: "Test route" }))
+    const session = (await screen.findByText("Session", { selector: "dt" })).nextElementSibling!
+    expect(session.textContent).toBe("Moved off Zero API: Paused")
+    expect(session.textContent).not.toContain("Sticks to")
+    const list = (await screen.findByText("Skipped", { selector: "dt" })).nextElementSibling!
+    expect(list.textContent).toBe("Zero API · Paused")
+  })
+})
+
+describe("sessionText", () => {
+  const name = (k: string) => k.replace(/^(api|acct):/, "")
+  const text = (_: string, code: string) => (code === "MONTHLY_SPEND_CAP" ? "Paused" : code)
+
+  test("never says Sticks to a target the test lists as skipped", () => {
+    expect(sessionText({ decision: "hit", target: "api:zero" }, [["api:zero", "MONTHLY_SPEND_CAP"]], name, text)).toBe("Moved off zero: Paused")
+    expect(sessionText({ decision: "hit", target: "api:next" }, [["api:zero", "MONTHLY_SPEND_CAP"]], name, text)).toBe("Sticks to next")
+  })
+
+  test("a move off reads its skip reason", () => {
+    expect(sessionText({ decision: "failover", from: "api:zero", reason: "MONTHLY_SPEND_CAP" }, [], name, text)).toBe("Moved off zero: Paused")
+    expect(sessionText({ decision: "failover", from: "acct:a", reason: "DISABLED" }, [], name, text)).toBe("Moved off a: DISABLED")
+  })
+
+  test("other decisions keep their wording", () => {
+    expect(sessionText(null, [], name, text)).toBe("No session key")
+    expect(sessionText({ decision: "none" }, [], name, text)).toBe("No session key")
+    expect(sessionText({ decision: "new_binding" }, [], name, text)).toBe("New; it sticks to the first target that answers")
+    expect(sessionText({ decision: "wait_then_use", target: "acct:a", wait_ms: 1250 }, [], name, text)).toBe("Waits 1.3s for a to keep its cache")
+    expect(sessionText({ decision: "cold_rotation", from: "acct:a", to: "acct:b", idle_secs: 900 }, [], name, text)).toBe("Moves from a to b (cache gone cold)")
   })
 })

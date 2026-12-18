@@ -22,6 +22,7 @@ use serde_json::Value;
 use std::num::NonZeroUsize;
 
 use crate::canonical::CanonicalRequest;
+use crate::pool::SkipReason;
 
 pub const HEADER_CACHE_COHORT: &str = "x-pill-router-cache-cohort";
 pub const HEADER_ROUTE_SWITCH_REASON: &str = "x-pill-router-route-switch-reason";
@@ -202,6 +203,7 @@ pub fn failover_reason(reason: &str) -> RouteSwitchReason {
     } else if reason.starts_with("EXHAUSTED")
         || reason.starts_with("INELIGIBLE")
         || reason.starts_with("CIRCUIT_OPEN")
+        || is_api_pool_skip(reason)
     {
         RouteSwitchReason::FailoverExhausted
     } else if reason == pill_router_core::quota::DISABLED
@@ -212,6 +214,19 @@ pub fn failover_reason(reason: &str) -> RouteSwitchReason {
     } else {
         RouteSwitchReason::FailoverAttemptError
     }
+}
+
+/// Whether `reason` is an API pool skip code the router's pool gate reports
+/// for a sticky API provider (spend cap, open breaker): the provider is out
+/// of budget or failing for now, as an API admission refusal always counted.
+fn is_api_pool_skip(reason: &str) -> bool {
+    [
+        SkipReason::BreakerOpen,
+        SkipReason::DailyCap,
+        SkipReason::MonthlyCap,
+    ]
+    .iter()
+    .any(|r| r.as_str() == reason)
 }
 
 /// The reason for a reply committed on `committed` (a target key).
@@ -1162,6 +1177,30 @@ mod tests {
             (
                 failover("CIRCUIT_OPEN"),
                 "acct:b",
+                false,
+                0,
+                None,
+                R::FailoverExhausted,
+            ),
+            (
+                failover("MONTHLY_SPEND_CAP"),
+                "api:b",
+                false,
+                0,
+                None,
+                R::FailoverExhausted,
+            ),
+            (
+                failover("DAILY_SPEND_CAP"),
+                "api:b",
+                false,
+                0,
+                None,
+                R::FailoverExhausted,
+            ),
+            (
+                failover("BREAKER_OPEN"),
+                "api:b",
                 false,
                 0,
                 None,

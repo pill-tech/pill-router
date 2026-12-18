@@ -7,7 +7,7 @@ use pill_router_core::events::{
     summary_account_switch, summary_quota_lock, summary_repeated_failures, summary_signin_pause,
 };
 use pill_router_core::routing::{
-    LockKind, ModelPoolRouter, PlannedTierKind, QuotaLock, RoutePlan,
+    ApiPoolSkip, LockKind, ModelPoolRouter, PlannedTierKind, QuotaLock, RoutePlan,
     TRANSIENT_ESCALATION_THRESHOLD, account_key,
 };
 use pill_router_core::signatures::ThoughtSignatureStore;
@@ -22,7 +22,7 @@ use tokio::sync::Notify;
 
 use crate::backend::SubscriptionBackend;
 use crate::oauth::{RateLimitApplier, RateLimitOutcome, UnifiedRateLimit};
-use crate::pool::ApiProviderPool;
+use crate::pool::{ApiProviderPool, SkipReason};
 use crate::prefetch::ImageFetcher;
 
 /// Counts in-flight data-plane requests (including open streams) for graceful drain.
@@ -576,6 +576,19 @@ impl ProxyState {
             d.vault.clone(),
             d.clock.clone(),
         ));
+        // Session affinity sees the pool's spend caps and breakers, so a
+        // session bound to a provider the pool skips moves off it.
+        let gate_pool = pool.clone();
+        d.router
+            .set_api_pool_gate(Arc::new(move |p: &ApiProviderConfig, model: &str| {
+                gate_pool
+                    .peek_available(p, model)
+                    .err()
+                    .map(|r| ApiPoolSkip {
+                        reason: r.as_str().to_string(),
+                        keeps_binding: r == SkipReason::BreakerOpen,
+                    })
+            }));
         Self(Arc::new(ProxyInner {
             config: d.config,
             router: d.router,

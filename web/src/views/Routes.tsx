@@ -7,6 +7,7 @@ import { ApiError, del, errorMessage, isDemo, post, put } from "../api/client"
 import type {
   Account,
   ActiveWildcard,
+  AffinityDecision,
   ApiProvider,
   CatalogStatus,
   ModelListEntry,
@@ -32,7 +33,6 @@ import {
   isLive,
   pct,
   providerName,
-  skipReason,
   statusLabel,
   strategyName,
   targetName,
@@ -577,6 +577,27 @@ export function routeSkips(report: Pick<RouteTestReport, "skipped" | "api_tiers"
   return [...report.skipped, ...pool].filter(([k]) => !seen.has(k) && !!seen.add(k))
 }
 
+/**
+ * A route test's Session row. A move off a target gives the same reason as its Skipped entry (a $0-cap API reads Paused).
+ * A sticky target the test also lists as skipped is never "Sticks to": the session moves off it.
+ */
+export function sessionText(
+  aff: AffinityDecision | null | undefined,
+  skips: Array<[string, string]>,
+  name: (key: string) => string,
+  skipText: (key: string, code: string) => string,
+): string {
+  if (!aff || aff.decision === "none") return "No session key"
+  if (aff.decision === "new_binding") return "New; it sticks to the first target that answers"
+  if (aff.decision === "wait_then_use") return `Waits ${Math.round(aff.wait_ms / 100) / 10}s for ${name(aff.target)} to keep its cache`
+  if (aff.decision === "cold_rotation") return `Moves from ${name(aff.from)} to ${name(aff.to)} (cache gone cold)`
+  if (aff.decision === "hit") {
+    const skip = skips.find(([k]) => k === aff.target)
+    return skip ? `Moved off ${name(aff.target)}: ${skipText(aff.target, skip[1])}` : `Sticks to ${name(aff.target)}`
+  }
+  return `Moved off ${name(aff.from)}: ${skipText(aff.from, aff.reason)}`
+}
+
 function TestRoute({ model, accounts, providers }: { model: string | null; accounts: Account[]; providers: ApiProvider[] }) {
   const [target, setTarget] = useState(model ?? "")
   const [session, setSession] = useState("")
@@ -680,19 +701,7 @@ function TestRoute({ model, accounts, providers }: { model: string | null; accou
               )}
             </dd>
             <dt>Session</dt>
-            <dd>
-              {!aff || aff.decision === "none"
-                ? "No session key"
-                : aff.decision === "new_binding"
-                  ? "New; it sticks to the first target that answers"
-                  : aff.decision === "hit"
-                    ? `Sticks to ${name(aff.target)}`
-                    : aff.decision === "wait_then_use"
-                      ? `Waits ${Math.round(aff.wait_ms / 100) / 10}s for ${name(aff.target)} to keep its cache`
-                      : aff.decision === "cold_rotation"
-                        ? `Moves from ${name(aff.from)} to ${name(aff.to)} (cache gone cold)`
-                        : `Moved off ${name(aff.from)}: ${skipReason(aff.reason)}`}
-            </dd>
+            <dd>{sessionText(aff, skips, name, (k, code) => skipOf(k, code).text)}</dd>
             {skips.length > 0 ? (
               <>
                 <dt>Skipped</dt>
