@@ -25,7 +25,8 @@
 //! method"), the models the session advertises are tried next, by
 //! [`probe_preference`], one per base model and never the refused one
 //! again in any effort form (the session's model is its model option's
-//! value, else ACP's `models.currentModelId`), only well-formed ids the
+//! value, else ACP's `models.currentModelId`, each only when it names a
+//! model rather than `default`), only well-formed ids the
 //! caller's plan filter accepts, within the same [`MAX_PROBE_MODEL_TRIES`]. With candidates, the ones the new
 //! session does not advertise are skipped when its model list offers at
 //! least one of them (see [`offers`]; a list offering none leaves them all,
@@ -51,7 +52,7 @@ use chrono::Utc;
 use futures::future::BoxFuture;
 use pill_router_core::AccountConfig;
 use pill_router_core::SubscriptionProvider;
-use pill_router_core::account_health::{ProbeErrorClass, ProbeResult, classify_probe_error};
+use pill_router_core::account_health::{ProbeErrorClass, ProbeResult, classify_probe_error_for};
 use pill_router_core::catalog::{CANONICAL_EFFORTS, discovered_model_id_ok, effort_base};
 use serde_json::{Value, json};
 
@@ -205,6 +206,7 @@ pub async fn probe_account_filtered(
     let started = Instant::now();
     let mut lease: Option<ProbeLease> = None;
     let mut ran: Option<String> = None;
+    let mut probed: Option<String> = None;
     let outcome = tokio::time::timeout(
         timeout,
         run_turn(
@@ -214,6 +216,7 @@ pub async fn probe_account_filtered(
             allow.as_ref(),
             &mut lease,
             &mut ran,
+            &mut probed,
         ),
     )
     .await;
@@ -223,7 +226,7 @@ pub async fn probe_account_filtered(
     }
     match outcome {
         Ok(Ok(())) => ProbeResult::passed(at, latency_ms, ran),
-        Ok(Err(text)) => ProbeResult::failed(at, &text, latency_ms, ran),
+        Ok(Err(text)) => ProbeResult::failed_on(at, &text, latency_ms, ran, probed.as_deref()),
         Err(_) => {
             let text = format!("probe timed out after {}s", timeout.as_secs());
             let mut r = ProbeResult::failed(at, &text, latency_ms, ran);
@@ -260,20 +263,18 @@ pub fn advertised_models(created: &Value) -> Option<Vec<String>> {
 }
 
 /// The model a `session/new` result says the session is on: its model
-/// option's `currentValue`, else ACP's `models.currentModelId` (not the
-/// `default` placeholder).
+/// option's `currentValue`, else ACP's `models.currentModelId`, each taken
+/// only when it names a model (not blank, not the `default` placeholder),
+/// so an option left on `default` still finds the model in `models`.
 pub fn current_model(created: &Value) -> Option<String> {
-    config_option(created, "model")
-        .and_then(|opt| opt.get("currentValue"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            created
-                .pointer("/models/currentModelId")
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-        .map(str::to_string)
+    let named = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+            .map(str::to_string)
+    };
+    named(config_option(created, "model").and_then(|opt| opt.get("currentValue")))
+        .or_else(|| named(created.pointer("/models/currentModelId")))
 }
 
 /// Whether `advertised` offers `model`: the same id (ignoring case), also
@@ -291,15 +292,19 @@ pub fn offers(advertised: &[String], model: &str) -> bool {
 }
 
 /// Whether a failed step's error says the model is not available, so the
-/// next candidate may be tried.
-fn model_rejected(text: &str) -> bool {
-    classify_probe_error(text) == ProbeErrorClass::ModelDisabled
+/// next candidate may be tried. `model` is the model the step ran on, when
+/// known: an error saying that very model does not exist counts too (see
+/// [`classify_probe_error_for`]).
+fn model_rejected(text: &str, model: Option<&str>) -> bool {
+    classify_probe_error_for(text, model) == ProbeErrorClass::ModelDisabled
 }
 
 /// The turn itself. `Err` carries the raw error text. The harness session
 /// is parked in `slot` as soon as it exists, so the caller tears it down
 /// whether this finishes or is cut off by the timeout; `ran` always holds
-/// the model being tried.
+/// the model being tried, and `probed` the model the current step runs on
+/// when known (`ran`, else the harness default the session named), which
+/// its error is classified against.
 async fn run_turn(
     harness: &Arc<HarnessManager>,
     account: &AccountConfig,
@@ -307,6 +312,7 @@ async fn run_turn(
     allow: Option<&ModelFilter>,
     slot: &mut Option<ProbeLease>,
     ran: &mut Option<String>,
+    probed: &mut Option<String>,
 ) -> Result<(), String> {
     // The models still to try, the current one first; `fallback`: later
     // ones may follow a model rejection and unadvertised ones are skipped.
@@ -339,7 +345,11 @@ async fn run_turn(
                       tried: &[String],
                       text: &str|
      -> bool {
-        if fallback && queue.len() > 1 && tried.len() < budget && model_rejected(text) {
+        if fallback
+            && queue.len() > 1
+            && tried.len() < budget
+            && model_rejected(text, queue.first().map(String::as_str))
+        {
             let gone = queue.remove(0);
             tracing::debug!(account = %account.id, model = %gone, "probe: model rejected, trying the next one");
             true
@@ -389,6 +399,7 @@ async fn run_turn(
     let created = loop {
         let model = queue.first().cloned();
         *ran = model.clone();
+        probed.clone_from(&model);
         tried.extend(model.clone());
         let mut params = json!({"cwd": cwd, "mcpServers": []});
         if let Some(m) = &model {
@@ -470,6 +481,7 @@ async fn run_turn(
             *ran = model.clone();
             tried.extend(model.clone());
         }
+        *probed = model.clone().or_else(|| on.clone());
         match attempt(
             &child,
             &sid,
@@ -487,7 +499,11 @@ async fn run_turn(
             Err(text) if next_model(fallback, budget, &mut queue, &tried, &text) => continue,
             // The harness default refused: the session's own models follow
             // (the default counts as one try).
-            Err(text) if model.is_none() && !after_default.is_empty() && model_rejected(&text) => {
+            Err(text)
+                if model.is_none()
+                    && !after_default.is_empty()
+                    && model_rejected(&text, on.as_deref()) =>
+            {
                 tracing::debug!(account = %account.id, "probe: harness default model rejected, trying the advertised ones");
                 queue = std::mem::take(&mut after_default);
                 budget = MAX_PROBE_MODEL_TRIES - 1;
@@ -747,6 +763,51 @@ impl Drop for ProbeLease {
             // No runtime left (process exit): the counts are released with
             // the future; the harness processes end with the manager.
             Err(_) => drop(teardown),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn created(option: Option<&str>, current_model_id: Option<&str>) -> Value {
+        let mut v = json!({"sessionId": "s"});
+        if let Some(cv) = option {
+            v["configOptions"] = json!([{
+                "id": "model", "category": "model", "type": "select",
+                "currentValue": cv, "options": [{"value": "m", "name": "m"}],
+            }]);
+        }
+        if let Some(id) = current_model_id {
+            v["models"] = json!({"currentModelId": id, "availableModels": []});
+        }
+        v
+    }
+
+    #[test]
+    fn current_model_falls_back_past_a_default_or_blank_option() {
+        let cases = [
+            // The option names a model: it wins.
+            (Some("opt-x"), Some("ids-y"), Some("opt-x")),
+            (Some(" opt-x "), None, Some("opt-x")),
+            // The option says nothing: `currentModelId` follows.
+            (Some("default"), Some("ids-y"), Some("ids-y")),
+            (Some("DEFAULT"), Some(" ids-y "), Some("ids-y")),
+            (Some(""), Some("ids-y"), Some("ids-y")),
+            (Some("  "), Some("ids-y"), Some("ids-y")),
+            (None, Some("ids-y"), Some("ids-y")),
+            // Neither names one.
+            (Some("default"), Some("default"), None),
+            (Some(""), Some(" "), None),
+            (None, None, None),
+        ];
+        for (option, id, want) in cases {
+            assert_eq!(
+                current_model(&created(option, id)).as_deref(),
+                want,
+                "{option:?} / {id:?}"
+            );
         }
     }
 }

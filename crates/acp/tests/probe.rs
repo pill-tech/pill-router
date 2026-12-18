@@ -639,31 +639,34 @@ fn advertise_models(e: &Env, id: &str, current: &str, ids: &[&str]) {
 #[tokio::test]
 async fn a_refused_default_named_only_by_current_model_id_is_never_retried() {
     // `models`-only `session/new`: the refused default is known from
-    // `currentModelId`, and none of its effort forms is tried again.
+    // `currentModelId`, and none of its effort forms is tried again. The
+    // default is the lightest family (`haiku`), so its forms would rank
+    // ahead of every other model if the default were not known.
     let e = env("strict_priority");
-    write(&e, "a1", "mock-default-model", "noauth-default");
+    write(&e, "a1", "mock-default-model", "noauth-haiku");
     let listed = [
-        "noauth-default",
-        "noauth-default/high",
-        "noauth-default-low",
+        "noauth-haiku",
+        "noauth-haiku/high",
+        "noauth-haiku-low",
         "claude opus",
         "claude-opus-x",
         "claude-opus-x/high",
-        "claude-haiku-x",
+        "claude-sonnet-x",
     ];
-    advertise_models(&e, "a1", "noauth-default", &listed);
+    advertise_models(&e, "a1", "noauth-haiku", &listed);
     let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
     assert!(r.ok, "{r:?}");
-    assert_eq!(r.model.as_deref(), Some("claude-haiku-x"));
+    assert_eq!(r.model.as_deref(), Some("claude-sonnet-x"));
+    // Only `claude-sonnet-x` was selected: no form of the default again.
     assert_eq!(count(&e, "a1", "session/set_model"), 1);
     assert_eq!(count(&e, "a1", "session/prompt"), 2);
     assert_closed(&e, "a1");
 
     // The plan filter: a model it refuses is never tried.
     let e = env("strict_priority");
-    write(&e, "a1", "mock-default-model", "noauth-default");
-    advertise_models(&e, "a1", "noauth-default", &listed);
-    let allow: ModelFilter = std::sync::Arc::new(|m: &str| !m.contains("haiku"));
+    write(&e, "a1", "mock-default-model", "noauth-haiku");
+    advertise_models(&e, "a1", "noauth-haiku", &listed);
+    let allow: ModelFilter = std::sync::Arc::new(|m: &str| !m.contains("sonnet"));
     let r = probe_account_filtered(
         &e.harness,
         &account(&e, "a1"),
@@ -699,6 +702,85 @@ async fn a_refused_default_named_only_by_current_model_id_is_never_retried() {
     // Both are refused at the selection (the default at its turn).
     assert_eq!(count(&e, "a1", "session/set_model"), 2);
     assert_eq!(count(&e, "a1", "session/prompt"), 1);
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
+async fn a_model_option_left_on_default_still_names_the_default_from_current_model_id() {
+    // The model option says only `default`; `models.currentModelId` names
+    // the refused default, so none of its forms is selected again.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "noauth-haiku");
+    advertise(
+        &e,
+        "a1",
+        "default",
+        &[
+            "default",
+            "noauth-haiku",
+            "noauth-haiku-low",
+            "claude-sonnet-x",
+        ],
+    );
+    advertise_models(
+        &e,
+        "a1",
+        "noauth-haiku",
+        &["noauth-haiku", "noauth-haiku-low", "claude-sonnet-x"],
+    );
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("claude-sonnet-x"));
+    assert_eq!(
+        lines(&e, "a1", "mock-set-config-option"),
+        vec!["model=claude-sonnet-x".to_string()]
+    );
+    assert_eq!(count(&e, "a1", "session/prompt"), 2);
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
+async fn a_turn_saying_its_model_is_not_found_gives_way_to_the_next_candidate() {
+    // The mock's `ghost-` turn error ("model `ghost-x` not found") names
+    // the probed model: a model refusal, so the next candidate runs.
+    let e = env("strict_priority");
+    let models = candidates(&["ghost-x", MODEL]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some(MODEL));
+    assert_eq!(count(&e, "a1", "session/prompt"), 2);
+    assert_closed(&e, "a1");
+
+    // Alone (an exact model), it fails as `model_disabled`: no evidence.
+    let e = env("strict_priority");
+    let r = probe_account(&e.harness, &account(&e, "a1"), Some("ghost-x"), TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    assert_eq!(r.model.as_deref(), Some("ghost-x"));
+    assert_closed(&e, "a1");
+
+    // A harness default named so is classified against the session's
+    // model, and the session's own models follow.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "ghost-default");
+    advertise_models(
+        &e,
+        "a1",
+        "ghost-default",
+        &["ghost-default", "claude-haiku-x"],
+    );
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("claude-haiku-x"));
+    assert_eq!(count(&e, "a1", "session/set_model"), 1);
+    assert_closed(&e, "a1");
+
+    // Nothing else listed: the default's refusal stands as `model_disabled`.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "ghost-default");
+    advertise_models(&e, "a1", "ghost-default", &["ghost-default"]);
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    assert_eq!(r.model, None);
     assert_closed(&e, "a1");
 }
 
