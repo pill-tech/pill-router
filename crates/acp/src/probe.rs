@@ -23,8 +23,10 @@
 //! refused as a model the account cannot run (a `model_disabled` error,
 //! e.g. Antigravity's "not available for the current authentication
 //! method"), the models the session advertises are tried next, by
-//! [`probe_preference`] (never the refused one again), within the same
-//! [`MAX_PROBE_MODEL_TRIES`]. With candidates, the ones the new
+//! [`probe_preference`], one per base model and never the refused one
+//! again in any effort form (the session's model is its model option's
+//! value, else ACP's `models.currentModelId`), only well-formed ids the
+//! caller's plan filter accepts, within the same [`MAX_PROBE_MODEL_TRIES`]. With candidates, the ones the new
 //! session does not advertise are skipped when its model list offers at
 //! least one of them (see [`offers`]; a list offering none leaves them all,
 //! in order), and a model the harness rejects (a [`ProbeErrorClass::ModelDisabled`]
@@ -50,7 +52,7 @@ use futures::future::BoxFuture;
 use pill_router_core::AccountConfig;
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::account_health::{ProbeErrorClass, ProbeResult, classify_probe_error};
-use pill_router_core::catalog::{CANONICAL_EFFORTS, effort_base};
+use pill_router_core::catalog::{CANONICAL_EFFORTS, discovered_model_id_ok, effort_base};
 use serde_json::{Value, json};
 
 use crate::error::AcpError;
@@ -84,15 +86,48 @@ pub fn probe_preference(provider: SubscriptionProvider) -> &'static [&'static st
     }
 }
 
-/// `model`'s rank by [`probe_preference`] (lower first).
+/// `model`'s rank by [`probe_preference`] (lower first), read from its
+/// base model (an effort such as `/minimal` never counts as `mini`).
 pub fn probe_rank(provider: SubscriptionProvider, model: &str) -> usize {
-    let m = model.to_ascii_lowercase();
+    let m = model_base(model);
     let prefs = probe_preference(provider);
     prefs
         .iter()
         .position(|p| m.contains(p))
         .unwrap_or(prefs.len())
 }
+
+/// `model`'s base model, lowercase: without an effort as a `/<effort>`
+/// suffix (one entry per effort) or a `-<effort>` suffix (the Antigravity
+/// variant form, see [`effort_base`]).
+pub fn model_base(model: &str) -> String {
+    let id = model.trim().to_ascii_lowercase();
+    let id = match id.rsplit_once('/') {
+        Some((m, e)) if !m.is_empty() && CANONICAL_EFFORTS.contains(&e) => m,
+        _ => id.as_str(),
+    };
+    effort_base(id).to_string()
+}
+
+/// `models` in order, the first of each base model ([`model_base`]) ahead
+/// of the other effort forms of a base already listed (in their order), so
+/// a base the harness refuses takes one try, not several.
+pub fn distinct_bases_first(models: Vec<String>) -> Vec<String> {
+    let (mut firsts, mut rest): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for m in models {
+        if offers(&firsts, &m) {
+            rest.push(m);
+        } else {
+            firsts.push(m);
+        }
+    }
+    firsts.extend(rest);
+    firsts
+}
+
+/// Which model ids a probe may move on to beyond the ones it was given
+/// (the account's plan filter, see [`probe_account_filtered`]).
+pub type ModelFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Which model a probe runs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -153,13 +188,33 @@ pub async fn probe_account_with(
     models: &ProbeModels,
     timeout: Duration,
 ) -> ProbeResult {
+    probe_account_filtered(harness, account, models, None, timeout).await
+}
+
+/// [`probe_account_with`], where the models a refused harness default
+/// gives way to (ids the harness itself lists) are only ones `allow`
+/// accepts (`None`: any well-formed id).
+pub async fn probe_account_filtered(
+    harness: &Arc<HarnessManager>,
+    account: &AccountConfig,
+    models: &ProbeModels,
+    allow: Option<ModelFilter>,
+    timeout: Duration,
+) -> ProbeResult {
     let at = Utc::now();
     let started = Instant::now();
     let mut lease: Option<ProbeLease> = None;
     let mut ran: Option<String> = None;
     let outcome = tokio::time::timeout(
         timeout,
-        run_turn(harness, account, models, &mut lease, &mut ran),
+        run_turn(
+            harness,
+            account,
+            models,
+            allow.as_ref(),
+            &mut lease,
+            &mut ran,
+        ),
     )
     .await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -204,25 +259,34 @@ pub fn advertised_models(created: &Value) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The model a `session/new` result says the session is on: its model
+/// option's `currentValue`, else ACP's `models.currentModelId` (not the
+/// `default` placeholder).
+pub fn current_model(created: &Value) -> Option<String> {
+    config_option(created, "model")
+        .and_then(|opt| opt.get("currentValue"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            created
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+        .map(str::to_string)
+}
+
 /// Whether `advertised` offers `model`: the same id (ignoring case), also
 /// when either side carries an effort, as a `/<effort>` suffix (one entry
 /// per effort) or a `-<effort>` suffix (the Antigravity variant form, see
 /// [`effort_base`]): a session listing the bare `gemini-4-neon` (effort set
 /// apart) offers `gemini-4-neon-low`.
 pub fn offers(advertised: &[String], model: &str) -> bool {
-    fn base(id: &str) -> String {
-        let id = id.trim().to_ascii_lowercase();
-        let id = match id.rsplit_once('/') {
-            Some((m, e)) if !m.is_empty() && CANONICAL_EFFORTS.contains(&e) => m,
-            _ => id.as_str(),
-        };
-        effort_base(id).to_string()
-    }
-    let model_base = base(model);
+    let base = model_base(model);
     let model = model.trim();
     advertised.iter().any(|a| {
         let a = a.trim();
-        a.eq_ignore_ascii_case(model) || base(a) == model_base
+        a.eq_ignore_ascii_case(model) || model_base(a) == base
     })
 }
 
@@ -240,6 +304,7 @@ async fn run_turn(
     harness: &Arc<HarnessManager>,
     account: &AccountConfig,
     models: &ProbeModels,
+    allow: Option<&ModelFilter>,
     slot: &mut Option<ProbeLease>,
     ran: &mut Option<String>,
 ) -> Result<(), String> {
@@ -374,22 +439,26 @@ async fn run_turn(
     let mut mode_set = false;
     let mut rx = None;
     // The model the session is known to be on: the one its `session/new`
-    // result names, until a select moves it (or may have).
-    let mut on = config_option(&created, "model")
-        .and_then(|opt| opt.get("currentValue"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    // result names (its model option's value, else `models.currentModelId`),
+    // until a select moves it (or may have).
+    let mut on = current_model(&created);
     let provider = account.provider;
     // What follows a refused harness default: the session's own models by
-    // preference (then as listed), never the one it opened on.
+    // preference (then as listed), one per base model, never the one it
+    // opened on in any effort form, only well-formed ids `allow` accepts.
     let mut after_default: Vec<String> = Vec::new();
     if matches!(models, ProbeModels::HarnessDefault)
         && let Some(adv) = advertised_models(&created)
     {
+        let refused: Vec<String> = on.iter().cloned().collect();
         for m in adv {
-            let refused = on.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&m));
-            if !refused && !after_default.iter().any(|x| x.eq_ignore_ascii_case(&m)) {
-                after_default.push(m);
+            let m = m.trim();
+            if discovered_model_id_ok(m)
+                && !offers(&refused, m)
+                && !offers(&after_default, m)
+                && allow.is_none_or(|f| f(m))
+            {
+                after_default.push(m.to_string());
             }
         }
         after_default.sort_by_key(|m| probe_rank(provider, m));

@@ -71,7 +71,8 @@
 //! its `token` in `mock-auth-token`). `mock-modes` (JSON array of mode ids) is advertised
 //! as `modes.availableModes` from `session/new`, and `session/set_mode` records
 //! its `modeId` in `mock-set-mode`. `mock-config-options` (JSON array) is
-//! returned verbatim as `configOptions` from `session/new`;
+//! returned verbatim as `configOptions` from `session/new`, and
+//! `mock-session-models` (a JSON object) verbatim as its `models`;
 //! `session/set_config_option` appends `<configId>=<value>` lines to
 //! `mock-set-config-option`, switches the session's model when the option is
 //! the model option (`category`/`id` `model`), and rejects values starting
@@ -513,6 +514,12 @@ fn main() {
                 }
                 if let Some(opts) = config_options() {
                     result["configOptions"] = opts;
+                }
+                if let Some(models) = std::fs::read_to_string(home().join("mock-session-models"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                {
+                    result["models"] = models;
                 }
                 send(
                     &mut out,

@@ -5,7 +5,10 @@
 mod common;
 
 use common::{Env, env};
-use pill_router_acp::{MAX_PROBE_MODEL_TRIES, ProbeModels, probe_account, probe_account_with};
+use pill_router_acp::{
+    MAX_PROBE_MODEL_TRIES, ModelFilter, ProbeModels, probe_account, probe_account_filtered,
+    probe_account_with,
+};
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::account_health::{PROBE_ERROR_MAX, ProbeErrorClass, ProbeResult};
 use pill_router_core::config::AccountConfig;
@@ -620,4 +623,104 @@ async fn a_harness_default_failing_for_another_reason_is_not_replaced() {
     assert_eq!(r.model, None);
     assert!(lines(&e, "a1", "mock-set-config-option").is_empty());
     assert_closed(&e, "a1");
+}
+
+/// The session lists its models only as ACP `models` (no model option):
+/// `current` is its `currentModelId`.
+fn advertise_models(e: &Env, id: &str, current: &str, ids: &[&str]) {
+    let models: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|m| serde_json::json!({"modelId": m, "name": m}))
+        .collect();
+    let v = serde_json::json!({"currentModelId": current, "availableModels": models});
+    write(e, id, "mock-session-models", &v.to_string());
+}
+
+#[tokio::test]
+async fn a_refused_default_named_only_by_current_model_id_is_never_retried() {
+    // `models`-only `session/new`: the refused default is known from
+    // `currentModelId`, and none of its effort forms is tried again.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "noauth-default");
+    let listed = [
+        "noauth-default",
+        "noauth-default/high",
+        "noauth-default-low",
+        "claude opus",
+        "claude-opus-x",
+        "claude-opus-x/high",
+        "claude-haiku-x",
+    ];
+    advertise_models(&e, "a1", "noauth-default", &listed);
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("claude-haiku-x"));
+    assert_eq!(count(&e, "a1", "session/set_model"), 1);
+    assert_eq!(count(&e, "a1", "session/prompt"), 2);
+    assert_closed(&e, "a1");
+
+    // The plan filter: a model it refuses is never tried.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "noauth-default");
+    advertise_models(&e, "a1", "noauth-default", &listed);
+    let allow: ModelFilter = std::sync::Arc::new(|m: &str| !m.contains("haiku"));
+    let r = probe_account_filtered(
+        &e.harness,
+        &account(&e, "a1"),
+        &ProbeModels::HarnessDefault,
+        Some(allow),
+        TIMEOUT,
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("claude-opus-x"));
+    assert_eq!(count(&e, "a1", "session/set_model"), 1);
+    assert_closed(&e, "a1");
+
+    // One per base model: `noauth-a/high` never takes the third try, so
+    // `noauth-b` gets it.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "noauth-default");
+    advertise_models(
+        &e,
+        "a1",
+        "noauth-default",
+        &[
+            "noauth-default",
+            "noauth-default-low",
+            "noauth-a",
+            "noauth-a/high",
+            "noauth-b",
+        ],
+    );
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    assert_eq!(r.model.as_deref(), Some("noauth-b"));
+    // Both are refused at the selection (the default at its turn).
+    assert_eq!(count(&e, "a1", "session/set_model"), 2);
+    assert_eq!(count(&e, "a1", "session/prompt"), 1);
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
+async fn a_default_refused_at_session_new_is_reported_as_is() {
+    // No session is made, so nothing lists other models: the refusal
+    // stands as `model_disabled` (no evidence about the account).
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "noauth-default");
+    flag(&e, "a1", "mock-new-noauth");
+    advertise(
+        &e,
+        "a1",
+        "noauth-default",
+        &["noauth-default", "claude-haiku-x"],
+    );
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    assert_eq!(r.model, None);
+    assert_eq!(count(&e, "a1", "session/new"), 1);
+    assert_eq!(count(&e, "a1", "session/prompt"), 0);
+    assert!(lines(&e, "a1", "mock-closed-sessions").is_empty());
+    let child = e.harness.current("a1").expect("harness stays warm");
+    assert_eq!(child.active_sessions(), 0);
 }

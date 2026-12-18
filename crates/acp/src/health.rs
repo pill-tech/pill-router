@@ -37,18 +37,18 @@ use pill_router_core::account_health::{
     HealthReason, HealthRecord, HealthState, ProbeResult, apply_probe, attempts_from_ledger,
     broken_counts_as_failing, evaluate_account, scrub_probe_error_known, tenant_drain,
 };
-use pill_router_core::catalog::{DiscoveredSourceKind, discovered_model_id_ok};
+use pill_router_core::catalog::{DiscoveredSourceKind, discovered_model_id_ok, stale_cutoff};
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, record, summary_account_health,
 };
 use pill_router_core::quota::{PLAN_NOT_INCLUDED, is_workspace_plan_tier, with_plan_exclusions};
-use pill_router_core::routing::{ModelPoolRouter, TierTarget, account_key};
+use pill_router_core::routing::{ModelPoolRouter, ModelRoute, TierTarget, account_key};
 use pill_router_core::{AccountConfig, ConfigStore, CoreResult, Database, SubscriptionProvider};
 
 use crate::account_identity::META_WORKSPACE_DOMAIN;
 use crate::antigravity_project::META_PROJECT_ID;
 use crate::harness::HarnessManager;
-use crate::probe::{ProbeModels, offers, probe_rank};
+use crate::probe::{ModelFilter, ProbeModels, distinct_bases_first, offers, probe_rank};
 
 /// A change of a non-broken account's state is written to the activity log
 /// at most this often (changes into or out of `broken` always are).
@@ -65,10 +65,13 @@ pub trait Prober: Send + Sync {
     /// call answers 501).
     fn supports(&self, provider: SubscriptionProvider) -> bool;
 
+    /// `allow` filters the models a refused harness default gives way to
+    /// (ids the harness itself lists): the account's plan.
     async fn probe(
         &self,
         account: &AccountConfig,
         models: ProbeModels,
+        allow: ModelFilter,
         timeout: std::time::Duration,
     ) -> ProbeResult;
 }
@@ -89,9 +92,11 @@ impl Prober for HarnessProber {
         &self,
         account: &AccountConfig,
         models: ProbeModels,
+        allow: ModelFilter,
         timeout: std::time::Duration,
     ) -> ProbeResult {
-        crate::probe::probe_account_with(&self.harness, account, &models, timeout).await
+        crate::probe::probe_account_filtered(&self.harness, account, &models, Some(allow), timeout)
+            .await
     }
 }
 
@@ -121,7 +126,7 @@ pub enum ProbeRefusal {
 /// What started a probe (stored with its result).
 pub const TRIGGER_AUTO: &str = "auto";
 pub const TRIGGER_RECHECK: &str = "recheck";
-pub const TRIGGER_MANUAL: &str = "manual";
+pub const TRIGGER_MANUAL: &str = pill_router_core::account_health::PROBE_TRIGGER_MANUAL;
 
 pub struct HealthMonitor {
     config: ConfigStore,
@@ -154,6 +159,30 @@ impl Drop for InflightGuard {
 /// Whether the account is on a Google Workspace plan (`ws-*`).
 fn workspace_plan(acct: &AccountConfig) -> bool {
     acct.provider == SubscriptionProvider::Antigravity && is_workspace_plan_tier(&acct.plan_tier)
+}
+
+/// The harness model of `route`'s first subscription tier serving `acct`
+/// (`Some(None)`: a tier serves it and names no harness model; `None`: no
+/// tier serves it).
+fn serving_tier(route: &ModelRoute, acct: &AccountConfig) -> Option<Option<String>> {
+    route.tiers.iter().find_map(|t| match &t.target {
+        TierTarget::SubscriptionPool {
+            provider,
+            accounts,
+            harness_model,
+        } if *provider == acct.provider
+            && (accounts.is_empty() || accounts.iter().any(|a| a == &acct.id)) =>
+        {
+            Some(
+                harness_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string),
+            )
+        }
+        _ => None,
+    })
 }
 
 fn label_of(acct: &AccountConfig) -> &str {
@@ -665,6 +694,11 @@ impl HealthMonitor {
     ///    preference (lightest first, [`crate::probe::probe_preference`]),
     ///    then the other routed models serving it.
     ///
+    /// Within that order, the first of each base model comes ahead of the
+    /// other effort forms of a base already listed
+    /// ([`crate::probe::distinct_bases_first`]), so a base the account
+    /// cannot run takes one of the probe's tries, not several.
+    ///
     /// The probe skips the ones its session does not offer and moves on
     /// after a model rejection ([`crate::probe`]). With no configured model,
     /// no model list and no preferred route, the harness's own default runs
@@ -736,18 +770,27 @@ impl HealthMonitor {
         if out.is_empty() {
             return Err(ProbeRefusal::NoAllowedModel);
         }
-        Ok(ProbeModels::Candidates(out))
+        Ok(ProbeModels::Candidates(distinct_bases_first(out)))
     }
 
-    /// The account's own model list: the text models its harness was seen
-    /// to offer (discovered catalogue rows of this account), only ones its
-    /// plan includes, by [`crate::probe::probe_preference`] then id.
+    /// The account's own model list: the text models discovered for it
+    /// (its fresh discovered catalogue rows, polled from its provider or
+    /// seen in its harness's sessions, as the router routes them: none
+    /// while `catalog.enabled` is off, none older than the stale cutoff),
+    /// only ones its plan includes, by [`crate::probe::probe_preference`]
+    /// then id.
     pub fn catalogue(&self, acct: &AccountConfig) -> Vec<String> {
+        let cfg = self.config.current();
+        if !cfg.catalog.enabled {
+            return Vec::new();
+        }
+        let cutoff = stale_cutoff(&cfg, self.pool.now());
         let mut out: Vec<String> = Vec::new();
         for r in self.pool.catalog().discovered() {
             let m = r.model_id.trim();
             if r.source_kind != DiscoveredSourceKind::Subscription
                 || r.source_id != acct.id
+                || r.last_seen_at < cutoff
                 || r.image_generation
                 || !discovered_model_id_ok(m)
                 || m.eq_ignore_ascii_case("default")
@@ -784,24 +827,7 @@ impl HealthMonitor {
             .effective_models(&cfg)
             .into_iter()
             .filter_map(|r| {
-                let hm = r.route.tiers.iter().find_map(|t| match &t.target {
-                    TierTarget::SubscriptionPool {
-                        provider,
-                        accounts,
-                        harness_model,
-                    } if *provider == acct.provider
-                        && (accounts.is_empty() || accounts.iter().any(|a| a == &acct.id)) =>
-                    {
-                        Some(
-                            harness_model
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|m| !m.is_empty())
-                                .map(str::to_string),
-                        )
-                    }
-                    _ => None,
-                })?;
+                let hm = serving_tier(&r.route, acct)?;
                 Some((r.route.model.clone(), hm))
             })
             .filter(|(canonical, _)| self.plan_allows(acct, canonical))
@@ -809,10 +835,22 @@ impl HealthMonitor {
     }
 
     /// The model a caller asked a probe of `acct` to run, exactly as asked
-    /// (never another one): a routed model serving it (by name, run as its
-    /// harness model) or a model id it serves (a routed model serving it
-    /// runs as that id, or its own model list offers it), either way one
-    /// its plan includes. Anything else is refused before any probe.
+    /// (never another one), always one its plan includes:
+    ///
+    /// 1. a listed route serving it (an explicit route by name or alias, or
+    ///    a discovered one): its harness model, or the name as given when
+    ///    the route names none;
+    /// 2. a routed model serving it by name, ignoring case: as in 1;
+    /// 3. a model id it serves: one a routed model serving it runs as, or
+    ///    one its own model list ([`Self::catalogue`]) offers;
+    /// 4. a name a wildcard route gives the account's provider (and this
+    ///    account): the name as given.
+    ///
+    /// Anything else is refused before any probe:
+    /// [`ProbeRefusal::ModelNotAllowed`] for a model its plan excludes,
+    /// [`ProbeRefusal::ModelNotServed`] for one nothing routes to it. A
+    /// harness that then refuses the model reports `model_disabled`, which
+    /// is no evidence about the account.
     fn explicit_probe_model(
         &self,
         acct: &AccountConfig,
@@ -822,6 +860,17 @@ impl HealthMonitor {
         // Never stored or echoed back when it is no model id at all.
         if !discovered_model_id_ok(m) {
             return Err(ProbeRefusal::ModelNotAllowed(String::new()));
+        }
+        let cfg = self.config.current();
+        if let Some(r) = self.pool.resolve_listed_route(&cfg, m)
+            && let Some(hm) = serving_tier(&r.route, acct)
+        {
+            if !self.plan_allows(acct, &r.route.model) {
+                return Err(ProbeRefusal::ModelNotAllowed(m.to_string()));
+            }
+            // Its harness model, or (a route naming none) the name as
+            // asked: never the harness's own choice in its place.
+            return Ok(ProbeModels::Exact(hm.unwrap_or_else(|| m.to_string())));
         }
         let routes = self.routes_serving(acct);
         if let Some((c, hm)) = routes.iter().find(|(c, _)| c.eq_ignore_ascii_case(m)) {
@@ -833,7 +882,13 @@ impl HealthMonitor {
             return Err(ProbeRefusal::ModelNotAllowed(m.to_string()));
         }
         let harness_models: Vec<String> = routes.into_iter().filter_map(|(_, hm)| hm).collect();
-        if offers(&harness_models, m) || offers(&self.catalogue(acct), m) {
+        let wildcard = || {
+            self.pool
+                .resolve_route(&cfg, m)
+                .is_some_and(|r| r.source.is_wildcard() && serving_tier(&r.route, acct).is_some())
+        };
+        if offers(&harness_models, m) || offers(&self.catalogue(acct), m) || wildcard() {
+            // Run as given: a wildcard's name is the model it routes.
             Ok(ProbeModels::Exact(m.to_string()))
         } else {
             Err(ProbeRefusal::ModelNotServed(m.to_string()))
@@ -853,8 +908,11 @@ impl HealthMonitor {
         self.probe_now_on(account_id, trigger, None).await
     }
 
-    /// [`Self::probe_now`] on the model a caller asked for, when given (see
-    /// [`ProbeRefusal::ModelNotAllowed`]): that model only, no fallback.
+    /// [`Self::probe_now`] on the model a caller asked for, when given: that
+    /// model only, no fallback, refused before any probe when the plan
+    /// excludes it ([`ProbeRefusal::ModelNotAllowed`]) or nothing routes it
+    /// to the account ([`ProbeRefusal::ModelNotServed`]; see
+    /// `explicit_probe_model`).
     pub async fn probe_now_on(
         self: &Arc<Self>,
         account_id: &str,
@@ -881,12 +939,17 @@ impl HealthMonitor {
             id: acct.id.clone(),
         };
         let timeout = std::time::Duration::from_secs(cfg.health.probe_timeout_secs.max(1));
+        let allow: ModelFilter = {
+            let me = self.clone();
+            let acct = acct.clone();
+            Arc::new(move |m: &str| me.plan_allows(&acct, m))
+        };
         let me = self.clone();
         let trigger = trigger.to_string();
         let task = tokio::spawn(async move {
             let _guard = guard;
             let started = me.pool.now();
-            let mut result = me.prober.probe(&acct, models, timeout).await;
+            let mut result = me.prober.probe(&acct, models, allow, timeout).await;
             // Times on the router's clock (the prober's own may differ).
             result.at = started;
             result.trigger = Some(trigger);
@@ -931,7 +994,7 @@ impl HealthMonitor {
         tracing::info!(
             account = %acct.id,
             ok = result.ok,
-            model = result.model.as_deref().unwrap_or("(harness default)"),
+            model = result.model.as_deref().unwrap_or("(none selected)"),
             class = result.error_class.map(|c| c.as_str()).unwrap_or(""),
             latency_ms = result.latency_ms,
             state = rec.state.as_str(),

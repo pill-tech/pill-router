@@ -45,7 +45,10 @@ pub use pollers::{
     OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook, QuotaPoller,
     backfill_emails_from_vault, backfill_plan_tiers_from_vault,
 };
-pub use probe::{MAX_PROBE_MODEL_TRIES, ProbeModels, probe_account, probe_account_with};
+pub use probe::{
+    MAX_PROBE_MODEL_TRIES, ModelFilter, ProbeModels, probe_account, probe_account_filtered,
+    probe_account_with,
+};
 pub use protocol::{Message, RequestId, RpcError};
 pub use router::{AcpRouter, ClientSink, ConnCtx, PromptEvent, ScratchDir, SessionInfo};
 pub use signin::{

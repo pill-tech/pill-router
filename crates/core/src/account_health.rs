@@ -47,6 +47,9 @@ use crate::usage_study::{LedgerKind, LedgerRow, SOURCE_GRANT, sanitize_text, san
 
 /// Longest probe error text kept (characters).
 pub const PROBE_ERROR_MAX: usize = 300;
+
+/// [`ProbeResult::trigger`] of a probe the operator asked for.
+pub const PROBE_TRIGGER_MANUAL: &str = "manual";
 /// Data-plane outcomes kept in memory per account.
 pub const MAX_LIVE_OUTCOMES: usize = 256;
 /// How far back an evaluation reads ledger rows at most.
@@ -621,8 +624,9 @@ pub struct HealthRecord {
     /// Automatic re-probes so far (backoff step).
     pub probe_step: u32,
     /// Failed probes in a row that said nothing about the account itself
-    /// (a timeout, a harness error, a model the account lacks, a quota
-    /// error on an account that has served).
+    /// (a timeout, a harness error, a quota error on an account that has
+    /// served). A `model_disabled` result is not one: it leaves the count
+    /// as it is.
     #[serde(default)]
     pub probe_misses: u32,
     /// UTC day and count of automatic probes that day.
@@ -942,7 +946,7 @@ pub fn tenant_drain(members: &[DrainMember], min_seats: u32) -> Vec<DrainedDomai
 ///   method"): a miss of the probe's model choice, never evidence about the
 ///   account. The result is recorded; the state, the miss count and the
 ///   backoff step stay; a broken, suspect or unverified account is probed
-///   again at its current step.
+///   again at its current step (a manual probe keeps an earlier due time).
 /// - Any other failure (a timeout, a harness error, a quota error on an
 ///   account that has served) says nothing about the account either: the
 ///   result is recorded, the state stays, and a broken, suspect or
@@ -966,10 +970,15 @@ pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) 
         // current authentication method") is a miss of the probe's model
         // choice, not evidence about the account: the state, the miss
         // count and the backoff step stay; a flagged or unverified account
-        // is simply asked again at its current step.
+        // is simply asked again at its current step. A manual probe never
+        // pushes back an automatic one already due sooner.
+        let next = now + cfg.backoff(rec.probe_step);
         rec.probe_due_at = match rec.state {
             HealthState::Healthy => None,
-            _ => Some(now + cfg.backoff(rec.probe_step)),
+            _ if p.trigger.as_deref() == Some(PROBE_TRIGGER_MANUAL) => {
+                Some(rec.probe_due_at.map_or(next, |due| due.min(next)))
+            }
+            _ => Some(next),
         };
         return;
     }
@@ -1657,6 +1666,67 @@ mod tests {
         }
         assert_eq!(gaps, vec![10, 24, 24]);
         assert_eq!(b.state, HealthState::Broken);
+    }
+
+    #[test]
+    fn a_model_disabled_probe_is_no_evidence_in_any_state() {
+        let cfg = HealthConfig::default();
+        let noauth = |at: DateTime<Utc>, trigger: &str| {
+            let mut p = ProbeResult::failed(
+                at,
+                "Model 'x' is not available for the current authentication method.",
+                5,
+                Some("x".into()),
+            );
+            p.trigger = Some(trigger.into());
+            p
+        };
+        // Broken or suspect: state, reason, step and misses stay; asked
+        // again at the current step.
+        for (state, reason) in [
+            (HealthState::Broken, Some(HealthReason::ProbeFailed)),
+            (HealthState::Suspect, Some(HealthReason::NeverServed)),
+        ] {
+            let mut rec = HealthRecord::new("a", t(0));
+            rec.set_state(state, reason, t(0));
+            rec.probe_step = 2;
+            rec.probe_misses = 1;
+            rec.probe_due_at = Some(t(50));
+            let p = noauth(t(100), "recheck");
+            assert_eq!(p.error_class, Some(ProbeErrorClass::ModelDisabled));
+            apply_probe(&mut rec, &p, &cfg);
+            assert_eq!((rec.state, rec.reason), (state, reason));
+            assert_eq!((rec.probe_step, rec.probe_misses), (2, 1));
+            assert_eq!(rec.probe_due_at, Some(t(100) + cfg.backoff(2)));
+            assert_eq!(rec.last_probe.as_ref(), Some(&p));
+        }
+        // Healthy: nothing planned.
+        let mut h = HealthRecord::new("h", t(0));
+        h.set_state(HealthState::Healthy, None, t(0));
+        apply_probe(&mut h, &noauth(t(100), PROBE_TRIGGER_MANUAL), &cfg);
+        assert_eq!(
+            (h.state, h.reason, h.probe_due_at),
+            (HealthState::Healthy, None, None)
+        );
+        assert_eq!((h.probe_step, h.probe_misses), (0, 0));
+        // A manual probe never pushes back an automatic one due sooner...
+        let mut u = HealthRecord::new("u", t(0));
+        u.start_epoch(t(0));
+        u.probe_due_at = Some(t(10));
+        apply_probe(&mut u, &noauth(t(5), PROBE_TRIGGER_MANUAL), &cfg);
+        assert_eq!(u.state, HealthState::Unverified);
+        assert_eq!(u.probe_due_at, Some(t(10)));
+        // ...but plans one when none is, or brings a later one forward.
+        u.probe_due_at = None;
+        apply_probe(&mut u, &noauth(t(5), PROBE_TRIGGER_MANUAL), &cfg);
+        assert_eq!(u.probe_due_at, Some(t(5) + cfg.backoff(u.probe_step)));
+        u.probe_due_at = Some(t(5) + Duration::days(3));
+        apply_probe(&mut u, &noauth(t(5), PROBE_TRIGGER_MANUAL), &cfg);
+        assert_eq!(u.probe_due_at, Some(t(5) + cfg.backoff(u.probe_step)));
+        // An automatic one plans the current step's re-check as before.
+        u.probe_due_at = Some(t(10));
+        apply_probe(&mut u, &noauth(t(5), "auto"), &cfg);
+        assert_eq!(u.probe_due_at, Some(t(5) + cfg.backoff(u.probe_step)));
     }
 
     #[test]
