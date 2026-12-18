@@ -497,7 +497,7 @@ function stepKey(event: KeyboardEvent<HTMLInputElement>) {
  * Keys in a cap field: Home/End move the caret, and an empty one ("No cap") doesn't step, since stepping starts from 0
  * (`@ui-sdk/core` number-input-api.js:144) and a $0 cap pauses the API. The wheel only steps when `wheel` is set
  * (number-input-api.js:48, 261), and the field has no step buttons or scrub area. An agent's step or set goes through
- * the agent bridge instead, so an empty field is marked `data-agent-confirm` (see CapField).
+ * the agent bridge instead, where the field's `data-agent-confirm` asks the person (see CapField).
  */
 function capKeyDown(empty: boolean) {
   return (event: KeyboardEvent<HTMLInputElement>) => {
@@ -507,9 +507,10 @@ function capKeyDown(empty: boolean) {
 }
 
 /**
- * A spending cap: empty is no cap, $0 pauses the API. While empty, the input is `data-agent-confirm`: an agent's
- * `increment`/`decrement` steps from 0 (number-input-api.js:144, 167-176), so any agent change out of "No cap" needs
- * the person at the screen.
+ * A spending cap: empty is no cap, $0 pauses the API. The input is always `data-agent-confirm`, so any agent change
+ * needs the person at the screen: clearing a cap or raising it loosens the spend guard, and from empty an agent's
+ * `increment`/`decrement` steps from 0 (number-input-api.js:144, 167-176). The bridge reads the mark before each step
+ * and can't see the value it would set, so the mark doesn't depend on the value. The person's own typing never asks.
  */
 function CapField({
   label,
@@ -518,7 +519,7 @@ function CapField({
   onChange,
 }: {
   label: string
-  /** What an agent asks the person before setting this cap from empty. */
+  /** What an agent asks the person before changing this cap. */
   agentNote: string
   value: number | null
   onChange: (v: number | null) => void
@@ -532,7 +533,7 @@ function CapField({
           <NumberInputControl
             placeholder="No cap"
             onKeyDown={capKeyDown(empty)}
-            data-agent-confirm={empty ? agentNote : undefined}
+            data-agent-confirm={agentNote}
           />
         </NumberInputGroup>
       </NumberInput>
@@ -577,7 +578,18 @@ export function balanceBody(saved: ApiProvider | null, b: Balance): Pick<Provide
   return out
 }
 
-function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | null; open: boolean; onClose: () => void }) {
+function ProviderDialog({
+  editing,
+  open,
+  onClose,
+  takenIds = [],
+}: {
+  editing: ApiProvider | null
+  open: boolean
+  onClose: () => void
+  /** IDs already saved. Adding one of them would replace that API, so Add refuses it. */
+  takenIds?: readonly string[]
+}) {
   const [id, setId] = useState("")
   const [name, setName] = useState("")
   const [dialect, setDialect] = useState<Dialect>("openai_chat")
@@ -616,7 +628,14 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
   }, [open, editing])
 
   const finalId = editing ? editing.id : id.trim() || providerSlug(name)
-  const idError = !editing && finalId && !PROVIDER_ID.test(finalId) ? "Lowercase letters, digits, - and _; up to 64, starting with a letter or digit" : null
+  const idError =
+    editing || !finalId
+      ? null
+      : !PROVIDER_ID.test(finalId)
+        ? "Lowercase letters, digits, - and _; up to 64, starting with a letter or digit"
+        : takenIds.includes(finalId)
+          ? "An API with this ID already exists"
+          : null
 
   return (
     <Dialog
@@ -680,8 +699,8 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
             <FieldDescription>One per line: route model = upstream model</FieldDescription>
           </Field>
           <div className="form-row">
-            <CapField label="Daily cap, USD" agentNote="Sets a daily spending cap where there is none" value={daily} onChange={setDaily} />
-            <CapField label="Monthly cap, USD" agentNote="Sets a monthly spending cap where there is none" value={monthly} onChange={setMonthly} />
+            <CapField label="Daily cap, USD" agentNote="Changes the daily spending cap" value={daily} onChange={setDaily} />
+            <CapField label="Monthly cap, USD" agentNote="Changes the monthly spending cap" value={monthly} onChange={setMonthly} />
           </div>
           <div className="form-row">
             <Field>
@@ -752,7 +771,8 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
               disabled={!finalId || !!idError || !baseUrl.trim() || (!editing && !key.trim())}
               onClick={async () => {
                 setError(null)
-                // An emptied cap is sent as null so the router clears it.
+                // Edit sends an emptied cap as null so the router clears it. Add leaves an empty cap out, so adding
+                // with a saved ID can never clear that API's cap.
                 const body: ProviderBody = {
                   id: finalId,
                   name: name.trim() || finalId,
@@ -760,8 +780,8 @@ function ProviderDialog({ editing, open, onClose }: { editing: ApiProvider | nul
                   base_url: baseUrl.trim(),
                   api_keys: key.trim() ? [key.trim()] : [],
                   model_aliases: parseAliases(aliases),
-                  daily_cap_usd: daily ?? null,
-                  monthly_cap_usd: monthly ?? null,
+                  ...(editing || daily != null ? { daily_cap_usd: daily } : {}),
+                  ...(editing || monthly != null ? { monthly_cap_usd: monthly } : {}),
                   ...balanceBody(editing, balance),
                   // Always sent, so turning discovery off is saved too.
                   discovery: { enabled: discover, include: splitList(include), exclude: splitList(exclude), models_path: modelsPath.trim() || null },
@@ -794,8 +814,11 @@ const SPEND_CAP_SKIPS = new Set(["DAILY_SPEND_CAP", "MONTHLY_SPEND_CAP"])
 
 /**
  * The API row's status tag. A $0 cap is Paused: it stands in for "cap reached" (a $0 cap is always reached and never
- * rolls over, even when the other cap is the one that tripped) and for Healthy or no health yet. Disabled, a breaker
- * and degraded models keep their own tag, and the row adds Paused beside them.
+ * rolls over, even when the other cap is the one that tripped) and for Healthy or no health yet. Live health on an
+ * enabled API at a $0 cap always carries a spend-cap skip (pool.rs `peek_provider_available` checks caps right after
+ * Disabled), so Paused stands in for breaker and model tags too. Disabled keeps its own tag. Only health without a
+ * spend-cap skip keeps another tag and gets Paused beside it from the row: test fixtures with a breaker or degraded
+ * models, and the demo's keyless APIs (`NO_KEYS`).
  */
 export function breakerLabel(p: ApiProvider): { text: string; crit: boolean; title?: string; models?: string[]; paused?: boolean } {
   const h = p.health
@@ -869,7 +892,8 @@ export function pausedTitle(p: ApiProvider): string | undefined {
 
 export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
   const b = breakerLabel(p)
-  // Beside a tag that isn't Paused itself (a breaker, degraded models or another skip); never on a disabled API.
+  // Beside a tag that isn't Paused itself; never on a disabled API. Live $0-cap health always carries a spend-cap skip
+  // (see breakerLabel), so this only shows on health without one: fixtures and the demo's keyless APIs.
   const paused = p.enabled && !b.paused ? pausedTitle(p) : undefined
   const h = p.health
   const name = p.name || p.id
@@ -1096,7 +1120,12 @@ export function Accounts() {
       <AccountDrawer account={opened} cap={opened ? caps.get(opened.id) : undefined} now={now} onClose={() => setOpenId(null)} onSignin={startSignin} onRename={setRenaming} />
       <SigninDialog seed={signin} readiness={signinProviders.data?.providers ?? []} onClose={() => setSignin(null)} />
       <RenameDialog account={renaming} onClose={() => setRenaming(null)} />
-      <ProviderDialog open={provDialog.open} editing={provDialog.editing} onClose={() => setProvDialog({ open: false, editing: null })} />
+      <ProviderDialog
+        open={provDialog.open}
+        editing={provDialog.editing}
+        takenIds={providers.data?.providers.map((p) => p.id)}
+        onClose={() => setProvDialog({ open: false, editing: null })}
+      />
     </>
   )
 }

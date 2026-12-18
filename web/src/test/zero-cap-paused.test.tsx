@@ -4,6 +4,7 @@ import { createAgent } from "@ui-sdk/react/agent"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type { ApiProvider, ProviderHealth } from "../api/types"
+import { portalAgent } from "../lib/agent"
 import { Accounts, ProviderRow } from "../views/Accounts"
 import { stubFetchWithDemo, type Call } from "./fetch-demo"
 
@@ -153,14 +154,15 @@ describe("$0 cap means paused", () => {
   })
 })
 
-describe("an agent can't set a cap where there is none", () => {
+describe("an agent's change to a cap needs the person", () => {
   let approve = false
   const agent = createAgent({ allow: (step) => !step.confirm || approve })
   const base = { name: "Anthropic API", dialect: "anthropic_messages", base_url: "https://api.anthropic.com", api_keys: [], model_aliases: {} }
+  const seed = (fields: Record<string, unknown>) => demoFetch("PUT", "/api/providers/anthropic-api", { ...base, daily_cap_usd: null, monthly_cap_usd: null, ...fields })
 
   beforeEach(async () => {
     approve = false
-    await demoFetch("PUT", "/api/providers/anthropic-api", { ...base, daily_cap_usd: null, monthly_cap_usd: null })
+    await seed({})
   })
 
   async function openEdit() {
@@ -172,8 +174,16 @@ describe("an agent can't set a cap where there is none", () => {
     return { user, dlg: await screen.findByRole("dialog"), calls }
   }
   const entry = (label: string) => agent.snapshot().find((e) => !e.offPage && e.label === label)
+  const puts = (calls: Call[]) => calls.filter((c) => c.method === "PUT")
+  async function save(user: ReturnType<typeof userEvent.setup>, dlg: HTMLElement, calls: Call[]) {
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(puts(calls).length).toBe(1))
+    return puts(calls)[0]!.body as Record<string, unknown>
+  }
 
-  test.each(CAPS)("empty $label: an agent's increment and decrement need the person", async ({ label }) => {
+  const noteOf = (key: string) => `Changes the ${key === "daily_cap_usd" ? "daily" : "monthly"} spending cap`
+
+  test.each(CAPS)("empty $label: an agent's increment and decrement need the person", async ({ label, key }) => {
     const { dlg, calls } = await openEdit()
     const field = within(dlg).getByLabelText(label) as HTMLInputElement
     expect(field.value).toBe("")
@@ -181,21 +191,161 @@ describe("an agent can't set a cap where there is none", () => {
     for (const action of ["decrement", "increment"]) {
       const r = await agent.act({ steps: [{ ref: label, action }] })
       expect(r.ok, `${action} went through`).toBe(false)
+      expect(r.error?.message).toContain(noteOf(key))
       expect(field.value).toBe("")
     }
     expect(within(dlg).queryByText("Paused")).toBeNull()
     expect(calls.some((c) => c.method === "PUT")).toBe(false)
   })
 
-  test.each(CAPS)("once $label has a value, an agent steps it without asking", async ({ label }) => {
-    const { user, dlg } = await openEdit()
+  test.each(CAPS)("filled $label asks the person, naming the change", async ({ label, key }) => {
+    await seed({ [key]: 5 })
+    const { dlg } = await openEdit()
+    expect((within(dlg).getByLabelText(label) as HTMLInputElement).value).toBe("5")
+    expect(entry(label)?.confirm).toBe(noteOf(key))
+  })
+
+  // Clearing a cap (no limit) or raising it loosens the spend guard.
+  const LOOSEN: { name: string; step: { action: string; args?: unknown[] }; shown: string }[] = [
+    { name: "clear", step: { action: "setValue", args: [null] }, shown: "" },
+    { name: "increment", step: { action: "increment" }, shown: "5.01" },
+    { name: "raise", step: { action: "setValue", args: [50] }, shown: "50" },
+  ]
+  const LOOSEN_CASES = CAPS.flatMap((c) => LOOSEN.map((l) => ({ ...c, ...l })))
+
+  test.each(LOOSEN_CASES)("filled $label: an agent's $name is refused without the person, and Save keeps the cap", async ({ label, key, step }) => {
+    await seed({ [key]: 5 })
+    const { user, dlg, calls } = await openEdit()
     const field = within(dlg).getByLabelText(label) as HTMLInputElement
-    await user.click(field)
-    await user.keyboard("5")
-    expect(entry(label)?.confirm).toBeUndefined()
-    const r = await agent.act({ steps: [{ ref: label, action: "decrement" }] })
+    const r = await agent.act({ steps: [{ ref: label, ...step }] })
+    expect(r.ok, `${step.action} went through`).toBe(false)
+    expect(r.error?.message).toContain(noteOf(key))
+    expect(field.value).toBe("5")
+    expect(puts(calls)).toHaveLength(0)
+    const body = await save(user, dlg, calls)
+    expect(body[key]).toBe(5)
+  })
+
+  test.each(LOOSEN_CASES)("filled $label: with the person's yes, an agent's $name applies", async ({ label, key, step, shown }) => {
+    await seed({ [key]: 5 })
+    approve = true
+    const { user, dlg, calls } = await openEdit()
+    const field = within(dlg).getByLabelText(label) as HTMLInputElement
+    const r = await agent.act({ steps: [{ ref: label, ...step }] })
     expect(r.ok, r.error?.message).toBe(true)
-    await waitFor(() => expect(field.value).toBe("4.99"))
+    await waitFor(() => expect(field.value).toBe(shown))
+    const body = await save(user, dlg, calls)
+    expect(body[key]).toBe(shown === "" ? null : Number(shown))
+  })
+
+  test("the person's own typing never asks, and a typed cap still asks an agent", async () => {
+    const confirm = vi.fn(() => false)
+    vi.stubGlobal("confirm", confirm)
+    const { user, dlg, calls } = await openEdit()
+    const field = within(dlg).getByLabelText("Daily cap, USD") as HTMLInputElement
+    await user.click(field)
+    await user.keyboard("5{ArrowUp}")
+    expect(field.value).toBe("5.01")
+    expect(confirm).not.toHaveBeenCalled()
+    expect(entry("Daily cap, USD")?.confirm).toBe("Changes the daily spending cap")
+    const r = await agent.act({ steps: [{ ref: "Daily cap, USD", action: "decrement" }] })
+    expect(r.ok).toBe(false)
+    expect(r.error?.message).toContain("Changes the daily spending cap")
+    expect(field.value).toBe("5.01")
+    const body = await save(user, dlg, calls)
+    expect(body.daily_cap_usd).toBe(5.01)
+  })
+
+  test("the portal's own bridge asks the person in their words, and a no changes nothing", async () => {
+    const confirm = vi.fn(() => false)
+    vi.stubGlobal("confirm", confirm)
+    await seed({ daily_cap_usd: 5 })
+    const { user, dlg, calls } = await openEdit()
+    const field = within(dlg).getByLabelText("Daily cap, USD") as HTMLInputElement
+    const r = await portalAgent().act({ steps: [{ ref: "Daily cap, USD", action: "decrement" }] })
+    expect(confirm).toHaveBeenCalledWith("An agent wants to: Changes the daily spending cap. Allow?")
+    expect(r.ok).toBe(false)
+    expect(r.error?.message).toContain("Changes the daily spending cap")
+    expect(field.value).toBe("5")
+    expect(puts(calls)).toHaveLength(0)
+    const body = await save(user, dlg, calls)
+    expect(body.daily_cap_usd).toBe(5)
+  })
+
+  test("an agent can't clear a saved cap by adding an API with its ID", async () => {
+    await seed({ daily_cap_usd: 5 })
+    const calls = stubFetchWithDemo()
+    render(<Accounts />)
+    await screen.findByText("Anthropic API")
+    const filled = await agent.act({
+      steps: [
+        { ref: "Add API", action: "press" },
+        { ref: "Name", action: "setValue", args: ["Anthropic API"] },
+        { ref: "Base URL", action: "setValue", args: ["x"] },
+        { ref: "API key", action: "setValue", args: ["x"] },
+      ],
+    })
+    expect(filled.ok, filled.error?.message).toBe(true)
+    const dlg = await screen.findByRole("dialog")
+    expect(within(dlg).getByText("An API with this ID already exists")).toBeInTheDocument()
+    expect(within(dlg).getByRole("button", { name: "Add API" })).toBeDisabled()
+    const r = await agent.act({ steps: [{ ref: "dialog", action: "press", args: ["Add API"] }] })
+    expect(r.ok).toBe(false)
+    expect(calls.some((c) => c.method === "POST" && c.url === "/api/providers")).toBe(false)
+    const saved = (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === "anthropic-api")!
+    expect(saved.daily_cap_usd).toBe(5)
+  })
+})
+
+describe("Add API never replaces a saved API", () => {
+  async function openAdd() {
+    const calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    render(<Accounts />)
+    await screen.findByText("Anthropic API")
+    await user.click(screen.getByRole("button", { name: "Add API" }))
+    const dlg = await screen.findByRole("dialog")
+    await user.type(within(dlg).getByLabelText("Base URL"), "https://api.example.invalid/v1")
+    await user.type(within(dlg).getByLabelText("API key"), "x")
+    return { user, dlg, calls }
+  }
+  const posts = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.url === "/api/providers")
+
+  test("a new API with empty caps sends no cap fields", async () => {
+    const { user, dlg, calls } = await openAdd()
+    await user.type(within(dlg).getByLabelText("Name"), "Fresh API")
+    await user.click(within(dlg).getByRole("button", { name: "Add API" }))
+    await waitFor(() => expect(posts(calls)).toHaveLength(1))
+    const body = posts(calls)[0]!.body as Record<string, unknown>
+    expect(body.id).toBe("fresh-api")
+    expect("daily_cap_usd" in body).toBe(false)
+    expect("monthly_cap_usd" in body).toBe(false)
+    await demoFetch("DELETE", "/api/providers/fresh-api")
+  })
+
+  test("a cap typed while adding is sent, and only that one", async () => {
+    const { user, dlg, calls } = await openAdd()
+    await user.type(within(dlg).getByLabelText("Name"), "Capped API")
+    await user.type(within(dlg).getByLabelText("Monthly cap, USD"), "50")
+    await user.click(within(dlg).getByRole("button", { name: "Add API" }))
+    await waitFor(() => expect(posts(calls)).toHaveLength(1))
+    const body = posts(calls)[0]!.body as Record<string, unknown>
+    expect(body.monthly_cap_usd).toBe(50)
+    expect("daily_cap_usd" in body).toBe(false)
+    await demoFetch("DELETE", "/api/providers/capped-api")
+  })
+
+  test("typing an ID that's taken shows why and blocks Add", async () => {
+    const { user, dlg, calls } = await openAdd()
+    const submit = within(dlg).getByRole("button", { name: "Add API" })
+    await user.type(within(dlg).getByLabelText("ID"), "anthropic-api")
+    expect(within(dlg).getByText("An API with this ID already exists")).toBeInTheDocument()
+    expect(submit).toBeDisabled()
+    await user.click(submit)
+    expect(posts(calls)).toHaveLength(0)
+    await user.type(within(dlg).getByLabelText("ID"), "-2")
+    expect(within(dlg).queryByText("An API with this ID already exists")).toBeNull()
+    expect(submit).toBeEnabled()
   })
 })
 
@@ -289,7 +439,14 @@ describe("Paused tag in the API row", () => {
     expect(tags(p).map((x) => x.textContent)).toEqual(["Disabled"])
   })
 
-  test("a breaker or degraded models keep their tag, with Paused beside it", () => {
+  test("live $0-cap health carries a spend-cap skip, so Paused stands in for a breaker or degraded models", () => {
+    const skip = { available: false, skip_reason: "DAILY_SPEND_CAP" } as const
+    onlyPaused(provider({ daily_cap_usd: 0, health: health({ daily_cap_usd: 0, breaker: "open", ...skip }) }), "Daily cap $0")
+    const model_breakers = [{ model: "model-a", breaker: "open" as const, open_until: null, consecutive_failures: 3, probe_in_flight: false }]
+    onlyPaused(provider({ daily_cap_usd: 0, health: health({ daily_cap_usd: 0, model_breakers, ...skip }) }), "Daily cap $0")
+  })
+
+  test("on health without a spend-cap skip (fixtures, not live), a breaker or degraded models keep their tag, with Paused beside it", () => {
     const open = tags(provider({ daily_cap_usd: 0, health: health({ breaker: "open", available: false, skip_reason: "BREAKER_OPEN" }) }))
     expect(open.map((x) => x.textContent)).toEqual(["Breaker open", "Paused"])
     expect(open[0]).toHaveClass("tag-crit")
