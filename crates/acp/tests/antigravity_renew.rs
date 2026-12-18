@@ -1103,7 +1103,23 @@ async fn a_catalog_pass_lists_a_new_antigravity_model_through_the_acp_probe() {
     let (base, mock) = token_mock().await;
     let e = ag_env(&base);
     store(&e, "valid-at", "rt-1", expiring_in(3600));
-    use_probe_log(&e, HELIUM_LOG, &[]);
+    // The server's session/new offers Helium once per effort.
+    let opts = e.data_dir().join("ag-config-options.json");
+    std::fs::write(
+        &opts,
+        json!([{"id": "model", "category": "model", "options": [
+            {"value": "gemini-4-helium/high", "name": "Gemini 4 Helium (High)"},
+            {"value": "gemini-4-helium/low", "name": "Gemini 4 Helium (Low)"},
+            {"value": "gemini-4-neon"}
+        ]}])
+        .to_string(),
+    )
+    .unwrap();
+    use_probe_log(
+        &e,
+        HELIUM_LOG,
+        &["--mock-config-options".into(), opts.display().to_string()],
+    );
     let sync = catalog_sync_with(
         &e,
         AntigravityPoller::new(e.config.clone(), e.data_dir())
@@ -1134,6 +1150,7 @@ async fn a_catalog_pass_lists_a_new_antigravity_model_through_the_acp_probe() {
         .find(|r| r.model_id == "gemini-4-helium")
         .unwrap();
     assert_eq!(helium.display_name.as_deref(), Some("Gemini 4 Helium"));
+    assert_eq!(helium.efforts, vec!["low", "high"]);
     // Listed for routing, with no config edit.
     let cfg = e.config.current();
     assert!(

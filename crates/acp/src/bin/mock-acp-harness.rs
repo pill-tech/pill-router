@@ -71,8 +71,9 @@
 //! its `token` in `mock-auth-token`). `mock-modes` (JSON array of mode ids) is advertised
 //! as `modes.availableModes` from `session/new`, and `session/set_mode` records
 //! its `modeId` in `mock-set-mode`. `mock-config-options` (JSON array) is
-//! returned verbatim as `configOptions` from `session/new`, and
-//! `mock-session-models` (a JSON object) verbatim as its `models`;
+//! returned verbatim as `configOptions` from `session/new` (or the file
+//! named by `--mock-config-options <file>`, for a probe's throwaway home),
+//! and `mock-session-models` (a JSON object) verbatim as its `models`;
 //! `session/set_config_option` appends `<configId>=<value>` lines to
 //! `mock-set-config-option`, switches the session's model when the option is
 //! the model option (`category`/`id` `model`), and rejects values starting
@@ -146,8 +147,16 @@ fn banner() -> String {
     )
 }
 
+/// `--mock-config-options <file>`: read the `configOptions` from this file
+/// instead of `$HOME/mock-config-options` (a probe runs in a throwaway home).
+static CONFIG_OPTIONS_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 fn config_options() -> Option<Value> {
-    std::fs::read_to_string(home().join("mock-config-options"))
+    let path = CONFIG_OPTIONS_FILE
+        .get()
+        .cloned()
+        .unwrap_or_else(|| home().join("mock-config-options"));
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_array)
@@ -347,6 +356,9 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    if let Some(p) = flag("--mock-config-options") {
+        let _ = CONFIG_OPTIONS_FILE.set(PathBuf::from(p));
+    }
     let session_delay = flag("--mock-ag-delay-ms")
         .and_then(|v| v.parse::<u64>().ok())
         .map(std::time::Duration::from_millis);
