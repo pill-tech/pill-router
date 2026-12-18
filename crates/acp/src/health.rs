@@ -840,7 +840,8 @@ impl HealthMonitor {
     /// 1. a listed route serving it (an explicit route by name or alias, or
     ///    a discovered one): its harness model, or the name as given when
     ///    the route names none;
-    /// 2. a routed model serving it by name, ignoring case: as in 1;
+    /// 2. a routed model serving it by name, ignoring case: its harness
+    ///    model, or the route's own model name when the route names none;
     /// 3. a model id it serves: one a routed model serving it runs as, or
     ///    one its own model list ([`Self::catalogue`]) offers;
     /// 4. a name a wildcard route gives the account's provider (and this
