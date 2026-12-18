@@ -54,7 +54,7 @@ impl From<CoreError> for ControlError {
             CoreError::Compliance(m) => ControlError::Compliance(m),
             CoreError::NotFound(m) => ControlError::NotFound(m),
             CoreError::Invalid(m) | CoreError::Config(m) => ControlError::Invalid(m),
-            CoreError::AlreadyRunning(m) => ControlError::Conflict(m),
+            CoreError::AlreadyRunning(m) | CoreError::Conflict(m) => ControlError::Conflict(m),
             // Never echo storage/vault internals to callers.
             CoreError::Vault(_) => ControlError::Internal("vault operation failed".into()),
             CoreError::Storage(_) => ControlError::Internal("storage operation failed".into()),
