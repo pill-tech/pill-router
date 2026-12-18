@@ -725,6 +725,28 @@ async fn a_workspace_seat_probe_only_switches_to_gemini_models() {
         efforts_of(&e, "gemini-4-helium"),
         owned(&["low", "medium", "high"], "medium")
     );
+
+    // The health probe takes its candidates from these same rows: on the
+    // Workspace seat, Gemini only, although its list offers a Claude model.
+    let monitor = pill_router_acp::health::HealthMonitor::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.pool.clone(),
+        Arc::new(pill_router_acp::health::HarnessProber {
+            harness: e.harness.clone(),
+        }),
+    );
+    let acct = e.config.current().accounts[0].clone();
+    let own = monitor.catalogue(&acct);
+    assert!(own.iter().any(|m| m == "gemini-4-helium"), "{own:?}");
+    assert!(own.iter().all(|m| m.contains("gemini")), "{own:?}");
+    match monitor.probe_model(&acct).unwrap() {
+        pill_router_acp::ProbeModels::Candidates(c) => {
+            assert!(c.iter().any(|m| m == "gemini-4-helium"), "{c:?}");
+            assert!(c.iter().all(|m| m.contains("gemini")), "{c:?}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A quota poll's probe (no model switches) and every routed `session/new`
