@@ -318,7 +318,9 @@ impl RequestShape {
 /// on the route's upstream model (`model` is the canonical name), as
 /// [`api_retry_at`] does for one it tried: concurrent failures count once
 /// toward a lock but each toward the breaker. Only ever later, never
-/// earlier.
+/// earlier. A locked provider paused by a $0 spend cap is never, as
+/// [`admit_retry_at`] says for one the pool refused: its lock ending
+/// brings nothing back.
 pub(crate) fn skipped_floor(
     state: &ProxyState,
     cfg: &RouterConfig,
@@ -338,6 +340,7 @@ pub(crate) fn skipped_floor(
         }
         let provider = key.strip_prefix("api:").and_then(|id| cfg.api_provider(id));
         let at = match (*at, provider) {
+            (RetryAt::At(_), Some(p)) if paused_by_cap(p) => RetryAt::Never,
             (RetryAt::At(t), Some(p)) => RetryAt::At(
                 state
                     .pool
@@ -7487,6 +7490,11 @@ mod tests {
             [api_providers.breaker]
             failure_threshold = 1
             cooldown_secs = 60
+            [[api_providers]]
+            id = "z"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            daily_cap_usd = 0.0
             "#,
         )
         .unwrap();
@@ -7531,6 +7539,17 @@ mod tests {
         assert_eq!(floor(&[("api:p", RetryAt::At(late))], &all), Some(late));
         // A breaker on another upstream model is no reason to wait.
         assert_eq!(floor(&[("api:q", RetryAt::At(t))], &all), Some(t));
+        // A lock on a provider paused by a $0 cap is ignored: its end
+        // brings nothing back.
+        assert_eq!(floor(&[("api:z", RetryAt::At(t))], &all), None);
+        let early = now + ChronoDuration::seconds(1);
+        assert_eq!(
+            floor(
+                &[("api:z", RetryAt::At(early)), ("acct:a", RetryAt::At(t))],
+                &all
+            ),
+            Some(t)
+        );
         // Never and Unknown stay as they are; an account is untouched.
         assert_eq!(floor(&[("api:p", RetryAt::Never)], &all), None);
         assert_eq!(
@@ -7558,7 +7577,6 @@ mod tests {
             ),
             Some(t)
         );
-        let early = now + ChronoDuration::seconds(1);
         assert_eq!(
             floor(
                 &[("acct:b", RetryAt::At(early)), ("acct:a", RetryAt::At(t))],

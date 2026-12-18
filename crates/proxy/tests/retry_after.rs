@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::post;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, Utc};
 use common::*;
 use futures::StreamExt;
 use parking_lot::Mutex;
@@ -715,29 +715,51 @@ async fn a_spend_cap_counts_only_on_recorded_spend() {
 }
 
 /// A $0 spend cap pauses its provider: no roll-over ever brings it back, so
-/// it counts as never (as a disabled one does) and names no time. Ten
-/// seconds before UTC midnight, a reached $5 daily cap says 10; a $0 one,
-/// or a reached $5 daily cap beside a $0 monthly one, says nothing.
+/// it counts as never (as a disabled one does) and names no time. A second
+/// provider locked for 20s sets the floor. Ten seconds before UTC midnight,
+/// a reached $5 daily cap says 10; a $0 one, or a reached $5 daily cap
+/// beside a $0 monthly one, leaves the lock's 20. So does a $0 monthly cap
+/// ten seconds before the UTC month turns.
 #[tokio::test]
 async fn a_zero_spend_cap_never_names_the_next_day() {
-    let tomorrow = (Utc::now().date_naive() + Duration::days(1))
+    let today = Utc::now().date_naive();
+    let tomorrow = (today + Duration::days(1))
         .and_hms_opt(0, 0, 0)
         .unwrap()
         .and_utc();
     // Keep clear of month-end, so only the daily roll-over is 10s away.
-    let tomorrow = if tomorrow.format("%d").to_string() == "01" {
+    let tomorrow = if tomorrow.day() == 1 {
         tomorrow + Duration::days(1)
     } else {
         tomorrow
     };
-    for (caps, want) in [
-        ("daily_cap_usd = 5.0", Some((10, 10000))),
-        ("daily_cap_usd = 0.0", None),
-        ("monthly_cap_usd = 0.0", None),
-        ("daily_cap_usd = 5.0\nmonthly_cap_usd = 0.0", None),
+    let next_month = (today.with_day(1).unwrap() + Months::new(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    for (roll, caps, want) in [
+        (tomorrow, "daily_cap_usd = 5.0", Some((10, 10000))),
+        (tomorrow, "daily_cap_usd = 0.0", Some((20, 20000))),
+        (tomorrow, "monthly_cap_usd = 0.0", Some((20, 20000))),
+        (
+            tomorrow,
+            "daily_cap_usd = 5.0\nmonthly_cap_usd = 0.0",
+            Some((20, 20000)),
+        ),
+        (next_month, "monthly_cap_usd = 0.0", Some((20, 20000))),
     ] {
-        let (h, clock) = api_env(&[("capped", "http://127.0.0.1:9", caps)]);
-        clock.set(tomorrow - secs(10));
+        let (h, clock) = api_env(&[
+            ("capped", "http://127.0.0.1:9", caps),
+            ("q", "http://127.0.0.1:9", ""),
+        ]);
+        clock.set(roll - secs(10));
+        h.router.observe_rejection(
+            &format!("api:q:{MODEL}"),
+            LockKind::Transient,
+            Some(secs(20)),
+            None,
+            "429",
+        );
         h.state
             .ledger
             .record(&UsageRecord {
@@ -751,7 +773,7 @@ async fn a_zero_spend_cap_never_names_the_next_day() {
             .unwrap();
         let (st, hd, body) = ask(&h).await;
         assert_all_failed(st, &body);
-        assert_eq!(hint(&hd), want, "{caps}");
+        assert_eq!(hint(&hd), want, "{caps} at {roll}");
     }
 }
 
