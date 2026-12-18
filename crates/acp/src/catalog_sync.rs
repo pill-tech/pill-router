@@ -1670,6 +1670,48 @@ mod tests {
         assert!(parse_session_models(&json!({"sessionId": "s"})).is_empty());
     }
 
+    /// A model option left on `default` (or blank) falls back to ACP's
+    /// `models.currentModelId`: the separate effort option still lands on
+    /// the session's real current model.
+    #[test]
+    fn a_default_model_option_falls_back_to_the_current_model_id() {
+        let created = |current: &str| {
+            json!({"sessionId": "s",
+            "models": {"currentModelId": "gemini-4-neon", "availableModels": [
+                {"modelId": "gemini-4-neon"}, {"modelId": "gemini-4-helium"}
+            ]},
+            "configOptions": [
+                {"id": "model", "category": "model", "currentValue": current, "options": [
+                    {"value": "default"}, {"value": "gemini-4-neon"}, {"value": "gemini-4-helium"}
+                ]},
+                {"id": "thinking_level", "category": "thought_level", "currentValue": "high",
+                 "options": [{"value": "low"}, {"value": "high"}]}
+            ]})
+        };
+        for current in ["default", "  ", "DEFAULT"] {
+            let c = created(current);
+            assert_eq!(
+                crate::probe::current_model(&c).as_deref(),
+                Some("gemini-4-neon"),
+                "{current:?}"
+            );
+            let m = parse_session_models(&c);
+            let get = |id: &str| m.iter().find(|e| e.model_id == id).unwrap();
+            assert_eq!(
+                get("gemini-4-neon").efforts,
+                vec!["low", "high"],
+                "{current:?}"
+            );
+            assert!(get("gemini-4-helium").efforts.is_empty(), "{current:?}");
+        }
+        // A named option still wins over `models.currentModelId`.
+        let c = created("gemini-4-helium");
+        assert_eq!(
+            crate::probe::current_model(&c).as_deref(),
+            Some("gemini-4-helium")
+        );
+    }
+
     #[test]
     fn a_separate_effort_option_describes_the_current_model_only() {
         // agy's shape: bare ids, the effort in a `thinking_level` option.

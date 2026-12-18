@@ -259,21 +259,19 @@ pub fn advertised_models(created: &Value) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The model a `session/new` (or `session/set_config_option`) answer says
-/// the session is on: its model option's `currentValue`, else ACP's
-/// `models.currentModelId` (not the `default` placeholder).
+/// The model a `session/new` result says the session is on: its model
+/// option's `currentValue`, else ACP's `models.currentModelId`, each taken
+/// only when it names a model (not blank, not the `default` placeholder),
+/// so an option left on `default` still finds the model in `models`.
 pub fn current_model(created: &Value) -> Option<String> {
-    config_option(created, "model")
-        .and_then(|opt| opt.get("currentValue"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            created
-                .pointer("/models/currentModelId")
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-        .map(str::to_string)
+    let named = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+            .map(str::to_string)
+    };
+    named(config_option(created, "model").and_then(|opt| opt.get("currentValue")))
+        .or_else(|| named(created.pointer("/models/currentModelId")))
 }
 
 /// Whether `advertised` offers `model`: the same id (ignoring case), also
