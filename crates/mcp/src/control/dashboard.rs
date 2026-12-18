@@ -26,6 +26,7 @@ use pill_router_planner::{
 
 use pill_router_proxy::SkipReason;
 use pill_router_proxy::canonical::is_plan_exclusion_reason;
+use pill_router_proxy::engine::admit_retry_at;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
 
@@ -418,11 +419,13 @@ impl ControlPlane {
         }
     }
 
-    /// When the router would next admit a target it skipped: the time the
-    /// router itself recorded for it (`RetryAt::At`), so a lock on only
-    /// this model, or several exhausted windows, read exactly as routing
-    /// reads them. `None` when the router knows no time (never, or unknown)
-    /// or that time has passed.
+    /// When the router would next admit a target it skipped: the router
+    /// plan's own `RetryAt::At` (`skipped_retry`), so a lock on only this
+    /// model, or several exhausted windows, read as the plan reads them. The
+    /// proxy's `Retry-After` can put a locked API further out, to the end of
+    /// an open breaker on its model, and this does not count that. `None`
+    /// when the router knows no time (never, or unknown) or that time has
+    /// passed.
     fn router_skip_resets_at(
         &self,
         report: &pill_router_proxy::RouteTestReport,
@@ -435,22 +438,28 @@ impl ControlPlane {
         }
     }
 
-    /// When an API provider the pool skipped for a reached spend cap is
-    /// under its caps again, if known.
+    /// When the pool would next admit an API provider it skipped for an
+    /// open breaker on the route's upstream model or a reached spend cap:
+    /// the engine's own [`admit_retry_at`], the time behind the router's
+    /// `Retry-After`. `None` when that time is unknown, never or has passed.
     fn pool_skip_resets_at(
         &self,
         cfg: &RouterConfig,
+        model: &str,
         id: &str,
         code: &str,
     ) -> Option<DateTime<Utc>> {
         let reason = match code {
+            "BREAKER_OPEN" => SkipReason::BreakerOpen,
             "DAILY_SPEND_CAP" => SkipReason::DailyCap,
             "MONTHLY_SPEND_CAP" => SkipReason::MonthlyCap,
             _ => return None,
         };
-        self.proxy
-            .pool
-            .cap_resets_at(cfg.api_provider(id)?, &reason, self.clock.now())
+        let p = cfg.api_provider(id)?;
+        match admit_retry_at(&self.proxy, p, p.upstream_model(model), &reason) {
+            RetryAt::At(t) if t > self.clock.now() => Some(t),
+            _ => None,
+        }
     }
 
     /// Route preview built from a read-only route test plus live capacity.
@@ -491,7 +500,7 @@ impl ControlPlane {
         }
         for tier in &report.api_tiers {
             for (id, code) in &tier.pool_skipped {
-                let resets_at = self.pool_skip_resets_at(cfg, id, code);
+                let resets_at = self.pool_skip_resets_at(cfg, &report.model, id, code);
                 push_skip(pill_router_core::routing::api_key(id), code, resets_at);
             }
         }

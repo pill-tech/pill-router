@@ -608,6 +608,66 @@ async fn route_preview_dates_exhausted_windows_by_the_latest_reset() {
 }
 
 #[tokio::test]
+async fn route_preview_dates_an_open_breaker_as_the_router_does() {
+    let h = harness().await;
+    set_cc_quota(&h, 0.0, 100.0);
+    // The API serves the model under another upstream name, so the breaker
+    // is keyed on that name: dating it by the canonical name finds none.
+    h.services
+        .config
+        .update(|c| {
+            c.api_providers[0]
+                .model_aliases
+                .insert("claude-opus-5-5".into(), "mock-opus-upstream".into());
+            Ok(())
+        })
+        .unwrap();
+    let p = h
+        .services
+        .config
+        .current()
+        .api_provider("mock")
+        .unwrap()
+        .clone();
+    let upstream = p.upstream_model("claude-opus-5-5").to_string();
+    assert_eq!(upstream, "mock-opus-upstream");
+    let api = &h.services.proxy.pool;
+    let mock_skip = |v: &Value| find(&v["skipped"], "target", "api:mock").clone();
+
+    // The upstream said this model is out of credit: the pool skips the API
+    // until the breaker ends, the time the router's 503 Retry-After uses.
+    api.trip_credit_breaker(&p, &upstream, Some(Duration::seconds(120)));
+    let until = api.breaker_open_until("mock", &upstream).unwrap();
+    for v in [
+        send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[]))
+            .await
+            .body,
+        tool(&h, "route_preview", json!({"model": "claude-opus-5-5"}))
+            .await
+            .1,
+    ] {
+        let skip = mock_skip(&v);
+        assert_eq!(skip["reason"], "BREAKER_OPEN");
+        assert_eq!(skip["plain_reason"], "Circuit open");
+        assert_eq!(resets_at(&skip), until, "{skip}");
+    }
+
+    // A $0 cap pauses the provider behind its breaker: nothing to wait for.
+    h.services
+        .config
+        .update(|c| {
+            c.api_providers[0].daily_cap_usd = Some(0.0);
+            Ok(())
+        })
+        .unwrap();
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    let skip = mock_skip(&r.body);
+    assert_eq!(skip["reason"], "DAILY_SPEND_CAP");
+    assert_eq!(skip["plain_reason"], "Paused");
+    assert!(skip["resets_at"].is_null(), "{skip}");
+}
+
+#[tokio::test]
 async fn forecast_horizons_filters_and_legacy_shape() {
     let h = harness().await;
     set_cc_quota(&h, 20.0, 40.0);

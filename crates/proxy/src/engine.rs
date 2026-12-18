@@ -5017,15 +5017,19 @@ fn api_retry_at(state: &ProxyState, p: &ApiProviderConfig, upstream_model: &str)
 }
 
 /// When an API provider the pool refused to admit can serve again: an open
-/// breaker's end (unknown while a half-open probe is in flight), the next
-/// UTC day or month for a spend cap that recorded spend alone has reached
-/// (unknown when in-flight reservations make up the difference), never when
+/// breaker's end (unknown while a half-open probe is in flight), the later
+/// roll-over of the caps recorded spend has reached
+/// ([`cap_resets_at`](crate::pool::ApiProviderPool::cap_resets_at); unknown
+/// when in-flight reservations make up the difference), never when
 /// disabled. A $0 (or negative) spend cap means paused: it blocks after
 /// every roll-over, so a cap refusal on a provider with either cap at $0 is
 /// never, whichever cap the pool named. `SkipReason::NoKeys` is mapped to
 /// never but the pool never builds it: a keyless provider is admitted, fails
-/// without a lock and then counts as unknown through [`api_retry_at`].
-fn admit_retry_at(
+/// without a lock and then counts as unknown through `api_retry_at`.
+///
+/// Public so the dashboard's route preview dates a pool skip by the same
+/// rule as the `Retry-After` on the router's 503.
+pub fn admit_retry_at(
     state: &ProxyState,
     p: &ApiProviderConfig,
     upstream_model: &str,
