@@ -63,7 +63,8 @@ the ACP harness cannot take over), the router skips the remaining Claude Code HT
 without locking them and still fails over to any configured API provider tier; when no non-OAuth
 target can serve, it returns a non-retryable `400` (`x-pill-router-error: oauth_terse_429_unsupported`,
 `x-should-retry: false`), or a retryable `503` (which may carry `Retry-After` and
-`retry-after-ms`) if a fallback provider is only temporarily unavailable. A real quota rejection
+`retry-after-ms`) if a fallback provider is only temporarily unavailable. An API provider paused by
+a $0 spend cap counts as unavailable for good, like a disabled one. A real quota rejection
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
 usual lock and failover apply.
 

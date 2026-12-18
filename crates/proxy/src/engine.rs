@@ -5188,7 +5188,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // A target other than a Claude Code HTTP OAuth account failed for now
     // (it was locked, ran empty, or was skipped as out of service), so a
     // retry may succeed: a refused request then still ends in a retryable
-    // 503, never a 400.
+    // 503, never a 400. An API provider the pool refused with no retry time
+    // at all (paused by a $0 spend cap) does not count.
     let mut other_retryable = false;
     // The subscription account this request moves off, for the account
     // switch event: the session's account that could not serve, else the
@@ -5414,12 +5415,15 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     let admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
-                            retry.note(admit_retry_at(state, p, upstream_model, &reason));
+                            let at = admit_retry_at(state, p, upstream_model, &reason);
+                            retry.note(at);
                             if is_sticky {
                                 engine.note_sticky_fail(RouteSwitchReason::FailoverExhausted);
                             }
                             last = format!("provider `{id}` skipped: {}", reason.as_str());
-                            other_retryable = true;
+                            // A provider that can never serve again (paused
+                            // by a $0 cap, or disabled) gives a retry nothing.
+                            other_retryable |= at != RetryAt::Never;
                             continue;
                         }
                     };
@@ -5515,13 +5519,21 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // nothing else could serve it: no other target failed only for now, and
     // none that could take the request (an API provider, or another
     // provider's HTTP OAuth account) was skipped by the plan as out of
-    // service. A retry would only be refused again: a non-retryable 400. The
-    // refusal itself is already recorded, so nothing more is.
+    // service. An API provider a $0 spend cap pauses is no such target even
+    // when the plan skipped it as locked: like a disabled one, no wait
+    // brings it back. A retry would only be refused again: a non-retryable
+    // 400. The refusal itself is already recorded, so nothing more is.
     if claude_oauth_transport_refused
         && !other_retryable
         && !tool_capable_skips(&cfg, &skipped, &chain)
             .iter()
-            .any(|(key, _)| !is_claude_code_account(&cfg, key))
+            .any(|(key, _)| {
+                !is_claude_code_account(&cfg, key)
+                    && !key
+                        .strip_prefix("api:")
+                        .and_then(|id| cfg.api_provider(id))
+                        .is_some_and(paused_by_cap)
+            })
     {
         return oauth_transport_refused_response(client, &ctx.model, client_tools);
     }
