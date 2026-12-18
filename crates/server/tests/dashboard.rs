@@ -577,6 +577,17 @@ async fn route_preview_dates_exhausted_windows_by_the_latest_reset() {
 async fn route_preview_dates_an_open_breaker_as_the_router_does() {
     let h = harness().await;
     set_cc_quota(&h, 0.0, 100.0);
+    // The API serves the model under another upstream name, so the breaker
+    // is keyed on that name: dating it by the canonical name finds none.
+    h.services
+        .config
+        .update(|c| {
+            c.api_providers[0]
+                .model_aliases
+                .insert("claude-opus-5-5".into(), "mock-opus-upstream".into());
+            Ok(())
+        })
+        .unwrap();
     let p = h
         .services
         .config
@@ -585,6 +596,7 @@ async fn route_preview_dates_an_open_breaker_as_the_router_does() {
         .unwrap()
         .clone();
     let upstream = p.upstream_model("claude-opus-5-5").to_string();
+    assert_eq!(upstream, "mock-opus-upstream");
     let api = &h.services.proxy.pool;
     let mock_skip = |v: &Value| find(&v["skipped"], "target", "api:mock").clone();
 

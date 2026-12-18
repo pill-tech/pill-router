@@ -419,11 +419,13 @@ impl ControlPlane {
         }
     }
 
-    /// When the router would next admit a target it skipped: the time the
-    /// router itself recorded for it (`RetryAt::At`), so a lock on only
-    /// this model, or several exhausted windows, read exactly as routing
-    /// reads them. `None` when the router knows no time (never, or unknown)
-    /// or that time has passed.
+    /// When the router would next admit a target it skipped: the router
+    /// plan's own `RetryAt::At` (`skipped_retry`), so a lock on only this
+    /// model, or several exhausted windows, read as the plan reads them. The
+    /// proxy's `Retry-After` can put a locked API further out, to the end of
+    /// an open breaker on its model, and this does not count that. `None`
+    /// when the router knows no time (never, or unknown) or that time has
+    /// passed.
     fn router_skip_resets_at(
         &self,
         report: &pill_router_proxy::RouteTestReport,

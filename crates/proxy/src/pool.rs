@@ -606,7 +606,7 @@ impl ApiProviderPool {
     /// A $0 (or negative) cap is reached by any spend, so this still returns
     /// a roll-over time for it, though no roll-over frees a paused provider.
     /// Callers must check for a pause first (`paused_by_cap` in the engine,
-    /// `preview_paused` in the dashboard) and report no time for it.
+    /// before its `admit_retry_at` calls this) and report no time for it.
     pub fn cap_resets_at(
         &self,
         p: &ApiProviderConfig,
