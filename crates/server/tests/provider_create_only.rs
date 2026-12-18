@@ -206,3 +206,35 @@ async fn two_posts_of_one_new_id_at_once_add_it_once() {
         1
     );
 }
+
+#[tokio::test]
+async fn an_empty_key_is_refused_before_anything_is_saved_so_a_retry_adds() {
+    let h = harness().await;
+    let cfg_before = config_text(&h);
+    let mut body = fresh_body("retry");
+    body["api_keys"] = json!([""]);
+
+    let r = send(&h.app, json_req("POST", "/api/providers", body, &[])).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "invalid_request", "{}", r.text);
+    assert_eq!(
+        r.body["error"]["message"], "api key must not be empty",
+        "{}",
+        r.text
+    );
+    assert!(
+        providers(&h).await.iter().all(|p| p["id"] != "retry"),
+        "the refused API was listed"
+    );
+    assert_eq!(config_text(&h), cfg_before, "config file changed");
+    assert!(h.services.config.current().api_provider("retry").is_none());
+
+    // The same ID with a real key now adds (no 409).
+    let r = send(
+        &h.app,
+        json_req("POST", "/api/providers", fresh_body("retry"), &[]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(provider(&h, "retry").await["keys"].as_array().unwrap().len(), 1);
+}

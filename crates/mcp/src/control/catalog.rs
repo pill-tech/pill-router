@@ -807,6 +807,12 @@ impl ControlPlane {
         let u: Upsert =
             serde_json::from_value(args).map_err(|e| ControlError::Invalid(e.to_string()))?;
         validate_resource_id("api provider", &u.id)?;
+        // Refuse an empty key before the config write: the vault step after
+        // it would refuse it anyway, but by then the API is saved and a
+        // retried add hits a 409.
+        if u.api_keys.iter().any(SecretString::is_empty) {
+            return Err(ControlError::Invalid("api key must not be empty".into()));
+        }
         let id = u.id.clone();
         self.config.update(|c| {
             let existing = c.api_providers.iter().position(|p| p.id == u.id);

@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useState } from "react"
+import { type KeyboardEvent, useEffect, useRef, useState } from "react"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@ui-sdk/react/dialog"
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
@@ -609,6 +609,12 @@ function ProviderDialog({
   const [error, setError] = useState<string | null>(null)
   // An ID the router said is saved (409) though the list here didn't have it yet.
   const [serverTaken, setServerTaken] = useState<string | null>(null)
+  const idInput = useRef<HTMLInputElement>(null)
+  // After a 409 the Add button turns off, so move focus to the ID: once the
+  // "already exists" line has rendered, its aria-describedby is read out.
+  useEffect(() => {
+    if (serverTaken) idInput.current?.focus()
+  }, [serverTaken])
 
   useEffect(() => {
     if (!open) return
@@ -673,6 +679,7 @@ function ProviderDialog({
               <Field invalid={!!idError}>
                 <FieldLabel>ID</FieldLabel>
                 <Input
+                  ref={idInput}
                   className="mono"
                   value={id}
                   onValueChange={(v) => setId(v.slice(0, 64))}

@@ -22,6 +22,7 @@ const TYPED_KEY = "sk-typed-key-0000aaaa"
 const TAKEN = "An API with this ID already exists"
 
 const posts = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.url === "/api/providers")
+const listLoads = (calls: Call[]) => calls.filter((c) => c.method === "GET" && c.url === "/api/providers").length
 const saved = async (id: string) => (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === id)
 
 // Each test renders Accounts and types a whole form (3-6s on CI), past vitest's 5s default.
@@ -56,14 +57,17 @@ describe("Add with an ID the stale list doesn't have yet", { timeout: 20_000 }, 
 
   async function addHits409() {
     const o = await openAdd()
+    const loadsBefore = listLoads(o.calls)
     await o.user.click(o.submit)
     await waitFor(() => expect(within(o.dlg).getByText(TAKEN)).toBeInTheDocument())
     expect(posts(o.calls)).toHaveLength(1)
+    // The 409 reloads the list: a GET after the click, not just the first load.
+    await waitFor(() => expect(listLoads(o.calls)).toBeGreaterThan(loadsBefore))
     return o
   }
 
   test("a 409 shows the ID line, keeps every typed field and the dialog, and changes nothing saved", async () => {
-    const { dlg, submit, calls } = await addHits409()
+    const { dlg, submit } = await addHits409()
     expect(submit).toBeDisabled()
     expect(screen.getByRole("dialog")).toBe(dlg)
     expect(within(dlg).getByLabelText("ID")).toHaveValue(STALE)
@@ -75,8 +79,10 @@ describe("Add with an ID the stale list doesn't have yet", { timeout: 20_000 }, 
     expect(toastMock).not.toHaveBeenCalledWith("API added", undefined)
     expect(toastMock).not.toHaveBeenCalled()
     expect(toastMock.error).not.toHaveBeenCalled()
-    // The list reloads.
-    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.url === "/api/providers").length).toBeGreaterThan(1))
+    // Add turned off, so focus moves to the ID, which describes itself as taken.
+    const idField = within(dlg).getByLabelText("ID")
+    await waitFor(() => expect(idField).toHaveFocus())
+    expect(idField).toHaveAccessibleDescription(TAKEN)
     const s = (await saved(STALE))!
     expect(s.base_url).toBe(SAVED_URL)
     expect(s.name).toBe("Stale API")
