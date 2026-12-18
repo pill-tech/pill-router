@@ -875,8 +875,9 @@ export interface ProviderHealth {
 }
 
 /**
- * Body of `POST /api/providers` and `PUT /api/providers/{id}`. A cap set to `null` clears it;
- * a cap left out keeps its saved value.
+ * Body of `POST /api/providers` and `PUT /api/providers/{id}`. POST adds only (409 `conflict` if the ID is saved);
+ * PUT adds or updates, like the `api_provider_upsert` tool. A cap set to `null` clears it; a cap left out keeps its
+ * saved value.
  */
 export interface ProviderBody {
   id: string

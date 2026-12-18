@@ -18,9 +18,18 @@ use pill_router_core::events::{
 use pill_router_core::grants::ConsumeMode;
 use pill_router_core::routing::{ModelRoute, RouteTier, RoutingPriority, account_key};
 use pill_router_core::usage::UsageTotals;
-use pill_router_core::{ApiDialect, SecretString, SubscriptionProvider};
+use pill_router_core::{ApiDialect, CoreError, SecretString, SubscriptionProvider};
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
+
+/// How an API provider save treats a saved ID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveMode {
+    /// Add, or update the saved API.
+    Upsert,
+    /// Add only; a saved ID is a conflict.
+    CreateOnly,
+}
 
 /// For `Option<Option<T>>` update fields with `#[serde(default)]`: an omitted
 /// field stays `None` (keep), JSON `null` becomes `Some(None)` (clear) and a
@@ -750,7 +759,19 @@ impl ControlPlane {
         Ok(json!({ "providers": providers }))
     }
 
+    /// MCP `api_provider_upsert` and `PUT /api/providers/{id}`: add the API,
+    /// or update it if the ID is saved.
     pub async fn api_provider_upsert(&self, args: Value) -> Result<Value, ControlError> {
+        self.api_provider_save(args, SaveMode::Upsert).await
+    }
+
+    /// `POST /api/providers`: add only. A saved ID is a 409 `conflict` and
+    /// nothing is changed (config, keys, credit state, preview).
+    pub async fn api_provider_create(&self, args: Value) -> Result<Value, ControlError> {
+        self.api_provider_save(args, SaveMode::CreateOnly).await
+    }
+
+    async fn api_provider_save(&self, args: Value, mode: SaveMode) -> Result<Value, ControlError> {
         #[derive(Deserialize)]
         struct Upsert {
             id: String,
@@ -789,6 +810,14 @@ impl ControlPlane {
         let id = u.id.clone();
         self.config.update(|c| {
             let existing = c.api_providers.iter().position(|p| p.id == u.id);
+            // Checked under the config write lock, so two adds of one ID (or
+            // an add racing an upsert) cannot both write.
+            if mode == SaveMode::CreateOnly && existing.is_some() {
+                return Err(CoreError::Conflict(format!(
+                    "api provider `{}` already exists; change it with PUT /api/providers/{}",
+                    u.id, u.id
+                )));
+            }
             let mut p = match existing {
                 Some(i) => c.api_providers[i].clone(),
                 None => ApiProviderConfig {

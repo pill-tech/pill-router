@@ -21,6 +21,10 @@ pub enum CoreError {
     NotFound(String),
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// The thing being created already exists (e.g. an add-only save hit a
+    /// saved ID).
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 }

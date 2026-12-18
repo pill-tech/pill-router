@@ -86,7 +86,7 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
             post(account_health).get(account_health_get),
         )
         .route("/api/accounts/{id}/probe", post(account_probe))
-        .route("/api/providers", get(providers).post(provider_upsert))
+        .route("/api/providers", get(providers).post(provider_create))
         .route(
             "/api/providers/{id}",
             axum::routing::put(provider_put).delete(provider_delete),
@@ -346,12 +346,14 @@ async fn providers(State(s): State<AdminState>) -> Response {
     respond(s.control.api_provider_list().await)
 }
 
-async fn provider_upsert(State(s): State<AdminState>, Json(body): Json<Value>) -> Response {
+/// `POST /api/providers`: add only (409 `conflict` on a saved ID). Updates go
+/// through `PUT /api/providers/{id}`.
+async fn provider_create(State(s): State<AdminState>, Json(body): Json<Value>) -> Response {
     let body = match object_body(body) {
         Ok(b) => b,
         Err(r) => return r,
     };
-    respond(s.control.api_provider_upsert(body).await)
+    respond(s.control.api_provider_create(body).await)
 }
 
 async fn provider_put(

@@ -5,7 +5,7 @@ import { Input } from "@ui-sdk/react/input"
 import { NumberInput, NumberInputControl, NumberInputGroup } from "@ui-sdk/react/number-input"
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from "@ui-sdk/react/password-input"
 import { Textarea } from "@ui-sdk/react/textarea"
-import { del, errorMessage, isDemo, patch, post, put } from "../api/client"
+import { ApiError, del, errorMessage, isDemo, patch, post, put } from "../api/client"
 import type {
   Account,
   AccountCapacity,
@@ -588,8 +588,8 @@ function ProviderDialog({
   open: boolean
   onClose: () => void
   /**
-   * IDs already saved. Adding one of them would replace that API, so Add refuses it. Undefined means the list hasn't
-   * loaded (still loading, or the load failed), so no ID can be checked and Add stays off until it's in.
+   * IDs already saved, so Add refuses them up front (the router refuses them too, with a 409). Undefined means the
+   * list hasn't loaded (still loading, or the load failed), so no ID can be checked and Add stays off until it's in.
    */
   takenIds: readonly string[] | undefined
 }) {
@@ -607,6 +607,8 @@ function ProviderDialog({
   const [exclude, setExclude] = useState("")
   const [modelsPath, setModelsPath] = useState("")
   const [error, setError] = useState<string | null>(null)
+  // An ID the router said is saved (409) though the list here didn't have it yet.
+  const [serverTaken, setServerTaken] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -628,6 +630,7 @@ function ProviderDialog({
     setExclude((editing?.discovery?.exclude ?? []).join(", "))
     setModelsPath(editing?.discovery?.models_path ?? "")
     setError(null)
+    setServerTaken(null)
   }, [open, editing])
 
   const finalId = editing ? editing.id : id.trim() || providerSlug(name)
@@ -637,7 +640,7 @@ function ProviderDialog({
       ? null
       : !PROVIDER_ID.test(finalId)
         ? "Lowercase letters, digits, - and _; up to 64, starting with a letter or digit"
-        : takenIds?.includes(finalId)
+        : takenIds?.includes(finalId) || serverTaken === finalId
           ? "An API with this ID already exists"
           : null
 
@@ -691,8 +694,8 @@ function ProviderDialog({
             <Pick label="Dialect" showLabel value={dialect} items={DIALECTS.map((d) => ({ value: d, label: dialectName[d] }))} onChange={(v) => setDialect(v as Dialect)} />
             <Field>
               <FieldLabel>Base URL</FieldLabel>
-              {/* This URL gets the key typed in this form, and saved keys too: in Edit this API's, in Add those of any
-                  saved API with the same ID, which Add replaces. So an agent's change asks the person in both. */}
+              {/* This URL gets the key typed in this form, and in Edit this API's saved keys too, so an agent's change
+                  asks the person. */}
               <Input
                 className="mono"
                 type="url"
@@ -792,8 +795,7 @@ function ProviderDialog({
               disabled={!finalId || !!idError || idsUnknown || !baseUrl.trim() || (!editing && !key.trim())}
               onClick={async () => {
                 setError(null)
-                // Edit sends an emptied cap as null so the router clears it. Add leaves an empty cap out, so adding
-                // with a saved ID can never clear that API's cap.
+                // Edit sends an emptied cap as null so the router clears it. Add leaves an empty cap out.
                 const body: ProviderBody = {
                   id: finalId,
                   name: name.trim() || finalId,
@@ -815,6 +817,12 @@ function ProviderDialog({
                   notifyOk(editing ? "API saved" : "API added")
                   onClose()
                 } catch (e) {
+                  if (!editing && e instanceof ApiError && e.status === 409) {
+                    // Saved since the list loaded: show it on the ID, keep everything typed, reload the list.
+                    setServerTaken(finalId)
+                    invalidate()
+                    return
+                  }
                   setError(errorMessage(e))
                 }
               }}

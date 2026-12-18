@@ -2558,6 +2558,8 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       throw invalid("Priority must be a whole number from -2,147,483,648 to 2,147,483,647")
     }
     let p = state.providers.find((x) => x.id === id)
+    // Like the router: POST adds only; PUT adds or updates.
+    if (p && method === "POST") throw new ApiError(409, "conflict", `api provider \`${id}\` already exists; change it with PUT /api/providers/${id}`)
     if (!p) {
       p = seedProvider({ id, name: String(b.name ?? id), dialect: b.dialect as ApiProvider["dialect"], base_url: String(b.base_url), daily: null, monthly: null, today: 0, month: 0, ttft: 0, aliases: {}, hint: "" })
       p.keys = []
