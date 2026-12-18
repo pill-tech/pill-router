@@ -841,6 +841,28 @@ async fn an_explicit_probe_model_runs_exactly_and_only_when_the_plan_includes_it
             ProbeModels::Exact("gemini-4-carbon-high".into()),
         ]
     );
+    // A route serving it that names no harness model runs the model as
+    // routed (never the harness's own choice in its place).
+    let fx2 = fixture(
+        vec![(account("cc-r", SubscriptionProvider::ClaudeCode, ""), None)],
+        |c| {
+            let mut r = route("claude-opus-x", SubscriptionProvider::ClaudeCode);
+            if let TierTarget::SubscriptionPool { harness_model, .. } = &mut r.tiers[0].target {
+                *harness_model = None;
+            }
+            c.models = vec![r];
+        },
+    );
+    fx2.monitor
+        .probe_now_on("cc-r", TRIGGER_MANUAL, Some("claude-opus-x"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx2.prober.calls.lock()[0].2,
+        ProbeModels::Exact("claude-opus-x".into())
+    );
+    // ...but it is no automatic candidate (its harness picks the model).
+    assert_eq!(candidates(&fx2, "cc-r"), ProbeModels::HarnessDefault);
     // One the plan includes but the account does not serve is refused
     // (never swapped for another model).
     assert_eq!(

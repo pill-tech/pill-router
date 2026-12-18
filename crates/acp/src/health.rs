@@ -42,7 +42,7 @@ use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, record, summary_account_health,
 };
 use pill_router_core::quota::{PLAN_NOT_INCLUDED, is_workspace_plan_tier, with_plan_exclusions};
-use pill_router_core::routing::{ModelPoolRouter, account_key};
+use pill_router_core::routing::{ModelPoolRouter, TierTarget, account_key};
 use pill_router_core::{AccountConfig, ConfigStore, CoreResult, Database, SubscriptionProvider};
 
 use crate::account_identity::META_WORKSPACE_DOMAIN;
@@ -766,15 +766,43 @@ impl HealthMonitor {
     }
 
     /// (canonical, harness model) of each routed model serving `acct` that
-    /// its plan includes, in route order.
+    /// its plan includes and that names its harness model, in route order.
     fn served_models(&self, acct: &AccountConfig) -> Vec<(String, String)> {
+        self.routes_serving(acct)
+            .into_iter()
+            .filter_map(|(c, hm)| Some((c, hm?)))
+            .collect()
+    }
+
+    /// (canonical, harness model if the route names one) of each routed
+    /// model serving `acct` that its plan includes, in route order. An
+    /// explicit route naming no harness model serves it too (on the
+    /// harness's own choice).
+    fn routes_serving(&self, acct: &AccountConfig) -> Vec<(String, Option<String>)> {
         let cfg = self.config.current();
         self.pool
             .effective_models(&cfg)
             .into_iter()
             .filter_map(|r| {
-                let hm = r.route.harness_model_for(acct)?;
-                (!hm.trim().is_empty()).then_some((r.route.model.clone(), hm))
+                let hm = r.route.tiers.iter().find_map(|t| match &t.target {
+                    TierTarget::SubscriptionPool {
+                        provider,
+                        accounts,
+                        harness_model,
+                    } if *provider == acct.provider
+                        && (accounts.is_empty() || accounts.iter().any(|a| a == &acct.id)) =>
+                    {
+                        Some(
+                            harness_model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty())
+                                .map(str::to_string),
+                        )
+                    }
+                    _ => None,
+                })?;
+                Some((r.route.model.clone(), hm))
             })
             .filter(|(canonical, _)| self.plan_allows(acct, canonical))
             .collect()
@@ -795,14 +823,16 @@ impl HealthMonitor {
         if !discovered_model_id_ok(m) {
             return Err(ProbeRefusal::ModelNotAllowed(String::new()));
         }
-        let served = self.served_models(acct);
-        if let Some((_, hm)) = served.iter().find(|(c, _)| c.eq_ignore_ascii_case(m)) {
-            return Ok(ProbeModels::Exact(hm.clone()));
+        let routes = self.routes_serving(acct);
+        if let Some((c, hm)) = routes.iter().find(|(c, _)| c.eq_ignore_ascii_case(m)) {
+            // Its harness model, or (a route naming none) the model as
+            // routed: never the harness's own choice in its place.
+            return Ok(ProbeModels::Exact(hm.clone().unwrap_or_else(|| c.clone())));
         }
         if !self.plan_allows(acct, m) {
             return Err(ProbeRefusal::ModelNotAllowed(m.to_string()));
         }
-        let harness_models: Vec<String> = served.into_iter().map(|(_, hm)| hm).collect();
+        let harness_models: Vec<String> = routes.into_iter().filter_map(|(_, hm)| hm).collect();
         if offers(&harness_models, m) || offers(&self.catalogue(acct), m) {
             Ok(ProbeModels::Exact(m.to_string()))
         } else {
