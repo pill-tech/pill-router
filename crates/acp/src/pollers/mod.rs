@@ -47,7 +47,7 @@ use async_trait::async_trait;
 use pill_router_core::catalog::DiscoveredEntry;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::BankedGrant;
-use pill_router_core::quota::QuotaBucket;
+use pill_router_core::quota::{AccountQuota, QuotaBucket};
 use pill_router_core::usage_study::{QuotaSample, QuotaSource};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
@@ -230,13 +230,16 @@ pub trait QuotaPoller: Send + Sync {
     }
 
     /// Ask the provider which models `account` can use now, for the model
-    /// catalog, without touching quota state. `Ok(None)` (the default): this
-    /// poller cannot list models actively, so they only arrive passively.
-    /// `Err` words reach the catalog refresh summary: no secrets.
+    /// catalog, without touching quota state. `quota` is the account's last
+    /// polled quota (read only, for the plan's exclusions). `Ok(None)` (the
+    /// default): this poller cannot list models actively, so they only
+    /// arrive passively. `Err` words reach the catalog refresh summary: no
+    /// secrets.
     async fn list_models(
         &self,
         _account: &AccountConfig,
         _credential: Option<&OAuthCredential>,
+        _quota: Option<AccountQuota>,
     ) -> Result<Option<ListedModels>, PollError> {
         Ok(None)
     }
