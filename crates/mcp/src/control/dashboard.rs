@@ -37,6 +37,24 @@ pub const SERIES_TOP_KEYS: usize = 8;
 /// Usage windows up to this many hours use hourly buckets, longer ones daily.
 pub const HOURLY_SERIES_MAX_HOURS: i64 = 168;
 
+/// A route preview's plain reason for a skipped target: an API provider held
+/// by a spend cap of $0 is deliberately paused (the portal's Paused tag),
+/// not waiting for spend to roll off; everything else reads as its code.
+fn preview_plain_reason(cfg: &RouterConfig, kind: &str, id: &str, code: &str) -> &'static str {
+    let spend_cap = matches!(code, "DAILY_SPEND_CAP" | "MONTHLY_SPEND_CAP");
+    let zero_cap = || {
+        cfg.api_providers
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| p.daily_cap_usd == Some(0.0) || p.monthly_cap_usd == Some(0.0))
+    };
+    if kind == "api" && spend_cap && zero_cap() {
+        "Paused"
+    } else {
+        plain_skip_reason(code)
+    }
+}
+
 /// Plain-English reason for a router or API-pool skip code.
 pub fn plain_skip_reason(code: &str) -> &'static str {
     let upper = code.to_ascii_uppercase();
@@ -446,7 +464,7 @@ impl ControlPlane {
                 "id": id,
                 "label": label,
                 "reason": code,
-                "plain_reason": plain_skip_reason(code),
+                "plain_reason": preview_plain_reason(cfg, kind, id, code),
                 "resets_at": self.skip_resets_at(&key, code),
             }));
         };

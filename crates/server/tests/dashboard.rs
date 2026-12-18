@@ -225,6 +225,71 @@ async fn route_preview_over_admin_api_and_mcp() {
 }
 
 #[tokio::test]
+async fn route_preview_reads_a_zero_spend_cap_as_paused() {
+    let h = harness().await;
+    set_cc_quota(&h, 0.0, 100.0);
+    let set_caps = |daily: Option<f64>, monthly: Option<f64>| {
+        h.services
+            .config
+            .update(|c| {
+                c.api_providers[0].daily_cap_usd = daily;
+                c.api_providers[0].monthly_cap_usd = monthly;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let mock_skip = |v: &Value| find(&v["skipped"], "target", "api:mock").clone();
+
+    // A $0 daily cap is a deliberate pause, with no reset to wait for.
+    set_caps(Some(0.0), None);
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let skip = mock_skip(&r.body);
+    assert_eq!(skip["reason"], "DAILY_SPEND_CAP");
+    assert_eq!(skip["plain_reason"], "Paused");
+    assert!(skip["resets_at"].is_null(), "{skip}");
+
+    // The same over MCP, for a $0 monthly cap.
+    set_caps(None, Some(0.0));
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    assert!(!err, "{t}");
+    let skip = mock_skip(&v);
+    assert_eq!(skip["reason"], "MONTHLY_SPEND_CAP");
+    assert_eq!(skip["plain_reason"], "Paused");
+    assert!(skip["resets_at"].is_null(), "{skip}");
+
+    // $5 spent today: a reached $5 daily cap is a cap, not a pause...
+    h.services
+        .control
+        .ledger
+        .record(&UsageRecord {
+            ts: Utc::now(),
+            model: "gpt-test".into(),
+            target: "api:mock".into(),
+            requests: 1,
+            api_equiv_usd: 5.0,
+            actual_api_usd: 5.0,
+            ..Default::default()
+        })
+        .unwrap();
+    set_caps(Some(5.0), None);
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    let skip = mock_skip(&r.body);
+    assert_eq!(skip["reason"], "DAILY_SPEND_CAP");
+    assert_eq!(skip["plain_reason"], "Spend cap reached");
+    assert!(skip["resets_at"].is_null(), "{skip}");
+
+    // ...but with a $0 monthly cap behind it the provider is paused, even
+    // though the daily cap is the one that tripped.
+    set_caps(Some(5.0), Some(0.0));
+    let (err, v, t) = tool(&h, "route_preview", json!({"model": "claude-opus-5-5"})).await;
+    assert!(!err, "{t}");
+    let skip = mock_skip(&v);
+    assert_eq!(skip["reason"], "DAILY_SPEND_CAP");
+    assert_eq!(skip["plain_reason"], "Paused");
+}
+
+#[tokio::test]
 async fn forecast_horizons_filters_and_legacy_shape() {
     let h = harness().await;
     set_cc_quota(&h, 20.0, 40.0);
