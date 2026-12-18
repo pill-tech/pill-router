@@ -550,3 +550,74 @@ async fn an_exact_model_is_neither_checked_against_the_list_nor_replaced() {
     assert_eq!(count(&e, "a1", "session/prompt"), 0);
     assert_closed(&e, "a1");
 }
+
+#[tokio::test]
+async fn a_refused_harness_default_gives_way_to_the_sessions_own_models() {
+    // The session opens on a default the sign-in cannot run (as a g1 seat
+    // on a stale default): its own listed models follow, lightest family
+    // first, never the refused default again.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "noauth-default");
+    advertise(
+        &e,
+        "a1",
+        "noauth-default",
+        &["claude-opus-x", "noauth-default", "claude-haiku-x"],
+    );
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("claude-haiku-x"));
+    assert_eq!(
+        lines(&e, "a1", "mock-set-config-option"),
+        vec!["model=claude-haiku-x".to_string()]
+    );
+    assert_eq!(count(&e, "a1", "session/prompt"), 2);
+    assert_closed(&e, "a1");
+
+    // The default counts as one of the three models.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "noauth-default");
+    advertise(
+        &e,
+        "a1",
+        "noauth-default",
+        &["noauth-default", "noauth-a", "noauth-b", "gemini-4-neon"],
+    );
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    assert_eq!(r.model.as_deref(), Some("noauth-b"));
+    assert_eq!(count(&e, "a1", "session/prompt"), 3);
+    assert_eq!(
+        lines(&e, "a1", "mock-set-config-option"),
+        vec!["model=noauth-a".to_string(), "model=noauth-b".to_string()]
+    );
+    assert_closed(&e, "a1");
+
+    // Nothing listed: the default's refusal stands.
+    let e = env("strict_priority");
+    write(&e, "a1", "mock-default-model", "noauth-default");
+    advertise(&e, "a1", "noauth-default", &["noauth-default"]);
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::ModelDisabled);
+    assert_eq!(r.model, None);
+    assert_eq!(count(&e, "a1", "session/prompt"), 1);
+    assert!(lines(&e, "a1", "mock-set-config-option").is_empty());
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
+async fn a_harness_default_failing_for_another_reason_is_not_replaced() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "quota_long");
+    advertise(
+        &e,
+        "a1",
+        "claude-opus-x",
+        &["claude-opus-x", "claude-haiku-x"],
+    );
+    let r = probe_account(&e.harness, &account(&e, "a1"), None, TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::Quota);
+    assert_eq!(r.model, None);
+    assert!(lines(&e, "a1", "mock-set-config-option").is_empty());
+    assert_closed(&e, "a1");
+}
