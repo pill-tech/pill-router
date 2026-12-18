@@ -582,13 +582,16 @@ function ProviderDialog({
   editing,
   open,
   onClose,
-  takenIds = [],
+  takenIds,
 }: {
   editing: ApiProvider | null
   open: boolean
   onClose: () => void
-  /** IDs already saved. Adding one of them would replace that API, so Add refuses it. */
-  takenIds?: readonly string[]
+  /**
+   * IDs already saved. Adding one of them would replace that API, so Add refuses it. Undefined means the list hasn't
+   * loaded (still loading, or the load failed), so no ID can be checked and Add stays off until it's in.
+   */
+  takenIds: readonly string[] | undefined
 }) {
   const [id, setId] = useState("")
   const [name, setName] = useState("")
@@ -628,12 +631,13 @@ function ProviderDialog({
   }, [open, editing])
 
   const finalId = editing ? editing.id : id.trim() || providerSlug(name)
+  const idsUnknown = !editing && takenIds === undefined
   const idError =
     editing || !finalId
       ? null
       : !PROVIDER_ID.test(finalId)
         ? "Lowercase letters, digits, - and _; up to 64, starting with a letter or digit"
-        : takenIds.includes(finalId)
+        : takenIds?.includes(finalId)
           ? "An API with this ID already exists"
           : null
 
@@ -675,7 +679,11 @@ function ProviderDialog({
                   autoComplete="off"
                   spellCheck={false}
                 />
-                {idError ? <FieldDescription>{idError}</FieldDescription> : null}
+                {idError ? (
+                  <FieldDescription>{idError}</FieldDescription>
+                ) : idsUnknown ? (
+                  <FieldDescription>Can't check this ID until the custom APIs load</FieldDescription>
+                ) : null}
               </Field>
             )}
           </div>
@@ -683,7 +691,18 @@ function ProviderDialog({
             <Pick label="Dialect" showLabel value={dialect} items={DIALECTS.map((d) => ({ value: d, label: dialectName[d] }))} onChange={(v) => setDialect(v as Dialect)} />
             <Field>
               <FieldLabel>Base URL</FieldLabel>
-              <Input className="mono" type="url" value={baseUrl} onValueChange={(v) => setBaseUrl(v)} placeholder="https://api.openai.com/v1…" autoComplete="off" spellCheck={false} />
+              {/* This URL gets the key typed in this form, and saved keys too: in Edit this API's, in Add those of any
+                  saved API with the same ID, which Add replaces. So an agent's change asks the person in both. */}
+              <Input
+                className="mono"
+                type="url"
+                value={baseUrl}
+                onValueChange={(v) => setBaseUrl(v)}
+                placeholder="https://api.openai.com/v1…"
+                autoComplete="off"
+                spellCheck={false}
+                data-agent-confirm="Changes where this API's keys are sent"
+              />
             </Field>
           </div>
           <Field>
@@ -721,12 +740,14 @@ function ProviderDialog({
               </NumberInput>
             </Field>
           </div>
+          {/* Spend is worked out from these prices, so a lower price lets more through every cap: an agent's change
+              asks the person, the same as a cap's. */}
           <div className="form-row">
             <Field>
               <FieldLabel>Input price, USD per 1M tokens</FieldLabel>
               <NumberInput value={balance.input} onValueChange={(v) => setBalance((b) => ({ ...b, input: v }))} min={0} step={PRICE_STEP} largeStep={PRICE_LARGE_STEP} format={PRICE_FORMAT}>
                 <NumberInputGroup>
-                  <NumberInputControl placeholder="0" onKeyDown={caretHomeEnd} />
+                  <NumberInputControl placeholder="0" onKeyDown={caretHomeEnd} data-agent-confirm="Changes the input price" />
                 </NumberInputGroup>
               </NumberInput>
             </Field>
@@ -734,7 +755,7 @@ function ProviderDialog({
               <FieldLabel>Output price, USD per 1M tokens</FieldLabel>
               <NumberInput value={balance.output} onValueChange={(v) => setBalance((b) => ({ ...b, output: v }))} min={0} step={PRICE_STEP} largeStep={PRICE_LARGE_STEP} format={PRICE_FORMAT}>
                 <NumberInputGroup>
-                  <NumberInputControl placeholder="0" onKeyDown={caretHomeEnd} />
+                  <NumberInputControl placeholder="0" onKeyDown={caretHomeEnd} data-agent-confirm="Changes the output price" />
                 </NumberInputGroup>
               </NumberInput>
             </Field>
@@ -768,7 +789,7 @@ function ProviderDialog({
             <Button
               type="submit"
               className="btn btn-inv"
-              disabled={!finalId || !!idError || !baseUrl.trim() || (!editing && !key.trim())}
+              disabled={!finalId || !!idError || idsUnknown || !baseUrl.trim() || (!editing && !key.trim())}
               onClick={async () => {
                 setError(null)
                 // Edit sends an emptied cap as null so the router clears it. Add leaves an empty cap out, so adding
@@ -1011,6 +1032,14 @@ export function Accounts() {
   useEffect(() => {
     if (signinOpen) reloadSigninProviders()
   }, [signinOpen, reloadSigninProviders])
+
+  // Another tab, an agent or a config reload can add an API: refresh the list whenever the API dialog opens, so Add
+  // checks the ID against what's saved now.
+  const provOpen = provDialog.open
+  const reloadProviders = providers.reload
+  useEffect(() => {
+    if (provOpen) reloadProviders()
+  }, [provOpen, reloadProviders])
 
   const groups = providerGroups(list)
   // The router's snapshot, with the accounts' own health applied (an excluded account never reads as ready or locked).

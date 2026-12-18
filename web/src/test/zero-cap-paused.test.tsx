@@ -273,6 +273,8 @@ describe("an agent's change to a cap needs the person", () => {
   })
 
   test("an agent can't clear a saved cap by adding an API with its ID", async () => {
+    // Even with the person's yes for the Base URL, the saved ID keeps Add off.
+    approve = true
     await seed({ daily_cap_usd: 5 })
     const calls = stubFetchWithDemo()
     render(<Accounts />)
@@ -291,6 +293,7 @@ describe("an agent's change to a cap needs the person", () => {
     expect(within(dlg).getByRole("button", { name: "Add API" })).toBeDisabled()
     const r = await agent.act({ steps: [{ ref: "dialog", action: "press", args: ["Add API"] }] })
     expect(r.ok).toBe(false)
+    expect(r.error?.message).toContain("is disabled now")
     expect(calls.some((c) => c.method === "POST" && c.url === "/api/providers")).toBe(false)
     const saved = (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === "anthropic-api")!
     expect(saved.daily_cap_usd).toBe(5)
