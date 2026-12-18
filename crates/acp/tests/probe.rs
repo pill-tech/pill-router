@@ -488,6 +488,32 @@ async fn a_turn_refusing_its_model_gives_way_to_the_next_candidate() {
 }
 
 #[tokio::test]
+async fn a_candidate_the_session_opened_on_is_selected_again_after_another_was_refused() {
+    // The session opens on the second candidate; the first is selected and
+    // its turn refused, so the second must be selected back, not assumed.
+    let e = env("strict_priority");
+    advertise(
+        &e,
+        "a1",
+        "gemini-4-neon-low",
+        &["noauth-flash-high", "gemini-4-neon-low"],
+    );
+    let models = candidates(&["noauth-flash-high", "gemini-4-neon-low"]);
+    let r = probe_account_with(&e.harness, &account(&e, "a1"), &models, TIMEOUT).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(
+        lines(&e, "a1", "mock-set-config-option"),
+        vec![
+            "model=noauth-flash-high".to_string(),
+            "model=gemini-4-neon-low".to_string()
+        ]
+    );
+    assert_eq!(count(&e, "a1", "session/prompt"), 2);
+    assert_closed(&e, "a1");
+}
+
+#[tokio::test]
 async fn at_most_three_models_are_tried() {
     let e = env("strict_priority");
     let models = candidates(&["noauth-1", "noauth-2", "noauth-3", "gemini-4-neon-low"]);

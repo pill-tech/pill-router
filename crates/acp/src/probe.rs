@@ -55,7 +55,7 @@ use crate::protocol::{
 };
 use crate::router::{
     HeadlessModeSelect, ModelSelect, ScratchDir, config_option, config_option_values,
-    headless_mode_select, model_select,
+    headless_mode_select, model_select_explicit,
 };
 
 /// What the probe asks the model.
@@ -341,6 +341,12 @@ async fn run_turn(
 
     let mut mode_set = false;
     let mut rx = None;
+    // The model the session is known to be on: the one its `session/new`
+    // result names, until a select moves it (or may have).
+    let mut on = config_option(&created, "model")
+        .and_then(|opt| opt.get("currentValue"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let provider = account.provider;
     loop {
         let model = queue.first().cloned();
@@ -353,6 +359,7 @@ async fn run_turn(
             &sid,
             &created,
             model.as_deref(),
+            &mut on,
             &mut mode_set,
             &mut rx,
             lease,
@@ -367,7 +374,8 @@ async fn run_turn(
     }
 }
 
-/// One model's turn on the probe session: select `model` (when given), set
+/// One model's turn on the probe session: select `model` (when given and
+/// the session is not known to be on it already; `on` tracks that), set
 /// the read-only mode (once per session), then run the prompt. `Err`
 /// carries the raw error text.
 #[allow(clippy::too_many_arguments)]
@@ -376,15 +384,21 @@ async fn attempt(
     sid: &str,
     created: &Value,
     model: Option<&str>,
+    on: &mut Option<String>,
     mode_set: &mut bool,
     rx: &mut Option<tokio::sync::mpsc::Receiver<ChildEvent>>,
     lease: &mut ProbeLease,
     provider: SubscriptionProvider,
 ) -> Result<(), String> {
-    if let Some(m) = model {
+    if let Some(m) = model
+        && on.as_deref() != Some(m)
+    {
+        // A failed select leaves the session on an unknown model.
+        *on = None;
         select_model(child, sid, created, m)
             .await
             .map_err(|e| e.message)?;
+        *on = Some(m.to_string());
     }
     if !std::mem::replace(mode_set, true)
         && let Some(mode) = headless_mode_select(created)
@@ -483,16 +497,17 @@ fn headless_answer(method: &str) -> Result<Value, RpcError> {
     }
 }
 
-/// Select `model` on the new session the way the router does: through the
+/// Select `model` on the session the way the router does: through the
 /// advertised model option when it offers `model`, else `session/set_model`,
 /// each falling back to the other once when the harness lacks the method.
+/// Always sent: the caller skips it when the session is on `model`.
 async fn select_model(
     child: &AcpChild,
     sid: &str,
     created: &Value,
     model: &str,
 ) -> Result<(), RpcError> {
-    match model_select(created, model) {
+    match model_select_explicit(created, model) {
         ModelSelect::AlreadySet => Ok(()),
         ModelSelect::ConfigOption { config_id } => {
             match set_option(child, sid, &config_id, model).await {

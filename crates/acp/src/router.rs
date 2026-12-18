@@ -145,14 +145,25 @@ pub enum ModelSelect {
 /// `configOptions` model option only when that option offers `model` as a
 /// value, else `session/set_model`.
 pub fn model_select(session_new: &Value, model: &str) -> ModelSelect {
+    if config_option(session_new, "model")
+        .and_then(|opt| opt.get("currentValue"))
+        .and_then(Value::as_str)
+        == Some(model)
+    {
+        return ModelSelect::AlreadySet;
+    }
+    model_select_explicit(session_new, model)
+}
+
+/// Like [`model_select`], but never [`ModelSelect::AlreadySet`]: for a
+/// session that may have moved off the model its `session/new` result
+/// names.
+pub(crate) fn model_select_explicit(session_new: &Value, model: &str) -> ModelSelect {
     let Some(opt) = config_option(session_new, "model") else {
         return ModelSelect::SetModel {
             fallback_config_id: None,
         };
     };
-    if opt.get("currentValue").and_then(Value::as_str) == Some(model) {
-        return ModelSelect::AlreadySet;
-    }
     match opt.get("id").and_then(Value::as_str) {
         Some(config_id) if config_option_values(opt).contains(&model) => {
             ModelSelect::ConfigOption {
