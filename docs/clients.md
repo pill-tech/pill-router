@@ -215,6 +215,19 @@ plane is open:
 export PILL_ROUTER_API_KEY='<api-key>'   # or pill-router when open
 ```
 
+### Web search
+
+Codex 0.179+ calls the provider's `alpha/search` for web search only on the built-in `openai`
+provider or a provider that declares it. Add to the `[model_providers.pill-router]` block above:
+
+```toml
+supports_standalone_web_search = true
+```
+
+The router sends the search to a Codex account signed in with HTTP OAuth or an OpenAI Responses
+API provider on the model's route. A route with neither answers `400`; see
+[SPEC.md](../SPEC.md#codex-web-search-v1alphasearch) for every status.
+
 ### MCP
 
 Streamable HTTP:

@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::dialect;
 use crate::engine::{Endpoint, RequestCtx, error_response, handle, json_response};
+use crate::oauth::CodexClientHeaders;
 use crate::state::ProxyState;
 
 /// Header marking a request private/unlogged.
@@ -100,6 +101,11 @@ async fn dispatch(
             .get("anthropic-beta")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
+        client_headers: if endpoint == Endpoint::Search {
+            CodexClientHeaders::from_headers(&headers)
+        } else {
+            CodexClientHeaders::default()
+        },
         caller,
         body: value,
     };
