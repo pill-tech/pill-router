@@ -25,6 +25,7 @@ pub struct ApiTierReport {
 /// Dry-run routing report. Contains no secrets.
 #[derive(Debug, Clone, Serialize)]
 pub struct RouteTestReport {
+    /// The route's canonical model (the name asked, for an unknown model).
     pub model: String,
     pub session: Option<String>,
     pub ok: bool,
@@ -107,16 +108,19 @@ fn route_test_with_cfg(
     match state.router.plan_readonly(cfg, model, key.as_ref()) {
         Err(e) => {
             let error = Some(e.to_string());
-            let (skipped, skipped_retry) = match e {
+            // A no-capacity plan names the route's canonical model, as a
+            // plan does; an unknown model has none, so it keeps the name asked.
+            let (model, skipped, skipped_retry) = match e {
                 pill_router_core::routing::RouteError::NoCapacity {
+                    model,
                     skipped,
                     skipped_retry,
                     ..
-                } => (skipped, skipped_retry),
-                _ => (Vec::new(), Vec::new()),
+                } => (model, skipped, skipped_retry),
+                _ => (model.to_string(), Vec::new(), Vec::new()),
             };
             RouteTestReport {
-                model: model.to_string(),
+                model,
                 session: session.map(str::to_string),
                 ok: false,
                 error,

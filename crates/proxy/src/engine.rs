@@ -315,16 +315,42 @@ impl RequestShape {
     }
 }
 
+/// When the router would next admit target `key`, which the plan skipped
+/// until `at` (its [`RoutePlan::skipped_retry`] time). The planner sees
+/// router locks only, so an API provider's lock time is raised to the end of
+/// its open breaker on the route's upstream model (`model` is the canonical
+/// name), as `api_retry_at` does for one it tried: concurrent failures
+/// count once toward a lock but each toward the breaker. Only ever later,
+/// never earlier. A locked provider paused by a $0 spend cap is never, as
+/// [`admit_retry_at`] says for one the pool refused: its lock ending brings
+/// nothing back. Any other target, or a time that is not `At`, is `at`.
+///
+/// Public so the dashboard's route preview dates a plan skip by the same
+/// rule as the `Retry-After` on the router's 503 (`skipped_floor`).
+pub fn skipped_retry_at(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    model: &str,
+    key: &str,
+    at: RetryAt,
+) -> RetryAt {
+    let provider = key.strip_prefix("api:").and_then(|id| cfg.api_provider(id));
+    match (at, provider) {
+        (RetryAt::At(_), Some(p)) if paused_by_cap(p) => RetryAt::Never,
+        (RetryAt::At(t), Some(p)) => RetryAt::At(
+            state
+                .pool
+                .breaker_open_until(&p.id, p.upstream_model(model))
+                .map_or(t, |b| b.max(t)),
+        ),
+        (at, _) => at,
+    }
+}
+
 /// The [`RetryFloor`] of the plan-skipped targets (`skipped_retry`, with
 /// each one's reason in `skipped`) that `keep(key, why)` accepts; the rest
-/// are dropped, not counted as never. The planner sees router locks only,
-/// so an API provider's lock time is raised to the end of its open breaker
-/// on the route's upstream model (`model` is the canonical name), as
-/// [`api_retry_at`] does for one it tried: concurrent failures count once
-/// toward a lock but each toward the breaker. Only ever later, never
-/// earlier. A locked provider paused by a $0 spend cap is never, as
-/// [`admit_retry_at`] says for one the pool refused: its lock ending
-/// brings nothing back.
+/// are dropped, not counted as never. Each is dated by
+/// [`skipped_retry_at`] (`model` is the canonical name).
 pub(crate) fn skipped_floor(
     state: &ProxyState,
     cfg: &RouterConfig,
@@ -342,18 +368,7 @@ pub(crate) fn skipped_floor(
         if !keep(key, why) {
             continue;
         }
-        let provider = key.strip_prefix("api:").and_then(|id| cfg.api_provider(id));
-        let at = match (*at, provider) {
-            (RetryAt::At(_), Some(p)) if paused_by_cap(p) => RetryAt::Never,
-            (RetryAt::At(t), Some(p)) => RetryAt::At(
-                state
-                    .pool
-                    .breaker_open_until(&p.id, p.upstream_model(model))
-                    .map_or(t, |b| b.max(t)),
-            ),
-            (at, _) => at,
-        };
-        floor.note(at);
+        floor.note(skipped_retry_at(state, cfg, model, key, *at));
     }
     floor
 }
