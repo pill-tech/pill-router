@@ -26,6 +26,7 @@ use pill_router_planner::{
 
 use pill_router_proxy::SkipReason;
 use pill_router_proxy::canonical::is_plan_exclusion_reason;
+use pill_router_proxy::engine::admit_retry_at;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
 
@@ -435,22 +436,28 @@ impl ControlPlane {
         }
     }
 
-    /// When an API provider the pool skipped for a reached spend cap is
-    /// under its caps again, if known.
+    /// When the pool would next admit an API provider it skipped for an
+    /// open breaker on the route's upstream model or a reached spend cap:
+    /// the engine's own [`admit_retry_at`], the time behind the router's
+    /// `Retry-After`. `None` when that time is unknown, never or has passed.
     fn pool_skip_resets_at(
         &self,
         cfg: &RouterConfig,
+        model: &str,
         id: &str,
         code: &str,
     ) -> Option<DateTime<Utc>> {
         let reason = match code {
+            "BREAKER_OPEN" => SkipReason::BreakerOpen,
             "DAILY_SPEND_CAP" => SkipReason::DailyCap,
             "MONTHLY_SPEND_CAP" => SkipReason::MonthlyCap,
             _ => return None,
         };
-        self.proxy
-            .pool
-            .cap_resets_at(cfg.api_provider(id)?, &reason, self.clock.now())
+        let p = cfg.api_provider(id)?;
+        match admit_retry_at(&self.proxy, p, p.upstream_model(model), &reason) {
+            RetryAt::At(t) if t > self.clock.now() => Some(t),
+            _ => None,
+        }
     }
 
     /// Route preview built from a read-only route test plus live capacity.
@@ -491,7 +498,7 @@ impl ControlPlane {
         }
         for tier in &report.api_tiers {
             for (id, code) in &tier.pool_skipped {
-                let resets_at = self.pool_skip_resets_at(cfg, id, code);
+                let resets_at = self.pool_skip_resets_at(cfg, &report.model, id, code);
                 push_skip(pill_router_core::routing::api_key(id), code, resets_at);
             }
         }
