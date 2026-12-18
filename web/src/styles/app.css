@@ -3338,6 +3338,9 @@ pre.snippet {
   gap: 4px;
   font-size: 13px;
 }
+.spend .tag {
+  justify-self: start;
+}
 .mgroups {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
