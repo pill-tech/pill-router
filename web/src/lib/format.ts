@@ -326,11 +326,12 @@ export function pausedTitle(p: Pick<CapFields, "daily_cap_usd" | "monthly_cap_us
 
 /**
  * A $0 cap is always reached and never rolls over, so its spend-cap skip reads Paused, with the caps at $0 as hover
- * text, even when the other cap is the one that tripped. Any other skip, a reached non-zero cap or a disabled API keeps
- * `skipReason`.
+ * text, even when the other cap is the one that tripped. So does a router lock from before the pause (`LOCKED*`), as
+ * the router's `route_preview` reads it. Any other skip, a reached non-zero cap or a disabled API keeps `skipReason`.
  */
 export function capSkip(p: CapFields | undefined, code: string): { text: string; title?: string; paused: boolean } {
-  const title = p?.enabled && SPEND_CAP_SKIPS.has(code) ? pausedTitle(p) : undefined
+  const held = SPEND_CAP_SKIPS.has(code) || code.startsWith("LOCKED")
+  const title = p?.enabled && held ? pausedTitle(p) : undefined
   return title ? { text: "Paused", title, paused: true } : { text: skipReason(code), paused: false }
 }
 

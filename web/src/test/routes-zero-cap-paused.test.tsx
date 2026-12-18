@@ -1,8 +1,8 @@
 import { cleanup, render, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, describe, expect, test, vi } from "vitest"
-import { demoFetch } from "../api/demo"
-import type { ApiProvider, ProviderHealth, RoutePreview, RouteTestReport, RouteTier } from "../api/types"
+import { accountRetryAt, capResetsAt, demoFetch } from "../api/demo"
+import type { Account, ApiProvider, ProviderHealth, QuotaBucket, RoutePreview, RouteTestReport, RouteTier } from "../api/types"
 import { capSkip } from "../lib/format"
 import { Routes, TierMembers, routeSkips } from "../views/Routes"
 import { stubFetchWithDemo } from "./fetch-demo"
@@ -105,12 +105,20 @@ describe("Routes tier rows: a $0 cap reads Paused", () => {
 })
 
 describe("capSkip", () => {
-  test("only an enabled API's spend-cap skip with a $0 cap is Paused", () => {
+  test("only an enabled API's spend-cap or lock skip with a $0 cap is Paused", () => {
     expect(capSkip(provider({ daily_cap_usd: 0 }), "MONTHLY_SPEND_CAP")).toEqual({ text: "Paused", title: "Daily cap $0", paused: true })
     expect(capSkip(provider({ daily_cap_usd: 0 }), "BREAKER_OPEN")).toEqual({ text: "Breaker open", paused: false })
     expect(capSkip(provider({ daily_cap_usd: 0, enabled: false }), "DAILY_SPEND_CAP")).toEqual({ text: "Daily cap reached", paused: false })
     expect(capSkip(provider({ daily_cap_usd: 5 }), "DAILY_SPEND_CAP")).toEqual({ text: "Daily cap reached", paused: false })
     expect(capSkip(undefined, "DAILY_SPEND_CAP")).toEqual({ text: "Daily cap reached", paused: false })
+  })
+
+  test("a router lock from before the pause reads Paused on an enabled $0-cap API, as route_preview does", () => {
+    expect(capSkip(provider({ daily_cap_usd: 0 }), "LOCKED:Hard:Quota exhausted")).toEqual({ text: "Paused", title: "Daily cap $0", paused: true })
+    expect(capSkip(provider({ monthly_cap_usd: 0 }), "LOCKED:Transient")).toEqual({ text: "Paused", title: "Monthly cap $0", paused: true })
+    expect(capSkip(provider({ daily_cap_usd: 5 }), "LOCKED:Hard:Quota exhausted")).toEqual({ text: "Out of quota", paused: false })
+    expect(capSkip(provider({ daily_cap_usd: 5 }), "LOCKED:Transient")).toEqual({ text: "Cooling down", paused: false })
+    expect(capSkip(provider({ daily_cap_usd: 0, enabled: false }), "LOCKED:Transient")).toEqual({ text: "Cooling down", paused: false })
   })
 })
 
@@ -184,6 +192,43 @@ describe("Routes test: Skipped reads Paused for a $0-cap API", () => {
   })
 })
 
+describe("Routes test: a $0-cap API under an older router lock reads Paused", () => {
+  const providers = [
+    provider({ id: "zero", name: "Zero API", daily_cap_usd: 0 }),
+    provider({ id: "five", name: "Five API", daily_cap_usd: 5 }),
+    provider({ id: "ten", name: "Ten API", monthly_cap_usd: 10 }),
+  ]
+  // The router lists a locked API in `skipped` under `api:<id>`.
+  const report: RouteTestReport = {
+    model: "claude-opus-5-5",
+    session: null,
+    ok: true,
+    error: null,
+    affinity: { decision: "none" },
+    chain: ["acct:cc-max-3"],
+    selected: "acct:cc-max-3",
+    plan: null,
+    skipped: [
+      ["api:zero", "LOCKED:Hard:Quota exhausted"],
+      ["api:five", "LOCKED:Transient"],
+      ["api:ten", "LOCKED:Hard:Quota exhausted"],
+    ],
+    api_tiers: [],
+  }
+
+  test("Paused for the $0 cap, the lock's own words otherwise", async () => {
+    stubFetchWithDemo({ "POST /api/route/test": report, "GET /api/providers": { providers } })
+    window.history.replaceState(null, "", "/routes?model=claude-opus-5-5")
+    const user = userEvent.setup()
+    render(<Routes />)
+    await user.click(await screen.findByRole("button", { name: "Test route" }, { timeout: 5000 }))
+    const list = within((await screen.findByText("Skipped", { selector: "dt" })).nextElementSibling as HTMLElement)
+    expect(list.getAllByText(/·/).map((el) => el.parentElement!.textContent)).toEqual(["Zero API · Paused", "Five API · Cooling down", "Ten API · Out of quota"])
+    expect(list.getByText("Zero API", { exact: false }).querySelector(".mu")).toHaveAttribute("title", "Daily cap $0")
+    expect(list.getByText("Five API", { exact: false }).querySelector(".mu")).not.toHaveAttribute("title")
+  })
+})
+
 describe("demo matches the router for a $0-cap API", () => {
   const base = { name: "Anthropic API", dialect: "anthropic_messages", base_url: "https://api.anthropic.com", api_keys: [], model_aliases: {} }
   const seed = (caps: Partial<ApiProvider>) => demoFetch("PUT", "/api/providers/anthropic-api", { ...base, daily_cap_usd: 40, monthly_cap_usd: 600, ...caps })
@@ -196,13 +241,96 @@ describe("demo matches the router for a $0-cap API", () => {
     expect(r.api_tiers.flatMap((t) => t.pool_skipped)).toContainEqual(["anthropic-api", "DAILY_SPEND_CAP"])
   })
 
+  // Mid-month, as in the router's `tests/dashboard.rs`. The seeded API has spent $15.40 today and $182.60 this month.
+  const now = "2027-02-14T10:00:00Z"
+  const midnight = "2027-02-15T00:00:00.000Z"
+  const firstOfMonth = "2027-03-01T00:00:00.000Z"
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   test.each([
-    [{ daily_cap_usd: 0 }, "Paused"],
-    [{ monthly_cap_usd: 0 }, "Paused"],
-    [{ daily_cap_usd: 10 }, "Spend cap reached"],
-  ] as const)("route preview at %o reads %s", async (caps, plain) => {
+    // A $0 cap never rolls over: Paused, with no reset time, even with a non-zero cap reached too.
+    [{ daily_cap_usd: 0 }, "DAILY_SPEND_CAP", "Paused", null],
+    [{ monthly_cap_usd: 0 }, "MONTHLY_SPEND_CAP", "Paused", null],
+    [{ daily_cap_usd: 0, monthly_cap_usd: 100 }, "DAILY_SPEND_CAP", "Paused", null],
+    // A reached non-zero cap is dated like the router: the later roll-over of the caps reached.
+    [{ daily_cap_usd: 10 }, "DAILY_SPEND_CAP", "Spend cap reached", midnight],
+    [{ monthly_cap_usd: 100 }, "MONTHLY_SPEND_CAP", "Spend cap reached", firstOfMonth],
+    [{ daily_cap_usd: 10, monthly_cap_usd: 100 }, "DAILY_SPEND_CAP", "Spend cap reached", firstOfMonth],
+  ] as const)("route preview at %o skips for %s, reads %s, resets at %s", async (caps, reason, plain, resets) => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(new Date(now))
     await seed(caps)
     const pv = await demoFetch<RoutePreview>("GET", "/api/route/preview?model=claude-opus-5-5")
-    expect(pv.skipped.find((x) => x.target === "api:anthropic-api")).toMatchObject({ kind: "api", reason: expect.stringMatching(/_SPEND_CAP$/), plain_reason: plain, resets_at: null })
+    expect(pv.skipped.find((x) => x.target === "api:anthropic-api")).toMatchObject({ kind: "api", reason, plain_reason: plain, resets_at: resets })
+  })
+
+  test("a cap reset is dated only for a reached cap, from the current day", () => {
+    const p = (caps: Partial<ApiProvider>, today: number, month: number) => provider({ ...caps, health: health({ ...caps, spend_today_usd: today, spend_month_usd: month }) })
+    const t = Date.parse("2026-12-31T22:30:00Z")
+    // New Year's Eve: both caps roll over at midnight.
+    expect(capResetsAt(p({ daily_cap_usd: 5, monthly_cap_usd: 5 }, 5, 5), "DAILY_SPEND_CAP", t)).toBe("2027-01-01T00:00:00.000Z")
+    expect(capResetsAt(p({ daily_cap_usd: 5, monthly_cap_usd: 5 }, 5, 5), "MONTHLY_SPEND_CAP", t)).toBe("2027-01-01T00:00:00.000Z")
+    // A named cap the recorded spend hasn't reached, a cap that isn't set, or another skip: no time.
+    expect(capResetsAt(p({ daily_cap_usd: 5, monthly_cap_usd: 50 }, 2, 60), "DAILY_SPEND_CAP", t)).toBeNull()
+    expect(capResetsAt(p({ daily_cap_usd: 5 }, 5, 60), "MONTHLY_SPEND_CAP", t)).toBeNull()
+    expect(capResetsAt(p({ daily_cap_usd: 5 }, 5, 5), "BREAKER_OPEN", t)).toBeNull()
+    expect(capResetsAt(undefined, "DAILY_SPEND_CAP", t)).toBeNull()
+  })
+})
+
+describe("demo dates a skipped account like the router", () => {
+  const now = Date.parse("2027-02-14T10:00:00Z")
+  const iso = (h: number) => new Date(now + h * 3_600_000).toISOString()
+  const b = (key: string, used: number, inH: number | null, over: Partial<QuotaBucket> = {}): QuotaBucket => ({
+    key,
+    used_pct: used,
+    resets_at: inH === null ? null : iso(inH),
+    allowance_of_weekly: null,
+    independent: false,
+    eligible: true,
+    ineligible_reason: null,
+    ...over,
+  })
+  const lock = (inH: number): Account["lock"] => ({ kind: "hard", rejected_at: iso(-1), until: iso(inH), reason: "Quota exhausted" })
+  const acct = (buckets: QuotaBucket[], l: Account["lock"] = null) => ({ buckets, lock: l })
+
+  test("the latest reset of every spent window", () => {
+    expect(accountRetryAt(acct([b("five_hour", 100, 2), b("seven_day", 40, 90)]), "gpt-6-astra", now, null)).toBe(iso(2))
+    expect(accountRetryAt(acct([b("five_hour", 100, 2), b("seven_day", 100, 90)]), "gpt-6-astra", now, null)).toBe(iso(90))
+    expect(accountRetryAt(acct([b("seven_day", 100, 30), b("spend_cap", 100, 200)]), "gpt-6-astra", now, null)).toBe(iso(200))
+  })
+
+  test("a lock outlasting the reset wins; a lock alone dates by its end", () => {
+    expect(accountRetryAt(acct([b("five_hour", 100, 2), b("seven_day", 40, 90)], lock(3)), "gpt-6-astra", now, null)).toBe(iso(3))
+    expect(accountRetryAt(acct([b("five_hour", 100, 4)], lock(3)), "gpt-6-astra", now, null)).toBe(iso(4))
+    expect(accountRetryAt(acct([b("five_hour", 20, 4)], lock(3)), "gpt-6-astra", now, null)).toBe(iso(3))
+  })
+
+  test("only the model's own family counts on a family account", () => {
+    const fam = [b("family_five_hour:gemini", 100, 1), b("family_seven_day:gemini", 100, 50), b("family_five_hour:claude_gpt", 100, 3), b("family_seven_day:claude_gpt", 40, 90)]
+    expect(accountRetryAt(acct(fam), "gemini-3-pro", now, null)).toBe(iso(50))
+    expect(accountRetryAt(acct(fam), "claude-opus-5-5", now, null)).toBe(iso(3))
+  })
+
+  test("no time when a spent window has no reset, or the plan doesn't serve the model", () => {
+    expect(accountRetryAt(acct([b("five_hour", 100, 2), b("seven_day", 100, null)], lock(3)), "gpt-6-astra", now, iso(2))).toBeNull()
+    expect(accountRetryAt(acct([b("family_seven_day:gemini", 100, 50, { eligible: false, ineligible_reason: "INELIGIBLE:GEMINI" })]), "gemini-3-pro", now, iso(50))).toBeNull()
+  })
+
+  test("a window whose reset has passed is fresh again", () => {
+    expect(accountRetryAt(acct([b("five_hour", 100, -1), b("seven_day", 100, 30)]), "gpt-6-astra", now, null)).toBe(iso(30))
+  })
+
+  test("route preview dates a spent family window by its own reset", async () => {
+    const { accounts } = await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
+    const reset = (id: string, key: string) => accounts.find((a) => a.id === id)?.buckets.find((x) => x.key === key)?.resets_at ?? null
+    const pv = await demoFetch<RoutePreview>("GET", "/api/route/preview?model=gemini-4-neon")
+    const skipAt = (id: string) => pv.skipped.find((x) => x.target === `acct:${id}`)?.resets_at ?? null
+    for (const [id, key] of [["ag-ultra-5", "family_five_hour:gemini"], ["ag-ultra-7", "family_seven_day:gemini"]] as const) {
+      expect(reset(id, key)).not.toBeNull()
+      expect(Date.parse(skipAt(id) ?? "")).toBe(Date.parse(reset(id, key)!))
+    }
   })
 })
