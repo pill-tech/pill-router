@@ -259,9 +259,9 @@ pub fn advertised_models(created: &Value) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The model a `session/new` result says the session is on: its model
-/// option's `currentValue`, else ACP's `models.currentModelId` (not the
-/// `default` placeholder).
+/// The model a `session/new` (or `session/set_config_option`) answer says
+/// the session is on: its model option's `currentValue`, else ACP's
+/// `models.currentModelId` (not the `default` placeholder).
 pub fn current_model(created: &Value) -> Option<String> {
     config_option(created, "model")
         .and_then(|opt| opt.get("currentValue"))

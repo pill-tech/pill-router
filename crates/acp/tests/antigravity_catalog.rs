@@ -604,9 +604,11 @@ async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() 
 async fn a_failed_probe_is_retried_on_the_next_background_pass() {
     let e = ag_env(&["ag1"]);
     store(&e, "ag1");
-    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-delay-ms", "2000"]);
+    // The probe server starts and logs `initialize` well within the 3 s
+    // budget, then holds `session/new` past it.
+    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-delay-ms", "10000"]);
     let sync = catalog_sync_with(&e, probe_only_poller(&e));
-    sync.set_acp_source_timeout(std::time::Duration::from_millis(500));
+    sync.set_acp_source_timeout(std::time::Duration::from_secs(3));
     let s = sync.refresh_background().await;
     assert_eq!(s.errors.len(), 1, "{s:?}");
     let spawned = || {
@@ -616,15 +618,64 @@ async fn a_failed_probe_is_retried_on_the_next_background_pass() {
             .count()
     };
     assert_eq!(spawned(), 1);
+    // A prompt server now (the methods log starts over).
+    use_agy_probe(&e, HELIUM_LOG, &[]);
     sync.set_acp_source_timeout(std::time::Duration::from_secs(20));
     let s = sync.refresh_background().await;
     assert!(s.errors.is_empty(), "{s:?}");
     assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
-    assert_eq!(spawned(), 2);
+    assert_eq!(spawned(), 1);
     // Listed now: the next background pass leaves it for the hour.
     let s = sync.refresh_background().await;
     assert!(s.refreshed_sources.is_empty(), "{s:?}");
-    assert_eq!(spawned(), 2);
+    assert_eq!(spawned(), 1);
+}
+
+/// Probes that keep failing back off: the first failure is retried on the
+/// next background pass, a second one in a row leaves the account out of
+/// the passes for two pass intervals; a manual refresh always probes, and
+/// once it lists the account, background passes leave it for the hour.
+#[tokio::test]
+async fn failing_probes_back_off_and_a_manual_refresh_always_probes() {
+    let e = ag_env(&["ag1"]);
+    store(&e, "ag1");
+    use_probe_log(&e, "Launching browser login flow\n", &[]);
+    let sync = catalog_sync_with(&e, probe_only_poller(&e));
+    sync.set_acp_source_timeout(std::time::Duration::from_secs(20));
+    let probed = |s: &pill_router_acp::RefreshSummary| {
+        s.errors.iter().any(|r| r.source_id == "ag1")
+            || s.refreshed_sources.iter().any(|r| r.source_id == "ag1")
+    };
+    // First failure, then retried on the next pass: a second failure.
+    for _ in 0..2 {
+        let s = sync.refresh_background().await;
+        assert_eq!(s.errors.len(), 1, "{s:?}");
+        assert_eq!(s.errors[0].message, "account needs to sign in");
+    }
+    // Two in a row: the next pass leaves it alone.
+    let s = sync.refresh_background().await;
+    assert!(!probed(&s), "{s:?}");
+    // A manual refresh probes anyway (and fails again).
+    let all = pill_router_acp::RefreshScope::default();
+    let s = sync.refresh(&all).await.unwrap();
+    assert_eq!(s.errors.len(), 1, "{s:?}");
+    let s = sync.refresh_background().await;
+    assert!(!probed(&s), "{s:?}");
+    // Signed in again: a manual refresh lists it, and the background pass
+    // then leaves it for the hour, as after any listing.
+    let methods = use_agy_probe(&e, HELIUM_LOG, &[]);
+    let s = sync.refresh(&all).await.unwrap();
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
+    let s = sync.refresh_background().await;
+    assert!(!probed(&s), "{s:?}");
+    assert_eq!(
+        methods_of(&methods)
+            .iter()
+            .filter(|m| *m == "initialize")
+            .count(),
+        1
+    );
 }
 
 /// Model switches that answer slowly end at the switch budget: the probe
@@ -634,10 +685,11 @@ async fn a_failed_probe_is_retried_on_the_next_background_pass() {
 async fn slow_model_switches_stop_at_the_budget_and_keep_what_was_read() {
     let e = ag_env(&["ag1"]);
     store(&e, "ag1");
-    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-switch-delay-ms", "3000"]);
-    // 6 s probe budget: switching stops at 4.5 s. Helium's switch answers
-    // at about 3 s; Carbon's would answer at about 6 s.
-    let poller = probe_only_poller(&e).with_probe_timeout(std::time::Duration::from_secs(6));
+    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-switch-delay-ms", "4000"]);
+    // 10 s probe budget: switching stops at 7.5 s. Helium's switch answers
+    // 4 s after `session/new` (which leaves `session/new` 3.5 s to answer);
+    // Carbon's would answer 8 s after it.
+    let poller = probe_only_poller(&e).with_probe_timeout(std::time::Duration::from_secs(10));
     let s = catalog_sync_with(&e, poller)
         .refresh(&pill_router_acp::RefreshScope::default())
         .await
@@ -675,9 +727,9 @@ async fn slow_model_switches_stop_at_the_budget_and_keep_what_was_read() {
     );
 }
 
-/// On a Workspace seat the probe only switches to Gemini models: never to a
-/// Claude or GPT model its plan excludes (which it would bill
-/// pay-as-you-go), though they stay listed as offered.
+/// On a Workspace seat, or a seat whose polled quota marks Claude/GPT not
+/// included in its plan, the probe only switches to Gemini models: never to
+/// a model its plan excludes, though they stay listed as offered.
 #[tokio::test]
 async fn a_workspace_seat_probe_only_switches_to_gemini_models() {
     let e = ag_env(&["ag1"]);
@@ -709,6 +761,18 @@ async fn a_workspace_seat_probe_only_switches_to_gemini_models() {
     let s = refresh().await;
     assert!(s.errors.is_empty(), "{s:?}");
     assert_eq!(switches(), 3);
+
+    // Not a Workspace seat, but its polled quota marks Claude/GPT not
+    // included: Gemini only too.
+    let mut q = pill_router_core::quota::AccountQuota::new("ag1", AG, chrono::Utc::now());
+    q.upsert_bucket(pill_router_core::quota::plan_not_included_marker(
+        pill_router_core::quota::ANTIGRAVITY_CLAUDE_GPT,
+    ));
+    e.pool.quotas().upsert(q);
+    let _ = std::fs::remove_file(&methods);
+    let s = refresh().await;
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert_eq!(switches(), 2);
 
     e.config
         .update(|c| {

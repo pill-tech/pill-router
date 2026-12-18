@@ -916,8 +916,10 @@ impl ModelCatalog {
     /// default its row already has: most writers read the efforts of the
     /// session's current model only (a quota poll's probe, a routed
     /// `session/new`), and must not clear what a catalog probe read for the
-    /// others. (So a model that stops advertising efforts keeps its last
-    /// ones until its row goes stale.)
+    /// others. So a model that stops advertising efforts keeps its last
+    /// ones for as long as it is offered: every passive write refreshes the
+    /// row's `last_seen_at`, so it only goes stale (and its efforts with it)
+    /// once no writer offers the model any more.
     pub fn upsert_discovery(
         &self,
         db: &Database,

@@ -773,9 +773,11 @@ impl PollerLoop {
     /// catalog. `Ok(None)`: the provider has no poller here or it cannot
     /// list models actively (they only arrive passively); decided before
     /// any credential is read. An Antigravity listing first takes one of
-    /// this loop's probe slots, like a quota poll, so it never makes a quota
-    /// poll that already holds its slot wait out its budget; the caller's
-    /// own budget covers that wait.
+    /// this loop's probe slots, the ones quota polls take (first come first
+    /// served): a quota poll may queue behind it, but a poll's budget starts
+    /// only once it holds a slot, so the wait never times it out. The
+    /// caller's own budget covers this listing's wait. The poller gets the
+    /// account's last polled quota, for the plan's exclusions.
     pub async fn list_account_models(
         &self,
         account: &AccountConfig,
@@ -785,7 +787,8 @@ impl PollerLoop {
         };
         let _slot = self.probe_slot(account.provider).await;
         let cred = self.credential(account).await?;
-        poller.list_models(account, cred.as_ref()).await
+        let quota = self.pool.quotas().get(&account.id);
+        poller.list_models(account, cred.as_ref(), quota).await
     }
 
     /// Record the models a poll listed (Antigravity's `fetchAvailableModels`)

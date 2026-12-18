@@ -23,8 +23,10 @@
 //! Antigravity account in scope never waits on a probe), they are probed
 //! through the account's poller ([`crate::pollers::QuotaPoller::list_models`]),
 //! as many at a time as the poller loop has probe slots, each probe taking a
-//! slot first so it never starves a quota poll, within
-//! [`ACP_SOURCE_TIMEOUT`] (slot wait included). A probe sends `initialize`
+//! slot first, within [`ACP_SOURCE_TIMEOUT`] (slot wait included). Catalog
+//! probes and quota polls share those slots first come first served: a
+//! quota poll may queue behind catalog probes, but its budget starts only
+//! once it holds a slot, so the wait never times it out. A probe sends `initialize`
 //! and `session/new` and, when the session advertises a separate effort
 //! option, switches the model option to each other offered model to read
 //! its effort options; never a prompt. Its two lists are stored apart: the
@@ -35,8 +37,10 @@
 //! background pass probes an account again only once a probe of it has
 //! listed models within [`ACP_BACKGROUND_PROBE_EVERY`] (or half of
 //! `catalog.stale_ttl_secs`, when that is shorter, so rows never go stale
-//! between probes); a probe that failed is retried on the next pass, and a
-//! manual refresh always probes. Without an Antigravity poller or server,
+//! between probes); a probe that failed is retried on the next pass, and
+//! each further failure in a row doubles the wait (two pass intervals, then
+//! four, ...) up to that same cadence. A manual
+//! refresh always probes. Without an Antigravity poller or server,
 //! the accounts stay passive.
 //!
 //! **Muse** accounts are never asked over HTTP either: their models arrive
@@ -343,8 +347,12 @@ pub struct CatalogSync {
     /// no ACP-only source never waits on a probe.
     acp_pass: tokio::sync::Mutex<()>,
     /// When a probe of each ACP-only account last listed its models
-    /// (background passes skip it for [`ACP_BACKGROUND_PROBE_EVERY`]).
+    /// (background passes skip it for [`acp_probe_every`]).
     acp_probed: Mutex<HashMap<String, Instant>>,
+    /// Per ACP-only account whose probes keep failing: when the pass of the
+    /// last failure started, and how many failed in a row (background
+    /// passes skip it for [`acp_retry_after`]). A listing clears it.
+    acp_failed: Mutex<HashMap<String, (Instant, u32)>>,
     source_timeout: Mutex<Duration>,
     acp_source_timeout: Mutex<Duration>,
     preview_cache: Mutex<PreviewCache>,
@@ -371,6 +379,7 @@ impl CatalogSync {
             http_pass: tokio::sync::Mutex::new(()),
             acp_pass: tokio::sync::Mutex::new(()),
             acp_probed: Mutex::new(HashMap::new()),
+            acp_failed: Mutex::new(HashMap::new()),
             source_timeout: Mutex::new(SYNC_SOURCE_TIMEOUT),
             acp_source_timeout: Mutex::new(ACP_SOURCE_TIMEOUT),
             preview_cache: Mutex::new(PreviewCache::default()),
@@ -428,15 +437,17 @@ impl CatalogSync {
 
     /// A background pass over every source (what [`Self::spawn`] runs): like
     /// [`Self::refresh`], except that ACP-only accounts a probe listed
-    /// within [`ACP_BACKGROUND_PROBE_EVERY`] are skipped.
+    /// within the background probe cadence ([`ACP_BACKGROUND_PROBE_EVERY`],
+    /// or half of `catalog.stale_ttl_secs`), or whose probes keep failing
+    /// (backing off up to that cadence), are skipped.
     pub async fn refresh_background(&self) -> RefreshSummary {
         let cfg = self.config.current();
         self.run_pass(&cfg, &RefreshScope::default(), true).await
     }
 
     /// One pass over `scope`. `background`: ACP-only accounts a probe listed
-    /// within [`ACP_BACKGROUND_PROBE_EVERY`] are skipped (left out of the
-    /// summary).
+    /// within [`acp_probe_every`], or backing off after failed probes
+    /// ([`acp_retry_after`]), are skipped (left out of the summary).
     async fn run_pass(
         &self,
         cfg: &RouterConfig,
@@ -580,8 +591,10 @@ impl CatalogSync {
     /// probe), storing each account's lists as its probe ends. A
     /// `background` pass skips accounts a probe listed within
     /// [`acp_probe_every`]; an account is only stamped once its probe
-    /// listed something, so a failed, timed-out or cut-short probe is
-    /// retried on the next pass. `None`: the account stays passive.
+    /// listed something, so a failed or timed-out probe is retried on the
+    /// next pass. Failures in a row back off ([`acp_retry_after`], counted
+    /// from the start of the failing pass); manual refreshes probe anyway
+    /// and count too. `None`: the account stays passive.
     async fn list_acp_accounts(
         &self,
         cfg: &RouterConfig,
@@ -592,16 +605,20 @@ impl CatalogSync {
             return Vec::new();
         }
         let _pass = self.acp_pass.lock().await;
+        let started = Instant::now();
         let accounts: Vec<AccountConfig> = if background {
             let every = acp_probe_every(cfg);
             let probed = self.acp_probed.lock();
-            let now = Instant::now();
+            let failed = self.acp_failed.lock();
             accounts
                 .into_iter()
                 .filter(|a| {
                     probed
                         .get(&a.id)
-                        .is_none_or(|at| now.duration_since(*at) >= every)
+                        .is_none_or(|at| started.duration_since(*at) >= every)
+                        && failed.get(&a.id).is_none_or(|(at, n)| {
+                            started.duration_since(*at) >= acp_retry_after(cfg, *n)
+                        })
                 })
                 .collect()
         } else {
@@ -617,15 +634,21 @@ impl CatalogSync {
                     };
                 let outcome = match listed {
                     Ok(None) => None,
-                    Ok(Some(listed)) => {
-                        let stored = self.store_listed(&a, listed, self.pool.now());
-                        if stored.is_ok() {
-                            self.acp_probed.lock().insert(a.id.clone(), Instant::now());
-                        }
-                        Some(stored)
-                    }
+                    Ok(Some(listed)) => Some(self.store_listed(&a, listed, self.pool.now())),
                     Err(e) => Some(Err(e)),
                 };
+                match &outcome {
+                    Some(Ok(_)) => {
+                        self.acp_probed.lock().insert(a.id.clone(), Instant::now());
+                        self.acp_failed.lock().remove(&a.id);
+                    }
+                    Some(Err(_)) => {
+                        let mut failed = self.acp_failed.lock();
+                        let n = failed.get(&a.id).map_or(0, |(_, n)| *n);
+                        failed.insert(a.id.clone(), (started, n.saturating_add(1)));
+                    }
+                    None => {}
+                }
                 (a, outcome)
             })
             .buffer_unordered(ANTIGRAVITY_PROBE_CONCURRENCY)
@@ -913,6 +936,22 @@ fn acp_probe_every(cfg: &RouterConfig) -> Duration {
     ACP_BACKGROUND_PROBE_EVERY
         .min(Duration::from_secs(cfg.catalog.stale_ttl_secs / 2))
         .max(MIN_POLL_INTERVAL)
+}
+
+/// How long a background pass leaves an ACP-only account after `failures`
+/// probes of it failed in a row, counted from the start of the pass that
+/// failed last: nothing after the first (the next pass retries it), then
+/// the pass interval doubled per further failure (two intervals, four,
+/// ...), never past [`acp_probe_every`].
+fn acp_retry_after(cfg: &RouterConfig, failures: u32) -> Duration {
+    if failures <= 1 {
+        return Duration::ZERO;
+    }
+    let interval = Duration::from_secs(cfg.catalog.poll_interval_secs).max(MIN_POLL_INTERVAL);
+    let doublings = failures.saturating_sub(1).min(16);
+    interval
+        .saturating_mul(1u32 << doublings)
+        .min(acp_probe_every(cfg))
 }
 
 /// Add one source's outcome to `summary` (logging a failure).
@@ -1353,7 +1392,7 @@ pub fn parse_session_models(created: &Value) -> Vec<DiscoveredEntry> {
     // A separate effort option (Antigravity's `thinking_level`) describes
     // the session's current model only: never any other offered model.
     if let (Some(current), Some((efforts, default_effort))) = (
-        session_current_model(created),
+        crate::probe::current_model(created),
         thought_level_efforts(created),
     ) && let Some(e) = out
         .iter_mut()
@@ -1363,19 +1402,6 @@ pub fn parse_session_models(created: &Value) -> Vec<DiscoveredEntry> {
         e.default_effort = default_effort;
     }
     out
-}
-
-/// The model a `session/new` or `session/set_config_option` answer names as
-/// the session's current one: its model option's `currentValue`, else
-/// `models.currentModelId`.
-pub fn session_current_model(v: &Value) -> Option<String> {
-    crate::router::config_option(v, "model")
-        .and_then(|o| o.get("currentValue"))
-        .or_else(|| v.pointer("/models/currentModelId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-        .map(str::to_string)
 }
 
 /// The efforts a `session/new` or `session/set_config_option` answer
@@ -1403,6 +1429,50 @@ mod tests {
                 .unwrap_or_default()
         );
         toml::from_str(&text).unwrap()
+    }
+
+    /// The background probe cadence: an hour by default, half of
+    /// `catalog.stale_ttl_secs` when that is shorter, never under the
+    /// 30 s floor.
+    #[test]
+    fn acp_probe_every_defaults_caps_and_floors() {
+        let mut cfg = RouterConfig::default();
+        assert_eq!(cfg.catalog.stale_ttl_secs, 86_400);
+        assert_eq!(acp_probe_every(&cfg), Duration::from_secs(3600));
+        cfg.catalog.stale_ttl_secs = 7200;
+        assert_eq!(acp_probe_every(&cfg), Duration::from_secs(3600));
+        cfg.catalog.stale_ttl_secs = 1800;
+        assert_eq!(acp_probe_every(&cfg), Duration::from_secs(900));
+        cfg.catalog.stale_ttl_secs = 61;
+        assert_eq!(acp_probe_every(&cfg), Duration::from_secs(30));
+        cfg.catalog.stale_ttl_secs = 1;
+        assert_eq!(acp_probe_every(&cfg), MIN_POLL_INTERVAL);
+    }
+
+    /// Failed probes back off: the first failure is retried on the next
+    /// pass, then the pass interval doubles per failure in a row, capped at
+    /// the background probe cadence.
+    #[test]
+    fn acp_retry_after_doubles_from_the_pass_interval_up_to_the_cadence() {
+        let mut cfg = RouterConfig::default();
+        assert_eq!(cfg.catalog.poll_interval_secs, 900);
+        let secs = |cfg: &RouterConfig, n| acp_retry_after(cfg, n).as_secs();
+        assert_eq!(secs(&cfg, 0), 0);
+        assert_eq!(secs(&cfg, 1), 0);
+        assert_eq!(secs(&cfg, 2), 1800);
+        assert_eq!(secs(&cfg, 3), 3600);
+        assert_eq!(secs(&cfg, 4), 3600);
+        assert_eq!(secs(&cfg, u32::MAX), 3600);
+        // A short pass interval doubles from the 30 s floor.
+        cfg.catalog.poll_interval_secs = 1;
+        assert_eq!(secs(&cfg, 2), 60);
+        assert_eq!(secs(&cfg, 3), 120);
+        assert_eq!(secs(&cfg, 8), 3600);
+        // A pass interval past the cadence: retried on the next pass, then
+        // never left longer than the cadence.
+        cfg.catalog.poll_interval_secs = 7200;
+        assert_eq!(secs(&cfg, 1), 0);
+        assert_eq!(secs(&cfg, 2), 3600);
     }
 
     #[test]
@@ -1617,7 +1687,7 @@ mod tests {
         // Never copied to another offered model.
         assert!(get("gemini-4-helium").efforts.is_empty());
         assert_eq!(
-            session_current_model(&created).as_deref(),
+            crate::probe::current_model(&created).as_deref(),
             Some("gemini-4-neon")
         );
         // No current model named: nobody gets the efforts.

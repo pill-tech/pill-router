@@ -6,7 +6,7 @@ mod common;
 
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
-use common::{Resp, get, json_req, send};
+use common::{Resp, get, json_req, mock_bin, send};
 use serde_json::{Value, json};
 
 use pill_router::app::{Services, bootstrap, build_router};
@@ -797,49 +797,6 @@ async fn body_holds_no_secrets_or_account_identity() {
             ]
         );
     }
-}
-
-/// Path of the workspace's mock ACP harness binary (see `acp_bridge.rs`):
-/// found next to this test executable, else built on demand.
-fn mock_bin() -> String {
-    use std::path::PathBuf;
-    use std::sync::OnceLock;
-    static BIN: OnceLock<String> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let name = format!("mock-acp-harness{}", std::env::consts::EXE_SUFFIX);
-        let find = || {
-            let exe = std::env::current_exe().unwrap();
-            let mut roots: Vec<PathBuf> = exe.ancestors().map(PathBuf::from).collect();
-            if let Ok(t) = std::env::var("CARGO_TARGET_DIR") {
-                roots.push(PathBuf::from(t).join("debug"));
-            }
-            roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug"));
-            roots
-                .into_iter()
-                .map(|d| d.join(&name))
-                .find(|p| p.is_file())
-        };
-        if let Some(p) = find() {
-            return p.display().to_string();
-        }
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = std::process::Command::new(cargo)
-            .args([
-                "build",
-                "-p",
-                "pill-router-acp",
-                "--bin",
-                "mock-acp-harness",
-            ])
-            .status()
-            .expect("build mock harness");
-        assert!(status.success(), "building mock-acp-harness failed");
-        find()
-            .expect("mock-acp-harness not found after building it")
-            .display()
-            .to_string()
-    })
-    .clone()
 }
 
 /// A Gemini model released after this code (`gemini-4-helium`) reaches
