@@ -523,8 +523,8 @@ const BUILTIN_WILDCARDS: Array<{ pattern: string; provider: Provider }> = [
   { pattern: "muse-*", provider: "muse" },
 ]
 
-/** Models each subscription source lists on a refresh (its whole list, explicit routes included). */
-const LISTED: Partial<Record<Provider, number>> = { codex: 6, claude_code: 5 }
+/** Models each subscription source lists on a refresh (its whole list, explicit routes included; Antigravity through its probe). Muse stays passive. */
+const LISTED: Partial<Record<Provider, number>> = { codex: 6, claude_code: 5, antigravity: 6 }
 
 interface ModelUsageSeed {
   model: string

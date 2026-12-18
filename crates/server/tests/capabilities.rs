@@ -859,16 +859,29 @@ async fn a_new_antigravity_model_reaches_capabilities_after_one_catalog_pass() {
          \"gemini-4-helium\": {\"displayName\": \"Gemini 4 Helium\", \"quotaInfo\": {\"remainingFraction\": 1}}}}\n",
     )
     .unwrap();
+    // agy 1.5.2's `session/new` shape: bare ids in the model option, the
+    // effort in a separate `thinking_level` option for the current model.
+    // Switching the model option to Helium answers Helium's own efforts.
+    let agy = |current: &str, efforts: &[&str], effort: &str| {
+        json!([
+            {"id": "model", "category": "model", "type": "select", "currentValue": current,
+             "options": [{"value": "gemini-4-neon"}, {"value": "gemini-4-helium"}]},
+            {"id": "thinking_level", "category": "thought_level", "type": "select",
+             "currentValue": effort,
+             "options": efforts.iter().map(|e| json!({"value": e})).collect::<Vec<_>>()}
+        ])
+    };
     let opts = dir.join("ag-config-options.json");
     std::fs::write(
         &opts,
-        json!([{"id": "model", "category": "model", "options": [
-            {"value": "gemini-4-helium/low"},
-            {"value": "gemini-4-helium/medium"},
-            {"value": "gemini-4-helium/high"},
-            {"value": "gemini-4-neon"}
-        ]}])
-        .to_string(),
+        agy("gemini-4-neon", &["low", "high"], "high").to_string(),
+    )
+    .unwrap();
+    let by_model = dir.join("ag-config-options-by-model.json");
+    std::fs::write(
+        &by_model,
+        json!({"gemini-4-helium": agy("gemini-4-helium", &["low", "medium", "high"], "medium")})
+            .to_string(),
     )
     .unwrap();
     h.s.config
@@ -882,6 +895,8 @@ async fn a_new_antigravity_model_reaches_capabilities_after_one_catalog_pass() {
                         log.display().to_string(),
                         "--mock-config-options".into(),
                         opts.display().to_string(),
+                        "--mock-config-options-by-model".into(),
+                        by_model.display().to_string(),
                     ],
                 },
             );
@@ -915,6 +930,7 @@ async fn a_new_antigravity_model_reaches_capabilities_after_one_catalog_pass() {
     assert_eq!(helium["wires"], json!(["antigravity_grant"]));
     assert_eq!(helium["recommended_harnesses"], json!(["antigravity"]));
     assert_eq!(helium["efforts"], json!(["low", "medium", "high"]));
+    assert_eq!(helium["default_effort"], "medium");
     let broker = b["grant_brokers"]["antigravity"]["models"]
         .as_array()
         .unwrap();

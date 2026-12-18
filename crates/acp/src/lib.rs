@@ -41,9 +41,9 @@ pub use harness::{
     renew_expiring_antigravity_token_with_skew, renew_rejected_antigravity_token,
 };
 pub use pollers::{
-    AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, MusePoller, OpenAiPoller,
-    OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook, QuotaPoller,
-    backfill_emails_from_vault, backfill_plan_tiers_from_vault,
+    AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, ListedModels, MusePoller,
+    OpenAiPoller, OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook,
+    QuotaPoller, backfill_emails_from_vault, backfill_plan_tiers_from_vault,
 };
 pub use probe::{MAX_PROBE_MODEL_TRIES, ProbeModels, probe_account, probe_account_with};
 pub use protocol::{Message, RequestId, RpcError};
