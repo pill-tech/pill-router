@@ -48,7 +48,7 @@ use crate::oauth::{
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
     CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, SkipReason,
-    sanitize_credit_message, start_of_day, start_of_month,
+    sanitize_credit_message,
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::sse::SseParser;
@@ -5039,18 +5039,10 @@ fn admit_retry_at(
         // A paused provider ($0 cap) stays refused past any roll-over,
         // until someone raises the cap.
         SkipReason::DailyCap | SkipReason::MonthlyCap if paused_by_cap(p) => RetryAt::Never,
-        SkipReason::DailyCap => match p.daily_cap_usd {
-            Some(cap) if state.pool.spend_today(&p.id) >= cap => {
-                RetryAt::At(start_of_day(now) + ChronoDuration::days(1))
-            }
-            _ => RetryAt::Unknown,
-        },
-        SkipReason::MonthlyCap => match p.monthly_cap_usd {
-            Some(cap) if state.pool.spend_month(&p.id) >= cap => RetryAt::At(start_of_month(
-                start_of_month(now) + ChronoDuration::days(32),
-            )),
-            _ => RetryAt::Unknown,
-        },
+        SkipReason::DailyCap | SkipReason::MonthlyCap => state
+            .pool
+            .cap_resets_at(p, reason, now)
+            .map_or(RetryAt::Unknown, RetryAt::At),
     }
 }
 
@@ -5645,6 +5637,7 @@ fn empty_log_label(decoded: bool, from: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pool::start_of_day;
 
     fn drained_with(error: Option<ErrorKind>) -> Drained {
         let mut assembled = dialect::Assembled::default();
