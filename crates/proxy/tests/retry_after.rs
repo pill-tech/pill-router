@@ -714,6 +714,47 @@ async fn a_spend_cap_counts_only_on_recorded_spend() {
     assert_eq!(hint(&hd), Some((7, 7000)));
 }
 
+/// A $0 spend cap pauses its provider: no roll-over ever brings it back, so
+/// it counts as never (as a disabled one does) and names no time. Ten
+/// seconds before UTC midnight, a reached $5 daily cap says 10; a $0 one,
+/// or a reached $5 daily cap beside a $0 monthly one, says nothing.
+#[tokio::test]
+async fn a_zero_spend_cap_never_names_the_next_day() {
+    let tomorrow = (Utc::now().date_naive() + Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    // Keep clear of month-end, so only the daily roll-over is 10s away.
+    let tomorrow = if tomorrow.format("%d").to_string() == "01" {
+        tomorrow + Duration::days(1)
+    } else {
+        tomorrow
+    };
+    for (caps, want) in [
+        ("daily_cap_usd = 5.0", Some((10, 10000))),
+        ("daily_cap_usd = 0.0", None),
+        ("monthly_cap_usd = 0.0", None),
+        ("daily_cap_usd = 5.0\nmonthly_cap_usd = 0.0", None),
+    ] {
+        let (h, clock) = api_env(&[("capped", "http://127.0.0.1:9", caps)]);
+        clock.set(tomorrow - secs(10));
+        h.state
+            .ledger
+            .record(&UsageRecord {
+                ts: h.router.now(),
+                model: MODEL.into(),
+                target: "api:capped".into(),
+                requests: 1,
+                actual_api_usd: 5.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let (st, hd, body) = ask(&h).await;
+        assert_all_failed(st, &body);
+        assert_eq!(hint(&hd), want, "{caps}");
+    }
+}
+
 /// 10. For every client dialect the 503 body is byte-for-byte the one sent
 ///     without the header (same status, type and message).
 #[tokio::test]
