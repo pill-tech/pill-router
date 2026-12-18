@@ -221,7 +221,7 @@ pub enum RetryAt {
     /// closes, a spend cap rolls over).
     At(DateTime<Utc>),
     /// Nothing on a clock brings it back (disabled, resting, broken, plan
-    /// refusal, ineligible, unknown target).
+    /// refusal, ineligible, unknown target, a $0 spend cap).
     Never,
     /// It may serve at any moment, or when is unknown (a failure that left
     /// no lock, a quota exhaustion with no known reset).

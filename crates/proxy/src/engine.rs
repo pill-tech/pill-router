@@ -318,7 +318,9 @@ impl RequestShape {
 /// on the route's upstream model (`model` is the canonical name), as
 /// [`api_retry_at`] does for one it tried: concurrent failures count once
 /// toward a lock but each toward the breaker. Only ever later, never
-/// earlier.
+/// earlier. A locked provider paused by a $0 spend cap is never, as
+/// [`admit_retry_at`] says for one the pool refused: its lock ending
+/// brings nothing back.
 pub(crate) fn skipped_floor(
     state: &ProxyState,
     cfg: &RouterConfig,
@@ -338,6 +340,7 @@ pub(crate) fn skipped_floor(
         }
         let provider = key.strip_prefix("api:").and_then(|id| cfg.api_provider(id));
         let at = match (*at, provider) {
+            (RetryAt::At(_), Some(p)) if paused_by_cap(p) => RetryAt::Never,
             (RetryAt::At(t), Some(p)) => RetryAt::At(
                 state
                     .pool
@@ -5012,9 +5015,11 @@ fn api_retry_at(state: &ProxyState, p: &ApiProviderConfig, upstream_model: &str)
 /// breaker's end (unknown while a half-open probe is in flight), the next
 /// UTC day or month for a spend cap that recorded spend alone has reached
 /// (unknown when in-flight reservations make up the difference), never when
-/// disabled. `SkipReason::NoKeys` is mapped to never but the pool never
-/// builds it: a keyless provider is admitted, fails without a lock and then
-/// counts as unknown through [`api_retry_at`].
+/// disabled. A $0 (or negative) spend cap means paused: it blocks after
+/// every roll-over, so a cap refusal on a provider with either cap at $0 is
+/// never, whichever cap the pool named. `SkipReason::NoKeys` is mapped to
+/// never but the pool never builds it: a keyless provider is admitted, fails
+/// without a lock and then counts as unknown through [`api_retry_at`].
 fn admit_retry_at(
     state: &ProxyState,
     p: &ApiProviderConfig,
@@ -5031,6 +5036,9 @@ fn admit_retry_at(
         // With no reservation in flight the pool refuses only once recorded
         // spend has reached the cap (`over_cap`); any other refusal comes
         // from in-flight reservations, which can settle within seconds.
+        // A paused provider ($0 cap) stays refused past any roll-over,
+        // until someone raises the cap.
+        SkipReason::DailyCap | SkipReason::MonthlyCap if paused_by_cap(p) => RetryAt::Never,
         SkipReason::DailyCap => match p.daily_cap_usd {
             Some(cap) if state.pool.spend_today(&p.id) >= cap => {
                 RetryAt::At(start_of_day(now) + ChronoDuration::days(1))
@@ -5044,6 +5052,15 @@ fn admit_retry_at(
             _ => RetryAt::Unknown,
         },
     }
+}
+
+/// Whether a spend cap of $0 or less pauses the provider: spend can never
+/// fall below it, so no UTC day or month brings the provider back.
+fn paused_by_cap(p: &ApiProviderConfig) -> bool {
+    [p.daily_cap_usd, p.monthly_cap_usd]
+        .into_iter()
+        .flatten()
+        .any(|cap| cap <= 0.0)
 }
 
 /// Run the full failover loop for one request.
@@ -7357,6 +7374,101 @@ mod tests {
         assert!(!carries_client_tools(&json!({}), || unreachable!()));
     }
 
+    /// A spend cap the pool refused on names the next UTC day or month,
+    /// but a $0 cap pauses the provider: never, whichever cap was named.
+    #[test]
+    fn admit_retry_at_a_zero_cap_is_never() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[api_providers]]
+            id = "day0"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            daily_cap_usd = 0.0
+            [[api_providers]]
+            id = "month0"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            monthly_cap_usd = 0.0
+            [[api_providers]]
+            id = "day5_month0"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            daily_cap_usd = 5.0
+            monthly_cap_usd = 0.0
+            [[api_providers]]
+            id = "day5"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            daily_cap_usd = 5.0
+            monthly_cap_usd = 100.0
+            "#,
+        )
+        .unwrap();
+        // Noon on the 15th, so neither the day nor the month rolls over.
+        let noon = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc();
+        let clock: pill_router_core::SharedClock =
+            std::sync::Arc::new(pill_router_core::ManualClock::new(noon));
+        let router = std::sync::Arc::new(pill_router_core::routing::ModelPoolRouter::new(
+            clock.clone(),
+        ));
+        let state = ProxyState::new(crate::state::ProxyDeps::new(
+            pill_router_core::ConfigStore::new(cfg.clone(), None).unwrap(),
+            router,
+            pill_router_core::Database::open_in_memory().unwrap(),
+            std::sync::Arc::new(pill_router_core::Vault::new(
+                pill_router_core::MasterKey::generate(),
+            )),
+            clock,
+        ));
+        let at = |id: &str, reason: SkipReason| {
+            admit_retry_at(&state, cfg.api_provider(id).unwrap(), "m", &reason)
+        };
+        let spend = |id: &str, usd: f64| {
+            state
+                .ledger
+                .record(&UsageRecord {
+                    ts: noon,
+                    model: "m".into(),
+                    target: api_key(id),
+                    requests: 1,
+                    actual_api_usd: usd,
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+
+        // $0 daily and $0 monthly: nothing recorded, still never.
+        assert_eq!(at("day0", SkipReason::DailyCap), RetryAt::Never);
+        assert_eq!(at("month0", SkipReason::MonthlyCap), RetryAt::Never);
+
+        // $5 daily reached with a $0 monthly cap: the next UTC day would
+        // still be refused, so never.
+        spend("day5_month0", 5.0);
+        assert_eq!(at("day5_month0", SkipReason::DailyCap), RetryAt::Never);
+        assert_eq!(at("day5_month0", SkipReason::MonthlyCap), RetryAt::Never);
+
+        // $5 daily reached, no $0 cap: unchanged, the next UTC day.
+        assert_eq!(at("day5", SkipReason::DailyCap), RetryAt::Unknown);
+        spend("day5", 5.0);
+        let tomorrow = start_of_day(noon) + ChronoDuration::days(1);
+        assert_eq!(at("day5", SkipReason::DailyCap), RetryAt::At(tomorrow));
+        // Its monthly cap is not reached: in-flight reservations, unknown.
+        assert_eq!(at("day5", SkipReason::MonthlyCap), RetryAt::Unknown);
+
+        // A negative cap (whatever the config allows) pauses as $0 does.
+        let mut neg = cfg.api_provider("day5").unwrap().clone();
+        neg.monthly_cap_usd = Some(-1.0);
+        assert_eq!(
+            admit_retry_at(&state, &neg, "m", &SkipReason::DailyCap),
+            RetryAt::Never
+        );
+    }
+
     /// U2: `skipped_floor` raises an API lock to its open breaker's end,
     /// leaves every other class alone, and drops what `keep` refuses.
     #[test]
@@ -7378,6 +7490,11 @@ mod tests {
             [api_providers.breaker]
             failure_threshold = 1
             cooldown_secs = 60
+            [[api_providers]]
+            id = "z"
+            dialect = "anthropic_messages"
+            base_url = "https://example.invalid"
+            daily_cap_usd = 0.0
             "#,
         )
         .unwrap();
@@ -7422,6 +7539,17 @@ mod tests {
         assert_eq!(floor(&[("api:p", RetryAt::At(late))], &all), Some(late));
         // A breaker on another upstream model is no reason to wait.
         assert_eq!(floor(&[("api:q", RetryAt::At(t))], &all), Some(t));
+        // A lock on a provider paused by a $0 cap is ignored: its end
+        // brings nothing back.
+        assert_eq!(floor(&[("api:z", RetryAt::At(t))], &all), None);
+        let early = now + ChronoDuration::seconds(1);
+        assert_eq!(
+            floor(
+                &[("api:z", RetryAt::At(early)), ("acct:a", RetryAt::At(t))],
+                &all
+            ),
+            Some(t)
+        );
         // Never and Unknown stay as they are; an account is untouched.
         assert_eq!(floor(&[("api:p", RetryAt::Never)], &all), None);
         assert_eq!(
@@ -7449,7 +7577,6 @@ mod tests {
             ),
             Some(t)
         );
-        let early = now + ChronoDuration::seconds(1);
         assert_eq!(
             floor(
                 &[("acct:b", RetryAt::At(early)), ("acct:a", RetryAt::At(t))],
