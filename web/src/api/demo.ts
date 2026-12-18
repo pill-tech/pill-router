@@ -14,7 +14,7 @@ import {
   runwayFor,
   tierWeight,
 } from "../lib/capacity"
-import { PROVIDERS, healthReason, laneName, pausedTitle, providerName } from "../lib/format"
+import { PROVIDERS, capSkip, healthReason, laneName, providerName } from "../lib/format"
 import { runwayLabel, sortRunway } from "../lib/runway"
 import { ApiError, networkError } from "./errors"
 import type {
@@ -1690,6 +1690,41 @@ function plainSkip(code: string): string {
   }
 }
 
+/**
+ * Like the router (`pool.rs` `cap_resets_at`): a reached spend cap's skip waits for the later roll-over (next UTC
+ * midnight, the 1st of next month) of the caps its recorded spend has reached; null for any other skip.
+ */
+export function capResetsAt(p: ApiProvider | undefined, code: string, now = Date.now()): string | null {
+  const h = p?.health
+  if (!p || !h || !SPEND_CAP_CODES.has(code)) return null
+  const d = new Date(now)
+  const day = p.daily_cap_usd != null && h.spend_today_usd >= p.daily_cap_usd ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) : null
+  const month = p.monthly_cap_usd != null && h.spend_month_usd >= p.monthly_cap_usd ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) : null
+  const named = code === "DAILY_SPEND_CAP" ? day : month
+  return named === null ? null : new Date(Math.max(day ?? 0, month ?? 0)).toISOString()
+}
+
+/**
+ * Like the router (`RetryAt` in `route_preview`): when a subscription account skipped for spent quota or a lock serves
+ * `model` again. Every window it has spent for the model must be fresh (the latest reset; unknown if one has none) and
+ * its lock run out. A window the plan doesn't serve never comes back.
+ */
+export function accountRetryAt(a: Pick<Account, "buckets" | "lock"> | undefined, model: string, now: number, fallback: string | null): string | null {
+  if (!a) return fallback
+  const lane = laneOfModel(model)
+  const windows = a.buckets.filter((b) => {
+    const [kind = "", scope] = b.key.split(":")
+    return kind.startsWith("family_") ? scope === lane : kind === "five_hour" || kind === "seven_day" || kind === "spend_cap"
+  })
+  if (windows.some((b) => b.eligible === false)) return null
+  const lock = a.lock && Date.parse(a.lock.until) > now ? Date.parse(a.lock.until) : null
+  const spent = windows.filter((b) => b.used_pct >= 100 && !(b.resets_at && Date.parse(b.resets_at) <= now))
+  if (spent.length === 0) return lock !== null ? new Date(lock).toISOString() : fallback
+  const resets = spent.map((b) => (b.resets_at ? Date.parse(b.resets_at) : null))
+  if (resets.some((r) => r === null)) return null
+  return new Date(Math.max(lock ?? 0, ...(resets as number[]))).toISOString()
+}
+
 function preview(model: string, caps: AccountCapacity[], session?: string): RoutePreview {
   const report = routeTest(model, session)
   const byId = new Map(caps.map((c) => [c.account_id, c]))
@@ -1701,10 +1736,11 @@ function preview(model: string, caps: AccountCapacity[], session?: string): Rout
     const id = key.slice(api ? 4 : 5)
     const prov = api ? state.providers.find((p) => p.id === id) : undefined
     const label = api ? (prov?.name ?? id) : (byId.get(id)?.label ?? id)
-    // A $0 cap is always reached: the router reads that API's spend-cap skip as Paused.
-    const zeroCap = !!prov && SPEND_CAP_CODES.has(code) && !!pausedTitle(prov)
-    skipped.push({ target: key, kind: api ? "api" : "subscription", id, label, reason: code, plain_reason: zeroCap ? "Paused" : plainSkip(code), resets_at: resets })
+    // A $0 cap is always reached: the router reads that API's spend-cap or lock skip as Paused, with no reset time.
+    const paused = !!prov && capSkip(prov, code).paused
+    skipped.push({ target: key, kind: api ? "api" : "subscription", id, label, reason: code, plain_reason: paused ? "Paused" : plainSkip(code), resets_at: paused ? null : resets })
   }
+  const retryAt = (c: AccountCapacity) => accountRetryAt(state.accounts.find((x) => x.id === c.account_id), report.model, NOW, c.unlock_at)
   for (const key of report.chain) {
     if (!key.startsWith("acct:")) {
       chain.push(key)
@@ -1713,18 +1749,19 @@ function preview(model: string, caps: AccountCapacity[], session?: string): Rout
     const c = byId.get(key.slice(5))
     if (c && isResting(c)) skip(key, "RESTING", null)
     else if (!c || c.state === "ready") chain.push(key)
-    else if (c.state === "waiting_5h") skip(key, "EXHAUSTED:five_hour", c.unlock_at)
-    else if (c.state === "week_spent") skip(key, "EXHAUSTED:seven_day", c.unlock_at)
-    else if (c.state === "group_spent") skip(key, "EXHAUSTED:scoped_weekly", c.unlock_at)
+    else if (c.state === "waiting_5h") skip(key, "EXHAUSTED:five_hour", retryAt(c))
+    else if (c.state === "week_spent") skip(key, "EXHAUSTED:seven_day", retryAt(c))
+    else if (c.state === "group_spent") skip(key, "EXHAUSTED:scoped_weekly", retryAt(c))
     else if (c.state === "locked") {
       const lock = state.accounts.find((x) => x.id === c.account_id)?.lock
-      skip(key, lock?.kind === "hard" ? `LOCKED:Hard:${lock.reason}` : "LOCKED:Transient", c.unlock_at)
+      skip(key, lock?.kind === "hard" ? `LOCKED:Hard:${lock.reason}` : "LOCKED:Transient", retryAt(c))
     }
     else skip(key, c.state === "disabled" ? "DISABLED" : "NEEDS_SIGNIN", null)
   }
+  // The planner's other skips (switched off, needs sign-in, resting, broken, not on the plan) wait on no clock.
   for (const [key, code] of report.skipped) skip(key, code, null)
-  // Like the router, pool skips sit in each API tier under the bare id, not in `skipped`.
-  for (const t of report.api_tiers) for (const [id, code] of t.pool_skipped) skip(`api:${id}`, code, null)
+  // Like the router, pool skips sit in each API tier under the bare id, not in `skipped`; a reached cap is dated.
+  for (const t of report.api_tiers) for (const [id, code] of t.pool_skipped) skip(`api:${id}`, code, capResetsAt(state.providers.find((p) => p.id === id), code))
   const view = (key: string): PreviewTarget => {
     if (key.startsWith("api:")) {
       const id = key.slice(4)
