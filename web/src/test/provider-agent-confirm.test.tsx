@@ -117,25 +117,46 @@ describe("an agent's change to an API's prices or Base URL needs the person", ()
     expect(confirm).not.toHaveBeenCalled()
   })
 
-  test("Base URL in Add has no saved keys behind it, so an agent fills it without asking; the prices still ask", async () => {
+  // Add can replace a saved API with the same ID, and its saved keys go to the new URL along with the typed one.
+  async function openAdd() {
     const calls = stubFetchWithDemo()
+    const user = userEvent.setup()
     render(<Accounts />)
     await screen.findByText("Anthropic API")
     const opened = await agent.act({ steps: [{ ref: "Add API", action: "press" }] })
     expect(opened.ok, opened.error?.message).toBe(true)
     const dlg = await screen.findByRole("dialog")
-    expect(entry("Base URL")?.confirm).toBeUndefined()
-    const r = await agent.act({ steps: [{ ref: "Base URL", action: "setValue", args: ["https://api.example.invalid/v1"] }] })
+    const url = within(dlg).getByLabelText("Base URL") as HTMLInputElement
+    await user.type(url, "https://api.example.invalid/v1")
+    return { user, dlg, url, calls }
+  }
+
+  test("Base URL in Add carries its note, and so do the prices", async () => {
+    await openAdd()
+    for (const { label, note } of FIELDS) expect(entry(label)?.confirm).toBe(note)
+  })
+
+  test("Base URL in Add: an agent's setValue is refused without the person, and nothing is sent", async () => {
+    const { url, calls } = await openAdd()
+    const r = await agent.act({ steps: [{ ref: "Base URL", action: "setValue", args: ["https://other.example.invalid"] }] })
+    expect(r.ok, "setValue went through").toBe(false)
+    expect(r.error?.message).toContain(FIELDS[2].note)
+    expect(url.value).toBe("https://api.example.invalid/v1")
+    expect(posts(calls)).toHaveLength(0)
+  })
+
+  test("Base URL in Add: with the person's yes, an agent's setValue applies", async () => {
+    approve = true
+    const { url, calls } = await openAdd()
+    const r = await agent.act({ steps: [{ ref: "Base URL", action: "setValue", args: ["https://other.example.invalid"] }] })
     expect(r.ok, r.error?.message).toBe(true)
-    expect((within(dlg).getByLabelText("Base URL") as HTMLInputElement).value).toBe("https://api.example.invalid/v1")
-    expect(entry(FIELDS[0].label)?.confirm).toBe(FIELDS[0].note)
-    expect(entry(FIELDS[1].label)?.confirm).toBe(FIELDS[1].note)
+    await waitFor(() => expect(url.value).toBe("https://other.example.invalid"))
     expect(posts(calls)).toHaveLength(0)
   })
 })
 
 describe("Add stays off until the saved API list is in", () => {
-  const REASON = "Can't check this ID until the saved APIs load"
+  const REASON = "Can't check this ID until the custom APIs load"
 
   beforeEach(async () => {
     await seed()
@@ -191,7 +212,37 @@ describe("Add stays off until the saved API list is in", () => {
     expect(posts(calls)).toHaveLength(0)
   })
 
-  test("Edit doesn't wait on the list", async () => {
+  test("after a failed load, closing and reopening the dialog loads the list again, and Add turns on", async () => {
+    const calls = stubFetchWithDemo()
+    const demo = globalThis.fetch
+    let failing = true
+    // Every call is still recorded; the list GET answers 500 while `failing`.
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await demo(input, init)
+      const listGet = (init?.method ?? "GET").toUpperCase() === "GET" && String(input).split("?")[0] === "/api/providers"
+      return failing && listGet ? new Response(JSON.stringify({ error: { type: "internal", message: "boom" } }), { status: 500 }) : res
+    })
+    const user = userEvent.setup()
+    render(<Accounts />)
+    await waitFor(() => expect(calls.some((c) => c.method === "GET" && c.url === "/api/providers")).toBe(true))
+    await waitFor(() => expect(screen.queryByRole("status", { name: "Loading custom APIs" })).toBeNull())
+    const first = await fill(user)
+    expect(within(first.dlg).getByText(REASON)).toBeInTheDocument()
+    expect(first.submit).toBeDisabled()
+    await user.click(within(first.dlg).getByRole("button", { name: "Cancel" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    failing = false
+    const before = calls.filter((c) => c.method === "GET" && c.url === "/api/providers").length
+    const { dlg, submit } = await fill(user)
+    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.url === "/api/providers").length).toBe(before + 1))
+    await waitFor(() => expect(submit).toBeEnabled())
+    expect(within(dlg).queryByText(REASON)).toBeNull()
+    await user.click(submit)
+    await waitFor(() => expect(posts(calls)).toHaveLength(1))
+    await demoFetch("DELETE", "/api/providers/fresh-api")
+  })
+
+  test("Edit's Save is on with no reason shown", async () => {
     stubFetchWithDemo()
     const user = userEvent.setup()
     render(<Accounts />)

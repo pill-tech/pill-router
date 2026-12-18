@@ -273,6 +273,8 @@ describe("an agent's change to a cap needs the person", () => {
   })
 
   test("an agent can't clear a saved cap by adding an API with its ID", async () => {
+    // Even with the person's yes for the Base URL, the saved ID keeps Add off.
+    approve = true
     await seed({ daily_cap_usd: 5 })
     const calls = stubFetchWithDemo()
     render(<Accounts />)

@@ -682,7 +682,7 @@ function ProviderDialog({
                 {idError ? (
                   <FieldDescription>{idError}</FieldDescription>
                 ) : idsUnknown ? (
-                  <FieldDescription>Can't check this ID until the saved APIs load</FieldDescription>
+                  <FieldDescription>Can't check this ID until the custom APIs load</FieldDescription>
                 ) : null}
               </Field>
             )}
@@ -691,8 +691,8 @@ function ProviderDialog({
             <Pick label="Dialect" showLabel value={dialect} items={DIALECTS.map((d) => ({ value: d, label: dialectName[d] }))} onChange={(v) => setDialect(v as Dialect)} />
             <Field>
               <FieldLabel>Base URL</FieldLabel>
-              {/* A saved API's keys go to this URL on its next request, so an agent's change in Edit asks the person.
-                  Add has no saved keys yet, so it doesn't ask there. */}
+              {/* This URL gets the key typed in this form, and saved keys too: in Edit this API's, in Add those of any
+                  saved API with the same ID, which Add replaces. So an agent's change asks the person in both. */}
               <Input
                 className="mono"
                 type="url"
@@ -701,7 +701,7 @@ function ProviderDialog({
                 placeholder="https://api.openai.com/v1…"
                 autoComplete="off"
                 spellCheck={false}
-                data-agent-confirm={editing ? "Changes where this API's keys are sent" : undefined}
+                data-agent-confirm="Changes where this API's keys are sent"
               />
             </Field>
           </div>
@@ -1032,6 +1032,14 @@ export function Accounts() {
   useEffect(() => {
     if (signinOpen) reloadSigninProviders()
   }, [signinOpen, reloadSigninProviders])
+
+  // Another tab, an agent or a config reload can add an API: refresh the list whenever the API dialog opens, so Add
+  // checks the ID against what's saved now.
+  const provOpen = provDialog.open
+  const reloadProviders = providers.reload
+  useEffect(() => {
+    if (provOpen) reloadProviders()
+  }, [provOpen, reloadProviders])
 
   const groups = providerGroups(list)
   // The router's snapshot, with the accounts' own health applied (an excluded account never reads as ready or locked).
