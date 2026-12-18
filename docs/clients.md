@@ -49,7 +49,10 @@ lists configured and discovered models, never wildcards.
 
 **Tools over HTTP.** Subscription accounts serve through their official ACP harness by default,
 and the harness runs its own tools. A `/v1/*` request that carries client-side `tools` (coding
-CLIs send them by default) gets `400` when the model has only ACP subscription tiers. For a coding
+CLIs send them by default) gets `400` when the model has only ACP subscription tiers, or when its
+other targets can never run them: disabled, or an API provider paused by a $0 spend cap (locked or
+not). While a target that can run them is only out for now (locked, used up, or past a nonzero
+spend cap until it rolls over), the answer is a retryable `503` instead. For a coding
 CLI over `/v1/*`, give the model an API provider tier, or turn on **HTTP OAuth**
 (`http_oauth_enabled = true`) for a Claude Code or Codex account. A Claude Code account added by
 sign-in starts with it on, unless the sign-in passes `http_oauth_enabled: false`. Antigravity and

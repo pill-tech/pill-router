@@ -208,7 +208,8 @@ fn model_unsupported_everywhere(
 /// The plan-skipped targets (`(key, reason)`) that could run client-side
 /// `tools` but are only out of service for now: locked, exhausted or
 /// otherwise ineligible. A disabled or unknown target, an account whose plan
-/// refused this model, and an ACP-only account (no HTTP OAuth) never count;
+/// refused this model, an ACP-only account (no HTTP OAuth) and an API
+/// provider a $0 spend cap pauses ([`can_run_client_tools`]) never count;
 /// nor does a skip of a target in `remaining` (the planned chain), such as a
 /// sticky account waiting out a short lock: it was tried (or tool-skipped)
 /// on this request, as in [`refusal_reasons`]. Each key appears once, at its
@@ -234,13 +235,16 @@ fn tool_capable_skips<'a>(
 
 /// Whether target `key`, skipped by the plan for `why`, could run a
 /// request's client-side `tools` once it is back in service: an HTTP OAuth
-/// account or a known API provider. An ACP-only account never can.
+/// account or a known API provider. An ACP-only account never can, nor can
+/// an API provider a $0 spend cap pauses ([`paused_by_cap`]): like a
+/// disabled one, it is never back in service until someone raises the cap,
+/// whether or not it is also locked.
 fn can_run_client_tools(cfg: &RouterConfig, key: &str, why: &str) -> bool {
     if let Some(id) = key.strip_prefix("acct:") {
         cfg.account(id)
             .is_some_and(|a| crate::oauth::http_oauth_allowed(a).is_ok())
-    } else if key.starts_with("api:") {
-        why != UNKNOWN_TARGET
+    } else if let Some(id) = key.strip_prefix("api:") {
+        why != UNKNOWN_TARGET && !cfg.api_provider(id).is_some_and(paused_by_cap)
     } else {
         false
     }
@@ -5176,6 +5180,10 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         engine.canonical_ref().map_or(0, |c| c.tools.len())
     });
     let (mut considered, mut tool_skips) = (0usize, 0usize);
+    // API providers the pool refused for good (paused by a $0 spend cap,
+    // or disabled): like a disabled one the plan skipped, they never count
+    // against the client-tools 400 below.
+    let mut never_admitted = 0usize;
     // Tool-capable (HTTP OAuth) candidates whose plan refused this model
     // during this request: like the ACP-only skips, they cannot serve it.
     let mut tool_refusals = 0usize;
@@ -5432,6 +5440,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             // A provider that can never serve again (paused
                             // by a $0 cap, or disabled) gives a retry nothing.
                             other_retryable |= at != RetryAt::Never;
+                            never_admitted += usize::from(at == RetryAt::Never);
                             continue;
                         }
                     };
@@ -5529,25 +5538,23 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // provider's HTTP OAuth account) was skipped by the plan as out of
     // service. An API provider a $0 spend cap pauses is no such target even
     // when the plan skipped it as locked: like a disabled one, no wait
-    // brings it back. A retry would only be refused again: a non-retryable
-    // 400. The refusal itself is already recorded, so nothing more is.
+    // brings it back ([`can_run_client_tools`] leaves it out). A retry would
+    // only be refused again: a non-retryable 400. The refusal itself is
+    // already recorded, so nothing more is.
     if claude_oauth_transport_refused
         && !other_retryable
         && !tool_capable_skips(&cfg, &skipped, &chain)
             .iter()
-            .any(|(key, _)| {
-                !is_claude_code_account(&cfg, key)
-                    && !key
-                        .strip_prefix("api:")
-                        .and_then(|id| cfg.api_provider(id))
-                        .is_some_and(paused_by_cap)
-            })
+            .any(|(key, _)| !is_claude_code_account(&cfg, key))
     {
         return oauth_transport_refused_response(client, &ctx.model, client_tools);
     }
     // Client-side tools only an ACP harness candidate was left to refuse:
     // a 400 only when no target that could run them is merely out of
-    // service for now (exhausted or locked, skipped by the plan). Then
+    // service for now (exhausted or locked, skipped by the plan). An API
+    // provider a $0 spend cap pauses, locked or not, reads as disabled
+    // here: it never comes back by waiting, so it never turns the 400 into
+    // a 503 (a cap it merely reached does). Then
     // nothing upstream was tried and the request is retryable: a 503 like
     // the plan-time no-capacity answer. The ledger names those targets and
     // why; the client text names only the model it asked for, never
@@ -5562,7 +5569,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     if !claude_oauth_transport_refused {
         retry.merge(cc_oauth_retry);
     }
-    if tool_skips > 0 && tool_skips + tool_refusals == considered {
+    if tool_skips > 0 && tool_skips + tool_refusals + never_admitted == considered {
         let tool_capable_out = tool_capable_skips(&cfg, &skipped, &chain);
         if tool_capable_out.is_empty() {
             return client_tools_unsupported_response(state, client, &plan.model);
