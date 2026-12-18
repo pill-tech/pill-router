@@ -24,6 +24,7 @@ use pill_router_planner::{
     compute_capacity_with_demand, provider_name,
 };
 
+use pill_router_proxy::SkipReason;
 use pill_router_proxy::canonical::is_plan_exclusion_reason;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
@@ -37,22 +38,22 @@ pub const SERIES_TOP_KEYS: usize = 8;
 /// Usage windows up to this many hours use hourly buckets, longer ones daily.
 pub const HOURLY_SERIES_MAX_HOURS: i64 = 168;
 
-/// A route preview's plain reason for a skipped target: an API provider held
-/// by a spend cap of $0 is deliberately paused (the portal's Paused tag),
-/// not waiting for spend to roll off; everything else reads as its code.
-fn preview_plain_reason(cfg: &RouterConfig, kind: &str, id: &str, code: &str) -> &'static str {
-    let spend_cap = matches!(code, "DAILY_SPEND_CAP" | "MONTHLY_SPEND_CAP");
-    let zero_cap = || {
-        cfg.api_providers
+/// A route preview skip of an API provider deliberately paused by a spend
+/// cap of $0 (the portal's Paused tag): skipped for its spend cap, or still
+/// under a router lock from before the pause. Either way it is not waiting
+/// for spend to roll off or a lock to end, so it has no reset time. A
+/// disabled provider is skipped as `DISABLED` before either, so Disabled
+/// wins.
+fn preview_paused(cfg: &RouterConfig, kind: &str, id: &str, code: &str) -> bool {
+    let held =
+        matches!(code, "DAILY_SPEND_CAP" | "MONTHLY_SPEND_CAP") || code.starts_with("LOCKED");
+    kind == "api"
+        && held
+        && cfg
+            .api_providers
             .iter()
             .find(|p| p.id == id)
             .is_some_and(|p| p.daily_cap_usd == Some(0.0) || p.monthly_cap_usd == Some(0.0))
-    };
-    if kind == "api" && spend_cap && zero_cap() {
-        "Paused"
-    } else {
-        plain_skip_reason(code)
-    }
 }
 
 /// Plain-English reason for a router or API-pool skip code.
@@ -417,12 +418,24 @@ impl ControlPlane {
         }
     }
 
-    /// When a skipped target's blocking window or lock ends, if known.
-    fn skip_resets_at(&self, key: &str, code: &str) -> Option<DateTime<Utc>> {
+    /// When a skipped target's blocking window, lock or reached spend cap
+    /// ends, if known.
+    fn skip_resets_at(&self, cfg: &RouterConfig, key: &str, code: &str) -> Option<DateTime<Utc>> {
         let now = self.clock.now();
         let (kind, id) = split_target(key);
         if code.starts_with("LOCKED") {
             return self.router.locks().get(key, now).map(|l| l.until);
+        }
+        if kind == "api" {
+            let reason = match code {
+                "DAILY_SPEND_CAP" => SkipReason::DailyCap,
+                "MONTHLY_SPEND_CAP" => SkipReason::MonthlyCap,
+                _ => return None,
+            };
+            return self
+                .proxy
+                .pool
+                .cap_resets_at(cfg.api_provider(id)?, &reason, now);
         }
         if kind != "subscription" {
             return None;
@@ -453,6 +466,7 @@ impl ControlPlane {
                 return;
             }
             let (kind, id) = split_target(&key);
+            let paused = preview_paused(cfg, kind, id, code);
             let label = if kind == "subscription" {
                 account_label(cfg, id)
             } else {
@@ -464,8 +478,8 @@ impl ControlPlane {
                 "id": id,
                 "label": label,
                 "reason": code,
-                "plain_reason": preview_plain_reason(cfg, kind, id, code),
-                "resets_at": self.skip_resets_at(&key, code),
+                "plain_reason": if paused { "Paused" } else { plain_skip_reason(code) },
+                "resets_at": if paused { None } else { self.skip_resets_at(cfg, &key, code) },
             }));
         };
         for (key, code) in &report.skipped {
@@ -1191,6 +1205,53 @@ mod tests {
             ("PLAN_BLOCKED", "Unavailable"),
         ] {
             assert_eq!(plain_skip_reason(code), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_zero_cap_api_reads_paused_under_its_cap_or_a_lock_and_disabled_wins() {
+        let provider = |id: &str, daily: Option<f64>, monthly: Option<f64>| {
+            serde_json::from_value(json!({
+                "id": id, "dialect": "openai_chat", "base_url": "http://127.0.0.1:9",
+                "daily_cap_usd": daily, "monthly_cap_usd": monthly,
+            }))
+            .unwrap()
+        };
+        let cfg = RouterConfig {
+            api_providers: vec![
+                provider("zero-day", Some(0.0), None),
+                provider("zero-month", Some(5.0), Some(0.0)),
+                provider("five", Some(5.0), Some(50.0)),
+                provider("uncapped", None, None),
+            ],
+            ..Default::default()
+        };
+        for (kind, id, code, want) in [
+            // A $0 cap: paused whichever cap tripped...
+            ("api", "zero-day", "DAILY_SPEND_CAP", true),
+            ("api", "zero-month", "DAILY_SPEND_CAP", true),
+            ("api", "zero-month", "MONTHLY_SPEND_CAP", true),
+            // ...and still paused under a lock from before the pause.
+            ("api", "zero-day", "LOCKED:Hard:usage limit", true),
+            ("api", "zero-month", "LOCKED:Transient:overloaded", true),
+            // Disabled wins over the pause.
+            ("api", "zero-day", "DISABLED", false),
+            ("api", "zero-month", "DISABLED", false),
+            // Other reasons, non-zero caps, unknown ids and accounts are not
+            // paused.
+            ("api", "zero-day", "BREAKER_OPEN", false),
+            ("api", "zero-day", "UNKNOWN", false),
+            ("api", "five", "DAILY_SPEND_CAP", false),
+            ("api", "five", "LOCKED:Hard:usage limit", false),
+            ("api", "uncapped", "LOCKED:Transient:overloaded", false),
+            ("api", "gone", "DAILY_SPEND_CAP", false),
+            ("subscription", "zero-day", "LOCKED:Hard:usage limit", false),
+        ] {
+            assert_eq!(
+                preview_paused(&cfg, kind, id, code),
+                want,
+                "{kind}:{id} {code}"
+            );
         }
     }
 
