@@ -2112,6 +2112,10 @@ pre.snippet {
 .key-row .key-meta {
   white-space: nowrap;
 }
+/* An unbroken key name breaks inside its own track instead of running over the model count. */
+.key-row .t b {
+  overflow-wrap: anywhere;
+}
 /* API key rows share one column grid (subgrid): the spend/cap or expiry track is as wide as the
    widest value in the list and every row's columns still line up. The name track absorbs the shrink. */
 @media (min-width: 769px) {
