@@ -325,6 +325,55 @@ async fn rename_keeps_status_and_persists_everywhere() {
     assert_eq!(l["enabled"], false);
 }
 
+/// Re-enabling an Antigravity account clears its failed catalog-probe
+/// backoff: the next background catalog pass probes it again rather than
+/// waiting out the backoff (up to the hourly cadence).
+#[tokio::test]
+async fn re_enabling_an_account_clears_its_catalog_probe_backoff() {
+    let h = harness().await;
+    let s = &h.services;
+    // A probe server on PATH; ag-1 has no credential, so each probe fails
+    // ("account needs to sign in") without starting it.
+    s.config
+        .update(|c| {
+            c.harness.binaries.insert(
+                pill_router_core::SubscriptionProvider::Antigravity,
+                pill_router_core::config::HarnessBinary {
+                    path: mock_bin(),
+                    args: vec![],
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    let probed = |r: &pill_router_acp::RefreshSummary| {
+        r.errors.iter().any(|e| e.source_id == "ag-1")
+            || r.refreshed_sources.iter().any(|e| e.source_id == "ag-1")
+    };
+    for _ in 0..2 {
+        let r = s.catalog_sync.refresh_background().await;
+        assert!(probed(&r), "{r:?}");
+    }
+    assert_eq!(s.catalog_sync.probe_failures("ag-1"), 2);
+    let r = s.catalog_sync.refresh_background().await;
+    assert!(!probed(&r), "{r:?}");
+    // Renaming, or enabling an account already enabled, keeps the backoff.
+    for body in [json!({"label": "Gem"}), json!({"enabled": true})] {
+        let r = send(&h.app, patch("ag-1", body.clone())).await;
+        assert_eq!(r.status, 200, "{body}: {}", r.text);
+        assert_eq!(s.catalog_sync.probe_failures("ag-1"), 2, "{body}");
+    }
+    // Off and on again: cleared, and the next background pass probes it.
+    let r = send(&h.app, patch("ag-1", json!({"enabled": false}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(s.catalog_sync.probe_failures("ag-1"), 2);
+    let r = send(&h.app, patch("ag-1", json!({"enabled": true}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(s.catalog_sync.probe_failures("ag-1"), 0);
+    let r = s.catalog_sync.refresh_background().await;
+    assert!(probed(&r), "{r:?}");
+}
+
 #[tokio::test]
 async fn re_enabling_an_account_lifts_a_live_verification_latch() {
     use pill_router_acp::pollers::{PollResult, apply_poll_result};
