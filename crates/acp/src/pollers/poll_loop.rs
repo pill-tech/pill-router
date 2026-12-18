@@ -768,23 +768,51 @@ impl PollerLoop {
         self.credential(account).await
     }
 
-    /// Record the models a poll listed (Antigravity's `fetchAvailableModels`)
-    /// in the catalog for `account`. A poll that listed none changes nothing.
-    fn record_polled_models(&self, account: &AccountConfig, r: &PollResult) {
-        let Some(models) = r.models.as_ref().filter(|m| !m.is_empty()) else {
-            return;
+    /// The models `account` can use now, asked actively through its
+    /// provider's poller ([`QuotaPoller::list_models`]), for the model
+    /// catalog. `Ok(None)`: the provider has no poller here or it cannot
+    /// list models actively (they only arrive passively); decided before
+    /// any credential is read. An Antigravity listing first takes one of
+    /// this loop's probe slots, like a quota poll, so it never makes a quota
+    /// poll that already holds its slot wait out its budget; the caller's
+    /// own budget covers that wait.
+    pub async fn list_account_models(
+        &self,
+        account: &AccountConfig,
+    ) -> Result<Option<super::ListedModels>, PollError> {
+        let Some(poller) = self.poller(account.provider).filter(|p| p.lists_models()) else {
+            return Ok(None);
         };
-        if !self.config.current().catalog.enabled {
+        let _slot = self.probe_slot(account.provider).await;
+        let cred = self.credential(account).await?;
+        poller.list_models(account, cred.as_ref()).await
+    }
+
+    /// Record the models a poll listed (Antigravity's `fetchAvailableModels`)
+    /// in the catalog for `account`, replacing its earlier poll rows, and the
+    /// models its probe's `session/new` offered as passive rows (added or
+    /// refreshed only). A poll that listed none changes nothing.
+    fn record_polled_models(&self, account: &AccountConfig, r: &PollResult) {
+        let fetched = r.models.as_ref().filter(|m| !m.is_empty());
+        if (fetched.is_none() && r.offered_models.is_empty())
+            || !self.config.current().catalog.enabled
+        {
             return;
         }
-        if let Err(e) = self.pool.catalog().replace_discovery(
-            &self.db,
-            pill_router_core::catalog::DiscoveredSourceKind::Subscription,
-            &account.id,
-            models.clone(),
-            self.pool.now(),
-        ) {
+        let catalog = self.pool.catalog();
+        let kind = pill_router_core::catalog::DiscoveredSourceKind::Subscription;
+        let now = self.pool.now();
+        if let Some(models) = fetched
+            && let Err(e) =
+                catalog.replace_discovery(&self.db, kind, &account.id, models.clone(), now)
+        {
             tracing::warn!(account = %account.id, error = %e, "could not record polled models");
+        }
+        if !r.offered_models.is_empty()
+            && let Err(e) =
+                catalog.upsert_discovery(&self.db, kind, &account.id, r.offered_models.clone(), now)
+        {
+            tracing::warn!(account = %account.id, error = %e, "could not record the models a probe was offered");
         }
     }
 

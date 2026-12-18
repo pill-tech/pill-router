@@ -23,6 +23,7 @@ pub use antigravity::{
     antigravity_cloud_code_endpoints, discover_antigravity_project, merge_antigravity_buckets,
     merge_antigravity_buckets_at, parse_antigravity_models, parse_antigravity_quota,
 };
+pub(crate) use antigravity::{MODELS_NEED_SIGNIN, MODELS_NONE_LISTED, MODELS_SESSION_REFUSED};
 pub use antigravity_plan::{
     BankedResetInfo, Credit, META_PLAN_DETAILS, ModelAvailability, PlanDetails, QuotaOverride,
     parse_plan_details, redacted_dump, stored_plan_details,
@@ -43,6 +44,7 @@ pub use redeem::{
 };
 
 use async_trait::async_trait;
+use pill_router_core::catalog::DiscoveredEntry;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::QuotaBucket;
@@ -138,6 +140,11 @@ pub struct PollResult {
     /// this account. `None`: the poll saw no model list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<pill_router_core::catalog::DiscoveredEntry>>,
+    /// Models a harness offered in `session/new` while answering this poll
+    /// (an ACP probe), recorded as the account's *passive* rows: added or
+    /// refreshed, never removing anything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offered_models: Vec<pill_router_core::catalog::DiscoveredEntry>,
     /// Antigravity: what Google said about the plan beyond its quota windows
     /// (display only, stored in account meta as [`META_PLAN_DETAILS`]).
     /// `None`: the poll did not read them.
@@ -214,6 +221,45 @@ pub trait QuotaPoller: Send + Sync {
         account: &AccountConfig,
         credential: Option<&OAuthCredential>,
     ) -> Result<PollResult, PollError>;
+
+    /// Whether [`Self::list_models`] can ask the provider at all here (for
+    /// Antigravity: its server is installed). Checked before any credential
+    /// is read. The default: no.
+    fn lists_models(&self) -> bool {
+        false
+    }
+
+    /// Ask the provider which models `account` can use now, for the model
+    /// catalog, without touching quota state. `Ok(None)` (the default): this
+    /// poller cannot list models actively, so they only arrive passively.
+    /// `Err` words reach the catalog refresh summary: no secrets.
+    async fn list_models(
+        &self,
+        _account: &AccountConfig,
+        _credential: Option<&OAuthCredential>,
+    ) -> Result<Option<ListedModels>, PollError> {
+        Ok(None)
+    }
+}
+
+/// What a provider listed for one account when asked actively.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListedModels {
+    /// The provider's own model list (Antigravity's `fetchAvailableModels`),
+    /// replacing the account's earlier *poll* rows. `None`: it did not
+    /// answer with one, so the poll rows stay.
+    pub fetched: Option<Vec<DiscoveredEntry>>,
+    /// Models a harness offered in `session/new`, with the efforts it
+    /// advertised for each: the account's *passive* rows, only added or
+    /// refreshed.
+    pub offered: Vec<DiscoveredEntry>,
+}
+
+impl ListedModels {
+    /// Whether it lists no model at all.
+    pub fn is_empty(&self) -> bool {
+        self.fetched.as_ref().is_none_or(Vec::is_empty) && self.offered.is_empty()
+    }
 }
 
 /// Pollers keyed by provider.

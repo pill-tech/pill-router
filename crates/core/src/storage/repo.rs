@@ -48,10 +48,13 @@ fn parse_opt(s: Option<String>) -> Option<DateTime<Utc>> {
 
 /// Upsert discovered rows inside `tx`, keyed by (kind, source, origin,
 /// model): an existing row keeps its `first_seen_at`; every other column
-/// takes the new values.
+/// takes the new values, except that with `keep_efforts` a row bringing no
+/// efforts keeps the stored efforts and default (a writer that did not
+/// read a model's efforts never clears them).
 fn upsert_discovered_rows(
     tx: &rusqlite::Transaction<'_>,
     rows: &[DiscoveredModel],
+    keep_efforts: bool,
 ) -> rusqlite::Result<()> {
     for m in rows {
         let efforts_json = if m.efforts.is_empty() {
@@ -66,8 +69,10 @@ fn upsert_discovered_rows(
                 display_name=excluded.display_name,
                 image_generation=excluded.image_generation,
                 last_seen_at=excluded.last_seen_at,
-                efforts_json=excluded.efforts_json,
-                default_effort=excluded.default_effort",
+                efforts_json=CASE WHEN ?11 AND excluded.efforts_json IS NULL
+                    THEN discovered_models.efforts_json ELSE excluded.efforts_json END,
+                default_effort=CASE WHEN ?11 AND excluded.efforts_json IS NULL
+                    THEN discovered_models.default_effort ELSE excluded.default_effort END",
             params![
                 m.source_kind.as_str(),
                 m.source_id,
@@ -79,6 +84,7 @@ fn upsert_discovered_rows(
                 efforts_json,
                 m.default_effort,
                 m.origin.as_str(),
+                keep_efforts,
             ],
         )?;
     }
@@ -1136,7 +1142,21 @@ impl Database {
         if rows.is_empty() {
             return Ok(());
         }
-        self.tx(|tx| upsert_discovered_rows(tx, rows))
+        self.tx(|tx| upsert_discovered_rows(tx, rows, false))
+    }
+
+    /// Like [`Self::upsert_discovered_models`], except that a row bringing
+    /// no efforts keeps the stored efforts and default: for passive rows,
+    /// whose writers (a quota poll's probe, a routed `session/new`) read
+    /// the efforts of the session's current model only.
+    pub fn upsert_discovered_models_keeping_efforts(
+        &self,
+        rows: &[DiscoveredModel],
+    ) -> CoreResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.tx(|tx| upsert_discovered_rows(tx, rows, true))
     }
 
     /// Replace the poll rows of one source with `rows` (poll rows of that
@@ -1174,7 +1194,7 @@ impl Database {
                     params![kind.as_str(), source_id, poll, id],
                 )?;
             }
-            upsert_discovered_rows(tx, &own)
+            upsert_discovered_rows(tx, &own, false)
         })
     }
 
@@ -2590,6 +2610,50 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source_kind, Subscription);
         db.upsert_discovered_models(&[]).unwrap();
+    }
+
+    #[test]
+    fn a_passive_refresh_without_efforts_keeps_the_stored_ones() {
+        let db = Database::open_in_memory().unwrap();
+        let t0 = Utc::now();
+        let row = |efforts: &[&str], def: Option<&str>, at| DiscoveredModel {
+            source_kind: DiscoveredSourceKind::Subscription,
+            source_id: "ag1".into(),
+            origin: DiscoveredOrigin::Passive,
+            model_id: "gemini-4-helium".into(),
+            display_name: None,
+            image_generation: false,
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default_effort: def.map(str::to_string),
+            first_seen_at: at,
+            last_seen_at: at,
+        };
+        db.upsert_discovered_models_keeping_efforts(&[row(
+            &["low", "medium", "high"],
+            Some("medium"),
+            t0,
+        )])
+        .unwrap();
+        let later = t0 + chrono::Duration::minutes(5);
+        db.upsert_discovered_models_keeping_efforts(&[row(&[], None, later)])
+            .unwrap();
+        let got = &db.list_discovered_models().unwrap()[0];
+        assert_eq!(got.efforts, ["low", "medium", "high"]);
+        assert_eq!(got.default_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            got.last_seen_at.timestamp_micros(),
+            later.timestamp_micros()
+        );
+        // Efforts it did read replace the stored ones, default and all.
+        db.upsert_discovered_models_keeping_efforts(&[row(&["high"], None, later)])
+            .unwrap();
+        let got = &db.list_discovered_models().unwrap()[0];
+        assert_eq!(got.efforts, ["high"]);
+        assert_eq!(got.default_effort, None);
+        // The plain upsert still takes the row as it is.
+        db.upsert_discovered_models(&[row(&[], None, later)])
+            .unwrap();
+        assert!(db.list_discovered_models().unwrap()[0].efforts.is_empty());
     }
 
     #[test]

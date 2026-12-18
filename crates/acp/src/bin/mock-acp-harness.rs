@@ -71,8 +71,12 @@
 //! its `token` in `mock-auth-token`). `mock-modes` (JSON array of mode ids) is advertised
 //! as `modes.availableModes` from `session/new`, and `session/set_mode` records
 //! its `modeId` in `mock-set-mode`. `mock-config-options` (JSON array) is
-//! returned verbatim as `configOptions` from `session/new`, and
-//! `mock-session-models` (a JSON object) verbatim as its `models`;
+//! returned verbatim as `configOptions` from `session/new` (or the file
+//! named by `--mock-config-options <file>`, for a probe's throwaway home;
+//! `--mock-config-options-by-model <file>`, a JSON object of model id to
+//! `configOptions` array, answers a switch of the model option to that
+//! model before `mock-config-options-after-model` is tried),
+//! and `mock-session-models` (a JSON object) verbatim as its `models`;
 //! `session/set_config_option` appends `<configId>=<value>` lines to
 //! `mock-set-config-option`, switches the session's model when the option is
 //! the model option (`category`/`id` `model`), and rejects values starting
@@ -80,7 +84,8 @@
 //! error code) makes it fail with that code instead, and
 //! `mock-config-options-after-model` (JSON array) is returned as the
 //! result's `configOptions` in place of `mock-config-options`. Every request
-//! method is appended to `mock-methods.log`.
+//! method is appended to `mock-methods.log` (and to the file named by
+//! `--mock-methods-log <file>`).
 //!
 //! `initialize` advertises `agentCapabilities.sessionCapabilities.close`
 //! unless `mock-close-unsupported` exists (a harness without it, which also
@@ -109,7 +114,9 @@
 //! `session/new` is never answered (the server waits for a browser login);
 //! the same for `__hang__` (a server that never finishes starting).
 //! `--mock-ag-delay-ms <n>` waits that long on `session/new` before logging
-//! and answering (a slow server). `--mock-ag-pidfile <file>` writes the
+//! and answering (a slow server), and `--mock-switch-delay-ms <n>` that long
+//! before answering each `session/set_config_option` on the model option (a
+//! slow model switch). `--mock-ag-pidfile <file>` writes the
 //! process id there at start-up, and `--mock-ag-env <file>` writes `TMPDIR`
 //! and `HOME` there (one `KEY=value` per line), plus `TOKEN` (the access token
 //! of its `acp_token.json`). `--mock-ag-litter` writes a
@@ -146,8 +153,16 @@ fn banner() -> String {
     )
 }
 
+/// `--mock-config-options <file>`: read the `configOptions` from this file
+/// instead of `$HOME/mock-config-options` (a probe runs in a throwaway home).
+static CONFIG_OPTIONS_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 fn config_options() -> Option<Value> {
-    std::fs::read_to_string(home().join("mock-config-options"))
+    let path = CONFIG_OPTIONS_FILE
+        .get()
+        .cloned()
+        .unwrap_or_else(|| home().join("mock-config-options"));
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_array)
@@ -347,7 +362,18 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    if let Some(p) = flag("--mock-config-options") {
+        let _ = CONFIG_OPTIONS_FILE.set(PathBuf::from(p));
+    }
+    let methods_log = flag("--mock-methods-log").map(PathBuf::from);
+    let options_by_model: Option<Value> = flag("--mock-config-options-by-model")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(Value::is_object);
     let session_delay = flag("--mock-ag-delay-ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis);
+    let switch_delay = flag("--mock-switch-delay-ms")
         .and_then(|v| v.parse::<u64>().ok())
         .map(std::time::Duration::from_millis);
     if let Some(p) = flag("--mock-ag-pidfile") {
@@ -405,12 +431,15 @@ fn main() {
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         if !method.is_empty() {
             use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(home().join("mock-methods.log"))
+            for path in std::iter::once(home().join("mock-methods.log")).chain(methods_log.clone())
             {
-                let _ = writeln!(f, "{method}");
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(f, "{method}");
+                }
             }
         }
         match method {
@@ -816,16 +845,28 @@ fn main() {
                     );
                     continue;
                 }
+                if is_model && let Some(d) = switch_delay {
+                    std::thread::sleep(d);
+                }
                 let log = home().join("mock-set-config-option");
                 let mut prev = std::fs::read_to_string(&log).unwrap_or_default();
                 prev.push_str(&format!("{config_id}={value}\n"));
                 let _ = std::fs::write(&log, prev);
                 let after = is_model
                     .then(|| {
-                        std::fs::read_to_string(home().join("mock-config-options-after-model"))
-                            .ok()
-                            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                            .filter(Value::is_array)
+                        options_by_model
+                            .as_ref()
+                            .and_then(|m| m.get(&value))
+                            .filter(|o| o.is_array())
+                            .cloned()
+                            .or_else(|| {
+                                std::fs::read_to_string(
+                                    home().join("mock-config-options-after-model"),
+                                )
+                                .ok()
+                                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                                .filter(Value::is_array)
+                            })
                     })
                     .flatten();
                 if is_model && let Some(s) = sessions.get_mut(&sid) {

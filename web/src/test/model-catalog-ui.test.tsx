@@ -314,7 +314,10 @@ describe("Refresh catalog", () => {
     const one = await demoFetch<CatalogRefreshSummary>("POST", "/api/models/refresh", { source_kind: "api_provider", source_id: "openrouter" })
     expect(one.refreshed_sources).toEqual([{ source_kind: "api_provider", source_id: "openrouter", models: 1 }])
     const all = await demoFetch<CatalogRefreshSummary>("POST", "/api/models/refresh", {})
-    expect(all.passive_sources?.some((p) => p.provider === "antigravity")).toBe(true)
+    // Antigravity accounts are listed through their probe; Muse stays passive.
+    expect(all.passive_sources?.some((p) => p.provider === "antigravity")).toBe(false)
+    expect(all.passive_sources?.some((p) => p.provider === "muse")).toBe(true)
+    expect(all.refreshed_sources.some((r) => r.source_id === "ag-ultra-1")).toBe(true)
     await expect(demoFetch("POST", "/api/models/refresh", { source_id: "nope" })).rejects.toMatchObject({ status: 404 })
     await expect(demoFetch("POST", "/api/models/refresh", { source_kind: "api_provider", source_id: "anthropic-api" })).rejects.toMatchObject({ status: 400 })
   })
