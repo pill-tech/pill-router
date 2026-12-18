@@ -1,0 +1,526 @@
+//! Live model discovery of Antigravity accounts through the catalog's ACP
+//! probe, against the mock harness: the server's list and the offered
+//! models stored apart, each model's own efforts (agy's `thinking_level`
+//! shape), probe slots shared with the quota poller, the HTTP and ACP
+//! listings apart, and the hourly background cadence. Kept in its own test
+//! binary: these tests start many delayed probe servers, which must not
+//! share a process with the timing-sensitive tests of `antigravity_renew`.
+
+mod common;
+
+use common::{CLOSED_PORT_URL, Env, env_with, mock_bin};
+use pill_router_acp::antigravity_project::META_PROJECT_ID;
+use pill_router_acp::{AntigravityPoller, QuotaPoller, store_vault_credential};
+use pill_router_core::config::HarnessBinary;
+use pill_router_core::{OAuthCredential, RouterConfig, SubscriptionProvider};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+
+/// Antigravity accounts `ids` served by the mock harness, each with its
+/// Cloud Code project known (as a sign-in leaves it). Token renewal would
+/// go to a closed port: every test stores tokens that are not expiring.
+fn ag_env(ids: &[&str]) -> Env {
+    let accounts: String = ids
+        .iter()
+        .map(|id| format!("[[accounts]]\nid = \"{id}\"\nprovider = \"antigravity\"\n"))
+        .collect();
+    let mut cfg = RouterConfig::parse(&format!(
+        r#"
+        {accounts}
+        [signin.antigravity]
+        token_url = "{CLOSED_PORT_URL}/token"
+        client_id = "cfg-id"
+        client_secret = "cfg-secret"
+        "#
+    ))
+    .unwrap();
+    cfg.harness.binaries.insert(
+        AG,
+        HarnessBinary {
+            path: mock_bin(),
+            args: vec![],
+        },
+    );
+    let e = env_with(cfg);
+    for id in ids {
+        e.db.upsert_account(id, AG, id, "active").unwrap();
+        e.db.set_account_meta(id, META_PROJECT_ID, &format!("p-{id}"))
+            .unwrap();
+    }
+    e
+}
+
+/// A valid (not expiring) token for `id`.
+fn store(e: &Env, id: &str) {
+    let cred = OAuthCredential {
+        access_token: "valid-at".into(),
+        refresh_token: Some(format!("rt-{id}").into()),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        ..Default::default()
+    };
+    store_vault_credential(&e.db, &e.vault, id, &cred).unwrap();
+}
+
+/// Point the Antigravity binary at the mock server with `extra` probe flags,
+/// logging `log` on `session/new`.
+fn use_probe_log(e: &Env, log: &str, extra: &[String]) {
+    let path = e.data_dir().join("ag-debug.log");
+    std::fs::write(&path, log).unwrap();
+    let mut args = vec!["--mock-ag-debug".to_string(), path.display().to_string()];
+    args.extend_from_slice(extra);
+    e.config
+        .update(|c| {
+            c.harness.binaries.insert(
+                AG,
+                HarnessBinary {
+                    path: mock_bin(),
+                    args,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+const QUOTA_LOG: &str = "loadCodeAssist response: {'currentTier': {'id': 'free-tier'}}\n\
+     CCPA fetchAvailableModels raw response: {\"models\": {\"gemini-4-flash\": {\"quotaInfo\": {\"remainingFraction\": 0.5}}}}\n";
+
+/// The poller loop the server builds (the standard pollers).
+fn poll_loop(e: &Env) -> pill_router_acp::PollerLoop {
+    use pill_router_acp::PollerLoop;
+    PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        PollerLoop::default_pollers(
+            &e.config,
+            &e.data_dir(),
+            reqwest::Client::new(),
+            &e.db,
+            &e.vault,
+        ),
+    )
+}
+
+/// A probe log listing a Gemini model released after this code
+/// (`gemini-4-helium`) next to a known one.
+const HELIUM_LOG: &str = "loadCodeAssist response: {'currentTier': {'id': 'g1-ultra-tier'}}\n\
+     CCPA fetchAvailableModels raw response: {\"models\": {\
+     \"gemini-4-neon\": {\"quotaInfo\": {\"remainingFraction\": 0.5}},\
+     \"gemini-4-helium\": {\"displayName\": \"Gemini 4 Helium\", \"quotaInfo\": {\"remainingFraction\": 1}}}}\n";
+
+/// agy 1.5.2's `session/new` shape (see `tests/probe.rs` `advertise_agy`):
+/// bare ids in the model option, the effort in a separate `thinking_level`
+/// option describing the current model. Helium is offered next to Neon
+/// (current) and Carbon.
+fn agy_config_options(current: &str, efforts: &[&str], effort: &str) -> Value {
+    let effort_opts: Vec<Value> = efforts
+        .iter()
+        .map(|e| json!({"value": e, "name": e}))
+        .collect();
+    json!([
+        {
+            "id": "model", "category": "model", "type": "select",
+            "currentValue": current,
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "gemini-4-helium", "name": "Gemini 4 Helium"},
+                {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+            ],
+        },
+        {
+            "id": "thinking_level", "category": "thought_level", "type": "select",
+            "currentValue": effort,
+            "options": effort_opts,
+        },
+    ])
+}
+
+/// Point the Antigravity binary at the mock server: `log` on `session/new`
+/// (its debug stderr), agy's `session/new` options, per-model answers to a
+/// model switch (Helium: low/medium/high at medium; Carbon: no effort
+/// option), every method logged to the returned file, plus `extra` flags.
+fn use_agy_probe(e: &Env, log: &str, extra: &[&str]) -> PathBuf {
+    let dir = e.data_dir();
+    let opts = dir.join("ag-config-options.json");
+    std::fs::write(
+        &opts,
+        agy_config_options("gemini-4-neon", &["low", "high"], "high").to_string(),
+    )
+    .unwrap();
+    let by_model = dir.join("ag-config-options-by-model.json");
+    let carbon_only = json!([{
+        "id": "model", "category": "model", "type": "select",
+        "currentValue": "gemini-4-carbon",
+        "options": [{"value": "gemini-4-carbon"}],
+    }]);
+    std::fs::write(
+        &by_model,
+        json!({
+            "gemini-4-helium": agy_config_options("gemini-4-helium", &["low", "medium", "high"], "medium"),
+            "gemini-4-carbon": carbon_only,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let methods = dir.join("ag-probe-methods.log");
+    let _ = std::fs::remove_file(&methods);
+    let mut args: Vec<String> = vec![
+        "--mock-config-options".into(),
+        opts.display().to_string(),
+        "--mock-config-options-by-model".into(),
+        by_model.display().to_string(),
+        "--mock-methods-log".into(),
+        methods.display().to_string(),
+    ];
+    args.extend(extra.iter().map(|a| a.to_string()));
+    use_probe_log(e, log, &args);
+    methods
+}
+
+fn methods_of(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A poller loop holding `poller` for Antigravity.
+fn loop_with(e: &Env, poller: AntigravityPoller) -> Arc<pill_router_acp::PollerLoop> {
+    let mut reg = pill_router_acp::PollerRegistry::new();
+    reg.insert(AG, Arc::new(poller) as Arc<dyn QuotaPoller>);
+    Arc::new(pill_router_acp::PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        reg,
+    ))
+}
+
+/// A catalog sync over `lp`.
+fn catalog_sync_on(e: &Env, lp: Arc<pill_router_acp::PollerLoop>) -> pill_router_acp::CatalogSync {
+    pill_router_acp::CatalogSync::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.pool.clone(),
+        e.vault.clone(),
+        lp,
+    )
+}
+
+/// A catalog sync whose poller loop holds `poller` for Antigravity.
+fn catalog_sync_with(e: &Env, poller: AntigravityPoller) -> pill_router_acp::CatalogSync {
+    catalog_sync_on(e, loop_with(e, poller))
+}
+
+fn probe_only_poller(e: &Env) -> AntigravityPoller {
+    AntigravityPoller::new(e.config.clone(), e.data_dir())
+        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_quota_endpoints(vec![])
+}
+
+/// The rows the catalog holds for `source`, as `(origin, model)` pairs.
+fn rows_of(e: &Env, source: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = e
+        .pool
+        .catalog()
+        .discovered()
+        .into_iter()
+        .filter(|r| r.source_id == source)
+        .map(|r| (r.origin.as_str().to_string(), r.model_id))
+        .collect();
+    v.sort();
+    v
+}
+
+fn efforts_of(e: &Env, model: &str) -> (Vec<String>, Option<String>) {
+    let cfg = e.config.current();
+    e.pool
+        .catalog()
+        .discovered_efforts(&cfg, &[model], e.pool.now())
+}
+
+/// A model Google starts serving reaches the catalog within one catalog
+/// pass, through the account's ACP probe: no session ran on the account and
+/// no quota poll listed it. The server's list becomes poll rows, the
+/// offered models passive rows; each offered model's efforts are the ones
+/// the server advertised for it (read by switching the session's model, no
+/// prompt), never another model's.
+#[tokio::test]
+async fn a_catalog_pass_lists_a_new_antigravity_model_through_the_acp_probe() {
+    let e = ag_env(&["ag1"]);
+    store(&e, "ag1");
+    let methods = use_agy_probe(&e, HELIUM_LOG, &[]);
+    let sync = catalog_sync_with(&e, probe_only_poller(&e));
+
+    let s = sync
+        .refresh(&pill_router_acp::RefreshScope::default())
+        .await
+        .unwrap();
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert!(s.passive_sources.is_empty(), "{s:?}");
+    assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
+    assert_eq!(s.refreshed_sources[0].source_id, "ag1");
+    assert_eq!(s.refreshed_sources[0].models, 3);
+
+    assert_eq!(
+        rows_of(&e, "ag1"),
+        [
+            ("passive", "gemini-4-carbon"),
+            ("passive", "gemini-4-helium"),
+            ("passive", "gemini-4-neon"),
+            ("poll", "gemini-4-helium"),
+            ("poll", "gemini-4-neon"),
+        ]
+        .map(|(o, m)| (o.to_string(), m.to_string()))
+    );
+    let helium = e
+        .pool
+        .catalog()
+        .discovered()
+        .into_iter()
+        .find(|r| r.model_id == "gemini-4-helium" && r.origin.as_str() == "poll")
+        .unwrap();
+    assert_eq!(helium.display_name.as_deref(), Some("Gemini 4 Helium"));
+    // Each model's own effort options; Carbon advertised none.
+    let owned = |v: &[&str], d: &str| (v.iter().map(|s| s.to_string()).collect(), Some(d.into()));
+    assert_eq!(
+        efforts_of(&e, "gemini-4-helium"),
+        owned(&["low", "medium", "high"], "medium")
+    );
+    assert_eq!(
+        efforts_of(&e, "gemini-4-neon"),
+        owned(&["low", "high"], "high")
+    );
+    assert_eq!(efforts_of(&e, "gemini-4-carbon"), (Vec::new(), None));
+    // Listed for routing, with no config edit.
+    let cfg = e.config.current();
+    assert!(
+        e.pool
+            .catalog()
+            .effective_models(&cfg, e.pool.now())
+            .iter()
+            .any(|r| r.route.model == "gemini-4-helium")
+    );
+    // Exactly these requests, never a prompt.
+    assert_eq!(
+        methods_of(&methods),
+        [
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/set_config_option"
+        ]
+    );
+}
+
+/// A probe whose server logged no model list keeps the account's earlier
+/// poll rows and only adds what `session/new` offered, as passive rows.
+#[tokio::test]
+async fn a_probe_without_the_servers_list_keeps_the_poll_rows() {
+    let e = ag_env(&["ag1"]);
+    store(&e, "ag1");
+    e.pool
+        .catalog()
+        .replace_discovery(
+            &e.db,
+            pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+            "ag1",
+            vec![pill_router_core::catalog::DiscoveredEntry::new(
+                "gemini-4-argon",
+            )],
+            e.pool.now(),
+        )
+        .unwrap();
+    use_agy_probe(&e, "no model list logged\n", &[]);
+    let s = catalog_sync_with(&e, probe_only_poller(&e))
+        .refresh(&pill_router_acp::RefreshScope::default())
+        .await
+        .unwrap();
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert_eq!(s.refreshed_sources[0].models, 3, "{s:?}");
+    assert_eq!(
+        rows_of(&e, "ag1"),
+        [
+            ("passive", "gemini-4-carbon"),
+            ("passive", "gemini-4-helium"),
+            ("passive", "gemini-4-neon"),
+            ("poll", "gemini-4-argon"),
+        ]
+        .map(|(o, m)| (o.to_string(), m.to_string()))
+    );
+}
+
+/// No Antigravity server installed: the account stays a passive source. A
+/// probe that cannot sign in is an error, in plain words, that keeps the
+/// earlier rows.
+#[tokio::test]
+async fn a_catalog_pass_without_a_server_stays_passive_and_a_failed_probe_keeps_rows() {
+    let e = ag_env(&["ag1"]);
+    store(&e, "ag1");
+    e.config
+        .update(|c| {
+            c.harness.binaries.insert(
+                AG,
+                HarnessBinary {
+                    path: e_missing_bin(),
+                    args: vec![],
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    let s = catalog_sync_with(&e, probe_only_poller(&e))
+        .refresh(&pill_router_acp::RefreshScope::default())
+        .await
+        .unwrap();
+    assert!(
+        s.refreshed_sources.is_empty() && s.errors.is_empty(),
+        "{s:?}"
+    );
+    assert_eq!(s.passive_sources.len(), 1, "{s:?}");
+    assert_eq!(s.passive_sources[0].source_id, "ag1");
+
+    // Earlier rows survive a probe whose server wants a browser login.
+    e.pool
+        .catalog()
+        .replace_discovery(
+            &e.db,
+            pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+            "ag1",
+            vec![pill_router_core::catalog::DiscoveredEntry::new(
+                "gemini-4-neon",
+            )],
+            e.pool.now(),
+        )
+        .unwrap();
+    use_probe_log(&e, "Launching browser login flow\n", &[]);
+    let sync = catalog_sync_with(&e, probe_only_poller(&e));
+    sync.set_acp_source_timeout(std::time::Duration::from_secs(20));
+    let s = sync
+        .refresh(&pill_router_acp::RefreshScope::default())
+        .await
+        .unwrap();
+    assert!(s.refreshed_sources.is_empty(), "{s:?}");
+    assert_eq!(s.errors.len(), 1, "{s:?}");
+    assert_eq!(s.errors[0].source_id, "ag1");
+    assert_eq!(s.errors[0].message, "account needs to sign in");
+    assert_eq!(
+        rows_of(&e, "ag1"),
+        vec![("poll".to_string(), "gemini-4-neon".to_string())]
+    );
+
+    // A probe that does not answer in time: plain words, no internals.
+    use_probe_log(
+        &e,
+        HELIUM_LOG,
+        &["--mock-ag-delay-ms".into(), "3000".into()],
+    );
+    let sync = catalog_sync_with(&e, probe_only_poller(&e));
+    sync.set_acp_source_timeout(std::time::Duration::from_millis(500));
+    let s = sync
+        .refresh(&pill_router_acp::RefreshScope::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.errors[0].message,
+        "the Antigravity server did not answer in time"
+    );
+}
+
+fn e_missing_bin() -> String {
+    "/nonexistent/pill-router-test/agy_acp_server".into()
+}
+
+/// Catalog probes take the poller loop's probe slots like quota polls do,
+/// so a catalog pass running next to a quota pass never makes a quota poll
+/// wait out its budget behind catalog probes.
+#[tokio::test]
+async fn a_catalog_pass_next_to_a_quota_pass_never_times_a_quota_poll_out() {
+    let ids: Vec<String> = (0..4).map(|i| format!("c{i}")).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let e = ag_env(&refs);
+    for id in &refs {
+        store(&e, id);
+    }
+    use_agy_probe(&e, QUOTA_LOG, &["--mock-ag-delay-ms", "1000"]);
+    let lp = Arc::new(poll_loop(&e));
+    lp.set_poll_timeout(std::time::Duration::from_millis(100));
+    // Room for one probe (1 s plus spawning), not for one queued behind
+    // catalog probes on the poller's own slots.
+    lp.set_antigravity_poll_timeout(std::time::Duration::from_millis(3000));
+    let sync = catalog_sync_on(&e, lp.clone());
+
+    let all = pill_router_acp::RefreshScope::default();
+    let (health, s) = tokio::join!(lp.poll_accounts(None, false), sync.refresh(&all));
+    let s = s.unwrap();
+    assert_eq!(health.len(), 4);
+    for h in &health {
+        assert_eq!(h.status, "active", "{}: {:?}", h.account_id, h.error);
+    }
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert_eq!(s.refreshed_sources.len(), 4, "{s:?}");
+}
+
+/// A refresh with no Antigravity account in scope never waits on a running
+/// probe; a background pass probes an account at most once per hour, a
+/// manual refresh always.
+#[tokio::test]
+async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() {
+    let e = ag_env(&["ag1"]);
+    store(&e, "ag1");
+    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-delay-ms", "2000"]);
+    let sync = Arc::new(catalog_sync_with(&e, probe_only_poller(&e)));
+
+    let full = {
+        let sync = sync.clone();
+        tokio::spawn(async move { sync.refresh_background().await })
+    };
+    // Let the probe start, then ask for the API providers only.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let scoped = sync
+        .refresh(&pill_router_acp::RefreshScope {
+            source_kind: Some(pill_router_core::catalog::DiscoveredSourceKind::ApiProvider),
+            source_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1000),
+        "a scope without probes waited {:?}",
+        started.elapsed()
+    );
+    assert!(scoped.refreshed_sources.is_empty() && scoped.errors.is_empty());
+    assert!(!full.is_finished(), "the probe should still be running");
+    let s = full.await.unwrap();
+    assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
+    let spawned = || {
+        methods_of(&methods)
+            .iter()
+            .filter(|m| *m == "initialize")
+            .count()
+    };
+    assert_eq!(spawned(), 1);
+
+    // A second background pass within the hour skips the account.
+    let s = sync.refresh_background().await;
+    assert!(
+        s.refreshed_sources.is_empty() && s.errors.is_empty(),
+        "{s:?}"
+    );
+    assert_eq!(spawned(), 1);
+    // A manual refresh always probes.
+    let s = sync
+        .refresh(&pill_router_acp::RefreshScope::default())
+        .await
+        .unwrap();
+    assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
+    assert_eq!(spawned(), 2);
+}
