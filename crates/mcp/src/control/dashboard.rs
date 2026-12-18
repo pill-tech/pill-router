@@ -46,7 +46,7 @@ fn preview_plain_reason(cfg: &RouterConfig, kind: &str, id: &str, code: &str) ->
         cfg.api_providers
             .iter()
             .find(|p| p.id == id)
-            .is_some_and(|p| p.daily_cap_usd == Some(0.0) || p.monthly_cap_usd == Some(0.0))
+            .is_some_and(|p| p.is_paused())
     };
     if kind == "api" && spend_cap && zero_cap() {
         "Paused"

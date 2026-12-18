@@ -251,6 +251,40 @@ fn no_paid_fallback_reads_as_outage() {
 }
 
 #[test]
+fn a_provider_whose_own_fallback_is_off_reads_as_outage() {
+    // The control plane marks a provider with only a paused ($0-cap) or
+    // disabled API behind it as having no fallback, while the default stays
+    // on: its spill is outage, with no first paid hour and no paid spend.
+    let run = |fallback: bool| {
+        let mut i = input(
+            vec![account("a", CC, "pro")],
+            vec![quota("a", CC, (0.0, 3), (100.0, 96))],
+            vec![],
+            flat_usage("acct:a", "claude-opus-5-5", 1.0),
+        );
+        i.api_fallback_available = true;
+        i.api_fallback_by_provider.insert(CC, fallback);
+        i.horizon_hours = Some(24);
+        detailed(&i)
+    };
+    let off = run(false);
+    let pts = &off.series[&CC];
+    assert_eq!(pts[0].outcome_without, HourOutcome::Outage);
+    assert!(pts[0].unmet_usd_without > 0.0);
+    assert!(!off.paid_api.api_fallback_available);
+    assert_eq!(off.paid_api.total_spill_usd_without, 0.0);
+    assert_eq!(off.paid_api.total_spill_usd_with, 0.0);
+    assert_eq!(off.paid_api.first_spill_at_without, None);
+    assert_eq!(off.paid_api.first_spill_at_with, None);
+    // With a usable API behind it the same hours are paid API.
+    let on = run(true);
+    assert_eq!(on.series[&CC][0].outcome_without, HourOutcome::PaidApi);
+    assert!(on.paid_api.api_fallback_available);
+    assert!(on.paid_api.total_spill_usd_without > 0.0);
+    assert_eq!(on.paid_api.first_spill_at_without, Some(now()));
+}
+
+#[test]
 fn weekly_reset_with_unused_quota_is_a_waste_risk() {
     // A fresh week reading with no traffic: no demand at all, and the whole
     // weekly window expires unused at its reset.

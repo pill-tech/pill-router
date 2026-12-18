@@ -20,7 +20,8 @@ use super::{ControlError, ControlPlane, arg, opt_arg};
 /// Whether some route sends `provider`'s subscription spill on to a paid API
 /// tier: a `SubscriptionPool` tier of that provider followed, at a later
 /// index, by an `ApiProviderPool` tier naming at least one API provider that
-/// exists in `cfg` and is enabled (the router skips the rest).
+/// exists in `cfg`, is enabled and is not paused by a $0 spend cap (the
+/// router skips the rest, so their spill is unmet work, not paid API).
 fn provider_has_api_fallback(
     cfg: &RouterConfig,
     routes: &[Vec<TierTarget>],
@@ -34,9 +35,10 @@ fn provider_has_api_fallback(
             )
             .is_some_and(|i| {
                 tiers[i + 1..].iter().any(|t| match t {
-                    TierTarget::ApiProviderPool { providers } => providers
-                        .iter()
-                        .any(|id| cfg.api_provider(id).is_some_and(|p| p.enabled)),
+                    TierTarget::ApiProviderPool { providers } => providers.iter().any(|id| {
+                        cfg.api_provider(id)
+                            .is_some_and(|p| p.enabled && !p.is_paused())
+                    }),
                     _ => false,
                 })
             })
@@ -585,6 +587,60 @@ mod tests {
             },
         ]];
         assert!(provider_has_api_fallback(&cfg, &routes, cc));
+    }
+
+    #[test]
+    fn a_zero_cap_api_provider_is_no_fallback() {
+        let provider = |id: &str, enabled: bool, daily: Option<f64>, monthly: Option<f64>| {
+            serde_json::from_value(json!({
+                "id": id,
+                "dialect": "openai_chat",
+                "base_url": "http://127.0.0.1:9/v1",
+                "enabled": enabled,
+                "daily_cap_usd": daily,
+                "monthly_cap_usd": monthly,
+            }))
+            .unwrap()
+        };
+        let cfg = RouterConfig {
+            api_providers: vec![
+                provider("zero-day", true, Some(0.0), None),
+                provider("zero-month", true, None, Some(0.0)),
+                provider("zero-month-five-day", true, Some(5.0), Some(0.0)),
+                provider("uncapped", true, None, None),
+                provider("five", true, Some(5.0), Some(50.0)),
+                provider("off-uncapped", false, None, None),
+                provider("off-five", false, Some(5.0), None),
+            ],
+            ..RouterConfig::default()
+        };
+        let cc = SubscriptionProvider::ClaudeCode;
+        // A $0 cap, daily or monthly, pauses the API: the router refuses it
+        // whatever the spend, so the spill is unmet work. Disabled is no
+        // fallback either; no cap or one above $0 is.
+        for (id, want) in [
+            ("zero-day", false),
+            ("zero-month", false),
+            ("zero-month-five-day", false),
+            ("uncapped", true),
+            ("five", true),
+            ("off-uncapped", false),
+            ("off-five", false),
+        ] {
+            let routes = vec![vec![sub(cc), api(id)]];
+            assert_eq!(provider_has_api_fallback(&cfg, &routes, cc), want, "{id}");
+        }
+        // A paused API beside a usable one in the tier: still a fallback.
+        let routes = vec![vec![
+            sub(cc),
+            TierTarget::ApiProviderPool {
+                providers: vec!["zero-day".into(), "five".into()],
+            },
+        ]];
+        assert!(provider_has_api_fallback(&cfg, &routes, cc));
+        // Paused APIs in a later tier don't stand in for each other.
+        let routes = vec![vec![sub(cc), api("zero-day"), api("zero-month")]];
+        assert!(!provider_has_api_fallback(&cfg, &routes, cc));
     }
 
     #[test]

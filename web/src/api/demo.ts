@@ -953,8 +953,18 @@ function dailyUsd(p: Provider, lane: string | null = null): number {
   return total
 }
 
+/** Like the router: an API the pool may use at all, enabled and not paused by a $0 spend cap. */
+const apiUsable = (id: string) => {
+  const x = state.providers.find((p) => p.id === id)
+  return !!x && x.enabled && x.daily_cap_usd !== 0 && x.monthly_cap_usd !== 0
+}
+
+/** Like the router's `provider_has_api_fallback`: a route with an API tier after `p`'s subscription tier naming a usable API. */
 const apiFallback = (p: Provider) =>
-  state.routes.some((r) => r.tiers.some((t) => t.target.kind === "subscription_pool" && t.target.provider === p) && r.tiers.some((t) => t.target.kind === "api_provider_pool" && t.target.providers.length > 0))
+  state.routes.some((r) => {
+    const i = r.tiers.findIndex((t) => t.target.kind === "subscription_pool" && t.target.provider === p)
+    return i >= 0 && r.tiers.slice(i + 1).some((t) => t.target.kind === "api_provider_pool" && t.target.providers.some(apiUsable))
+  })
 
 interface SimAcct {
   cap: AccountCapacity
@@ -1366,7 +1376,8 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
       const bi = w ? (w.preview ? simulate(p, horizon, false, inPool, w) : bo) : simulate(p, horizon, true, inPool)
       series[p] = hourPoints(p, bo, bi)
     }
-    // Paid API spill counts provider-wide, as the router does.
+    // Paid API spill counts provider-wide, as the router does, and only where it has a paid API to land on.
+    if (!apiFallback(p)) continue
     const sw = simulate(p, horizon, false, caps, w ? { ...w, preview: null } : {})
     const sb = w ? simulate(p, horizon, false, caps, w) : simulate(p, horizon, true, caps)
     const f0 = sw.hours.find((h) => h.unmet > 0.01)?.t ?? null
@@ -1398,18 +1409,16 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
       total_spill_usd_without: r2(spill0),
       total_spill_usd_with: r2(spill1),
       saved_usd: r2(Math.max(0, spill0 - spill1)),
-      providers: state.providers
-        .filter((x) => x.enabled)
-        .map((x) => ({
-          id: x.id,
-          name: x.name,
-          daily_cap_usd: x.daily_cap_usd,
-          monthly_cap_usd: x.monthly_cap_usd,
-          spent_24h_usd: x.health?.spend_today_usd ?? 0,
-          spent_30d_usd: x.health?.spend_month_usd ?? 0,
-          spent_today_usd: x.health?.spend_today_usd ?? 0,
-          spent_month_usd: x.health?.spend_month_usd ?? 0,
-        })),
+      providers: state.providers.map((x) => ({
+        id: x.id,
+        name: x.name,
+        daily_cap_usd: x.daily_cap_usd,
+        monthly_cap_usd: x.monthly_cap_usd,
+        spent_24h_usd: x.health?.spend_today_usd ?? 0,
+        spent_30d_usd: x.health?.spend_month_usd ?? 0,
+        spent_today_usd: x.health?.spend_today_usd ?? 0,
+        spent_month_usd: x.health?.spend_month_usd ?? 0,
+      })),
     },
     model_groups: modelGroups(caps, provider).filter((g) => (laneReq ? laneOfFamily(g.provider, g.group) === laneReq : !group || g.group === group)),
     calibration: [

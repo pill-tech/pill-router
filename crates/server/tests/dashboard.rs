@@ -770,6 +770,91 @@ async fn planner_input_holds_only_hard_locks_and_judges_fallback_per_provider() 
 }
 
 #[tokio::test]
+async fn a_zero_cap_api_is_no_paid_fallback_in_the_forecast() {
+    let h = harness().await;
+    // The week is spent, so Claude demand spills past the subscription.
+    set_cc_quota(&h, 0.0, 100.0);
+    let now = Utc::now();
+    for hours_ago in 1..=48 {
+        h.services
+            .control
+            .ledger
+            .record(&UsageRecord {
+                ts: now - Duration::hours(hours_ago),
+                model: "claude-opus-5-5".into(),
+                target: "acct:cc-1".into(),
+                requests: 1,
+                api_equiv_usd: 2.0,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let set_caps = |daily: Option<f64>, monthly: Option<f64>| {
+        h.services
+            .config
+            .update(|c| {
+                c.api_providers[0].daily_cap_usd = daily;
+                c.api_providers[0].monthly_cap_usd = monthly;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let forecast = || async {
+        let r = send(&h.app, get("/api/forecast?horizon_hours=24", &[])).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        r.body
+    };
+    let cc = SubscriptionProvider::ClaudeCode;
+
+    // No cap, or caps above $0: the spill is paid API, as before.
+    for (daily, monthly) in [(None, None), (Some(5.0), Some(50.0))] {
+        set_caps(daily, monthly);
+        let input = h.services.control.planner_input(None).unwrap();
+        assert!(input.api_fallback_by_provider[&cc], "{daily:?}/{monthly:?}");
+        let f = forecast().await;
+        let paid = &f["paid_api"];
+        assert_eq!(paid["api_fallback_available"], true, "{paid}");
+        assert!(paid["first_spill_at_without"].is_string(), "{paid}");
+        assert!(
+            paid["total_spill_usd_without"].as_f64().unwrap() > 0.0,
+            "{paid}"
+        );
+        assert_eq!(f["series"]["claude_code"][0]["outcome_without"], "paid_api");
+    }
+
+    // A $0 daily or monthly cap pauses the only API behind Claude Code: the
+    // same hours are outage, with no first paid hour and no paid spend.
+    for (daily, monthly) in [
+        (Some(0.0), None),
+        (None, Some(0.0)),
+        (Some(5.0), Some(0.0)),
+        (Some(0.0), Some(0.0)),
+    ] {
+        set_caps(daily, monthly);
+        let input = h.services.control.planner_input(None).unwrap();
+        assert!(
+            !input.api_fallback_by_provider[&cc],
+            "{daily:?}/{monthly:?}"
+        );
+        assert!(!input.api_fallback_available);
+        let f = forecast().await;
+        let paid = &f["paid_api"];
+        assert_eq!(paid["api_fallback_available"], false, "{paid}");
+        assert!(paid["first_spill_at_without"].is_null(), "{paid}");
+        assert!(paid["first_spill_at_with"].is_null(), "{paid}");
+        assert_eq!(paid["total_spill_usd_without"], 0.0, "{paid}");
+        assert_eq!(paid["total_spill_usd_with"], 0.0, "{paid}");
+        let pt = &f["series"]["claude_code"][0];
+        assert_eq!(pt["outcome_without"], "outage", "{pt}");
+        assert!(pt["unmet_usd_without"].as_f64().unwrap() > 0.0, "{pt}");
+        // The paused API is still listed with its caps.
+        let mock = find(&paid["providers"], "id", "mock");
+        assert_eq!(mock["daily_cap_usd"], json!(daily), "{mock}");
+        assert_eq!(mock["monthly_cap_usd"], json!(monthly), "{mock}");
+    }
+}
+
+#[tokio::test]
 async fn planner_input_holds_hard_model_locks_and_marks_plan_exclusions() {
     use pill_router_core::routing::{LockKind, account_key, account_model_key};
     use pill_router_planner::ModelLock;

@@ -745,6 +745,13 @@ pub struct ApiProviderConfig {
 }
 
 impl ApiProviderConfig {
+    /// A spend cap of $0, daily or monthly, pauses the provider: the pool
+    /// refuses it whatever its spend (the portal's Paused tag). A missing
+    /// cap or one above $0 never pauses it. `enabled` is judged on its own.
+    pub fn is_paused(&self) -> bool {
+        self.daily_cap_usd == Some(0.0) || self.monthly_cap_usd == Some(0.0)
+    }
+
     pub fn upstream_model<'a>(&'a self, canonical: &'a str) -> &'a str {
         self.model_aliases
             .get(canonical)
@@ -2163,6 +2170,31 @@ mod tests {
                 ..AffinityConfig::default()
             };
             assert_eq!(a.effective_five_hour_headroom_floor_pct(), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_zero_spend_cap_pauses_an_api_provider() {
+        let provider = |daily: Option<f64>, monthly: Option<f64>| ApiProviderConfig {
+            daily_cap_usd: daily,
+            monthly_cap_usd: monthly,
+            ..sample().api_providers[0].clone()
+        };
+        for (daily, monthly, want) in [
+            (Some(0.0), None, true),
+            (None, Some(0.0), true),
+            (Some(5.0), Some(0.0), true),
+            (Some(0.0), Some(50.0), true),
+            (Some(0.0), Some(0.0), true),
+            (None, None, false),
+            (Some(0.01), Some(50.0), false),
+            (Some(5.0), None, false),
+        ] {
+            assert_eq!(
+                provider(daily, monthly).is_paused(),
+                want,
+                "{daily:?} / {monthly:?}"
+            );
         }
     }
 }
