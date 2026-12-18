@@ -66,8 +66,8 @@ use pill_router_core::catalog::DiscoveredEntry;
 use pill_router_core::config::{AccountConfig, find_on_path};
 use pill_router_core::provider::antigravity_family;
 use pill_router_core::quota::{
-    ANTIGRAVITY_CLAUDE_GPT, BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED,
-    is_plan_not_included, is_workspace_plan_tier, plan_not_included_marker,
+    ANTIGRAVITY_CLAUDE_GPT, AccountQuota, BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED,
+    is_plan_not_included, is_workspace_plan_tier, plan_not_included_marker, with_plan_exclusions,
 };
 use pill_router_core::usage_study::{
     LEDGER_FIELD_MAX, MAX_SAMPLES_PER_POLL, QuotaSample, QuotaSource, truncate_chars,
@@ -1975,7 +1975,7 @@ impl AntigravityPoller {
         effective: &OAuthCredential,
     ) -> Result<PollResult, PollError> {
         let fresh = token_is_fresh(effective);
-        match self.run_probe(account, effective, 0).await? {
+        match self.run_probe(account, effective, 0, false).await? {
             Some(outcome) => probe_result(&outcome, fresh),
             // No Antigravity server installed: keep harness-observed state.
             None => Ok(passive()),
@@ -1983,13 +1983,16 @@ impl AntigravityPoller {
     }
 
     /// Start the configured Antigravity ACP server in a throwaway home with
-    /// `effective`, send `initialize` and `session/new` (never a prompt) and
-    /// stop it. `None`: no Antigravity server is installed.
+    /// `effective`, send `initialize` and `session/new` (never a prompt),
+    /// switch the session to up to `model_switches` other offered models
+    /// (Gemini only with `gemini_only` or on a Workspace seat) and stop it.
+    /// `None`: no Antigravity server is installed.
     async fn run_probe(
         &self,
         account: &AccountConfig,
         effective: &OAuthCredential,
         model_switches: usize,
+        gemini_only: bool,
     ) -> Result<Option<ProbeOutcome>, PollError> {
         let provider = SubscriptionProvider::Antigravity;
         let cfg = self.config.current();
@@ -2036,7 +2039,7 @@ impl AntigravityPoller {
             })?);
         let switches = Switches {
             max: model_switches,
-            gemini_only: is_workspace_plan_tier(&account.plan_tier),
+            gemini_only: gemini_only || is_workspace_plan_tier(&account.plan_tier),
             budget: self
                 .probe_timeout
                 .saturating_sub(PROBE_SWITCH_RESERVE.min(self.probe_timeout / 4)),
@@ -2057,6 +2060,16 @@ impl AntigravityPoller {
                 self.probe_timeout.as_secs()
             ))
         })??;
+        if outcome.switches_planned > 0 {
+            // Account id, model counts and the cut reason only: no token, no secret.
+            tracing::info!(
+                account = %account.id,
+                planned = outcome.switches_planned,
+                answered = outcome.switched.len(),
+                cut = outcome.switch_cut.map(SwitchCut::as_str).unwrap_or("no"),
+                "antigravity catalog probe model switches"
+            );
+        }
         Ok(Some(outcome))
     }
 
@@ -2076,13 +2089,16 @@ impl AntigravityPoller {
     /// `session/set_config_option` on the model option for each other
     /// offered model its plan includes, at most [`MAX_PROBE_MODEL_SWITCHES`]
     /// and only within the switch budget (see [`Switches`]); never a
-    /// prompt).
+    /// prompt). Gemini models only when `quota` (the last polled one, with
+    /// [`with_plan_exclusions`]) marks the third-party family not included,
+    /// as on a Workspace seat ([`third_party_excluded`]).
     /// See [`probe_listing`]. `Ok(None)`: no Antigravity server is
     /// installed. Never touches quota state.
     async fn probe_model_list(
         &self,
         account: &AccountConfig,
         credential: Option<&OAuthCredential>,
+        quota: Option<AccountQuota>,
     ) -> Result<Option<ListedModels>, PollError> {
         if !self.has_server() {
             return Ok(None);
@@ -2095,7 +2111,12 @@ impl AntigravityPoller {
             Err(_) => return Err(PollError::Other(MODELS_NEED_SIGNIN.into())),
         };
         let Some(outcome) = self
-            .run_probe(account, &effective, MAX_PROBE_MODEL_SWITCHES)
+            .run_probe(
+                account,
+                &effective,
+                MAX_PROBE_MODEL_SWITCHES,
+                third_party_excluded(account, quota),
+            )
             .await?
         else {
             return Ok(None);
@@ -2112,6 +2133,20 @@ impl AntigravityPoller {
             Err(PollError::Other(MODELS_NONE_LISTED.into()))
         }
     }
+}
+
+/// Whether the account's plan excludes the third-party (Claude + GPT)
+/// family: its last polled `quota`, with [`with_plan_exclusions`] (so a
+/// Workspace seat not yet polled counts), marks that family
+/// [`PLAN_NOT_INCLUDED`](pill_router_core::quota::PLAN_NOT_INCLUDED), the
+/// same exclusion the health probe's plan check reads. A catalog probe then
+/// switches to Gemini models only.
+fn third_party_excluded(account: &AccountConfig, quota: Option<AccountQuota>) -> bool {
+    with_plan_exclusions(account, quota, chrono::Utc::now()).is_some_and(|q| {
+        q.buckets.iter().any(|b| {
+            b.key.scope.as_deref() == Some(ANTIGRAVITY_CLAUDE_GPT) && is_plan_not_included(b)
+        })
+    })
 }
 
 /// Most other offered models one catalog probe switches to, to read each
@@ -2171,7 +2206,7 @@ fn probe_listing(o: &ProbeOutcome, models_json: Option<&Value>) -> ListedModels 
 /// advertises none, or when its model option names another model as
 /// current (the switch did not take).
 fn switched_efforts(model: &str, config_options: &Value) -> Option<(Vec<String>, Option<String>)> {
-    let current = crate::catalog_sync::session_current_model(config_options);
+    let current = crate::probe::current_model(config_options);
     if current.is_some_and(|c| c != model) {
         return None;
     }
@@ -2992,6 +3027,33 @@ struct ProbeOutcome {
     /// Each other offered model the probe switched the session to, with
     /// the `configOptions` the switch answered (`None`: it failed).
     switched: Vec<(String, Option<Value>)>,
+    /// How many model switches the probe planned after `session/new`.
+    switches_planned: usize,
+    /// Why switching stopped before every planned switch answered (`None`:
+    /// none planned, or all answered).
+    switch_cut: Option<SwitchCut>,
+}
+
+/// Why a catalog probe stopped switching models early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchCut {
+    /// One switch did not answer within [`Switches::per_switch`].
+    SwitchTimeout,
+    /// The probe's switch budget ([`Switches::budget`]) was spent.
+    Budget,
+    /// The probe ended otherwise (the server exited, asked for a sign-in,
+    /// or refused a switch's session).
+    ProbeEnded,
+}
+
+impl SwitchCut {
+    fn as_str(self) -> &'static str {
+        match self {
+            SwitchCut::SwitchTimeout => "switch_timeout",
+            SwitchCut::Budget => "budget",
+            SwitchCut::ProbeEnded => "probe_ended",
+        }
+    }
 }
 
 fn has_quota_json(stderr: &str) -> bool {
@@ -3008,8 +3070,10 @@ fn signin_marker(stderr: &str) -> bool {
 struct Switches {
     /// Most other offered models switched to (`0`: none).
     max: usize,
-    /// Only Gemini models: a Workspace seat, whose plan excludes the rest
-    /// (never select a model it would bill pay-as-you-go).
+    /// Only Gemini models: a Workspace seat, or an account whose polled
+    /// quota marks the third-party family not included in its plan
+    /// ([`third_party_excluded`]). A switch sends no prompt, so it bills
+    /// nothing either way; this keeps the probe on models the plan serves.
     gemini_only: bool,
     /// No switch is sent, nor waited on, past this long into the probe.
     budget: Duration,
@@ -3137,7 +3201,12 @@ async fn drive_probe(
                                     ));
                                     write_line(&mut stdin, &rpc_line(stage, req)).await?;
                                 }
-                                None => grace = Some(tokio::time::Instant::now() + STDERR_GRACE),
+                                None => {
+                                    if switches.as_ref().is_some_and(|p| !p.models.is_empty()) {
+                                        out.switch_cut = Some(SwitchCut::Budget);
+                                    }
+                                    grace = Some(tokio::time::Instant::now() + STDERR_GRACE);
+                                }
                             }
                             continue;
                         }
@@ -3166,6 +3235,7 @@ async fn drive_probe(
                             switches = out.created.as_ref().and_then(|c| {
                                 switch_plan(c, switches_allowed.max, gemini_only)
                             });
+                            out.switches_planned = switches.as_ref().map_or(0, |p| p.models.len());
                             match next_switch(&mut switches, switch_stop) {
                                 Some((next, req)) => {
                                     stage += 1;
@@ -3175,7 +3245,12 @@ async fn drive_probe(
                                     ));
                                     write_line(&mut stdin, &rpc_line(stage, req)).await?;
                                 }
-                                None => grace = Some(tokio::time::Instant::now() + STDERR_GRACE),
+                                None => {
+                                    if switches.as_ref().is_some_and(|p| !p.models.is_empty()) {
+                                        out.switch_cut = Some(SwitchCut::Budget);
+                                    }
+                                    grace = Some(tokio::time::Instant::now() + STDERR_GRACE);
+                                }
                             }
                         }
                     }
@@ -3201,6 +3276,11 @@ async fn drive_probe(
                 // and the efforts read so far are kept.
                 if let Some(model) = switching.take() {
                     tracing::debug!(model = %model, "antigravity probe model switch did not answer in time");
+                    out.switch_cut = Some(if switch_deadline == Some(switch_stop) {
+                        SwitchCut::Budget
+                    } else {
+                        SwitchCut::SwitchTimeout
+                    });
                 }
                 switch_deadline = None;
                 grace = Some(tokio::time::Instant::now() + STDERR_GRACE);
@@ -3210,6 +3290,11 @@ async fn drive_probe(
     }
     if stage < 2 && out.rpc_error.is_none() && !out.signin && !stdout_open {
         out.rpc_error = Some("the server exited before answering".into());
+    }
+    if out.switch_cut.is_none()
+        && (switching.is_some() || switches.as_ref().is_some_and(|p| !p.models.is_empty()))
+    {
+        out.switch_cut = Some(SwitchCut::ProbeEnded);
     }
     out.stderr = String::from_utf8_lossy(&err_bytes).into_owned();
     Ok(out)
@@ -3271,7 +3356,7 @@ fn switch_plan(created: &Value, max: usize, gemini_only: bool) -> Option<SwitchP
         .get("sessionId")
         .and_then(Value::as_str)?
         .to_string();
-    let current = crate::catalog_sync::session_current_model(created);
+    let current = crate::probe::current_model(created);
     let mut models: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     for v in crate::router::config_option_values(opt) {
         let v = v.trim();
@@ -3624,8 +3709,9 @@ impl QuotaPoller for AntigravityPoller {
         &self,
         account: &AccountConfig,
         credential: Option<&OAuthCredential>,
+        quota: Option<AccountQuota>,
     ) -> Result<Option<ListedModels>, PollError> {
-        self.probe_model_list(account, credential).await
+        self.probe_model_list(account, credential, quota).await
     }
 }
 
@@ -5430,6 +5516,49 @@ mod tests {
              "options": [{"value": "high"}]}
         ]});
         assert!(switch_plan(&only_claude, MAX_PROBE_MODEL_SWITCHES, true).is_none());
+    }
+
+    /// A catalog probe switches to Gemini models only when the account's
+    /// plan excludes the third-party family: a Workspace seat (polled or
+    /// not), or any seat whose polled quota marks that family not included.
+    #[test]
+    fn plan_exclusions_from_the_polled_quota_keep_switches_on_gemini() {
+        let cfg = pill_router_core::RouterConfig::parse(
+            "[[accounts]]\nid = \"ag1\"\nprovider = \"antigravity\"\n",
+        )
+        .unwrap();
+        let mut acct = cfg.accounts[0].clone();
+        let now = chrono::Utc::now();
+        let quota = |buckets: Vec<QuotaBucket>| {
+            let mut q = AccountQuota::new("ag1", SubscriptionProvider::Antigravity, now);
+            for b in buckets {
+                q.upsert_bucket(b);
+            }
+            Some(q)
+        };
+        let claude_gpt = QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilySevenDay, ANTIGRAVITY_CLAUDE_GPT),
+            10.0,
+            None,
+        );
+        // Not polled yet, or polled with the family included: every model.
+        assert!(!third_party_excluded(&acct, None));
+        assert!(!third_party_excluded(
+            &acct,
+            quota(vec![claude_gpt.clone()])
+        ));
+        // A non-Workspace seat whose quota marks it not included.
+        assert!(third_party_excluded(
+            &acct,
+            quota(vec![plan_not_included_marker(ANTIGRAVITY_CLAUDE_GPT)])
+        ));
+        // A Workspace seat, before its first poll as after it.
+        acct.plan_tier = "ws-test-tier".into();
+        assert!(third_party_excluded(&acct, None));
+        assert!(third_party_excluded(
+            &acct,
+            quota(vec![plan_not_included_marker(ANTIGRAVITY_CLAUDE_GPT)])
+        ));
     }
 
     #[test]
