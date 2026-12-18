@@ -116,7 +116,8 @@ export function TierMembers({ tier, model, accounts, providers }: { tier: RouteT
         const breakerOpen = modelBreakerOpen(p, model)
         const off = !p || h?.available === false || breakerOpen
         const skip = p && h?.available === false && h.skip_reason ? capSkip(p, h.skip_reason) : null
-        const status = !p ? "Missing" : skip ? skip.text : breakerOpen ? "Breaker open" : usd(h?.spend_today_usd ?? 0)
+        const spend = !!p && !skip && !breakerOpen
+        const status = !p ? "Missing" : skip ? skip.text : breakerOpen ? "Breaker open" : `${usd(h?.spend_today_usd ?? 0)} today`
         const up = upstreamOf(p, model)
         return (
           <div key={id} className={off ? "m m-api off" : "m m-api"}>
@@ -131,7 +132,7 @@ export function TierMembers({ tier, model, accounts, providers }: { tier: RouteT
               ) : null}
             </span>
             <span className="mu">{capText(p)}</span>
-            <span className="r" title={skip?.title}>
+            <span className={spend ? "r spend" : "r"} title={skip?.title}>
               {status}
             </span>
           </div>

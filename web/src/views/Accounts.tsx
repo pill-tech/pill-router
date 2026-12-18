@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useRef, useState } from "react"
+import { Fragment, type KeyboardEvent, useEffect, useRef, useState } from "react"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@ui-sdk/react/dialog"
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
@@ -30,7 +30,7 @@ import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
 import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
-import { HEALTH_REASON_WORD, PROVIDERS, capSkip, capUsd, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
+import { HEALTH_REASON_WORD, PROVIDERS, capParts, capSkip, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
 import { domainKey, drainedDomains, type DomainDrain } from "../lib/health"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { navigate, useQuery } from "../lib/router"
@@ -936,8 +936,15 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
         </span>
       </div>
       <div className="c2 fig">
-        {usd(h?.spend_today_usd ?? 0)}
-        <span>{p.daily_cap_usd != null ? `of ${capUsd(p.daily_cap_usd)} today` : "today, no cap"}</span>
+        {`${usd(h?.spend_today_usd ?? 0)} today`}
+        <span>
+          {capParts(p).map((t, i, all) => (
+            <Fragment key={i}>
+              {i > 0 ? " " : null}
+              <span className="cap-tok">{i < all.length - 1 ? `${t} ·` : t}</span>
+            </Fragment>
+          ))}
+        </span>
       </div>
       <div className="c3">
         <span className={b.crit ? "tag tag-crit" : "tag tag-mu"} title={b.title}>
