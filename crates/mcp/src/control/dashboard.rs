@@ -26,7 +26,7 @@ use pill_router_planner::{
 
 use pill_router_proxy::SkipReason;
 use pill_router_proxy::canonical::is_plan_exclusion_reason;
-use pill_router_proxy::engine::admit_retry_at;
+use pill_router_proxy::engine::{admit_retry_at, skipped_retry_at};
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
 
@@ -420,20 +420,21 @@ impl ControlPlane {
     }
 
     /// When the router would next admit a target it skipped: the router
-    /// plan's own `RetryAt::At` (`skipped_retry`), so a lock on only this
-    /// model, or several exhausted windows, read as the plan reads them. The
-    /// proxy's `Retry-After` can put a locked API further out, to the end of
-    /// an open breaker on its model, and this does not count that. `None`
-    /// when the router knows no time (never, or unknown) or that time has
-    /// passed.
+    /// plan's own time (`skipped_retry`), so a lock on only this model, or
+    /// several exhausted windows, read as the plan reads them, raised for a
+    /// locked API to the end of an open breaker on its upstream model by the
+    /// engine's own [`skipped_retry_at`], as the router's `Retry-After` is.
+    /// `None` when the router knows no time (never, or unknown) or that time
+    /// has passed.
     fn router_skip_resets_at(
         &self,
+        cfg: &RouterConfig,
         report: &pill_router_proxy::RouteTestReport,
         key: &str,
     ) -> Option<DateTime<Utc>> {
-        let now = self.clock.now();
-        match report.skipped_retry.iter().find(|(k, _)| k == key)?.1 {
-            RetryAt::At(t) if t > now => Some(t),
+        let at = report.skipped_retry.iter().find(|(k, _)| k == key)?.1;
+        match skipped_retry_at(&self.proxy, cfg, &report.model, key, at) {
+            RetryAt::At(t) if t > self.clock.now() => Some(t),
             _ => None,
         }
     }
@@ -496,7 +497,8 @@ impl ControlPlane {
             }));
         };
         for (key, code) in &report.skipped {
-            push_skip(key.clone(), code, self.router_skip_resets_at(&report, key));
+            let resets_at = self.router_skip_resets_at(cfg, &report, key);
+            push_skip(key.clone(), code, resets_at);
         }
         for tier in &report.api_tiers {
             for (id, code) in &tier.pool_skipped {

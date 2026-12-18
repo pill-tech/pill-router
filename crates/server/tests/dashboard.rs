@@ -668,6 +668,97 @@ async fn route_preview_dates_an_open_breaker_as_the_router_does() {
 }
 
 #[tokio::test]
+async fn route_preview_dates_a_locked_api_by_a_breaker_that_outlasts_the_lock() {
+    use pill_router_core::routing::{LockKind, api_key};
+    let h = harness().await;
+    // The route has an alias and the API serves it under another upstream
+    // name, so the breaker is keyed on neither the name asked nor the
+    // route's own: dating it needs the canonical name, then the upstream.
+    h.services
+        .config
+        .update(|c| {
+            c.models
+                .iter_mut()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap()
+                .aliases
+                .push("opus-alias".into());
+            c.api_providers[0]
+                .model_aliases
+                .insert("claude-opus-5-5".into(), "mock-opus-upstream".into());
+            Ok(())
+        })
+        .unwrap();
+    let p = h
+        .services
+        .config
+        .current()
+        .api_provider("mock")
+        .unwrap()
+        .clone();
+    let upstream = p.upstream_model("claude-opus-5-5").to_string();
+    assert_eq!(upstream, "mock-opus-upstream");
+    let locks = h.services.pool.locks();
+    let api = &h.services.proxy.pool;
+    let mock_skip = |v: &Value| find(&v["skipped"], "target", "api:mock").clone();
+
+    // Locked for a minute, but out of credit on this model for two: the
+    // router's Retry-After waits for the breaker, and so does the preview.
+    let now = h.services.pool.now();
+    let lock_until = now + Duration::seconds(60);
+    locks.observe_rejection(
+        &api_key("mock"),
+        LockKind::Hard,
+        now,
+        lock_until,
+        "usage limit",
+    );
+    api.trip_credit_breaker(&p, &upstream, Some(Duration::seconds(120)));
+    let breaker = api.breaker_open_until("mock", &upstream).unwrap();
+    assert!(breaker > lock_until);
+
+    // cc-1 spent: no capacity, asked by the alias.
+    set_cc_quota(&h, 0.0, 100.0);
+    for v in [
+        send(&h.app, get("/api/route/preview?model=opus-alias", &[]))
+            .await
+            .body,
+        tool(&h, "route_preview", json!({"model": "opus-alias"}))
+            .await
+            .1,
+    ] {
+        assert_eq!(v["next"], Value::Null, "{v}");
+        let skip = mock_skip(&v);
+        assert!(
+            skip["reason"].as_str().unwrap().starts_with("LOCKED:"),
+            "{skip}"
+        );
+        assert_eq!(skip["plain_reason"], "Temporarily locked");
+        assert_eq!(resets_at(&skip), breaker, "{skip}");
+        assert_eq!(v["resolved"], "claude-opus-5-5", "{v}");
+    }
+
+    // cc-1 serves: the API is still a plan skip dated by its breaker.
+    set_cc_quota(&h, 10.0, 30.0);
+    let r = send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["next"]["target"], "acct:cc-1", "{}", r.text);
+    assert_eq!(resets_at(&mock_skip(&r.body)), breaker);
+
+    // A lock that outlasts the breaker dates the lock: only ever later.
+    let long_until = now + Duration::minutes(10);
+    locks.observe_rejection(
+        &api_key("mock"),
+        LockKind::Hard,
+        now,
+        long_until,
+        "usage limit",
+    );
+    let r = send(&h.app, get("/api/route/preview?model=opus-alias", &[])).await;
+    assert_eq!(resets_at(&mock_skip(&r.body)), long_until);
+}
+
+#[tokio::test]
 async fn forecast_horizons_filters_and_legacy_shape() {
     let h = harness().await;
     set_cc_quota(&h, 20.0, 40.0);
