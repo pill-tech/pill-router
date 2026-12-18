@@ -11,12 +11,13 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use pill_router_acp::ProbeModels;
 use pill_router_acp::account_identity::META_WORKSPACE_DOMAIN;
 use pill_router_acp::health::{
     HealthMonitor, ProbeRefusal, Prober, TRIGGER_MANUAL, TRIGGER_RECHECK,
 };
+use pill_router_acp::{ModelFilter, ProbeModels};
 use pill_router_core::account_health::{HealthReason, HealthState, ProbeErrorClass, ProbeResult};
+use pill_router_core::catalog::{DiscoveredEntry, DiscoveredSourceKind};
 use pill_router_core::config::RouterConfig;
 use pill_router_core::events::{ActivityEventKind, ActivityQuery};
 use pill_router_core::routing::{ModelPoolRouter, ModelRoute, RouteTier, TierTarget};
@@ -46,6 +47,8 @@ struct FakeProber {
     calls: Mutex<Vec<(String, bool, ProbeModels)>>,
     unsupported: Option<SubscriptionProvider>,
     delay_ms: u64,
+    /// A failure's error text (default: a quota error).
+    fail_text: Option<&'static str>,
 }
 
 #[async_trait]
@@ -58,6 +61,7 @@ impl Prober for FakeProber {
         &self,
         account: &AccountConfig,
         models: ProbeModels,
+        _allow: ModelFilter,
         _timeout: std::time::Duration,
     ) -> ProbeResult {
         // The fake runs the first model it is given.
@@ -74,7 +78,10 @@ impl Prober for FakeProber {
         if pass {
             ProbeResult::passed(t, 800, model)
         } else {
-            ProbeResult::failed(t, "429 RESOURCE_EXHAUSTED: QUOTA_EXHAUSTED", 300, model)
+            let text = self
+                .fail_text
+                .unwrap_or("429 RESOURCE_EXHAUSTED: QUOTA_EXHAUSTED");
+            ProbeResult::failed(t, text, 300, model)
         }
     }
 }
@@ -759,14 +766,15 @@ async fn probe_candidates_are_ordered_override_then_preferred_then_the_rest() {
     let personal = account("ag-p", SubscriptionProvider::Antigravity, "");
     let fx = fixture(vec![(personal.clone(), None)], hub_routes);
     // flash first (the lightest preferred), then the other Gemini routes,
-    // then whatever else serves the account.
+    // then whatever else serves the account; another effort of a base
+    // already listed after every other base.
     assert_eq!(
         candidates(&fx, "ag-p"),
         ProbeModels::Candidates(vec![
             "gemini-3.8-flash-high".into(),
             "gemini-4-neon-low".into(),
-            "gemini-4-neon-high".into(),
             "claude-sonnet-x".into(),
+            "gemini-4-neon-high".into(),
         ])
     );
     // A configured probe model leads (never twice).
@@ -781,8 +789,8 @@ async fn probe_candidates_are_ordered_override_then_preferred_then_the_rest() {
         ProbeModels::Candidates(vec![
             "gemini-4-neon-low".into(),
             "gemini-3.8-flash-high".into(),
-            "gemini-4-neon-high".into(),
             "claude-sonnet-x".into(),
+            "gemini-4-neon-high".into(),
         ])
     );
     // A Workspace seat: Gemini only, never the harness default.
@@ -810,7 +818,9 @@ async fn probe_candidates_are_ordered_override_then_preferred_then_the_rest() {
 #[tokio::test]
 async fn an_explicit_probe_model_runs_exactly_and_only_when_the_plan_includes_it() {
     let fx = fixture(vec![(ws("ws-e"), Some(TENANT_B))], hub_routes);
-    // A routed model or a harness model id the plan includes: exactly that.
+    discover(&fx, "ws-e", &["gemini-4-carbon"]);
+    // A routed model, or a model id the account serves (its own model list
+    // offers it) the plan includes: exactly that.
     let (r, _) = fx
         .monitor
         .probe_now_on("ws-e", TRIGGER_MANUAL, Some("gemini-4-neon-low"))
@@ -818,7 +828,7 @@ async fn an_explicit_probe_model_runs_exactly_and_only_when_the_plan_includes_it
         .unwrap();
     assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
     fx.monitor
-        .probe_now_on("ws-e", TRIGGER_MANUAL, Some(" gemini-unrouted "))
+        .probe_now_on("ws-e", TRIGGER_MANUAL, Some(" gemini-4-carbon-high "))
         .await
         .unwrap();
     assert_eq!(
@@ -830,9 +840,80 @@ async fn an_explicit_probe_model_runs_exactly_and_only_when_the_plan_includes_it
             .collect::<Vec<_>>(),
         vec![
             ProbeModels::Exact("gemini-4-neon-low".into()),
-            ProbeModels::Exact("gemini-unrouted".into()),
+            ProbeModels::Exact("gemini-4-carbon-high".into()),
         ]
     );
+    // A route serving it that names no harness model runs the model as
+    // routed (never the harness's own choice in its place).
+    let fx2 = fixture(
+        vec![(account("cc-r", SubscriptionProvider::ClaudeCode, ""), None)],
+        |c| {
+            let mut r = route("claude-opus-x", SubscriptionProvider::ClaudeCode);
+            if let TierTarget::SubscriptionPool { harness_model, .. } = &mut r.tiers[0].target {
+                *harness_model = None;
+            }
+            c.models = vec![r];
+        },
+    );
+    fx2.monitor
+        .probe_now_on("cc-r", TRIGGER_MANUAL, Some("claude-opus-x"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx2.prober.calls.lock()[0].2,
+        ProbeModels::Exact("claude-opus-x".into())
+    );
+    // ...but it is no automatic candidate (its harness picks the model).
+    assert_eq!(candidates(&fx2, "cc-r"), ProbeModels::HarnessDefault);
+    // A name only the built-in `gemini-*` wildcard routes to the account
+    // runs as given (the harness decides; a refusal is `model_disabled`).
+    let (r, _) = fx
+        .monitor
+        .probe_now_on("ws-e", TRIGGER_MANUAL, Some(" gemini-unrouted "))
+        .await
+        .unwrap();
+    assert_eq!(r.model.as_deref(), Some("gemini-unrouted"));
+    // One the plan includes but nothing routes to the account (a `gpt-*`
+    // name on a personal Antigravity account: the wildcard gives it to
+    // Codex, which has no account here) is refused, never swapped.
+    let fx3 = fixture(vec![(g1("ag-e"), None)], hub_routes);
+    assert_eq!(
+        fx3.monitor
+            .probe_now_on("ag-e", TRIGGER_MANUAL, Some("gpt-x"))
+            .await
+            .unwrap_err(),
+        ProbeRefusal::ModelNotServed("gpt-x".into())
+    );
+    // Nor once Codex has an account: its wildcard serves Codex only.
+    let fx4 = fixture(
+        vec![
+            (g1("ag-e"), None),
+            (account("cx-1", SubscriptionProvider::Codex, ""), None),
+        ],
+        hub_routes,
+    );
+    assert_eq!(
+        fx4.monitor
+            .probe_now_on("ag-e", TRIGGER_MANUAL, Some("gpt-x"))
+            .await
+            .unwrap_err(),
+        ProbeRefusal::ModelNotServed("gpt-x".into())
+    );
+    // With wildcards off, a wildcard-only name is not served either.
+    let fx5 = fixture(vec![(ws("ws-w"), Some(TENANT_B))], |c| {
+        hub_routes(c);
+        c.catalog.wildcard_enabled = false;
+    });
+    assert_eq!(
+        fx5.monitor
+            .probe_now_on("ws-w", TRIGGER_MANUAL, Some("gemini-unrouted"))
+            .await
+            .unwrap_err(),
+        ProbeRefusal::ModelNotServed("gemini-unrouted".into())
+    );
+    assert!(fx3.prober.calls.lock().is_empty());
+    assert!(fx4.prober.calls.lock().is_empty());
+    assert!(fx5.prober.calls.lock().is_empty());
     // One the plan excludes is refused before any probe.
     for m in ["claude-sonnet-x", "gpt-x"] {
         assert!(matches!(
@@ -861,7 +942,319 @@ async fn an_explicit_probe_model_runs_exactly_and_only_when_the_plan_includes_it
             "{m}"
         );
     }
-    assert_eq!(fx.prober.calls.lock().len(), 2);
+    assert_eq!(fx.prober.calls.lock().len(), 3);
+}
+
+#[tokio::test]
+async fn an_explicit_probe_model_may_be_a_route_alias() {
+    // The example config's shape: `claude-opus-x` with alias `opus` and no
+    // harness model. The alias runs as given (the harness accepts it).
+    let fx = fixture(
+        vec![(account("cc-al", SubscriptionProvider::ClaudeCode, ""), None)],
+        |c| {
+            let mut r = route("claude-opus-x", SubscriptionProvider::ClaudeCode);
+            r.aliases = vec!["opus".into()];
+            if let TierTarget::SubscriptionPool { harness_model, .. } = &mut r.tiers[0].target {
+                *harness_model = None;
+            }
+            c.models = vec![r];
+        },
+    );
+    let (r, _) = fx
+        .monitor
+        .probe_now_on("cc-al", TRIGGER_MANUAL, Some("opus"))
+        .await
+        .unwrap();
+    assert_eq!(r.model.as_deref(), Some("opus"));
+    assert_eq!(
+        fx.prober.calls.lock()[0].2,
+        ProbeModels::Exact("opus".into())
+    );
+    // On a Workspace seat, an alias of a Gemini route runs as its harness
+    // model (never refused for not naming Gemini); an alias of a route the
+    // plan excludes is refused as such.
+    let fx = fixture(vec![(ws("ws-al"), Some(TENANT_B))], |c| {
+        hub_routes(c);
+        c.models[2].aliases = vec!["fast".into()];
+        c.models[0].aliases = vec!["sonnet".into()];
+    });
+    let (r, _) = fx
+        .monitor
+        .probe_now_on("ws-al", TRIGGER_MANUAL, Some("fast"))
+        .await
+        .unwrap();
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(
+        fx.monitor
+            .probe_now_on("ws-al", TRIGGER_MANUAL, Some("sonnet"))
+            .await
+            .unwrap_err(),
+        ProbeRefusal::ModelNotAllowed("sonnet".into())
+    );
+    // An alias of a route that serves another provider only is not served.
+    let fx = fixture(
+        vec![
+            (account("cc-x", SubscriptionProvider::ClaudeCode, ""), None),
+            (g1("ag-x"), None),
+        ],
+        |c| {
+            let mut r = route("claude-opus-x", SubscriptionProvider::ClaudeCode);
+            r.aliases = vec!["opus".into()];
+            c.models = vec![r];
+        },
+    );
+    assert_eq!(
+        fx.monitor
+            .probe_now_on("ag-x", TRIGGER_MANUAL, Some("opus"))
+            .await
+            .unwrap_err(),
+        ProbeRefusal::ModelNotServed("opus".into())
+    );
+}
+
+/// Record `models` as the ones `id`'s harness offers (its own catalogue).
+fn discover(fx: &Fx, id: &str, models: &[&str]) {
+    fx.pool
+        .catalog()
+        .upsert_discovery(
+            &fx.db,
+            DiscoveredSourceKind::Subscription,
+            id,
+            models.iter().map(|m| DiscoveredEntry::new(*m)).collect(),
+            fx.pool.now(),
+        )
+        .unwrap();
+}
+
+/// A g1-ultra consumer account whose own model list holds no `flash`.
+fn g1(id: &str) -> AccountConfig {
+    account(id, SubscriptionProvider::Antigravity, "g1-ultra-tier")
+}
+
+#[tokio::test]
+async fn auto_probe_models_come_from_each_accounts_own_catalogue_by_tier() {
+    // g1-ultra: the hub's stale `flash` route (which its sign-in refuses)
+    // drops behind the models its own list offers (also routed now, as
+    // discovered models), lightest family first.
+    let fx = fixture(vec![(g1("ag-u"), None)], hub_routes);
+    discover(
+        &fx,
+        "ag-u",
+        &["gemini-4-neon", "gemini-4-carbon", "claude-sonnet-x"],
+    );
+    // One try per base model first: the other `neon` forms come last.
+    let want = ProbeModels::Candidates(vec![
+        "gemini-4-neon-low".into(),
+        "gemini-4-carbon".into(),
+        "claude-sonnet-x".into(),
+        "gemini-3.8-flash-high".into(),
+        "gemini-4-neon-high".into(),
+        "gemini-4-neon".into(),
+    ]);
+    assert_eq!(candidates(&fx, "ag-u"), want);
+    // Deterministic: the same list recorded in another order (and again)
+    // gives the same candidates.
+    let fx2 = fixture(vec![(g1("ag-u"), None)], hub_routes);
+    discover(
+        &fx2,
+        "ag-u",
+        &["claude-sonnet-x", "gemini-4-carbon", "gemini-4-neon"],
+    );
+    discover(&fx2, "ag-u", &["gemini-4-neon"]);
+    assert_eq!(candidates(&fx2, "ag-u"), want);
+    // Another account's list is no list of its own: its models only join
+    // as routed ones, in the routed order.
+    let fx3 = fixture(vec![(g1("ag-u"), None), (g1("ag-v"), None)], hub_routes);
+    discover(&fx3, "ag-v", &["gemini-4-carbon"]);
+    assert_eq!(
+        candidates(&fx3, "ag-u"),
+        ProbeModels::Candidates(vec![
+            "gemini-3.8-flash-high".into(),
+            "gemini-4-neon-low".into(),
+            "gemini-4-carbon".into(),
+            "claude-sonnet-x".into(),
+            "gemini-4-neon-high".into(),
+        ])
+    );
+    assert_eq!(
+        candidates(&fx3, "ag-v"),
+        ProbeModels::Candidates(vec![
+            "gemini-4-carbon".into(),
+            "gemini-3.8-flash-high".into(),
+            "gemini-4-neon-low".into(),
+            "claude-sonnet-x".into(),
+            "gemini-4-neon-high".into(),
+        ])
+    );
+
+    // Workspace: Gemini only, from its list as from the routes.
+    let fx = fixture(vec![(ws("ws-c"), Some(TENANT_B))], hub_routes);
+    discover(
+        &fx,
+        "ws-c",
+        &["gemini-4-carbon", "claude-sonnet-x", "gpt-x"],
+    );
+    assert_eq!(
+        candidates(&fx, "ws-c"),
+        ProbeModels::Candidates(vec![
+            "gemini-4-carbon".into(),
+            "gemini-3.8-flash-high".into(),
+            "gemini-4-neon-low".into(),
+            "gemini-4-neon-high".into(),
+        ])
+    );
+    // With no route at all, its list alone still gives a Gemini model.
+    let fx = fixture(vec![(ws("ws-n"), Some(TENANT_B))], |c| c.models.clear());
+    assert_eq!(
+        fx.monitor.probe_model(&fx.acct("ws-n")).unwrap_err(),
+        ProbeRefusal::NoAllowedModel
+    );
+    discover(&fx, "ws-n", &["claude-sonnet-x", "gemini-4-neon"]);
+    assert_eq!(
+        candidates(&fx, "ws-n"),
+        ProbeModels::Candidates(vec!["gemini-4-neon".into()])
+    );
+
+    // A Claude Code (API-billed plan) account with no preferred route:
+    // its own list, lightest first, instead of the harness default.
+    let cc = || account("cc-a", SubscriptionProvider::ClaudeCode, "api");
+    let opus_only = |c: &mut RouterConfig| {
+        c.models = vec![route("claude-opus-x", SubscriptionProvider::ClaudeCode)];
+    };
+    let fx = fixture(vec![(cc(), None)], opus_only);
+    assert_eq!(candidates(&fx, "cc-a"), ProbeModels::HarnessDefault);
+    discover(&fx, "cc-a", &["claude-opus-x", "claude-haiku-y"]);
+    assert_eq!(
+        candidates(&fx, "cc-a"),
+        ProbeModels::Candidates(vec!["claude-haiku-y".into(), "claude-opus-x".into()])
+    );
+    // A pin still leads.
+    let fx = fixture(vec![(cc(), None)], |c| {
+        opus_only(c);
+        c.health
+            .probe_models
+            .insert("claude_code".into(), "claude-sonnet-z".into());
+    });
+    discover(&fx, "cc-a", &["claude-haiku-y"]);
+    assert_eq!(
+        candidates(&fx, "cc-a"),
+        ProbeModels::Candidates(vec![
+            "claude-sonnet-z".into(),
+            "claude-haiku-y".into(),
+            "claude-opus-x".into(),
+        ])
+    );
+
+    // The auto probe runs them, and the record names the model that ran.
+    let fx = fixture(vec![(g1("ag-u"), None)], hub_routes);
+    discover(&fx, "ag-u", &["gemini-4-neon"]);
+    let (r, rec) = fx.monitor.probe_now("ag-u", "auto").await.unwrap();
+    assert_eq!(r.model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(
+        rec.last_probe.as_ref().and_then(|p| p.model.as_deref()),
+        Some("gemini-4-neon-low")
+    );
+    assert_eq!(rec.state, HealthState::Healthy);
+}
+
+#[tokio::test]
+async fn an_accounts_own_list_counts_only_while_the_router_routes_it() {
+    // `nano-x` matches no wildcard: only the account's own list serves it.
+    let fx = fixture(vec![(g1("ag-s"), None)], |c| c.models.clear());
+    discover(&fx, "ag-s", &["nano-x"]);
+    assert_eq!(
+        fx.monitor.catalogue(&fx.acct("ag-s")),
+        vec!["nano-x".to_string()]
+    );
+    fx.monitor
+        .probe_now_on("ag-s", TRIGGER_MANUAL, Some("nano-x"))
+        .await
+        .unwrap();
+    // Past the stale cutoff it is no longer listed, probed or offered.
+    fx.clock
+        .set(fx.pool.now() + Duration::seconds(86_400) + Duration::seconds(1));
+    assert!(fx.monitor.catalogue(&fx.acct("ag-s")).is_empty());
+    assert_eq!(candidates(&fx, "ag-s"), ProbeModels::HarnessDefault);
+    assert_eq!(
+        fx.monitor
+            .probe_now_on("ag-s", TRIGGER_MANUAL, Some("nano-x"))
+            .await
+            .unwrap_err(),
+        ProbeRefusal::ModelNotServed("nano-x".into())
+    );
+    // Nor while the catalog is off.
+    let fx = fixture(vec![(g1("ag-o"), None)], |c| {
+        c.models.clear();
+        c.catalog.enabled = false;
+    });
+    discover(&fx, "ag-o", &["nano-x"]);
+    assert!(fx.monitor.catalogue(&fx.acct("ag-o")).is_empty());
+    assert_eq!(
+        fx.monitor
+            .probe_now_on("ag-o", TRIGGER_MANUAL, Some("nano-x"))
+            .await
+            .unwrap_err(),
+        ProbeRefusal::ModelNotServed("nano-x".into())
+    );
+    assert!(fx.prober.calls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_model_the_sign_in_cannot_run_is_no_evidence_and_leaves_the_latch() {
+    use pill_router_acp::pollers::apply_poll_result;
+    use pill_router_acp::validation::{latch_validation_required, validation_latched_at};
+    let prober = FakeProber {
+        fail_text: Some(
+            "Model 'gemini-3.8-flash-high' is not available for the current authentication method.",
+        ),
+        ..Default::default()
+    };
+    let fx = fixture_with(vec![(g1("ag-l"), None)], prober, hub_routes);
+    fx.clock.set(at("08:00"));
+    fx.monitor.start_epoch("ag-l", at("08:00")).unwrap();
+    // A verification seen live, latched before the probe.
+    latch_validation_required(
+        &fx.pool,
+        &fx.db,
+        "ag-l",
+        SubscriptionProvider::Antigravity,
+        "verification needed",
+        at("07:59"),
+    )
+    .unwrap();
+    let latched = validation_latched_at(&fx.db, "ag-l").unwrap();
+    assert!(latched.is_some());
+    let before = fx.db.account_health("ag-l").unwrap().unwrap();
+    assert_eq!(before.state, HealthState::Unverified);
+
+    fx.prober.script.lock().extend([false; 3]);
+    for _ in 0..3 {
+        let (r, rec) = fx.monitor.probe_now("ag-l", "auto").await.unwrap();
+        assert_eq!(r.error_class, Some(ProbeErrorClass::ModelDisabled));
+        // Not evidence: the state, misses and backoff step stay, and it is
+        // asked again at the first step.
+        assert_eq!((rec.state, rec.reason), (HealthState::Unverified, None));
+        assert_eq!(rec.probe_misses, before.probe_misses);
+        assert_eq!(rec.probe_step, before.probe_step);
+        assert_eq!(rec.probe_due_at, Some(r.at + Duration::hours(5)));
+        assert_eq!(validation_latched_at(&fx.db, "ag-l").unwrap(), latched);
+    }
+    // Nor does a clean passive poll lift the latch.
+    let passive = pill_router_acp::PollResult {
+        passive: true,
+        ..Default::default()
+    };
+    let status = apply_poll_result(&fx.pool, &fx.db, &fx.acct("ag-l"), &passive).unwrap();
+    assert_eq!(status, "validation_required");
+    assert_eq!(validation_latched_at(&fx.db, "ag-l").unwrap(), latched);
+    // A real quota failure afterwards still counts as before.
+    let fx = fixture(vec![(g1("ag-q"), None)], hub_routes);
+    fx.monitor.start_epoch("ag-q", at("08:00")).unwrap();
+    fx.clock.set(at("08:00"));
+    fx.prober.script.lock().push_back(false);
+    let (r, rec) = fx.monitor.probe_now("ag-q", "auto").await.unwrap();
+    assert_eq!(r.error_class, Some(ProbeErrorClass::Quota));
+    assert_eq!(rec.state, HealthState::Broken);
 }
 
 #[tokio::test]

@@ -59,6 +59,8 @@
 //! with `noauth-` with the same authentication-method error. With
 //! `$HOME/mock-new-noauth` present, `session/new` asked for a model starting
 //! with `noauth-` is refused with that error too (no session is made).
+//! A `session/new` naming no model opens on the model in
+//! `$HOME/mock-default-model` when that file exists (the harness default).
 //! `mock-set-model-error` makes it fail instead: a JSON-RPC error code,
 //! `quota` for a usage-limit error, `exit` to exit the harness process, or
 //! `hang` to never answer.
@@ -69,7 +71,8 @@
 //! its `token` in `mock-auth-token`). `mock-modes` (JSON array of mode ids) is advertised
 //! as `modes.availableModes` from `session/new`, and `session/set_mode` records
 //! its `modeId` in `mock-set-mode`. `mock-config-options` (JSON array) is
-//! returned verbatim as `configOptions` from `session/new`;
+//! returned verbatim as `configOptions` from `session/new`, and
+//! `mock-session-models` (a JSON object) verbatim as its `models`;
 //! `session/set_config_option` appends `<configId>=<value>` lines to
 //! `mock-set-config-option`, switches the session's model when the option is
 //! the model option (`category`/`id` `model`), and rejects values starting
@@ -461,11 +464,19 @@ fn main() {
                     quota_error(&mut out, &id);
                     continue;
                 }
+                // Not asked for one: the harness default (`mock-default-model`
+                // when present, else none named).
                 let model = params
                     .get("model")
                     .or_else(|| params.pointer("/_meta/model"))
                     .and_then(Value::as_str)
-                    .map(str::to_string);
+                    .map(str::to_string)
+                    .or_else(|| {
+                        std::fs::read_to_string(home().join("mock-default-model"))
+                            .ok()
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| !t.is_empty())
+                    });
                 if let Some(m) = model.as_deref().filter(|m| m.starts_with("noauth-"))
                     && flag_file("mock-new-noauth")
                 {
@@ -503,6 +514,12 @@ fn main() {
                 }
                 if let Some(opts) = config_options() {
                     result["configOptions"] = opts;
+                }
+                if let Some(models) = std::fs::read_to_string(home().join("mock-session-models"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                {
+                    result["models"] = models;
                 }
                 send(
                     &mut out,
