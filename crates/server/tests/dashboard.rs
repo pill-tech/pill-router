@@ -613,9 +613,17 @@ async fn route_preview_dates_an_open_breaker_as_the_router_does() {
     set_cc_quota(&h, 0.0, 100.0);
     // The API serves the model under another upstream name, so the breaker
     // is keyed on that name: dating it by the canonical name finds none.
+    // The route also has an alias the API has no mapping for: asked by it,
+    // the pool skip is dated by the canonical name, then its upstream name.
     h.services
         .config
         .update(|c| {
+            c.models
+                .iter_mut()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap()
+                .aliases
+                .push("opus-alias".into());
             c.api_providers[0]
                 .model_aliases
                 .insert("claude-opus-5-5".into(), "mock-opus-upstream".into());
@@ -645,11 +653,15 @@ async fn route_preview_dates_an_open_breaker_as_the_router_does() {
         tool(&h, "route_preview", json!({"model": "claude-opus-5-5"}))
             .await
             .1,
+        send(&h.app, get("/api/route/preview?model=opus-alias", &[]))
+            .await
+            .body,
     ] {
         let skip = mock_skip(&v);
         assert_eq!(skip["reason"], "BREAKER_OPEN");
         assert_eq!(skip["plain_reason"], "Circuit open");
         assert_eq!(resets_at(&skip), until, "{skip}");
+        assert_eq!(v["resolved"], "claude-opus-5-5", "{v}");
     }
 
     // A $0 cap pauses the provider behind its breaker: nothing to wait for.

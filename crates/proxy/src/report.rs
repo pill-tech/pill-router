@@ -41,9 +41,12 @@ pub struct RouteTestReport {
     pub skipped: Vec<(String, String)>,
     /// When the router would next admit each target it skipped, in skip
     /// order: the router plan's own [`RoutePlan::skipped_retry`] (also on a
-    /// no-capacity plan). The proxy's `Retry-After` can put a locked API
-    /// further out, to the end of an open breaker, and this does not count
-    /// that. API pool skips (`api_tiers[].pool_skipped`) are not in it.
+    /// no-capacity plan). These raw times do not count an open breaker: the
+    /// proxy's `Retry-After` puts a locked API further out, to the end of an
+    /// open breaker on its upstream model, by raising each one through
+    /// [`crate::engine::skipped_retry_at`], and the route preview reads them
+    /// through that same function, so it dates the breaker as the router
+    /// does. API pool skips (`api_tiers[].pool_skipped`) are not in it.
     /// Never serialized.
     #[serde(skip)]
     pub skipped_retry: Vec<(String, RetryAt)>,
