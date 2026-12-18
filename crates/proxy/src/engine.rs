@@ -5196,7 +5196,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // A target other than a Claude Code HTTP OAuth account failed for now
     // (it was locked, ran empty, or was skipped as out of service), so a
     // retry may succeed: a refused request then still ends in a retryable
-    // 503, never a 400.
+    // 503, never a 400. An API provider the pool refused with no retry time
+    // at all (paused by a $0 spend cap) does not count.
     let mut other_retryable = false;
     // The subscription account this request moves off, for the account
     // switch event: the session's account that could not serve, else the
@@ -5422,12 +5423,15 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     let admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
-                            retry.note(admit_retry_at(state, p, upstream_model, &reason));
+                            let at = admit_retry_at(state, p, upstream_model, &reason);
+                            retry.note(at);
                             if is_sticky {
                                 engine.note_sticky_fail(RouteSwitchReason::FailoverExhausted);
                             }
                             last = format!("provider `{id}` skipped: {}", reason.as_str());
-                            other_retryable = true;
+                            // A provider that can never serve again (paused
+                            // by a $0 cap, or disabled) gives a retry nothing.
+                            other_retryable |= at != RetryAt::Never;
                             continue;
                         }
                     };

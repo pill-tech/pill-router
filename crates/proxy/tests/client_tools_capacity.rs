@@ -20,7 +20,7 @@ use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{
     AffinityDecision, LockKind, SessionKey, SessionKeySource, account_model_key,
 };
-use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{ManualClock, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::CreditWarningKind;
 use serde_json::{Value, json};
@@ -796,6 +796,16 @@ fn refusal_harness(anthropic: &str, second_http_oauth: bool) -> Harness {
 /// tier, in order, then the API tier [`API`], on a manual clock. Each HTTP
 /// OAuth account has a stored credential.
 fn claude_code_harness(anthropic: &str, accounts: &[(&str, bool)]) -> Harness {
+    claude_code_harness_with_api(anthropic, accounts, "")
+}
+
+/// [`claude_code_harness`] with `api_extra` (TOML lines such as a spend cap)
+/// in [`API`]'s table.
+fn claude_code_harness_with_api(
+    anthropic: &str,
+    accounts: &[(&str, bool)],
+    api_extra: &str,
+) -> Harness {
     let mut toml = format!(
         r#"
         [pollers]
@@ -818,6 +828,7 @@ fn claude_code_harness(anthropic: &str, accounts: &[(&str, bool)]) -> Harness {
         id = "{API}"
         dialect = "anthropic_messages"
         base_url = "{anthropic}"
+        {api_extra}
         [[models]]
         model = "{MODEL}"
         [[models.tiers]]
@@ -1004,4 +1015,76 @@ async fn a_claude_oauth_account_tried_before_the_refusal_is_no_hint() {
         errors_of_kind(&h, "oauth_terse_429_unfallbackable").len(),
         1
     );
+}
+
+/// C6. After a Claude Code HTTP OAuth shape refusal, an API provider the
+/// pool refuses with no retry time (a $0 daily or monthly spend cap pauses
+/// it) gives a retry nothing, as a disabled one does: the refusal is the
+/// non-retryable 400, with or without tools, and the provider is never
+/// called. Control: a reached $5 daily cap frees up at the next UTC day, so
+/// the same refusal stays a retryable 503 (hours away, so with no hint).
+#[tokio::test]
+async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
+    for api_extra in [
+        "daily_cap_usd = 0.0",
+        "monthly_cap_usd = 0.0",
+        "daily_cap_usd = 5.0\nmonthly_cap_usd = 0.0",
+        "enabled = false",
+    ] {
+        for (label, req) in [
+            ("tools", tools_request(MODEL)),
+            ("no tools", unparseable_request()),
+        ] {
+            let (anthropic, rec, fail) = anthropic_mock().await;
+            *fail.lock().unwrap() = Some(terse_429());
+            let h = claude_code_harness_with_api(
+                &anthropic,
+                &[(OAUTH, true), (SECOND, true)],
+                api_extra,
+            );
+            let (st, hd, body) = post_messages(&h, req).await;
+            assert_eq!(st, 400, "{api_extra} / {label}: {body}");
+            assert_eq!(
+                hd["x-pill-router-error"], "oauth_terse_429_unsupported",
+                "{api_extra} / {label}"
+            );
+            assert_eq!(hd["x-should-retry"], "false", "{api_extra} / {label}");
+            assert_eq!(retry_hint(&hd), None, "{api_extra} / {label}");
+            assert_eq!(
+                rec.count(),
+                1,
+                "{api_extra} / {label}: only the first account is called"
+            );
+        }
+    }
+
+    // Control: a reached $5 daily cap is only for now.
+    let (anthropic, rec, fail) = anthropic_mock().await;
+    *fail.lock().unwrap() = Some(terse_429());
+    let h = claude_code_harness_with_api(
+        &anthropic,
+        &[(OAUTH, true), (SECOND, true)],
+        "daily_cap_usd = 5.0",
+    );
+    h.state
+        .ledger
+        .record(&UsageRecord {
+            ts: h.router.now(),
+            model: MODEL.into(),
+            target: format!("api:{API}"),
+            requests: 1,
+            actual_api_usd: 5.0,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(h.state.pool.spend_today(API) >= 5.0);
+    let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
+    assert_all_failed_503(st, &body);
+    assert!(hd.get("x-pill-router-error").is_none(), "{body}");
+    assert_ne!(
+        hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
+        Some("false"),
+        "{body}"
+    );
+    assert_eq!(rec.count(), 1);
 }
