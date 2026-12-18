@@ -261,6 +261,10 @@ async fn caller_disconnect_and_timeout_cancel_then_close_the_session() {
     assert!(cancel < close, "{log:?}");
     assert_gone(&worker_pids(&e, "a1")).await;
     wait_for("session dropped", || e.router.sessions().is_empty()).await;
+    // The harness records the close before it answers it, and the session
+    // leaves the registry before its teardown ends, so `session/close` can
+    // still be in flight here. The slot is freed only once that answer is in.
+    wait_for("slot released", || e.router.sessions_in_use("a1") == 0).await;
     // The abandoned prompt no longer counts as in flight.
     assert!(!child.has_in_flight());
 
