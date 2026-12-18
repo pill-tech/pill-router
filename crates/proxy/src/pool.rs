@@ -603,8 +603,9 @@ impl ApiProviderPool {
     /// reached the named cap (the refusal then comes from in-flight
     /// reservations, which can settle within seconds).
     ///
-    /// A $0 (or negative) cap is reached by any spend, so this still returns
-    /// a roll-over time for it, though no roll-over frees a paused provider.
+    /// A $0 (or negative) cap counts as reached even with no spend, so this
+    /// still returns a roll-over time for it, though no roll-over frees a
+    /// paused provider.
     /// Callers must check for a pause first (`paused_by_cap` in the engine,
     /// `preview_paused` in the dashboard) and report no time for it.
     pub fn cap_resets_at(

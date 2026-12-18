@@ -39,9 +39,10 @@ pub struct RouteTestReport {
     pub api_tiers: Vec<ApiTierReport>,
     pub skipped: Vec<(String, String)>,
     /// When the router would next admit each target it skipped, in skip
-    /// order: the router's own [`RoutePlan::skipped_retry`] (also on a
-    /// no-capacity plan), so a preview dates a skip exactly as routing
-    /// does. API pool skips (`api_tiers[].pool_skipped`) are not in it.
+    /// order: the router plan's own [`RoutePlan::skipped_retry`] (also on a
+    /// no-capacity plan). The proxy's `Retry-After` can put a locked API
+    /// further out, to the end of an open breaker, and this does not count
+    /// that. API pool skips (`api_tiers[].pool_skipped`) are not in it.
     /// Never serialized.
     #[serde(skip)]
     pub skipped_retry: Vec<(String, RetryAt)>,

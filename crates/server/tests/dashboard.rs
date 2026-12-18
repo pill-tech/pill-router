@@ -336,7 +336,7 @@ async fn route_preview_reads_a_zero_spend_cap_as_paused() {
 
 #[tokio::test]
 async fn route_preview_reads_a_locked_zero_cap_api_as_paused_and_disabled_wins() {
-    use pill_router_core::routing::{LockKind, api_key};
+    use pill_router_core::routing::{LockKind, api_key, api_model_key};
     let h = harness().await;
     set_cc_quota(&h, 0.0, 100.0);
     let set_api = |enabled: bool, daily: Option<f64>| {
@@ -410,6 +410,40 @@ async fn route_preview_reads_a_locked_zero_cap_api_as_paused_and_disabled_wins()
     assert_eq!(skip["reason"], "DISABLED");
     assert_eq!(skip["plain_reason"], "Disabled");
     assert!(skip["resets_at"].is_null(), "{skip}");
+
+    // A lock on this model only (no provider-wide lock) on an enabled $0-cap
+    // API reads as paused too: the lock still names the skip, with no time.
+    let upstream = h
+        .services
+        .config
+        .current()
+        .api_provider("mock")
+        .unwrap()
+        .upstream_model("claude-opus-5-5")
+        .to_string();
+    let narrow = api_model_key("mock", &upstream);
+    h.services
+        .pool
+        .locks()
+        .observe_rejection(&narrow, LockKind::Hard, now, until, "usage limit");
+    set_api(true, Some(0.0));
+    for v in [
+        send(&h.app, get("/api/route/preview?model=claude-opus-5-5", &[]))
+            .await
+            .body,
+        tool(&h, "route_preview", json!({"model": "claude-opus-5-5"}))
+            .await
+            .1,
+    ] {
+        let skip = mock_skip(&v);
+        assert!(
+            skip["reason"].as_str().unwrap().starts_with("LOCKED:"),
+            "{skip}"
+        );
+        assert_eq!(skip["plain_reason"], "Paused");
+        assert!(skip["resets_at"].is_null(), "{skip}");
+    }
+    h.services.pool.locks().clear(&narrow);
 }
 
 /// A skip's `resets_at` as a time.
