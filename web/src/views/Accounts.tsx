@@ -30,7 +30,7 @@ import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
 import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
-import { HEALTH_REASON_WORD, PROVIDERS, capSkip, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
+import { HEALTH_REASON_WORD, PROVIDERS, capSkip, capUsd, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
 import { domainKey, drainedDomains, type DomainDrain } from "../lib/health"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { navigate, useQuery } from "../lib/router"
@@ -922,7 +922,7 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
       </div>
       <div className="c2 fig">
         {usd(h?.spend_today_usd ?? 0)}
-        <span>{p.daily_cap_usd != null ? `of ${usd(p.daily_cap_usd, 0)} today` : "today, no cap"}</span>
+        <span>{p.daily_cap_usd != null ? `of ${capUsd(p.daily_cap_usd)} today` : "today, no cap"}</span>
       </div>
       <div className="c3">
         <span className={b.crit ? "tag tag-crit" : "tag tag-mu"} title={b.title}>

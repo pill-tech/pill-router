@@ -8,7 +8,7 @@ import type { ApiKeyRecord, AuthSettings, AuthSettingsBody, McpTokenRecord } fro
 import { ClientGuides } from "../components/ClientGuides"
 import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, Empty, Loading, ReloadNotice, SecretOnce, Seg, Skel, SwitchRow, notifyOk, run } from "../components/ui"
-import { ago, dayMonth, usd } from "../lib/format"
+import { ago, capUsd, dayMonth, usd } from "../lib/format"
 import { invalidate, useNow, useResource } from "../lib/resource"
 
 type Expiry = "never" | "30" | "90"
@@ -373,7 +373,7 @@ export function Access() {
                   </span>
                 </span>
                 <span className="opt mu">{k.allowed_models.length ? `${k.allowed_models.length} model${k.allowed_models.length > 1 ? "s" : ""}` : "All models"}</span>
-                <span className="opt mu num">{k.monthly_cap_usd != null ? `${usd(spentThisMonth(k, now))} of ${usd(k.monthly_cap_usd, 0)}` : k.expires_at ? `Expires ${dayMonth(k.expires_at)}` : "No expiry"}</span>
+                <span className="opt mu num">{k.monthly_cap_usd != null ? `${usd(spentThisMonth(k, now))} of ${capUsd(k.monthly_cap_usd)}` : k.expires_at ? `Expires ${dayMonth(k.expires_at)}` : "No expiry"}</span>
                 <span className="acts">
                   <Confirm
                     trigger="Revoke"

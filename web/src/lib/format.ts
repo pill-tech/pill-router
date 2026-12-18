@@ -138,6 +138,11 @@ export function usd(n: number, digits?: number): string {
   return `$${n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`
 }
 
+/** A spend cap: whole dollars as "$20", any other cap with its cents ("$0.30"), so a live cap never reads "$0". */
+export function capUsd(n: number): string {
+  return usd(n, Number.isInteger(n) ? 0 : 2)
+}
+
 export function compact(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`

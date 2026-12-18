@@ -3,7 +3,7 @@ import { isDemo } from "../api/client"
 import type { Account, ApiProvider, ErrorsResponse, UsageGroup, UsageResponse, UsageSeries } from "../api/types"
 import { UsageChart, type UsageMetric } from "../components/UsageChart"
 import { Bar, BlockError, Empty, Loading, ReloadNotice, Seg, Skel, Stamp } from "../components/ui"
-import { compact, pausedTitle, ratioPct, targetName, usd, when } from "../lib/format"
+import { capUsd, compact, pausedTitle, ratioPct, targetName, usd, when } from "../lib/format"
 import { useNow, useResource } from "../lib/resource"
 
 type Window = "24" | "168" | "720"
@@ -204,10 +204,10 @@ export function Usage() {
                   </span>
                   <span className="r fig">
                     {usd(today)}
-                    {p.daily_cap_usd != null ? ` of ${usd(p.daily_cap_usd, 0)}` : ""}
+                    {p.daily_cap_usd != null ? ` of ${capUsd(p.daily_cap_usd)}` : ""}
                     <span>
                       {usd(month)}
-                      {p.monthly_cap_usd != null ? ` of ${usd(p.monthly_cap_usd, 0)}` : ""} this month
+                      {p.monthly_cap_usd != null ? ` of ${capUsd(p.monthly_cap_usd)}` : ""} this month
                     </span>
                   </span>
                 </div>
