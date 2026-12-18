@@ -768,6 +768,21 @@ impl PollerLoop {
         self.credential(account).await
     }
 
+    /// The models `account` can use now, asked actively through its
+    /// provider's poller ([`QuotaPoller::list_models`]), for the model
+    /// catalog. `Ok(None)`: the provider has no poller here or it cannot
+    /// list models actively (they only arrive passively).
+    pub async fn list_account_models(
+        &self,
+        account: &AccountConfig,
+    ) -> Result<Option<Vec<pill_router_core::catalog::DiscoveredEntry>>, PollError> {
+        let Some(poller) = self.poller(account.provider) else {
+            return Ok(None);
+        };
+        let cred = self.credential(account).await?;
+        poller.list_models(account, cred.as_ref()).await
+    }
+
     /// Record the models a poll listed (Antigravity's `fetchAvailableModels`)
     /// in the catalog for `account`. A poll that listed none changes nothing.
     fn record_polled_models(&self, account: &AccountConfig, r: &PollResult) {
