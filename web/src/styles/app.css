@@ -1545,6 +1545,18 @@ textarea.input {
 .m .r {
   font-variant-numeric: tabular-nums;
 }
+/* API rows: the cap column keeps the 160px start edge it shares with subscription bars for any cap up
+   to 160px wide, and grows to fit a longer cap ("$1,500.50 daily · $1,500.50 monthly"), never wrapping. */
+.m.m-api {
+  grid-template-columns: minmax(0, 1fr) minmax(max-content, 160px) 112px;
+}
+.m.m-api .m-name {
+  overflow-wrap: anywhere;
+}
+.m.m-api > .mu {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 .pills {
   display: flex;
   flex-wrap: wrap;
@@ -2483,6 +2495,12 @@ pre.snippet {
   .m > .mu {
     grid-row: 2;
     grid-column: 1;
+  }
+  .m.m-api {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .m.m-api > .mu {
+    grid-column: 1 / -1;
   }
   .hide-phone {
     display: none !important;

@@ -28,7 +28,7 @@ import {
   STRATEGIES,
   ago,
   capSkip,
-  capUsd,
+  capText,
   clamp,
   isLive,
   pct,
@@ -119,7 +119,7 @@ export function TierMembers({ tier, model, accounts, providers }: { tier: RouteT
         const status = !p ? "Missing" : skip ? skip.text : breakerOpen ? "Breaker open" : usd(h?.spend_today_usd ?? 0)
         const up = upstreamOf(p, model)
         return (
-          <div key={id} className={off ? "m off" : "m"}>
+          <div key={id} className={off ? "m m-api off" : "m m-api"}>
             <span className="m-name">
               {p?.name || id}
               {up ? (
@@ -130,7 +130,7 @@ export function TierMembers({ tier, model, accounts, providers }: { tier: RouteT
                 </span>
               ) : null}
             </span>
-            <span className="mu">{p?.daily_cap_usd != null ? `${capUsd(p.daily_cap_usd)} daily cap` : "No cap"}</span>
+            <span className="mu">{capText(p)}</span>
             <span className="r" title={skip?.title}>
               {status}
             </span>

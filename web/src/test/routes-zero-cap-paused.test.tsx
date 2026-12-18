@@ -66,9 +66,9 @@ describe("Routes tier rows: a $0 cap reads Paused", () => {
   test.each([
     ["DAILY_SPEND_CAP", { daily_cap_usd: 0 }, "Daily cap $0", "$0 daily cap"],
     // The $0 cap never rolls over, so it wins even when the other cap is the one reached.
-    ["DAILY_SPEND_CAP", { daily_cap_usd: 20, monthly_cap_usd: 0 }, "Monthly cap $0", "$20 daily cap"],
-    ["MONTHLY_SPEND_CAP", { daily_cap_usd: 0, monthly_cap_usd: 50 }, "Daily cap $0", "$0 daily cap"],
-    ["DAILY_SPEND_CAP", { daily_cap_usd: 0, monthly_cap_usd: 0 }, "Daily cap $0 · Monthly cap $0", "$0 daily cap"],
+    ["DAILY_SPEND_CAP", { daily_cap_usd: 20, monthly_cap_usd: 0 }, "Monthly cap $0", "$20 daily · $0 monthly"],
+    ["MONTHLY_SPEND_CAP", { daily_cap_usd: 0, monthly_cap_usd: 50 }, "Daily cap $0", "$0 daily · $50 monthly"],
+    ["DAILY_SPEND_CAP", { daily_cap_usd: 0, monthly_cap_usd: 0 }, "Daily cap $0 · Monthly cap $0", "$0 daily · $0 monthly"],
   ] as const)("a %s skip at %o shows Paused, muted, titled %s", (code, caps, title, capText) => {
     const { row, status, cap } = memberRow(skipped(code, caps))
     expect(row).toHaveClass("m", "off")
