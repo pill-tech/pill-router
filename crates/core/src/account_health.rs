@@ -214,14 +214,18 @@ fn has_code(t: &str, code: &str) -> bool {
     })
 }
 
+/// Whether `c` can be part of a model id (`claude-x`, `a/b.c_d`).
+fn is_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
+}
+
 /// Whether `t` (lowercase) names `model` (lowercase) as an id of its own:
 /// not inside a longer id (`claude-x` but not `claude-x-2` or `a/claude-x`).
 fn names_model(t: &str, model: &str) -> bool {
-    let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
     t.match_indices(model).any(|(i, m)| {
         let before = t[..i].chars().next_back();
         let after = t[i + m.len()..].chars().next();
-        !before.is_some_and(id_char) && !after.is_some_and(id_char)
+        !before.is_some_and(is_id_char) && !after.is_some_and(is_id_char)
     })
 }
 
@@ -239,9 +243,7 @@ fn model_missing(t: &str, model: &str) -> bool {
         let named = format!("model {q}{m}{q}");
         t.match_indices(&named).any(|(i, n)| {
             let rest = &t[i + n.len()..];
-            let bounded = !rest.starts_with(|c: char| {
-                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
-            });
+            let bounded = !rest.starts_with(is_id_char);
             let rest = rest.trim_start_matches([' ', ':', ',']);
             bounded && (rest.starts_with("not found") || rest.starts_with("does not exist"))
         })
@@ -1394,8 +1396,15 @@ mod tests {
                 "x",
                 Unknown,
             ),
-            // A decisive class elsewhere in the text keeps its place.
+            // A decisive class still wins when the probed model is not named.
             ("401 UNAUTHENTICATED", "x", Auth),
+            // Checked most specific first: naming the probed model as missing
+            // outranks a decisive class in the same text.
+            (
+                "401 UNAUTHENTICATED: model `x` not found",
+                "x",
+                ModelDisabled,
+            ),
         ];
         for (text, model, want) in cases {
             assert_eq!(
