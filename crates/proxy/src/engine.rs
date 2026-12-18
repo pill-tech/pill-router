@@ -535,9 +535,11 @@ fn target_can_search(cfg: &RouterConfig, key: &str) -> bool {
 /// count, so such a route gets the 400. A capable target that is merely out
 /// for now still ends in the retryable 503.
 fn route_can_search(state: &ProxyState, cfg: &RouterConfig, plan: &RoutePlan) -> bool {
-    let skipped = plan.skipped_retry.iter().filter_map(|(k, at)| {
-        (skipped_retry_at(state, cfg, &plan.model, k, *at) != RetryAt::Never).then(|| k.clone())
-    });
+    let skipped = plan
+        .skipped_retry
+        .iter()
+        .filter(|(k, at)| skipped_retry_at(state, cfg, &plan.model, k, *at) != RetryAt::Never)
+        .map(|(k, _)| k.clone());
     plan.chain()
         .into_iter()
         .chain(skipped)
