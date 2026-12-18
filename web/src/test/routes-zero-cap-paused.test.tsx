@@ -1,8 +1,8 @@
 import { cleanup, render, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, describe, expect, test, vi } from "vitest"
-import { accountRetryAt, capResetsAt, demoFetch } from "../api/demo"
-import type { Account, ApiProvider, ProviderHealth, QuotaBucket, RoutePreview, RouteTestReport, RouteTier } from "../api/types"
+import { accountRetryAt, breakerResetsAt, capResetsAt, demoFetch } from "../api/demo"
+import type { Account, ApiProvider, ModelBreakerHealth, ProviderHealth, QuotaBucket, RoutePreview, RouteTestReport, RouteTier } from "../api/types"
 import { capSkip } from "../lib/format"
 import { Routes, TierMembers, routeSkips } from "../views/Routes"
 import { stubFetchWithDemo } from "./fetch-demo"
@@ -332,5 +332,50 @@ describe("demo dates a skipped account like the router", () => {
       expect(reset(id, key)).not.toBeNull()
       expect(Date.parse(skipAt(id) ?? "")).toBe(Date.parse(reset(id, key)!))
     }
+  })
+})
+
+describe("demo dates an open API breaker like the router", () => {
+  const now = Date.parse("2027-02-14T10:00:00Z")
+  const iso = (h: number) => new Date(now + h * 3_600_000).toISOString()
+  const mb = (over: Partial<ModelBreakerHealth> = {}): ModelBreakerHealth => ({ model: "astra-prod", breaker: "open", open_until: iso(0.25), consecutive_failures: 5, probe_in_flight: false, ...over })
+  const p = (b: ModelBreakerHealth, caps: Partial<ApiProvider> = {}) =>
+    provider({ ...caps, model_aliases: { astra: "astra-prod" }, health: health({ ...caps, breaker: b.breaker, open_until: b.open_until, model_breakers: [b] }) })
+
+  test("an open breaker on the route's upstream model is dated by its end", () => {
+    expect(breakerResetsAt(p(mb()), "astra", "BREAKER_OPEN", now)).toBe(iso(0.25))
+    // The breaker is per upstream model: the upstream name matches too, another model's breaker never does.
+    expect(breakerResetsAt(p(mb()), "astra-prod", "BREAKER_OPEN", now)).toBe(iso(0.25))
+    expect(breakerResetsAt(p(mb({ model: "other" })), "astra", "BREAKER_OPEN", now)).toBeNull()
+  })
+
+  test("no time for a half-open, already-due or endless breaker, or another skip", () => {
+    expect(breakerResetsAt(p(mb({ breaker: "half_open", probe_in_flight: true })), "astra", "BREAKER_OPEN", now)).toBeNull()
+    expect(breakerResetsAt(p(mb({ open_until: iso(-0.1) })), "astra", "BREAKER_OPEN", now)).toBeNull()
+    expect(breakerResetsAt(p(mb({ open_until: null })), "astra", "BREAKER_OPEN", now)).toBeNull()
+    expect(breakerResetsAt(p(mb()), "astra", "DAILY_SPEND_CAP", now)).toBeNull()
+    expect(breakerResetsAt(undefined, "astra", "BREAKER_OPEN", now)).toBeNull()
+  })
+
+  // The seeded Azure OpenAI API has an open breaker on gpt-6-astra-prod, the upstream of gpt-6-astra.
+  const base = { name: "Azure OpenAI", dialect: "openai_chat", base_url: "https://router-east.openai.azure.com", api_keys: [], model_aliases: { "gpt-6-astra": "gpt-6-astra-prod" } }
+  const seed = (caps: Partial<ApiProvider>) => demoFetch("PUT", "/api/providers/azure-openai", { ...base, daily_cap_usd: 20, monthly_cap_usd: 200, ...caps })
+  afterEach(() => seed({}))
+
+  test("route preview dates the seeded Circuit open skip at the breaker's open_until", async () => {
+    const { providers } = await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")
+    const until = providers.find((x) => x.id === "azure-openai")?.health?.model_breakers?.find((b) => b.model === "gpt-6-astra-prod")?.open_until
+    expect(until).toBeTruthy()
+    const pv = await demoFetch<RoutePreview>("GET", "/api/route/preview?model=gpt-6-astra")
+    expect(pv.skipped.find((x) => x.target === "api:azure-openai")).toMatchObject({ kind: "api", reason: "BREAKER_OPEN", plain_reason: "Circuit open", resets_at: until })
+    // next_up shares the preview builder.
+    const ov = await demoFetch<{ next_up: RoutePreview[] }>("GET", "/api/overview")
+    expect(ov.next_up.find((n) => n.model === "gpt-6-astra")!.skipped.find((x) => x.target === "api:azure-openai")?.resets_at).toBe(until)
+  })
+
+  test("a $0 cap is checked before the breaker: Paused, with no reset time", async () => {
+    await seed({ daily_cap_usd: 0 })
+    const pv = await demoFetch<RoutePreview>("GET", "/api/route/preview?model=gpt-6-astra")
+    expect(pv.skipped.find((x) => x.target === "api:azure-openai")).toMatchObject({ kind: "api", reason: "DAILY_SPEND_CAP", plain_reason: "Paused", resets_at: null })
   })
 })

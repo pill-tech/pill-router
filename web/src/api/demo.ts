@@ -1705,6 +1705,19 @@ export function capResetsAt(p: ApiProvider | undefined, code: string, now = Date
 }
 
 /**
+ * Like the router (`admit_retry_at` through `pool.rs` `breaker_open_until`): a `BREAKER_OPEN` skip waits for the open
+ * breaker of the route's upstream model on that API to end. Null for any other skip, and for a breaker that is not
+ * open with an end still ahead (closed, half-open, or an open one already due).
+ */
+export function breakerResetsAt(p: ApiProvider | undefined, model: string, code: string, now = Date.now()): string | null {
+  if (!p || code !== "BREAKER_OPEN") return null
+  const upstream = p.model_aliases[model] ?? model
+  const b = p.health?.model_breakers?.find((x) => x.model === upstream)
+  const until = b?.breaker === "open" && b.open_until ? Date.parse(b.open_until) : NaN
+  return until > now ? new Date(until).toISOString() : null
+}
+
+/**
  * Like the router (`RetryAt` in `route_preview`): when a subscription account skipped for spent quota or a lock serves
  * `model` again. Its spent 5h, weekly, spend-cap and own-family windows must be fresh (the latest reset; unknown if one
  * has none) and its lock run out. A window the plan doesn't serve never comes back. Scoped weekly windows are left out:
@@ -1761,8 +1774,13 @@ function preview(model: string, caps: AccountCapacity[], session?: string): Rout
   }
   // The planner's other skips (switched off, needs sign-in, resting, broken, not on the plan) wait on no clock.
   for (const [key, code] of report.skipped) skip(key, code, null)
-  // Like the router, pool skips sit in each API tier under the bare id, not in `skipped`; a reached cap is dated.
-  for (const t of report.api_tiers) for (const [id, code] of t.pool_skipped) skip(`api:${id}`, code, capResetsAt(state.providers.find((p) => p.id === id), code))
+  // Like the router, pool skips sit in each API tier under the bare id, not in `skipped`; a reached cap is dated, and
+  // an open breaker by its end. A $0 cap is checked before the breaker, so a paused API is skipped for its cap.
+  for (const t of report.api_tiers)
+    for (const [id, code] of t.pool_skipped) {
+      const p = state.providers.find((x) => x.id === id)
+      skip(`api:${id}`, code, capResetsAt(p, code) ?? breakerResetsAt(p, report.model, code))
+    }
   const view = (key: string): PreviewTarget => {
     if (key.startsWith("api:")) {
       const id = key.slice(4)
