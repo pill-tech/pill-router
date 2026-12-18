@@ -2543,6 +2543,13 @@ pre.snippet {
   .key-row .opt {
     display: none;
   }
+  /* Spend/cap or expiry drops to its own line under the key name; the model count stays hidden. */
+  .key-row .key-meta {
+    display: block;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    white-space: nowrap;
+  }
   .kv {
     grid-template-columns: 1fr;
     gap: 2px;
