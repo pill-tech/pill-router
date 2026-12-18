@@ -24,7 +24,8 @@ const TAKEN = "An API with this ID already exists"
 const posts = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.url === "/api/providers")
 const saved = async (id: string) => (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === id)
 
-describe("Add with an ID the stale list doesn't have yet", () => {
+// Each test renders Accounts and types a whole form (3-6s on CI), past vitest's 5s default.
+describe("Add with an ID the stale list doesn't have yet", { timeout: 20_000 }, () => {
   beforeEach(async () => {
     vi.clearAllMocks()
     await demoFetch("PUT", `/api/providers/${STALE}`, { name: "Stale API", dialect: "openai_chat", base_url: SAVED_URL, api_keys: ["sk-saved-key-1111bbbb"], model_aliases: {} })
