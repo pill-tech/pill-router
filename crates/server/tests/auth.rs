@@ -356,3 +356,88 @@ async fn open_mcp_is_read_only_when_portal_requires_password() {
     let r = mcp(&h.app, "tools/list", json!({}), None).await;
     assert!(r.text.contains("account_remove"));
 }
+
+/// Codex web search never gets a `429` from the router's own key gate (older
+/// gateways read it as a lock on the turn's model): a key over its RPM or
+/// monthly cap gets `503 overloaded_error` on `/v1/alpha/search`, while
+/// `/v1/responses` keeps its `429`s.
+#[tokio::test]
+async fn key_limits_answer_503_to_web_search_and_429_elsewhere() {
+    let h = harness().await;
+    set_modes(&h, true, false, false);
+    let db = &h.services.db;
+    let search = json!({"model": "gpt-test", "query": "q"});
+    let turn = json!({"model": "gpt-test", "input": "hi"});
+
+    // RPM: the first search takes the one slot in the window.
+    let (_, limited) = db
+        .create_api_key(&NewApiKey {
+            name: "rl".into(),
+            rate_limit_rpm: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let hdr = [("x-api-key", limited.expose())];
+    let first = send(
+        &h.app,
+        json_req("POST", "/v1/alpha/search", search.clone(), &hdr),
+    )
+    .await;
+    assert_ne!(first.status, 429, "{}", first.text);
+    let second = send(
+        &h.app,
+        json_req("POST", "/v1/alpha/search", search.clone(), &hdr),
+    )
+    .await;
+    assert_eq!(second.status, 503, "{}", second.text);
+    assert_eq!(second.body["error"]["type"], "overloaded_error");
+    assert!(
+        second.text.contains("API key reached its rate limit"),
+        "{}",
+        second.text
+    );
+    let wait: i64 = second.headers["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&wait), "Retry-After {wait}");
+    assert!(!second.text.contains(limited.expose()), "{}", second.text);
+    let turn_r = send(
+        &h.app,
+        json_req("POST", "/v1/responses", turn.clone(), &hdr),
+    )
+    .await;
+    assert_eq!(turn_r.status, 429, "{}", turn_r.text);
+    assert_eq!(turn_r.body["error"]["type"], "rate_limit_error");
+
+    // Monthly cap: 503 with no Retry-After (it lifts only at the month's
+    // rollover or when the cap is raised); the spend is never echoed.
+    let (capped_rec, capped) = db
+        .create_api_key(&NewApiKey {
+            name: "capped".into(),
+            monthly_cap_usd: Some(0.5),
+            ..Default::default()
+        })
+        .unwrap();
+    db.add_api_key_spend(&capped_rec.id, 1.25, chrono::Utc::now())
+        .unwrap();
+    let hdr = [("x-api-key", capped.expose())];
+    let r = send(
+        &h.app,
+        json_req("POST", "/v1/alpha/search", search.clone(), &hdr),
+    )
+    .await;
+    assert_eq!(r.status, 503, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "overloaded_error");
+    assert!(
+        r.text.contains("API key reached its monthly USD cap"),
+        "{}",
+        r.text
+    );
+    assert!(r.headers.get("retry-after").is_none());
+    assert!(!r.text.contains("1.25") && !r.text.contains(capped.expose()));
+    let turn_r = send(&h.app, json_req("POST", "/v1/responses", turn, &hdr)).await;
+    assert_eq!(turn_r.status, 429, "{}", turn_r.text);
+    assert_eq!(turn_r.body["error"]["type"], "budget_exceeded");
+}

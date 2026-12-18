@@ -15,7 +15,7 @@
 | --- | --- |
 | `crates/core` | Config, single-writer SQLite WAL + lockfile, AES-256-GCM credential vault, canonical model routes, Quota Bucket Graph, internal per-model burn ledger, session affinity store (monotonic lock guard), family-scoped thought-signature store. |
 | `crates/planner` | Capacity calibration (API-equivalent $/tier), 24h/7d hour-of-day demand model, multi-account hourly simulator, Horizon Beam-Search Reset Optimizer, reset-prep routing hints, idempotent redemption ledger. |
-| `crates/proxy` | HTTP data plane (`/v1/messages`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/models`), custom API provider pool (failover, weighted LB, EWMA latency, lowest cost, $ budget caps, circuit breakers), protocol translation, thinking/signature preservation, empty/SSE-error failover, remote image prefetch, opt-in Claude/Codex OAuth HTTP executors. |
+| `crates/proxy` | HTTP data plane (`/v1/messages`, `/v1/responses`, `/v1/responses/compact`, `/v1/alpha/search`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/models`), custom API provider pool (failover, weighted LB, EWMA latency, lowest cost, $ budget caps, circuit breakers), protocol translation, thinking/signature preservation, empty/SSE-error failover, remote image prefetch, opt-in Claude/Codex OAuth HTTP executors. |
 | `crates/acp` | ACP-first subscription router (stdio, HTTP-SSE, WebSocket ingress), isolated per-account harness homes (`claude`, `codex`, `antigravity`, `muse acp`), remote OAuth/device sign-in state machine, live quota pollers. |
 | `crates/mcp` | Hosted Streamable HTTP MCP server (`/mcp`) + local stdio bridge (`pill-router mcp-stdio`) exposing full control-plane parity with strict secret redaction. |
 | `crates/server` | `pill-router` binary, Axum server, three independent optional auth gates, hot config reload, graceful drain, embedded Web Portal (`rust-embed`), CLI (`serve`, `mcp-stdio`, `doctor`, `version`). |
@@ -196,6 +196,37 @@ Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, 
    - Automatic remote image URL → base64 prefetch for upstream providers that cannot fetch remote URLs.
 6. **Cache-Rate Telemetry:**
    - Computes `cache_hit_rate = cache_read_tokens / (input_tokens + cache_read_tokens + cache_write_tokens)` per model, account, provider, and overall.
+7. **Codex Web Search (`POST /v1/alpha/search`):** see below.
+
+### Codex Web Search (`/v1/alpha/search`)
+
+Codex 0.179+ runs its standalone web search (`web.run`) as one non-streaming JSON call.
+
+- **Routing:** by the body's top-level `model`, through the same aliases, allowlists, pools, health and failover as `/v1/responses`. The session's binding is read (a bound account goes first) but never changed: planning is read-only, and a search commits no binding, prefix-diagnostics lane or account-switch event.
+- **Targets:** Codex HTTP OAuth accounts call `/backend-api/codex/alpha/search` with the client's `originator`, `version` and `user-agent` (else `codex_cli_rs`, `pollers.codex_client_version` or `0.179.0`, and `codex_cli_rs/{version}`). Enabled OpenAI Responses API providers call `{base_url}/alpha/search`. Every other dialect, ACP-only account and harness backend is skipped ("web search is not supported …").
+- **Body:** passed through as sent except `model`: no Codex `/responses` normalization, no provider transforms, no effort clamp. The reply (`output`, `encrypted_output`, `results`) is returned as received.
+- **Failures stay with the request.** A failed search never sets `needs_signin` (an account with no stored credential is still flagged, as on every endpoint: that is a fact about the account, not the search), never locks the account, the `(account, model)` pair or the API model, opens no breaker, records no credit note, never reads or applies the reply's `x-codex-*` rate-limit headers, never refreshes a token after a 401, never caches the model as unknown, and never learns or applies an effort clamp. `/v1/responses` and `/v1/responses/compact` are unaffected. A rate limit, overload or network failure locks only the target's search key (`search:acct:{id}`, `search:api:{provider}:{model}`; upstream `Retry-After`, else 5 s), so repeated searches back off from that target alone. Every failure, a 404/405/501 (no search endpoint) included, fails over to the next target; the operator error log records `search_auth`, `search_refused`, `search_no_endpoint`, `search_bad_request` or `search_unavailable`.
+- **Client answers.** Past the router's own key gate (below), a search never answers `401`, `402` or `429`, and never relays upstream text: older gateways read those statuses as a sign-out of the router, a spent credit lock or a model lock. The gate itself never answers a search `429`. The body is the router's own OpenAI-shaped error naming the client's model.
+
+| When no target serves the search | Status | `error.type` |
+| --- | --- | --- |
+| Some target may serve later (rate limit, quota, credit, overload, network, locked, out of capacity) | `503` + `Retry-After` when known (as the local `503` hint above, search-capable targets only) | `overloaded_error` |
+| Else, a target rejected the request body itself (upstream `400`/`413`/`415`/`422`, not a plan or model refusal) | `400` | `invalid_request_error` |
+| Else: every target refused it (`401`/`403`, a subscription's `402`, plan refusal, unknown model, no search endpoint) | `502` + `x-should-retry: false` | `api_error` |
+| No target on the route could ever serve search (none capable, or only disabled, resting, broken or plan-refused ones) | `400` | `invalid_request_error` |
+| Malformed JSON or no `model` | `400` | `invalid_request_error` |
+
+A final guard rewrites any `401`/`402` that would still reach the client to `502` and any `429` to `503` (keeping `Retry-After`).
+
+The router's own data-plane key gate runs before any routing. For a search it answers:
+
+| Gate check | Status | `error.type` |
+| --- | --- | --- |
+| Missing, wrong or expired router API key (a real failure of that key, as on every `/v1/*` endpoint) | `401` | `authentication_error` |
+| Key over its `rate_limit_rpm` | `503` + `Retry-After` (seconds until the key's oldest request leaves the 1-minute window) | `overloaded_error` |
+| Key over its monthly USD cap | `503`, no `Retry-After` (the cap lifts only at the UTC month's rollover or when the operator raises it; no honest short wait exists) | `overloaded_error` |
+
+Both `503`s carry the router's own text and never the key or its spend. Every other path (`/v1/responses`, `/v1/responses/compact`, …) keeps the gate's `429 rate_limit_error` and `429 budget_exceeded`. The router's other local refusals answer as on `/v1/responses`: a key's model allowlist or the remote-subscription refusal (`403`), and an unknown model (`404`).
 
 ---
 

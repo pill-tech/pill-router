@@ -41,9 +41,9 @@ use crate::diagnostics::{
 use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, gemini};
 use crate::oauth::{
-    UnifiedRateLimit, infer_scoped_weekly_rejection, is_anthropic_terse_oauth_429,
-    mark_scoped_weekly_exhausted, normalize_oauth_body, oauth_target, parse_codex_headers,
-    parse_unified_headers,
+    CodexClientHeaders, CodexRoute, UnifiedRateLimit, codex_client_headers,
+    infer_scoped_weekly_rejection, is_anthropic_terse_oauth_429, mark_scoped_weekly_exhausted,
+    normalize_oauth_body, oauth_target, parse_codex_headers, parse_unified_headers,
 };
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
@@ -106,6 +106,8 @@ pub enum Endpoint {
     ChatCompletions,
     Responses,
     Compact,
+    /// `/v1/alpha/search`: Codex's standalone web search (`web.run`).
+    Search,
 }
 
 impl Endpoint {
@@ -113,8 +115,39 @@ impl Endpoint {
         match self {
             Endpoint::Messages => ApiDialect::AnthropicMessages,
             Endpoint::ChatCompletions => ApiDialect::OpenaiChat,
-            Endpoint::Responses | Endpoint::Compact => ApiDialect::OpenaiResponses,
+            Endpoint::Responses | Endpoint::Compact | Endpoint::Search => {
+                ApiDialect::OpenaiResponses
+            }
         }
+    }
+
+    /// A non-streaming OpenAI Responses side endpoint (compaction, web
+    /// search): its JSON body goes upstream as sent (only `model` is
+    /// rewritten) and its JSON reply comes back as received. Only an OpenAI
+    /// Responses upstream can serve it; never a translation or a harness.
+    pub fn is_json_passthrough(&self) -> bool {
+        matches!(self, Endpoint::Compact | Endpoint::Search)
+    }
+
+    /// The Codex OAuth endpoint this request goes to.
+    pub fn codex_route(&self) -> CodexRoute {
+        match self {
+            Endpoint::Compact => CodexRoute::Compact,
+            Endpoint::Search => CodexRoute::Search,
+            Endpoint::Messages | Endpoint::ChatCompletions | Endpoint::Responses => {
+                CodexRoute::Responses
+            }
+        }
+    }
+
+    /// Why a target that cannot serve this endpoint was skipped, for the
+    /// side endpoints (see [`Self::is_json_passthrough`]).
+    fn unsupported(&self, on: &str) -> String {
+        let what = match self {
+            Endpoint::Search => "web search",
+            _ => "compaction",
+        };
+        format!("{what} is not supported {on}")
     }
 }
 
@@ -130,6 +163,9 @@ pub struct RequestCtx {
     pub session: Option<SessionKey>,
     pub client_stream: bool,
     pub anthropic_beta: Option<String>,
+    /// The client's Codex `originator`, `version` and `user-agent` headers,
+    /// forwarded on a Codex OAuth web search only.
+    pub client_headers: CodexClientHeaders,
 }
 
 impl RequestCtx {
@@ -474,6 +510,281 @@ fn client_tools_unsupported_response(
         "invalid_request_error",
         msg,
     )
+}
+
+/// Whether target `key` could ever serve web search: an opted-in Codex HTTP
+/// OAuth account or an enabled OpenAI Responses API provider. Lock and quota
+/// state play no part.
+fn target_can_search(cfg: &RouterConfig, key: &str) -> bool {
+    if let Some(id) = key.strip_prefix("acct:") {
+        cfg.account(id).is_some_and(|a| {
+            a.provider == SubscriptionProvider::Codex && crate::oauth::http_oauth_allowed(a).is_ok()
+        })
+    } else if let Some(id) = key.strip_prefix("api:") {
+        cfg.api_provider(id)
+            .is_some_and(|p| p.enabled && p.dialect == ApiDialect::OpenaiResponses)
+    } else {
+        false
+    }
+}
+
+/// Whether any target of `plan` could ever serve web search
+/// ([`target_can_search`]): one it will try, or one it passed over that
+/// some clock brings back. A passed-over target nothing will ever retry
+/// (disabled, resting, broken, model-refused, paused by a $0 cap) does not
+/// count, so such a route gets the 400. A capable target that is merely out
+/// for now still ends in the retryable 503.
+fn route_can_search(state: &ProxyState, cfg: &RouterConfig, plan: &RoutePlan) -> bool {
+    let skipped = plan
+        .skipped_retry
+        .iter()
+        .filter(|(k, at)| skipped_retry_at(state, cfg, &plan.model, k, *at) != RetryAt::Never)
+        .map(|(k, _)| k.clone());
+    plan.chain()
+        .into_iter()
+        .chain(skipped)
+        .any(|key| target_can_search(cfg, &key))
+}
+
+/// The 400 for web search on a route nothing on it could ever serve. The
+/// client reads its own name for the model (`client_model`); the operator
+/// log keeps the route's canonical name (`canonical`) too.
+fn search_unsupported_response(
+    state: &ProxyState,
+    client: ApiDialect,
+    client_model: &str,
+    canonical: &str,
+) -> Response {
+    let why = "its route has no Codex subscription account (with HTTP OAuth) or OpenAI \
+               Responses API provider that can serve it";
+    record_error(
+        state,
+        ErrorProvenance::Local,
+        canonical,
+        None,
+        Some(400),
+        "search_unsupported",
+        &format!(
+            "web search is not supported for model `{canonical}` (requested as `{client_model}`): {why}"
+        ),
+    );
+    error_response(
+        client,
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        &format!("web search is not supported for model `{client_model}`: {why}"),
+    )
+}
+
+/// Prefix of the lock keys only web search reads (see
+/// [`search_account_lock_key`]). No health, usage ledger, grant or
+/// dashboard view reads a key outside `acct:` and `api:`, so a search
+/// failure never holds back a `/v1/responses` turn.
+const SEARCH_LOCK_PREFIX: &str = "search:";
+
+/// Web search's own lock key for account `id`: `search:acct:{id}`.
+fn search_account_lock_key(id: &str) -> String {
+    format!("{SEARCH_LOCK_PREFIX}{}", account_key(id))
+}
+
+/// Web search's own lock key for API provider `id` and its upstream model:
+/// `search:api:{id}:{model}`.
+fn search_api_lock_key(id: &str, upstream_model: &str) -> String {
+    format!("{SEARCH_LOCK_PREFIX}{}", api_model_key(id, upstream_model))
+}
+
+/// Web search's own lock key for target `t`.
+fn search_lock_key(t: &Target<'_>) -> String {
+    match (t.api, t.account) {
+        (Some(p), _) => search_api_lock_key(&p.id, &t.upstream_model),
+        (None, Some(a)) => search_account_lock_key(&a.id),
+        (None, None) => format!("{SEARCH_LOCK_PREFIX}{}", t.key),
+    }
+}
+
+/// How one failed web-search attempt counts. Every kind fails over to the
+/// next target; the kinds differ only in the operator log code and in the
+/// final answer when no target serves (see [`search_failed_response`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchFailure {
+    /// Sign-in or entitlement (401, 403; a 402 from a subscription account).
+    Auth,
+    /// The account's plan or the provider refused the model, or another
+    /// 4xx that says nothing about the body.
+    Refused,
+    /// The target has no web search endpoint (404, 405, 501).
+    NoEndpoint,
+    /// The upstream judged the request body itself invalid.
+    BadRequest,
+    /// Rate limit, quota, credit, overload or network: it may serve later.
+    Unavailable,
+}
+
+impl SearchFailure {
+    /// `kind` is the general classification of the failure
+    /// ([`classify_status`] or an in-body error); `account` says the target
+    /// is a subscription account, where a 402 is an entitlement refusal
+    /// rather than prepaid credit.
+    fn classify(
+        kind: ErrorKind,
+        status: Option<StatusCode>,
+        text: &str,
+        model: &str,
+        upstream_model: &str,
+        account: bool,
+    ) -> Self {
+        let code = status.map(|s| s.as_u16());
+        let model_refused = (code == Some(400)
+            && crate::canonical::account_model_unsupported(text, model).is_some())
+            || crate::canonical::is_definitive_model_not_found(status, text, model, upstream_model);
+        if model_refused {
+            return SearchFailure::Refused;
+        }
+        match code {
+            Some(404 | 405 | 501) => return SearchFailure::NoEndpoint,
+            Some(402) if account => return SearchFailure::Auth,
+            _ => {}
+        }
+        match kind {
+            ErrorKind::Auth => SearchFailure::Auth,
+            ErrorKind::QuotaExhausted
+            | ErrorKind::Transient
+            | ErrorKind::CreditReservation
+            | ErrorKind::CreditExhausted
+            | ErrorKind::Other => SearchFailure::Unavailable,
+            ErrorKind::Invalid => match code {
+                // An in-body error with no status reads like a 400.
+                None | Some(400 | 413 | 415 | 422) => SearchFailure::BadRequest,
+                Some(_) => SearchFailure::Refused,
+            },
+        }
+    }
+
+    /// The operator error log code.
+    fn code(self) -> &'static str {
+        match self {
+            SearchFailure::Auth => "search_auth",
+            SearchFailure::Refused => "search_refused",
+            SearchFailure::NoEndpoint => "search_no_endpoint",
+            SearchFailure::BadRequest => "search_bad_request",
+            SearchFailure::Unavailable => "search_unavailable",
+        }
+    }
+}
+
+/// What the failed attempts of one web search say about its final answer.
+#[derive(Debug, Default, Clone, Copy)]
+struct SearchTally {
+    /// Some target judged the request body invalid.
+    bad_request: bool,
+    /// When the target of the attempt that just failed can serve search
+    /// again; taken by the failover loop (`None`: never).
+    last_retry: Option<RetryAt>,
+}
+
+/// The answer once no target served a web search. Never a 401, 402 or 429
+/// and never upstream text: older gateways read those statuses as a
+/// sign-out, a spent credit lock or a model lock on the whole router.
+///
+/// - `503` (with `Retry-After` when known) while some target may serve later
+///   (`retry`: rate-limited, out of capacity, failing, locked);
+/// - else `400` when a target judged the request body invalid;
+/// - else `502`: every target refused it (sign-in, entitlement, plan, no
+///   web search endpoint).
+///
+/// The client reads its own model name (`client_model`); the operator log
+/// keeps the canonical name and the last failure (`detail`).
+fn search_failed_response(
+    state: &ProxyState,
+    client_model: &str,
+    canonical: &str,
+    bad_request: bool,
+    retry: &RetryFloor,
+    detail: &str,
+) -> Response {
+    let (status, kind, why) = if retry.any() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            "every target that can serve it is rate-limited, out of capacity or failing; \
+             retry later",
+        )
+    } else if bad_request {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "the upstream rejected the request as invalid",
+        )
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            "api_error",
+            "every target on its route refused it (sign-in, entitlement or plan)",
+        )
+    };
+    record_error(
+        state,
+        ErrorProvenance::Upstream,
+        canonical,
+        None,
+        Some(status.as_u16()),
+        "search_failed",
+        &format!("web search for model `{canonical}` failed: {why}; last error: {detail}"),
+    );
+    let mut resp = error_response(
+        ApiDialect::OpenaiResponses,
+        status,
+        kind,
+        &format!("web search for model `{client_model}` failed: {why}"),
+    );
+    match status {
+        StatusCode::SERVICE_UNAVAILABLE => {
+            local_retry_after(&mut resp, retry.earliest(), state.router.now());
+        }
+        StatusCode::BAD_GATEWAY => {
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-should-retry"),
+                HeaderValue::from_static("false"),
+            );
+        }
+        _ => {}
+    }
+    resp
+}
+
+/// The last word on every web search reply: a `401` or `402` becomes a
+/// `502`, a `429` a `503` (its `Retry-After` kept), each with the router's
+/// own message. [`search_failed_response`] already answers so; this keeps
+/// any other path from ever relaying those statuses. Any other reply passes
+/// unchanged.
+fn search_status_guard(resp: Response, client_model: &str) -> Response {
+    let (status, kind) = match resp.status() {
+        StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED => {
+            (StatusCode::BAD_GATEWAY, "api_error")
+        }
+        StatusCode::TOO_MANY_REQUESTS => (StatusCode::SERVICE_UNAVAILABLE, "overloaded_error"),
+        _ => return resp,
+    };
+    tracing::warn!(
+        from = resp.status().as_u16(),
+        to = status.as_u16(),
+        "web search reply status rewritten for the client"
+    );
+    let mut out = error_response(
+        ApiDialect::OpenaiResponses,
+        status,
+        kind,
+        &format!("web search for model `{client_model}` failed upstream"),
+    );
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        for name in [header::RETRY_AFTER.as_str(), "retry-after-ms"] {
+            if let Some(v) = resp.headers().get(name) {
+                out.headers_mut()
+                    .insert(header::HeaderName::from_static(name), v.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Whether `key` names a Claude Code account.
@@ -1985,7 +2296,8 @@ fn api_url(
     let base = p.base_url.trim_end_matches('/');
     Some(match (p.dialect, endpoint) {
         (ApiDialect::OpenaiResponses, Endpoint::Compact) => format!("{base}/responses/compact"),
-        (_, Endpoint::Compact) => return None,
+        (ApiDialect::OpenaiResponses, Endpoint::Search) => format!("{base}/alpha/search"),
+        (_, Endpoint::Compact | Endpoint::Search) => return None,
         (ApiDialect::AnthropicMessages, _) => format!("{base}/v1/messages"),
         (ApiDialect::OpenaiChat, _) => format!("{base}/chat/completions"),
         (ApiDialect::OpenaiResponses, _) => format!("{base}/responses"),
@@ -2386,6 +2698,9 @@ struct Settle {
     sent_at: DateTime<Utc>,
     ttft_ms: f64,
     typed: Option<TypedErrorSlot>,
+    /// Web search: the target's search-only lock key. Its verdict touches
+    /// that key alone (see [`Engine::search_failure`]).
+    search_lock: Option<String>,
     settled: bool,
 }
 
@@ -2397,6 +2712,10 @@ impl Settle {
             return;
         }
         let router = &self.state.router;
+        if let Some(key) = &self.search_lock {
+            router.observe_success(key, self.sent_at);
+            return;
+        }
         if let Some(p) = &self.api {
             router.observe_success(&api_model_key(&p.id, &self.upstream_model), self.sent_at);
         }
@@ -2417,6 +2736,30 @@ impl Settle {
     /// binding to this target so its next turn fails over.
     fn penalize(&mut self, kind: ErrorKind, code: &str, msg: &str) {
         if std::mem::replace(&mut self.settled, true) {
+            return;
+        }
+        if let Some(key) = &self.search_lock {
+            // Web search: recorded, and a rate limit or overload backs off
+            // the target's search-only key; nothing else is touched.
+            record_error(
+                &self.state,
+                ErrorProvenance::Upstream,
+                &self.model,
+                Some(&self.target_key),
+                None,
+                &format!("search_{code}"),
+                msg,
+            );
+            if matches!(kind, ErrorKind::QuotaExhausted | ErrorKind::Transient) {
+                self.state.router.observe_rejection_at(
+                    key,
+                    LockKind::Transient,
+                    Some(ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS)),
+                    None,
+                    &format!("search_{code}"),
+                    Some(self.sent_at),
+                );
+            }
             return;
         }
         record_error(
@@ -2585,6 +2928,8 @@ struct Engine<'a> {
     /// The [`ConfigStore::revision`] read just before `cfg` was snapshotted:
     /// what this request's learned effort clamps are recorded under.
     config_rev: u64,
+    /// Web search only: what its failed attempts say about the final answer.
+    search_tally: SearchTally,
 }
 
 impl<'a> Engine<'a> {
@@ -2610,6 +2955,12 @@ impl<'a> Engine<'a> {
 
     fn client(&self) -> ApiDialect {
         self.ctx.endpoint.client_dialect()
+    }
+
+    /// Whether this request is a web search (`/v1/alpha/search`): its
+    /// failures stay with the request (see [`Self::search_failure`]).
+    fn is_search(&self) -> bool {
+        self.ctx.endpoint == Endpoint::Search
     }
 
     /// Reset the per-attempt diagnostic state before trying a target.
@@ -2656,7 +3007,9 @@ impl<'a> Engine<'a> {
         anthropic_beta: Option<&str>,
         body: &Value,
     ) {
-        self.diag_pending = if self.ctx.private {
+        // Web search has no prompt prefix of the conversation's: it gets no
+        // lane, so it never shifts the next turn's `prev_prefix_match`.
+        self.diag_pending = if self.ctx.private || self.is_search() {
             None
         } else {
             let lane = PrefixLaneKey::new(transport, Some(dialect), upstream_model);
@@ -2754,7 +3107,7 @@ impl<'a> Engine<'a> {
     /// The reply committed: remember the session's prefix for its next turn.
     /// Never for private requests, failed attempts or drained failovers.
     fn record_committed_prefix(&self) {
-        if self.ctx.private {
+        if self.ctx.private || self.is_search() {
             return;
         }
         if let (Some(h), Some((lane, p))) = (&self.session_hash, &self.diag_pending) {
@@ -3032,6 +3385,87 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// A failed web-search attempt on `t`, in place of [`Self::reject`] and
+    /// the per-dialect error paths. It stays with the request: recorded in
+    /// the operator error log, and a rate limit or overload locks the
+    /// target's search-only key ([`search_lock_key`]) so repeated searches
+    /// back off from it. No health, sign-in flag, account or `(account,
+    /// model)` lock, breaker, credit note, negative cache or affinity change,
+    /// and the client never sees the upstream text: the request fails over
+    /// and, if nothing serves, [`search_failed_response`] answers.
+    fn search_failure(
+        &mut self,
+        t: &Target<'_>,
+        sent_at: DateTime<Utc>,
+        kind: ErrorKind,
+        status: Option<StatusCode>,
+        headers: &HeaderMap,
+        text: &str,
+    ) -> Outcome {
+        let f = SearchFailure::classify(
+            kind,
+            status,
+            text,
+            &self.plan.model,
+            &t.upstream_model,
+            t.account.is_some(),
+        );
+        let code = status.map(|s| s.as_u16());
+        record_error(
+            self.state,
+            ErrorProvenance::Upstream,
+            &self.plan.model,
+            Some(&t.key),
+            code,
+            f.code(),
+            text,
+        );
+        let retry = match f {
+            SearchFailure::Unavailable
+                if matches!(kind, ErrorKind::QuotaExhausted | ErrorKind::Transient) =>
+            {
+                let key = search_lock_key(t);
+                let wait = retry_hint(headers, text)
+                    .filter(|d| *d > ChronoDuration::zero())
+                    .unwrap_or_else(|| ChronoDuration::seconds(DEFAULT_TRANSIENT_LOCK_SECS));
+                let router = &self.state.router;
+                // The lock carries the short code, never the body.
+                router.observe_rejection_at(
+                    &key,
+                    LockKind::Transient,
+                    Some(wait),
+                    None,
+                    f.code(),
+                    Some(sent_at),
+                );
+                router
+                    .locks()
+                    .get(&key, router.now())
+                    .map_or(RetryAt::Unknown, |l| RetryAt::At(l.until))
+            }
+            SearchFailure::Unavailable => RetryAt::Unknown,
+            SearchFailure::BadRequest => {
+                self.search_tally.bad_request = true;
+                RetryAt::Never
+            }
+            SearchFailure::Auth | SearchFailure::Refused | SearchFailure::NoEndpoint => {
+                RetryAt::Never
+            }
+        };
+        self.search_tally.last_retry = Some(retry);
+        tracing::warn!(
+            target = %t.key,
+            model = %self.plan.model,
+            status = code,
+            code = f.code(),
+            "web search attempt failed; trying the next target"
+        );
+        Outcome::Next(match code {
+            Some(c) => format!("{} (upstream {c})", f.code()),
+            None => f.code().to_string(),
+        })
+    }
+
     /// Request-level bookkeeping for an attempt that failed with `kind`,
     /// before commit ([`Self::reject`]) or in a drained reply the client
     /// never saw: the same-account blip retry, and the all-targets-failed
@@ -3056,10 +3490,13 @@ impl<'a> Engine<'a> {
     }
 
     /// A target's reply is going to the client: record its latency and bind
-    /// the session to it.
+    /// the session to it. A web search never moves the session: it may be
+    /// served by a target the conversation does not use.
     fn note_committed(&self, t: &Target<'_>, ttft_ms: f64) {
         self.state.router.record_latency(&t.key, ttft_ms);
-        if let Some(s) = &self.ctx.session {
+        if let Some(s) = &self.ctx.session
+            && !self.is_search()
+        {
             self.state.router.bind(&self.plan.model, s, &t.key);
         }
     }
@@ -3115,6 +3552,7 @@ impl<'a> Engine<'a> {
             sent_at,
             ttft_ms,
             typed,
+            search_lock: self.is_search().then(|| search_lock_key(t)),
             settled: false,
         };
         let producer = committed_family(t, &buffered);
@@ -3439,7 +3877,7 @@ impl<'a> Engine<'a> {
         if !passthrough_body || upstream != self.client() {
             return Mode::Translate;
         }
-        if self.ctx.endpoint == Endpoint::Compact {
+        if self.ctx.endpoint.is_json_passthrough() {
             return Mode::Passthrough;
         }
         // Raw bytes would carry foreign-family signatures to the client
@@ -3500,7 +3938,7 @@ impl<'a> Engine<'a> {
                     .http_source(resp, dialect, timeouts, deadline, mask)
                     .await
                     .map_err(|e| (ErrorKind::Transient, None, HeaderMap::new(), e))?;
-                let require_progress = self.ctx.endpoint != Endpoint::Compact;
+                let require_progress = !self.ctx.endpoint.is_json_passthrough();
                 match peek(&mut source, require_progress, started, deadline).await {
                     Peek::Committed {
                         buffered,
@@ -3641,14 +4079,19 @@ impl<'a> Engine<'a> {
             api: Some(p),
             account: None,
         };
-        let passthrough = p.dialect == self.client() && !p.transforms.inline_remote_images;
+        // Web search has its own request schema: the provider's transforms
+        // (written for Responses turns) never touch it, and it is never
+        // translated (`api_url` already refused every other dialect).
+        let search = self.ctx.endpoint == Endpoint::Search;
+        let inline_images = p.transforms.inline_remote_images && !search;
+        let passthrough = p.dialect == self.client() && !inline_images;
         let (mut body, defaulted) = match self
             .upstream_body(
                 p.dialect,
                 &upstream_model,
                 target.family(),
                 passthrough,
-                p.transforms.inline_remote_images,
+                inline_images,
             )
             .await
         {
@@ -3671,11 +4114,13 @@ impl<'a> Engine<'a> {
                 ));
             }
         };
-        let defaulted = prepare_api_body(&mut body, p, &upstream_model, defaulted);
+        let defaulted = !search && prepare_api_body(&mut body, p, &upstream_model, defaulted);
         // A requested effort this provider's model recently rejected, and
         // then served at a supported one, is sent at that one straight away.
         let config_rev = self.config_rev;
-        let pointer = effort_pointer(p.dialect);
+        // Web search sends its body as given (only `model` is rewritten): no
+        // effort clamp, and nothing learnt for `/v1/responses` from it.
+        let pointer = effort_pointer(p.dialect).filter(|_| !search);
         // `(original effort as sent, lower-cased, clamped)` of a proactive clamp.
         let mut proactive_clamp: Option<(String, String, &'static str)> = None;
         if let Some(ptr) = pointer
@@ -3713,6 +4158,8 @@ impl<'a> Engine<'a> {
         };
         let mut last = String::new();
         let mut credit = KeyCredit::default();
+        // Web search: a key refused for credit (the provider may serve later).
+        let mut search_credit = false;
         for (key_id, key) in key_iter {
             self.api_key_id = key_id;
             // Each key starts from `body`, not from a retry an earlier key
@@ -3734,7 +4181,7 @@ impl<'a> Engine<'a> {
             let mut may_shrink = defaulted;
             // An effort the upstream model rejects, naming the ones it takes,
             // gets one try on the same key at the nearest supported effort.
-            let mut may_clamp_effort = true;
+            let mut may_clamp_effort = !search;
             // Whether `attempt_body` still carries the proactive clamp.
             let mut proactive_live = proactive_clamp.is_some();
             // A reactive clamp being retried.
@@ -3951,6 +4398,34 @@ impl<'a> Engine<'a> {
                         .note_accepted(&p.id, &target.upstream_model, req);
                 }
             }
+            if search && let Err((kind, status, headers, text)) = &result {
+                // A key's own auth or credit: the next key may still serve.
+                // Anything else is the provider's answer to the search.
+                let credit_kind = matches!(
+                    kind,
+                    ErrorKind::CreditReservation | ErrorKind::CreditExhausted
+                );
+                if *kind != ErrorKind::Auth && !credit_kind {
+                    return self.search_failure(&target, sent_at, *kind, *status, headers, text);
+                }
+                search_credit |= credit_kind;
+                let code = if credit_kind {
+                    SearchFailure::Unavailable.code()
+                } else {
+                    SearchFailure::Auth.code()
+                };
+                record_error(
+                    self.state,
+                    ErrorProvenance::Upstream,
+                    &self.plan.model,
+                    Some(&target.key),
+                    status.map(|s| s.as_u16()),
+                    code,
+                    text,
+                );
+                last = code.to_string();
+                continue;
+            }
             match result {
                 Ok(o) => return o,
                 Err((ErrorKind::Auth, status, _, text)) => {
@@ -3999,6 +4474,17 @@ impl<'a> Engine<'a> {
                     return Outcome::Next(text);
                 }
             }
+        }
+        if search {
+            // Every key refused the search: no lock and no credit note for
+            // the provider; it may serve later only if credit was the cause.
+            self.search_tally.last_retry = Some(if search_credit {
+                RetryAt::Unknown
+            } else {
+                RetryAt::Never
+            });
+            drop(admission);
+            return Outcome::Next(format!("all keys of provider `{}` refused: {last}", p.id));
         }
         if let Some(msg) = self.finish_credit(&credit, p, &target.upstream_model, true) {
             drop(admission);
@@ -4052,7 +4538,8 @@ impl<'a> Engine<'a> {
     /// harness backend cannot run, so it never falls back there.
     async fn attempt_oauth(&mut self, acct: &'a AccountConfig, client_tools: bool) -> Outcome {
         let key = account_key(&acct.id);
-        let compact = self.ctx.endpoint == Endpoint::Compact;
+        // Compaction or web search: JSON passthrough no harness can take.
+        let compact = self.ctx.endpoint.is_json_passthrough();
         // Only a request the harness can serve may take any terse-429 path
         // (the body must also parse to the neutral form, checked last).
         let harness_ok = acct.provider == SubscriptionProvider::ClaudeCode
@@ -4092,21 +4579,30 @@ impl<'a> Engine<'a> {
             Ok(c) => c,
             Err(o) => return o,
         };
+        let search = self.is_search();
         let build = |cred: &OAuthCredential| {
-            oauth_target(
+            let mut t = oauth_target(
                 acct,
                 cred,
                 &self.cfg.pollers,
                 self.ctx.anthropic_beta.as_deref(),
-                compact,
-            )
+                self.ctx.endpoint.codex_route(),
+            )?;
+            // Codex's own client headers, as Codex sends them on web search.
+            if search && acct.provider == SubscriptionProvider::Codex {
+                t.headers.extend(codex_client_headers(
+                    &self.ctx.client_headers,
+                    &self.cfg.pollers,
+                ));
+            }
+            Ok::<_, pill_router_core::CoreError>(t)
         };
         let mut ot = match build(&cred) {
             Ok(t) => t,
             Err(e) => return Outcome::Next(e.to_string()),
         };
         if compact && ot.dialect != ApiDialect::OpenaiResponses {
-            return Outcome::Next("compaction is not supported on this account type".into());
+            return Outcome::Next(self.ctx.endpoint.unsupported("on this account type"));
         }
         let target = Target {
             key: key.clone(),
@@ -4140,7 +4636,7 @@ impl<'a> Engine<'a> {
         // both the passthrough and the translated body. A non-streaming client
         // still gets JSON because `mode_for` then picks `Mode::Translate` and
         // `commit` assembles the SSE reply.
-        normalize_oauth_body(acct.provider, compact, &mut body);
+        normalize_oauth_body(acct.provider, self.ctx.endpoint.codex_route(), &mut body);
         let beta = ot
             .headers
             .iter()
@@ -4173,8 +4669,11 @@ impl<'a> Engine<'a> {
                 deadline,
             )
             .await;
-            // Provider usage headers update the quota graph (monotonic per account).
+            // Provider usage headers update the quota graph (monotonic per
+            // account). Not a web search's: nobody has shown they report the
+            // account's general windows.
             let hdrs = match &sent {
+                _ if search => None,
                 Sent::Ok(r) => Some(r.headers().clone()),
                 Sent::Status(_, h, _) => Some(h.clone()),
                 Sent::Network(_) => None,
@@ -4194,8 +4693,11 @@ impl<'a> Engine<'a> {
                 scoped_rejection = applied.scoped_rejection;
                 unified = Some(rl).filter(|r| !r.is_empty());
             }
-            // A 401 gets exactly one single-flight refresh + resend.
+            // A 401 gets exactly one single-flight refresh + resend. Not a web
+            // search's: its 401 may refuse search alone, and the refresher
+            // already renews tokens near expiry.
             if !refreshed
+                && !search
                 && let (Sent::Status(st, _, _), Some(r)) = (&sent, self.state.refresher())
                 && st.as_u16() == 401
             {
@@ -4220,7 +4722,7 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            return match self
+            let result = self
                 .finish_http(
                     &target,
                     sent,
@@ -4233,8 +4735,16 @@ impl<'a> Engine<'a> {
                     timeouts,
                     deadline,
                 )
-                .await
-            {
+                .await;
+            if search {
+                return match result {
+                    Ok(o) => o,
+                    Err((kind, status, headers, text)) => {
+                        self.search_failure(&target, sent_at, kind, status, &headers, &text)
+                    }
+                };
+            }
+            return match result {
                 Ok(o) => {
                     // HTTP OAuth works again for this model: drop any bypass.
                     // Only a request the memo governs may clear it: Anthropic
@@ -4466,6 +4976,13 @@ impl<'a> Engine<'a> {
     /// fallback can treat it as the original 429.
     async fn run_backend(&mut self, acct: &'a AccountConfig) -> Result<Outcome, String> {
         let key = account_key(&acct.id);
+        // Search skips before anything is recorded; compaction keeps its old
+        // order (the `no_backend` row first).
+        if self.ctx.endpoint == Endpoint::Search {
+            return Ok(Outcome::Next(
+                self.ctx.endpoint.unsupported("through the harness backend"),
+            ));
+        }
         let Some(backend) = self.state.backend.clone() else {
             record_error(
                 self.state,
@@ -4478,9 +4995,9 @@ impl<'a> Engine<'a> {
             );
             return Ok(Outcome::Next("no subscription backend configured".into()));
         };
-        if self.ctx.endpoint == Endpoint::Compact {
+        if self.ctx.endpoint.is_json_passthrough() {
             return Ok(Outcome::Next(
-                "compaction is not supported through the harness backend".into(),
+                self.ctx.endpoint.unsupported("through the harness backend"),
             ));
         }
         let mut req = match self
@@ -5080,8 +5597,21 @@ fn paused_by_cap(p: &ApiProviderConfig) -> bool {
 }
 
 /// Run the full failover loop for one request.
+///
+/// A web search's reply always passes [`search_status_guard`] last: the
+/// client never gets a 401, 402 or 429 from it. (A bad or missing router
+/// API key is refused before this, by the server's own auth gate.)
 pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
+    if ctx.endpoint != Endpoint::Search {
+        return route_request(state, ctx).await;
+    }
+    let client_model = ctx.model.clone();
+    search_status_guard(route_request(state, ctx).await, &client_model)
+}
+
+async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     let guard = state.inflight.enter();
+    let search = ctx.endpoint == Endpoint::Search;
     let client = ctx.endpoint.client_dialect();
     // Read before the snapshot: a publish swaps the config before bumping
     // the revision, so this request can never pair an older config with a
@@ -5107,7 +5637,17 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
             &format!("this API key is not allowed to use model `{}`", ctx.model),
         );
     }
-    let plan = match state.router.plan(&cfg, &ctx.model, ctx.session.as_ref()) {
+    // A web search reads the session's binding but never changes it: no
+    // warm-window slide, unbind or round-robin advance (see
+    // `ModelPoolRouter::plan_readonly`).
+    let planned = if search {
+        state
+            .router
+            .plan_readonly(&cfg, &ctx.model, ctx.session.as_ref())
+    } else {
+        state.router.plan(&cfg, &ctx.model, ctx.session.as_ref())
+    };
+    let plan = match planned {
         Ok(p) => p,
         Err(RouteError::UnknownModel(m)) => {
             return unknown_model_response(state, client, &m);
@@ -5125,6 +5665,14 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 // nothing else is enabled): the same 400 as the refusal
                 // itself, never a retryable 503.
                 return model_unsupported_response(state, client, &ctx.model, &reason);
+            }
+            // Web search where no passed-over target could ever serve it.
+            let searchable = |k: &str, at: RetryAt| {
+                target_can_search(&cfg, k)
+                    && skipped_retry_at(state, &cfg, route_model, k, at) != RetryAt::Never
+            };
+            if search && !skipped_retry.iter().any(|(k, at)| searchable(k, *at)) {
+                return search_unsupported_response(state, client, &ctx.model, route_model);
             }
             record_error(
                 state,
@@ -5150,7 +5698,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                 claude_oauth_refused: false,
             };
             let floor = skipped_floor(state, &cfg, route_model, skipped_retry, skipped, |k, w| {
-                shape.may_serve(&cfg, k, w)
+                shape.may_serve(&cfg, k, w) && (!search || target_can_search(&cfg, k))
             });
             local_retry_after(&mut resp, floor.earliest(), state.router.now());
             return resp;
@@ -5159,6 +5707,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     log_affinity(&plan, ctx.session.as_ref());
     if let Some(msg) = state.plan_subscription_refusal(&plan) {
         return error_response(client, StatusCode::FORBIDDEN, "permission_error", &msg);
+    }
+    if search && !route_can_search(state, &cfg, &plan) {
+        return search_unsupported_response(state, client, &ctx.model, &plan.model);
     }
     let mut engine = Engine {
         state,
@@ -5184,13 +5735,16 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         attempt_fail: parking_lot::Mutex::new(None),
         sticky_fail: None,
         config_rev,
+        search_tally: SearchTally::default(),
     };
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip
     // them (no lock) and answer 400 only when nothing else could serve them.
-    let client_tools = carries_client_tools(&ctx.body, || {
-        engine.canonical_ref().map_or(0, |c| c.tools.len())
-    });
+    // A web search body is no conversation turn: never read as one.
+    let client_tools = !search
+        && carries_client_tools(&ctx.body, || {
+            engine.canonical_ref().map_or(0, |c| c.tools.len())
+        });
     let (mut considered, mut tool_skips) = (0usize, 0usize);
     // API providers the pool refused for good (paused by a $0 spend cap,
     // or disabled): like a disabled one the plan skipped, they never count
@@ -5235,7 +5789,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
     // shape refusal: they count only if none came (each would refuse a
     // refused shape alike), so they join `retry` only at the final 503s.
     let mut cc_oauth_retry = RetryFloor::default();
-    for (tier_pos, tier) in plan.tiers.iter().enumerate() {
+    'tiers: for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
                 for cand in candidates {
@@ -5319,6 +5873,18 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         }
                         continue;
                     }
+                    // A recent search failure backs web search (only) off
+                    // this account.
+                    if search
+                        && let Some(l) = state
+                            .router
+                            .locks()
+                            .get(&search_account_lock_key(&acct.id), state.router.now())
+                    {
+                        last = format!("{key}: web search backing off ({})", l.reason);
+                        retry.note(RetryAt::At(l.until));
+                        continue;
+                    }
                     let mut retried = false;
                     loop {
                         let attempt_at = state.router.now();
@@ -5343,7 +5909,9 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         }
                         match outcome {
                             Outcome::Done(r) => {
+                                // A web search moves no conversation.
                                 if let Some(from) = failed_sub.as_deref().filter(|f| *f != acct.id)
+                                    && !search
                                 {
                                     state.record_account_switch(&plan.model, from, &acct.id);
                                 }
@@ -5380,9 +5948,18 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             // stop once the cap is reached.
                             Outcome::Empty(e) => {
                                 other_retryable |= !claude_oauth;
-                                tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry)
-                                    .note(account_retry_at(state, acct, &plan.model));
+                                tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry).note(
+                                    if search {
+                                        RetryAt::Unknown
+                                    } else {
+                                        account_retry_at(state, acct, &plan.model)
+                                    },
+                                );
                                 empty_attempts += 1;
+                                if search && empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
+                                    last = e;
+                                    break 'tiers;
+                                }
                                 if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                     return empty_completion_response(
                                         state,
@@ -5424,9 +6001,19 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                             }
                         }
                         // Only a failure that moves on (`Outcome::Next`)
-                        // gets here; its retry, if any, is behind us.
-                        tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry)
-                            .note(account_retry_at(state, acct, &plan.model));
+                        // gets here; its retry, if any, is behind us. A web
+                        // search's own failure dates it (never: no search
+                        // failure, such as an unsupported account type).
+                        let at = if search {
+                            engine
+                                .search_tally
+                                .last_retry
+                                .take()
+                                .unwrap_or(RetryAt::Never)
+                        } else {
+                            account_retry_at(state, acct, &plan.model)
+                        };
+                        tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry).note(at);
                         break;
                     }
                 }
@@ -5440,6 +6027,16 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                     let is_sticky = sticky.as_deref() == Some(api_key(&id).as_str());
                     let estimate = estimate_cost_usd(&p.pricing, &ctx.body, ctx.body_len);
                     let upstream_model = p.upstream_model(&plan.model);
+                    if search
+                        && let Some(l) = state.router.locks().get(
+                            &search_api_lock_key(&id, upstream_model),
+                            state.router.now(),
+                        )
+                    {
+                        last = format!("provider `{id}`: web search backing off ({})", l.reason);
+                        retry.note(RetryAt::At(l.until));
+                        continue;
+                    }
                     let admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
@@ -5475,7 +6072,15 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         Outcome::Client(r) => return r,
                         Outcome::Next(e) => {
                             other_retryable = true;
-                            retry.note(api_retry_at(state, p, upstream_model));
+                            retry.note(if search {
+                                engine
+                                    .search_tally
+                                    .last_retry
+                                    .take()
+                                    .unwrap_or(RetryAt::Never)
+                            } else {
+                                api_retry_at(state, p, upstream_model)
+                            });
                             last = e;
                         }
                         // Only subscription accounts report plan refusals;
@@ -5499,8 +6104,16 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
                         }
                         Outcome::Empty(e) => {
                             other_retryable = true;
-                            retry.note(api_retry_at(state, p, upstream_model));
+                            retry.note(if search {
+                                RetryAt::Unknown
+                            } else {
+                                api_retry_at(state, p, upstream_model)
+                            });
                             empty_attempts += 1;
+                            if search && empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
+                                last = e;
+                                break 'tiers;
+                            }
                             if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                 return empty_completion_response(
                                     state,
@@ -5523,6 +6136,28 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
         .flat_map(|t| t.skipped.iter().cloned())
         .collect();
     let chain = plan.chain();
+    if search {
+        // Web search: the targets tried (above) and those the plan passed
+        // over that could serve it later decide the answer; never a plan
+        // refusal 400 or a negative cache entry (see `search_failed_response`).
+        retry.merge(cc_oauth_retry);
+        retry.merge(skipped_floor(
+            state,
+            &cfg,
+            &plan.model,
+            &plan.skipped_retry,
+            &skipped,
+            |k, _| target_can_search(&cfg, k) && !chain.iter().any(|c| c == k),
+        ));
+        return search_failed_response(
+            state,
+            &ctx.model,
+            &plan.model,
+            engine.search_tally.bad_request,
+            &retry,
+            &last,
+        );
+    }
     if let Some(reason) = model_unsupported_everywhere(&skipped, &chain, &unsupported) {
         // A wildcard name every harness rejected: no model anyone here
         // serves. Cache the miss so repeats answer 404 without a harness.
@@ -5861,6 +6496,160 @@ mod tests {
             "transforms": transforms
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn search_url_only_on_openai_responses_providers() {
+        let url = |d: &str, e: Endpoint| api_url(&provider(d, json!({})), e, "m", false);
+        assert_eq!(
+            url("openai_responses", Endpoint::Search).as_deref(),
+            Some("http://upstream.invalid/alpha/search")
+        );
+        assert_eq!(
+            url("openai_responses", Endpoint::Compact).as_deref(),
+            Some("http://upstream.invalid/responses/compact")
+        );
+        for d in ["openai_chat", "anthropic_messages", "gemini_native"] {
+            assert_eq!(url(d, Endpoint::Search), None, "{d}");
+            assert_eq!(url(d, Endpoint::Compact), None, "{d}");
+        }
+    }
+
+    #[test]
+    fn search_failures_classify_by_status_and_body() {
+        use SearchFailure::*;
+        let m = "gpt-7.1-codex";
+        let c = |kind, status: u16, body: &str, account| {
+            SearchFailure::classify(kind, StatusCode::from_u16(status).ok(), body, m, m, account)
+        };
+        let plain = r#"{"error":{"message":"nope"}}"#;
+        assert_eq!(c(ErrorKind::Auth, 401, plain, true), Auth);
+        assert_eq!(c(ErrorKind::Auth, 403, plain, false), Auth);
+        // 402: an entitlement refusal on a subscription, credit on an API.
+        assert_eq!(c(ErrorKind::CreditExhausted, 402, plain, true), Auth);
+        assert_eq!(
+            c(ErrorKind::CreditExhausted, 402, plain, false),
+            Unavailable
+        );
+        let refusal = format!(
+            r#"{{"detail":"The '{m}' model is not supported when using Codex with a ChatGPT account."}}"#
+        );
+        assert_eq!(c(ErrorKind::Invalid, 400, &refusal, true), Refused);
+        let not_found = format!(
+            r#"{{"error":{{"code":"model_not_found","message":"The model `{m}` does not exist"}}}}"#
+        );
+        assert_eq!(c(ErrorKind::Invalid, 404, &not_found, true), Refused);
+        assert_eq!(
+            c(ErrorKind::Invalid, 404, r#"{"detail":"Not Found"}"#, true),
+            NoEndpoint
+        );
+        assert_eq!(c(ErrorKind::Invalid, 405, "", false), NoEndpoint);
+        // A 501 classifies as a server error first: still no endpoint.
+        assert_eq!(c(ErrorKind::Transient, 501, "", false), NoEndpoint);
+        for status in [400, 413, 415, 422] {
+            assert_eq!(
+                c(ErrorKind::Invalid, status, plain, false),
+                BadRequest,
+                "{status}"
+            );
+        }
+        assert_eq!(c(ErrorKind::Invalid, 409, plain, false), Refused);
+        // An in-body error with no status reads like a 400.
+        assert_eq!(
+            SearchFailure::classify(ErrorKind::Invalid, None, plain, m, m, false),
+            BadRequest
+        );
+        for kind in [
+            ErrorKind::QuotaExhausted,
+            ErrorKind::Transient,
+            ErrorKind::CreditReservation,
+            ErrorKind::Other,
+        ] {
+            assert_eq!(c(kind, 429, plain, true), Unavailable, "{kind:?}");
+        }
+        assert_eq!(
+            SearchFailure::classify(ErrorKind::Transient, None, "timeout", m, m, true),
+            Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn search_status_guard_rewrites_only_401_402_and_429() {
+        let upstream = |status: u16| {
+            let mut r = error_response(
+                ApiDialect::OpenaiResponses,
+                StatusCode::from_u16(status).unwrap(),
+                "rate_limit_error",
+                "upstream-secret",
+            );
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("9"));
+            r.headers_mut().insert(
+                header::HeaderName::from_static("retry-after-ms"),
+                HeaderValue::from_static("8500"),
+            );
+            r
+        };
+        for (from, to, kind) in [
+            (401, 502, "api_error"),
+            (402, 502, "api_error"),
+            (429, 503, "overloaded_error"),
+        ] {
+            let r = search_status_guard(upstream(from), "astra");
+            assert_eq!(r.status().as_u16(), to, "{from}");
+            let keeps_retry = to == 503;
+            assert_eq!(r.headers().contains_key(header::RETRY_AFTER), keeps_retry);
+            assert_eq!(r.headers().contains_key("retry-after-ms"), keeps_retry);
+            let v = body_json(r).await;
+            assert_eq!(v["error"]["type"], kind, "{v}");
+            assert_eq!(
+                v["error"]["message"],
+                "web search for model `astra` failed upstream"
+            );
+        }
+        for status in [200, 400, 403, 404, 502, 503] {
+            let r = search_status_guard(upstream(status), "astra");
+            assert_eq!(r.status().as_u16(), status);
+            assert!(r.headers().contains_key(header::RETRY_AFTER));
+        }
+    }
+
+    #[test]
+    fn search_lock_keys_stay_out_of_the_account_and_api_namespaces() {
+        assert_eq!(search_account_lock_key("a"), "search:acct:a");
+        assert_eq!(search_api_lock_key("p", "m"), "search:api:p:m");
+        assert_eq!(
+            pill_router_core::account_health::account_of_key("search:acct:a"),
+            None
+        );
+    }
+
+    #[test]
+    fn search_endpoint_is_non_streaming_responses_passthrough() {
+        assert_eq!(
+            Endpoint::Search.client_dialect(),
+            ApiDialect::OpenaiResponses
+        );
+        assert!(Endpoint::Search.is_json_passthrough());
+        assert!(Endpoint::Compact.is_json_passthrough());
+        assert!(!Endpoint::Responses.is_json_passthrough());
+        assert_eq!(Endpoint::Search.codex_route(), CodexRoute::Search);
+        assert_eq!(Endpoint::Compact.codex_route(), CodexRoute::Compact);
+        for e in [
+            Endpoint::Messages,
+            Endpoint::ChatCompletions,
+            Endpoint::Responses,
+        ] {
+            assert_eq!(e.codex_route(), CodexRoute::Responses);
+        }
+        assert_eq!(
+            Endpoint::Search.unsupported("on this account type"),
+            "web search is not supported on this account type"
+        );
+        assert_eq!(
+            Endpoint::Compact.unsupported("through the harness backend"),
+            "compaction is not supported through the harness backend"
+        );
     }
 
     #[test]
@@ -6399,6 +7188,12 @@ mod tests {
 
     #[test]
     fn stream_credit_errors_are_503_overloaded() {
+        // `/v1/responses` keeps its in-stream quota status (web search
+        // never relays it: see `search_status_guard`).
+        assert_eq!(
+            stream_error_status(ErrorKind::QuotaExhausted),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         assert_eq!(
             stream_error_status(ErrorKind::CreditReservation),
             StatusCode::SERVICE_UNAVAILABLE

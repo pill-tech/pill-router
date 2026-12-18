@@ -17,6 +17,7 @@ const CANON_CHAT: &str = "canonical-chat-sentinel";
 const CANON_IMG: &str = "canonical-img-sentinel";
 const ALIAS_CHAT: &str = "public-chat-alias";
 const ALIAS_IMG: &str = "public-img-alias";
+const SEARCH: &str = "/v1/alpha/search";
 
 struct H {
     s: Services,
@@ -111,6 +112,11 @@ fn requests(chat: &str, img: &str) -> Vec<(&'static str, Value)> {
             json!({"model": chat, "input": [{"role": "user", "content": "hi"}]}),
         ),
         (
+            SEARCH,
+            json!({"id": "s", "model": chat,
+                   "commands": {"search_query": [{"q": "hi"}]}}),
+        ),
+        (
             "/v1/messages",
             json!({"model": chat, "max_tokens": 16,
                    "messages": [{"role": "user", "content": "hi"}]}),
@@ -133,19 +139,21 @@ async fn alias_only_key_no_capacity_never_names_the_canonical_route() {
             json_req("POST", path, body, &[("authorization", key.as_str())]),
         )
         .await;
-        assert_eq!(
-            r.status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{path}: {}",
-            r.text
-        );
-        assert!(
-            r.text.contains(&format!(
-                "no capacity for `{alias}`: every tier is exhausted or ineligible"
-            )),
-            "{path}: {}",
-            r.text
-        );
+        // Web search: nothing on the route could ever serve it (a disabled
+        // Claude Code account and a disabled Chat provider), so a 400.
+        let (status, wording) = if path == SEARCH {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("web search is not supported for model `{alias}`"),
+            )
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("no capacity for `{alias}`: every tier is exhausted or ineligible"),
+            )
+        };
+        assert_eq!(r.status, status, "{path}: {}", r.text);
+        assert!(r.text.contains(&wording), "{path}: {}", r.text);
         for canon in [CANON_CHAT, CANON_IMG] {
             assert!(
                 !r.text.contains(canon),
@@ -178,6 +186,12 @@ async fn alias_only_key_no_capacity_never_names_the_canonical_route() {
             .any(|e| e.kind == "no_capacity" && e.message.contains(CANON_CHAT)),
         "{errors:?}"
     );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.kind == "search_unsupported" && e.model.as_deref() == Some(CANON_CHAT)),
+        "{errors:?}"
+    );
 }
 
 #[tokio::test]
@@ -191,19 +205,19 @@ async fn canonical_requests_keep_the_exact_no_capacity_wording() {
             json_req("POST", path, body, &[("authorization", key.as_str())]),
         )
         .await;
-        assert_eq!(
-            r.status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{path}: {}",
-            r.text
-        );
-        assert!(
-            r.text.contains(&format!(
-                "no capacity for `{canon}`: every tier is exhausted or ineligible"
-            )),
-            "{path}: {}",
-            r.text
-        );
+        let (status, wording) = if path == SEARCH {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("web search is not supported for model `{canon}`"),
+            )
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("no capacity for `{canon}`: every tier is exhausted or ineligible"),
+            )
+        };
+        assert_eq!(r.status, status, "{path}: {}", r.text);
+        assert!(r.text.contains(&wording), "{path}: {}", r.text);
     }
 }
 
