@@ -1974,14 +1974,28 @@ impl AntigravityPoller {
         account: &AccountConfig,
         effective: &OAuthCredential,
     ) -> Result<PollResult, PollError> {
+        let fresh = token_is_fresh(effective);
+        match self.run_probe(account, effective).await? {
+            Some(outcome) => probe_result(&outcome, fresh),
+            // No Antigravity server installed: keep harness-observed state.
+            None => Ok(passive()),
+        }
+    }
+
+    /// Start the configured Antigravity ACP server in a throwaway home with
+    /// `effective`, send `initialize` and `session/new` (never a prompt) and
+    /// stop it. `None`: no Antigravity server is installed.
+    async fn run_probe(
+        &self,
+        account: &AccountConfig,
+        effective: &OAuthCredential,
+    ) -> Result<Option<ProbeOutcome>, PollError> {
         let provider = SubscriptionProvider::Antigravity;
         let cfg = self.config.current();
         let bin = cfg.harness.binary_for(provider);
         let Some(path) = find_on_path(&bin.path, std::env::var_os("PATH").as_deref()) else {
-            // No Antigravity server installed: keep harness-observed state.
-            return Ok(passive());
+            return Ok(None);
         };
-        let fresh = token_is_fresh(effective);
         let _permit = self
             .probes
             .acquire()
@@ -2034,8 +2048,88 @@ impl AntigravityPoller {
                 self.probe_timeout.as_secs()
             ))
         })??;
-        probe_result(&outcome, fresh)
+        Ok(Some(outcome))
     }
+
+    /// The models `account` can use now, for the model catalog: one ACP
+    /// probe (`initialize` and `session/new`, never a prompt, see
+    /// [`Self::run_probe`]) with the account's token, renewed first when it
+    /// is expiring. The list is what the server fetched
+    /// (`fetchAvailableModels` in its debug log) merged with what its
+    /// `session/new` offered ([`probe_models`]). `Ok(None)`: no Antigravity
+    /// server is installed. Never touches quota state.
+    async fn probe_model_list(
+        &self,
+        account: &AccountConfig,
+        credential: Option<&OAuthCredential>,
+    ) -> Result<Option<Vec<DiscoveredEntry>>, PollError> {
+        let cfg = self.config.current();
+        let bin = cfg.harness.binary_for(SubscriptionProvider::Antigravity);
+        if find_on_path(&bin.path, std::env::var_os("PATH").as_deref()).is_none() {
+            return Ok(None);
+        }
+        let Some(credential) = credential else {
+            return Err(PollError::Other("account needs to sign in".into()));
+        };
+        let effective = match self.effective_credential(account, credential).await? {
+            Ok(c) => c,
+            Err(_) => return Err(PollError::Other("account needs to sign in".into())),
+        };
+        let Some(outcome) = self.run_probe(account, &effective).await? else {
+            return Ok(None);
+        };
+        if outcome.signin || signin_marker(&outcome.stderr) {
+            return Err(PollError::Other("account needs to sign in".into()));
+        }
+        match probe_models(&outcome) {
+            Some(models) => Ok(Some(models)),
+            None if outcome.rpc_error.is_some() => Err(PollError::Other(
+                "the Antigravity server refused the session".into(),
+            )),
+            None => Err(PollError::Other(
+                "the Antigravity server listed no models".into(),
+            )),
+        }
+    }
+}
+
+/// The agent models a probe saw: the server's `fetchAvailableModels` list
+/// ([`parse_antigravity_models`]) merged with the models its `session/new`
+/// offered ([`crate::catalog_sync::parse_session_models`]); see
+/// [`merge_model_lists`]. `None` when neither lists any.
+fn probe_models(o: &ProbeOutcome) -> Option<Vec<DiscoveredEntry>> {
+    let fetched = extract_models_json(&o.stderr).and_then(|v| parse_antigravity_models(&v));
+    let offered = o
+        .created
+        .as_ref()
+        .map(crate::catalog_sync::parse_session_models)
+        .unwrap_or_default();
+    merge_model_lists(fetched, offered)
+}
+
+/// `fetched` (the server's model list, whose metadata wins) plus every
+/// model of `offered` it lacks; a fetched model without efforts or a
+/// display name takes the offered one's. `None` when both are empty.
+pub fn merge_model_lists(
+    fetched: Option<Vec<DiscoveredEntry>>,
+    offered: Vec<DiscoveredEntry>,
+) -> Option<Vec<DiscoveredEntry>> {
+    let mut out = fetched.unwrap_or_default();
+    for e in offered {
+        match out.iter_mut().find(|m| m.model_id == e.model_id) {
+            Some(m) => {
+                if m.efforts.is_empty() {
+                    m.efforts = e.efforts;
+                    m.default_effort = e.default_effort;
+                }
+                if m.display_name.is_none() {
+                    m.display_name = e.display_name;
+                }
+            }
+            None => out.push(e),
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// One Cloud Code call's outcome.
@@ -2846,6 +2940,8 @@ struct ProbeOutcome {
     signin: bool,
     /// `session/new` (or `initialize`) answered with this error message.
     rpc_error: Option<String>,
+    /// What `session/new` answered (the models the server offers).
+    created: Option<Value>,
 }
 
 fn has_quota_json(stderr: &str) -> bool {
@@ -2963,6 +3059,7 @@ async fn drive_probe(
                             )
                             .await?;
                         } else {
+                            out.created = msg.get("result").cloned();
                             grace = Some(tokio::time::Instant::now() + STDERR_GRACE);
                         }
                     }
@@ -3023,12 +3120,14 @@ fn probe_result(o: &ProbeOutcome, token_fresh: bool) -> Result<PollResult, PollE
         return Ok(PollResult::signin_required());
     }
     let tier = extract_plan_tier(&o.stderr);
+    let models = probe_models(o);
     if let Some(v) = extract_models_json(&o.stderr) {
         let mut r = parse_antigravity_quota(&v);
         if !r.buckets.is_empty() || r.validation_required {
             if tier.is_some() {
                 r.plan_tier = tier;
             }
+            r.models = models;
             return Ok(r);
         }
     }
@@ -3060,6 +3159,7 @@ fn probe_result(o: &ProbeOutcome, token_fresh: bool) -> Result<PollResult, PollE
         passive: true,
         validation_required: blocked,
         plan_tier: tier,
+        models,
         ..Default::default()
     })
 }
@@ -3305,6 +3405,18 @@ impl QuotaPoller for AntigravityPoller {
         Ok(self
             .resolve_project(account, &effective, stored, seen, r)
             .await)
+    }
+
+    /// One ACP probe's model list ([`AntigravityPoller::probe_model_list`]):
+    /// the catalog's active refresh, so a model Google starts serving shows
+    /// up within one catalog pass even when the quota summary answers every
+    /// poll (it lists no models) and no session runs on the account.
+    async fn list_models(
+        &self,
+        account: &AccountConfig,
+        credential: Option<&OAuthCredential>,
+    ) -> Result<Option<Vec<DiscoveredEntry>>, PollError> {
+        self.probe_model_list(account, credential).await
     }
 }
 
@@ -4935,6 +5047,85 @@ mod tests {
             extract_plan_tier("loadCodeAssist response: {'currentTier': {'id': 'x'\n"),
             None
         );
+    }
+
+    /// A probe's debug log listing a Gemini model the code has never heard
+    /// of (`gemini-4-helium`) next to known ones and an internal tab model.
+    const HELIUM_PROBE_LOG: &str = "loadCodeAssist response: {'currentTier': {'id': 'g1-ultra-tier'}}\n\
+        CCPA fetchAvailableModels raw response: {\"models\": {\
+        \"gemini-4-neon\": {\"displayName\": \"Gemini 4 Neon\", \"quotaInfo\": {\"remainingFraction\": 0.5}},\
+        \"gemini-4-helium\": {\"displayName\": \"Gemini 4 Helium\", \"quotaInfo\": {\"remainingFraction\": 0.25}},\
+        \"tab_flash_lite\": {\"quotaInfo\": {\"remainingFraction\": 1}}}}\n";
+
+    fn ids(models: &[DiscoveredEntry]) -> Vec<&str> {
+        let mut v: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn a_new_gemini_model_is_listed_from_the_fetched_and_offered_models() {
+        let o = ProbeOutcome {
+            stderr: HELIUM_PROBE_LOG.into(),
+            created: Some(json!({
+                "sessionId": "s",
+                "configOptions": [{"id": "model", "category": "model", "options": [
+                    {"value": "gemini-4-helium/high", "name": "Gemini 4 Helium (high)"},
+                    {"value": "gemini-4-helium/low"},
+                    {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                    {"value": "default"}
+                ]}]
+            })),
+            ..ProbeOutcome::default()
+        };
+        let models = probe_models(&o).unwrap();
+        // Fetched and offered models alike; the tab model and the
+        // `default` placeholder never.
+        assert_eq!(
+            ids(&models),
+            vec!["gemini-4-carbon", "gemini-4-helium", "gemini-4-neon"]
+        );
+        let helium = models
+            .iter()
+            .find(|m| m.model_id == "gemini-4-helium")
+            .unwrap();
+        // The fetched name wins; the offered efforts fill in.
+        assert_eq!(helium.display_name.as_deref(), Some("Gemini 4 Helium"));
+        assert_eq!(helium.efforts, vec!["low", "high"]);
+        assert!(!helium.image_generation);
+
+        // The quota poll's probe result carries the same list, and meters
+        // Helium in the plain Gemini family (Google's one Gemini group).
+        let r = probe_result(&o, true).unwrap();
+        assert_eq!(ids(r.models.as_deref().unwrap()), ids(&models));
+        assert_eq!(antigravity_family("gemini-4-helium"), "gemini");
+        assert!(
+            r.buckets
+                .iter()
+                .any(|b| b.key.to_string() == "family_five_hour:gemini"),
+            "{r:?}"
+        );
+        assert_eq!(r.plan_tier.as_deref(), Some("g1-ultra-tier"));
+    }
+
+    #[test]
+    fn offered_models_alone_still_list_and_nothing_lists_none() {
+        let offered = ProbeOutcome {
+            stderr: "no quota logged\n".into(),
+            created: Some(json!({"sessionId": "s", "models": {"availableModels": [
+                {"modelId": "gemini-4-helium", "name": "Gemini 4 Helium"}
+            ]}})),
+            ..ProbeOutcome::default()
+        };
+        let models = probe_models(&offered).unwrap();
+        assert_eq!(ids(&models), vec!["gemini-4-helium"]);
+        // No quota in the log: the poll stays passive but still lists them.
+        let r = probe_result(&offered, true).unwrap();
+        assert!(r.passive && r.buckets.is_empty(), "{r:?}");
+        assert_eq!(ids(r.models.as_deref().unwrap()), vec!["gemini-4-helium"]);
+
+        assert!(probe_models(&ProbeOutcome::default()).is_none());
+        assert!(merge_model_lists(Some(Vec::new()), Vec::new()).is_none());
     }
 
     #[test]

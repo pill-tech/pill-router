@@ -21,7 +21,8 @@ pub use antigravity::{
     AntigravityPoller, GRANT_PROJECT_DEADLINE, OnboardPacing, POLL_PROJECT_DEADLINE,
     ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
     antigravity_cloud_code_endpoints, discover_antigravity_project, merge_antigravity_buckets,
-    merge_antigravity_buckets_at, parse_antigravity_models, parse_antigravity_quota,
+    merge_antigravity_buckets_at, merge_model_lists, parse_antigravity_models,
+    parse_antigravity_quota,
 };
 pub use antigravity_plan::{
     BankedResetInfo, Credit, META_PLAN_DETAILS, ModelAvailability, PlanDetails, QuotaOverride,
@@ -43,6 +44,7 @@ pub use redeem::{
 };
 
 use async_trait::async_trait;
+use pill_router_core::catalog::DiscoveredEntry;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::QuotaBucket;
@@ -214,6 +216,18 @@ pub trait QuotaPoller: Send + Sync {
         account: &AccountConfig,
         credential: Option<&OAuthCredential>,
     ) -> Result<PollResult, PollError>;
+
+    /// Ask the provider which models `account` can use now, for the model
+    /// catalog, without touching quota state. `Ok(None)` (the default): this
+    /// poller cannot list models actively, so they only arrive passively.
+    /// `Err` words reach the catalog refresh summary: no secrets.
+    async fn list_models(
+        &self,
+        _account: &AccountConfig,
+        _credential: Option<&OAuthCredential>,
+    ) -> Result<Option<Vec<DiscoveredEntry>>, PollError> {
+        Ok(None)
+    }
 }
 
 /// Pollers keyed by provider.

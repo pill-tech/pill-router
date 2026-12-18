@@ -17,10 +17,21 @@
 //!   key, if any, then its custom `headers`). The list URL must keep the
 //!   scheme, host and port of `base_url`, checked before any key is
 //!   attached.
-//! - **Antigravity** and **Muse** are never asked over HTTP (ACP-only): their
-//!   models arrive passively, from the quota poll's `fetchAvailableModels`
-//!   payload and from the models a harness offers in `session/new`. A
-//!   refresh reports them under `passive_sources`.
+//! - **Antigravity** accounts are never asked over HTTP (ACP-only): each pass
+//!   lists them actively with one ACP probe of the account's poller
+//!   ([`crate::pollers::QuotaPoller::list_models`]: `initialize` and
+//!   `session/new`, never a prompt), reading the server's
+//!   `fetchAvailableModels` list and the models its `session/new` offers,
+//!   so a model Google starts serving shows up within one pass. These
+//!   sources get [`ACP_SOURCE_TIMEOUT`] (probes queue for the poller's probe
+//!   slots). Without an Antigravity poller or server, they stay passive.
+//! - **Muse** accounts are never asked over HTTP either: their models arrive
+//!   passively, from the models a harness offers in `session/new`.
+//!
+//!   Models also arrive passively for both, from a quota poll's
+//!   `fetchAvailableModels` payload and from every routed `session/new`. A
+//!   refresh reports the sources it could not list actively under
+//!   `passive_sources`.
 //!
 //! Requests go out on this service's own client, which never follows a
 //! redirect and ignores proxy environment variables, so a credential only
@@ -73,6 +84,9 @@ use crate::util::first;
 pub const SYNC_CONCURRENCY: usize = 4;
 /// Budget of one source's request (credential refresh included).
 pub const SYNC_SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Budget of one ACP-only source's listing: a probe may wait for one of the
+/// poller's probe slots before its own timeout starts.
+pub const ACP_SOURCE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Largest model-list body read.
 pub const MAX_LIST_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Codex CLI version reported to the Codex model list by default. The list
@@ -261,24 +275,30 @@ fn preview_models(listed: Vec<DiscoveredEntry>) -> (Vec<PreviewModel>, bool) {
 #[derive(Debug, Clone)]
 enum Source {
     Account(AccountConfig),
+    /// An ACP-only account, listed through its poller's ACP probe.
+    Acp(AccountConfig),
     Api(Box<ApiProviderConfig>),
 }
 
 impl Source {
     fn kind(&self) -> DiscoveredSourceKind {
         match self {
-            Source::Account(_) => DiscoveredSourceKind::Subscription,
+            Source::Account(_) | Source::Acp(_) => DiscoveredSourceKind::Subscription,
             Source::Api(_) => DiscoveredSourceKind::ApiProvider,
         }
     }
 
     fn id(&self) -> &str {
         match self {
-            Source::Account(a) => &a.id,
+            Source::Account(a) | Source::Acp(a) => &a.id,
             Source::Api(p) => &p.id,
         }
     }
 }
+
+/// What listing one source gave: its models, or `None` when it can only be
+/// learned passively (an ACP-only account with nothing to probe it with).
+type Listed = Result<Option<Vec<DiscoveredEntry>>, String>;
 
 /// The catalog sync service (see the module docs).
 pub struct CatalogSync {
@@ -292,6 +312,7 @@ pub struct CatalogSync {
     /// One pass at a time (background and manual alike).
     pass: tokio::sync::Mutex<()>,
     source_timeout: Mutex<Duration>,
+    acp_source_timeout: Mutex<Duration>,
     preview_cache: Mutex<PreviewCache>,
 }
 
@@ -315,6 +336,7 @@ impl CatalogSync {
             last_refresh: Mutex::new(None),
             pass: tokio::sync::Mutex::new(()),
             source_timeout: Mutex::new(SYNC_SOURCE_TIMEOUT),
+            acp_source_timeout: Mutex::new(ACP_SOURCE_TIMEOUT),
             preview_cache: Mutex::new(PreviewCache::default()),
         }
     }
@@ -322,6 +344,11 @@ impl CatalogSync {
     /// Per-source budget (tests shorten it).
     pub fn set_source_timeout(&self, t: Duration) {
         *self.source_timeout.lock() = t;
+    }
+
+    /// Per-source budget of ACP-only sources (tests shorten it).
+    pub fn set_acp_source_timeout(&self, t: Duration) {
+        *self.acp_source_timeout.lock() = t;
     }
 
     /// When the last pass finished.
@@ -384,13 +411,12 @@ impl CatalogSync {
                 SubscriptionProvider::Codex | SubscriptionProvider::ClaudeCode => {
                     sources.push(Source::Account(a.clone()))
                 }
-                SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
-                    summary.passive_sources.push(PassiveSource {
-                        source_kind: DiscoveredSourceKind::Subscription,
-                        source_id: a.id.clone(),
-                        provider: a.provider,
-                    })
-                }
+                SubscriptionProvider::Antigravity => sources.push(Source::Acp(a.clone())),
+                SubscriptionProvider::Muse => summary.passive_sources.push(PassiveSource {
+                    source_kind: DiscoveredSourceKind::Subscription,
+                    source_id: a.id.clone(),
+                    provider: a.provider,
+                }),
             }
         }
         for p in cfg
@@ -403,22 +429,39 @@ impl CatalogSync {
             }
         }
 
-        let timeout = *self.source_timeout.lock();
-        let results: Vec<(Source, Result<Vec<DiscoveredEntry>, String>)> =
-            futures::stream::iter(sources)
-                .map(|src| async move {
-                    let listed = match tokio::time::timeout(timeout, self.list(cfg, &src)).await {
-                        Ok(r) => r,
-                        Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
-                    };
-                    (src, listed)
-                })
-                .buffer_unordered(SYNC_CONCURRENCY)
-                .collect()
-                .await;
+        let http_timeout = *self.source_timeout.lock();
+        let acp_timeout = *self.acp_source_timeout.lock();
+        let results: Vec<(Source, Listed)> = futures::stream::iter(sources)
+            .map(|src| async move {
+                let timeout = match src {
+                    Source::Acp(_) => acp_timeout,
+                    _ => http_timeout,
+                };
+                let listed = match tokio::time::timeout(timeout, self.list(cfg, &src)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
+                };
+                (src, listed)
+            })
+            .buffer_unordered(SYNC_CONCURRENCY)
+            .collect()
+            .await;
 
         let now = self.pool.now();
         for (src, listed) in results {
+            let listed = match (listed, &src) {
+                (Ok(None), Source::Acp(a)) => {
+                    summary.passive_sources.push(PassiveSource {
+                        source_kind: DiscoveredSourceKind::Subscription,
+                        source_id: a.id.clone(),
+                        provider: a.provider,
+                    });
+                    continue;
+                }
+                (Ok(None), _) => Err("listed no usable models".to_string()),
+                (Ok(Some(models)), _) => Ok(models),
+                (Err(e), _) => Err(e),
+            };
             // Invalid ids are dropped before anything is replaced: a list
             // with no usable id (empty, or all garbage) keeps every row.
             let outcome = listed.and_then(|models| {
@@ -465,6 +508,9 @@ impl CatalogSync {
         summary
             .errors
             .sort_by(|a, b| (a.source_kind, &a.source_id).cmp(&(b.source_kind, &b.source_id)));
+        summary
+            .passive_sources
+            .sort_by(|a, b| (a.source_kind, &a.source_id).cmp(&(b.source_kind, &b.source_id)));
 
         let cutoff = stale_cutoff(cfg, now);
         match self.pool.catalog().prune_stored(&self.db, cutoff) {
@@ -478,11 +524,26 @@ impl CatalogSync {
     }
 
     /// One source's model list.
-    async fn list(&self, cfg: &RouterConfig, src: &Source) -> Result<Vec<DiscoveredEntry>, String> {
+    async fn list(&self, cfg: &RouterConfig, src: &Source) -> Listed {
         match src {
-            Source::Account(a) => self.list_account(cfg, a).await,
-            Source::Api(p) => self.list_api(p).await,
+            Source::Account(a) => self.list_account(cfg, a).await.map(Some),
+            Source::Acp(a) => self.list_acp_account(a).await,
+            Source::Api(p) => self.list_api(p).await.map(Some),
         }
+    }
+
+    /// One ACP-only account's model list, through its poller's ACP probe
+    /// ([`PollerLoop::list_account_models`]). `Ok(None)`: nothing can probe
+    /// it here, so its models stay passive.
+    async fn list_acp_account(&self, a: &AccountConfig) -> Listed {
+        self.poller
+            .list_account_models(a)
+            .await
+            .map_err(|e| match e {
+                crate::pollers::PollError::Other(m) => m,
+                crate::pollers::PollError::Transport(m) => m,
+                other => other.to_string(),
+            })
     }
 
     /// One account's model list. A 401/403 is a plain error: refreshing
