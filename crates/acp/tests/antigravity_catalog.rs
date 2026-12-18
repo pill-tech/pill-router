@@ -2,7 +2,9 @@
 //! probe, against the mock harness: the server's list and the offered
 //! models stored apart, each model's own efforts (agy's `thinking_level`
 //! shape), probe slots shared with the quota poller, the HTTP and ACP
-//! listings apart, and the hourly background cadence. Kept in its own test
+//! listings apart (each stored as it arrives), the hourly background
+//! cadence, slow model switches, Workspace seats, and passive writes that
+//! keep the efforts a catalog probe read. Kept in its own test
 //! binary: these tests start many delayed probe servers, which must not
 //! share a process with the timing-sensitive tests of `antigravity_renew`.
 
@@ -246,6 +248,56 @@ fn efforts_of(e: &Env, model: &str) -> (Vec<String>, Option<String>) {
         .discovered_efforts(&cfg, &[model], e.pool.now())
 }
 
+/// `(efforts, Some(default))` as owned strings.
+fn owned(v: &[&str], d: &str) -> (Vec<String>, Option<String>) {
+    (v.iter().map(|s| s.to_string()).collect(), Some(d.into()))
+}
+
+/// An OpenAI-style API provider `api1` with discovery on, served by a mock
+/// whose first model list names `api-m1` and every later one `api-m2`.
+async fn add_api_provider(e: &Env) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let calls = calls.clone();
+            async move {
+                let id = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "api-m1"
+                } else {
+                    "api-m2"
+                };
+                axum::Json(json!({"object": "list", "data": [{"id": id, "object": "model"}]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let parsed = RouterConfig::parse(&format!(
+        r#"
+        [[api_providers]]
+        id = "api1"
+        dialect = "openai_chat"
+        base_url = "http://{addr}/v1"
+        [api_providers.discovery]
+        enabled = true
+        "#
+    ))
+    .unwrap();
+    e.config
+        .update(|c| {
+            c.api_providers.extend(parsed.api_providers.clone());
+            Ok(())
+        })
+        .unwrap();
+    e.db.add_api_provider_key(&e.vault, "api1", &"sk-test-api1".into())
+        .unwrap();
+}
+
 /// A model Google starts serving reaches the catalog within one catalog
 /// pass, through the account's ACP probe: no session ran on the account and
 /// no quota poll listed it. The server's list becomes poll rows, the
@@ -289,7 +341,6 @@ async fn a_catalog_pass_lists_a_new_antigravity_model_through_the_acp_probe() {
         .unwrap();
     assert_eq!(helium.display_name.as_deref(), Some("Gemini 4 Helium"));
     // Each model's own effort options; Carbon advertised none.
-    let owned = |v: &[&str], d: &str| (v.iter().map(|s| s.to_string()).collect(), Some(d.into()));
     assert_eq!(
         efforts_of(&e, "gemini-4-helium"),
         owned(&["low", "medium", "high"], "medium")
@@ -468,13 +519,16 @@ async fn a_catalog_pass_next_to_a_quota_pass_never_times_a_quota_poll_out() {
     assert_eq!(s.refreshed_sources.len(), 4, "{s:?}");
 }
 
-/// A refresh with no Antigravity account in scope never waits on a running
-/// probe; a background pass probes an account at most once per hour, a
-/// manual refresh always.
+/// A full pass stores each HTTP list as it arrives, without waiting for the
+/// probes; a refresh with no Antigravity account in scope never waits on a
+/// running probe, and the full pass never overwrites it with its older
+/// list; a background pass probes an account at most once per hour after
+/// a probe listed it, a manual refresh always.
 #[tokio::test]
 async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() {
     let e = ag_env(&["ag1"]);
     store(&e, "ag1");
+    add_api_provider(&e).await;
     let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-delay-ms", "2000"]);
     let sync = Arc::new(catalog_sync_with(&e, probe_only_poller(&e)));
 
@@ -482,8 +536,14 @@ async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() 
         let sync = sync.clone();
         tokio::spawn(async move { sync.refresh_background().await })
     };
-    // Let the probe start, then ask for the API providers only.
+    // Let the probe start: the full pass's API list is already stored.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!full.is_finished(), "the probe should still be running");
+    assert_eq!(
+        rows_of(&e, "api1"),
+        vec![("poll".to_string(), "api-m1".to_string())]
+    );
+    // Then ask for the API providers only: no wait on the probe.
     let started = std::time::Instant::now();
     let scoped = sync
         .refresh(&pill_router_acp::RefreshScope {
@@ -497,10 +557,18 @@ async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() 
         "a scope without probes waited {:?}",
         started.elapsed()
     );
-    assert!(scoped.refreshed_sources.is_empty() && scoped.errors.is_empty());
+    assert!(scoped.errors.is_empty(), "{scoped:?}");
+    assert_eq!(scoped.refreshed_sources.len(), 1, "{scoped:?}");
+    assert_eq!(scoped.refreshed_sources[0].source_id, "api1");
     assert!(!full.is_finished(), "the probe should still be running");
     let s = full.await.unwrap();
-    assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert_eq!(s.refreshed_sources.len(), 2, "{s:?}");
+    // The scoped refresh's newer list stands.
+    assert_eq!(
+        rows_of(&e, "api1"),
+        vec![("poll".to_string(), "api-m2".to_string())]
+    );
     let spawned = || {
         methods_of(&methods)
             .iter()
@@ -509,10 +577,12 @@ async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() 
     };
     assert_eq!(spawned(), 1);
 
-    // A second background pass within the hour skips the account.
+    // A second background pass within the hour skips the account (and
+    // lists the API provider again).
     let s = sync.refresh_background().await;
+    assert!(s.errors.is_empty(), "{s:?}");
     assert!(
-        s.refreshed_sources.is_empty() && s.errors.is_empty(),
+        s.refreshed_sources.iter().all(|r| r.source_id == "api1"),
         "{s:?}"
     );
     assert_eq!(spawned(), 1);
@@ -521,6 +591,198 @@ async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() 
         .refresh(&pill_router_acp::RefreshScope::default())
         .await
         .unwrap();
+    assert!(
+        s.refreshed_sources.iter().any(|r| r.source_id == "ag1"),
+        "{s:?}"
+    );
+    assert_eq!(spawned(), 2);
+}
+
+/// A background probe that failed (or was cut short) does not count as the
+/// hour's probe: the next background pass probes the account again.
+#[tokio::test]
+async fn a_failed_probe_is_retried_on_the_next_background_pass() {
+    let e = ag_env(&["ag1"]);
+    store(&e, "ag1");
+    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-delay-ms", "2000"]);
+    let sync = catalog_sync_with(&e, probe_only_poller(&e));
+    sync.set_acp_source_timeout(std::time::Duration::from_millis(500));
+    let s = sync.refresh_background().await;
+    assert_eq!(s.errors.len(), 1, "{s:?}");
+    let spawned = || {
+        methods_of(&methods)
+            .iter()
+            .filter(|m| *m == "initialize")
+            .count()
+    };
+    assert_eq!(spawned(), 1);
+    sync.set_acp_source_timeout(std::time::Duration::from_secs(20));
+    let s = sync.refresh_background().await;
+    assert!(s.errors.is_empty(), "{s:?}");
     assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
     assert_eq!(spawned(), 2);
+    // Listed now: the next background pass leaves it for the hour.
+    let s = sync.refresh_background().await;
+    assert!(s.refreshed_sources.is_empty(), "{s:?}");
+    assert_eq!(spawned(), 2);
+}
+
+/// Model switches that answer slowly end at the switch budget: the probe
+/// still returns (no timeout), its lists are stored, and the efforts of the
+/// switches that answered are kept.
+#[tokio::test]
+async fn slow_model_switches_stop_at_the_budget_and_keep_what_was_read() {
+    let e = ag_env(&["ag1"]);
+    store(&e, "ag1");
+    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-switch-delay-ms", "3000"]);
+    // 6 s probe budget: switching stops at 4.5 s. Helium's switch answers
+    // at about 3 s; Carbon's would answer at about 6 s.
+    let poller = probe_only_poller(&e).with_probe_timeout(std::time::Duration::from_secs(6));
+    let s = catalog_sync_with(&e, poller)
+        .refresh(&pill_router_acp::RefreshScope::default())
+        .await
+        .unwrap();
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
+    assert_eq!(
+        rows_of(&e, "ag1"),
+        [
+            ("passive", "gemini-4-carbon"),
+            ("passive", "gemini-4-helium"),
+            ("passive", "gemini-4-neon"),
+            ("poll", "gemini-4-helium"),
+            ("poll", "gemini-4-neon"),
+        ]
+        .map(|(o, m)| (o.to_string(), m.to_string()))
+    );
+    assert_eq!(
+        efforts_of(&e, "gemini-4-helium"),
+        owned(&["low", "medium", "high"], "medium")
+    );
+    assert_eq!(
+        efforts_of(&e, "gemini-4-neon"),
+        owned(&["low", "high"], "high")
+    );
+    // Carbon's switch was sent and given up on.
+    assert_eq!(
+        methods_of(&methods),
+        [
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/set_config_option"
+        ]
+    );
+}
+
+/// On a Workspace seat the probe only switches to Gemini models: never to a
+/// Claude or GPT model its plan excludes (which it would bill
+/// pay-as-you-go), though they stay listed as offered.
+#[tokio::test]
+async fn a_workspace_seat_probe_only_switches_to_gemini_models() {
+    let e = ag_env(&["ag1"]);
+    store(&e, "ag1");
+    let methods = use_agy_probe(&e, HELIUM_LOG, &[]);
+    let mut opts = agy_config_options("gemini-4-neon", &["low", "high"], "high");
+    opts[0]["options"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"value": "claude-9-sonnet", "name": "Claude 9 Sonnet"}));
+    std::fs::write(
+        e.data_dir().join("ag-config-options.json"),
+        opts.to_string(),
+    )
+    .unwrap();
+    let switches = || {
+        methods_of(&methods)
+            .iter()
+            .filter(|m| *m == "session/set_config_option")
+            .count()
+    };
+    let refresh = || async {
+        catalog_sync_with(&e, probe_only_poller(&e))
+            .refresh(&pill_router_acp::RefreshScope::default())
+            .await
+            .unwrap()
+    };
+    // Any other plan switches to every other offered model.
+    let s = refresh().await;
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert_eq!(switches(), 3);
+
+    e.config
+        .update(|c| {
+            c.accounts[0].plan_tier = "ws-test-tier".into();
+            Ok(())
+        })
+        .unwrap();
+    let _ = std::fs::remove_file(&methods);
+    let s = refresh().await;
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert_eq!(switches(), 2);
+    assert!(rows_of(&e, "ag1").contains(&("passive".to_string(), "claude-9-sonnet".to_string())));
+    assert_eq!(
+        efforts_of(&e, "gemini-4-helium"),
+        owned(&["low", "medium", "high"], "medium")
+    );
+}
+
+/// A quota poll's probe (no model switches) and every routed `session/new`
+/// read the efforts of the session's current model only: refreshing the
+/// passive rows never clears the efforts a catalog probe read for the other
+/// offered models, in memory or in storage.
+#[tokio::test]
+async fn a_quota_poll_after_a_catalog_pass_keeps_each_models_efforts() {
+    let e = ag_env(&["ag1"]);
+    store(&e, "ag1");
+    e.config
+        .update(|c| {
+            c.pollers.antigravity_quota_summary = false;
+            Ok(())
+        })
+        .unwrap();
+    let methods = use_agy_probe(&e, HELIUM_LOG, &[]);
+    let lp = loop_with(&e, probe_only_poller(&e));
+    let sync = catalog_sync_on(&e, lp.clone());
+    let s = sync
+        .refresh(&pill_router_acp::RefreshScope::default())
+        .await
+        .unwrap();
+    assert!(s.errors.is_empty(), "{s:?}");
+    let helium = owned(&["low", "medium", "high"], "medium");
+    assert_eq!(efforts_of(&e, "gemini-4-helium"), helium);
+    let passive_seen = |model: &str| {
+        e.pool
+            .catalog()
+            .discovered()
+            .into_iter()
+            .find(|r| r.model_id == model && r.origin.as_str() == "passive")
+            .unwrap()
+            .last_seen_at
+    };
+    let seen_before = passive_seen("gemini-4-helium");
+    let before = methods_of(&methods).len();
+
+    let health = lp.poll_accounts(None, false).await;
+    assert_eq!(health.len(), 1);
+    assert_eq!(health[0].status, "active", "{:?}", health[0].error);
+    // The poll probed with no switch and refreshed the passive rows.
+    assert_eq!(
+        methods_of(&methods)[before..].to_vec(),
+        ["initialize", "session/new"]
+    );
+    assert!(passive_seen("gemini-4-helium") > seen_before);
+    assert_eq!(efforts_of(&e, "gemini-4-helium"), helium);
+    assert_eq!(
+        efforts_of(&e, "gemini-4-neon"),
+        owned(&["low", "high"], "high")
+    );
+    // Storage agrees (what a restart restores).
+    let stored = e.db.list_discovered_models().unwrap();
+    let row = stored
+        .iter()
+        .find(|r| r.model_id == "gemini-4-helium" && r.origin.as_str() == "passive")
+        .unwrap();
+    assert_eq!(row.efforts, ["low", "medium", "high"]);
+    assert_eq!(row.default_effort.as_deref(), Some("medium"));
 }

@@ -2034,13 +2034,17 @@ impl AntigravityPoller {
             crate::process::OwnedChild::new(cmd.spawn().map_err(|e| {
                 PollError::Other(format!("cannot start `{}`: {e}", path.display()))
             })?);
+        let switches = Switches {
+            max: model_switches,
+            gemini_only: is_workspace_plan_tier(&account.plan_tier),
+            budget: self
+                .probe_timeout
+                .saturating_sub(PROBE_SWITCH_RESERVE.min(self.probe_timeout / 4)),
+            per_switch: PROBE_SWITCH_TIMEOUT,
+        };
         let outcome = tokio::time::timeout(
             self.probe_timeout,
-            drive_probe(
-                &mut child,
-                &dir.path().display().to_string(),
-                model_switches,
-            ),
+            drive_probe(&mut child, &dir.path().display().to_string(), switches),
         )
         .await;
         // The probe server and its helpers (`agy_acp_server`) all go.
@@ -2070,7 +2074,9 @@ impl AntigravityPoller {
     /// probe with the account's token, renewed first when it is expiring
     /// ([`Self::run_probe`]: `initialize`, `session/new`, then
     /// `session/set_config_option` on the model option for each other
-    /// offered model, at most [`MAX_PROBE_MODEL_SWITCHES`]; never a prompt).
+    /// offered model its plan includes, at most [`MAX_PROBE_MODEL_SWITCHES`]
+    /// and only within the switch budget (see [`Switches`]); never a
+    /// prompt).
     /// See [`probe_listing`]. `Ok(None)`: no Antigravity server is
     /// installed. Never touches quota state.
     async fn probe_model_list(
@@ -2112,6 +2118,13 @@ impl AntigravityPoller {
 /// one's effort options (a server offering more lists the rest without
 /// efforts).
 pub const MAX_PROBE_MODEL_SWITCHES: usize = 15;
+/// Longest one model switch is waited on: a switch that does not answer by
+/// then ends the switching (what was read so far is kept).
+const PROBE_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most of the probe budget kept free of model switches (a quarter of it
+/// when that is less), so a probe whose switches run long still returns
+/// what it read instead of timing out with nothing.
+const PROBE_SWITCH_RESERVE: Duration = Duration::from_secs(10);
 /// Plain words of a catalog probe that could not list models.
 pub const MODELS_NEED_SIGNIN: &str = "account needs to sign in";
 pub const MODELS_SESSION_REFUSED: &str = "the Antigravity server refused the session";
@@ -2989,18 +3002,36 @@ fn signin_marker(stderr: &str) -> bool {
     SIGNIN_MARKERS.iter().any(|m| stderr.contains(m))
 }
 
+/// How a probe may switch its session between models after `session/new`
+/// (see [`drive_probe`]).
+#[derive(Debug, Clone, Copy)]
+struct Switches {
+    /// Most other offered models switched to (`0`: none).
+    max: usize,
+    /// Only Gemini models: a Workspace seat, whose plan excludes the rest
+    /// (never select a model it would bill pay-as-you-go).
+    gemini_only: bool,
+    /// No switch is sent, nor waited on, past this long into the probe.
+    budget: Duration,
+    /// Longest one switch is waited on.
+    per_switch: Duration,
+}
+
 /// Send `initialize`, then `session/new`, reading stderr alongside so the
-/// pipe never fills. With `model_switches`, a session that advertises a
+/// pipe never fills. With `switches.max`, a session that advertises a
 /// separate effort option is then switched, one `session/set_config_option`
 /// at a time, to up to that many other offered models (see
 /// [`switch_plan`]), to read each one's effort options; never a prompt.
+/// Switching stops once `switches.budget` is spent, or when one switch has
+/// not answered within `switches.per_switch`; what was read so far is kept.
 /// Returns once that is done (plus a short stderr grace), the server exited,
 /// or it asked for a browser login.
 async fn drive_probe(
     child: &mut tokio::process::Child,
     cwd: &str,
-    model_switches: usize,
+    switches_allowed: Switches,
 ) -> Result<ProbeOutcome, PollError> {
+    let switch_stop = tokio::time::Instant::now() + switches_allowed.budget;
     let mut stdin = child
         .stdin
         .take()
@@ -3047,6 +3078,8 @@ async fn drive_probe(
     // Model switches still to send, and the one awaiting its answer.
     let mut switches: Option<SwitchPlan> = None;
     let mut switching: Option<String> = None;
+    // When the switch awaiting its answer is given up on.
+    let mut switch_deadline: Option<tokio::time::Instant> = None;
     loop {
         // Only the newly read stderr (plus a marker-sized overlap) is scanned.
         let from = scanned.saturating_sub(64);
@@ -3095,10 +3128,13 @@ async fn drive_probe(
                                 .then(|| msg.get("result").cloned())
                                 .flatten();
                             out.switched.push((model, options));
-                            match switches.as_mut().and_then(SwitchPlan::next) {
+                            match next_switch(&mut switches, switch_stop) {
                                 Some((next, req)) => {
                                     stage += 1;
                                     switching = Some(next);
+                                    switch_deadline = Some(switch_stop.min(
+                                        tokio::time::Instant::now() + switches_allowed.per_switch,
+                                    ));
                                     write_line(&mut stdin, &rpc_line(stage, req)).await?;
                                 }
                                 None => grace = Some(tokio::time::Instant::now() + STDERR_GRACE),
@@ -3122,14 +3158,21 @@ async fn drive_probe(
                             .await?;
                         } else {
                             out.created = msg.get("result").cloned();
-                            switches = out
-                                .created
-                                .as_ref()
-                                .and_then(|c| switch_plan(c, model_switches));
-                            match switches.as_mut().and_then(SwitchPlan::next) {
+                            // The plan tier the server logged so far counts
+                            // too: a Workspace seat never switches off Gemini.
+                            let gemini_only = switches_allowed.gemini_only
+                                || extract_plan_tier(&String::from_utf8_lossy(&err_bytes))
+                                    .is_some_and(|t| is_workspace_plan_tier(&t));
+                            switches = out.created.as_ref().and_then(|c| {
+                                switch_plan(c, switches_allowed.max, gemini_only)
+                            });
+                            match next_switch(&mut switches, switch_stop) {
                                 Some((next, req)) => {
                                     stage += 1;
                                     switching = Some(next);
+                                    switch_deadline = Some(switch_stop.min(
+                                        tokio::time::Instant::now() + switches_allowed.per_switch,
+                                    ));
                                     write_line(&mut stdin, &rpc_line(stage, req)).await?;
                                 }
                                 None => grace = Some(tokio::time::Instant::now() + STDERR_GRACE),
@@ -3153,6 +3196,15 @@ async fn drive_probe(
                     }
                 }
             }
+            _ = sleep_until(switch_deadline), if switching.is_some() && grace.is_none() => {
+                // A switch that never answers ends the switching; the lists
+                // and the efforts read so far are kept.
+                if let Some(model) = switching.take() {
+                    tracing::debug!(model = %model, "antigravity probe model switch did not answer in time");
+                }
+                switch_deadline = None;
+                grace = Some(tokio::time::Instant::now() + STDERR_GRACE);
+            }
             _ = sleep_until(grace) => {}
         }
     }
@@ -3169,6 +3221,17 @@ fn rpc(id: i64, method: &str, params: Value) -> String {
 
 fn rpc_line(id: i64, (method, params): (&str, Value)) -> String {
     rpc(id, method, params)
+}
+
+/// The next switch of `plan`, unless the switch budget (`stop`) is spent.
+fn next_switch(
+    plan: &mut Option<SwitchPlan>,
+    stop: tokio::time::Instant,
+) -> Option<(String, (&'static str, Value))> {
+    if tokio::time::Instant::now() >= stop {
+        return None;
+    }
+    plan.as_mut().and_then(SwitchPlan::next)
 }
 
 /// The model switches a catalog probe sends after `session/new`: one
@@ -3195,9 +3258,9 @@ impl SwitchPlan {
 /// The switches worth sending for a `session/new` answer: only when it
 /// advertises a separate effort option (`thought_level`) next to a model
 /// select option, every other offered model (not the current one, nor the
-/// `default` placeholder, each once), at most `max`. `None`: nothing to
-/// switch to.
-fn switch_plan(created: &Value, max: usize) -> Option<SwitchPlan> {
+/// `default` placeholder, each once; with `gemini_only`, Gemini models
+/// only), at most `max`. `None`: nothing to switch to.
+fn switch_plan(created: &Value, max: usize, gemini_only: bool) -> Option<SwitchPlan> {
     if max == 0 {
         return None;
     }
@@ -3216,6 +3279,7 @@ fn switch_plan(created: &Value, max: usize) -> Option<SwitchPlan> {
             || v.eq_ignore_ascii_case("default")
             || current.as_deref() == Some(v)
             || models.iter().any(|m| m == v)
+            || (gemini_only && !v.to_ascii_lowercase().contains("gemini"))
         {
             continue;
         }
@@ -3549,8 +3613,9 @@ impl QuotaPoller for AntigravityPoller {
 
     /// One ACP probe's model list ([`AntigravityPoller::probe_model_list`]):
     /// the catalog's active refresh, so a model Google starts serving shows
-    /// up within one catalog pass even when the quota summary answers every
-    /// poll (it lists no models) and no session runs on the account.
+    /// up within an hour (at once on a manual refresh) even when the quota
+    /// summary answers every poll (it lists no models) and no session runs
+    /// on the account.
     fn lists_models(&self) -> bool {
         self.has_server()
     }
@@ -5310,7 +5375,12 @@ mod tests {
 
     #[test]
     fn only_an_agy_shaped_session_is_switched_and_at_most_max_models() {
-        let plan = switch_plan(&agy_session("gemini-4-neon"), MAX_PROBE_MODEL_SWITCHES).unwrap();
+        let plan = switch_plan(
+            &agy_session("gemini-4-neon"),
+            MAX_PROBE_MODEL_SWITCHES,
+            false,
+        )
+        .unwrap();
         assert_eq!(plan.session_id, "s-1");
         assert_eq!(plan.config_id, "model");
         // Not the current model, nor the `default` placeholder.
@@ -5318,13 +5388,48 @@ mod tests {
             Vec::from(plan.models.clone()),
             vec!["gemini-4-helium", "gemini-4-carbon"]
         );
-        let one = switch_plan(&agy_session("gemini-4-neon"), 1).unwrap();
+        let one = switch_plan(&agy_session("gemini-4-neon"), 1, false).unwrap();
         assert_eq!(Vec::from(one.models), vec!["gemini-4-helium"]);
-        assert!(switch_plan(&agy_session("gemini-4-neon"), 0).is_none());
+        assert!(switch_plan(&agy_session("gemini-4-neon"), 0, false).is_none());
         // Efforts spelled in the model ids: nothing to switch for.
         let spelled = json!({"sessionId": "s", "configOptions": [{"id": "model",
             "category": "model", "options": [{"value": "gpt-9/high"}, {"value": "gpt-9/low"}]}]});
-        assert!(switch_plan(&spelled, MAX_PROBE_MODEL_SWITCHES).is_none());
+        assert!(switch_plan(&spelled, MAX_PROBE_MODEL_SWITCHES, false).is_none());
+    }
+
+    #[test]
+    fn a_workspace_seat_only_switches_to_gemini_models() {
+        let mut created = agy_session("gemini-4-neon");
+        created["configOptions"][0]["options"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!({"value": "claude-9-sonnet"}),
+                json!({"value": "gpt-9"}),
+            ]);
+        let any = switch_plan(&created, MAX_PROBE_MODEL_SWITCHES, false).unwrap();
+        assert_eq!(
+            Vec::from(any.models),
+            vec![
+                "gemini-4-helium",
+                "gemini-4-carbon",
+                "claude-9-sonnet",
+                "gpt-9"
+            ]
+        );
+        let ws = switch_plan(&created, MAX_PROBE_MODEL_SWITCHES, true).unwrap();
+        assert_eq!(
+            Vec::from(ws.models),
+            vec!["gemini-4-helium", "gemini-4-carbon"]
+        );
+        // Nothing but other families to switch to: no plan at all.
+        let only_claude = json!({"sessionId": "s-1", "configOptions": [
+            {"id": "model", "category": "model", "currentValue": "gemini-4-neon",
+             "options": [{"value": "gemini-4-neon"}, {"value": "claude-9-sonnet"}]},
+            {"id": "thinking_level", "category": "thought_level", "currentValue": "high",
+             "options": [{"value": "high"}]}
+        ]});
+        assert!(switch_plan(&only_claude, MAX_PROBE_MODEL_SWITCHES, true).is_none());
     }
 
     #[test]

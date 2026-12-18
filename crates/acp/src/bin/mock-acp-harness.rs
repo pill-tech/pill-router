@@ -114,7 +114,9 @@
 //! `session/new` is never answered (the server waits for a browser login);
 //! the same for `__hang__` (a server that never finishes starting).
 //! `--mock-ag-delay-ms <n>` waits that long on `session/new` before logging
-//! and answering (a slow server). `--mock-ag-pidfile <file>` writes the
+//! and answering (a slow server), and `--mock-switch-delay-ms <n>` that long
+//! before answering each `session/set_config_option` on the model option (a
+//! slow model switch). `--mock-ag-pidfile <file>` writes the
 //! process id there at start-up, and `--mock-ag-env <file>` writes `TMPDIR`
 //! and `HOME` there (one `KEY=value` per line), plus `TOKEN` (the access token
 //! of its `acp_token.json`). `--mock-ag-litter` writes a
@@ -369,6 +371,9 @@ fn main() {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_object);
     let session_delay = flag("--mock-ag-delay-ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis);
+    let switch_delay = flag("--mock-switch-delay-ms")
         .and_then(|v| v.parse::<u64>().ok())
         .map(std::time::Duration::from_millis);
     if let Some(p) = flag("--mock-ag-pidfile") {
@@ -839,6 +844,9 @@ fn main() {
                         json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": "set_config_option refused"}}),
                     );
                     continue;
+                }
+                if is_model && let Some(d) = switch_delay {
+                    std::thread::sleep(d);
                 }
                 let log = home().join("mock-set-config-option");
                 let mut prev = std::fs::read_to_string(&log).unwrap_or_default();
