@@ -1,0 +1,124 @@
+import { cleanup, render } from "@testing-library/react"
+import { afterEach, describe, expect, test } from "vitest"
+import type { ApiProvider, ProviderHealth, RouteTier } from "../api/types"
+import { capText } from "../lib/format"
+import { TierMembers } from "../views/Routes"
+
+afterEach(cleanup)
+
+const health = (over: Partial<ProviderHealth> = {}): ProviderHealth => ({
+  id: "usdc",
+  name: "Prepaid API",
+  dialect: "openai_chat",
+  enabled: true,
+  breaker: "closed",
+  open_until: null,
+  consecutive_failures: 0,
+  ewma_ttft_ms: null,
+  in_flight: 0,
+  spend_today_usd: 0,
+  spend_month_usd: 0,
+  daily_cap_usd: null,
+  monthly_cap_usd: null,
+  key_count: 1,
+  key_hints: [],
+  available: true,
+  skip_reason: null,
+  ...over,
+})
+
+type Caps = Pick<ApiProvider, "daily_cap_usd" | "monthly_cap_usd">
+
+/** An API with these caps; skipped for `skip_reason` when one is given. */
+const provider = (caps: Caps, skip_reason: string | null = null): ApiProvider => ({
+  id: "usdc",
+  name: "Prepaid API",
+  dialect: "openai_chat",
+  base_url: "https://api.example.com/v1",
+  enabled: true,
+  headers: {},
+  model_aliases: {},
+  weight: 1,
+  priority: 0,
+  keys: [],
+  ...caps,
+  health: health({ ...caps, available: skip_reason === null, skip_reason }),
+})
+
+const tier: RouteTier = { strategy: "optimal_default", target: { kind: "api_provider_pool", providers: ["usdc"] } }
+
+function memberRow(p: ApiProvider) {
+  const { container } = render(<TierMembers tier={tier} model="model-a" accounts={[]} providers={[p]} />)
+  const row = container.querySelector(".m")!
+  return { row, status: row.querySelector(".r")!, cap: row.querySelector(".mu")! }
+}
+
+describe("Routes tier rows: the cap cell names daily, monthly, both or none", () => {
+  test.each([
+    ["daily only", { daily_cap_usd: 20, monthly_cap_usd: null }, "$20 daily cap"],
+    ["monthly only", { daily_cap_usd: null, monthly_cap_usd: 150 }, "$150 monthly cap"],
+    ["both", { daily_cap_usd: 20, monthly_cap_usd: 150 }, "$20 daily · $150 monthly"],
+    ["both, with cents", { daily_cap_usd: 0.3, monthly_cap_usd: 1500.5 }, "$0.30 daily · $1,500.50 monthly"],
+    ["neither", { daily_cap_usd: null, monthly_cap_usd: null }, "No cap"],
+  ] as const)("%s at %o reads %s", (_, caps, text) => {
+    const { row, cap } = memberRow(provider(caps))
+    expect(row).toHaveClass("m", "m-api")
+    expect(row).not.toHaveClass("off")
+    expect(cap.textContent).toBe(text)
+  })
+
+  test("a monthly-only cap never reads No cap", () => {
+    expect(memberRow(provider({ daily_cap_usd: null, monthly_cap_usd: 150 })).row.textContent).not.toContain("No cap")
+  })
+
+  test("a $0 monthly cap reads $0 monthly cap beside Paused", () => {
+    const { row, status, cap } = memberRow(provider({ daily_cap_usd: null, monthly_cap_usd: 0 }, "MONTHLY_SPEND_CAP"))
+    expect(cap.textContent).toBe("$0 monthly cap")
+    expect(status.textContent).toBe("Paused")
+    expect(status).toHaveAttribute("title", "Monthly cap $0")
+    expect(row).toHaveClass("m", "m-api", "off")
+    expect(row.querySelector(".tag-crit, .dot, [class*='signal']")).toBeNull()
+  })
+
+  test("a reached monthly cap reads its amount beside Monthly cap reached", () => {
+    const { status, cap } = memberRow(provider({ daily_cap_usd: null, monthly_cap_usd: 150 }, "MONTHLY_SPEND_CAP"))
+    expect(cap.textContent).toBe("$150 monthly cap")
+    expect(status.textContent).toBe("Monthly cap reached")
+  })
+
+  test("a provider the tier names but the config lacks reads No cap beside Missing", () => {
+    const { container } = render(<TierMembers tier={tier} model="model-a" accounts={[]} providers={[]} />)
+    const row = container.querySelector(".m")!
+    expect(row.querySelector(".mu")!.textContent).toBe("No cap")
+    expect(row.querySelector(".r")!.textContent).toBe("Missing")
+  })
+
+  test("subscription rows keep the plain .m grid", () => {
+    const sub: RouteTier = { strategy: "optimal_default", target: { kind: "subscription_pool", provider: "claude_code", accounts: [] } }
+    const { container } = render(<TierMembers tier={sub} model="model-a" accounts={[]} providers={[]} />)
+    expect(container.querySelector(".m-api")).toBeNull()
+  })
+})
+
+describe("capText", () => {
+  test.each([
+    [{ daily_cap_usd: 20, monthly_cap_usd: null }, "$20 daily cap"],
+    [{ daily_cap_usd: null, monthly_cap_usd: 150 }, "$150 monthly cap"],
+    [{ daily_cap_usd: 20, monthly_cap_usd: 150 }, "$20 daily · $150 monthly"],
+    [{ daily_cap_usd: null, monthly_cap_usd: null }, "No cap"],
+    [{ daily_cap_usd: 0, monthly_cap_usd: null }, "$0 daily cap"],
+    [{ daily_cap_usd: null, monthly_cap_usd: 0 }, "$0 monthly cap"],
+    [{ daily_cap_usd: 20, monthly_cap_usd: 0 }, "$20 daily · $0 monthly"],
+    [{ daily_cap_usd: 0, monthly_cap_usd: 0 }, "$0 daily · $0 monthly"],
+    [{ daily_cap_usd: -0, monthly_cap_usd: null }, "$0 daily cap"],
+    [{ daily_cap_usd: null, monthly_cap_usd: -0 }, "$0 monthly cap"],
+    [{ daily_cap_usd: 0.3, monthly_cap_usd: 1500.5 }, "$0.30 daily · $1,500.50 monthly"],
+    [{ daily_cap_usd: 1500.5, monthly_cap_usd: 1500.5 }, "$1,500.50 daily · $1,500.50 monthly"],
+  ] as const)("%o reads %s", (caps, text) => {
+    expect(capText(caps)).toBe(text)
+  })
+
+  test("a missing provider reads No cap", () => {
+    expect(capText(undefined)).toBe("No cap")
+  })
+})

@@ -1545,6 +1545,14 @@ textarea.input {
 .m .r {
   font-variant-numeric: tabular-nums;
 }
+/* API rows: the cap cell sizes to its text and never wraps ("$1,500.50 daily · $1,500.50 monthly"). */
+.m.m-api {
+  grid-template-columns: minmax(0, 1fr) auto 112px;
+}
+.m.m-api > .mu {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 .pills {
   display: flex;
   flex-wrap: wrap;
@@ -2483,6 +2491,12 @@ pre.snippet {
   .m > .mu {
     grid-row: 2;
     grid-column: 1;
+  }
+  .m.m-api {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .m.m-api > .mu {
+    grid-column: 1 / -1;
   }
   .hide-phone {
     display: none !important;
