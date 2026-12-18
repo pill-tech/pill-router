@@ -275,6 +275,12 @@ impl RetryFloor {
     pub fn earliest(&self) -> Option<DateTime<Utc>> {
         if self.unknown { None } else { self.earliest }
     }
+
+    /// Whether any target noted can serve again at all: at a known time or
+    /// an unknown one. Only `Never` targets (or none) make this `false`.
+    pub fn any(&self) -> bool {
+        self.unknown || self.earliest.is_some()
+    }
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Serialize, Deserialize)]
@@ -1791,6 +1797,19 @@ mod tests {
         u.note(RetryAt::Unknown);
         a.merge(u);
         assert_eq!(a.earliest(), None);
+        // `any`: some target comes back, at a known time or an unknown one.
+        let any = |ats: &[RetryAt]| {
+            let mut f = RetryFloor::default();
+            for a in ats {
+                f.note(*a);
+            }
+            f.any()
+        };
+        assert!(!any(&[]));
+        assert!(!any(&[RetryAt::Never, RetryAt::Never]));
+        assert!(any(&[RetryAt::Never, RetryAt::At(t)]));
+        assert!(any(&[RetryAt::Never, RetryAt::Unknown]));
+        assert!(a.any());
     }
 
     #[test]
