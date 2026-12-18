@@ -19,7 +19,7 @@ use pill_router_core::{
     AccountConfig, ManualClock, OAuthCredential, SharedClock, SubscriptionProvider,
 };
 use pill_router_proxy::oauth::{
-    RateLimitApplier, http_oauth_allowed, oauth_target, parse_unified_headers,
+    CodexRoute, RateLimitApplier, http_oauth_allowed, oauth_target, parse_unified_headers,
 };
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ExecContext, ExecError, StreamEvent, SubscriptionBackend,
@@ -67,7 +67,7 @@ fn guard_rejects_acp_only_providers_and_requires_opt_in() {
                 &cred(),
                 &PollerConfig::default(),
                 None,
-                false
+                CodexRoute::Responses
             )
             .is_err()
         );
@@ -81,7 +81,7 @@ fn guard_rejects_acp_only_providers_and_requires_opt_in() {
         &cred(),
         &PollerConfig::default(),
         None,
-        true,
+        CodexRoute::Compact,
     )
     .unwrap();
     assert!(t.url.ends_with("/backend-api/codex/responses/compact"));
@@ -90,12 +90,31 @@ fn guard_rejects_acp_only_providers_and_requires_opt_in() {
             .iter()
             .any(|(k, v)| k == "chatgpt-account-id" && v == "org-123")
     );
+    for (route, suffix) in [
+        (CodexRoute::Responses, "/backend-api/codex/responses"),
+        (CodexRoute::Search, "/backend-api/codex/alpha/search"),
+    ] {
+        let t = oauth_target(
+            &account(SubscriptionProvider::Codex, true),
+            &cred(),
+            &PollerConfig::default(),
+            None,
+            route,
+        )
+        .unwrap();
+        assert!(t.url.ends_with(suffix), "{route:?}: {}", t.url);
+        assert!(
+            t.headers
+                .iter()
+                .any(|(k, v)| k == "chatgpt-account-id" && v == "org-123")
+        );
+    }
     let t = oauth_target(
         &account(SubscriptionProvider::ClaudeCode, true),
         &cred(),
         &PollerConfig::default(),
         Some("x-beta"),
-        false,
+        CodexRoute::Responses,
     )
     .unwrap();
     assert!(
@@ -881,6 +900,87 @@ async fn codex_compact_is_not_normalized_and_passes_json_through() {
     assert!(up.get("store").is_none(), "{up}");
     assert_eq!(up["instructions"], "compact it");
     assert_eq!(up["input"], req["input"]);
+}
+
+/// A Codex backend whose `/alpha/search` answers `status` with `body`.
+async fn codex_search_mock(status: u16, body: &'static str) -> (String, Recorder) {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/backend-api/codex/alpha/search",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    let mut r = chunked(vec![body.to_string()], Some("application/json"));
+                    *r.status_mut() = axum::http::StatusCode::from_u16(status).unwrap();
+                    r
+                }
+            }
+        }),
+    );
+    (spawn(app).await, rec)
+}
+
+const SEARCH_REPLY: &str = r#"{"output":"search result","encrypted_output":"ciphertext","results":[{"type":"text_result","ref_id":"turn0search0","url":"https://example.com/r"}]}"#;
+
+fn codex_search_req() -> serde_json::Value {
+    json!({
+        "id": "search-session",
+        "model": "gpt-5.5-codex",
+        "input": "plain string input stays as sent",
+        "commands": {"search_query": [{"q": "rust"}]},
+        "settings": {"search_context_size": "low"},
+        "max_output_tokens": 2500
+    })
+}
+
+#[tokio::test]
+async fn codex_search_goes_to_alpha_search_unnormalized() {
+    let (base, rec) = codex_search_mock(200, SEARCH_REPLY).await;
+    let h = codex_harness(&base);
+    let req = codex_search_req();
+    let (status, hd, body) = h.post("/v1/alpha/search", req.clone()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(content_type(&hd).starts_with("application/json"), "{hd:?}");
+    assert_eq!(body.as_ref(), SEARCH_REPLY.as_bytes());
+    assert_eq!(rec.count(), 1);
+    // No `/responses` normalization: no forced stream/store/instructions, the
+    // token limit and string input stay.
+    assert_eq!(rec.last_body(), req);
+    let hdrs = rec.last_headers();
+    assert_eq!(hdrs["authorization"], "Bearer at-oauth-test-0001");
+    assert_eq!(hdrs["chatgpt-account-id"], "org-123");
+}
+
+#[tokio::test]
+async fn codex_search_rate_limit_fails_over_to_the_api_tier() {
+    let (codex_base, codex_rec) = codex_search_mock(
+        429,
+        r#"{"error":{"type":"usage_limit_reached","message":"limit"}}"#,
+    )
+    .await;
+    let rec = Recorder::default();
+    let api = Router::new().route(
+        "/v1/alpha/search",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    chunked(vec![SEARCH_REPLY.to_string()], Some("application/json"))
+                }
+            }
+        }),
+    );
+    let api_base = spawn(api).await;
+    let h = codex_then_api_harness(&codex_base, &api_base);
+    let (status, _, body) = h.post("/v1/alpha/search", codex_search_req()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body.as_ref(), SEARCH_REPLY.as_bytes());
+    assert_eq!((codex_rec.count(), rec.count()), (1, 1));
 }
 
 #[tokio::test]

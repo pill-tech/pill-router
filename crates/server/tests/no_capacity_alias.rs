@@ -111,6 +111,11 @@ fn requests(chat: &str, img: &str) -> Vec<(&'static str, Value)> {
             json!({"model": chat, "input": [{"role": "user", "content": "hi"}]}),
         ),
         (
+            "/v1/alpha/search",
+            json!({"id": "s", "model": chat,
+                   "commands": {"search_query": [{"q": "hi"}]}}),
+        ),
+        (
             "/v1/messages",
             json!({"model": chat, "max_tokens": 16,
                    "messages": [{"role": "user", "content": "hi"}]}),
