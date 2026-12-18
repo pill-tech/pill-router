@@ -112,9 +112,9 @@ describe("Accounts › drawer keeps the cap's cents", () => {
 describe("Routes › tier rows print the cap with its cents", () => {
   const tier: RouteTier = { strategy: "optimal_default", target: { kind: "api_provider_pool", providers: ["capped"] } }
 
-  test.each(CASES)("a %s daily cap reads %s daily cap", async (cap, text) => {
+  test.each(CASES)("a %s daily and monthly cap reads %s on each", async (cap, text) => {
     const { container } = render(<TierMembers tier={tier} model="model-a" accounts={[]} providers={[await apiWith(cap)]} />)
-    expect(container.querySelector(".m .mu")!.textContent).toBe(`${text} daily cap`)
+    expect(container.querySelector(".m .mu")!.textContent).toBe(`${text} daily · ${text} monthly`)
   })
 })
 

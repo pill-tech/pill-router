@@ -147,6 +147,16 @@ export function capUsd(n: number): string {
   return usd(n || 0, c % 100 === 0 && (c !== 0 || n === 0) ? 0 : 2)
 }
 
+/** A Routes tier row's cap cell: daily, monthly, both or none. `null` is no cap; `0` is a cap. */
+export function capText(p: Pick<CapFields, "daily_cap_usd" | "monthly_cap_usd"> | undefined): string {
+  const d = p?.daily_cap_usd ?? null
+  const m = p?.monthly_cap_usd ?? null
+  if (d !== null && m !== null) return `${capUsd(d)} daily · ${capUsd(m)} monthly`
+  if (d !== null) return `${capUsd(d)} daily cap`
+  if (m !== null) return `${capUsd(m)} monthly cap`
+  return "No cap"
+}
+
 export function compact(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
