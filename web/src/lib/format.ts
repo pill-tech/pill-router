@@ -313,6 +313,27 @@ export function latency(ms: number): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`
 }
 
+/** The spend-cap fields a $0 cap reads from: an API provider, or one in a route tier or route test. */
+type CapFields = { enabled: boolean; daily_cap_usd: number | null; monthly_cap_usd: number | null }
+
+const SPEND_CAP_SKIPS = new Set(["DAILY_SPEND_CAP", "MONTHLY_SPEND_CAP"])
+
+/** Hover text for the Paused tag: the caps at $0, or nothing when none is. */
+export function pausedTitle(p: Pick<CapFields, "daily_cap_usd" | "monthly_cap_usd">): string | undefined {
+  const caps = [p.daily_cap_usd === 0 ? "Daily cap $0" : "", p.monthly_cap_usd === 0 ? "Monthly cap $0" : ""].filter(Boolean)
+  return caps.length ? caps.join(" · ") : undefined
+}
+
+/**
+ * A $0 cap is always reached and never rolls over, so its spend-cap skip reads Paused, with the caps at $0 as hover
+ * text, even when the other cap is the one that tripped. Any other skip, a reached non-zero cap or a disabled API keeps
+ * `skipReason`.
+ */
+export function capSkip(p: CapFields | undefined, code: string): { text: string; title?: string; paused: boolean } {
+  const title = p?.enabled && SPEND_CAP_SKIPS.has(code) ? pausedTitle(p) : undefined
+  return title ? { text: "Paused", title, paused: true } : { text: skipReason(code), paused: false }
+}
+
 export function skipReason(code: string): string {
   // Lock details can hold raw upstream bodies: never shown here.
   // An account the router found broken: `BROKEN:NEVER_SERVED` -> `Broken · Never served`.

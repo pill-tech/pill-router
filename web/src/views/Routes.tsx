@@ -27,11 +27,11 @@ import {
   PROVIDERS,
   STRATEGIES,
   ago,
+  capSkip,
   clamp,
   isLive,
   pct,
   providerName,
-  skipReason,
   statusLabel,
   strategyName,
   targetName,
@@ -83,7 +83,7 @@ export function upstreamBody(ids: string[], upstream: Record<string, string>): R
 /** A Custom APIs tier with no API picked: the router refuses it. */
 export const emptyApiTier = (t: RouteTier) => t.target.kind === "api_provider_pool" && t.target.providers.length === 0
 
-function TierMembers({ tier, model, accounts, providers }: { tier: RouteTier; model: string; accounts: Account[]; providers: ApiProvider[] }) {
+export function TierMembers({ tier, model, accounts, providers }: { tier: RouteTier; model: string; accounts: Account[]; providers: ApiProvider[] }) {
   if (tier.target.kind === "subscription_pool") {
     const target = tier.target
     const members = accounts.filter((a) => a.provider === target.provider && (target.accounts.length === 0 || target.accounts.includes(a.id)))
@@ -113,13 +113,8 @@ function TierMembers({ tier, model, accounts, providers }: { tier: RouteTier; mo
         const h = p?.health
         const breakerOpen = modelBreakerOpen(p, model)
         const off = !p || h?.available === false || breakerOpen
-        const status = !p
-          ? "Missing"
-          : h?.available === false && h.skip_reason
-            ? skipReason(h.skip_reason)
-            : breakerOpen
-              ? "Breaker open"
-              : usd(h?.spend_today_usd ?? 0)
+        const skip = p && h?.available === false && h.skip_reason ? capSkip(p, h.skip_reason) : null
+        const status = !p ? "Missing" : skip ? skip.text : breakerOpen ? "Breaker open" : usd(h?.spend_today_usd ?? 0)
         const up = upstreamOf(p, model)
         return (
           <div key={id} className={off ? "m off" : "m"}>
@@ -134,7 +129,9 @@ function TierMembers({ tier, model, accounts, providers }: { tier: RouteTier; mo
               ) : null}
             </span>
             <span className="mu">{p?.daily_cap_usd != null ? `${usd(p.daily_cap_usd, 0)} daily cap` : "No cap"}</span>
-            <span className="r">{status}</span>
+            <span className="r" title={skip?.title}>
+              {status}
+            </span>
           </div>
         )
       })}
@@ -580,6 +577,8 @@ function TestRoute({ model, accounts, providers }: { model: string | null; accou
     setError(null)
   }, [model])
   const name = (k: string) => targetName(k, accounts, providers)
+  /** Why a target was skipped: an API's $0-cap skip reads Paused. */
+  const skipOf = (k: string, code: string) => capSkip(k.startsWith("api:") ? providers.find((p) => p.id === k.slice(4)) : undefined, code)
   const asked = target.trim()
   const aff = report?.affinity
   return (
@@ -680,17 +679,23 @@ function TestRoute({ model, accounts, providers }: { model: string | null; accou
                       ? `Waits ${Math.round(aff.wait_ms / 100) / 10}s for ${name(aff.target)} to keep its cache`
                       : aff.decision === "cold_rotation"
                         ? `Moves from ${name(aff.from)} to ${name(aff.to)} (cache gone cold)`
-                        : `Moved off ${name(aff.from)}: ${skipReason(aff.reason)}`}
+                        : `Moved off ${name(aff.from)}: ${skipOf(aff.from, aff.reason).text}`}
             </dd>
             {report.skipped.length > 0 ? (
               <>
                 <dt>Skipped</dt>
                 <dd>
-                  {report.skipped.map(([k, r]) => (
-                    <div key={k}>
-                      {name(k)} <span className="mu">· {skipReason(r)}</span>
-                    </div>
-                  ))}
+                  {report.skipped.map(([k, r]) => {
+                    const skip = skipOf(k, r)
+                    return (
+                      <div key={k}>
+                        {name(k)}{" "}
+                        <span className="mu" title={skip.title}>
+                          · {skip.text}
+                        </span>
+                      </div>
+                    )
+                  })}
                 </dd>
               </>
             ) : null}
