@@ -168,3 +168,39 @@ async fn compact_error_body_fails_over() {
     assert_eq!(status, 200);
     assert_eq!(body.as_ref(), good_body.as_bytes());
 }
+
+/// Without a harness backend, compaction on a harness-only account records
+/// the `no_backend` row first, as before web search shared this path.
+#[tokio::test]
+async fn compact_without_a_backend_records_no_backend_first() {
+    let h = Harness::new(
+        r#"
+        [[accounts]]
+        id = "cx"
+        provider = "codex"
+        [[models]]
+        model = "gpt-explicit"
+        [[models.tiers]]
+        target = { kind = "subscription_pool", provider = "codex" }
+        "#,
+    );
+    let (status, _, body) = h
+        .post(
+            "/v1/responses/compact",
+            json!({"model": "gpt-explicit", "input": "x"}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(status, 503, "{text}");
+    assert!(
+        text.contains("no subscription backend configured"),
+        "{text}"
+    );
+    let errs = h.db.recent_errors(10).unwrap();
+    assert!(
+        errs.iter()
+            .any(|e| e.kind == "no_backend" && e.target.as_deref() == Some("acct:cx")),
+        "{:?}",
+        errs.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+}
