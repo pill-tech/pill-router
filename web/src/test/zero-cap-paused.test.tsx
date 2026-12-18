@@ -486,6 +486,6 @@ describe("Paused tag in the API row", () => {
 
   test("the spend figure is unchanged at a $0 cap", () => {
     const c2 = row(provider({ daily_cap_usd: 0 })).querySelector(".c2")!
-    expect(c2.textContent).toContain("of $0 today")
+    expect(c2.querySelector("span")!.textContent).toBe("$0 daily cap")
   })
 })

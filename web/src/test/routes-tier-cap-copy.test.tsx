@@ -1,7 +1,7 @@
 import { cleanup, render } from "@testing-library/react"
 import { afterEach, describe, expect, test } from "vitest"
 import type { Account, ApiProvider, ProviderHealth, RouteTier } from "../api/types"
-import { capText } from "../lib/format"
+import { capParts, capText } from "../lib/format"
 import { TierMembers } from "../views/Routes"
 
 afterEach(cleanup)
@@ -133,6 +133,62 @@ describe("Routes tier rows: the cap cell names daily, monthly, both or none", ()
     const { container } = render(<TierMembers tier={subTier} model="model-a" accounts={[]} providers={[]} />)
     expect(container.querySelector(".m-api")).toBeNull()
     expect(container.querySelector(".m")!.textContent).toBe("No Claude Code accounts yet")
+  })
+})
+
+describe("Routes tier rows: a healthy API's status names today's spend", () => {
+  const live = (spend: number): ApiProvider => {
+    const p = provider({ daily_cap_usd: 40, monthly_cap_usd: 600 })
+    return { ...p, health: { ...p.health!, spend_today_usd: spend } }
+  }
+
+  test.each([
+    [15.4, "$15.40 today"],
+    [0, "$0.00 today"],
+    [1500.4, "$1,500 today"],
+  ] as const)("%s spent reads %s", (spend, text) => {
+    const { row, status } = memberRow(live(spend))
+    expect(row).not.toHaveClass("off")
+    expect(status.textContent).toBe(text)
+  })
+
+  test.each([
+    ["DAILY_SPEND_CAP", { daily_cap_usd: 0, monthly_cap_usd: null }, "Paused"],
+    ["DAILY_SPEND_CAP", { daily_cap_usd: 20, monthly_cap_usd: null }, "Daily cap reached"],
+    ["MONTHLY_SPEND_CAP", { daily_cap_usd: null, monthly_cap_usd: 150 }, "Monthly cap reached"],
+  ] as const)("a %s skip at %o still reads %s", (code, caps, text) => {
+    expect(memberRow(provider(caps, code)).status.textContent).toBe(text)
+  })
+
+  test("an open model breaker still reads Breaker open", () => {
+    const p = provider({ daily_cap_usd: 20, monthly_cap_usd: null })
+    const open = { ...p, health: { ...p.health!, model_breakers: [{ model: "model-a", breaker: "open" as const, open_until: null, consecutive_failures: 3, probe_in_flight: false }] } }
+    expect(memberRow(open).status.textContent).toBe("Breaker open")
+  })
+
+  test("a provider the config lacks still reads Missing", () => {
+    const { container } = render(<TierMembers tier={tier} model="model-a" accounts={[]} providers={[]} />)
+    expect(container.querySelector(".r")!.textContent).toBe("Missing")
+  })
+})
+
+describe("capParts", () => {
+  test.each([
+    [{ daily_cap_usd: 40, monthly_cap_usd: 600 }, ["$40 daily", "$600 monthly"]],
+    [{ daily_cap_usd: 20, monthly_cap_usd: null }, ["$20 daily cap"]],
+    [{ daily_cap_usd: null, monthly_cap_usd: 150 }, ["$150 monthly cap"]],
+    [{ daily_cap_usd: null, monthly_cap_usd: null }, ["No cap"]],
+    [{ daily_cap_usd: 0, monthly_cap_usd: null }, ["$0 daily cap"]],
+    [{ daily_cap_usd: null, monthly_cap_usd: 0 }, ["$0 monthly cap"]],
+    [{ daily_cap_usd: 20, monthly_cap_usd: 0 }, ["$20 daily", "$0 monthly"]],
+    [{ daily_cap_usd: 0.3, monthly_cap_usd: 1500.5 }, ["$0.30 daily", "$1,500.50 monthly"]],
+  ] as const)("%o splits into %o, joined by capText", (caps, parts) => {
+    expect(capParts(caps)).toEqual(parts)
+    expect(capText(caps)).toBe(parts.join(" · "))
+  })
+
+  test("a missing provider is one No cap token", () => {
+    expect(capParts(undefined)).toEqual(["No cap"])
   })
 })
 

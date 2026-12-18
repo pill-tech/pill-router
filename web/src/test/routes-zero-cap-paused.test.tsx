@@ -99,7 +99,7 @@ describe("Routes tier rows: a $0 cap reads Paused", () => {
   test("a live API shows today's spend, untitled", () => {
     const { row, status } = memberRow(provider({ daily_cap_usd: 5, health: health({ daily_cap_usd: 5, spend_today_usd: 1.5 }) }))
     expect(row).not.toHaveClass("off")
-    expect(status.textContent).toBe("$1.50")
+    expect(status.textContent).toBe("$1.50 today")
     expect(status).not.toHaveAttribute("title")
   })
 })

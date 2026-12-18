@@ -147,14 +147,22 @@ export function capUsd(n: number): string {
   return usd(n || 0, c % 100 === 0 && (c !== 0 || n === 0) ? 0 : 2)
 }
 
-/** A Routes tier row's cap cell: daily, monthly, both or none. `null` is no cap; `0` is a cap. */
-export function capText(p: Pick<CapFields, "daily_cap_usd" | "monthly_cap_usd"> | undefined): string {
+/**
+ * A cap cell's tokens, daily, monthly, both or none: `null` is no cap; `0` is a cap. Both caps give two tokens
+ * (`["$40 daily", "$600 monthly"]`), so a narrow cell can break between them and never inside one.
+ */
+export function capParts(p: Pick<CapFields, "daily_cap_usd" | "monthly_cap_usd"> | undefined): string[] {
   const d = p?.daily_cap_usd ?? null
   const m = p?.monthly_cap_usd ?? null
-  if (d !== null && m !== null) return `${capUsd(d)} daily · ${capUsd(m)} monthly`
-  if (d !== null) return `${capUsd(d)} daily cap`
-  if (m !== null) return `${capUsd(m)} monthly cap`
-  return "No cap"
+  if (d !== null && m !== null) return [`${capUsd(d)} daily`, `${capUsd(m)} monthly`]
+  if (d !== null) return [`${capUsd(d)} daily cap`]
+  if (m !== null) return [`${capUsd(m)} monthly cap`]
+  return ["No cap"]
+}
+
+/** A cap cell on one line (Routes tier rows): `capParts` joined with " · ". */
+export function capText(p: Pick<CapFields, "daily_cap_usd" | "monthly_cap_usd"> | undefined): string {
+  return capParts(p).join(" · ")
 }
 
 export function compact(n: number): string {
