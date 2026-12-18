@@ -97,5 +97,10 @@ export default defineConfig({
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
     css: false,
+    // Half the CPUs, not vitest's run default of all but one. On a busy shared 4-CPU box, three workers
+    // plus vitest's own process starve each other until 5 s test and 1 s `waitFor` timeouts fire in
+    // unrelated tests. Half leaves room for the main process and the host's neighbours; the slowest
+    // single file sets the wall time on larger machines anyway. `--maxWorkers` still overrides it.
+    maxWorkers: "50%",
   },
 })
