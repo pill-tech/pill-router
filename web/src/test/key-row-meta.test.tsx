@@ -116,3 +116,25 @@ describe("Access › API key spend/cap or expiry stays on one line at every widt
     expect(tokens.classList.contains("key-rows")).toBe(false)
   })
 })
+
+describe("Access › an unbroken API key name stays inside the name track", () => {
+  test("the base rule, outside any @media block, sets overflow-wrap: anywhere on .key-row .t b, with no ellipsis or nowrap", () => {
+    const base = withoutMedia(appCss())
+    const name = rule(base, ".key-row .t b")
+    expect(name).toMatch(/overflow-wrap: anywhere;/)
+    expect(name).not.toMatch(/text-overflow|white-space/)
+    // The shared .row .t b rule is untouched, so other lists keep their names as they were.
+    expect(rule(base, ".row .t b")).not.toMatch(/overflow-wrap|text-overflow|white-space/)
+  })
+
+  test("API key and MCP token names render as the .t b the rule targets", async () => {
+    stubFetchWithDemo()
+    render(<Access />)
+    for (const label of ["CI runner", "Ops agent"]) {
+      const b = await screen.findByText(label)
+      expect(b.tagName).toBe("B")
+      expect(b.parentElement!.classList.contains("t")).toBe(true)
+      expect(b.closest(".key-row")).not.toBeNull()
+    }
+  })
+})
