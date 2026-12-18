@@ -363,7 +363,7 @@ export function Access() {
         ) : keys.data.keys.length === 0 ? (
           <Empty>No API keys.</Empty>
         ) : (
-          <div className="rows">
+          <div className="rows key-rows">
             {keys.data.keys.map((k) => (
               <div className="row key-row" key={k.id}>
                 <span className="t">

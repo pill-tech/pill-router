@@ -71,8 +71,14 @@ describe("Access › API key row keeps spend/cap or expiry on phones", () => {
     // Same specificity as `.key-row .opt`, so it must come after it to win.
     expect(phone.indexOf(".key-row .key-meta")).toBeGreaterThan(phone.indexOf(".key-row .opt {"))
 
-    // Tablet and desktop keep the four-column row; key-meta is never styled outside the phone block.
-    expect(css.replace(phone, "")).not.toContain("key-meta")
+    // The shared key-list grid is tablet/desktop only, so phones keep the row's own two columns.
+    expect(phone).not.toContain("key-rows")
+
+    // Outside the phone block key-meta only ever gets the no-wrap rule (see key-row-meta.test.tsx).
+    const rest = css.replace(phone, "")
+    expect(rest.match(/[^{}]*key-meta[^{}]*\{[^}]*\}/g)!.map((r) => r.trim().replace(/\s+/g, " "))).toEqual([
+      ".key-row .key-meta { white-space: nowrap; }",
+    ])
   })
 })
 
@@ -82,7 +88,7 @@ describe("Access › MCP token row keeps scope and expiry on phones", () => {
     render(<Access />)
     const ops = (await screen.findByText("Ops agent")).closest(".key-row") as HTMLElement
     const dash = screen.getByText("Dashboard").closest(".key-row") as HTMLElement
-    const ci = screen.getByText("CI runner").closest(".key-row") as HTMLElement
+    const ci = (await screen.findByText("CI runner")).closest(".key-row") as HTMLElement
 
     for (const row of [ops, dash]) {
       expect(row.classList.contains("token-row")).toBe(true)
