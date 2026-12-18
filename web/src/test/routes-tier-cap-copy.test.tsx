@@ -1,6 +1,6 @@
 import { cleanup, render } from "@testing-library/react"
 import { afterEach, describe, expect, test } from "vitest"
-import type { ApiProvider, ProviderHealth, RouteTier } from "../api/types"
+import type { Account, ApiProvider, ProviderHealth, RouteTier } from "../api/types"
 import { capText } from "../lib/format"
 import { TierMembers } from "../views/Routes"
 
@@ -46,6 +46,30 @@ const provider = (caps: Caps, skip_reason: string | null = null): ApiProvider =>
 })
 
 const tier: RouteTier = { strategy: "optimal_default", target: { kind: "api_provider_pool", providers: ["usdc"] } }
+
+const subTier: RouteTier = { strategy: "optimal_default", target: { kind: "subscription_pool", provider: "claude_code", accounts: [] } }
+
+/** A live Claude Code account with 60% of its week left. */
+const liveAccount: Account = {
+  id: "a1",
+  provider: "claude_code",
+  label: "Alpha",
+  plan_tier: "pro",
+  enabled: true,
+  http_oauth_enabled: false,
+  http_oauth_supported: true,
+  status: "active",
+  needs_signin: false,
+  validation_required: false,
+  expiring_soon: false,
+  last_error: null,
+  last_checked_at: null,
+  credential_expires_at: null,
+  buckets: [{ key: "seven_day", used_pct: 40, resets_at: null, eligible: true, ineligible_reason: null }],
+  lock: null,
+  active_sessions: 0,
+  grants: [],
+}
 
 function memberRow(p: ApiProvider) {
   const { container } = render(<TierMembers tier={tier} model="model-a" accounts={[]} providers={[p]} />)
@@ -94,9 +118,21 @@ describe("Routes tier rows: the cap cell names daily, monthly, both or none", ()
   })
 
   test("subscription rows keep the plain .m grid", () => {
-    const sub: RouteTier = { strategy: "optimal_default", target: { kind: "subscription_pool", provider: "claude_code", accounts: [] } }
-    const { container } = render(<TierMembers tier={sub} model="model-a" accounts={[]} providers={[]} />)
+    const { container } = render(<TierMembers tier={subTier} model="model-a" accounts={[liveAccount]} providers={[]} />)
+    const rows = container.querySelectorAll(".m")
+    expect(rows).toHaveLength(1)
+    const row = rows[0]!
+    expect(row).toHaveClass("m")
+    expect(row).not.toHaveClass("m-api")
+    expect(row).not.toHaveClass("off")
+    expect(row.querySelector(".bar")).not.toBeNull()
+    expect(row.querySelector(".r")!.textContent).toBe("60% left")
+  })
+
+  test("a subscription tier with no accounts keeps the plain .m placeholder", () => {
+    const { container } = render(<TierMembers tier={subTier} model="model-a" accounts={[]} providers={[]} />)
     expect(container.querySelector(".m-api")).toBeNull()
+    expect(container.querySelector(".m")!.textContent).toBe("No Claude Code accounts yet")
   })
 })
 

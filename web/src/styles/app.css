@@ -1545,9 +1545,13 @@ textarea.input {
 .m .r {
   font-variant-numeric: tabular-nums;
 }
-/* API rows: the cap cell sizes to its text and never wraps ("$1,500.50 daily · $1,500.50 monthly"). */
+/* API rows: the cap column keeps the 160px start edge it shares with subscription bars for any cap up
+   to 160px wide, and grows to fit a longer cap ("$1,500.50 daily · $1,500.50 monthly"), never wrapping. */
 .m.m-api {
-  grid-template-columns: minmax(0, 1fr) auto 112px;
+  grid-template-columns: minmax(0, 1fr) minmax(max-content, 160px) 112px;
+}
+.m.m-api .m-name {
+  overflow-wrap: anywhere;
 }
 .m.m-api > .mu {
   white-space: nowrap;
