@@ -44,7 +44,7 @@ use crate::dialect::{self, Decoder, gemini};
 use crate::oauth::{
     CodexClientHeaders, CodexRoute, UnifiedRateLimit, codex_client_headers,
     infer_scoped_weekly_rejection, is_anthropic_terse_oauth_429, mark_scoped_weekly_exhausted,
-    normalize_oauth_body, oauth_target, parse_codex_headers, parse_unified_headers,
+    normalize_oauth_body, oauth_dialect, oauth_target, parse_codex_headers, parse_unified_headers,
 };
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
@@ -533,10 +533,12 @@ fn client_tools_unsupported_response(
     )
 }
 
-/// Whether target `key` could ever serve web search: an opted-in Codex HTTP
-/// OAuth account or an enabled OpenAI Responses API provider. Lock and quota
-/// state play no part.
-fn target_can_search(cfg: &RouterConfig, key: &str) -> bool {
+/// Whether target `key` could ever take a JSON passthrough (compaction or
+/// web search, see [`Endpoint::is_json_passthrough`]): an opted-in Codex
+/// HTTP OAuth account or an enabled OpenAI Responses API provider. Every
+/// other target declines one before any upstream call. Lock and quota state
+/// play no part.
+fn target_takes_json_passthrough(cfg: &RouterConfig, key: &str) -> bool {
     if let Some(id) = key.strip_prefix("acct:") {
         cfg.account(id).is_some_and(|a| {
             a.provider == SubscriptionProvider::Codex && crate::oauth::http_oauth_allowed(a).is_ok()
@@ -550,11 +552,11 @@ fn target_can_search(cfg: &RouterConfig, key: &str) -> bool {
 }
 
 /// Whether any target of `plan` could ever serve web search
-/// ([`target_can_search`]): one it will try, or one it passed over that
-/// some clock brings back. A passed-over target nothing will ever retry
-/// (disabled, resting, broken, model-refused, paused by a $0 cap) does not
-/// count, so such a route gets the 400. A capable target that is merely out
-/// for now still ends in the retryable 503.
+/// ([`target_takes_json_passthrough`]): one it will try, or one it passed
+/// over that some clock brings back. A passed-over target nothing will ever
+/// retry (disabled, resting, broken, model-refused, paused by a $0 cap) does
+/// not count, so such a route gets the 400. A capable target that is merely
+/// out for now still ends in the retryable 503.
 fn route_can_search(state: &ProxyState, cfg: &RouterConfig, plan: &RoutePlan) -> bool {
     let skipped = plan
         .skipped_retry
@@ -564,7 +566,7 @@ fn route_can_search(state: &ProxyState, cfg: &RouterConfig, plan: &RoutePlan) ->
     plan.chain()
         .into_iter()
         .chain(skipped)
-        .any(|key| target_can_search(cfg, &key))
+        .any(|key| target_takes_json_passthrough(cfg, &key))
 }
 
 /// The 400 for web search on a route nothing on it could ever serve. The
@@ -4598,6 +4600,14 @@ impl<'a> Engine<'a> {
         let key = account_key(&acct.id);
         // Compaction or web search: JSON passthrough no harness can take.
         let compact = self.ctx.endpoint.is_json_passthrough();
+        // Only Responses accounts take a JSON passthrough. The dialect hangs
+        // on the provider alone, so decline before reading the credential: a
+        // decline never refreshes a token, records a sign-in or fails.
+        if compact && oauth_dialect(acct.provider).is_some_and(|d| d != ApiDialect::OpenaiResponses)
+        {
+            self.passthrough_declined = true;
+            return Outcome::Next(self.ctx.endpoint.unsupported("on this account type"));
+        }
         // Only a request the harness can serve may take any terse-429 path
         // (the body must also parse to the neutral form, checked last).
         let harness_ok = acct.provider == SubscriptionProvider::ClaudeCode
@@ -4659,7 +4669,11 @@ impl<'a> Engine<'a> {
             Ok(t) => t,
             Err(e) => return Outcome::Next(e.to_string()),
         };
+        // Declined above, before the credential (`oauth_dialect` is
+        // `oauth_target`'s dialect). A backstop in release builds too: a
+        // JSON passthrough body never reaches a non-Responses upstream.
         if compact && ot.dialect != ApiDialect::OpenaiResponses {
+            debug_assert!(false, "oauth_dialect disagrees with oauth_target");
             self.passthrough_declined = true;
             return Outcome::Next(self.ctx.endpoint.unsupported("on this account type"));
         }
@@ -5753,7 +5767,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             }
             // Web search where no passed-over target could ever serve it.
             let searchable = |k: &str, at: RetryAt| {
-                target_can_search(&cfg, k)
+                target_takes_json_passthrough(&cfg, k)
                     && skipped_retry_at(state, &cfg, route_model, k, at) != RetryAt::Never
             };
             if search && !skipped_retry.iter().any(|(k, at)| searchable(k, *at)) {
@@ -5776,7 +5790,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 &e.client_message(&ctx.model),
             );
             // Only the skipped targets that could serve this request's
-            // shape (no refusal is known before any attempt).
+            // shape (no refusal is known before any attempt): for a JSON
+            // passthrough, only those that can take it.
             let shape = RequestShape {
                 client_tools: carries_client_tools(&ctx.body, || {
                     dialect::parse_request(client, &ctx.body).map_or(0, |c| c.tools.len())
@@ -5784,7 +5799,9 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 claude_oauth_refused: false,
             };
             let floor = skipped_floor(state, &cfg, route_model, skipped_retry, skipped, |k, w| {
-                shape.may_serve(&cfg, k, w) && (!search || target_can_search(&cfg, k))
+                shape.may_serve(&cfg, k, w)
+                    && (!ctx.endpoint.is_json_passthrough()
+                        || target_takes_json_passthrough(&cfg, k))
             });
             local_retry_after(&mut resp, floor.earliest(), state.router.now());
             return resp;
@@ -6111,8 +6128,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         // type). A busy account (no lock) serves again once
                         // a slot frees: counted from a short floor, never as
                         // "may serve now", which would drop the hint.
+                        // A decline (compaction or web search on an account
+                        // type that cannot take it) is never: no clock brings
+                        // this request's shape back to it.
                         let busy = engine.attempt_fail() == Some(RouteSwitchReason::FailoverBusy);
-                        let at = if search {
+                        let at = if engine.passthrough_declined {
+                            engine.search_tally.last_retry.take();
+                            RetryAt::Never
+                        } else if search {
                             engine
                                 .search_tally
                                 .last_retry
@@ -6154,7 +6177,19 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         Ok(a) => a,
                         Err(reason) => {
                             let at = admit_retry_at(state, p, upstream_model, &reason);
-                            retry.note(at);
+                            // A provider that cannot take the request's shape
+                            // would only decline it once admitted: never a
+                            // retry time. Only the hint changes: the counts
+                            // below keep `at`, as the answer's status does.
+                            retry.note(
+                                if ctx.endpoint.is_json_passthrough()
+                                    && !target_takes_json_passthrough(&cfg, &api_key(&id))
+                                {
+                                    RetryAt::Never
+                                } else {
+                                    at
+                                },
+                            );
                             if is_sticky {
                                 engine.note_sticky_fail(RouteSwitchReason::FailoverExhausted);
                             }
@@ -6187,7 +6222,12 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         Outcome::Next(e) => {
                             other_retryable = true;
                             declined += usize::from(engine.passthrough_declined);
-                            retry.note(if search {
+                            // A decline is never: no clock brings this
+                            // request's shape back to the provider.
+                            retry.note(if engine.passthrough_declined {
+                                engine.search_tally.last_retry.take();
+                                RetryAt::Never
+                            } else if search {
                                 engine
                                     .search_tally
                                     .last_retry
@@ -6263,7 +6303,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             &plan.model,
             &plan.skipped_retry,
             &skipped,
-            |k, _| target_can_search(&cfg, k) && !chain.iter().any(|c| c == k),
+            |k, _| target_takes_json_passthrough(&cfg, k) && !chain.iter().any(|c| c == k),
         ));
         return search_failed_response(
             state,
@@ -6450,10 +6490,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         &message,
     );
     // The targets the plan passed over (only those that could run the
-    // request's client-side tools, if it has any, and once one refused its
+    // request's client-side tools, if it has any, once one refused its
     // shape no Claude Code HTTP OAuth account and no account reachable only
-    // through a harness), with those tried: a waiting sticky lead keeps its
-    // skip in its tier, but it was tried.
+    // through a harness, and for a compaction only those that can take it),
+    // with those tried: a waiting sticky lead keeps its skip in its tier,
+    // but it was tried.
     let tool_capable = client_tools.then(|| tool_capable_skips(&cfg, &skipped, &chain));
     retry.merge(skipped_floor(
         state,
@@ -6463,6 +6504,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         &skipped,
         |k, w| {
             shape.may_serve(&cfg, k, w)
+                && (!ctx.endpoint.is_json_passthrough() || target_takes_json_passthrough(&cfg, k))
                 && match &tool_capable {
                     Some(out) => out.iter().any(|(key, _)| key == k),
                     None => !chain.iter().any(|c| c == k),

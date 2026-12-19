@@ -22,7 +22,10 @@ use parking_lot::Mutex;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::LockKind;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
-use pill_router_core::{AccountConfig, ManualClock, OAuthCredential, SubscriptionProvider};
+use pill_router_core::{
+    AccountConfig, CoreError, CoreResult, CredentialRefresher, ManualClock, OAuthCredential,
+    SubscriptionProvider,
+};
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, CreditWarningKind, ErrorKind, ExecContext, ExecError,
     StreamEvent, SubscriptionBackend,
@@ -30,6 +33,7 @@ use pill_router_proxy::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MODEL: &str = "claude-opus-5-5";
 const ALIAS: &str = "public-chat-alias";
@@ -477,8 +481,9 @@ async fn every_account_busy_is_a_local_session_limit_with_a_short_hint() {
     // any busy answer, so the pool is no busy one here. Every target tried
     // declined it before any upstream call: the router's own
     // `compaction_unsupported` in the ledger, while the client still gets
-    // the usual every-target-failed 503. A decline leaves no lock (it may
-    // serve at any moment): no hint.
+    // the usual every-target-failed 503. A decline is never a retry time
+    // (no clock brings compaction to an account), and no other target has
+    // one: no hint.
     let calls = (e.backend.calls("work-1"), e.backend.calls("work-2"));
     let (path, body) = chat_requests(MODEL)
         .into_iter()
@@ -1010,6 +1015,405 @@ async fn an_http_oauth_account_declining_compaction_is_compaction_unsupported() 
     );
 }
 
+/// Counts every credential read; refreshing always fails, so a read falls
+/// back to the vault copy.
+#[derive(Default)]
+struct CountingRefresher {
+    reads: AtomicUsize,
+}
+
+#[async_trait]
+impl CredentialRefresher for CountingRefresher {
+    async fn fresh(&self, _account_id: &str) -> CoreResult<OAuthCredential> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Err(CoreError::Invalid("refresh unavailable".into()))
+    }
+    async fn refresh_after_unauthorized(
+        &self,
+        _account_id: &str,
+        _rejected: &str,
+    ) -> CoreResult<OAuthCredential> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Err(CoreError::Invalid("refresh unavailable".into()))
+    }
+}
+
+/// 4j''. The same decline happens on the account type alone, before the
+///       credential is read: no refresh, and an account with no stored
+///       credential is neither flagged for sign-in nor counted as failed.
+#[tokio::test]
+async fn an_http_oauth_compaction_decline_never_reads_the_credential() {
+    let rec = Recorder::default();
+    let app = Router::new().fallback({
+        let rec = rec.clone();
+        move |h: HeaderMap, b: Bytes| {
+            let rec = rec.clone();
+            async move {
+                rec.record(&h, &b);
+                json_resp(500, json!({"type": "error"}))
+            }
+        }
+    });
+    let url = spawn(app).await;
+    let backend = Arc::new(Scripted::default());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [pollers]
+            anthropic_base_url = "{url}"
+            [[accounts]]
+            id = "a"
+            provider = "claude_code"
+            http_oauth_enabled = true
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            target = {{ kind = "subscription_pool", provider = "claude_code" }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(ManualClock::new(Utc::now()))),
+            backend: Some(backend.clone()),
+        },
+    );
+    // No stored credential: reading it would flag the account's quota entry
+    // (upserted here, so the flag has somewhere to land) for sign-in.
+    h.db.upsert_account("a", SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    h.router.quotas().upsert(AccountQuota::new(
+        "a",
+        SubscriptionProvider::ClaudeCode,
+        h.router.now(),
+    ));
+    let refresher = Arc::new(CountingRefresher::default());
+    h.state.set_refresher(Some(refresher.clone()));
+
+    let (st, hd, body) = compact(&h).await;
+    // Checked first: an engine that reads the credential fails on the flag.
+    assert!(
+        h.router.quotas().get("a").is_some_and(|q| !q.needs_signin),
+        "a decline flags no sign-in"
+    );
+    assert_all_failed(st, &body);
+    assert!(
+        body.contains(
+            "every target failed; last error: compaction is not supported on this account type"
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("credential"), "{body}");
+    assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(
+        refresher.reads.load(Ordering::SeqCst),
+        0,
+        "no credential read"
+    );
+    assert_eq!(
+        (rec.count(), backend.calls("a")),
+        (0, 0),
+        "no upstream call"
+    );
+    let rows = errors(&h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(rows[0].kind, "compaction_unsupported", "{rows:?}");
+    assert_eq!(rows[0].status, Some(503), "{rows:?}");
+    assert_eq!(rows[0].target, None, "{rows:?}");
+    assert_eq!(
+        rows[0].message, "every target tried (1) declined compaction before any upstream call",
+        "{rows:?}"
+    );
+}
+
+/// 4j'''. A decline is never a retry time: an HTTP OAuth account that
+///        declined compaction (with or without a stored credential) leaves
+///        the 503's hint to an OpenAI Responses API provider the plan
+///        skipped as locked for 30s.
+#[tokio::test]
+async fn an_http_oauth_compaction_decline_keeps_a_skipped_providers_hint() {
+    for stored in [false, true] {
+        let noon = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
+        let clock = ManualClock::new(noon.and_utc());
+        let backend = Arc::new(Scripted::default());
+        let h = Harness::with(
+            &format!(
+                r#"
+                [pollers]
+                anthropic_base_url = "{UNREACHABLE}"
+                [[accounts]]
+                id = "a"
+                provider = "claude_code"
+                http_oauth_enabled = true
+
+                [[api_providers]]
+                id = "p"
+                dialect = "openai_responses"
+                base_url = "{UNREACHABLE}"
+
+                [[models]]
+                model = "{MODEL}"
+                [[models.tiers]]
+                strategy = "strict_priority"
+                target = {{ kind = "subscription_pool", provider = "claude_code" }}
+                [[models.tiers]]
+                target = {{ kind = "api_provider_pool", providers = ["p"] }}
+                "#
+            ),
+            HarnessOpts {
+                clock: Some(Arc::new(clock)),
+                backend: Some(backend.clone()),
+            },
+        );
+        h.add_key("p", "sk-test-retry-after-000031");
+        h.db.upsert_account("a", SubscriptionProvider::ClaudeCode, "", "active")
+            .unwrap();
+        if stored {
+            let cred = OAuthCredential {
+                access_token: "at-retry-after-compact-decline-0002".into(),
+                ..Default::default()
+            };
+            h.db.set_account_credential(&h.vault, "a", &cred.to_secret(), None)
+                .unwrap();
+        }
+        h.router.quotas().upsert(AccountQuota::new(
+            "a",
+            SubscriptionProvider::ClaudeCode,
+            h.router.now(),
+        ));
+        h.router.observe_rejection(
+            &format!("api:p:{MODEL}"),
+            LockKind::Transient,
+            Some(secs(30)),
+            None,
+            "overloaded",
+        );
+
+        let (st, hd, body) = compact(&h).await;
+        assert_all_failed(st, &body);
+        assert_eq!(hint(&hd), Some((30, 30000)), "stored={stored}: {body}");
+        assert_eq!(backend.calls("a"), 0, "stored={stored}: no harness call");
+        let rows = errors(&h);
+        let last = rows.last().expect("a row");
+        assert_eq!(last.kind, "compaction_unsupported", "{rows:?}");
+        assert_eq!(
+            last.message, "every target tried (1) declined compaction before any upstream call",
+            "{rows:?}"
+        );
+    }
+}
+
+/// Claude Code HTTP OAuth account `a` (a stored credential; it declines
+/// compaction on its account type) and, with `with_b`, Claude Code account
+/// `b` in one strict-priority subscription tier of [`MODEL`], then the API
+/// providers `apis` (`(id, dialect, extra TOML)`, each keyed, none reached)
+/// in a second tier, on a manual clock at noon UTC.
+fn oauth_decline_env(with_b: bool, apis: &[(&str, &str, &str)]) -> Env {
+    let noon = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
+    let clock = ManualClock::new(noon.and_utc());
+    let backend = Arc::new(Scripted::default());
+    *backend.clock.lock() = Some(clock.clone());
+    let mut toml = format!(
+        r#"
+        [pollers]
+        anthropic_base_url = "{UNREACHABLE}"
+        [[accounts]]
+        id = "a"
+        provider = "claude_code"
+        http_oauth_enabled = true
+        "#
+    );
+    if with_b {
+        toml.push_str("[[accounts]]\nid = \"b\"\nprovider = \"claude_code\"\n");
+    }
+    for (id, dialect, extra) in apis {
+        toml.push_str(&format!(
+            "[[api_providers]]\nid = \"{id}\"\ndialect = \"{dialect}\"\n\
+             base_url = \"{UNREACHABLE}\"\n{extra}\n"
+        ));
+    }
+    toml.push_str(&format!(
+        r#"
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        "#
+    ));
+    if !apis.is_empty() {
+        let ids: Vec<String> = apis.iter().map(|(id, _, _)| format!("\"{id}\"")).collect();
+        toml.push_str(&format!(
+            "[[models.tiers]]\ntarget = {{ kind = \"api_provider_pool\", providers = [{}] }}\n",
+            ids.join(", ")
+        ));
+    }
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            backend: Some(backend.clone()),
+        },
+    );
+    for (i, (id, _, _)) in apis.iter().enumerate() {
+        h.add_key(id, &format!("sk-test-retry-after-0000{}", 40 + i));
+    }
+    h.db.upsert_account("a", SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    let cred = OAuthCredential {
+        access_token: "at-retry-after-compact-decline-0003".into(),
+        ..Default::default()
+    };
+    h.db.set_account_credential(&h.vault, "a", &cred.to_secret(), None)
+        .unwrap();
+    Env { h, clock, backend }
+}
+
+/// Lock `key` (`acct:<id>` or `api:<id>:<model>`) for `n` seconds.
+fn lock_for(h: &Harness, key: &str, n: i64) {
+    h.router
+        .observe_rejection(key, LockKind::Transient, Some(secs(n)), None, "429");
+}
+
+/// The last error row's kind.
+fn last_kind(h: &Harness) -> String {
+    let rows = errors(h);
+    rows.last().expect("a row").kind.clone()
+}
+
+/// 4k. A passed-over target that can never take compaction is no retry
+///     time: `a` declines it, and `b` (a Claude Code account the plan
+///     skipped as locked for 30s) would only decline it once its lock ends.
+///     No hint, as when `a` alone declined.
+#[tokio::test]
+async fn a_passed_over_account_that_cannot_compact_gives_no_hint() {
+    let e = oauth_decline_env(true, &[]);
+    lock_for(&e.h, "acct:b", 30);
+    let (st, hd, body) = compact(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(
+        (e.backend.calls("a"), e.backend.calls("b")),
+        (0, 0),
+        "no harness call"
+    );
+    assert_eq!(last_kind(&e.h), "compaction_unsupported");
+}
+
+/// 4k'. Beside it, a passed-over OpenAI Responses provider (which can
+///      compact) still names its time: `p` locked 30s gives 30, and `b`
+///      locked only 10s is dropped.
+#[tokio::test]
+async fn a_passed_over_compaction_capable_provider_keeps_its_hint() {
+    let e = oauth_decline_env(true, &[("p", "openai_responses", "")]);
+    lock_for(&e.h, "acct:b", 10);
+    lock_for(&e.h, &format!("api:p:{MODEL}"), 30);
+    let (st, hd, body) = compact(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((30, 30000)), "{body}");
+    assert_eq!(last_kind(&e.h), "compaction_unsupported");
+}
+
+/// 4k''. An API provider that cannot take compaction and that the pool
+///       refuses (its breaker open for 20s) would only decline it once
+///       admitted: no retry time, so beside `a`'s decline, no hint.
+#[tokio::test]
+async fn an_api_refused_at_admission_that_cannot_compact_gives_no_hint() {
+    let e = oauth_decline_env(
+        false,
+        &[(
+            "q",
+            "anthropic_messages",
+            "[api_providers.breaker]\nfailure_threshold = 1\ncooldown_secs = 20",
+        )],
+    );
+    let cfg = e.h.state.config.current();
+    e.h.state
+        .pool
+        .record_failure(cfg.api_provider("q").unwrap(), MODEL);
+    assert_eq!(
+        e.h.state.pool.breaker_open_until("q", MODEL),
+        Some(e.h.router.now() + secs(20)),
+        "the breaker is open for 20s"
+    );
+    let (st, hd, body) = compact(&e.h).await;
+    assert_all_failed(st, &body);
+    // Refused at admission, not passed over by the plan.
+    assert!(
+        body.contains("provider `q` skipped: BREAKER_OPEN"),
+        "{body}"
+    );
+    assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(e.backend.calls("a"), 0, "no harness call");
+}
+
+/// 4k'''. The plan-time `no_capacity` 503 drops a passed-over target that
+///        cannot take compaction too: only Claude Code `b`, locked 30s,
+///        gives no hint. Beside an OpenAI Responses provider `p` locked
+///        30s (with the account locked only 10s), the hint is `p`'s 30.
+#[tokio::test]
+async fn a_plan_time_compaction_503_counts_only_targets_that_can_compact() {
+    let e = env(&[("b", "")]);
+    lock_for(&e.h, "acct:b", 30);
+    let (st, hd, body) = compact(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(e.backend.calls("b"), 0, "no harness call");
+
+    let e = account_then_api_env("openai_responses", UNREACHABLE, "");
+    lock_for(&e.h, "acct:a", 10);
+    lock_for(&e.h, &format!("api:p:{MODEL}"), 30);
+    let (st, hd, body) = compact(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(hint(&hd), Some((30, 30000)), "{body}");
+}
+
+/// 4k''''. An Anthropic Messages provider admitted and tried declines
+///         compaction (it has no compaction URL): never a retry time, so a
+///         passed-over OpenAI Responses provider locked 30s names the hint.
+#[tokio::test]
+async fn a_tried_api_decline_keeps_a_skipped_providers_hint() {
+    let noon = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
+    let clock = ManualClock::new(noon.and_utc());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[api_providers]]
+            id = "q"
+            dialect = "anthropic_messages"
+            base_url = "{UNREACHABLE}"
+
+            [[api_providers]]
+            id = "p"
+            dialect = "openai_responses"
+            base_url = "{UNREACHABLE}"
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["q", "p"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock)),
+            ..Default::default()
+        },
+    );
+    h.add_key("q", "sk-test-retry-after-000050");
+    h.add_key("p", "sk-test-retry-after-000051");
+    lock_for(&h, &format!("api:p:{MODEL}"), 30);
+    let (st, hd, body) = compact(&h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((30, 30000)), "{body}");
+    let rows = errors(&h);
+    let last = rows.last().expect("a row");
+    assert_eq!(last.kind, "compaction_unsupported", "{rows:?}");
+    assert_eq!(
+        last.message, "every target tried (1) declined compaction before any upstream call",
+        "{rows:?}"
+    );
+}
+
 /// An Anthropic stream that ends a genuine empty turn: `end_turn` with zero
 /// output tokens. An empty completion sets no lock, strike or breaker
 /// failure, so the target that sent it may serve again at once.
@@ -1439,7 +1843,8 @@ async fn a_zero_spend_cap_never_names_the_next_day() {
 }
 
 /// 10. For every client dialect the 503 body is byte-for-byte the one sent
-///     without the header (same status, type and message).
+///     without the header (same status, type and message). A Claude Code
+///     account can never take compaction, so its lock is no compaction hint.
 #[tokio::test]
 async fn bodies_are_unchanged_in_every_dialect() {
     let hinted = env(&[("a", "")]);
@@ -1453,7 +1858,8 @@ async fn bodies_are_unchanged_in_every_dialect() {
         let (st2, hd2, b2) = plain.h.post(path, body).await;
         assert_eq!(st1, StatusCode::SERVICE_UNAVAILABLE, "{path}");
         assert_eq!(st2, StatusCode::SERVICE_UNAVAILABLE, "{path}");
-        assert_eq!(hint(&hd1), Some((7, 7000)), "{path}");
+        let want = (path != "/v1/responses/compact").then_some((7, 7000));
+        assert_eq!(hint(&hd1), want, "{path}");
         assert_eq!(hint(&hd2), None, "{path}");
         assert_eq!(b1, b2, "{path}");
         let v: Value = serde_json::from_slice(&b1).unwrap();
@@ -1476,6 +1882,7 @@ async fn bodies_are_unchanged_in_every_dialect() {
 
 /// 11. Asked by an alias, the hint names nothing but a number: no account,
 ///     provider or canonical model. Image generation answers the same way.
+///     Compaction gets none: a Claude Code account can never take it.
 #[tokio::test]
 async fn hints_by_alias_name_nothing_and_images_get_them_too() {
     let clock = ManualClock::new(Utc::now());
@@ -1527,12 +1934,12 @@ async fn hints_by_alias_name_nothing_and_images_get_them_too() {
     );
     let mut asks = chat_requests(ALIAS)
         .into_iter()
-        .map(|(p, b)| (p, b, (7, 7000)))
+        .map(|(p, b)| (p, b, (p != "/v1/responses/compact").then_some((7, 7000))))
         .collect::<Vec<_>>();
     asks.push((
         "/v1/images/generations",
         json!({"model": "public-img-alias", "prompt": "a lighthouse"}),
-        (9, 9000),
+        Some((9, 9000)),
     ));
     for (path, body, want) in asks {
         let alias = body["model"].as_str().unwrap().to_string();
@@ -1545,7 +1952,7 @@ async fn hints_by_alias_name_nothing_and_images_get_them_too() {
             )),
             "{path}: {text}"
         );
-        assert_eq!(hint(&hd), Some(want), "{path}");
+        assert_eq!(hint(&hd), want, "{path}");
         for private in [
             MODEL,
             "canonical-img-sentinel",

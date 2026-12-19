@@ -138,6 +138,17 @@ pub fn codex_client_headers(
     ]
 }
 
+/// The upstream dialect an HTTP OAuth account speaks: it hangs on the
+/// provider alone, so it is known before any credential is read.
+/// `oauth_target` builds the same one. ACP-only providers have none.
+pub fn oauth_dialect(provider: SubscriptionProvider) -> Option<ApiDialect> {
+    match provider {
+        SubscriptionProvider::ClaudeCode => Some(ApiDialect::AnthropicMessages),
+        SubscriptionProvider::Codex => Some(ApiDialect::OpenaiResponses),
+        SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => None,
+    }
+}
+
 /// Build the endpoint, dialect and headers for an opted-in subscription account.
 /// `route` picks the Codex endpoint; Claude Code always uses `/v1/messages`.
 pub fn oauth_target(
@@ -812,6 +823,39 @@ impl RateLimitApplier {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_dialect_known_before_the_credential_is_the_one_the_target_uses() {
+        let cred = OAuthCredential {
+            access_token: "at-dialect-check".into(),
+            ..Default::default()
+        };
+        let pollers = PollerConfig::default();
+        for provider in SubscriptionProvider::ALL {
+            let acct = AccountConfig {
+                id: "x".into(),
+                provider,
+                label: String::new(),
+                enabled: true,
+                http_oauth_enabled: true,
+                plan_tier: String::new(),
+                priority: 0,
+                weight: 1,
+            };
+            for route in [
+                CodexRoute::Responses,
+                CodexRoute::Compact,
+                CodexRoute::Search,
+            ] {
+                let built = oauth_target(&acct, &cred, &pollers, None, route).ok();
+                assert_eq!(
+                    built.map(|t| t.dialect),
+                    oauth_dialect(provider),
+                    "{provider}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn codex_search_headers_forward_the_client_or_fall_back() {
