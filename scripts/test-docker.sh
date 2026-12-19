@@ -60,7 +60,7 @@ start_as() { # start_as NAME DATA_VOLUME CONFIG_VOLUME [docker run args...] [-- 
 		"${run_args[@]}" "$IMAGE" "${cmd_args[@]}" >/dev/null
 	for _ in $(seq 1 60); do
 		if docker exec "$name" pill-router healthcheck >/dev/null 2>&1; then
-			BASE="http://$(docker port "$name" 8317/tcp | head -n 1)"
+			BASE="http://$(docker port "$name" 8317/tcp | sed -n 1p)" # sed reads all: no SIGPIPE
 			return 0
 		fi
 		if [[ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]]; then
@@ -100,6 +100,18 @@ settings_status() { # settings_status COOKIE -> HTTP status of /api/auth/setting
 	curl -sS -o "$WORK/settings.json" -w '%{http_code}' -H "cookie: $1" "$BASE/api/auth/settings"
 }
 
+# logs_have NAME TEXT: TEXT appears literally in the container's logs. The logs
+# are captured first: under pipefail, piping docker logs into grep -q fails at random
+# when grep exits on the first match and docker logs dies of SIGPIPE (141).
+logs_have() {
+	local logs
+	logs="$(docker logs "$1" 2>&1)" || {
+		CUR="$1"
+		fail "docker logs $1"
+	}
+	grep -qF -- "$2" <<<"$logs"
+}
+
 # 0: entrypoint. Utilities run as given; only `serve` seeds /config.
 out="$(docker run --rm -v "$ID-ep-config:/config" "$IMAGE" version)"
 [[ "$out" == "pill-router "* ]] || fail "version runs through the entrypoint (got '$out')"
@@ -118,8 +130,8 @@ comm1="$(docker exec "$NAME" cat /proc/1/comm)"
 [[ "$uid1" == 10001 && "$comm1" == pill-router ]] || fail "PID 1 is pill-router as uid 10001 (got $comm1 uid $uid1)"
 [[ "$(docker exec "$NAME" stat -c '%a %u' /config/pill-router.toml)" == "600 10001" ]] || fail "starter config written 0600"
 [[ "$(docker exec "$NAME" stat -c '%a' /data)" == 700 ]] || fail "/data is 0700"
-docker logs "$NAME" 2>&1 | grep -q "initial portal password seeded" || fail "seed logged"
-if docker logs "$NAME" 2>&1 | grep -q "$PASSWORD"; then fail "password leaked into logs"; fi
+logs_have "$NAME" "initial portal password seeded" || fail "seed logged"
+if logs_have "$NAME" "$PASSWORD"; then fail "password leaked into logs"; fi
 pass "boots as non-root uid 10001 (PID 1 = pill-router), starter config 0600, password seeded"
 
 docker exec "$NAME" pill-router healthcheck || fail "pill-router healthcheck"
@@ -163,7 +175,7 @@ docker rm "$NAME" >/dev/null
 
 # 6: restart with a different bootstrap password; the stored one is kept.
 start -e PILL_ROUTER_PORTAL_PASSWORD=another-password-5678
-docker logs "$NAME" 2>&1 | grep -q "already set and was kept" || fail "keep warning logged"
+logs_have "$NAME" "already set and was kept" || fail "keep warning logged"
 [[ "$(login another-password-5678)" == 401 ]] || fail "new bootstrap password must not work"
 [[ "$(settings_status "$COOKIE1")" == 200 ]] || fail "existing session still valid after restart"
 [[ "$(login "$PASSWORD")" == 200 ]] || fail "original password still works"
@@ -228,8 +240,8 @@ done
 	fail "read-only /config still serves"
 }
 CUR="$NAME-ro"
-docker logs "$NAME-ro" 2>&1 | grep -q "/config is not writable" || fail "read-only /config warning"
-docker logs "$NAME-ro" 2>&1 | grep -q "sudo chown 10001:10001 ./config" || fail "read-only warning gives the fix"
+logs_have "$NAME-ro" "/config is not writable" || fail "read-only /config warning"
+logs_have "$NAME-ro" "sudo chown 10001:10001 ./config" || fail "read-only warning gives the fix"
 # The image HEALTHCHECK command (through the entrypoint) uses the same config.
 docker exec "$NAME-ro" /usr/local/bin/docker-entrypoint.sh healthcheck || fail "HEALTHCHECK command with read-only /config"
 pass "read-only /config falls back to the image's starter config (warning names the chown fix)"
@@ -237,9 +249,9 @@ pass "read-only /config falls back to the image's starter config (warning names 
 # No password configured: sign-in is locked, and both the log and the login
 # error say how to fix it.
 start_as "$NAME-nopw" "$ID-nopw-data" "$ID-nopw-config"
-docker logs "$NAME-nopw" 2>&1 | grep -q "portal sign-in is locked" || fail "lockout warning logged"
-docker logs "$NAME-nopw" 2>&1 | grep -q "PILL_ROUTER_PORTAL_PASSWORD_FILE" || fail "lockout warning names the variable"
-docker logs "$NAME-nopw" 2>&1 | grep -q "auth set-password --stdin" || fail "lockout warning names set-password"
+logs_have "$NAME-nopw" "portal sign-in is locked" || fail "lockout warning logged"
+logs_have "$NAME-nopw" "PILL_ROUTER_PORTAL_PASSWORD_FILE" || fail "lockout warning names the variable"
+logs_have "$NAME-nopw" "auth set-password --stdin" || fail "lockout warning names set-password"
 [[ "$(login any-password-1234)" == 400 ]] || fail "login without a stored password is a 400"
 grep -q "PILL_ROUTER_PORTAL_PASSWORD" "$WORK/login.json" || fail "login error names the variable"
 grep -q "auth set-password --stdin" "$WORK/login.json" || fail "login error names set-password"
@@ -252,13 +264,13 @@ chmod 0644 "$WORK/portal_password" # readable by uid 10001
 start_as "$NAME-sec" "$ID-sec-data" "$ID-sec-config" \
 	-v "$WORK/portal_password:/run/secrets/portal_password:ro" \
 	-e PILL_ROUTER_PORTAL_PASSWORD_FILE=/run/secrets/portal_password
-docker logs "$NAME-sec" 2>&1 | grep -q "initial portal password seeded" || fail "seeded from the secret file"
+logs_have "$NAME-sec" "initial portal password seeded" || fail "seeded from the secret file"
 [[ "$(login secret-file-password-1)" == 200 ]] || fail "login with the secret file password"
 docker rm -f "$NAME-sec" >/dev/null
 rm -f "$WORK/portal_password"
 start_as "$NAME-sec" "$ID-sec-data" "$ID-sec-config" \
 	-e PILL_ROUTER_PORTAL_PASSWORD_FILE=/run/secrets/portal_password
-docker logs "$NAME-sec" 2>&1 | grep -q "already set and was kept" || fail "kept the stored password"
+logs_have "$NAME-sec" "already set and was kept" || fail "kept the stored password"
 [[ "$(login secret-file-password-1)" == 200 ]] || fail "stored password still works"
 docker rm -f "$NAME-sec" >/dev/null
 pass "secret file deleted after first boot (variable still set): restarts without a crash loop"
