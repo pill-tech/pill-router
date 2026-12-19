@@ -1351,7 +1351,7 @@ fn assert_scoped_pause_only(h: &Harness, what: &str) {
     assert_eq!(h.router.locks().transient_streak("acct:a"), 0, "{what}");
     assert_eq!(
         account_a_error_kinds(h),
-        vec!["quotaexhausted".to_string()],
+        vec!["quota_exhausted".to_string()],
         "{what}: a scoped quota rejection, never a transient pause"
     );
 }

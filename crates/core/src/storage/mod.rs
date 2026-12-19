@@ -204,7 +204,7 @@ mod tests {
             assert_eq!(v, 3);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         assert!(db.list_discovered_models().unwrap().is_empty());
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
@@ -227,7 +227,7 @@ mod tests {
             .unwrap();
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         let rows = db.list_discovered_models().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "gpt-9");
@@ -280,7 +280,7 @@ mod tests {
             assert_eq!(missing, 0);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
             .unwrap();
@@ -332,7 +332,7 @@ mod tests {
             assert_eq!(has_client, 0);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         // Old rows stay readable, with no caller.
         let old = db.recent_errors(10).unwrap();
         assert_eq!(old.len(), 2);
@@ -361,8 +361,61 @@ mod tests {
         // Reopening applies nothing twice.
         drop(db);
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.schema_version().unwrap(), 10);
         assert_eq!(db.recent_errors(10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn v9_database_migrates_to_v10_normalizing_quota_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v9.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrations::migrate_to(&conn, 9).unwrap();
+            for (i, kind) in [
+                "quotaexhausted",
+                "quota_exhausted",
+                "quotaexhausted",
+                "transient",
+                "credit_exhausted",
+            ]
+            .iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO error_events(ts, provenance, model, target, status, kind, message, client, session_source) VALUES (?1,'upstream','m-1','acct:a',429,?2,'old','codex-cli','header')",
+                    rusqlite::params![format!("2026-12-01T0{i}:00:00+00:00"), kind],
+                )
+                .unwrap();
+            }
+        }
+        let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 10);
+        // Oldest first: every row kept, only the Debug spelling rewritten.
+        let mut rows = db.recent_errors(10).unwrap();
+        rows.reverse();
+        let kinds: Vec<&str> = rows.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "quota_exhausted",
+                "quota_exhausted",
+                "quota_exhausted",
+                "transient",
+                "credit_exhausted",
+            ]
+        );
+        // The rest of each row is untouched.
+        assert!(rows.iter().all(|e| e.message == "old"
+            && e.status == Some(429)
+            && e.target.as_deref() == Some("acct:a")
+            && e.client.is_some()
+            && e.session_source.is_some()));
+        // Reopening applies nothing twice.
+        drop(db);
+        let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.recent_errors(10).unwrap().len(), 5);
     }
 
     #[test]

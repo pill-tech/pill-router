@@ -412,6 +412,15 @@ ALTER TABLE error_events ADD COLUMN client TEXT;
 ALTER TABLE error_events ADD COLUMN session_source TEXT;
 "#,
     ),
+    (
+        10,
+        r#"
+-- Error kinds are snake_case. HTTP-upstream quota rejections were written as
+-- the lowercased Debug name `quotaexhausted`, while the harness and backend
+-- paths write `quota_exhausted`, so one cause grouped as two kinds.
+UPDATE error_events SET kind = 'quota_exhausted' WHERE kind = 'quotaexhausted';
+"#,
+    ),
 ];
 
 /// Schema version that added the usage study tables.

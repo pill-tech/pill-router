@@ -1980,12 +1980,18 @@ fn scoped_quota_fallback(
     Some(scope)
 }
 
-/// Error event kind for an upstream rejection.
-fn rejection_label(kind: ErrorKind) -> String {
+/// Error event kind for an upstream rejection: snake_case, matching the
+/// harness and backend rows. Exhaustive on purpose, so a new variant must
+/// pick its spelling here instead of inheriting a lowercased Debug name.
+fn rejection_label(kind: ErrorKind) -> &'static str {
     match kind {
-        ErrorKind::CreditReservation => "credit_reservation".into(),
-        ErrorKind::CreditExhausted => "credit_exhausted".into(),
-        k => format!("{k:?}").to_lowercase(),
+        ErrorKind::Transient => "transient",
+        ErrorKind::QuotaExhausted => "quota_exhausted",
+        ErrorKind::Auth => "auth",
+        ErrorKind::Invalid => "invalid",
+        ErrorKind::Other => "other",
+        ErrorKind::CreditReservation => "credit_reservation",
+        ErrorKind::CreditExhausted => "credit_exhausted",
     }
 }
 
@@ -3212,7 +3218,7 @@ impl<'a> Engine<'a> {
             &self.plan.model,
             Some(&t.key),
             status.map(|s| s.as_u16()),
-            &rejection_label(kind),
+            rejection_label(kind),
             msg,
         );
     }
@@ -7261,7 +7267,20 @@ mod tests {
             rejection_label(ErrorKind::CreditExhausted),
             "credit_exhausted"
         );
-        assert_eq!(rejection_label(ErrorKind::QuotaExhausted), "quotaexhausted");
+        assert_eq!(
+            rejection_label(ErrorKind::QuotaExhausted),
+            "quota_exhausted"
+        );
+        // The single-word kinds keep the spelling they were always stored under.
+        for (kind, label) in [
+            (ErrorKind::Transient, "transient"),
+            (ErrorKind::Auth, "auth"),
+            (ErrorKind::Invalid, "invalid"),
+            (ErrorKind::Other, "other"),
+        ] {
+            assert_eq!(rejection_label(kind), label);
+            assert_eq!(label, format!("{kind:?}").to_lowercase());
+        }
     }
 
     #[test]
