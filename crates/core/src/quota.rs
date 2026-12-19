@@ -178,6 +178,125 @@ impl BucketKind {
     }
 }
 
+/// Longest usage window (seconds) filed as the short (5h) window: one day.
+///
+/// The short window is 5h today; a day leaves room for it to be retuned
+/// (e.g. 8h) without mistaking a multi-day window for it. Anything longer is
+/// filed as the weekly (7d) window.
+pub const USAGE_SHORT_WINDOW_MAX_SECS: f64 = 24.0 * 3600.0;
+
+/// One window of a two-window usage report: the Codex `x-codex-primary-*` /
+/// `x-codex-secondary-*` response headers, or the `wham/usage` poll's
+/// `primary_window` / `secondary_window`. Both are filed by
+/// [`file_usage_windows`], so requests and polls fill the same buckets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageWindow {
+    /// Percent used, 0-100 (not clamped).
+    pub used_pct: f64,
+    pub resets_at: Option<DateTime<Utc>>,
+    /// Window length in seconds, when reported.
+    pub length_secs: Option<f64>,
+}
+
+impl UsageWindow {
+    /// The bucket this window's length files it under ([`classify_usage_window`]).
+    pub fn kind(&self) -> Option<BucketKind> {
+        classify_usage_window(self.length_secs)
+    }
+
+    /// A zeroed window with no usable length: upstream's "no data" placeholder.
+    /// Codex's own client drops these (`has_data`).
+    pub fn is_placeholder(&self) -> bool {
+        self.used_pct == 0.0 && self.kind().is_none()
+    }
+}
+
+/// Files a usage window by its length: unknown, zero or negative is
+/// unclassified (`None`); up to [`USAGE_SHORT_WINDOW_MAX_SECS`] is the 5h
+/// window; anything longer is the 7d window.
+pub fn classify_usage_window(length_secs: Option<f64>) -> Option<BucketKind> {
+    match length_secs {
+        Some(s) if s.is_finite() && s > 0.0 => Some(if s <= USAGE_SHORT_WINDOW_MAX_SECS {
+            BucketKind::FiveHour
+        } else {
+            BucketKind::SevenDay
+        }),
+        _ => None,
+    }
+}
+
+/// Whether `a` is more constraining than `b` when both land in one slot:
+/// higher use, then later reset. A full tie keeps `b`.
+pub fn usage_window_more_constraining(a: &UsageWindow, b: &UsageWindow) -> bool {
+    a.used_pct
+        .total_cmp(&b.used_pct)
+        .then_with(|| a.resets_at.cmp(&b.resets_at))
+        .is_gt()
+}
+
+/// The 5h and 7d windows of a two-window usage report.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FiledUsageWindows {
+    pub five_hour: Option<UsageWindow>,
+    pub seven_day: Option<UsageWindow>,
+    /// When both windows map to one slot: that slot and the window dropped
+    /// from it (the less constraining one).
+    pub dropped: Option<(BucketKind, UsageWindow)>,
+}
+
+/// Files the `primary` and `secondary` windows of a usage report into the 5h
+/// and 7d slots by length, not by position: upstream can report the weekly
+/// window as `primary`.
+///
+/// - Placeholders ([`UsageWindow::is_placeholder`]) are skipped.
+/// - Each window is classified by [`classify_usage_window`]. An unclassified
+///   window takes the slot a classified one leaves free; position
+///   (`primary` = 5h, `secondary` = 7d) decides only when neither is
+///   classified.
+/// - When both windows classify into one slot, the more constraining one
+///   ([`usage_window_more_constraining`]) is kept whole and the other is
+///   reported in [`FiledUsageWindows::dropped`].
+pub fn file_usage_windows(
+    primary: Option<UsageWindow>,
+    secondary: Option<UsageWindow>,
+) -> FiledUsageWindows {
+    let primary = primary.filter(|w| !w.is_placeholder());
+    let secondary = secondary.filter(|w| !w.is_placeholder());
+    let other = |k: BucketKind| match k {
+        BucketKind::FiveHour => BucketKind::SevenDay,
+        _ => BucketKind::FiveHour,
+    };
+    let (pk, sk) = match (
+        primary.as_ref().and_then(UsageWindow::kind),
+        secondary.as_ref().and_then(UsageWindow::kind),
+    ) {
+        (Some(p), Some(s)) => (p, s),
+        (Some(p), None) => (p, other(p)),
+        (None, Some(s)) => (other(s), s),
+        (None, None) => (BucketKind::FiveHour, BucketKind::SevenDay),
+    };
+    let mut out = FiledUsageWindows::default();
+    for (kind, w) in [(pk, primary), (sk, secondary)] {
+        let Some(w) = w else { continue };
+        let slot = match kind {
+            BucketKind::FiveHour => &mut out.five_hour,
+            _ => &mut out.seven_day,
+        };
+        match slot {
+            None => *slot = Some(w),
+            Some(held) => {
+                let dropped = if usage_window_more_constraining(&w, held) {
+                    std::mem::replace(held, w)
+                } else {
+                    w
+                };
+                out.dropped = Some((kind, dropped));
+            }
+        }
+    }
+    out
+}
+
 /// `kind` or `kind:scope` (e.g. `scoped_weekly:fable`, `family_five_hour:gemini`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BucketKey {
@@ -2520,6 +2639,100 @@ mod tests {
         assert_eq!(
             bucket(&g, BucketKind::FamilyFiveHour, "gemini").used_pct,
             40.0
+        );
+    }
+
+    fn uw(used: f64, reset_s: i64, length_min: Option<f64>) -> Option<UsageWindow> {
+        Some(UsageWindow {
+            used_pct: used,
+            resets_at: Some(now() + Duration::seconds(reset_s)),
+            length_secs: length_min.map(|m| m * 60.0),
+        })
+    }
+
+    #[test]
+    fn usage_windows_classify_by_length_with_no_in_between_band() {
+        let c = |m: f64| classify_usage_window(Some(m * 60.0));
+        assert_eq!(classify_usage_window(None), None);
+        assert_eq!(c(0.0), None);
+        assert_eq!(c(-5.0), None);
+        assert_eq!(classify_usage_window(Some(f64::NAN)), None);
+        assert_eq!(c(300.0), Some(BucketKind::FiveHour));
+        assert_eq!(c(480.0), Some(BucketKind::FiveHour));
+        assert_eq!(c(1440.0), Some(BucketKind::FiveHour));
+        assert_eq!(c(1441.0), Some(BucketKind::SevenDay));
+        assert_eq!(c(2880.0), Some(BucketKind::SevenDay));
+        assert_eq!(c(10080.0), Some(BucketKind::SevenDay));
+    }
+
+    #[test]
+    fn usage_windows_file_by_length_in_either_order() {
+        let f = file_usage_windows(uw(12.0, 600, Some(300.0)), uw(40.0, 9, Some(10080.0)));
+        assert_eq!(f.five_hour, uw(12.0, 600, Some(300.0)));
+        assert_eq!(f.seven_day, uw(40.0, 9, Some(10080.0)));
+        assert_eq!(f.dropped, None);
+        let f = file_usage_windows(uw(37.0, 9, Some(10080.0)), uw(5.0, 60, Some(300.0)));
+        assert_eq!(f.five_hour, uw(5.0, 60, Some(300.0)));
+        assert_eq!(f.seven_day, uw(37.0, 9, Some(10080.0)));
+        assert_eq!(f.dropped, None);
+    }
+
+    #[test]
+    fn usage_window_placeholders_are_skipped() {
+        // Live shape: weekly as primary, a zeroed 0-minute secondary.
+        for secondary in [uw(0.0, 0, Some(0.0)), uw(0.0, 0, None)] {
+            let f = file_usage_windows(uw(37.0, 9, Some(10080.0)), secondary);
+            assert_eq!(f.seven_day, uw(37.0, 9, Some(10080.0)));
+            assert_eq!(f.five_hour, None);
+            assert_eq!(f.dropped, None);
+        }
+        // A zeroed window with a real length is data, not a placeholder.
+        let f = file_usage_windows(uw(37.0, 9, Some(10080.0)), uw(0.0, 0, Some(300.0)));
+        assert_eq!(f.five_hour, uw(0.0, 0, Some(300.0)));
+        // Used but unlabeled is data too.
+        let f = file_usage_windows(uw(37.0, 9, Some(10080.0)), uw(3.0, 0, Some(0.0)));
+        assert_eq!(f.five_hour, uw(3.0, 0, Some(0.0)));
+    }
+
+    #[test]
+    fn usage_window_without_a_length_takes_the_free_slot() {
+        // Labeled weekly first, unlabeled second: the unlabeled one is the 5h.
+        let f = file_usage_windows(uw(37.0, 9, Some(10080.0)), uw(5.0, 60, None));
+        assert_eq!(f.seven_day, uw(37.0, 9, Some(10080.0)));
+        assert_eq!(f.five_hour, uw(5.0, 60, None));
+        assert_eq!(f.dropped, None);
+        // Unlabeled first, labeled 5h second: the unlabeled one is the 7d.
+        let f = file_usage_windows(uw(37.0, 9, None), uw(5.0, 60, Some(300.0)));
+        assert_eq!(f.seven_day, uw(37.0, 9, None));
+        assert_eq!(f.five_hour, uw(5.0, 60, Some(300.0)));
+        assert_eq!(f.dropped, None);
+        // Neither labeled: position.
+        let f = file_usage_windows(uw(37.0, 9, None), uw(5.0, 60, Some(0.0)));
+        assert_eq!(f.five_hour, uw(37.0, 9, None));
+        assert_eq!(f.seven_day, uw(5.0, 60, Some(0.0)));
+        // A lone unlabeled window keeps its position.
+        let f = file_usage_windows(None, uw(5.0, 60, None));
+        assert_eq!(f.seven_day, uw(5.0, 60, None));
+        assert_eq!(f.five_hour, None);
+    }
+
+    #[test]
+    fn usage_window_collisions_keep_the_whole_more_constraining_window() {
+        let f = file_usage_windows(uw(20.0, 1000, Some(10080.0)), uw(70.0, 2000, Some(2880.0)));
+        assert_eq!(f.seven_day, uw(70.0, 2000, Some(2880.0)));
+        assert_eq!(f.five_hour, None);
+        assert_eq!(
+            f.dropped,
+            Some((BucketKind::SevenDay, uw(20.0, 1000, Some(10080.0)).unwrap()))
+        );
+        // Tie on use: the later reset wins, its fields unmixed.
+        let f = file_usage_windows(uw(50.0, 5000, Some(300.0)), uw(50.0, 100, Some(480.0)));
+        assert_eq!(f.five_hour, uw(50.0, 5000, Some(300.0)));
+        let f = file_usage_windows(uw(50.0, 100, Some(300.0)), uw(50.0, 5000, Some(480.0)));
+        assert_eq!(f.five_hour, uw(50.0, 5000, Some(480.0)));
+        assert_eq!(
+            f.dropped,
+            Some((BucketKind::FiveHour, uw(50.0, 100, Some(300.0)).unwrap()))
         );
     }
 }

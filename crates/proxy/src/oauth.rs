@@ -6,8 +6,8 @@ use http::HeaderMap;
 use parking_lot::Mutex;
 use pill_router_core::config::PollerConfig;
 use pill_router_core::quota::{
-    AccountQuota, BucketKey, BucketKind, QuotaBucket, is_non_model_scope_suffix,
-    scoped_weekly_codename_family,
+    AccountQuota, BucketKey, BucketKind, QuotaBucket, UsageWindow, file_usage_windows,
+    is_non_model_scope_suffix, scoped_weekly_codename_family,
 };
 use pill_router_core::routing::{LockKind, ModelPoolRouter, QuotaLock, account_key};
 use pill_router_core::{
@@ -397,29 +397,68 @@ pub fn is_anthropic_terse_oauth_429(
     })
 }
 
-/// Codex usage headers (`x-codex-primary-*` = 5h, `x-codex-secondary-*` = 7d).
+/// Codex usage headers (`x-codex-{primary,secondary}-*`).
+///
+/// The windows are filed as the 5h or 7d window by
+/// [`file_usage_windows`], the same rule the usage poller uses: by length
+/// (`x-codex-*-window-minutes`), not by position, since upstream can report
+/// the weekly window as `primary`. A zeroed window without a length is a
+/// placeholder and skipped; an unlabeled window takes the slot left free; when
+/// both land in one slot the more constraining one is kept.
+///
+/// A rejection (any window at 100%) carries `reset` = the latest reset among
+/// the full windows, read before filing so a dropped window still counts; the
+/// account lock ends there.
 pub fn parse_codex_headers(h: &HeaderMap, now: DateTime<Utc>) -> UnifiedRateLimit {
     let window = |w: &str| {
-        let pct =
+        let used_pct =
             header(h, &format!("x-codex-{w}-used-percent")).and_then(|v| v.parse::<f64>().ok())?;
-        let reset = header(h, &format!("x-codex-{w}-reset-after-seconds"))
+        let resets_at = header(h, &format!("x-codex-{w}-reset-after-seconds"))
             .and_then(|v| v.parse::<i64>().ok())
-            .map(|s| now + Duration::seconds(s));
-        Some(WindowStatus {
-            utilization: pct / 100.0,
-            reset,
+            .and_then(Duration::try_seconds)
+            .and_then(|d| now.checked_add_signed(d));
+        let length_secs = header(h, &format!("x-codex-{w}-window-minutes"))
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|m| m as f64 * 60.0);
+        Some(UsageWindow {
+            used_pct,
+            resets_at,
+            length_secs,
         })
     };
-    let five = window("primary");
-    let seven = window("secondary");
-    let rejected = [five.as_ref(), seven.as_ref()]
+    let (primary, secondary) = (window("primary"), window("secondary"));
+    let full: Vec<&UsageWindow> = [primary.as_ref(), secondary.as_ref()]
         .into_iter()
         .flatten()
-        .any(|w| w.utilization >= 1.0);
+        .filter(|w| w.used_pct / 100.0 >= 1.0)
+        .collect();
+    let rejected = !full.is_empty();
+    let reset = full.iter().filter_map(|w| w.resets_at).max();
+    let filed = file_usage_windows(primary, secondary);
+    if let Some((slot, dropped)) = &filed.dropped {
+        let kept = match slot {
+            BucketKind::FiveHour => filed.five_hour.as_ref(),
+            _ => filed.seven_day.as_ref(),
+        };
+        tracing::debug!(
+            slot = slot.as_str(),
+            kept_used_pct = kept.map(|w| w.used_pct),
+            kept_window_minutes = kept.and_then(|w| w.length_secs).map(|s| s / 60.0),
+            dropped_used_pct = dropped.used_pct,
+            dropped_window_minutes = dropped.length_secs.map(|s| s / 60.0),
+            "codex usage headers: both windows map to one slot; keeping the more constraining one"
+        );
+    }
+    let status = |w: UsageWindow| WindowStatus {
+        utilization: w.used_pct / 100.0,
+        reset: w.resets_at,
+    };
+    let five = filed.five_hour.map(status);
+    let seven = filed.seven_day.map(status);
     UnifiedRateLimit {
         status: (five.is_some() || seven.is_some())
             .then(|| if rejected { "rejected" } else { "allowed" }.to_string()),
-        reset: None,
+        reset,
         five_hour: five,
         seven_day: seven,
         representative_claim: None,
@@ -1273,5 +1312,332 @@ mod tests {
             normalize_oauth_body(p, route, &mut b);
             assert_eq!(b["input"], json!("hello"), "{p} {route:?}");
         }
+    }
+
+    fn codex_headers(windows: &[(&str, &str, Option<&str>, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (w, pct, minutes, reset) in windows {
+            let name = |f: &str| {
+                http::header::HeaderName::from_bytes(format!("x-codex-{w}-{f}").as_bytes()).unwrap()
+            };
+            h.insert(name("used-percent"), pct.parse().unwrap());
+            h.insert(name("reset-after-seconds"), reset.parse().unwrap());
+            if let Some(m) = minutes {
+                h.insert(name("window-minutes"), m.parse().unwrap());
+            }
+        }
+        h
+    }
+
+    fn codex_now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    fn at(reset_s: i64) -> Option<DateTime<Utc>> {
+        Some(codex_now() + Duration::seconds(reset_s))
+    }
+
+    fn win(pct: f64, reset_s: i64) -> Option<WindowStatus> {
+        Some(WindowStatus {
+            utilization: pct / 100.0,
+            reset: at(reset_s),
+        })
+    }
+
+    #[test]
+    fn codex_windows_in_the_usual_order_map_by_length() {
+        let h = codex_headers(&[
+            ("primary", "12", Some("300"), "600"),
+            ("secondary", "40", Some("10080"), "86400"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(12.0, 600));
+        assert_eq!(rl.seven_day, win(40.0, 86400));
+        assert_eq!(rl.status.as_deref(), Some("allowed"));
+        assert_eq!(rl.reset, None);
+    }
+
+    #[test]
+    fn codex_windows_in_swapped_order_map_by_length() {
+        let h = codex_headers(&[
+            ("primary", "37", Some("10080"), "400000"),
+            ("secondary", "0", Some("300"), "0"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(0.0, 0));
+        assert_eq!(rl.seven_day, win(37.0, 400000));
+        assert_eq!(rl.status.as_deref(), Some("allowed"));
+    }
+
+    #[test]
+    fn codex_windows_without_a_usable_length_fall_back_to_position() {
+        let h = codex_headers(&[
+            ("primary", "12", None, "600"),
+            ("secondary", "40", None, "86400"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(12.0, 600));
+        assert_eq!(rl.seven_day, win(40.0, 86400));
+
+        // Unparseable, negative or zero lengths are unknown and fall back the
+        // same way when neither window has a usable one.
+        for (a, b) in [("abc", ""), ("-5", "3d"), ("0", "0"), ("", "0")] {
+            let h = codex_headers(&[
+                ("primary", "12", (!a.is_empty()).then_some(a), "600"),
+                ("secondary", "40", (!b.is_empty()).then_some(b), "86400"),
+            ]);
+            let rl = parse_codex_headers(&h, codex_now());
+            assert_eq!(rl.five_hour, win(12.0, 600), "{a}/{b}");
+            assert_eq!(rl.seven_day, win(40.0, 86400), "{a}/{b}");
+        }
+
+        // There is no in-between band: anything over a day is the 7d window.
+        let h = codex_headers(&[
+            ("primary", "12", Some("2880"), "600"),
+            ("secondary", "40", Some("4320"), "86400"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, None);
+        assert_eq!(rl.seven_day, win(40.0, 86400));
+    }
+
+    #[test]
+    fn codex_live_placeholder_secondary_is_skipped() {
+        // Live shape: the weekly window as primary, a zeroed secondary with
+        // window-minutes 0 (or no window-minutes at all).
+        for minutes in [Some("0"), None] {
+            let h = codex_headers(&[
+                ("primary", "37", Some("10080"), "400000"),
+                ("secondary", "0", minutes, "0"),
+            ]);
+            let rl = parse_codex_headers(&h, codex_now());
+            assert_eq!(rl.seven_day, win(37.0, 400000), "{minutes:?}");
+            assert_eq!(rl.five_hour, None, "{minutes:?}");
+            assert_eq!(rl.status.as_deref(), Some("allowed"));
+            // Filing reports no collision, so no debug line is logged.
+            let w = |pct, len: Option<f64>, s| UsageWindow {
+                used_pct: pct,
+                resets_at: at(s),
+                length_secs: len,
+            };
+            let filed = file_usage_windows(
+                Some(w(37.0, Some(604800.0), 400000)),
+                Some(w(0.0, minutes.map(|_| 0.0), 0)),
+            );
+            assert_eq!(filed.dropped, None);
+        }
+        // Placeholders alone are no snapshot at all.
+        let h = codex_headers(&[
+            ("primary", "0", Some("0"), "0"),
+            ("secondary", "0", None, "0"),
+        ]);
+        assert!(parse_codex_headers(&h, codex_now()).is_empty());
+    }
+
+    #[test]
+    fn codex_partial_headers_put_the_unlabeled_window_in_the_free_slot() {
+        // Labeled weekly first, unlabeled second.
+        let h = codex_headers(&[
+            ("primary", "37", Some("10080"), "400000"),
+            ("secondary", "5", None, "60"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.seven_day, win(37.0, 400000));
+        assert_eq!(rl.five_hour, win(5.0, 60));
+
+        // Unlabeled first, labeled 5h second.
+        let h = codex_headers(&[
+            ("primary", "37", None, "400000"),
+            ("secondary", "5", Some("300"), "60"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.seven_day, win(37.0, 400000));
+        assert_eq!(rl.five_hour, win(5.0, 60));
+    }
+
+    #[test]
+    fn codex_lone_weekly_window_is_filed_as_seven_day() {
+        let h = codex_headers(&[("primary", "55", Some("10080"), "86400")]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, None);
+        assert_eq!(rl.seven_day, win(55.0, 86400));
+        assert_eq!(rl.status.as_deref(), Some("allowed"));
+
+        let h = codex_headers(&[("secondary", "100", Some("10080"), "86400")]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, None);
+        assert_eq!(rl.seven_day, win(100.0, 86400));
+        assert_eq!(rl.status.as_deref(), Some("rejected"));
+        assert_eq!(rl.reset, at(86400));
+    }
+
+    #[test]
+    fn codex_windows_of_the_same_length_keep_the_more_constraining() {
+        let h = codex_headers(&[
+            ("primary", "20", Some("10080"), "1000"),
+            ("secondary", "70", Some("10080"), "2000"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, None);
+        assert_eq!(rl.seven_day, win(70.0, 2000));
+
+        let h = codex_headers(&[
+            ("primary", "90", Some("300"), "1000"),
+            ("secondary", "30", Some("300"), "2000"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(90.0, 1000));
+        assert_eq!(rl.seven_day, None);
+
+        // Equal utilization: the later reset is the more constraining.
+        let h = codex_headers(&[
+            ("primary", "50", Some("300"), "5000"),
+            ("secondary", "50", Some("300"), "100"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(50.0, 5000));
+
+        // A full window still rejects whichever slot it shares.
+        let h = codex_headers(&[
+            ("primary", "100", Some("10080"), "1000"),
+            ("secondary", "10", Some("10080"), "2000"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.seven_day, win(100.0, 1000));
+        assert_eq!(rl.status.as_deref(), Some("rejected"));
+        assert_eq!(rl.reset, at(1000));
+    }
+
+    #[test]
+    fn codex_rejection_reset_is_the_latest_full_window_even_when_dropped() {
+        // Both full in one slot: the dropped window's later reset still counts.
+        let h = codex_headers(&[
+            ("primary", "100", Some("10080"), "1000"),
+            ("secondary", "100", Some("2880"), "900000"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.status.as_deref(), Some("rejected"));
+        assert_eq!(rl.reset, at(900000));
+        // Both full in different slots: the later reset.
+        let h = codex_headers(&[
+            ("primary", "100", Some("300"), "60"),
+            ("secondary", "100", Some("10080"), "86400"),
+        ]);
+        assert_eq!(parse_codex_headers(&h, codex_now()).reset, at(86400));
+        // Only the full window's reset counts, not a later non-full one.
+        let h = codex_headers(&[
+            ("primary", "100", Some("300"), "60"),
+            ("secondary", "40", Some("10080"), "86400"),
+        ]);
+        assert_eq!(parse_codex_headers(&h, codex_now()).reset, at(60));
+    }
+
+    #[test]
+    fn codex_rejects_when_either_window_is_full_in_any_order() {
+        let h = codex_headers(&[
+            ("primary", "100", Some("10080"), "86400"),
+            ("secondary", "5", Some("300"), "60"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.seven_day, win(100.0, 86400));
+        assert_eq!(rl.five_hour, win(5.0, 60));
+        assert_eq!(rl.status.as_deref(), Some("rejected"));
+        assert_eq!(rl.reset, at(86400));
+        assert!(
+            parse_codex_headers(&HeaderMap::new(), codex_now())
+                .status
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn codex_out_of_range_reset_after_seconds_drops_the_reset() {
+        for secs in [
+            i64::MAX.to_string(),
+            i64::MIN.to_string(),
+            "9000000000000000".to_string(),
+        ] {
+            let h = codex_headers(&[
+                ("primary", "100", Some("300"), secs.as_str()),
+                ("secondary", "40", Some("10080"), "86400"),
+            ]);
+            let rl = parse_codex_headers(&h, codex_now());
+            assert_eq!(
+                rl.five_hour,
+                Some(WindowStatus {
+                    utilization: 1.0,
+                    reset: None
+                }),
+                "{secs}"
+            );
+            assert_eq!(rl.seven_day, win(40.0, 86400), "{secs}");
+            assert_eq!(rl.status.as_deref(), Some("rejected"));
+            assert_eq!(rl.reset, None, "{secs}");
+        }
+    }
+
+    fn codex_lock_until(windows: &[(&str, &str, Option<&str>, &str)]) -> Option<DateTime<Utc>> {
+        let t0 = codex_now();
+        let clock = pill_router_core::ManualClock::new(t0);
+        let router = ModelPoolRouter::new(std::sync::Arc::new(clock));
+        let acct = AccountConfig {
+            id: "cx".into(),
+            provider: SubscriptionProvider::Codex,
+            label: String::new(),
+            enabled: true,
+            http_oauth_enabled: true,
+            plan_tier: String::new(),
+            priority: 0,
+            weight: 1,
+        };
+        let rl = parse_codex_headers(&codex_headers(windows), t0);
+        let out = RateLimitApplier::new().apply_detailed(&router, &acct, &rl, t0);
+        assert!(out.scoped_rejection.is_none());
+        out.account_lock.map(|l| l.until)
+    }
+
+    #[test]
+    fn codex_rejection_locks_until_the_full_windows_reset_in_any_order() {
+        // Swapped order, weekly full: the weekly reset.
+        assert_eq!(
+            codex_lock_until(&[
+                ("primary", "100", Some("10080"), "86400"),
+                ("secondary", "5", Some("300"), "60"),
+            ]),
+            at(86400)
+        );
+        // Swapped order, 5h full: the 5h reset.
+        assert_eq!(
+            codex_lock_until(&[
+                ("primary", "30", Some("10080"), "86400"),
+                ("secondary", "100", Some("300"), "60"),
+            ]),
+            at(60)
+        );
+        // Usual order, weekly full while the 5h is not: the weekly reset,
+        // not the 5h one.
+        assert_eq!(
+            codex_lock_until(&[
+                ("primary", "40", Some("300"), "60"),
+                ("secondary", "100", Some("10080"), "86400"),
+            ]),
+            at(86400)
+        );
+        // Usual order, 5h full: the 5h reset.
+        assert_eq!(
+            codex_lock_until(&[
+                ("primary", "100", Some("300"), "60"),
+                ("secondary", "40", Some("10080"), "86400"),
+            ]),
+            at(60)
+        );
+        // Live shape with the weekly full: the lock is not installed expired.
+        assert_eq!(
+            codex_lock_until(&[
+                ("primary", "100", Some("10080"), "400000"),
+                ("secondary", "0", Some("0"), "0"),
+            ]),
+            at(400000)
+        );
     }
 }
