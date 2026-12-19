@@ -117,8 +117,12 @@
 //! `--mock-ag-hold <file>` holds `session/new` until that file exists (a
 //! server a test releases on its own signal, not after a set time; given up
 //! after two minutes so a forgotten hold never leaks a process).
-//! `--mock-ag-delay-ms <n>` waits that long on `session/new` before logging
-//! and answering (a slow server), and `--mock-switch-delay-ms <n>` that long
+//! `--mock-ag-delay-ms <n>` waits that long on `session/new` before writing
+//! the debug log and answering (a slow server). The hold and the delay both
+//! come after the methods-log line, which is written when the request
+//! arrives: tests count `session/new` there as the signal that a probe holds
+//! its slot.
+//! `--mock-switch-delay-ms <n>` waits that long
 //! before answering each `session/set_config_option` on the model option (a
 //! slow model switch). `--mock-ag-pidfile <file>` writes the
 //! process id there at start-up, and `--mock-ag-env <file>` writes `TMPDIR`

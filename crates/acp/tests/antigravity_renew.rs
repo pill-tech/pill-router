@@ -1054,7 +1054,7 @@ async fn queued_accounts_do_not_time_out_waiting_for_a_probe_slot() {
     let listings = futures::future::join(lp.list_account_models(&a0), lp.list_account_models(&a1));
     tokio::pin!(listings);
     tokio::select! {
-        _ = &mut listings => panic!("the model listings ended while held"),
+        r = &mut listings => panic!("the model listings ended while held: {r:?}"),
         () = wait_until("two held probes", || count_of(&methods, "session/new") >= 2) => {}
     }
     // Then the ten quota polls, queued behind them for longer than their
