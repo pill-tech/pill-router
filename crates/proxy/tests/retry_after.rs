@@ -4,7 +4,9 @@
 //! or open breaker), on the router's clock. A target that can never serve is
 //! ignored; one that may serve now (or at an unknown time) removes both
 //! headers, as does a wait over five minutes. Bodies, statuses and error
-//! types stay exactly as they were.
+//! types stay exactly as they were. An account at the router's own session
+//! limit (busy) counts from a short floor; when every account tried was
+//! busy, the 503 is the router's own `session_limit`.
 
 mod common;
 
@@ -19,7 +21,7 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::LockKind;
-use pill_router_core::usage::UsageRecord;
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{AccountConfig, ManualClock, SubscriptionProvider};
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ErrorKind, ExecContext, ExecError, StreamEvent,
@@ -37,8 +39,10 @@ const ALIAS: &str = "public-chat-alias";
 enum Reply {
     /// A rate limit, with the harness's own retry time if any.
     RateLimited(Option<DateTime<Utc>>),
-    /// Busy: a decline that leaves no lock.
+    /// Busy: at its concurrent session limit, which leaves no lock.
     Busy,
+    /// An empty completion: a failure that leaves no lock.
+    Empty,
     /// Signed out: an auth error before any output.
     SignedOut,
     /// Out of quota until the given reset.
@@ -79,7 +83,19 @@ impl SubscriptionBackend for Scripted {
             .unwrap_or(Reply::Text);
         match reply {
             Reply::RateLimited(retry_at) => Err(ExecError::RateLimited { retry_at }),
-            Reply::Busy => Err(ExecError::Busy("harness busy".into())),
+            Reply::Busy => Err(ExecError::Busy(
+                "every account for `public-chat-alias` is at its concurrent session limit".into(),
+            )),
+            Reply::Empty => Ok(futures::stream::iter(vec![
+                Ok(StreamEvent::MessageStart {
+                    id: None,
+                    model: None,
+                }),
+                Ok(StreamEvent::Stop {
+                    reason: "end_turn".into(),
+                }),
+            ])
+            .boxed()),
             Reply::QuotaExhausted(reset_at) => Err(ExecError::QuotaExhausted { reset_at }),
             Reply::SignedOut => Ok(futures::stream::iter(vec![
                 Ok(StreamEvent::MessageStart {
@@ -338,15 +354,153 @@ async fn all_targets_failed_names_the_earliest_lock() {
 async fn a_target_that_may_serve_now_removes_the_header() {
     let e = env(&[("a", ""), ("b", "")]);
     e.backend.set("a", Reply::RateLimited(None));
-    e.backend.set("b", Reply::Busy);
+    e.backend.set("b", Reply::Empty);
     let (st, hd, body) = ask(&e.h).await;
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), None);
-    // Again: `a` is skipped as locked, `b` is tried and declines again.
+    // Again: `a` is skipped as locked, `b` is tried and runs empty again.
     let (st, hd, body) = ask(&e.h).await;
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), None);
     assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (1, 2));
+}
+
+/// Every error row recorded so far, oldest first.
+fn errors(h: &Harness) -> Vec<ErrorEvent> {
+    let mut rows = h.db.recent_errors(100).unwrap();
+    rows.reverse();
+    rows
+}
+
+fn assert_session_limit(st: StatusCode, body: &str) {
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("overloaded_error"), "{body}");
+    assert!(
+        body.contains("concurrent session limit") && body.contains(MODEL),
+        "{body}"
+    );
+    assert!(!body.contains("every target failed"), "{body}");
+}
+
+/// 4c. Every account is busy (the router's own per-account session cap):
+///     the 503 is the router's own `session_limit`, never an upstream
+///     `all_targets_failed`, and it says to retry after the short busy floor
+///     on every chat dialect. Busy locks nothing, so each request tries every
+///     account again.
+#[tokio::test]
+async fn every_account_busy_is_a_local_session_limit_with_a_short_hint() {
+    let e = env(&[("work-1", ""), ("work-2", "")]);
+    e.backend.set("work-1", Reply::Busy);
+    e.backend.set("work-2", Reply::Busy);
+    let floor = pill_router_proxy::engine::BUSY_RETRY_FLOOR_SECS as u64;
+    assert!((1..=5).contains(&floor));
+    let paths = ["/v1/messages", "/v1/chat/completions", "/v1/responses"];
+    for (i, path) in paths.into_iter().enumerate() {
+        let (_, body) = chat_requests(MODEL)
+            .into_iter()
+            .find(|(p, _)| *p == path)
+            .unwrap();
+        let (st, hd, b) = e.h.post(path, body).await;
+        let body = String::from_utf8_lossy(&b).to_string();
+        assert_session_limit(st, &body);
+        assert!(!body.contains("work-"), "{path}: names no account: {body}");
+        assert_eq!(hint(&hd), Some((floor, floor * 1000)), "{path}: {body}");
+        let n = i + 1;
+        assert_eq!(
+            (e.backend.calls("work-1"), e.backend.calls("work-2")),
+            (n, n),
+            "{path}: no lock kept either from upstream"
+        );
+    }
+    let now = e.h.router.now();
+    for key in ["acct:work-1", "acct:work-2"] {
+        assert!(e.h.router.locks().get(key, now).is_none(), "{key} locked");
+    }
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), paths.len(), "{rows:?}");
+    for r in &rows {
+        assert_eq!(r.provenance, ErrorProvenance::Local, "{r:?}");
+        assert_eq!(r.kind, "session_limit", "{r:?}");
+        assert_eq!(r.status, Some(503), "{r:?}");
+        assert_eq!(r.target, None, "{r:?}");
+    }
+}
+
+/// 4d. Busy beside a real upstream failure stays `all_targets_failed`; the
+///     busy floor only joins the earliest-unlock time, under the usual rules.
+#[tokio::test]
+async fn busy_beside_an_upstream_failure_stays_all_targets_failed() {
+    let only_all_failed = |h: &Harness| {
+        let rows = errors(h);
+        let last = rows.last().expect("a row");
+        assert_eq!(last.provenance, ErrorProvenance::Upstream, "{rows:?}");
+        assert_eq!(last.kind, "all_targets_failed", "{rows:?}");
+        assert!(!rows.iter().any(|r| r.kind == "session_limit"), "{rows:?}");
+    };
+
+    // A quota exhaustion resetting in 40s: the busy floor is earlier.
+    let e = env(&[("a", ""), ("b", "")]);
+    let now = e.h.router.now();
+    e.backend.set("a", Reply::Busy);
+    e.backend
+        .set("b", Reply::QuotaExhausted(Some(now + secs(40))));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((2, 2000)));
+    only_all_failed(&e.h);
+    assert!(
+        e.h.router.locks().get("acct:a", now).is_none(),
+        "busy locks nothing"
+    );
+
+    // Busy tried after a rate limit (default 5s lock): still the floor.
+    let e = env(&[("a", ""), ("b", "")]);
+    e.backend.set("a", Reply::RateLimited(None));
+    e.backend.set("b", Reply::Busy);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), Some((2, 2000)));
+    only_all_failed(&e.h);
+
+    // An empty completion may serve now (unknown): no header at all.
+    let e = env(&[("a", ""), ("b", "")]);
+    e.backend.set("a", Reply::Busy);
+    e.backend.set("b", Reply::Empty);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), None);
+    only_all_failed(&e.h);
+}
+
+/// 4e. A busy account then one that serves: no error row at all.
+#[tokio::test]
+async fn busy_then_a_served_request_records_no_error() {
+    let e = env(&[("a", ""), ("b", "")]);
+    e.backend.set("a", Reply::Busy);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(hint(&hd), None);
+    assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (1, 1));
+    assert!(errors(&e.h).is_empty(), "{:?}", errors(&e.h));
+}
+
+/// 4f. An account the plan passed over (locked 7s) was not reached by this
+///     request: the busy rest is still the router's own `session_limit`, and
+///     the earliest of the busy floor and that lock is the hint.
+#[tokio::test]
+async fn busy_beside_a_plan_skipped_account_is_still_a_session_limit() {
+    let e = env(&[("a", ""), ("b", "")]);
+    e.h.router
+        .observe_rejection("acct:a", LockKind::Transient, Some(secs(7)), None, "429");
+    e.backend.set("b", Reply::Busy);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_session_limit(st, &body);
+    assert_eq!(hint(&hd), Some((2, 2000)));
+    assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (0, 1));
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].provenance, ErrorProvenance::Local);
+    assert_eq!(rows[0].kind, "session_limit");
 }
 
 /// An Anthropic stream that ends a genuine empty turn: `end_turn` with zero

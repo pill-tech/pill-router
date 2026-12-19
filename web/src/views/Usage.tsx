@@ -3,7 +3,7 @@ import { isDemo } from "../api/client"
 import type { Account, ApiProvider, ErrorsResponse, UsageGroup, UsageResponse, UsageSeries } from "../api/types"
 import { UsageChart, type UsageMetric } from "../components/UsageChart"
 import { Bar, BlockError, Empty, Loading, ReloadNotice, Seg, Skel, Stamp } from "../components/ui"
-import { capUsd, compact, pausedTitle, ratioPct, targetName, usd, when } from "../lib/format"
+import { capUsd, compact, errorKind, pausedTitle, ratioPct, targetName, usd, when } from "../lib/format"
 import { useNow, useResource } from "../lib/resource"
 
 type Window = "24" | "168" | "720"
@@ -272,7 +272,7 @@ export function Usage() {
                 <span className="t">
                   <b>{e.message}</b>
                   <span className="sub">
-                    {[e.model, e.target ? targetName(e.target, accts, provs) : null, e.kind].filter(Boolean).join(" · ")}
+                    {[e.model, e.target ? targetName(e.target, accts, provs) : null, errorKind(e.kind)].filter(Boolean).join(" · ")}
                   </span>
                 </span>
                 <span className="r num mu">{e.status ?? "—"}</span>

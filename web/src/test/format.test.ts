@@ -1,7 +1,14 @@
 import { describe, expect, test } from "vitest"
-import { bucketLabel, compareBuckets, httpOauthAllowed, scopeName, skipReason, until, usd } from "../lib/format"
+import { bucketLabel, compareBuckets, errorKind, httpOauthAllowed, scopeName, skipReason, until, usd } from "../lib/format"
 
 describe("format", () => {
+  test("error kinds read in plain words, session limit apart from quota", () => {
+    expect(errorKind("session_limit")).toBe("Session limit")
+    expect(errorKind("quota_exhausted")).toBe("Out of quota")
+    expect(errorKind("all_targets_failed")).toBe("All targets failed")
+    expect(errorKind("some_new_kind")).toBe("Some new kind")
+  })
+
   test("bucket labels read in plain words", () => {
     expect(bucketLabel("five_hour")).toBe("5 hour")
     expect(bucketLabel("seven_day")).toBe("Weekly")

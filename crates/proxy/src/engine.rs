@@ -76,6 +76,16 @@ pub const DEFAULT_TRANSIENT_LOCK_SECS: i64 = 5;
 /// (every account answers it the same way), so sweeping the whole pool only
 /// stalls the client; the targets themselves stay healthy and unlocked.
 pub const MAX_EMPTY_COMPLETION_ATTEMPTS: usize = 2;
+/// How soon a subscription account at its concurrent session limit
+/// ([`ExecError::Busy`]) counts as able to serve again, for the
+/// `Retry-After` of a local `503`. A `/v1` request never waits for a slot
+/// (it moves to the next account at once), and a slot frees only when
+/// another turn on that account ends, at no known time. The floor only has
+/// to stop a client retrying the busy pool within milliseconds: 2 seconds
+/// cuts such a loop by orders of magnitude yet stays under the backoff most
+/// SDKs use anyway, so a client honouring it loses little when a slot frees
+/// sooner.
+pub const BUSY_RETRY_FLOOR_SECS: i64 = 2;
 /// Most a non-streaming translated reply may hold in memory while the
 /// upstream stream is drained and assembled. Past it the request fails with a
 /// 502 instead of growing without bound.
@@ -5581,6 +5591,20 @@ fn account_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> Re
         .map_or(RetryAt::Unknown, RetryAt::At)
 }
 
+/// When a subscription account that answered [`ExecError::Busy`] (at its
+/// concurrent session limit) can serve `model` again: no sooner than
+/// [`BUSY_RETRY_FLOOR_SECS`] from now, nor before anything else holding it
+/// ([`account_retry_at`]) runs out. Busy sets no lock, so that is usually
+/// the floor itself; a target nothing brings back stays never.
+fn busy_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> RetryAt {
+    let floor = state.router.now() + ChronoDuration::seconds(BUSY_RETRY_FLOOR_SECS);
+    match account_retry_at(state, acct, model) {
+        RetryAt::At(t) => RetryAt::At(t.max(floor)),
+        RetryAt::Unknown => RetryAt::At(floor),
+        RetryAt::Never => RetryAt::Never,
+    }
+}
+
 /// When an attempted API provider can serve `upstream_model` again: once
 /// its provider-wide and per-model locks and that model's open breaker have
 /// all run out; unknown when none of them holds it.
@@ -5841,6 +5865,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // shape refusal: they count only if none came (each would refuse a
     // refused shape alike), so they join `retry` only at the final 503s.
     let mut cc_oauth_retry = RetryFloor::default();
+    // Targets whose only answer here was busy (at their concurrent session
+    // limit, the router's own cap): when every target the loop reached was,
+    // the final 503 is the router's own `session_limit`, not an upstream
+    // failure.
+    let mut busy_targets = 0usize;
     'tiers: for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
@@ -6054,19 +6083,29 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             }
                         }
                         // Only a failure that moves on (`Outcome::Next`)
-                        // gets here; its retry, if any, is behind us. A web
-                        // search's own failure dates it (never: no search
-                        // failure, such as an unsupported account type).
+                        // gets here; its retry, if any, is behind us, and
+                        // the reason its last attempt noted still stands.
+                        // A web search's own failure dates it (never: no
+                        // search failure, such as an unsupported account
+                        // type). A busy account (no lock) serves again once
+                        // a slot frees: counted from a short floor, never as
+                        // "may serve now", which would drop the hint.
+                        let busy = engine.attempt_fail() == Some(RouteSwitchReason::FailoverBusy);
                         let at = if search {
                             engine
                                 .search_tally
                                 .last_retry
                                 .take()
                                 .unwrap_or(RetryAt::Never)
+                        } else if busy {
+                            busy_retry_at(state, acct, &plan.model)
                         } else {
                             account_retry_at(state, acct, &plan.model)
                         };
                         tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry).note(at);
+                        // Busy on its only attempt: no failure of its own
+                        // (a blip retried into busy still failed first).
+                        busy_targets += usize::from(busy && !retried);
                         break;
                     }
                 }
@@ -6311,27 +6350,58 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         local_retry_after(&mut resp, retry.earliest(), state.router.now());
         return resp;
     }
-    record_error(
-        state,
-        caller,
-        ErrorProvenance::Upstream,
-        &plan.model,
-        None,
-        Some(503),
-        "all_targets_failed",
-        &last,
-    );
+    // Every target the failover loop reached was busy (the router's own
+    // per-account session cap) and none failed for its own reasons: the
+    // router's own `session_limit`, not an upstream failure. Targets the
+    // plan passed over were not reached here and only feed the hint below.
+    // Busy mixed with any other failure stays `all_targets_failed`.
+    let all_busy = busy_targets > 0 && busy_targets == considered;
+    if all_busy {
+        record_error(
+            state,
+            caller,
+            ErrorProvenance::Local,
+            &plan.model,
+            None,
+            Some(503),
+            "session_limit",
+            &format!(
+                "every target tried ({busy_targets}) is at its concurrent session limit; \
+                 last error: {last}"
+            ),
+        );
+    } else {
+        record_error(
+            state,
+            caller,
+            ErrorProvenance::Upstream,
+            &plan.model,
+            None,
+            Some(503),
+            "all_targets_failed",
+            &last,
+        );
+    }
     // Targets skipped by an out-of-credit breaker count as credit failures.
     let mut credit = *engine.credit.lock();
     credit.absorb_pool(state, &cfg, &plan);
     if credit.any() {
         return credit.response(client, &last);
     }
+    // The client text names only the model it asked for, never an account.
+    let message = if all_busy {
+        format!(
+            "every target for `{}` is at its concurrent session limit; retry shortly",
+            ctx.model
+        )
+    } else {
+        format!("every target failed; last error: {last}")
+    };
     let mut resp = error_response(
         client,
         StatusCode::SERVICE_UNAVAILABLE,
         "overloaded_error",
-        &format!("every target failed; last error: {last}"),
+        &message,
     );
     // The targets the plan passed over (only those that could run the
     // request's client-side tools, if it has any, and once one refused its

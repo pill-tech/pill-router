@@ -314,6 +314,31 @@ export const PROBE_ERROR_WORD: Record<ProbeErrorClass, string> = {
   unknown: "Other error",
 }
 
+/** Error ledger kinds (`/api/errors`) in plain words. */
+export const ERROR_KIND_WORD: Record<string, string> = {
+  session_limit: "Session limit",
+  all_targets_failed: "All targets failed",
+  no_capacity: "No capacity",
+  quota_exhausted: "Out of quota",
+  credit_exhausted: "Out of credit",
+  rate_limit: "Rate limited",
+  rate_limited: "Rate limited",
+  empty_completion: "Empty reply",
+  model_unsupported: "Model unsupported",
+  unknown_model: "Unknown model",
+  server_error: "Server error",
+  overloaded: "Overloaded",
+  transient: "Temporary failure",
+}
+
+/** An error kind in plain words; a kind this portal doesn't know yet reads as sentence-case words, never raw. */
+export function errorKind(kind: string): string {
+  const k = kind.trim().toLowerCase()
+  const word = Object.hasOwn(ERROR_KIND_WORD, k) ? ERROR_KIND_WORD[k] : undefined
+  if (word) return word
+  return k.replace(/_/g, " ").replace(/^\w/, (x) => x.toUpperCase())
+}
+
 /** A health reason in plain words; a code this portal doesn't know yet is never shown raw. */
 export function healthReason(code: string | null | undefined): string | null {
   if (!code) return null

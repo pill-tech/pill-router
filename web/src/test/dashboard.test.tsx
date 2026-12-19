@@ -881,6 +881,19 @@ describe("AC-5: usage over time", () => {
   })
 })
 
+describe("Usage: recent errors", () => {
+  test("a session limit is its own local kind in plain words", async () => {
+    render(<Usage />)
+    const row = (await screen.findByText("Every account is at its session limit")).closest(".err-row")
+    expect(row).not.toBeNull()
+    expect(row).toHaveTextContent("Local")
+    expect(row).toHaveTextContent("gemini-4-neon · Session limit")
+    expect(row).toHaveTextContent("503")
+    expect(row).not.toHaveTextContent("session_limit")
+    expect(row).not.toHaveTextContent("quota")
+  })
+})
+
 describe("Overview alerts", () => {
   test("the full alert list is one click away", async () => {
     const user = userEvent.setup()

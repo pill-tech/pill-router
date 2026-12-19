@@ -1990,6 +1990,7 @@ const ERRORS: ErrorEvent[] = [
   { ts: at(-0.35), provenance: "upstream", model: "gpt-6-astra", target: "api:azure-openai", status: 500, kind: "server_error", message: "Upstream returned 500 Internal Server Error" },
   { ts: at(-1.2), provenance: "upstream", model: "claude-opus-5-5", target: "acct:cc-max-2", status: 429, kind: "rate_limit", message: "5-hour limit reached; failed over to Claude Max #3" },
   { ts: at(-2.6), provenance: "upstream", model: "claude-opus-5-5", target: "api:anthropic-api", status: 529, kind: "overloaded", message: "Overloaded; retried after 2s" },
+  { ts: at(-4.4), provenance: "local", model: "gemini-4-neon", target: null, status: 503, kind: "session_limit", message: "Every account is at its session limit" },
   { ts: at(-5.1), provenance: "local", model: "gemini-4-neon", target: "acct:ag-ultra-2", status: null, kind: "validation_required", message: "Account needs verification; skipped" },
   { ts: at(-9.8), provenance: "local", model: "claude-sonnet-5-5", target: null, status: 400, kind: "invalid_request", message: "Unknown model alias `sonet`" },
 ]
