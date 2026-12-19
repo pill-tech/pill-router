@@ -192,6 +192,30 @@ fn methods_of(path: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// How many times `method` reached the mock servers logging to `path`.
+fn count_of(path: &std::path::Path, method: &str) -> usize {
+    methods_of(path).iter().filter(|m| *m == method).count()
+}
+
+/// The `--mock-ag-hold` file of `e`: probes hold `session/new` until it
+/// exists.
+fn hold_file(e: &Env) -> PathBuf {
+    e.data_dir().join("ag-hold")
+}
+
+/// Wait until `ready` holds, checking every 20 ms. The deadline only ends a
+/// test whose signal never comes: no assertion depends on how long it took.
+async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never saw {what} within 60 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// A poller loop holding `poller` for Antigravity.
 fn loop_with(e: &Env, poller: AntigravityPoller) -> Arc<pill_router_acp::PollerLoop> {
     let mut reg = pill_router_acp::PollerRegistry::new();
@@ -491,7 +515,9 @@ fn e_missing_bin() -> String {
 
 /// Catalog probes take the poller loop's probe slots like quota polls do,
 /// so a catalog pass running next to a quota pass never makes a quota poll
-/// wait out its budget behind catalog probes.
+/// wait out its budget behind catalog probes: catalog probes held at
+/// `session/new` keep both slots for longer than a quota poll's whole
+/// budget, and once released every quota poll still answers within it.
 #[tokio::test]
 async fn a_catalog_pass_next_to_a_quota_pass_never_times_a_quota_poll_out() {
     let ids: Vec<String> = (0..4).map(|i| format!("c{i}")).collect();
@@ -500,16 +526,30 @@ async fn a_catalog_pass_next_to_a_quota_pass_never_times_a_quota_poll_out() {
     for id in &refs {
         store(&e, id);
     }
-    use_agy_probe(&e, QUOTA_LOG, &["--mock-ag-delay-ms", "1000"]);
+    let hold = hold_file(&e);
+    let hold_arg = hold.display().to_string();
+    let methods = use_agy_probe(&e, QUOTA_LOG, &["--mock-ag-hold", &hold_arg]);
     let lp = Arc::new(poll_loop(&e));
     lp.set_poll_timeout(std::time::Duration::from_millis(100));
-    // Room for one probe (1 s plus spawning), not for one queued behind
-    // catalog probes on the poller's own slots.
-    lp.set_antigravity_poll_timeout(std::time::Duration::from_millis(3000));
+    // Ample for one probe that is not held; shorter than the hold below.
+    let budget = std::time::Duration::from_secs(10);
+    lp.set_antigravity_poll_timeout(budget);
     let sync = catalog_sync_on(&e, lp.clone());
 
+    // The catalog pass first, until its probes hold both slots.
     let all = pill_router_acp::RefreshScope::default();
-    let (health, s) = tokio::join!(lp.poll_accounts(None, false), sync.refresh(&all));
+    let catalog = sync.refresh(&all);
+    tokio::pin!(catalog);
+    tokio::select! {
+        s = &mut catalog => panic!("the catalog pass ended with its probes held: {s:?}"),
+        () = wait_until("two held catalog probes", || count_of(&methods, "session/new") >= 2) => {}
+    }
+    // Then the quota pass, queued behind them for longer than its budget.
+    let release = async {
+        tokio::time::sleep(budget + std::time::Duration::from_millis(500)).await;
+        std::fs::write(&hold, "").unwrap();
+    };
+    let (health, s, ()) = tokio::join!(lp.poll_accounts(None, false), &mut catalog, release);
     let s = s.unwrap();
     assert_eq!(health.len(), 4);
     for h in &health {
@@ -529,38 +569,40 @@ async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() 
     let e = ag_env(&["ag1"]);
     store(&e, "ag1");
     add_api_provider(&e).await;
-    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-delay-ms", "2000"]);
+    // The probe holds `session/new` until the hold file is written below.
+    let hold = hold_file(&e);
+    let hold_arg = hold.display().to_string();
+    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-hold", &hold_arg]);
     let sync = Arc::new(catalog_sync_with(&e, probe_only_poller(&e)));
 
     let full = {
         let sync = sync.clone();
         tokio::spawn(async move { sync.refresh_background().await })
     };
-    // Let the probe start: the full pass's API list is already stored.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The probe is held, and the full pass's API list is stored without
+    // waiting for it.
+    wait_until("the held probe", || count_of(&methods, "session/new") == 1).await;
+    wait_until("the full pass's API list", || {
+        rows_of(&e, "api1") == [("poll".to_string(), "api-m1".to_string())]
+    })
+    .await;
     assert!(!full.is_finished(), "the probe should still be running");
-    assert_eq!(
-        rows_of(&e, "api1"),
-        vec![("poll".to_string(), "api-m1".to_string())]
-    );
-    // Then ask for the API providers only: no wait on the probe.
-    let started = std::time::Instant::now();
-    let scoped = sync
-        .refresh(&pill_router_acp::RefreshScope {
+    // Then ask for the API providers only: it ends while the probe is held.
+    let scoped = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        sync.refresh(&pill_router_acp::RefreshScope {
             source_kind: Some(pill_router_core::catalog::DiscoveredSourceKind::ApiProvider),
             source_id: None,
-        })
-        .await
-        .unwrap();
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(1000),
-        "a scope without probes waited {:?}",
-        started.elapsed()
-    );
+        }),
+    )
+    .await
+    .expect("a scope without probes waited on the held probe")
+    .unwrap();
     assert!(scoped.errors.is_empty(), "{scoped:?}");
     assert_eq!(scoped.refreshed_sources.len(), 1, "{scoped:?}");
     assert_eq!(scoped.refreshed_sources[0].source_id, "api1");
     assert!(!full.is_finished(), "the probe should still be running");
+    std::fs::write(&hold, "").unwrap();
     let s = full.await.unwrap();
     assert!(s.errors.is_empty(), "{s:?}");
     assert_eq!(s.refreshed_sources.len(), 2, "{s:?}");

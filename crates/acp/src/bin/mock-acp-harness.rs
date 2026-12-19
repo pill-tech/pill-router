@@ -113,6 +113,9 @@
 //! server's debug log). If they contain `Launching browser login flow`,
 //! `session/new` is never answered (the server waits for a browser login);
 //! the same for `__hang__` (a server that never finishes starting).
+//! `--mock-ag-hold <file>` holds `session/new` until that file exists (a
+//! server a test releases on its own signal, not after a set time; given up
+//! after two minutes so a forgotten hold never leaks a process).
 //! `--mock-ag-delay-ms <n>` waits that long on `session/new` before logging
 //! and answering (a slow server), and `--mock-switch-delay-ms <n>` that long
 //! before answering each `session/set_config_option` on the model option (a
@@ -373,6 +376,7 @@ fn main() {
     let session_delay = flag("--mock-ag-delay-ms")
         .and_then(|v| v.parse::<u64>().ok())
         .map(std::time::Duration::from_millis);
+    let session_hold = flag("--mock-ag-hold").map(PathBuf::from);
     let switch_delay = flag("--mock-switch-delay-ms")
         .and_then(|v| v.parse::<u64>().ok())
         .map(std::time::Duration::from_millis);
@@ -478,6 +482,13 @@ fn main() {
                 send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
             }
             "session/new" => {
+                if let Some(hold) = &session_hold {
+                    let started = std::time::Instant::now();
+                    while !hold.exists() && started.elapsed() < std::time::Duration::from_secs(120)
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
                 if let Some(d) = session_delay {
                     std::thread::sleep(d);
                 }
