@@ -15,14 +15,16 @@ caller="$PWD"
 cd "$(dirname "$0")/.."
 
 # A single `|` or `|&` (not the second bar of `||`), optional `command` / VAR=x
-# prefixes, then `head` followed by a non-word character or the end of the line, or
-# a grep, egrep or fgrep (`\grep` too) that may stop early: -q/-l/-L/-m in any
-# short-option cluster or position, or --quiet/--silent/--max-count/
-# --files-with-matches/--files-without-match. Options are read only up to the next
-# `|`, `;`, `&`, `)` or backquote, so the `-eq` of `[ "$(... grep -c x)" -eq 0 ]` is
+# prefixes and an optional `/path/`, then `head` followed by a non-word character or
+# the end of the line, or a grep, egrep or fgrep (`\grep` too) that may stop early:
+# -q/-l/-L/-m in any short-option cluster or position, or --quiet/--silent/
+# --max-count/--files-with-matches/--files-without-match. Options are read up to the
+# next `|`, `;`, `&`, unmatched `)` or backquote, crossing one level of `(...)`, so
+# `grep "$(printf x)" -q` is caught and the `-eq` of `[ "$(... grep -c x)" -eq 0 ]` is
 # not taken for grep's. This is a line check: it cannot see `sed 1q`, `awk ...exit`,
-# a reader inside `{ ...; }`, or a pipeline split over several lines.
-PATTERN='(^|[^|])\|&?[[:space:]]*(command[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(head([^[:alnum:]_.-]|$)|\\?[ef]?grep[[:space:]]([^|;&)`]*[[:space:]])?-(-quiet|-silent|-max-count|-files-with(out)?-match(es)?|[[:alnum:]]*[qlmL]))'
+# a reader inside `{ ...; }`, a pipeline split over several lines, an option after a
+# backquoted argument (grep "`x`" -q) or after a nested $(...$(...)...).
+PATTERN='(^|[^|])\|&?[[:space:]]*(command[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:]|;&()]*/)?(head([^[:alnum:]_.-]|$)|\\?[ef]?grep[[:space:]](([^|;&)`]|\([^|;&()]*\))*[[:space:]])?-(-quiet|-silent|-max-count|-files-with(out)?-match(es)?|[[:alnum:]]*[qlmL]))'
 
 # matches LINE: 0 match, 1 none; anything else is an error.
 matches() {

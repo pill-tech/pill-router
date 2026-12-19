@@ -18,3 +18,9 @@ n=$(cmd | grep -c x) && test "$n" -le 2
 cmd | headless
 cmd | head-start --now
 cmd | grep text >/dev/null
+[ "`cmd | grep -c x`" -eq 0 ]
+[ "$(cmd | grep -c x)" -eq "$(echo 0)" ]
+cmd | /usr/bin/grep -c x
+cmd | ./headless
+cmd | grep -o "$(printf x)" | sort
+cmd | ./scripts/head-start.sh
