@@ -5540,11 +5540,16 @@ fn empty_completion_response(
     attempts: usize,
     last: &str,
 ) -> Response {
-    let targets = if attempts == 1 { "target" } else { "targets" };
-    let msg = format!(
-        "upstream returned an empty completion on {attempts} {targets}; \
-         not trying further targets (last: {last})"
-    );
+    // Below the cap one target was tried and any others were passed over:
+    // nothing was cut short, so the text never says so.
+    let msg = if attempts == 1 {
+        format!("upstream returned an empty completion on 1 target (last: {last})")
+    } else {
+        format!(
+            "upstream returned an empty completion on {attempts} targets; \
+             not trying further targets (last: {last})"
+        )
+    };
     record_error(
         state,
         caller,

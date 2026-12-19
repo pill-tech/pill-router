@@ -18,11 +18,11 @@ use pill_router_core::usage::ErrorProvenance;
 use pill_router_core::{AccountConfig, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::engine::MAX_EMPTY_COMPLETION_ATTEMPTS;
 use pill_router_proxy::{
-    BreakerState, CanonicalRequest, CanonicalStream, ExecContext, ExecError, ProviderHealth,
-    StreamEvent, SubscriptionBackend, Usage,
+    BreakerState, CanonicalRequest, CanonicalStream, CreditWarningKind, ExecContext, ExecError,
+    ProviderHealth, StreamEvent, SubscriptionBackend, Usage,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const OPUS: &str = "claude-opus-5-5";
@@ -845,7 +845,7 @@ async fn a_single_target_empty_completion_is_a_non_retryable_502() {
         let body = String::from_utf8_lossy(&body).into_owned();
         assert_empty_502(&h, st.as_u16(), &headers, &body);
         assert!(
-            body.contains("empty completion on 1 target;"),
+            body.contains("empty completion on 1 target (last: "),
             "stream={stream}: {body}"
         );
         assert_eq!(solo_rec.count(), 1, "stream={stream}");
@@ -952,6 +952,258 @@ async fn an_empty_completion_beside_a_rate_limit_stays_a_retryable_503() {
             );
         }
     }
+}
+
+/// What [`ScriptedAcp`] answers on one call.
+#[derive(Clone, Copy)]
+enum Step {
+    Text,
+    Empty,
+    /// A rate limit naming a retry this many milliseconds away: a short
+    /// transient lock, so a sticky account waits it out and retries once.
+    RateLimitedMs(i64),
+}
+
+/// Harness backend answering each call with the next scripted [`Step`]
+/// (text once the script runs out).
+#[derive(Clone, Default)]
+struct ScriptedAcp {
+    steps: Arc<Mutex<VecDeque<Step>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl ScriptedAcp {
+    fn push(&self, steps: &[Step]) {
+        self.steps.lock().unwrap().extend(steps.iter().copied());
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl SubscriptionBackend for ScriptedAcp {
+    async fn execute(
+        &self,
+        account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        self.calls.lock().unwrap().push(account.id.clone());
+        let step = self.steps.lock().unwrap().pop_front().unwrap_or(Step::Text);
+        let start = Ok(StreamEvent::MessageStart {
+            id: None,
+            model: None,
+        });
+        let stop = Ok(StreamEvent::Stop {
+            reason: "end_turn".into(),
+        });
+        let evs: Vec<Result<StreamEvent, ExecError>> = match step {
+            Step::RateLimitedMs(ms) => {
+                return Err(ExecError::RateLimited {
+                    retry_at: Some(chrono::Utc::now() + chrono::Duration::milliseconds(ms)),
+                });
+            }
+            Step::Empty => vec![start, stop],
+            Step::Text => vec![
+                start,
+                Ok(StreamEvent::TextDelta {
+                    text: format!("via acp {}", account.id),
+                }),
+                Ok(StreamEvent::Usage {
+                    usage: Usage {
+                        input_tokens: 4,
+                        output_tokens: 3,
+                        ..Default::default()
+                    },
+                }),
+                stop,
+            ],
+        };
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
+#[tokio::test]
+async fn a_sticky_blip_retried_into_an_empty_completion_stays_a_retryable_503() {
+    // A pool narrowed to one account, which this session is pinned to.
+    let toml = format!(
+        r#"
+        [[accounts]]
+        id = "a"
+        provider = "claude_code"
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        "#
+    );
+    let backend = ScriptedAcp::default();
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            backend: Some(Arc::new(backend.clone())),
+            ..Default::default()
+        },
+    );
+    let (st, _, body) = chat(&h).await;
+    assert_eq!(st, 200, "{body}");
+    // The account fails fast on a short transient lock, is waited out and
+    // retried once (it is sticky), then runs empty. Its first failure was
+    // no empty completion, so the request is not all-empty: the retryable
+    // every-target-failed 503, never the terminal empty-completion 502.
+    backend.push(&[Step::RateLimitedMs(300), Step::Empty]);
+    let (st, headers, body) = chat(&h).await;
+    assert_eq!(st, 503, "{body}");
+    assert!(body.contains("every target failed"), "{body}");
+    assert!(headers.get("x-should-retry").is_none(), "{headers:?}");
+    assert_eq!(backend.calls(), ["a", "a", "a"], "one warm retry");
+    let errors = h.db.recent_errors(20).unwrap();
+    assert!(
+        errors.iter().any(|e| e.kind == "all_targets_failed"
+            && e.status == Some(503)
+            && e.provenance == ErrorProvenance::Upstream),
+        "{errors:?}"
+    );
+    // The retry's own empty completion is still on the account's row.
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.target.as_deref() == Some("acct:a") && e.kind == "empty_completion"),
+        "{errors:?}"
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.target.is_none() && e.kind == "empty_completion"),
+        "{errors:?}"
+    );
+    assert!(!errors.iter().any(|e| e.status == Some(502)), "{errors:?}");
+}
+
+/// Neither the header nor the text of the out-of-credit `503` appears.
+fn assert_no_credit_answer(headers: &HeaderMap, body: &str) {
+    assert!(headers.get("x-pill-router-error").is_none(), "{headers:?}");
+    assert!(
+        headers.get("x-pill-router-upstream-status").is_none(),
+        "{headers:?}"
+    );
+    assert!(!body.contains("upstream_credit_exhausted"), "{body}");
+    assert!(!body.contains("out of credit"), "{body}");
+}
+
+#[tokio::test]
+async fn running_empty_beside_a_provider_passed_over_out_of_credit_is_still_the_502() {
+    let (broke, broke_rec) = api_with(ApiReply::Good("broke")).await;
+    let (empty, empty_rec) = api_with(ApiReply::Empty).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "broke"
+        dialect = "anthropic_messages"
+        base_url = "{broke}"
+        priority = 0
+        [[api_providers]]
+        id = "empty"
+        dialect = "anthropic_messages"
+        base_url = "{empty}"
+        priority = 1
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "api_provider_pool", providers = ["broke", "empty"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("broke", "sk-test-broke-000000001");
+    h.add_key("empty", "sk-test-empty-000000001");
+    // `broke` is out of credit: its breaker is open, so it is passed over
+    // and never tried.
+    let cfg = h.state.config.current();
+    let p = cfg.api_provider("broke").unwrap();
+    let model = p.upstream_model(OPUS);
+    h.state.pool.record_credit_warning(
+        "broke",
+        CreditWarningKind::Exhausted,
+        model,
+        "insufficient credit",
+        Some(402),
+    );
+    h.state.pool.trip_credit_breaker(p, model, None);
+    assert!(h.state.pool.credit_signal("broke", model).is_some());
+    let path = "/v1/messages";
+    for stream in [true, false] {
+        let (st, headers, body) = h.post(path, request(path, stream)).await;
+        let body = String::from_utf8_lossy(&body).into_owned();
+        // The only target tried ran empty: the non-retryable 502 wins over
+        // the retryable out-of-credit 503, which would only bring the same
+        // request back to the same empty answer.
+        assert_empty_502(&h, st.as_u16(), &headers, &body);
+        assert_no_credit_answer(&headers, &body);
+        assert!(
+            body.contains("empty completion on 1 target (last: "),
+            "stream={stream}: {body}"
+        );
+    }
+    assert_eq!((broke_rec.count(), empty_rec.count()), (0, 2));
+}
+
+#[tokio::test]
+async fn a_target_skipped_after_the_empty_one_never_names_its_skip_in_the_502() {
+    let (empty, empty_rec) = api_with(ApiReply::EmptyWithId("req_01lone")).await;
+    let (tripped, tripped_rec) = api_with(ApiReply::Good("tripped")).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "empty"
+        dialect = "anthropic_messages"
+        base_url = "{empty}"
+        priority = 0
+        [[api_providers]]
+        id = "tripped"
+        dialect = "anthropic_messages"
+        base_url = "{tripped}"
+        priority = 1
+        [[models]]
+        model = "{OPUS}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "api_provider_pool", providers = ["empty", "tripped"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("empty", "sk-test-empty-000000001");
+    h.add_key("tripped", "sk-test-tripped-000000001");
+    // `tripped`'s breaker is open: the pool refuses it once `empty` has run
+    // empty, and that refusal becomes the loop's last error.
+    let cfg = h.state.config.current();
+    let p = cfg.api_provider("tripped").unwrap();
+    let model = p.upstream_model(OPUS);
+    for _ in 0..p.breaker.failure_threshold.max(1) {
+        h.state.pool.record_failure(p, model);
+    }
+    assert_eq!(
+        h.state.pool.breaker_state("tripped", model),
+        BreakerState::Open
+    );
+    let path = "/v1/messages";
+    let (st, headers, body) = h.post(path, request(path, true)).await;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_empty_502(&h, st.as_u16(), &headers, &body);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let msg = v["error"]["message"].as_str().unwrap();
+    // The 502 quotes the empty reply, never the skip after it.
+    assert!(
+        msg.contains("(last: empty completion from upstream (")
+            && msg.ends_with("request_id=req_01lone))"),
+        "{msg}"
+    );
+    for skip in ["skipped", "BREAKER_OPEN", "tripped"] {
+        assert!(!msg.contains(skip), "{skip} in {msg}");
+    }
+    assert_eq!((empty_rec.count(), tripped_rec.count()), (1, 0));
 }
 
 #[tokio::test]
