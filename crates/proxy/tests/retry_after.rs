@@ -20,7 +20,7 @@ use common::*;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
-use pill_router_core::routing::LockKind;
+use pill_router_core::routing::{AffinityDecision, LockKind, SessionKey, SessionKeySource};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{
     AccountConfig, CoreError, CoreResult, CredentialRefresher, ManualClock, OAuthCredential,
@@ -1209,12 +1209,19 @@ async fn an_http_oauth_compaction_decline_keeps_a_skipped_providers_hint() {
 /// providers `apis` (`(id, dialect, extra TOML)`, each keyed, none reached)
 /// in a second tier, on a manual clock at noon UTC.
 fn oauth_decline_env(with_b: bool, apis: &[(&str, &str, &str)]) -> Env {
+    oauth_decline_env_with("", with_b, apis)
+}
+
+/// [`oauth_decline_env`] with top-level TOML tables `top` (such as
+/// `[affinity]`) first.
+fn oauth_decline_env_with(top: &str, with_b: bool, apis: &[(&str, &str, &str)]) -> Env {
     let noon = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
     let clock = ManualClock::new(noon.and_utc());
     let backend = Arc::new(Scripted::default());
     *backend.clock.lock() = Some(clock.clone());
     let mut toml = format!(
         r#"
+        {top}
         [pollers]
         anthropic_base_url = "{UNREACHABLE}"
         [[accounts]]
@@ -1406,6 +1413,108 @@ async fn a_tried_api_decline_keeps_a_skipped_providers_hint() {
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), Some((30, 30000)), "{body}");
     let rows = errors(&h);
+    let last = rows.last().expect("a row");
+    assert_eq!(last.kind, "compaction_unsupported", "{rows:?}");
+    assert_eq!(
+        last.message, "every target tried (1) declined compaction before any upstream call",
+        "{rows:?}"
+    );
+}
+
+/// A compaction body with one client-side function tool.
+fn compact_with_tools() -> Value {
+    json!({
+        "model": MODEL,
+        "input": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "type": "function",
+            "name": "lookup",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+        }]
+    })
+}
+
+/// 4l. The client-side-tools `no_capacity` 503 drops a passed-over target
+///     that cannot take compaction too: with only ACP-only `b` planned (it
+///     cannot run the tools), Claude Code HTTP OAuth `a`, locked 30s, could
+///     run them but would only decline the compaction: no hint. Beside an
+///     OpenAI Responses provider `p` locked 30s (with `a` locked only 10s),
+///     the hint is `p`'s 30.
+#[tokio::test]
+async fn a_tools_compaction_503_counts_only_targets_that_can_compact() {
+    let e = oauth_decline_env(true, &[]);
+    lock_for(&e.h, "acct:a", 30);
+    let (st, hd, b) =
+        e.h.post("/v1/responses/compact", compact_with_tools())
+            .await;
+    let body = String::from_utf8_lossy(&b).to_string();
+    assert_no_capacity(st, &body);
+    assert!(body.contains("with client-side `tools`"), "{body}");
+    assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(
+        (e.backend.calls("a"), e.backend.calls("b")),
+        (0, 0),
+        "no harness call"
+    );
+
+    let e = oauth_decline_env(true, &[("p", "openai_responses", "")]);
+    lock_for(&e.h, "acct:a", 10);
+    lock_for(&e.h, &format!("api:p:{MODEL}"), 30);
+    let (st, hd, b) =
+        e.h.post("/v1/responses/compact", compact_with_tools())
+            .await;
+    let body = String::from_utf8_lossy(&b).to_string();
+    assert_no_capacity(st, &body);
+    assert!(body.contains("with client-side `tools`"), "{body}");
+    assert_eq!(hint(&hd), Some((30, 30000)), "{body}");
+}
+
+/// 4l'. A sticky lead that stays locked past the wait budget and cannot
+///      take compaction is no retry time either: session pinned to Claude
+///      Code `b`, locked 1s (within a 1.5s budget, so the plan waits on it;
+///      the router's clock stands still, so the lock outlasts the wait),
+///      beside `a`'s decline. No hint, as when `a` alone declined.
+#[tokio::test]
+async fn a_sticky_lead_locked_past_the_wait_that_cannot_compact_gives_no_hint() {
+    let e = oauth_decline_env_with("[affinity]\nshort_lock_wait_ms = 1500\n", true, &[]);
+    let session = SessionKey {
+        value: "pinned-compaction".into(),
+        source: SessionKeySource::Header,
+        field: "x-claude-code-session-id".into(),
+    };
+    e.h.router.bind(MODEL, &session, "acct:b");
+    lock_for(&e.h, "acct:b", 1);
+    let plan =
+        e.h.router
+            .plan_readonly(&e.h.state.config.current(), MODEL, Some(&session))
+            .unwrap();
+    assert!(
+        matches!(&plan.affinity, AffinityDecision::WaitThenUse { target, .. } if target == "acct:b"),
+        "{:?}",
+        plan.affinity
+    );
+
+    let (path, body) = chat_requests(MODEL)
+        .into_iter()
+        .find(|(p, _)| *p == "/v1/responses/compact")
+        .unwrap();
+    let (st, hd, b) =
+        e.h.post_with(
+            path,
+            body,
+            &[("x-claude-code-session-id", "pinned-compaction")],
+        )
+        .await;
+    let body = String::from_utf8_lossy(&b).to_string();
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(
+        (e.backend.calls("a"), e.backend.calls("b")),
+        (0, 0),
+        "no harness call"
+    );
+    // `b` was never attempted: only `a`'s decline counts.
+    let rows = errors(&e.h);
     let last = rows.last().expect("a row");
     assert_eq!(last.kind, "compaction_unsupported", "{rows:?}");
     assert_eq!(
