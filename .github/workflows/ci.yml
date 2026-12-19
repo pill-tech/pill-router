@@ -139,15 +139,11 @@ jobs:
           shellcheck --version
           shellcheck -s sh install.sh docker/entrypoint.sh
           shellcheck scripts/render-homebrew-formula.sh scripts/test-packaging.sh scripts/test-docker.sh \
-            scripts/check-commit-identity.sh scripts/test-commit-identity.sh
-          # Under pipefail, `cmd | grep -q` fails at random: grep exits on the first
-          # match and cmd dies of SIGPIPE (141). Capture the output first instead.
-          if grep -nE '\|[[:space:]]*grep[[:space:]]+(-[[:alnum:]]+[[:space:]]+)*-[[:alnum:]]*q' \
-            scripts/test-packaging.sh scripts/test-docker.sh scripts/check-commit-identity.sh \
-            scripts/test-commit-identity.sh; then
-            echo "::error::pipe into grep -q under pipefail (SIGPIPE flake); capture the output first"
-            exit 1
-          fi
+            scripts/check-commit-identity.sh scripts/test-commit-identity.sh scripts/check-pipefail-readers.sh
+      - name: No early-exit readers under pipefail
+        run: |
+          scripts/check-pipefail-readers.sh --self-test
+          scripts/check-pipefail-readers.sh
       - name: Installer and formula tests
         run: REQUIRE_RUBY=1 scripts/test-packaging.sh
       - name: Commit identity guard tests
