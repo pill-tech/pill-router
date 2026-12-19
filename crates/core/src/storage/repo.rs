@@ -2036,14 +2036,15 @@ impl Database {
     /// Failures per UTC hour and `{client, model, kind}` over the `hours`
     /// hours ending with the current one (clamped to
     /// 1..=[`ERROR_ROLLUP_MAX_HOURS`]), at most [`ERROR_ROLLUP_MAX_ROWS`]
-    /// groups.
+    /// groups. Past the cap the oldest hours go first, and `since` moves up
+    /// to the oldest hour counted in full.
     pub fn error_rollup(&self, now: DateTime<Utc>, hours: u32) -> CoreResult<ErrorRollup> {
         let hours = hours.clamp(1, ERROR_ROLLUP_MAX_HOURS);
         let since = floor_hour(now) - chrono::Duration::hours(i64::from(hours) - 1);
         // `ts` is RFC 3339 UTC whose fraction is optional: an hour's rows all
         // sort at or after its `HH:00:00+00:00` (`.` and `+` follow the
         // seconds), and its first 13 characters name the hour.
-        let (rows, truncated) = self.with(|c| {
+        let (rows, cut_hour) = self.with(|c| {
             let mut st = c.prepare(
                 "SELECT substr(ts, 1, 13) AS hour, client, model, kind, COUNT(*) AS n
                  FROM error_events WHERE ts >= ?1
@@ -2068,15 +2069,17 @@ impl Database {
                 },
             )?;
             let mut rows: Vec<ErrorRollupRow> = it.collect::<rusqlite::Result<_>>()?;
-            let truncated = rows.len() > ERROR_ROLLUP_MAX_ROWS;
+            // Newest hour first, so the cut takes the oldest hours, and the
+            // hour of the first row cut is partial at best.
+            let cut_hour = rows.get(ERROR_ROLLUP_MAX_ROWS).map(|r| r.hour);
             rows.truncate(ERROR_ROLLUP_MAX_ROWS);
-            Ok((rows, truncated))
+            Ok((rows, cut_hour))
         })?;
         Ok(ErrorRollup {
             hours,
-            since,
+            since: cut_hour.map_or(since, |h| h + chrono::Duration::hours(1)),
             rows,
-            truncated,
+            truncated: cut_hour.is_some(),
         })
     }
 }
@@ -2497,21 +2500,72 @@ mod tests {
 
     #[test]
     fn error_rollup_caps_its_groups() {
-        let (db, _) = setup();
-        let now = Utc::now();
-        db.tx(|tx| {
-            for i in 0..(ERROR_ROLLUP_MAX_ROWS + 5) {
-                tx.execute(
-                    "INSERT INTO error_events(ts, provenance, model, kind, message, client) VALUES (?1,'local',?2,'unknown_model','m','other')",
-                    params![ts(now), format!("m-{i}")],
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        let r = db.error_rollup(now, 1).unwrap();
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let now = at("2026-12-19T10:30:00Z");
+        // `(ts, model, copies)`, one group per model.
+        let rollup = |groups: &[(String, String, usize)], hours: u32| {
+            let (db, _) = setup();
+            db.tx(|tx| {
+                for (t, model, n) in groups {
+                    for _ in 0..*n {
+                        tx.execute(
+                            "INSERT INTO error_events(ts, provenance, model, kind, message, client) VALUES (?1,'local',?2,'unknown_model','m','other')",
+                            params![ts(at(t)), model],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            db.error_rollup(now, hours).unwrap()
+        };
+        let groups = |t: &str, prefix: &str, n: usize, copies: usize| {
+            (0..n)
+                .map(|i| (t.to_string(), format!("{prefix}-{i}"), copies))
+                .collect::<Vec<_>>()
+        };
+        let h9 = at("2026-12-19T09:00:00Z");
+        let h10 = at("2026-12-19T10:00:00Z");
+
+        // Under the cap: `since` is the window's start.
+        let r = rollup(&groups("2026-12-19T09:10:00Z", "a", 3, 1), 3);
+        assert!(!r.truncated);
+        assert_eq!(r.since, at("2026-12-19T08:00:00Z"));
+
+        // The cut falls inside 09:00: the current hour is whole, 09:00 keeps
+        // only its busiest group, and 08:00 is gone.
+        let mut g = groups("2026-12-19T10:05:00Z", "now", ERROR_ROLLUP_MAX_ROWS - 1, 1);
+        g.push(("2026-12-19T09:05:00Z".into(), "busy".into(), 3));
+        g.extend(groups("2026-12-19T09:06:00Z", "quiet", 2, 1));
+        g.extend(groups("2026-12-19T08:06:00Z", "old", 2, 5));
+        let r = rollup(&g, 3);
         assert!(r.truncated);
         assert_eq!(r.rows.len(), ERROR_ROLLUP_MAX_ROWS);
+        assert_eq!(r.since, h10);
+        assert_eq!(
+            r.rows.iter().filter(|x| x.hour == h10).count(),
+            ERROR_ROLLUP_MAX_ROWS - 1
+        );
+        let last = r.rows.last().unwrap();
+        assert_eq!((last.hour, last.model.as_deref()), (h9, Some("busy")));
+        assert!(r.rows.iter().all(|x| x.hour >= h9));
+
+        // The cut falls on an hour's edge: every returned hour is whole.
+        let mut g = groups("2026-12-19T10:05:00Z", "now", ERROR_ROLLUP_MAX_ROWS, 1);
+        g.extend(groups("2026-12-19T09:05:00Z", "old", 1, 1));
+        let r = rollup(&g, 3);
+        assert!(r.truncated);
+        assert_eq!(r.since, h10);
+        assert!(r.rows.iter().all(|x| x.hour == h10));
+
+        // Even the current hour was cut: no hour is whole.
+        let r = rollup(
+            &groups("2026-12-19T10:05:00Z", "now", ERROR_ROLLUP_MAX_ROWS + 5, 1),
+            1,
+        );
+        assert!(r.truncated);
+        assert_eq!(r.rows.len(), ERROR_ROLLUP_MAX_ROWS);
+        assert_eq!(r.since, at("2026-12-19T11:00:00Z"));
     }
 
     #[test]

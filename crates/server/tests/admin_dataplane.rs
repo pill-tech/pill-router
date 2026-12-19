@@ -75,26 +75,52 @@ async fn errors_api_names_the_client_and_rolls_up_by_hour() {
         "{}",
         r.text
     );
-    let rows = rollup["rows"].as_array().unwrap();
-    let row = rows
+    // The two 404s may straddle a UTC hour: sum the group over its hours.
+    let rows: Vec<_> = rollup["rows"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|x| x["kind"] == "unknown_model")
-        .unwrap_or_else(|| panic!("{}", r.text));
-    assert_eq!(row["client"], "codex-cli");
-    assert_eq!(row["model"], "no-such-model");
-    assert_eq!(row["count"], 2);
-    assert!(
-        row["hour"].as_str().unwrap().ends_with(":00:00Z"),
-        "{}",
-        r.text
-    );
-    let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
-    keys.sort();
-    assert_eq!(keys, ["client", "count", "hour", "kind", "model"]);
+        .filter(|x| {
+            x["kind"] == "unknown_model"
+                && x["client"] == "codex-cli"
+                && x["model"] == "no-such-model"
+        })
+        .collect();
+    assert!(!rows.is_empty(), "{}", r.text);
+    let total: u64 = rows.iter().map(|x| x["count"].as_u64().unwrap()).sum();
+    assert_eq!(total, 2, "{}", r.text);
+    for row in &rows {
+        assert!(
+            row["hour"].as_str().unwrap().ends_with(":00:00Z"),
+            "{}",
+            r.text
+        );
+        let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["client", "count", "hour", "kind", "model"]);
+    }
 
-    for bad in ["0", "169", "x"] {
-        let r = send(&h.app, get(&format!("/api/errors?rollup_hours={bad}"), &[])).await;
-        assert_eq!(r.status, 400, "{bad}: {}", r.text);
+    // Integers in range, as text, work; every bad value is a JSON 400.
+    let r = send(&h.app, get("/api/errors?limit=1&rollup_hours=1", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["errors"].as_array().unwrap().len(), 1, "{}", r.text);
+    assert_eq!(r.body["rollup"]["hours"], 1, "{}", r.text);
+    for q in [
+        "rollup_hours=0",
+        "rollup_hours=169",
+        "rollup_hours=x",
+        "rollup_hours=-1",
+        "limit=x",
+        "limit=-1",
+    ] {
+        let r = send(&h.app, get(&format!("/api/errors?{q}"), &[])).await;
+        assert_eq!(r.status, 400, "{q}: {}", r.text);
+        assert_eq!(
+            r.body["error"]["type"], "invalid_request",
+            "{q}: {}",
+            r.text
+        );
+        assert!(r.body["error"]["message"].is_string(), "{q}: {}", r.text);
     }
 }
 

@@ -234,10 +234,14 @@ pub struct ErrorRollupRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorRollup {
     pub hours: u32,
-    /// Start of the oldest hour counted.
+    /// Start of the oldest hour counted in full: the window's start, or,
+    /// when `truncated`, the hour after the one the cut fell in (that
+    /// hour's rows, if any, are its busiest groups only; the next hour when
+    /// even the current one was cut).
     pub since: DateTime<Utc>,
     pub rows: Vec<ErrorRollupRow>,
-    /// More than [`ERROR_ROLLUP_MAX_ROWS`] groups: the quietest were cut.
+    /// More than [`ERROR_ROLLUP_MAX_ROWS`] groups: the oldest hours were cut
+    /// (see `since`).
     pub truncated: bool,
 }
 

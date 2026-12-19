@@ -2,6 +2,8 @@
 
 use serde_json::{Value, json};
 
+use pill_router_core::usage::ERROR_ROLLUP_MAX_HOURS;
+
 #[derive(Debug, Clone)]
 pub struct ToolDef {
     pub name: &'static str,
@@ -356,7 +358,7 @@ pub const TOOLS: &[ToolDef] = &[
         schema: || {
             json!({"type": "object", "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500},
-                "rollup_hours": {"type": "integer", "minimum": 1, "maximum": 168, "description": "Add `rollup`: hourly counts over this many hours, the current one included."}
+                "rollup_hours": {"type": "integer", "minimum": 1, "maximum": ERROR_ROLLUP_MAX_HOURS, "description": "Add `rollup`: hourly counts over this many hours, the current one included."}
             }})
         },
     },

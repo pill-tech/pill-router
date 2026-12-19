@@ -15,7 +15,7 @@ pub const MAX_EVENTS_LIMIT: i64 = 200;
 
 /// An optional integer argument, given as a JSON number or a numeric string
 /// (query strings carry every value as text).
-fn int_arg(args: &Value, name: &str) -> Result<Option<i64>, ControlError> {
+pub(super) fn int_arg(args: &Value, name: &str) -> Result<Option<i64>, ControlError> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) => n
