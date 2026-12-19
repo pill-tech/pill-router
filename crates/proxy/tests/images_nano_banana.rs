@@ -157,8 +157,76 @@ fn three_provider_cfg(a: &str, b: &str, c: &str) -> String {
     )
 }
 
+/// An OpenAI-style `/images/generations` upstream answering `status` and
+/// `reply`.
+fn images_upstream_status(rec: Recorder, status: u16, reply: Value) -> Router {
+    Router::new().route(
+        "/images/generations",
+        post(move |h: HeaderMap, b: Bytes| {
+            let (rec, reply) = (rec.clone(), reply.clone());
+            async move {
+                rec.record(&h, &b);
+                json_resp(status, reply)
+            }
+        }),
+    )
+}
+
+/// The `error` object of an error body.
+fn error_of(body: &[u8]) -> Value {
+    body_json(body)["error"].clone()
+}
+
+fn breaker_closed(h: &Harness, provider: &str, model: &str) -> bool {
+    h.state.pool.breaker_state(provider, model) == pill_router_proxy::BreakerState::Closed
+        && h.state.pool.breaker_open_until(provider, model).is_none()
+}
+
+/// Usage rows of `target` this hour: (requests, input tokens, paid USD).
+fn usage_of(h: &Harness, target: &str) -> (u64, u64, f64) {
+    h.db.usage_since(chrono::Utc::now() - chrono::Duration::hours(1))
+        .unwrap()
+        .iter()
+        .filter(|r| r.target == target)
+        .fold((0, 0, 0.0), |(n, i, usd), r| {
+            (n + r.requests, i + r.input_tokens, usd + r.actual_api_usd)
+        })
+}
+
 #[tokio::test]
-async fn empty_image_items_fail_over_and_urls_count() {
+async fn one_empty_provider_fails_over_and_urls_count() {
+    let (ra, rb, rc) = (
+        Recorder::default(),
+        Recorder::default(),
+        Recorder::default(),
+    );
+    let a = spawn(images_upstream(ra.clone(), json!({"data": [{}]}))).await;
+    let url_reply = json!({"created": 1, "data": [{"url": "https://example.invalid/a.png"}]});
+    let b = spawn(images_upstream(rb.clone(), url_reply.clone())).await;
+    let c = spawn(images_upstream(rc.clone(), url_reply.clone())).await;
+    let h = Harness::new(&three_provider_cfg(&a, &b, &c));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body_json(&body), url_reply);
+    assert_eq!((ra.count(), rb.count(), rc.count()), (1, 1, 0));
+    let errors = h.db.recent_errors(10).unwrap();
+    assert!(
+        errors.iter().any(|e| e.target.as_deref() == Some("api:pa")
+            && e.message == "upstream returned no image (empty)"),
+        "{errors:?}"
+    );
+    // An image-less answer is not a provider failure.
+    assert!(breaker_closed(&h, "pa", MODEL));
+    assert_eq!(usage_of(&h, "api:pa").0, 1);
+}
+
+#[tokio::test]
+async fn empty_image_items_stop_at_the_no_image_cap() {
     let (ra, rb, rc) = (
         Recorder::default(),
         Recorder::default(),
@@ -171,37 +239,71 @@ async fn empty_image_items_fail_over_and_urls_count() {
     ))
     .await;
     let url_reply = json!({"created": 1, "data": [{"url": "https://example.invalid/a.png"}]});
-    let c = spawn(images_upstream(rc.clone(), url_reply.clone())).await;
+    let c = spawn(images_upstream(rc.clone(), url_reply)).await;
     let h = Harness::new(&three_provider_cfg(&a, &b, &c));
-    let (s, _, body) = h
+    let (s, hd, body) = h
         .post(
             "/v1/images/generations",
             json!({"model": MODEL, "prompt": "a cat"}),
         )
         .await;
-    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(body_json(&body), url_reply);
-    assert_eq!((ra.count(), rb.count(), rc.count()), (1, 1, 1));
-    let errors = h.db.recent_errors(10).unwrap();
-    for target in ["api:pa", "api:pb"] {
-        assert!(
-            errors.iter().any(|e| e.target.as_deref() == Some(target)
-                && e.message.contains("upstream returned no images")),
-            "{target}: {errors:?}"
-        );
-    }
+    assert_eq!(s, 422, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(error_of(&body)["code"], "no_image_generated");
+    // Two image-less answers end the request: the third is never paid.
+    assert_eq!((ra.count(), rb.count(), rc.count()), (1, 1, 0));
+    assert!(hd.get("retry-after").is_none());
 }
 
 #[tokio::test]
-async fn only_empty_images_everywhere_is_unavailable() {
-    let (ra, rb) = (Recorder::default(), Recorder::default());
+async fn only_empty_images_everywhere_is_no_image_generated() {
+    let (ra, rb, rc) = (
+        Recorder::default(),
+        Recorder::default(),
+        Recorder::default(),
+    );
     let a = spawn(images_upstream(ra.clone(), json!({"data": [{}]}))).await;
     let b = spawn(images_upstream(
         rb.clone(),
         json!({"data": [{"b64_json": "", "url": ""}]}),
     ))
     .await;
-    let c = spawn(images_upstream(Recorder::default(), json!({"data": []}))).await;
+    let c = spawn(images_upstream(rc.clone(), json!({"data": []}))).await;
+    let h = Harness::new(&three_provider_cfg(&a, &b, &c));
+    let (s, hd, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 422, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        error_of(&body),
+        json!({
+            "message": "upstream returned no image (empty)",
+            "type": "invalid_request_error",
+            "code": "no_image_generated"
+        })
+    );
+    assert_eq!((ra.count(), rb.count(), rc.count()), (1, 1, 0));
+    assert!(hd.get("retry-after").is_none());
+    for p in ["pa", "pb", "pc"] {
+        assert!(breaker_closed(&h, p, MODEL), "{p}");
+    }
+}
+
+#[tokio::test]
+async fn an_openai_content_policy_400_passes_through_and_stops() {
+    let (ra, rb) = (Recorder::default(), Recorder::default());
+    let refusal = json!({"error": {
+        "message": "Your request was rejected by the safety system.",
+        "type": "invalid_request_error",
+        "code": "content_policy_violation",
+        "param": null
+    }});
+    let a = spawn(images_upstream_status(ra.clone(), 400, refusal)).await;
+    let ok = json!({"created": 1, "data": [{"b64_json": "QQ=="}]});
+    let b = spawn(images_upstream(rb.clone(), ok.clone())).await;
+    let c = spawn(images_upstream(Recorder::default(), ok)).await;
     let h = Harness::new(&three_provider_cfg(&a, &b, &c));
     let (s, _, body) = h
         .post(
@@ -209,8 +311,39 @@ async fn only_empty_images_everywhere_is_unavailable() {
             json!({"model": MODEL, "prompt": "a cat"}),
         )
         .await;
-    assert_eq!(s, 503);
-    assert!(String::from_utf8_lossy(&body).contains("upstream returned no images"));
+    assert_eq!(s, 400, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        error_of(&body),
+        json!({
+            "message": "Your request was rejected by the safety system.",
+            "type": "invalid_request_error",
+            "code": "content_policy_violation"
+        })
+    );
+    assert_eq!((ra.count(), rb.count()), (1, 0));
+    assert!(breaker_closed(&h, "pa", MODEL));
+}
+
+#[tokio::test]
+async fn an_upstream_4xx_message_is_extracted_not_raw_json() {
+    let ra = Recorder::default();
+    let reply = json!({"error": {"code": 400, "message": "bad aspect ratio",
+                                 "status": "INVALID_ARGUMENT"}});
+    let a = spawn(images_upstream_status(ra.clone(), 400, reply)).await;
+    let rb = Recorder::default();
+    let b = spawn(images_upstream(rb.clone(), json!({"data": []}))).await;
+    let h = Harness::new(&three_provider_cfg(&a, &b, &b));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 400);
+    let e = error_of(&body);
+    assert_eq!(e["message"], "bad aspect ratio");
+    assert_eq!(e["type"], "invalid_request_error");
+    assert_eq!(rb.count(), 0);
 }
 
 /// Image types Gemini takes as input.
@@ -704,6 +837,8 @@ enum Mode {
     TextOnly,
     /// The account is at its concurrent session limit (busy, not failing).
     StartBusy,
+    /// The harness refuses the prompt for policy (text, then `refusal`).
+    Refusal,
 }
 
 /// `count` distinct PNG images: `img-0`, `img-1`, ... as data.
@@ -805,6 +940,15 @@ impl SubscriptionBackend for MockHarness {
                     data: "iVBORw0K".into(),
                 }),
                 Err(ExecError::QuotaExhausted { reset_at: None }),
+            ],
+            Mode::Refusal => vec![
+                start,
+                Ok(StreamEvent::TextDelta {
+                    text: "I can't make that image".into(),
+                }),
+                Ok(StreamEvent::Stop {
+                    reason: "refusal".into(),
+                }),
             ],
             Mode::TextOnly => vec![
                 start,
@@ -1962,4 +2106,343 @@ async fn a_busy_harness_on_images_logs_nothing_but_the_spill() {
     assert!(image_events(&c.h, ActivityEventKind::QuotaLock).is_empty());
     assert!(image_events(&c.h, ActivityEventKind::AccountSwitch).is_empty());
     assert_eq!(image_events(&c.h, ActivityEventKind::PaidApiSpill).len(), 1);
+}
+
+/// Gemini (priced per token, with a key) then OpenRouter, as separate tiers.
+fn priced_gemini_then_openrouter_cfg(gem: &str, openrouter: &str) -> String {
+    format!(
+        r#"
+        [[api_providers]]
+        id = "gem"
+        dialect = "gemini_native"
+        base_url = "{gem}"
+        [api_providers.pricing]
+        input_per_mtok = 2.0
+        output_per_mtok = 30.0
+        per_image = 0.1
+        [[api_providers]]
+        id = "openrouter"
+        dialect = "openai_chat"
+        base_url = "{openrouter}"
+        model_aliases = {{ "{MODEL}" = "google/{MODEL}" }}
+        [[models]]
+        model = "{MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["gem"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["openrouter"] }}
+        "#
+    )
+}
+
+const GEM_KEY: &str = "sk-test-gemini-no-image-4242";
+
+/// Gemini answering `reply` (a valid request), then OpenRouter answering
+/// one image; Gemini has a key.
+async fn gemini_reply_case(reply: Value) -> (Harness, Recorder, Recorder, String) {
+    let (gem, or) = (Recorder::default(), Recorder::default());
+    let gem_base = spawn(strict_gemini_with(gem.clone(), Arc::default(), reply)).await;
+    let or_base = spawn(images_upstream(
+        or.clone(),
+        json!({"created": 1, "data": [{"b64_json": "T1I="}]}),
+    ))
+    .await;
+    let h = Harness::new(&priced_gemini_then_openrouter_cfg(&gem_base, &or_base));
+    h.add_key("gem", GEM_KEY);
+    (h, gem, or, gem_base)
+}
+
+/// Neither the upstream URL, its key, the prompt nor safety ratings appear
+/// in the client body or the error ledger.
+fn assert_redacted(h: &Harness, body: &[u8], base: &str, prompt: &str) {
+    let host = base.trim_start_matches("http://");
+    let text = String::from_utf8_lossy(body).to_string();
+    let rows = format!("{:?}", h.db.recent_errors(50).unwrap());
+    for (what, hay) in [("body", &text), ("errors", &rows)] {
+        for needle in [host, GEM_KEY, prompt, "safetyRatings", "HARM_CATEGORY"] {
+            assert!(!hay.contains(needle), "{what} leaks {needle}: {hay}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_gemini_blocked_prompt_is_refused_without_failover() {
+    let reply = json!({
+        "promptFeedback": {"blockReason": "SAFETY", "safetyRatings": [
+            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"}
+        ]},
+        "usageMetadata": {"promptTokenCount": 1000, "totalTokenCount": 1000}
+    });
+    let (h, gem, or, base) = gemini_reply_case(reply).await;
+    let (rec, _) =
+        h.db.create_api_key(&pill_router_core::storage::NewApiKey {
+            name: "ci".into(),
+            allowed_models: vec![MODEL.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let caller = pill_router_core::CallerIdentity {
+        api_key_id: Some(rec.id.clone()),
+        allowed_models: rec.allowed_models.clone(),
+        private: false,
+    };
+    let app = h.app.clone().layer(axum::Extension(caller));
+    let prompt = "a secret prompt about a fox";
+    let req = axum::http::Request::post("/v1/images/generations")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({"model": MODEL, "prompt": prompt}).to_string(),
+        ))
+        .unwrap();
+    let (s, hd, body) = send(app, req).await;
+    assert_eq!(s, 400, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        error_of(&body),
+        json!({
+            "message": "image request refused by upstream: SAFETY",
+            "type": "invalid_request_error",
+            "code": "content_policy_violation"
+        })
+    );
+    assert!(hd.get("retry-after").is_none());
+    // Stopped at once: Tier 2 (the same Google model) is never paid.
+    assert_eq!((gem.count(), or.count()), (1, 0));
+    assert!(breaker_closed(&h, "gem", MODEL));
+    assert!(h.router.locks().get("api:gem", h.router.now()).is_none());
+    // The paid attempt is on the ledger and the caller's spend:
+    // 1000 prompt tokens at $2/M.
+    let (n, input, usd) = usage_of(&h, "api:gem");
+    assert_eq!((n, input), (1, 1000));
+    assert!((usd - 0.002).abs() < 1e-9, "{usd}");
+    let spent = h.db.list_api_keys().unwrap()[0].spent_usd;
+    assert!((spent - 0.002).abs() < 1e-9, "{spent}");
+    let errors = h.db.recent_errors(10).unwrap();
+    assert!(
+        errors.iter().any(|e| e.target.as_deref() == Some("api:gem")
+            && e.kind == "image_generation"
+            && e.status == Some(200)
+            && e.message == "image request refused by upstream: SAFETY"),
+        "{errors:?}"
+    );
+    assert_redacted(&h, &body, &base, prompt);
+}
+
+#[tokio::test]
+async fn a_gemini_image_safety_finish_is_refused_without_failover() {
+    let reply = json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": "I can't draw that"}]},
+            "finishReason": "IMAGE_SAFETY",
+            "safetyRatings": [{"category": "HARM_CATEGORY_X", "probability": "HIGH"}]
+        }],
+        "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 100}
+    });
+    let (h, gem, or, base) = gemini_reply_case(reply).await;
+    let prompt = "a fox in a forest";
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": prompt}),
+        )
+        .await;
+    assert_eq!(s, 400, "{}", String::from_utf8_lossy(&body));
+    let e = error_of(&body);
+    assert_eq!(e["code"], "content_policy_violation");
+    assert_eq!(
+        e["message"],
+        "image request refused by upstream: IMAGE_SAFETY"
+    );
+    assert_eq!((gem.count(), or.count()), (1, 0));
+    assert!(breaker_closed(&h, "gem", MODEL));
+    // 500 × $2/M + 100 × $30/M.
+    let (n, _, usd) = usage_of(&h, "api:gem");
+    assert_eq!(n, 1);
+    assert!((usd - 0.004).abs() < 1e-9, "{usd}");
+    assert_redacted(&h, &body, &base, prompt);
+}
+
+#[tokio::test]
+async fn a_gemini_text_only_stop_fails_over_to_tier_two() {
+    let reply = json!({"candidates": [{
+        "content": {"role": "model", "parts": [{"text": "Here is a description."}]},
+        "finishReason": "STOP"
+    }]});
+    let (h, gem, or, _) = gemini_reply_case(reply).await;
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body_json(&body)["data"][0]["b64_json"], "T1I=");
+    assert_eq!((gem.count(), or.count()), (1, 1));
+    assert!(breaker_closed(&h, "gem", MODEL));
+    let errors = h.db.recent_errors(10).unwrap();
+    assert!(
+        errors.iter().any(|e| e.target.as_deref() == Some("api:gem")
+            && e.message == "upstream returned no image (STOP)"),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn refusals_never_open_the_tier_one_breaker() {
+    // Five refused prompts, then a normal one: with the default breaker
+    // (five failures open it) the sixth would skip Tier 1 if refusals
+    // counted as failures.
+    let (gem, or) = (Recorder::default(), Recorder::default());
+    let app = {
+        let gem = gem.clone();
+        Router::new().fallback(post(move |h: HeaderMap, b: Bytes| {
+            let gem = gem.clone();
+            async move {
+                gem.record(&h, &b);
+                if gem.count() <= 5 {
+                    json_resp(
+                        200,
+                        json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}),
+                    )
+                } else {
+                    json_resp(
+                        200,
+                        json!({"candidates": [{"content": {"parts": [
+                        {"inlineData": {"mimeType": "image/png", "data": "R0VN"}}
+                    ]}, "finishReason": "STOP"}]}),
+                    )
+                }
+            }
+        }))
+    };
+    let gem_base = spawn(app).await;
+    let or_base = spawn(images_upstream(
+        or.clone(),
+        json!({"created": 1, "data": [{"b64_json": "T1I="}]}),
+    ))
+    .await;
+    let h = Harness::new(&gemini_then_openrouter_cfg(&gem_base, &or_base));
+    for i in 0..5 {
+        let (s, _, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({"model": MODEL, "prompt": "a cat"}),
+            )
+            .await;
+        assert_eq!(s, 400, "{i}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            error_of(&body)["message"],
+            "image request refused by upstream: PROHIBITED_CONTENT"
+        );
+        assert!(breaker_closed(&h, "gem", MODEL), "{i}");
+    }
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body_json(&body)["data"][0]["b64_json"], "R0VN");
+    assert_eq!((gem.count(), or.count()), (6, 0));
+}
+
+/// A Gemini upstream answering `status` with a `Retry-After` header.
+fn throttled_gemini(rec: Recorder, status: u16, retry_after: &'static str) -> Router {
+    Router::new().fallback(post(move |h: HeaderMap, b: Bytes| {
+        let rec = rec.clone();
+        async move {
+            rec.record(&h, &b);
+            let mut r = json_resp(
+                status,
+                json!({"error": {"code": status, "message": "try again later"}}),
+            );
+            r.headers_mut()
+                .insert("retry-after", retry_after.parse().unwrap());
+            r
+        }
+    }))
+}
+
+#[tokio::test]
+async fn a_transient_failure_then_no_image_stays_unavailable() {
+    // A 503 with no retry time, then an image-less Tier 2: the retryable
+    // 503, with no hint (nothing says when).
+    let (h, gem, or) = two_tier_case(Some(503), json!({"data": []})).await;
+    let (s, hd, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(s, 503, "{text}");
+    assert!(text.contains("try again later"), "{text}");
+    assert_eq!((gem.count(), or.count()), (1, 1));
+    assert!(hd.get("retry-after").is_none(), "{hd:?}");
+
+    // A 429 that says when: the 503 carries it.
+    let (gem, or) = (Recorder::default(), Recorder::default());
+    let gem_base = spawn(throttled_gemini(gem.clone(), 429, "7")).await;
+    let or_base = spawn(images_upstream(or.clone(), json!({"data": []}))).await;
+    let h = Harness::new(&gemini_then_openrouter_cfg(&gem_base, &or_base));
+    let (s, hd, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(s, 503, "{text}");
+    assert_eq!((gem.count(), or.count()), (1, 1));
+    assert_eq!(hd["retry-after"], "7", "{hd:?}");
+    let ms: i64 = hd["retry-after-ms"].to_str().unwrap().parse().unwrap();
+    assert!((6000..=7000).contains(&ms), "{ms}");
+}
+
+#[tokio::test]
+async fn a_harness_refusal_stops_before_the_next_account() {
+    let h = subscription_only(vec![("ag-1", Mode::Refusal), ("ag-2", Mode::Image)]);
+    let (s, out) = generate(&h).await;
+    assert_eq!(s, 400, "{out}");
+    assert_eq!(
+        out["error"],
+        json!({
+            "message": "image request refused by upstream: refusal",
+            "type": "invalid_request_error",
+            "code": "content_policy_violation"
+        })
+    );
+    // The refused turn shows; the second account is untouched.
+    assert_eq!(usage_of(&h, "acct:ag-1").0, 1);
+    assert_eq!(usage_of(&h, "acct:ag-2").0, 0);
+    assert_eq!(image_generation_rows(&h, "acct:ag-2"), 0);
+    for id in ["acct:ag-1", "acct:ag-2"] {
+        assert!(h.router.locks().get(id, h.router.now()).is_none(), "{id}");
+    }
+    assert!(!out.to_string().contains("a red fox"), "{out}");
+}
+
+#[tokio::test]
+async fn harness_no_image_twice_stops_at_the_cap() {
+    let h = subscription_only(vec![
+        ("ag-1", Mode::TextOnly),
+        ("ag-2", Mode::TextOnly),
+        ("ag-3", Mode::Image),
+    ]);
+    let (s, out) = generate(&h).await;
+    assert_eq!(s, 422, "{out}");
+    assert_eq!(out["error"]["code"], "no_image_generated");
+    assert_eq!(
+        out["error"]["message"],
+        "upstream returned no image (end_turn)"
+    );
+    for id in ["acct:ag-1", "acct:ag-2"] {
+        assert_eq!(usage_of(&h, id).0, 1, "{id}");
+        assert_eq!(image_generation_rows(&h, id), 1, "{id}");
+        assert!(h.router.locks().get(id, h.router.now()).is_none(), "{id}");
+    }
+    // The third account is never asked.
+    assert_eq!(usage_of(&h, "acct:ag-3").0, 0);
+    assert_eq!(image_generation_rows(&h, "acct:ag-3"), 0);
 }

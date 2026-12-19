@@ -6,8 +6,8 @@ use futures::StreamExt;
 use pill_router_core::config::ApiProviderConfig;
 use pill_router_core::routing::{
     HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, MODEL_UNSUPPORTED,
-    PlannedTierKind, RouteError, account_key, account_model_key, api_key, api_model_key,
-    skip_is_harness_rejection,
+    PlannedTierKind, RetryAt, RetryFloor, RouteError, account_key, account_model_key, api_key,
+    api_model_key, skip_is_harness_rejection,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{ApiDialect, CallerIdentity, ErrorCaller, RouterConfig};
@@ -31,7 +31,108 @@ fn err(status: StatusCode, msg: &str) -> Response {
     )
 }
 
+/// An OpenAI-shaped error with its own `code` (the type otherwise).
+fn err_code(status: StatusCode, kind: &str, code: &str, msg: &str) -> Response {
+    json_response(
+        status,
+        json!({"error": {"message": msg, "type": kind, "code": code}}),
+    )
+}
+
+/// The `code` of an image request an upstream refused for policy.
+const CONTENT_POLICY_VIOLATION: &str = "content_policy_violation";
+/// The `code` of an image request every upstream answered without an image.
+const NO_IMAGE_GENERATED: &str = "no_image_generated";
+/// Image-less answers (no refusal) one request takes before it stops,
+/// across every tier: each one is a paid (or burnt) turn.
+const MAX_NO_IMAGE_RESULTS: usize = 2;
+/// Longest upstream 4xx message passed through to the client, in characters.
+const UPSTREAM_MESSAGE_MAX_CHARS: usize = 500;
+/// Longest reason or code token taken from an upstream body, in characters.
+const TOKEN_MAX_CHARS: usize = 64;
+
+/// The 400 of an image request an upstream refused for policy: `reason` is
+/// a bare upstream token, never the prompt or its safety ratings.
+fn refusal_response(reason: &str) -> Response {
+    err_code(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        CONTENT_POLICY_VIOLATION,
+        &refusal_message(reason),
+    )
+}
+
+fn refusal_message(reason: &str) -> String {
+    format!("image request refused by upstream: {reason}")
+}
+
+fn no_image_message(reason: &str) -> String {
+    format!("upstream returned no image ({reason})")
+}
+
+/// `raw` as a bare token (ASCII letters, digits, `_`, `-`, `.`), capped;
+/// `None` when nothing is left.
+fn token(raw: &str) -> Option<String> {
+    let t: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(TOKEN_MAX_CHARS)
+        .collect();
+    (!t.is_empty()).then_some(t)
+}
+
+/// The client message and string `code` of an upstream 4xx body: the
+/// envelope's `error.message` (or a string `error`), else the text itself,
+/// capped either way. Never the raw JSON envelope.
+fn upstream_client_error(text: &str) -> (String, Option<String>) {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let e = v.get("error");
+    let msg = e
+        .and_then(|e| {
+            e.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| e.as_str())
+        })
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| text.trim());
+    let code = e
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .and_then(token);
+    (msg.chars().take(UPSTREAM_MESSAGE_MAX_CHARS).collect(), code)
+}
+
 fn record(state: &ProxyState, model: &str, target: &str, images: u64, actual: f64, equiv: f64) {
+    record_usage(state, model, target, Tokens::default(), actual, equiv);
+    let _ = images;
+}
+
+/// Tokens an upstream billed for one image attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tokens {
+    input: u64,
+    output: u64,
+}
+
+impl Tokens {
+    /// USD at the provider's token prices (0 without them).
+    fn cost(self, pricing: &pill_router_core::config::Pricing) -> f64 {
+        let usd = self.input as f64 * pricing.input_per_mtok / 1e6
+            + self.output as f64 * pricing.output_per_mtok / 1e6;
+        if usd.is_finite() { usd.max(0.0) } else { 0.0 }
+    }
+}
+
+fn record_usage(
+    state: &ProxyState,
+    model: &str,
+    target: &str,
+    tokens: Tokens,
+    actual: f64,
+    equiv: f64,
+) {
     let _ = state.ledger.record(&UsageRecord {
         ts: state.clock.now(),
         model: model.to_string(),
@@ -39,10 +140,10 @@ fn record(state: &ProxyState, model: &str, target: &str, images: u64, actual: f6
         requests: 1,
         api_equiv_usd: equiv,
         actual_api_usd: actual,
-        output_tokens: 0,
+        input_tokens: tokens.input,
+        output_tokens: tokens.output,
         ..Default::default()
     });
-    let _ = images;
 }
 
 fn upstream_error(
@@ -466,11 +567,109 @@ fn openai_images(v: &Value, default_mime: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A 2xx answer that carried no usable image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Empty {
+    /// Refused for policy: the request stops, nothing else is tried.
+    refusal: bool,
+    /// The upstream's bare reason token (`blockReason`/`finishReason`),
+    /// else `refusal` or `empty`.
+    reason: String,
+    /// Tokens billed for the attempt.
+    tokens: Tokens,
+}
+
+/// The `usageMetadata` token counts of a Gemini body (the last chunk
+/// carrying them, for a chunk array).
+fn gemini_tokens(v: &Value) -> Tokens {
+    let chunks: Vec<&Value> = match v {
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    chunks
+        .iter()
+        .rev()
+        .find_map(|c| c.get("usageMetadata"))
+        .map(|u| {
+            let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            Tokens {
+                input: g("promptTokenCount"),
+                output: g("candidatesTokenCount"),
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// What a Gemini 2xx with no usable image says. A refusal is what the
+/// decoder calls one (`events`: a `blockReason` with no candidates, or a
+/// policy `finishReason`); its token is that finish reason, else the block
+/// reason. Otherwise the last finish reason, or `empty`.
+fn gemini_empty(events: &[StreamEvent], v: &Value) -> Empty {
+    let refusal = events
+        .iter()
+        .any(|e| matches!(e, StreamEvent::Stop { reason } if reason == "refusal"));
+    let chunks: Vec<&Value> = match v {
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let finish: Vec<&str> = chunks
+        .iter()
+        .filter_map(|c| c.get("candidates").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|c| c.get("finishReason").and_then(Value::as_str))
+        .collect();
+    let block = chunks.iter().find_map(|c| {
+        c.get("promptFeedback")
+            .and_then(|f| f.get("blockReason"))
+            .and_then(Value::as_str)
+    });
+    let reason = if refusal {
+        finish
+            .iter()
+            .find(|r| dialect::norm_stop(r) == "refusal")
+            .copied()
+            .or(block)
+            .and_then(token)
+            .unwrap_or_else(|| "refusal".into())
+    } else {
+        finish
+            .last()
+            .copied()
+            .and_then(token)
+            .unwrap_or_else(|| "empty".into())
+    };
+    Empty {
+        refusal,
+        reason,
+        tokens: gemini_tokens(v),
+    }
+}
+
+/// The `usage` token counts of an OpenAI-style images body
+/// (`input_tokens`/`output_tokens`, or the chat names).
+fn openai_tokens(v: &Value) -> Tokens {
+    let Some(u) = v.get("usage") else {
+        return Tokens::default();
+    };
+    let g = |a: &str, b: &str| {
+        u.get(a)
+            .or_else(|| u.get(b))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    Tokens {
+        input: g("input_tokens", "prompt_tokens"),
+        output: g("output_tokens", "completion_tokens"),
+    }
+}
+
 enum Attempt {
     Done(Vec<(String, String)>, Value),
     Client(Response),
     /// The next provider, with what this one's keys said about credit.
     Next(String, crate::engine::CreditFailure),
+    /// A 2xx with no usable image: never a provider failure.
+    Empty(Empty),
 }
 
 /// The Gemini native image URL, with the model id percent-encoded as one
@@ -610,20 +809,35 @@ async fn try_provider(
                 _ => {
                     // An earlier key's reservation shortfall stays visible.
                     credit.finish(state, p, &upstream_model, false);
-                    return Attempt::Client(err(
+                    // The upstream's own message and code, never its raw
+                    // envelope. A policy refusal keeps the OpenAI shape.
+                    let (msg, code) = upstream_client_error(&text);
+                    if code.as_deref() == Some(CONTENT_POLICY_VIOLATION) {
+                        return Attempt::Client(err_code(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            CONTENT_POLICY_VIOLATION,
+                            &msg,
+                        ));
+                    }
+                    return Attempt::Client(err_code(
                         StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
-                        &text,
+                        "invalid_request_error",
+                        code.as_deref().unwrap_or("invalid_request_error"),
+                        &msg,
                     ));
                 }
             }
         }
         let mut v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let images: Vec<(String, String)> = if p.dialect == ApiDialect::GeminiNative {
-            dialect::decode_json(ApiDialect::GeminiNative, &v)
-                .into_iter()
+        let gemini_events = (p.dialect == ApiDialect::GeminiNative)
+            .then(|| dialect::decode_json(ApiDialect::GeminiNative, &v));
+        let images: Vec<(String, String)> = if let Some(events) = &gemini_events {
+            events
+                .iter()
                 .filter_map(|e| match e {
                     StreamEvent::ImageOutput { media_type, data } if !data.trim().is_empty() => {
-                        Some((media_type, data.trim().to_string()))
+                        Some((media_type.clone(), data.trim().to_string()))
                     }
                     _ => None,
                 })
@@ -635,19 +849,17 @@ async fn try_provider(
             openai_images(&v, &default_mime)
         };
         if images.is_empty() {
-            state.pool.record_failure(p, &upstream_model);
-            upstream_error(
-                state,
-                error_caller,
-                model,
-                &key,
-                Some(status),
-                "upstream returned no images",
-            );
-            return Attempt::Next(
-                "upstream returned no images".into(),
-                credit.left_early(state, p, &upstream_model),
-            );
+            // A refusal or an image-less answer says nothing about the
+            // provider's health: no breaker, no lock.
+            credit.finish(state, p, &upstream_model, false);
+            return Attempt::Empty(match &gemini_events {
+                Some(events) => gemini_empty(events, &v),
+                None => Empty {
+                    refusal: false,
+                    reason: "empty".into(),
+                    tokens: openai_tokens(&v),
+                },
+            });
         }
         if p.dialect != ApiDialect::GeminiNative {
             // The client gets exactly the images that are billed.
@@ -763,6 +975,13 @@ struct LastError {
     /// rejected the model (and nothing else failed or was skipped).
     model_unsupported: Option<String>,
     other: bool,
+    /// An attempt failed in a way a retry may get past (network, timeout,
+    /// rate limit, overload, credit, a harness error): the final answer
+    /// stays the retryable 503.
+    transient: bool,
+    /// Image-less answers (no refusal) so far, and the last one's reason.
+    no_images: usize,
+    no_image_reason: Option<String>,
 }
 
 impl LastError {
@@ -772,6 +991,9 @@ impl LastError {
             upstream: false,
             model_unsupported: None,
             other: false,
+            transient: false,
+            no_images: 0,
+            no_image_reason: None,
         }
     }
 
@@ -788,6 +1010,31 @@ impl LastError {
         self.other = true;
         self.msg = msg;
         self.upstream = true;
+        self.transient = true;
+    }
+
+    /// An attempt answered without an image (and without a refusal).
+    /// Returns whether the request has reached its cap of those.
+    fn no_image(&mut self, reason: String) -> bool {
+        self.other = true;
+        self.no_images += 1;
+        self.no_image_reason = Some(reason);
+        self.no_images >= MAX_NO_IMAGE_RESULTS
+    }
+
+    /// The 422 when the request saw image-less answers and no failure a
+    /// retry may get past.
+    fn no_image_response(&self) -> Option<Response> {
+        let reason = self
+            .no_image_reason
+            .as_deref()
+            .filter(|_| !self.transient)?;
+        Some(err_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request_error",
+            NO_IMAGE_GENERATED,
+            &no_image_message(reason),
+        ))
     }
 
     /// A harness attempt failed, found its account busy (a skip), or
@@ -924,7 +1171,10 @@ pub async fn handle_images(
     let mut last = LastError::new();
     // What this request's own attempts learnt about upstream credit.
     let mut credit = crate::engine::CreditFailure::default();
-    for (tier_pos, tier) in plan.tiers.iter().enumerate() {
+    // When a target this request tried can serve again (the final 503's
+    // `Retry-After`): never later than one really can.
+    let mut retry = RetryFloor::default();
+    'tiers: for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Api { providers } => {
                 for id in state.pool.order(providers, tier.strategy, &cfg) {
@@ -967,6 +1217,12 @@ pub async fn handle_images(
                     let _admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
+                            retry.note(crate::engine::admit_retry_at(
+                                state,
+                                p,
+                                upstream_model,
+                                &reason,
+                            ));
                             last.skip(format!("provider `{id}` skipped: {}", reason.as_str()));
                             continue;
                         }
@@ -1003,8 +1259,43 @@ pub async fn handle_images(
                         }
                         Attempt::Client(resp) => return resp,
                         Attempt::Next(e, c) => {
+                            retry.note(crate::engine::api_retry_at(state, p, upstream_model));
                             last.failed(e);
                             credit.merge(&c);
+                        }
+                        Attempt::Empty(empty) => {
+                            // A paid attempt: its tokens count against the
+                            // provider's and the caller's caps.
+                            let key = api_key(&p.id);
+                            let cost = empty.tokens.cost(&p.pricing);
+                            record_usage(state, &plan.model, &key, empty.tokens, cost, cost);
+                            if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_ref())
+                                && cost > 0.0
+                            {
+                                let _ = state.db.add_api_key_spend(k, cost, state.clock.now());
+                            }
+                            if empty.refusal {
+                                upstream_error(
+                                    state,
+                                    error_caller,
+                                    &plan.model,
+                                    &key,
+                                    Some(200),
+                                    &refusal_message(&empty.reason),
+                                );
+                                return refusal_response(&empty.reason);
+                            }
+                            upstream_error(
+                                state,
+                                error_caller,
+                                &plan.model,
+                                &key,
+                                Some(200),
+                                &no_image_message(&empty.reason),
+                            );
+                            if last.no_image(empty.reason) {
+                                break 'tiers;
+                            }
                         }
                     }
                 }
@@ -1053,19 +1344,24 @@ pub async fn handle_images(
                     let mut stream = match backend.execute_images(acct, &req, &ctx).await {
                         Ok(s) => s,
                         Err(e) => {
-                            last.harness(harness_error(
+                            let f = harness_error(
                                 state,
                                 error_caller,
                                 &plan.model,
                                 &acct.id,
                                 &e,
                                 ctx.sent_at,
-                            ));
+                            );
+                            retry.note(harness_retry_at(state, acct, &plan.model, &f));
+                            last.harness(f);
                             continue;
                         }
                     };
                     let mut images = Vec::new();
                     let mut stream_err: Option<HarnessFailure> = None;
+                    // A policy refusal, and the last stop reason.
+                    let mut refused = false;
+                    let mut stop: Option<String> = None;
                     // Drained to the end even once the expected images are in, so the
                     // turn finishes and a late limit still locks the account.
                     while let Some(ev) = stream.next().await {
@@ -1090,6 +1386,10 @@ pub async fn handle_images(
                                 stream_err = Some(HarnessFailure::Failed(message));
                                 break;
                             }
+                            Ok(StreamEvent::Stop { reason }) => {
+                                refused |= reason == "refusal";
+                                stop = token(&reason);
+                            }
                             Err(e) => {
                                 stream_err = Some(harness_error(
                                     state,
@@ -1105,12 +1405,29 @@ pub async fn handle_images(
                         }
                     }
                     if images.is_empty() {
-                        // Keep the harness's own error; else say why it failed.
-                        last.harness(stream_err.unwrap_or_else(|| {
-                            let msg = "harness returned no images";
-                            upstream_error(state, error_caller, &plan.model, &key, None, msg);
-                            HarnessFailure::Failed(msg.into())
-                        }));
+                        if refused {
+                            // Refused for policy: every other account would
+                            // refuse it too. The burnt turn still shows.
+                            record(state, &plan.model, &key, 0, 0.0, 0.0);
+                            let msg = refusal_message("refusal");
+                            upstream_error(state, error_caller, &plan.model, &key, None, &msg);
+                            return refusal_response("refusal");
+                        }
+                        // Keep the harness's own error.
+                        if let Some(f) = stream_err {
+                            retry.note(harness_retry_at(state, acct, &plan.model, &f));
+                            last.harness(f);
+                            continue;
+                        }
+                        // A turn with no image: no lock, but the burnt turn
+                        // shows, and it counts toward the cap.
+                        let reason = stop.unwrap_or_else(|| "empty".into());
+                        record(state, &plan.model, &key, 0, 0.0, 0.0);
+                        let msg = no_image_message(&reason);
+                        upstream_error(state, error_caller, &plan.model, &key, None, &msg);
+                        if last.no_image(reason) {
+                            break 'tiers;
+                        }
                         continue;
                     }
                     // Images that arrived before a late error are still served;
@@ -1156,10 +1473,42 @@ pub async fn handle_images(
     if credit.any() {
         return credit.response(ApiDialect::OpenaiChat, &last.msg);
     }
-    err(
+    // Only image-less answers (and skips): retrying will not help.
+    if let Some(resp) = last.no_image_response() {
+        return resp;
+    }
+    let mut resp = err(
         StatusCode::SERVICE_UNAVAILABLE,
         &format!("every target failed; last error: {}", last.msg),
-    )
+    );
+    // The targets the plan passed over count too (those it tried are noted
+    // above).
+    let chain = plan.chain();
+    let plan_skipped: Vec<(String, String)> = skipped().cloned().collect();
+    let shape = RequestShape::default();
+    retry.merge(skipped_floor(
+        state,
+        &cfg,
+        &plan.model,
+        &plan.skipped_retry,
+        &plan_skipped,
+        |k, w| shape.may_serve(&cfg, k, w) && !chain.iter().any(|c| c == k),
+    ));
+    local_retry_after(&mut resp, retry.earliest(), state.router.now());
+    resp
+}
+
+/// When a harness account that just failed (`f`) can serve `model` again.
+fn harness_retry_at(
+    state: &ProxyState,
+    acct: &pill_router_core::AccountConfig,
+    model: &str,
+    f: &HarnessFailure,
+) -> RetryAt {
+    match f {
+        HarnessFailure::Busy(_) => crate::engine::busy_retry_at(state, acct, model),
+        _ => crate::engine::account_retry_at(state, acct, model),
+    }
 }
 
 #[cfg(test)]
@@ -1698,5 +2047,158 @@ mod tests {
         );
         assert!(openai_images(&json!({"data": [{}]}), "image/png").is_empty());
         assert!(openai_images(&json!({"created": 1}), "image/png").is_empty());
+    }
+
+    fn empty_of(v: &Value) -> Empty {
+        gemini_empty(&dialect::decode_json(ApiDialect::GeminiNative, v), v)
+    }
+
+    #[test]
+    fn every_gemini_policy_finish_reason_is_a_refusal() {
+        for reason in [
+            "SAFETY",
+            "PROHIBITED_CONTENT",
+            "BLOCKLIST",
+            "SPII",
+            "RECITATION",
+            "IMAGE_SAFETY",
+            "IMAGE_PROHIBITED_CONTENT",
+            "IMAGE_RECITATION",
+        ] {
+            let v = json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "no"}]},
+                    "finishReason": reason,
+                    "safetyRatings": [{"category": "HARM_CATEGORY_X", "probability": "HIGH"}]
+                }],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 3}
+            });
+            assert_eq!(
+                empty_of(&v),
+                Empty {
+                    refusal: true,
+                    reason: reason.into(),
+                    tokens: Tokens {
+                        input: 10,
+                        output: 3
+                    },
+                },
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blocked_prompt_is_a_refusal_with_its_block_reason() {
+        let v = json!({
+            "promptFeedback": {"blockReason": "SAFETY", "safetyRatings": [{"x": 1}]},
+            "usageMetadata": {"promptTokenCount": 42}
+        });
+        assert_eq!(
+            empty_of(&v),
+            Empty {
+                refusal: true,
+                reason: "SAFETY".into(),
+                tokens: Tokens {
+                    input: 42,
+                    output: 0
+                },
+            }
+        );
+        // In a chunk array too; an odd token is cleaned, never echoed raw.
+        let v = json!([{"promptFeedback": {"blockReason": "OTHER <b>x</b>"}}]);
+        let e = empty_of(&v);
+        assert!(e.refusal);
+        assert_eq!(e.reason, "OTHERbxb");
+    }
+
+    #[test]
+    fn image_less_answers_are_not_refusals() {
+        for (v, reason) in [
+            (
+                json!({"candidates": [{"content": {"parts": [{"text": "a cat"}]},
+                       "finishReason": "STOP"}]}),
+                "STOP",
+            ),
+            (
+                json!({"candidates": [{"finishReason": "NO_IMAGE"}]}),
+                "NO_IMAGE",
+            ),
+            (
+                json!({"candidates": [{"finishReason": "IMAGE_OTHER"}]}),
+                "IMAGE_OTHER",
+            ),
+            (
+                json!({"candidates": [{"finishReason": "MAX_TOKENS"}]}),
+                "MAX_TOKENS",
+            ),
+            (json!({"candidates": []}), "empty"),
+            (json!({}), "empty"),
+            (Value::Null, "empty"),
+        ] {
+            let e = empty_of(&v);
+            assert!(!e.refusal, "{v}");
+            assert_eq!(e.reason, reason, "{v}");
+            assert_eq!(e.tokens, Tokens::default(), "{v}");
+        }
+    }
+
+    #[test]
+    fn token_costs_follow_the_provider_prices() {
+        let pricing = pill_router_core::config::Pricing {
+            input_per_mtok: 2.0,
+            output_per_mtok: 30.0,
+            ..Default::default()
+        };
+        let t = Tokens {
+            input: 1_000,
+            output: 100,
+        };
+        assert!((t.cost(&pricing) - 0.005).abs() < 1e-12);
+        assert_eq!(t.cost(&Default::default()), 0.0);
+        assert_eq!(
+            openai_tokens(&json!({"usage": {"input_tokens": 5, "output_tokens": 7}})),
+            Tokens {
+                input: 5,
+                output: 7
+            }
+        );
+        assert_eq!(
+            openai_tokens(&json!({"usage": {"prompt_tokens": 1, "completion_tokens": 2}})),
+            Tokens {
+                input: 1,
+                output: 2
+            }
+        );
+        assert_eq!(openai_tokens(&json!({"data": []})), Tokens::default());
+    }
+
+    #[test]
+    fn upstream_client_errors_lose_their_envelope() {
+        assert_eq!(
+            upstream_client_error(
+                r#"{"error":{"code":400,"message":" bad aspect ","status":"INVALID_ARGUMENT"}}"#
+            ),
+            ("bad aspect".to_string(), None)
+        );
+        assert_eq!(
+            upstream_client_error(
+                r#"{"error":{"message":"refused","type":"invalid_request_error","code":"content_policy_violation"}}"#
+            ),
+            (
+                "refused".to_string(),
+                Some(CONTENT_POLICY_VIOLATION.to_string())
+            )
+        );
+        assert_eq!(
+            upstream_client_error(r#"{"error":"nope"}"#),
+            ("nope".to_string(), None)
+        );
+        let long = "x".repeat(800);
+        let (msg, code) = upstream_client_error(&long);
+        assert_eq!((msg.len(), code), (UPSTREAM_MESSAGE_MAX_CHARS, None));
+        assert_eq!(token("  a b\n\"c\"  "), Some("abc".into()));
+        assert_eq!(token(" <> "), None);
+        assert_eq!(token(&"A".repeat(100)).unwrap().len(), TOKEN_MAX_CHARS);
     }
 }
