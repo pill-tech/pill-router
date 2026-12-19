@@ -90,21 +90,33 @@ fn use_probe_log(e: &Env, log: &str, extra: &[String]) {
 const QUOTA_LOG: &str = "loadCodeAssist response: {'currentTier': {'id': 'free-tier'}}\n\
      CCPA fetchAvailableModels raw response: {\"models\": {\"gemini-4-flash\": {\"quotaInfo\": {\"remainingFraction\": 0.5}}}}\n";
 
-/// The poller loop the server builds (the standard pollers).
+/// The ACP probe timeout of tests that hold probes at `session/new`: past
+/// any wait of theirs (`wait_until` gives up after 60 s, the mock's hold
+/// after 120 s), so a held probe ends only when the test releases it, never
+/// on the production timeout (45 s from spawn) however slow its start.
+const HELD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The poller loop the server builds (the standard pollers), its
+/// Antigravity poller with [`HELD_PROBE_TIMEOUT`].
 fn poll_loop(e: &Env) -> pill_router_acp::PollerLoop {
     use pill_router_acp::PollerLoop;
+    let mut pollers = PollerLoop::default_pollers(
+        &e.config,
+        &e.data_dir(),
+        reqwest::Client::new(),
+        &e.db,
+        &e.vault,
+    );
+    let ag = AntigravityPoller::new(e.config.clone(), e.data_dir())
+        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_probe_timeout(HELD_PROBE_TIMEOUT);
+    pollers.insert(AG, Arc::new(ag) as Arc<dyn QuotaPoller>);
     PollerLoop::new(
         e.config.clone(),
         e.pool.clone(),
         e.db.clone(),
         e.vault.clone(),
-        PollerLoop::default_pollers(
-            &e.config,
-            &e.data_dir(),
-            reqwest::Client::new(),
-            &e.db,
-            &e.vault,
-        ),
+        pollers,
     )
 }
 
@@ -518,6 +530,8 @@ fn e_missing_bin() -> String {
 /// wait out its budget behind catalog probes: catalog probes held at
 /// `session/new` keep both slots for longer than a quota poll's whole
 /// budget, and once released every quota poll still answers within it.
+/// The held probes end only on the test's release ([`HELD_PROBE_TIMEOUT`]),
+/// and the hold is a lower bound: slowness only makes the queue longer.
 #[tokio::test]
 async fn a_catalog_pass_next_to_a_quota_pass_never_times_a_quota_poll_out() {
     let ids: Vec<String> = (0..4).map(|i| format!("c{i}")).collect();
@@ -573,7 +587,10 @@ async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() 
     let hold = hold_file(&e);
     let hold_arg = hold.display().to_string();
     let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-hold", &hold_arg]);
-    let sync = Arc::new(catalog_sync_with(&e, probe_only_poller(&e)));
+    let sync = Arc::new(catalog_sync_with(
+        &e,
+        probe_only_poller(&e).with_probe_timeout(HELD_PROBE_TIMEOUT),
+    ));
 
     let full = {
         let sync = sync.clone();
