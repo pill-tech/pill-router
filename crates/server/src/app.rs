@@ -296,9 +296,10 @@ pub fn bootstrap(
 
     let pool = Arc::new(ModelPoolRouter::new(clock.clone()));
     // Usage study: every lock install and early release on an account is
-    // written to the lease ledger. Those router `lock` / `unlock` rows also
-    // decide which hard locks are put back at the next start
-    // (`restore_locks`); the rest of the ledger is observational only.
+    // written to the lease ledger. The ledger steers routing in two places
+    // only: account health (`[health]`, from its `lease` / `feedback` /
+    // `limit` rows) and these router `lock` / `unlock` rows, which decide
+    // which hard locks are put back at the next start (`restore_locks`).
     pool.locks().add_observer(Arc::new(
         pill_router_core::usage_study::LedgerLockRecorder::new(db.clone(), clock.clone()),
     ));
@@ -1274,10 +1275,11 @@ mod tests {
         );
     }
 
-    /// A model the ledger cleaned on the way in (emptied, or holding spaces
-    /// or a `[redacted]` mark) is not the key it locked and is skipped; a row
-    /// time ahead of the clock is restored as starting now, so a success
-    /// sent from now on still heals it.
+    /// A stored model holding spaces or a `[redacted]` mark is not a key the
+    /// router locks and is skipped (the recorder writes no row for a model
+    /// the ledger would clean: `lock_rows_skip_models_the_ledger_would_clean`);
+    /// a row time ahead of the clock is restored as starting now, so a
+    /// success sent from now on still heals it.
     #[test]
     fn restore_skips_cleaned_models_and_clamps_a_future_row_time() {
         use pill_router_core::usage_study::ts_text;
@@ -1289,9 +1291,7 @@ mod tests {
         let past = now - chrono::Duration::minutes(10);
         let future = now + chrono::Duration::minutes(10);
         for (ts, account, model) in [
-            (past, "a", Some("")),
             (past, "a", Some("claude opus")),
-            (past, "a", Some(" claude-opus-5-5")),
             (past, "a", Some("claude-[redacted]")),
             (past, "a", Some(OPUS)),
             (future, "b", None),
