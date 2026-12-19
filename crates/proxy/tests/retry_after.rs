@@ -22,10 +22,10 @@ use parking_lot::Mutex;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::LockKind;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
-use pill_router_core::{AccountConfig, ManualClock, SubscriptionProvider};
+use pill_router_core::{AccountConfig, ManualClock, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::{
-    CanonicalRequest, CanonicalStream, ErrorKind, ExecContext, ExecError, StreamEvent,
-    SubscriptionBackend,
+    CanonicalRequest, CanonicalStream, CreditWarningKind, ErrorKind, ExecContext, ExecError,
+    StreamEvent, SubscriptionBackend,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -33,6 +33,13 @@ use std::sync::Arc;
 
 const MODEL: &str = "claude-opus-5-5";
 const ALIAS: &str = "public-chat-alias";
+/// The model name inside the harness's own busy text: the client never sees
+/// it (the 503 names only the model the client asked for).
+const HARNESS_TEXT_MODEL: &str = "harness-side-model-name";
+/// The ledger text of an all-busy 503 over `n` targets tried.
+fn session_limit_text(n: usize) -> String {
+    format!("every target tried ({n}) is at its concurrent session limit")
+}
 
 /// What the scripted harness answers for an account.
 #[derive(Clone)]
@@ -83,9 +90,9 @@ impl SubscriptionBackend for Scripted {
             .unwrap_or(Reply::Text);
         match reply {
             Reply::RateLimited(retry_at) => Err(ExecError::RateLimited { retry_at }),
-            Reply::Busy => Err(ExecError::Busy(
-                "every account for `public-chat-alias` is at its concurrent session limit".into(),
-            )),
+            Reply::Busy => Err(ExecError::Busy(format!(
+                "every account for `{HARNESS_TEXT_MODEL}` is at its concurrent session limit"
+            ))),
             Reply::Empty => Ok(futures::stream::iter(vec![
                 Ok(StreamEvent::MessageStart {
                     id: None,
@@ -404,6 +411,10 @@ async fn every_account_busy_is_a_local_session_limit_with_a_short_hint() {
         let body = String::from_utf8_lossy(&b).to_string();
         assert_session_limit(st, &body);
         assert!(!body.contains("work-"), "{path}: names no account: {body}");
+        assert!(
+            !body.contains(HARNESS_TEXT_MODEL),
+            "{path}: never the harness's own text: {body}"
+        );
         assert_eq!(hint(&hd), Some((floor, floor * 1000)), "{path}: {body}");
         let n = i + 1;
         assert_eq!(
@@ -423,7 +434,54 @@ async fn every_account_busy_is_a_local_session_limit_with_a_short_hint() {
         assert_eq!(r.kind, "session_limit", "{r:?}");
         assert_eq!(r.status, Some(503), "{r:?}");
         assert_eq!(r.target, None, "{r:?}");
+        assert_eq!(r.model.as_deref(), Some(MODEL), "{r:?}");
+        // The count only: each target's own error is the same busy text.
+        assert_eq!(r.message, session_limit_text(2), "{r:?}");
     }
+
+    // Asked by an alias, the text names the alias, never the canonical
+    // model (nor the harness's own text).
+    let (path, body) = chat_requests(ALIAS).remove(0);
+    let (st, hd, b) = e.h.post(path, body).await;
+    let body = String::from_utf8_lossy(&b).to_string();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.contains(&format!(
+            "every target for `{ALIAS}` is at its concurrent session limit"
+        )),
+        "{body}"
+    );
+    assert!(!body.contains(MODEL), "{body}");
+    assert!(!body.contains(HARNESS_TEXT_MODEL), "{body}");
+    assert_eq!(hint(&hd), Some((floor, floor * 1000)));
+    let rows = errors(&e.h);
+    let last = rows.last().unwrap();
+    assert_eq!(last.kind, "session_limit", "{rows:?}");
+    // The ledger keeps the canonical model.
+    assert_eq!(last.model.as_deref(), Some(MODEL), "{rows:?}");
+
+    // Compaction never reaches a harness: each account declines it before
+    // any busy answer, so the pool is no busy one here. A decline leaves no
+    // lock (it may serve at any moment): the usual `all_targets_failed`,
+    // with no hint.
+    let calls = (e.backend.calls("work-1"), e.backend.calls("work-2"));
+    let (path, body) = chat_requests(MODEL)
+        .into_iter()
+        .find(|(p, _)| *p == "/v1/responses/compact")
+        .unwrap();
+    let (st, hd, b) = e.h.post(path, body).await;
+    let body = String::from_utf8_lossy(&b).to_string();
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(
+        (e.backend.calls("work-1"), e.backend.calls("work-2")),
+        calls,
+        "no harness call"
+    );
+    let rows = errors(&e.h);
+    let last = rows.last().unwrap();
+    assert_eq!(last.provenance, ErrorProvenance::Upstream, "{rows:?}");
+    assert_eq!(last.kind, "all_targets_failed", "{rows:?}");
 }
 
 /// 4d. Busy beside a real upstream failure stays `all_targets_failed`; the
@@ -501,6 +559,206 @@ async fn busy_beside_a_plan_skipped_account_is_still_a_session_limit() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].provenance, ErrorProvenance::Local);
     assert_eq!(rows[0].kind, "session_limit");
+}
+
+/// 4g. An account the plan passed over as exhausted with no known reset may
+///     serve at an unknown time, which drops the hint from any other 503.
+///     An all-busy 503 still sends the busy floor: a client told nothing
+///     would retry the busy pool at once.
+#[tokio::test]
+async fn busy_beside_an_unknown_quota_reset_still_sends_the_busy_floor() {
+    let e = env(&[("a", ""), ("b", "")]);
+    exhaust(&e.h, "a", None);
+    e.backend.set("b", Reply::Busy);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_session_limit(st, &body);
+    assert_eq!(hint(&hd), Some((2, 2000)));
+    assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (0, 1));
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(rows[0].kind, "session_limit", "{rows:?}");
+    assert_eq!(rows[0].message, session_limit_text(1), "{rows:?}");
+}
+
+/// Account `a` (the scripted harness) in a strict-priority subscription tier
+/// of [`MODEL`], then API provider `p` (keyed, never reachable; `api_extra`
+/// TOML lines in its table) in a second tier, on a manual clock at noon UTC
+/// (so the UTC day never rolls over mid-test).
+fn busy_then_api_env(api_extra: &str) -> Env {
+    let noon = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
+    let clock = ManualClock::new(noon.and_utc());
+    let backend = Arc::new(Scripted::default());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[accounts]]
+            id = "a"
+            provider = "claude_code"
+
+            [[api_providers]]
+            id = "p"
+            dialect = "anthropic_messages"
+            base_url = "http://127.0.0.1:9"
+            {api_extra}
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            strategy = "strict_priority"
+            target = {{ kind = "subscription_pool", provider = "claude_code" }}
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["p"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            backend: Some(backend.clone()),
+        },
+    );
+    h.add_key("p", "sk-test-retry-after-000011");
+    Env { h, clock, backend }
+}
+
+/// 4h. A target skipped inside the failover loop was never tried: busy `a`
+///     beside API `p`, which the pool refuses (recorded spend already
+///     reached its $5 daily cap), is still the router's own `session_limit`.
+///     The cap rolls over hours later, so the busy floor is the hint.
+#[tokio::test]
+async fn busy_beside_an_api_refused_by_its_reached_cap_is_a_session_limit() {
+    let e = busy_then_api_env("daily_cap_usd = 5.0");
+    e.backend.set("a", Reply::Busy);
+    e.h.state
+        .ledger
+        .record(&UsageRecord {
+            ts: e.h.router.now(),
+            model: MODEL.into(),
+            target: "api:p".into(),
+            requests: 1,
+            actual_api_usd: 6.0,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(e.h.state.pool.spend_today("p") >= 5.0);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_session_limit(st, &body);
+    assert!(!body.contains("provider `p`"), "{body}");
+    assert_eq!(hint(&hd), Some((2, 2000)));
+    assert_eq!(e.backend.calls("a"), 1);
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(rows[0].kind, "session_limit", "{rows:?}");
+    assert_eq!(rows[0].message, session_limit_text(1), "{rows:?}");
+}
+
+/// 4i. An API provider an out-of-credit breaker keeps from the request was
+///     never tried either, but running out of credit is the upstream's
+///     doing: busy `a` beside it is the credit 503 and an upstream
+///     `all_targets_failed` row, never `session_limit`.
+#[tokio::test]
+async fn busy_beside_an_out_of_credit_api_is_the_credit_503() {
+    let e = busy_then_api_env("");
+    e.backend.set("a", Reply::Busy);
+    let cfg = e.h.state.config.current();
+    let p = cfg.api_provider("p").unwrap();
+    e.h.state.pool.record_credit_warning(
+        "p",
+        CreditWarningKind::Exhausted,
+        MODEL,
+        "insufficient credit",
+        Some(402),
+    );
+    e.h.state.pool.trip_credit_breaker(p, MODEL, None);
+    let (st, hd, body) = ask(&e.h).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("out of credit"), "{body}");
+    assert!(!body.contains("concurrent session limit"), "{body}");
+    assert_eq!(hd["x-pill-router-upstream-status"], "402");
+    assert_eq!(e.backend.calls("a"), 1);
+    let rows = errors(&e.h);
+    let last = rows.last().expect("a row");
+    assert_eq!(last.provenance, ErrorProvenance::Upstream, "{rows:?}");
+    assert_eq!(last.kind, "all_targets_failed", "{rows:?}");
+    assert!(!rows.iter().any(|r| r.kind == "session_limit"), "{rows:?}");
+}
+
+/// 4j. A Claude Code HTTP OAuth account whose terse 429 falls back to its
+///     harness, which answers busy: the 429 keeps its own
+///     `oauth_terse_429_fallback` row and locks nothing, and the account
+///     counts as busy, so the request is the router's own `session_limit`.
+#[tokio::test]
+async fn a_terse_oauth_429_whose_harness_is_busy_counts_as_busy() {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(
+                        429,
+                        json!({"type": "error",
+                               "error": {"type": "rate_limit_error", "message": "Error"}}),
+                    )
+                }
+            }
+        }),
+    );
+    let url = spawn(app).await;
+    let clock = ManualClock::new(Utc::now());
+    let backend = Arc::new(Scripted::default());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [pollers]
+            anthropic_base_url = "{url}"
+            [[accounts]]
+            id = "a"
+            provider = "claude_code"
+            http_oauth_enabled = true
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            target = {{ kind = "subscription_pool", provider = "claude_code" }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock)),
+            backend: Some(backend.clone()),
+        },
+    );
+    h.db.upsert_account("a", SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    let cred = OAuthCredential {
+        access_token: "at-retry-after-terse-busy-0001".into(),
+        ..Default::default()
+    };
+    h.db.set_account_credential(&h.vault, "a", &cred.to_secret(), None)
+        .unwrap();
+    backend.set("a", Reply::Busy);
+
+    let (st, hd, body) = ask(&h).await;
+    assert_session_limit(st, &body);
+    assert_eq!(hint(&hd), Some((2, 2000)));
+    assert_eq!((rec.count(), backend.calls("a")), (1, 1));
+    assert!(
+        h.router.locks().get("acct:a", h.router.now()).is_none(),
+        "neither the terse 429 nor busy locks"
+    );
+    let rows = errors(&h);
+    let kinds: Vec<_> = rows.iter().map(|r| r.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["oauth_terse_429_fallback", "session_limit"],
+        "{rows:?}"
+    );
+    assert_eq!(rows[0].provenance, ErrorProvenance::Upstream, "{rows:?}");
+    assert_eq!(rows[1].provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(rows[1].message, session_limit_text(1), "{rows:?}");
 }
 
 /// An Anthropic stream that ends a genuine empty turn: `end_turn` with zero

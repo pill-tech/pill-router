@@ -5865,11 +5865,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // shape refusal: they count only if none came (each would refuse a
     // refused shape alike), so they join `retry` only at the final 503s.
     let mut cc_oauth_retry = RetryFloor::default();
-    // Targets whose only answer here was busy (at their concurrent session
-    // limit, the router's own cap): when every target the loop reached was,
-    // the final 503 is the router's own `session_limit`, not an upstream
-    // failure.
-    let mut busy_targets = 0usize;
+    // Targets the loop actually sent this request to (once each, however
+    // many attempts), and those whose only answer was busy (at their
+    // concurrent session limit, the router's own cap): when every target
+    // tried was busy, the final 503 is the router's own `session_limit`, not
+    // an upstream failure. Targets skipped before an attempt (locked past
+    // the wait budget, refused by the plan or the pool, unable to run the
+    // request) were never tried, so they count in neither.
+    let (mut attempted, mut busy_targets) = (0usize, 0usize);
     'tiers: for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
@@ -5966,6 +5969,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         retry.note(RetryAt::At(l.until));
                         continue;
                     }
+                    attempted += 1;
                     let mut retried = false;
                     loop {
                         let attempt_at = state.router.now();
@@ -6145,6 +6149,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             continue;
                         }
                     };
+                    attempted += 1;
                     engine.begin_attempt();
                     let outcome = engine.attempt_api(p, admission).await;
                     if is_sticky && !matches!(outcome, Outcome::Done(_) | Outcome::Client(_)) {
@@ -6294,15 +6299,15 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // a 400 only when no target that could run them is merely out of
     // service for now (exhausted or locked, skipped by the plan). Then
     // nothing upstream was tried and the request is retryable: a 503 like
-    // the plan-time no-capacity answer. An API provider a $0 spend cap
+    // the plan-time no-capacity answer. The ledger names those targets and
+    // why; the client text names only the model it asked for, never account
+    // ids or other requests' upstream errors. An API provider a $0 spend cap
     // pauses, locked or not, reads as disabled here: it never comes back by
     // waiting, so it never turns the 400 into a 503. A nonzero cap it has
     // merely reached never counts in `never_admitted`: its refusal reads
     // `RetryAt::At` (the cap's rollover; `Unknown` while reservations are
     // in flight), so the request ends in the every-target-failed 503, not
-    // in this block. The ledger names those targets and why; the client
-    // text names only the model it asked for, never account ids or other
-    // requests' upstream errors.
+    // in this block.
     // What this request's shape rules out, for the `Retry-After` below.
     let shape = RequestShape {
         client_tools,
@@ -6350,13 +6355,21 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         local_retry_after(&mut resp, retry.earliest(), state.router.now());
         return resp;
     }
-    // Every target the failover loop reached was busy (the router's own
+    // Targets skipped by an out-of-credit breaker count as credit failures.
+    let mut credit = *engine.credit.lock();
+    credit.absorb_pool(state, &cfg, &plan);
+    // Every target the failover loop tried was busy (the router's own
     // per-account session cap) and none failed for its own reasons: the
-    // router's own `session_limit`, not an upstream failure. Targets the
-    // plan passed over were not reached here and only feed the hint below.
-    // Busy mixed with any other failure stays `all_targets_failed`.
-    let all_busy = busy_targets > 0 && busy_targets == considered;
+    // router's own `session_limit`, not an upstream failure. Targets never
+    // tried (passed over by the plan, or skipped in the loop) only feed the
+    // hint below, except an API provider out of credit: that is the
+    // upstream's doing, so the request stays `all_targets_failed` and gets
+    // the credit 503. Busy mixed with any other failure stays
+    // `all_targets_failed` too.
+    let all_busy = busy_targets > 0 && busy_targets == attempted && !credit.any();
     if all_busy {
+        // Each tried target's error is the same busy text: the count says
+        // it all.
         record_error(
             state,
             caller,
@@ -6365,10 +6378,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             None,
             Some(503),
             "session_limit",
-            &format!(
-                "every target tried ({busy_targets}) is at its concurrent session limit; \
-                 last error: {last}"
-            ),
+            &format!("every target tried ({busy_targets}) is at its concurrent session limit"),
         );
     } else {
         record_error(
@@ -6382,9 +6392,6 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             &last,
         );
     }
-    // Targets skipped by an out-of-credit breaker count as credit failures.
-    let mut credit = *engine.credit.lock();
-    credit.absorb_pool(state, &cfg, &plan);
     if credit.any() {
         return credit.response(client, &last);
     }
@@ -6423,7 +6430,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 }
         },
     ));
-    local_retry_after(&mut resp, retry.earliest(), state.router.now());
+    // A target that may serve now or at an unknown time (one exhausted
+    // with no known reset, say) drops the hint, but never on an all-busy
+    // 503: a client told nothing retries the busy pool at once.
+    let now = state.router.now();
+    let earliest = retry
+        .earliest()
+        .or_else(|| all_busy.then(|| now + ChronoDuration::seconds(BUSY_RETRY_FLOOR_SECS)));
+    local_retry_after(&mut resp, earliest, now);
     resp
 }
 
