@@ -1882,8 +1882,9 @@ mod tests {
         ));
     }
 
-    /// Synthetic text in the shape of the Codex backend's in-stream
-    /// `cyber_policy` refusal.
+    /// The vendor's public, generic `cyber_policy` refusal wording (the same
+    /// for every request, carrying no prompt text), in the Codex backend's
+    /// shape.
     const POLICY_MSG: &str = "This content was flagged for possible cybersecurity risk. \
         If this seems wrong, try rephrasing your request.";
 
