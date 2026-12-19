@@ -257,6 +257,77 @@ async fn search_skips_providers_of_other_dialects() {
     assert_eq!((ran.count(), rchat.count(), rok.count()), (0, 0, 1));
 }
 
+/// A provider that cannot serve web search and that the pool refuses (its
+/// breaker open) would only decline it once admitted: no retry time. Beside
+/// a Responses provider with no search endpoint (a 404, never retryable),
+/// nothing on the route may serve it later, so the answer is the 502
+/// refusal with no `Retry-After`, never a retryable 503.
+#[tokio::test]
+async fn search_refused_everywhere_beside_a_breaker_open_other_dialect_is_a_502() {
+    let (oa, roa) = search_upstream(404, r#"{"detail":"Not Found"}"#).await;
+    let (an, ran) = any_upstream().await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "oa"
+        dialect = "openai_responses"
+        base_url = "{oa}/v1"
+        [[api_providers]]
+        id = "an"
+        dialect = "anthropic_messages"
+        base_url = "{an}"
+        [api_providers.breaker]
+        failure_threshold = 1
+        cooldown_secs = 20
+        [[models]]
+        model = "gpt-6-astra"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "api_provider_pool", providers = ["oa", "an"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("oa", "sk-test-search-000041");
+    h.add_key("an", "sk-test-search-000042");
+    let cfg = h.state.config.current();
+    h.state
+        .pool
+        .record_failure(cfg.api_provider("an").unwrap(), "gpt-6-astra");
+    assert!(
+        h.state
+            .pool
+            .breaker_open_until("an", "gpt-6-astra")
+            .is_some(),
+        "the breaker is open"
+    );
+
+    let (status, headers, body) = h.post("/v1/alpha/search", search_req("gpt-6-astra")).await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 502, "{text}");
+    assert_eq!(headers["x-should-retry"], "false", "{text}");
+    assert!(headers.get("retry-after").is_none(), "{headers:?}");
+    assert!(headers.get("retry-after-ms").is_none(), "{headers:?}");
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["type"], "api_error", "{text}");
+    // `oa` was tried; `an` was refused at admission, never called.
+    assert_eq!((roa.count(), ran.count()), (1, 0));
+    let detail =
+        h.db.recent_errors(100)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == "search_failed")
+            .expect("a search_failed row");
+    assert_eq!(detail.status, Some(502), "{detail:?}");
+    // Tried last, so its refusal is the detail: the request reached the
+    // pool's admission check.
+    assert!(
+        detail
+            .message
+            .ends_with("provider `an` skipped: BREAKER_OPEN"),
+        "{detail:?}"
+    );
+}
+
 #[tokio::test]
 async fn search_on_a_route_that_cannot_serve_it_is_a_400() {
     let (an, ran) = any_upstream().await;

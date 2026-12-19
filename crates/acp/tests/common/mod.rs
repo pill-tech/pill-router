@@ -199,3 +199,60 @@ pub async fn serve(app: axum::Router) -> String {
     });
     format!("http://{addr}")
 }
+
+/// The ACP probe timeout of tests that hold probes at `session/new`: past
+/// any wait of theirs ([`wait_until`] gives up after 60 s, the mock's
+/// `--mock-ag-hold` after 120 s), so a held probe ends only when the test
+/// releases it, never on the production timeout (45 s from spawn) however
+/// slow its start.
+pub const HELD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The poller loop the server builds (the standard pollers), its
+/// Antigravity poller with [`HELD_PROBE_TIMEOUT`].
+pub fn held_probe_poll_loop(e: &Env) -> pill_router_acp::PollerLoop {
+    use pill_router_acp::{AntigravityPoller, PollerLoop, QuotaPoller};
+    let mut pollers = PollerLoop::default_pollers(
+        &e.config,
+        &e.data_dir(),
+        reqwest::Client::new(),
+        &e.db,
+        &e.vault,
+    );
+    let ag = AntigravityPoller::new(e.config.clone(), e.data_dir())
+        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_probe_timeout(HELD_PROBE_TIMEOUT);
+    pollers.insert(
+        SubscriptionProvider::Antigravity,
+        Arc::new(ag) as Arc<dyn QuotaPoller>,
+    );
+    PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    )
+}
+
+/// How many times `method` reached the mock servers logging to `path`
+/// (`--mock-methods-log`).
+pub fn count_of(path: &std::path::Path, method: &str) -> usize {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|m| *m == method)
+        .count()
+}
+
+/// Wait until `ready` holds, checking every 20 ms. The deadline only ends a
+/// test whose signal never comes: no assertion depends on how long it took.
+pub async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never saw {what} within 60 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}

@@ -5988,8 +5988,18 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 failed_sub.get_or_insert_with(|| acct.id.clone());
                             }
                             last = format!("{key} stayed locked past the wait budget");
-                            tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry)
-                                .note(account_retry_at(state, acct, &plan.model));
+                            // Once its lock ends, an account that cannot
+                            // take a JSON passthrough would only decline
+                            // it: never a retry time.
+                            tried_floor(claude_oauth, &mut retry, &mut cc_oauth_retry).note(
+                                if ctx.endpoint.is_json_passthrough()
+                                    && !target_takes_json_passthrough(&cfg, &key)
+                                {
+                                    RetryAt::Never
+                                } else {
+                                    account_retry_at(state, acct, &plan.model)
+                                },
+                            );
                             other_retryable |= !claude_oauth;
                             continue;
                         }
@@ -6430,14 +6440,20 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 ctx.model
             ),
         );
-        // Only the targets that could run the tools (and those tried).
+        // Only the targets that could run the tools (and those tried), and
+        // for a compaction only those that can take it.
         retry.merge(skipped_floor(
             state,
             &cfg,
             &plan.model,
             &plan.skipped_retry,
             &skipped,
-            |k, w| tool_capable_out.iter().any(|(key, _)| key == k) && shape.may_serve(&cfg, k, w),
+            |k, w| {
+                tool_capable_out.iter().any(|(key, _)| key == k)
+                    && shape.may_serve(&cfg, k, w)
+                    && (!ctx.endpoint.is_json_passthrough()
+                        || target_takes_json_passthrough(&cfg, k))
+            },
         ));
         local_retry_after(&mut resp, retry.earliest(), state.router.now());
         return resp;
