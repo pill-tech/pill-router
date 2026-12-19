@@ -784,7 +784,7 @@ async fn codex_http_400(rec: &Recorder, body: Value) -> String {
 #[tokio::test]
 async fn codex_oauth_http_400_is_relayed_without_an_invalid_row() {
     // The in-stream refusal row is for answers with no HTTP status only: an
-    // HTTP 4xx keeps its existing handling and adds no `invalid` row.
+    // HTTP 4xx keeps its existing handling and writes no ledger row at all.
     let upstream_err = json!({"error": {"type": "invalid_request_error",
         "code": "invalid_value", "param": "input",
         "message": "Invalid value for 'input'."}});
@@ -806,7 +806,7 @@ async fn codex_oauth_http_400_is_relayed_without_an_invalid_row() {
         for key in ["acct:cx1", "acct:cx2"] {
             assert!(h.router.locks().get(key, now).is_none(), "{label}: {key}");
         }
-        let rows = upstream_rows(&h, "invalid");
+        let rows = h.db.recent_errors(100).unwrap();
         assert!(rows.is_empty(), "{label}: {rows:?}");
     }
 }
