@@ -85,7 +85,8 @@
 //! `mock-config-options-after-model` (JSON array) is returned as the
 //! result's `configOptions` in place of `mock-config-options`. Every request
 //! method is appended to `mock-methods.log` (and to the file named by
-//! `--mock-methods-log <file>`).
+//! `--mock-methods-log <file>`), each line in one write, so servers sharing
+//! the file never interleave their lines.
 //!
 //! `initialize` advertises `agentCapabilities.sessionCapabilities.close`
 //! unless `mock-close-unsupported` exists (a harness without it, which also
@@ -116,8 +117,12 @@
 //! `--mock-ag-hold <file>` holds `session/new` until that file exists (a
 //! server a test releases on its own signal, not after a set time; given up
 //! after two minutes so a forgotten hold never leaks a process).
-//! `--mock-ag-delay-ms <n>` waits that long on `session/new` before logging
-//! and answering (a slow server), and `--mock-switch-delay-ms <n>` that long
+//! `--mock-ag-delay-ms <n>` waits that long on `session/new` before writing
+//! the debug log and answering (a slow server). The hold and the delay both
+//! come after the methods-log line, which is written when the request
+//! arrives: tests count `session/new` there as the signal that a probe holds
+//! its slot.
+//! `--mock-switch-delay-ms <n>` waits that long
 //! before answering each `session/set_config_option` on the model option (a
 //! slow model switch). `--mock-ag-pidfile <file>` writes the
 //! process id there at start-up, and `--mock-ag-env <file>` writes `TMPDIR`
@@ -186,7 +191,9 @@ fn append_line(name: &str, line: &str) {
         .append(true)
         .open(home().join(name))
     {
-        let _ = writeln!(f, "{line}");
+        // One write per line: servers appending to the same file at once
+        // never interleave their lines.
+        let _ = f.write_all(format!("{line}\n").as_bytes());
     }
 }
 
@@ -442,7 +449,9 @@ fn main() {
                     .append(true)
                     .open(path)
                 {
-                    let _ = writeln!(f, "{method}");
+                    // One write per line (see `append_line`): two servers
+                    // logging at once never interleave their lines.
+                    let _ = f.write_all(format!("{method}\n").as_bytes());
                 }
             }
         }
