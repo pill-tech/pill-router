@@ -397,25 +397,85 @@ pub fn is_anthropic_terse_oauth_429(
     })
 }
 
-/// Codex usage headers (`x-codex-primary-*` = 5h, `x-codex-secondary-*` = 7d).
+/// Upper bound (minutes) of a Codex window filed as the 5h window: one day.
+///
+/// The short window is 300 minutes today; a day leaves room for it to be
+/// retuned (e.g. 8h) without ever mistaking a multi-day window for it.
+const CODEX_SHORT_WINDOW_MAX_MINUTES: u64 = 24 * 60;
+/// Lower bound (minutes) of a Codex window filed as the 7d window: six days.
+///
+/// The long window is 10080 minutes (7 days) today; six days tolerates
+/// rounding or a slightly shorter weekly window. A length between the two
+/// bounds is unrecognized and falls back to the header's position.
+const CODEX_LONG_WINDOW_MIN_MINUTES: u64 = 6 * 24 * 60;
+
+/// Codex usage headers (`x-codex-{primary,secondary}-*`).
+///
+/// Each window is filed as the 5h or 7d window by its length
+/// (`x-codex-*-window-minutes`), not by its position: upstream can report the
+/// weekly window as `primary`. A window whose length is missing, unparseable
+/// or unrecognized falls back to its position (`primary` = 5h,
+/// `secondary` = 7d). When both windows land in the same slot, the more
+/// constraining one (higher utilization, then later reset) is kept.
 pub fn parse_codex_headers(h: &HeaderMap, now: DateTime<Utc>) -> UnifiedRateLimit {
-    let window = |w: &str| {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Slot {
+        FiveHour,
+        SevenDay,
+    }
+    let window = |w: &str, position: Slot| {
         let pct =
             header(h, &format!("x-codex-{w}-used-percent")).and_then(|v| v.parse::<f64>().ok())?;
         let reset = header(h, &format!("x-codex-{w}-reset-after-seconds"))
             .and_then(|v| v.parse::<i64>().ok())
             .map(|s| now + Duration::seconds(s));
-        Some(WindowStatus {
-            utilization: pct / 100.0,
-            reset,
-        })
+        let minutes =
+            header(h, &format!("x-codex-{w}-window-minutes")).and_then(|v| v.parse::<u64>().ok());
+        let slot = match minutes {
+            Some(m) if m <= CODEX_SHORT_WINDOW_MAX_MINUTES => Slot::FiveHour,
+            Some(m) if m >= CODEX_LONG_WINDOW_MIN_MINUTES => Slot::SevenDay,
+            _ => position,
+        };
+        Some((
+            slot,
+            WindowStatus {
+                utilization: pct / 100.0,
+                reset,
+            },
+        ))
     };
-    let five = window("primary");
-    let seven = window("secondary");
-    let rejected = [five.as_ref(), seven.as_ref()]
-        .into_iter()
-        .flatten()
-        .any(|w| w.utilization >= 1.0);
+    let windows = [
+        window("primary", Slot::FiveHour),
+        window("secondary", Slot::SevenDay),
+    ];
+    let rejected = windows.iter().flatten().any(|(_, w)| w.utilization >= 1.0);
+    let mut five: Option<WindowStatus> = None;
+    let mut seven: Option<WindowStatus> = None;
+    for (slot, w) in windows.into_iter().flatten() {
+        let held = match slot {
+            Slot::FiveHour => &mut five,
+            Slot::SevenDay => &mut seven,
+        };
+        match held {
+            None => *held = Some(w),
+            Some(prev) => {
+                tracing::debug!(
+                    ?slot,
+                    kept = prev.utilization.max(w.utilization),
+                    dropped = prev.utilization.min(w.utilization),
+                    "codex usage headers: both windows have the same length; keeping the more constraining one"
+                );
+                let more = w
+                    .utilization
+                    .total_cmp(&prev.utilization)
+                    .then_with(|| w.reset.cmp(&prev.reset))
+                    .is_gt();
+                if more {
+                    *prev = w;
+                }
+            }
+        }
+    }
     UnifiedRateLimit {
         status: (five.is_some() || seven.is_some())
             .then(|| if rejected { "rejected" } else { "allowed" }.to_string()),
@@ -1273,5 +1333,145 @@ mod tests {
             normalize_oauth_body(p, route, &mut b);
             assert_eq!(b["input"], json!("hello"), "{p} {route:?}");
         }
+    }
+
+    fn codex_headers(windows: &[(&str, &str, Option<&str>, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (w, pct, minutes, reset) in windows {
+            let name = |f: &str| {
+                http::header::HeaderName::from_bytes(format!("x-codex-{w}-{f}").as_bytes()).unwrap()
+            };
+            h.insert(name("used-percent"), pct.parse().unwrap());
+            h.insert(name("reset-after-seconds"), reset.parse().unwrap());
+            if let Some(m) = minutes {
+                h.insert(name("window-minutes"), m.parse().unwrap());
+            }
+        }
+        h
+    }
+
+    fn codex_now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    fn win(pct: f64, reset_s: i64) -> Option<WindowStatus> {
+        Some(WindowStatus {
+            utilization: pct / 100.0,
+            reset: Some(codex_now() + Duration::seconds(reset_s)),
+        })
+    }
+
+    #[test]
+    fn codex_windows_in_the_usual_order_map_by_length() {
+        let h = codex_headers(&[
+            ("primary", "12", Some("300"), "600"),
+            ("secondary", "40", Some("10080"), "86400"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(12.0, 600));
+        assert_eq!(rl.seven_day, win(40.0, 86400));
+        assert_eq!(rl.status.as_deref(), Some("allowed"));
+    }
+
+    #[test]
+    fn codex_windows_in_swapped_order_map_by_length() {
+        let h = codex_headers(&[
+            ("primary", "37", Some("10080"), "400000"),
+            ("secondary", "0", Some("300"), "0"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(0.0, 0));
+        assert_eq!(rl.seven_day, win(37.0, 400000));
+        assert_eq!(rl.status.as_deref(), Some("allowed"));
+    }
+
+    #[test]
+    fn codex_windows_without_a_length_fall_back_to_position() {
+        let h = codex_headers(&[
+            ("primary", "12", None, "600"),
+            ("secondary", "40", None, "86400"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(12.0, 600));
+        assert_eq!(rl.seven_day, win(40.0, 86400));
+
+        // Unparseable or in-between lengths fall back the same way.
+        for (a, b) in [("abc", ""), ("-5", "3d"), ("2880", "4320")] {
+            let h = codex_headers(&[
+                ("primary", "12", Some(a), "600"),
+                ("secondary", "40", (!b.is_empty()).then_some(b), "86400"),
+            ]);
+            let rl = parse_codex_headers(&h, codex_now());
+            assert_eq!(rl.five_hour, win(12.0, 600), "{a}/{b}");
+            assert_eq!(rl.seven_day, win(40.0, 86400), "{a}/{b}");
+        }
+    }
+
+    #[test]
+    fn codex_lone_weekly_window_is_filed_as_seven_day() {
+        let h = codex_headers(&[("primary", "55", Some("10080"), "86400")]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, None);
+        assert_eq!(rl.seven_day, win(55.0, 86400));
+        assert_eq!(rl.status.as_deref(), Some("allowed"));
+
+        let h = codex_headers(&[("secondary", "100", Some("10080"), "86400")]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, None);
+        assert_eq!(rl.seven_day, win(100.0, 86400));
+        assert_eq!(rl.status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn codex_windows_of_the_same_length_keep_the_more_constraining() {
+        let h = codex_headers(&[
+            ("primary", "20", Some("10080"), "1000"),
+            ("secondary", "70", Some("10080"), "2000"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, None);
+        assert_eq!(rl.seven_day, win(70.0, 2000));
+
+        let h = codex_headers(&[
+            ("primary", "90", Some("300"), "1000"),
+            ("secondary", "30", Some("300"), "2000"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(90.0, 1000));
+        assert_eq!(rl.seven_day, None);
+
+        // Equal utilization: the later reset is the more constraining.
+        let h = codex_headers(&[
+            ("primary", "50", Some("300"), "5000"),
+            ("secondary", "50", Some("300"), "100"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, win(50.0, 5000));
+
+        // A full window still rejects whichever slot it shares.
+        let h = codex_headers(&[
+            ("primary", "100", Some("10080"), "1000"),
+            ("secondary", "10", Some("10080"), "2000"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.seven_day, win(100.0, 1000));
+        assert_eq!(rl.status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn codex_rejects_when_either_window_is_full_in_any_order() {
+        let h = codex_headers(&[
+            ("primary", "100", Some("10080"), "86400"),
+            ("secondary", "5", Some("300"), "60"),
+        ]);
+        let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.seven_day, win(100.0, 86400));
+        assert_eq!(rl.five_hour, win(5.0, 60));
+        assert_eq!(rl.status.as_deref(), Some("rejected"));
+        assert!(
+            parse_codex_headers(&HeaderMap::new(), codex_now())
+                .status
+                .is_none()
+        );
     }
 }
