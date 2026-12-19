@@ -981,7 +981,8 @@ async fn after_a_claude_oauth_shape_refusal_harness_only_accounts_are_no_hint() 
 }
 
 /// C4. No refusal: the first account fails without a lock (an empty
-/// completion), so it may serve at any moment: no header.
+/// completion) and is the only target tried: the non-retryable empty
+/// completion 502, never a refusal 400, and no header.
 #[tokio::test]
 async fn without_a_refusal_a_lockless_failure_still_sends_no_header() {
     let (anthropic, rec, fail) = anthropic_mock().await;
@@ -1001,7 +1002,9 @@ async fn without_a_refusal_a_lockless_failure_still_sends_no_header() {
     lock_for(&h, &format!("acct:{SECOND}"), 5);
     lock_for(&h, &format!("api:{API}"), 60);
     let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
-    assert_all_failed_503(st, &body);
+    assert_eq!(st, 502, "{body}");
+    assert!(body.contains("empty completion"), "{body}");
+    assert_eq!(hd["x-should-retry"], "false");
     assert_eq!(retry_hint(&hd), None);
     assert_eq!(rec.count(), 1);
     assert!(errors_of_kind(&h, "oauth_terse_429_unfallbackable").is_empty());
