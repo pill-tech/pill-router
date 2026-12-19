@@ -6,8 +6,8 @@ use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use pill_router_core::CallerIdentity;
 use pill_router_core::routing::extract_session_key;
+use pill_router_core::{CallerIdentity, ErrorCaller};
 use serde_json::Value;
 
 use crate::dialect;
@@ -85,6 +85,7 @@ async fn dispatch(
             .map(str::to_string)
     };
     let session = extract_session_key(None, lookup, Some(&value));
+    let error_caller = ErrorCaller::from_request(lookup, session.as_ref());
     let client_stream = !endpoint.is_json_passthrough()
         && value
             .get("stream")
@@ -106,6 +107,7 @@ async fn dispatch(
         } else {
             CodexClientHeaders::default()
         },
+        error_caller,
         caller,
         body: value,
     };
@@ -180,7 +182,14 @@ async fn images(
         }
     };
     let private = is_private(&h, &caller);
-    crate::images::handle_images(&s, value, caller, private).await
+    let lookup = |name: &str| {
+        h.get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    // Images carry no session key: only the client family is recorded.
+    let error_caller = ErrorCaller::from_request(lookup, None);
+    crate::images::handle_images(&s, value, caller, private, error_caller).await
 }
 
 /// The routes this caller may use, with live health; never cached (it

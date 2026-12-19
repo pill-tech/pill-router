@@ -5,10 +5,12 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::caller::{ClientFamily, ErrorCaller};
 use crate::error::CoreResult;
 use crate::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, SpillThrottle, summary_paid_api_spill,
 };
+use crate::routing::SessionKeySource;
 use crate::storage::Database;
 
 pub fn floor_hour(t: DateTime<Utc>) -> DateTime<Utc> {
@@ -190,6 +192,53 @@ pub struct ErrorEvent {
     pub status: Option<u16>,
     pub kind: String,
     pub message: String,
+    /// The failed request's client family (schema v9): `unknown` with no
+    /// request in scope; `None` on rows written before v9.
+    #[serde(default)]
+    pub client: Option<ClientFamily>,
+    /// Where the failed request's session key came from; `None` with no
+    /// session key, no request, or before v9. Never the key itself.
+    #[serde(default)]
+    pub session_source: Option<SessionKeySource>,
+}
+
+impl ErrorEvent {
+    /// Set the caller columns from `c`.
+    pub fn with_caller(mut self, c: ErrorCaller) -> Self {
+        self.client = Some(c.client);
+        self.session_source = c.session_source;
+        self
+    }
+}
+
+/// Longest window, in hours, of the error rollup.
+pub const ERROR_ROLLUP_MAX_HOURS: u32 = 168;
+
+/// Most groups one error rollup returns (`model` is client-chosen text, so
+/// the window alone does not bound it).
+pub const ERROR_ROLLUP_MAX_ROWS: usize = 2000;
+
+/// Failures of one `{client, model, kind}` in one UTC hour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorRollupRow {
+    /// Start of the UTC hour.
+    pub hour: DateTime<Utc>,
+    /// `None`: rows written before schema v9.
+    pub client: Option<ClientFamily>,
+    pub model: Option<String>,
+    pub kind: String,
+    pub count: u64,
+}
+
+/// Hourly failure counts, newest hour first, busiest group first within it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorRollup {
+    pub hours: u32,
+    /// Start of the oldest hour counted.
+    pub since: DateTime<Utc>,
+    pub rows: Vec<ErrorRollupRow>,
+    /// More than [`ERROR_ROLLUP_MAX_ROWS`] groups: the quietest were cut.
+    pub truncated: bool,
 }
 
 /// Writes usage to SQLite rollups and live metrics together, and records

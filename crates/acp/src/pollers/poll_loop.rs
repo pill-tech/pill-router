@@ -6,6 +6,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
+use pill_router_core::ClientFamily;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::note_signin_transition;
 use pill_router_core::grants::BankedGrant;
@@ -948,6 +949,8 @@ impl PollerLoop {
                     },
                     kind: "quota_poll".into(),
                     message: msg.clone(),
+                    client: Some(ClientFamily::Unknown),
+                    session_source: None,
                 });
                 let _ =
                     self.db
@@ -981,6 +984,8 @@ impl PollerLoop {
                     status: None,
                     kind: "quota_poll".into(),
                     message: msg.clone(),
+                    client: Some(ClientFamily::Unknown),
+                    session_source: None,
                 });
                 let _ = self.db.set_account_status(&account.id, "error", Some(&msg));
                 AccountHealth {

@@ -466,12 +466,18 @@ async fn usage_series(State(s): State<AdminState>, Query(q): Query<SeriesQ>) -> 
 }
 
 #[derive(Deserialize)]
-struct LimitQ {
+struct ErrorsQ {
     limit: Option<usize>,
+    rollup_hours: Option<u32>,
 }
 
-async fn errors(State(s): State<AdminState>, Query(q): Query<LimitQ>) -> Response {
-    respond(s.control.errors_recent(json!({"limit": q.limit})).await)
+/// `GET /api/errors?limit=&rollup_hours=`
+async fn errors(State(s): State<AdminState>, Query(q): Query<ErrorsQ>) -> Response {
+    respond(
+        s.control
+            .errors_recent(json!({"limit": q.limit, "rollup_hours": q.rollup_hours}))
+            .await,
+    )
 }
 
 /// Every filter as text: the control plane validates them (a bad value is a

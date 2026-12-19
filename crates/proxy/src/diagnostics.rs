@@ -139,11 +139,7 @@ impl PrevPrefixMatch {
 
 /// `snake_case` name of a session key's source, for the correlation log.
 pub const fn session_source_str(s: SessionKeySource) -> &'static str {
-    match s {
-        SessionKeySource::AcpSessionId => "acp_session_id",
-        SessionKeySource::Header => "header",
-        SessionKeySource::Body => "body",
-    }
+    s.as_str()
 }
 
 /// `c1_<16 hex>`: keyed digest of the lane the reply was served from.

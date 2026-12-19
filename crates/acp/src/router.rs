@@ -23,6 +23,7 @@
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
+use pill_router_core::ClientFamily;
 use pill_router_core::catalog::RouteSource;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::{
@@ -1457,6 +1458,8 @@ impl AcpRouter {
         Ok(session)
     }
 
+    /// Harness-layer failures carry no client: an HTTP request's own row
+    /// (written by the proxy for the same failure) names it.
     fn record_error(
         &self,
         model: &str,
@@ -1473,6 +1476,8 @@ impl AcpRouter {
             status: None,
             kind: kind.to_string(),
             message: message.to_string(),
+            client: Some(ClientFamily::Unknown),
+            session_source: None,
         });
     }
 

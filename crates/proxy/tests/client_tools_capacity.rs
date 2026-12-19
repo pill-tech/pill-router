@@ -21,7 +21,7 @@ use pill_router_core::routing::{
     AffinityDecision, LockKind, SessionKey, SessionKeySource, account_model_key,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
-use pill_router_core::{ManualClock, OAuthCredential, SubscriptionProvider};
+use pill_router_core::{ClientFamily, ManualClock, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::CreditWarningKind;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -759,6 +759,55 @@ async fn plan_time_tools_request_with_only_acp_skips_sends_no_header() {
     assert_eq!(tools_body, plain_body);
     assert_eq!(errors_of_kind(&h, "no_capacity").len(), 2);
     assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
+    assert_eq!(rec.count(), 0);
+}
+
+/// A plan-time `no_capacity` row names the client family and session key
+/// source of the request behind it, never its User-Agent or session key.
+#[tokio::test]
+async fn no_capacity_rows_name_the_client() {
+    let (anthropic, rec, _) = anthropic_mock().await;
+    let h = clocked(&anthropic, false, None);
+    lock_for(&h, "acct:acp-acct", 5);
+    let (st, _, body) = h
+        .post_with(
+            "/v1/messages",
+            request_with_tools(None),
+            &[
+                ("user-agent", "claude-cli/2.1.0 (external, cli)"),
+                ("x-stainless-lang", "js"),
+                ("x-session-id", "conversation-key-1"),
+            ],
+        )
+        .await;
+    assert_plan_time_503(st.as_u16(), &String::from_utf8_lossy(&body));
+    let (st, _, body) = h
+        .post_with(
+            "/v1/messages",
+            request_with_tools(None),
+            &[("user-agent", "OpenAI/Python 1.55.0")],
+        )
+        .await;
+    assert_plan_time_503(st.as_u16(), &String::from_utf8_lossy(&body));
+    let (st, _, body) = h.post("/v1/messages", request_with_tools(None)).await;
+    assert_plan_time_503(st.as_u16(), &String::from_utf8_lossy(&body));
+    // Newest first.
+    let rows = errors_of_kind(&h, "no_capacity");
+    let got: Vec<_> = rows.iter().map(|e| (e.client, e.session_source)).collect();
+    assert_eq!(
+        got,
+        [
+            (Some(ClientFamily::Other), None),
+            (Some(ClientFamily::Sdk), None),
+            (
+                Some(ClientFamily::ClaudeCode),
+                Some(SessionKeySource::Header)
+            ),
+        ]
+    );
+    let dump = format!("{rows:?}");
+    assert!(!dump.contains("conversation-key-1"), "{dump}");
+    assert!(!dump.contains("claude-cli"), "{dump}");
     assert_eq!(rec.count(), 0);
 }
 

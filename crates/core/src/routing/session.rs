@@ -16,6 +16,23 @@ pub enum SessionKeySource {
     Body,
 }
 
+impl SessionKeySource {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::AcpSessionId => "acp_session_id",
+            Self::Header => "header",
+            Self::Body => "body",
+        }
+    }
+
+    /// The stored text back; `None` for anything else.
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::AcpSessionId, Self::Header, Self::Body]
+            .into_iter()
+            .find(|v| v.as_str() == s)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionKey {
     pub value: String,

@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 use super::Database;
+use crate::caller::ClientFamily;
 use crate::catalog::{DiscoveredModel, DiscoveredOrigin, DiscoveredSourceKind};
 use crate::error::{CoreError, CoreResult};
 use crate::events::{
@@ -22,9 +23,13 @@ use crate::events::{
 use crate::grants::BankedGrant;
 use crate::provider::SubscriptionProvider;
 use crate::quota::{BucketKey, QuotaBucket};
+use crate::routing::SessionKeySource;
 use crate::routing::{AffinityChange, AffinityTable, ModelRoute, RoutingPriority};
 use crate::secret::{SecretString, redact_json, scrub_str};
-use crate::usage::{ErrorEvent, ErrorProvenance, UsageRecord, UsageRollup};
+use crate::usage::{
+    ERROR_ROLLUP_MAX_HOURS, ERROR_ROLLUP_MAX_ROWS, ErrorEvent, ErrorProvenance, ErrorRollup,
+    ErrorRollupRow, UsageRecord, UsageRollup, floor_hour,
+};
 use crate::vault::{SecretKind, Vault};
 
 fn ts(t: DateTime<Utc>) -> String {
@@ -1983,7 +1988,7 @@ impl Database {
     pub fn record_error(&self, e: &ErrorEvent) -> CoreResult<()> {
         self.with(|c| {
             c.execute(
-                "INSERT INTO error_events(ts, provenance, model, target, status, kind, message) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO error_events(ts, provenance, model, target, status, kind, message, client, session_source) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     ts(e.ts),
                     e.provenance.as_str(),
@@ -1991,7 +1996,9 @@ impl Database {
                     e.target,
                     e.status.map(i64::from),
                     e.kind,
-                    e.message
+                    e.message,
+                    e.client.map(|f| f.as_str()),
+                    e.session_source.map(|s| s.as_str()),
                 ],
             )
         })?;
@@ -2001,7 +2008,7 @@ impl Database {
     pub fn recent_errors(&self, limit: usize) -> CoreResult<Vec<ErrorEvent>> {
         self.with(|c| {
             let mut st = c.prepare(&format!(
-                "SELECT ts, provenance, model, target, status, kind, message FROM error_events ORDER BY id DESC LIMIT {limit}"
+                "SELECT ts, provenance, model, target, status, kind, message, client, session_source FROM error_events ORDER BY id DESC LIMIT {limit}"
             ))?;
             let it = st.query_map([], |r| {
                 Ok(ErrorEvent {
@@ -2012,9 +2019,64 @@ impl Database {
                     status: r.get::<_, Option<i64>>(4)?.map(|s| s as u16),
                     kind: r.get(5)?,
                     message: r.get(6)?,
+                    client: r
+                        .get::<_, Option<String>>(7)?
+                        .as_deref()
+                        .map(ClientFamily::parse),
+                    session_source: r
+                        .get::<_, Option<String>>(8)?
+                        .as_deref()
+                        .and_then(SessionKeySource::parse),
                 })
             })?;
             it.collect()
+        })
+    }
+
+    /// Failures per UTC hour and `{client, model, kind}` over the `hours`
+    /// hours ending with the current one (clamped to
+    /// 1..=[`ERROR_ROLLUP_MAX_HOURS`]), at most [`ERROR_ROLLUP_MAX_ROWS`]
+    /// groups.
+    pub fn error_rollup(&self, now: DateTime<Utc>, hours: u32) -> CoreResult<ErrorRollup> {
+        let hours = hours.clamp(1, ERROR_ROLLUP_MAX_HOURS);
+        let since = floor_hour(now) - chrono::Duration::hours(i64::from(hours) - 1);
+        // `ts` is RFC 3339 UTC whose fraction is optional: an hour's rows all
+        // sort at or after its `HH:00:00+00:00` (`.` and `+` follow the
+        // seconds), and its first 13 characters name the hour.
+        let (rows, truncated) = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT substr(ts, 1, 13) AS hour, client, model, kind, COUNT(*) AS n
+                 FROM error_events WHERE ts >= ?1
+                 GROUP BY hour, client, model, kind
+                 ORDER BY hour DESC, n DESC, client, model, kind
+                 LIMIT ?2",
+            )?;
+            let it = st.query_map(
+                params![ts(since), (ERROR_ROLLUP_MAX_ROWS + 1) as i64],
+                |r| {
+                    let hour: String = r.get(0)?;
+                    Ok(ErrorRollupRow {
+                        hour: parse_ts(&format!("{hour}:00:00+00:00")).unwrap_or(since),
+                        client: r
+                            .get::<_, Option<String>>(1)?
+                            .as_deref()
+                            .map(ClientFamily::parse),
+                        model: r.get(2)?,
+                        kind: r.get(3)?,
+                        count: r.get::<_, i64>(4)?.max(0) as u64,
+                    })
+                },
+            )?;
+            let mut rows: Vec<ErrorRollupRow> = it.collect::<rusqlite::Result<_>>()?;
+            let truncated = rows.len() > ERROR_ROLLUP_MAX_ROWS;
+            rows.truncate(ERROR_ROLLUP_MAX_ROWS);
+            Ok((rows, truncated))
+        })?;
+        Ok(ErrorRollup {
+            hours,
+            since,
+            rows,
+            truncated,
         })
     }
 }
@@ -2306,6 +2368,8 @@ mod tests {
             status: Some(529),
             kind: "overloaded".into(),
             message: "busy".into(),
+            client: None,
+            session_source: None,
         })
         .unwrap();
         assert_eq!(db.recent_errors(5).unwrap()[0].status, Some(529));
@@ -2322,6 +2386,132 @@ mod tests {
             db.portal_password_hash().unwrap().as_deref(),
             Some("$argon2id$x")
         );
+    }
+
+    #[test]
+    fn error_rollup_groups_by_hour_client_model_and_kind() {
+        use crate::caller::ErrorCaller;
+        let (db, _) = setup();
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let now = at("2026-12-19T10:30:00Z");
+        let codex = ErrorCaller {
+            client: ClientFamily::CodexCli,
+            session_source: Some(SessionKeySource::Body),
+        };
+        let row = |t: &str, model: &str, kind: &str, caller: Option<ErrorCaller>| {
+            let e = ErrorEvent {
+                ts: at(t),
+                provenance: ErrorProvenance::Local,
+                model: Some(model.into()),
+                target: None,
+                status: Some(503),
+                kind: kind.into(),
+                message: "m".into(),
+                client: None,
+                session_source: None,
+            };
+            db.record_error(&caller.map_or(e.clone(), |c| e.with_caller(c)))
+                .unwrap();
+        };
+        // Outside a 2-hour window (before 09:00).
+        row(
+            "2026-12-19T08:59:59.999Z",
+            "gpt-9",
+            "no_capacity",
+            Some(codex),
+        );
+        // 09:00, exactly on the boundary (no fraction), and later in the hour.
+        row("2026-12-19T09:00:00Z", "gpt-9", "no_capacity", Some(codex));
+        row(
+            "2026-12-19T09:45:00.5Z",
+            "gpt-9",
+            "no_capacity",
+            Some(codex),
+        );
+        row("2026-12-19T09:50:00Z", "gpt-9", "no_capacity", None);
+        // 10:00.
+        for _ in 0..3 {
+            row(
+                "2026-12-19T10:05:00.123456Z",
+                "opus-9",
+                "empty_completion",
+                Some(ErrorCaller::NONE),
+            );
+        }
+        row("2026-12-19T10:10:00Z", "gpt-9", "no_capacity", Some(codex));
+
+        let r = db.error_rollup(now, 2).unwrap();
+        assert_eq!(r.hours, 2);
+        assert_eq!(r.since, at("2026-12-19T09:00:00Z"));
+        assert!(!r.truncated);
+        let got: Vec<_> = r
+            .rows
+            .iter()
+            .map(|x| {
+                (
+                    x.hour.to_rfc3339(),
+                    x.client.map(|c| c.as_str()),
+                    x.model.clone().unwrap(),
+                    x.kind.as_str(),
+                    x.count,
+                )
+            })
+            .collect();
+        let h9 = "2026-12-19T09:00:00+00:00".to_string();
+        let h10 = "2026-12-19T10:00:00+00:00".to_string();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    h10.clone(),
+                    Some("unknown"),
+                    "opus-9".into(),
+                    "empty_completion",
+                    3
+                ),
+                (h10, Some("codex-cli"), "gpt-9".into(), "no_capacity", 1),
+                (
+                    h9.clone(),
+                    Some("codex-cli"),
+                    "gpt-9".into(),
+                    "no_capacity",
+                    2
+                ),
+                (h9, None, "gpt-9".into(), "no_capacity", 1),
+            ]
+        );
+        // The JSON shape the API returns.
+        let v = serde_json::to_value(&r.rows[0]).unwrap();
+        assert_eq!(v["hour"], "2026-12-19T10:00:00Z");
+        assert_eq!(v["client"], "unknown");
+        assert_eq!(v["count"], 3);
+
+        // Clamped window; one hour sees only the current hour.
+        assert_eq!(db.error_rollup(now, 0).unwrap().rows.len(), 2);
+        assert_eq!(
+            db.error_rollup(now, 10_000).unwrap().hours,
+            ERROR_ROLLUP_MAX_HOURS
+        );
+        assert_eq!(db.error_rollup(now, 10_000).unwrap().rows.len(), 5);
+    }
+
+    #[test]
+    fn error_rollup_caps_its_groups() {
+        let (db, _) = setup();
+        let now = Utc::now();
+        db.tx(|tx| {
+            for i in 0..(ERROR_ROLLUP_MAX_ROWS + 5) {
+                tx.execute(
+                    "INSERT INTO error_events(ts, provenance, model, kind, message, client) VALUES (?1,'local',?2,'unknown_model','m','other')",
+                    params![ts(now), format!("m-{i}")],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let r = db.error_rollup(now, 1).unwrap();
+        assert!(r.truncated);
+        assert_eq!(r.rows.len(), ERROR_ROLLUP_MAX_ROWS);
     }
 
     #[test]
