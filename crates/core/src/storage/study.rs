@@ -12,8 +12,8 @@ use crate::usage_study::{
     LEASE_LEDGER_MAX_ROWS, LEDGER_FIELD_MAX, LEDGER_TEXT_MAX, LedgerKind, LedgerRow,
     MAX_SAMPLES_PER_POLL, NewLedgerEntry, QUOTA_HISTORY_COMPACT_AFTER_DAYS,
     QUOTA_HISTORY_HEARTBEAT_SECS, QUOTA_HISTORY_MAX_ROWS, QuotaHistoryRow, QuotaSample,
-    QuotaSource, ReportedUsage, USAGE_STUDY_RETENTION_DAYS, parse_ts_text, sanitize_field,
-    sanitize_text_known, truncate_chars, ts_text,
+    QuotaSource, ReportedUsage, SOURCE_ROUTER, USAGE_STUDY_RETENTION_DAYS, parse_ts_text,
+    sanitize_field, sanitize_text_known, truncate_chars, ts_text,
 };
 
 /// What one compaction pass removed.
@@ -25,6 +25,19 @@ pub struct StudyCompaction {
     pub thinned: usize,
     /// Oldest rows over a table's row cap.
     pub capped: usize,
+}
+
+/// A hard lock the ledger says was still running ([`Database::running_hard_locks`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredHardLock {
+    pub account_id: String,
+    /// The locked model, or `None` for the whole account.
+    pub model: Option<String>,
+    /// When the lock row was written.
+    pub rejected_at: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+    /// As the ledger keeps it (scrubbed, at most [`LEDGER_TEXT_MAX`] chars).
+    pub reason: String,
 }
 
 fn source_of(s: &str) -> QuotaSource {
@@ -295,6 +308,46 @@ impl Database {
             None => parse_ts_text(&ts)
                 .is_some_and(|t| now - t < Duration::seconds(LIMIT_OPEN_DEFAULT_SECS)),
         }))
+    }
+
+    /// The router's hard locks still running at `now`, as the ledger last
+    /// recorded them: for each account (or account and model), its newest
+    /// router `lock` / `unlock` row, kept only when it is a `hard` lock whose
+    /// `lock_until` is after `now`. A newer unlock, a newer transient lock or
+    /// a row whose times do not parse means no lock. Ordered by row id.
+    pub fn running_hard_locks(&self, now: DateTime<Utc>) -> CoreResult<Vec<StoredHardLock>> {
+        let rows: Vec<Option<StoredHardLock>> = self.with(|c| {
+            // `lock_until` is fixed-width RFC 3339 UTC: it compares as text
+            // (and is parsed again below).
+            let mut st = c.prepare(
+                "SELECT l.ts, l.account_id, l.model, l.lock_until, l.reason
+                 FROM lease_ledger l
+                 WHERE l.kind = 'lock' AND l.source = ?1 AND l.lock_kind = 'hard'
+                   AND l.lock_until > ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM lease_ledger n
+                     WHERE n.account_id = l.account_id AND n.model IS l.model
+                       AND n.kind IN ('lock','unlock') AND n.source = ?1
+                       AND n.id > l.id)
+                 ORDER BY l.id",
+            )?;
+            let it = st.query_map(params![SOURCE_ROUTER, ts_text(now)], |r| {
+                let rejected_at = parse_ts_text(&r.get::<_, String>(0)?);
+                let until = parse_ts_text(&r.get::<_, String>(3)?).filter(|u| *u > now);
+                let (Some(rejected_at), Some(until)) = (rejected_at, until) else {
+                    return Ok(None);
+                };
+                Ok(Some(StoredHardLock {
+                    account_id: r.get(1)?,
+                    model: r.get(2)?,
+                    rejected_at,
+                    until,
+                    reason: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                }))
+            })?;
+            it.collect()
+        })?;
+        Ok(rows.into_iter().flatten().collect())
     }
 
     /// The newest usage hour with requests for `target` (`acct:<id>`) at or
@@ -1239,6 +1292,104 @@ mod tests {
             db.record_quota_samples("a", "antigravity", None, &both, t0 + Duration::minutes(1))
                 .unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn running_hard_locks_are_each_targets_newest_router_lock_row() {
+        let db = Database::open_in_memory().unwrap();
+        let now = t("2026-12-19T18:50:00Z");
+        let lock = |at: DateTime<Utc>, acct: &str, model: Option<&str>, kind: &str, until| {
+            let mut e = NewLedgerEntry::new(at, LedgerKind::Lock, SOURCE_ROUTER, acct);
+            e.model = model.map(Into::into);
+            e.lock_kind = Some(kind.into());
+            e.lock_until = Some(until);
+            e.reason = Some(format!("grant:quota_exhausted {acct}"));
+            e
+        };
+        let unlock = |at, acct: &str, until| {
+            let mut e = lock(at, acct, None, "hard", until);
+            e.kind = LedgerKind::Unlock;
+            e
+        };
+        let before = now - Duration::minutes(30);
+        let weekly = t("2026-12-26T00:00:00Z");
+        let hour = now + Duration::minutes(28);
+        let rows = [
+            // Still running: a weekly and a 1h account lock, a model lock.
+            lock(before, "acct-weekly", None, "hard", weekly),
+            lock(before, "acct-hour", None, "hard", hour),
+            lock(before, "acct-model", Some("gemini-4-neon"), "hard", hour),
+            // Ran out before the restart.
+            lock(
+                before,
+                "acct-ended",
+                None,
+                "hard",
+                now - Duration::minutes(1),
+            ),
+            // Released early.
+            lock(before, "acct-released", None, "hard", weekly),
+            unlock(before + Duration::minutes(5), "acct-released", weekly),
+            // Transient locks are never restored.
+            lock(before, "acct-busy", None, "transient", hour),
+            // A newer row of the same target decides: the hard lock ran out
+            // and a transient one followed it.
+            lock(
+                before - Duration::hours(2),
+                "acct-later",
+                None,
+                "hard",
+                weekly,
+            ),
+            lock(before, "acct-later", None, "transient", hour),
+            // Extended: the newest row's end counts.
+            lock(before, "acct-extended", None, "hard", hour),
+            lock(
+                before + Duration::minutes(1),
+                "acct-extended",
+                None,
+                "hard",
+                weekly,
+            ),
+        ];
+        for e in &rows {
+            db.insert_ledger_entry(e).unwrap();
+        }
+        // Rows the router did not write, or whose times do not parse.
+        let mut other = lock(before, "acct-grant", None, "hard", weekly);
+        other.source = SOURCE_GRANT.into();
+        db.insert_ledger_entry(&other).unwrap();
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO lease_ledger(ts, kind, source, account_id, lock_kind, lock_until, attributed_at)
+                 VALUES ('2026-12-19T18:20:00Z', 'lock', 'router', 'acct-bad-until', 'hard', 'tomorrow', '2026-12-19T18:20:00Z'),
+                        ('not a time', 'lock', 'router', 'acct-bad-ts', 'hard', '2026-12-26T00:00:00.000000Z', 'x')",
+                [],
+            )
+        })
+        .unwrap();
+        let got = db.running_hard_locks(now).unwrap();
+        let keys: Vec<(&str, Option<&str>, DateTime<Utc>)> = got
+            .iter()
+            .map(|l| (l.account_id.as_str(), l.model.as_deref(), l.until))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("acct-weekly", None, weekly),
+                ("acct-hour", None, hour),
+                ("acct-model", Some("gemini-4-neon"), hour),
+                ("acct-extended", None, weekly),
+            ]
+        );
+        assert_eq!(got[0].rejected_at, before);
+        assert_eq!(got[0].reason, "grant:quota_exhausted acct-weekly");
+        // Once they have all run out, nothing is left.
+        assert!(
+            db.running_hard_locks(weekly + Duration::seconds(1))
+                .unwrap()
+                .is_empty()
         );
     }
 }

@@ -17,7 +17,9 @@ use pill_router_acp::{
 };
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
 use pill_router_core::quota::AccountQuota;
-use pill_router_core::routing::ModelPoolRouter;
+use pill_router_core::routing::{
+    LockKind, ModelPoolRouter, QuotaLock, account_key, account_model_key,
+};
 use pill_router_core::{
     AccountConfig, ConfigStore, CredentialRefresher, Database, MasterKey, RouterConfig,
     SharedClock, SubscriptionProvider, Vault,
@@ -179,6 +181,47 @@ fn restore_catalog(cfg: &RouterConfig, db: &Database, pool: &ModelPoolRouter, cl
     }
 }
 
+/// Put back the hard locks (quota exhausted) the lease ledger says were still
+/// running when the router stopped, each with its stored end and reason, so
+/// a restart does not send every spent account upstream again to find out.
+/// Only accounts still configured are restored, and never over a lock
+/// already set. Transient locks and session caps are not restored. A failure
+/// only costs those re-probes, so it is logged, never fatal.
+fn restore_locks(cfg: &RouterConfig, db: &Database, pool: &ModelPoolRouter, clock: &SharedClock) {
+    let now = clock.now();
+    let stored = match db.running_hard_locks(now) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not restore hard locks");
+            return;
+        }
+    };
+    let mut restored = 0usize;
+    for l in stored {
+        if !cfg.accounts.iter().any(|a| a.id == l.account_id) {
+            continue;
+        }
+        let target = match l.model.as_deref() {
+            None => account_key(&l.account_id),
+            // A model the ledger cleaned is no longer the key it locked.
+            Some(m) if !m.is_empty() && !m.chars().any(|c| c.is_whitespace() || c == '[') => {
+                account_model_key(&l.account_id, m)
+            }
+            Some(_) => continue,
+        };
+        let lock = QuotaLock {
+            kind: LockKind::Hard,
+            rejected_at: l.rejected_at.min(now),
+            until: l.until,
+            reason: l.reason,
+        };
+        if pool.locks().restore(&target, lock, now) {
+            restored += 1;
+        }
+    }
+    tracing::info!(restored, "restored hard locks");
+}
+
 /// Load operator routing priorities (use first, save for last, rest) so the
 /// first request after a restart routes as configured. A failure leaves
 /// every account at normal priority; it is logged, never fatal.
@@ -268,6 +311,7 @@ pub fn bootstrap(
     restore_quotas(&cfg, &db, &pool, &clock)?;
     restore_affinity(&cfg, &db, &pool, &clock);
     restore_catalog(&cfg, &db, &pool, &clock);
+    restore_locks(&cfg, &db, &pool, &clock);
     restore_priorities(&db, &pool);
     restore_org_refs(&db, &pool);
     // Accounts the poller never reaches (disabled, needing sign-in, pollers

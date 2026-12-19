@@ -26,8 +26,10 @@ use pill_router_core::routing::{
     account_model_key,
 };
 use pill_router_core::storage::NewApiKey;
+use pill_router_core::usage_study::{LedgerKind, NewLedgerEntry, SOURCE_ROUTER};
 use pill_router_core::{
-    ConfigStore, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider, system_clock,
+    ConfigStore, Database, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider,
+    system_clock,
 };
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
@@ -201,6 +203,12 @@ async fn harness(ag_ids: &[&str]) -> H {
 
 /// [`harness`] with `extra` TOML (more routes) appended to the config.
 async fn harness_with(ag_ids: &[&str], extra: &str) -> H {
+    harness_seeded(ag_ids, extra, |_| {}).await
+}
+
+/// [`harness_with`] whose storage `seed` fills before the router starts, as
+/// if it had run before (a restart).
+async fn harness_seeded(ag_ids: &[&str], extra: &str, seed: impl FnOnce(&Database)) -> H {
     let (base, mock) = token_mock().await;
     let dir = tempfile::tempdir().unwrap();
     let mut accounts = String::new();
@@ -246,6 +254,10 @@ target = {{ kind = "subscription_pool", provider = "antigravity" }}
     );
     let path = dir.path().join("pill-router.toml");
     std::fs::write(&path, &text).unwrap();
+    let data = dir.path().join("data");
+    pill_router_core::layout::create_private_dir(&data).unwrap();
+    // Dropped before the router opens the same directory.
+    seed(&Database::open(&data).unwrap());
     let cfg = RouterConfig::load(&path).unwrap();
     let store = ConfigStore::new(cfg, Some(path)).unwrap();
     let s = bootstrap(store, system_clock(), Some(MasterKey::generate())).unwrap();
@@ -5016,5 +5028,88 @@ async fn gate_and_body_rejections_name_the_callers_key() {
     }
     for body_text in ["bodysecret", &"x".repeat(64)] {
         assert!(!all.contains(body_text), "`{body_text}` logged:\n{all}");
+    }
+}
+
+/// A router restarted with hard locks still running in the lease ledger puts
+/// them back as they were: those accounts are never leased (no re-probe),
+/// an account whose lock ran out is, and nothing is extended or rewritten.
+#[tokio::test]
+async fn restart_restores_running_hard_locks_from_the_ledger() {
+    // Whole seconds: the ledger keeps microseconds.
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let weekly = now + Duration::days(6);
+    let hour = now + Duration::minutes(40);
+    let model_until = now + Duration::hours(3);
+    let lock = |acct: &str, model: Option<&str>, until| {
+        let mut e = NewLedgerEntry::new(
+            now - Duration::minutes(20),
+            LedgerKind::Lock,
+            SOURCE_ROUTER,
+            acct,
+        );
+        e.model = model.map(Into::into);
+        e.lock_kind = Some("hard".into());
+        e.lock_until = Some(until);
+        e.reason = Some("grant:quota_exhausted".into());
+        e
+    };
+    let seeded = [
+        lock("ag-weekly", None, weekly),
+        lock("ag-hour", None, hour),
+        lock("ag-ended", None, now - Duration::minutes(5)),
+        // Another model of an account: only that pair stays locked.
+        lock("ag-ended", Some(IMAGE_MODEL), model_until),
+        // No longer configured.
+        lock("ag-gone", None, weekly),
+    ];
+    let h = harness_seeded(&["ag-weekly", "ag-hour", "ag-ended"], "", |db| {
+        for e in &seeded {
+            db.insert_ledger_entry(e).unwrap();
+        }
+    })
+    .await;
+    for id in ["ag-weekly", "ag-hour", "ag-ended"] {
+        h.store_valid(id);
+    }
+    let locks = h.s.pool.locks();
+    let at = Utc::now();
+    for (key, until) in [
+        (account_key("ag-weekly"), weekly),
+        (account_key("ag-hour"), hour),
+        (account_model_key("ag-ended", IMAGE_MODEL), model_until),
+    ] {
+        let l = locks
+            .get(&key, at)
+            .unwrap_or_else(|| panic!("{key} not restored"));
+        assert_eq!((l.kind, l.until), (LockKind::Hard, until), "{key}");
+        assert_eq!(l.reason, "grant:quota_exhausted", "{key}");
+    }
+    assert!(locks.get(&account_key("ag-ended"), at).is_none());
+    assert!(locks.get(&account_key("ag-gone"), at).is_none());
+    // Restoring wrote no new ledger rows.
+    let rows =
+        h.s.db
+            .ledger_entries(None, now - Duration::days(1), now + Duration::days(1))
+            .unwrap();
+    assert_eq!(rows.len(), seeded.len());
+
+    // The first two accounts rank first, but only the third is leased.
+    for _ in 0..3 {
+        let r = h.grant(json!({"model": MODEL})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["account_id"], "ag-ended");
+    }
+    let r = h
+        .grant(json!({"model": MODEL, "exclude_accounts": ["ag-ended"]}))
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    // The soonest stored end, not a fresh hour.
+    assert!(near(retry_after(&r), 40 * 60), "{}", retry_after(&r));
+    // Nothing went upstream for the locked accounts.
+    for id in ["ag-weekly", "ag-hour"] {
+        assert!(!h.mock.posts().contains(&refresh_of(id)), "{id} refreshed");
+        let calls = h.mock.cc_calls.lock();
+        assert!(calls.iter().all(|c| c.1 != access_of(id)), "{id} re-probed");
     }
 }

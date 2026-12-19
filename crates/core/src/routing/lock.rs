@@ -187,6 +187,23 @@ impl QuotaLockTable {
         }
     }
 
+    /// Put back a lock read from storage after a restart, exactly as given:
+    /// observers are not told (the lock was recorded when it was first
+    /// installed). A lock already running on `target` at `now` is kept as it
+    /// is, so a restore never extends, shortens or replaces one; a `lock`
+    /// that has run out by `now` is dropped. Returns whether it was put back.
+    pub fn restore(&self, target: &str, lock: QuotaLock, now: DateTime<Utc>) -> bool {
+        if !lock.active_at(now) {
+            return false;
+        }
+        let mut g = self.locks.write();
+        if g.get(target).is_some_and(|l| l.active_at(now)) {
+            return false;
+        }
+        g.insert(target.to_string(), lock);
+        true
+    }
+
     /// Count one transient failure and return `(streak, counted)`: the streak
     /// length, and whether this failure added to it.
     ///
@@ -707,5 +724,41 @@ mod tests {
             .expect("an observer ran under the table's locks: deadlock");
         // 5 installs (one per lock and one change), 4 removals, 1 prefix.
         assert_eq!(*reader.1.lock(), 10);
+    }
+
+    #[test]
+    fn restore_puts_back_a_running_lock_silently_and_never_replaces_one() {
+        struct Count(parking_lot::Mutex<u32>);
+        impl LockObserver for Count {
+            fn on_change(&self, _: LockChange<'_>) {
+                *self.0.lock() += 1;
+            }
+        }
+        let table = QuotaLockTable::new();
+        let seen = Arc::new(Count(parking_lot::Mutex::new(0)));
+        table.add_observer(seen.clone());
+        let lock = |until: i64, reason: &str| QuotaLock {
+            kind: LockKind::Hard,
+            rejected_at: t(0),
+            until: t(until),
+            reason: reason.into(),
+        };
+        assert!(table.restore("a", lock(3600, "stored"), t(10)));
+        assert_eq!(table.get("a", t(10)), Some(lock(3600, "stored")));
+        // Already ended: not put back.
+        assert!(!table.restore("b", lock(5, "ended"), t(10)));
+        assert!(table.get("b", t(10)).is_none());
+        // A running lock is kept as it is, longer or shorter.
+        table.observe_rejection("c", LockKind::Hard, t(8), t(600), "live");
+        assert!(!table.restore("c", lock(7200, "stored"), t(10)));
+        assert_eq!(table.get("c", t(10)).unwrap().until, t(600));
+        // An ended lock still kept in the table is replaced.
+        table.observe_rejection("d", LockKind::Transient, t(1), t(5), "old");
+        assert!(table.restore("d", lock(900, "stored"), t(10)));
+        assert_eq!(table.get("d", t(10)).unwrap().reason, "stored");
+        // Only the two live installs reached the observer.
+        assert_eq!(*seen.0.lock(), 2);
+        // A restored lock heals like any other.
+        assert!(table.observe_success("a", t(20)));
     }
 }
