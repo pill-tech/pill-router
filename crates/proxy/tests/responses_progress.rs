@@ -762,6 +762,55 @@ async fn codex_content_policy_refusal_is_a_400_on_one_account_without_failover()
     }
 }
 
+/// A Codex OAuth upstream that answers every request with an HTTP `400`
+/// JSON error (`body`).
+async fn codex_http_400(rec: &Recorder, body: Value) -> String {
+    let app = Router::new().route(
+        "/backend-api/codex/responses",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let body = body.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(400, body)
+                }
+            }
+        }),
+    );
+    spawn(app).await
+}
+
+#[tokio::test]
+async fn codex_oauth_http_400_is_relayed_without_an_invalid_row() {
+    // The in-stream refusal row is for answers with no HTTP status only: an
+    // HTTP 4xx keeps its existing handling and adds no `invalid` row.
+    let upstream_err = json!({"error": {"type": "invalid_request_error",
+        "code": "invalid_value", "param": "input",
+        "message": "Invalid value for 'input'."}});
+    for stream in [true, false] {
+        let rec = Recorder::default();
+        let base = codex_http_400(&rec, upstream_err.clone()).await;
+        let h = two_codex_accounts(&base);
+        let mut req = codex_request();
+        req["stream"] = json!(stream);
+        let (status, _, out) = h.post("/v1/responses", req).await;
+        let label = format!("stream={stream}");
+        let text = String::from_utf8_lossy(&out);
+        // Relayed as the upstream's own 400, on one account, no failover.
+        assert_eq!(status, 400, "{label}: {text}");
+        let v: Value = serde_json::from_slice(&out).unwrap_or_else(|_| panic!("{label}: {text}"));
+        assert_eq!(v, upstream_err, "{label}");
+        assert_eq!(rec.count(), 1, "{label}");
+        let now = h.router.now();
+        for key in ["acct:cx1", "acct:cx2"] {
+            assert!(h.router.locks().get(key, now).is_none(), "{label}: {key}");
+        }
+        let rows = upstream_rows(&h, "invalid");
+        assert!(rows.is_empty(), "{label}: {rows:?}");
+    }
+}
+
 #[tokio::test]
 async fn api_content_policy_refusal_is_a_400_without_failover_or_lock() {
     // `response.failed` and a top-level `error` event carry the same code.
