@@ -48,6 +48,8 @@ enum Reply {
     RateLimited(Option<DateTime<Utc>>),
     /// Busy: at its concurrent session limit, which leaves no lock.
     Busy,
+    /// Busy, after the router's clock moved on by this much while it ran.
+    BusyAfter(Duration),
     /// An empty completion: a failure that leaves no lock.
     Empty,
     /// Signed out: an auth error before any output.
@@ -61,6 +63,8 @@ enum Reply {
 struct Scripted {
     replies: Mutex<HashMap<String, Reply>>,
     calls: Mutex<HashMap<String, usize>>,
+    /// The router's manual clock, for [`Reply::BusyAfter`].
+    clock: Mutex<Option<ManualClock>>,
 }
 
 impl Scripted {
@@ -88,11 +92,19 @@ impl SubscriptionBackend for Scripted {
             .get(&account.id)
             .cloned()
             .unwrap_or(Reply::Text);
+        let busy = || {
+            Err(ExecError::Busy(format!(
+                "every account for `{HARNESS_TEXT_MODEL}` is at its concurrent session limit"
+            )))
+        };
         match reply {
             Reply::RateLimited(retry_at) => Err(ExecError::RateLimited { retry_at }),
-            Reply::Busy => Err(ExecError::Busy(format!(
-                "every account for `{HARNESS_TEXT_MODEL}` is at its concurrent session limit"
-            ))),
+            Reply::Busy => busy(),
+            Reply::BusyAfter(d) => {
+                let clock = self.clock.lock().clone();
+                clock.expect("BusyAfter needs the clock").advance(d);
+                busy()
+            }
             Reply::Empty => Ok(futures::stream::iter(vec![
                 Ok(StreamEvent::MessageStart {
                     id: None,
@@ -158,6 +170,7 @@ fn env(accounts: &[(&str, &str)]) -> Env {
     ));
     let clock = ManualClock::new(Utc::now());
     let backend = Arc::new(Scripted::default());
+    *backend.clock.lock() = Some(clock.clone());
     let h = Harness::with(
         &toml,
         HarnessOpts {
@@ -461,9 +474,11 @@ async fn every_account_busy_is_a_local_session_limit_with_a_short_hint() {
     assert_eq!(last.model.as_deref(), Some(MODEL), "{rows:?}");
 
     // Compaction never reaches a harness: each account declines it before
-    // any busy answer, so the pool is no busy one here. A decline leaves no
-    // lock (it may serve at any moment): the usual `all_targets_failed`,
-    // with no hint.
+    // any busy answer, so the pool is no busy one here. Every target tried
+    // declined it before any upstream call: the router's own
+    // `compaction_unsupported` in the ledger, while the client still gets
+    // the usual every-target-failed 503. A decline leaves no lock (it may
+    // serve at any moment): no hint.
     let calls = (e.backend.calls("work-1"), e.backend.calls("work-2"));
     let (path, body) = chat_requests(MODEL)
         .into_iter()
@@ -472,6 +487,13 @@ async fn every_account_busy_is_a_local_session_limit_with_a_short_hint() {
     let (st, hd, b) = e.h.post(path, body).await;
     let body = String::from_utf8_lossy(&b).to_string();
     assert_all_failed(st, &body);
+    assert!(
+        body.contains(
+            "every target failed; last error: compaction is not supported through the \
+             harness backend"
+        ),
+        "{body}"
+    );
     assert_eq!(hint(&hd), None, "{body}");
     assert_eq!(
         (e.backend.calls("work-1"), e.backend.calls("work-2")),
@@ -480,8 +502,117 @@ async fn every_account_busy_is_a_local_session_limit_with_a_short_hint() {
     );
     let rows = errors(&e.h);
     let last = rows.last().unwrap();
+    assert_eq!(last.provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(last.kind, "compaction_unsupported", "{rows:?}");
+    assert_eq!(last.status, Some(503), "{rows:?}");
+    assert_eq!(last.target, None, "{rows:?}");
+    assert_eq!(
+        last.message, "every target tried (2) declined compaction before any upstream call",
+        "{rows:?}"
+    );
+}
+
+/// Account `a` (the scripted harness) in a strict-priority subscription tier
+/// of [`MODEL`], then API provider `p` (`dialect`, at `url`, keyed) in a
+/// second tier.
+fn account_then_api_env(dialect: &str, url: &str) -> Env {
+    let clock = ManualClock::new(Utc::now());
+    let backend = Arc::new(Scripted::default());
+    *backend.clock.lock() = Some(clock.clone());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[accounts]]
+            id = "a"
+            provider = "claude_code"
+
+            [[api_providers]]
+            id = "p"
+            dialect = "{dialect}"
+            base_url = "{url}"
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            strategy = "strict_priority"
+            target = {{ kind = "subscription_pool", provider = "claude_code" }}
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["p"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock.clone())),
+            backend: Some(backend.clone()),
+        },
+    );
+    h.add_key("p", "sk-test-retry-after-000021");
+    Env { h, clock, backend }
+}
+
+async fn compact(h: &Harness) -> (StatusCode, HeaderMap, String) {
+    let (path, body) = chat_requests(MODEL)
+        .into_iter()
+        .find(|(p, _)| *p == "/v1/responses/compact")
+        .unwrap();
+    let (st, hd, b) = h.post(path, body).await;
+    (st, hd, String::from_utf8_lossy(&b).to_string())
+}
+
+/// 4c'. A compaction an account declines beside an OpenAI Responses API
+///      provider that really fails it upstream (a 500) is an upstream
+///      failure: `all_targets_failed`, never `compaction_unsupported`. An
+///      API provider with no compaction URL declines it too, before any
+///      upstream call: with the account, that is the router's own
+///      `compaction_unsupported` over both.
+#[tokio::test]
+async fn a_compaction_decline_beside_an_upstream_failure_stays_all_targets_failed() {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/responses/compact",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(
+                        500,
+                        json!({"error": {"type": "server_error", "message": "boom"}}),
+                    )
+                }
+            }
+        }),
+    );
+    let url = spawn(app).await;
+    let e = account_then_api_env("openai_responses", &url);
+    let (st, _hd, body) = compact(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(rec.count(), 1, "the provider was tried upstream");
+    assert_eq!(e.backend.calls("a"), 0, "no harness call");
+    let rows = errors(&e.h);
+    let last = rows.last().expect("a row");
     assert_eq!(last.provenance, ErrorProvenance::Upstream, "{rows:?}");
     assert_eq!(last.kind, "all_targets_failed", "{rows:?}");
+    assert!(
+        !rows.iter().any(|r| r.kind == "compaction_unsupported"),
+        "{rows:?}"
+    );
+
+    // An Anthropic Messages provider has no compaction URL: it declines too.
+    let e = account_then_api_env("anthropic_messages", "http://127.0.0.1:9");
+    let (st, hd, body) = compact(&e.h).await;
+    assert_all_failed(st, &body);
+    assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(e.backend.calls("a"), 0, "no harness call");
+    let rows = errors(&e.h);
+    let last = rows.last().expect("a row");
+    assert_eq!(last.provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(last.kind, "compaction_unsupported", "{rows:?}");
+    assert_eq!(last.target, None, "{rows:?}");
+    assert_eq!(
+        last.message, "every target tried (2) declined compaction before any upstream call",
+        "{rows:?}"
+    );
 }
 
 /// 4d. Busy beside a real upstream failure stays `all_targets_failed`; the
@@ -579,6 +710,25 @@ async fn busy_beside_an_unknown_quota_reset_still_sends_the_busy_floor() {
     assert_eq!(rows[0].provenance, ErrorProvenance::Local, "{rows:?}");
     assert_eq!(rows[0].kind, "session_limit", "{rows:?}");
     assert_eq!(rows[0].message, session_limit_text(1), "{rows:?}");
+}
+
+/// 4g'. A passed-over lock that runs out while the busy account is tried
+///      leaves the earliest time in the past by the 503: an all-busy 503
+///      still sends the busy floor, never no hint.
+#[tokio::test]
+async fn busy_beside_a_lock_that_ran_out_mid_request_still_sends_the_busy_floor() {
+    let e = env(&[("a", ""), ("b", "")]);
+    e.h.router
+        .observe_rejection("acct:a", LockKind::Transient, Some(secs(7)), None, "429");
+    e.backend.set("b", Reply::BusyAfter(secs(10)));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_session_limit(st, &body);
+    assert_eq!(hint(&hd), Some((2, 2000)), "{body}");
+    assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (0, 1));
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(rows[0].kind, "session_limit", "{rows:?}");
 }
 
 /// Account `a` (the scripted harness) in a strict-priority subscription tier

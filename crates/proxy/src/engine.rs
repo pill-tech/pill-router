@@ -2959,6 +2959,10 @@ struct Engine<'a> {
     /// The current attempt is an HTTP OAuth account served through its
     /// harness instead (terse 429 or its memo).
     transport_fallback: bool,
+    /// The current attempt's target declined a JSON passthrough (compaction
+    /// or web search) it cannot serve, before any upstream call: no failure
+    /// of its own. Set only at the decline sites, never from error text.
+    passthrough_declined: bool,
     /// Vault id of the API key the current attempt sends with.
     api_key_id: Option<String>,
     /// Time this request spent waiting out its sticky target's short locks.
@@ -3010,6 +3014,7 @@ impl<'a> Engine<'a> {
         self.diag_pending = None;
         self.sanitizer_modified = false;
         self.transport_fallback = false;
+        self.passthrough_declined = false;
         self.api_key_id = None;
         *self.attempt_fail.lock() = None;
         self.headers_hard_locked.store(false, Ordering::Relaxed);
@@ -4113,6 +4118,8 @@ impl<'a> Engine<'a> {
             &upstream_model,
             self.ctx.client_stream,
         ) else {
+            // Only a side endpoint has no URL on some dialects.
+            self.passthrough_declined = self.ctx.endpoint.is_json_passthrough();
             return Outcome::Next(format!(
                 "provider `{}` does not support this endpoint",
                 p.id
@@ -4653,6 +4660,7 @@ impl<'a> Engine<'a> {
             Err(e) => return Outcome::Next(e.to_string()),
         };
         if compact && ot.dialect != ApiDialect::OpenaiResponses {
+            self.passthrough_declined = true;
             return Outcome::Next(self.ctx.endpoint.unsupported("on this account type"));
         }
         let target = Target {
@@ -5033,6 +5041,7 @@ impl<'a> Engine<'a> {
         // Search skips before anything is recorded; compaction keeps its old
         // order (the `no_backend` row first).
         if self.ctx.endpoint == Endpoint::Search {
+            self.passthrough_declined = true;
             return Ok(Outcome::Next(
                 self.ctx.endpoint.unsupported("through the harness backend"),
             ));
@@ -5051,6 +5060,7 @@ impl<'a> Engine<'a> {
             return Ok(Outcome::Next("no subscription backend configured".into()));
         };
         if self.ctx.endpoint.is_json_passthrough() {
+            self.passthrough_declined = true;
             return Ok(Outcome::Next(
                 self.ctx.endpoint.unsupported("through the harness backend"),
             ));
@@ -5806,6 +5816,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         diag_pending: None,
         sanitizer_modified: false,
         transport_fallback: false,
+        passthrough_declined: false,
         api_key_id: None,
         waited_ms: 0,
         attempt_fail: parking_lot::Mutex::new(None),
@@ -5871,8 +5882,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // tried was busy, the final 503 is the router's own `session_limit`, not
     // an upstream failure. Targets skipped before an attempt (locked past
     // the wait budget, refused by the plan or the pool, unable to run the
-    // request) were never tried, so they count in neither.
-    let (mut attempted, mut busy_targets) = (0usize, 0usize);
+    // request) were never tried, so they count in neither. `declined`
+    // counts those tried whose only answer was declining a JSON passthrough
+    // they cannot serve, before any upstream call (see
+    // `Engine::passthrough_declined`).
+    let (mut attempted, mut busy_targets, mut declined) = (0usize, 0usize, 0usize);
     'tiers: for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
@@ -6008,6 +6022,9 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 // such as no harness, leaves none).
                                 other_retryable |= !claude_oauth
                                     && state.router.locks().get(&key, state.router.now()).is_some();
+                                // Declined on its only attempt (a decline
+                                // leaves no lock, so it is never retried).
+                                declined += usize::from(engine.passthrough_declined && !retried);
                                 last = e;
                             }
                             // Never waited out or retried on this account.
@@ -6169,6 +6186,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         Outcome::Client(r) => return r,
                         Outcome::Next(e) => {
                             other_retryable = true;
+                            declined += usize::from(engine.passthrough_declined);
                             retry.note(if search {
                                 engine
                                     .search_tally
@@ -6367,6 +6385,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // the credit 503. Busy mixed with any other failure stays
     // `all_targets_failed` too.
     let all_busy = busy_targets > 0 && busy_targets == attempted && !credit.any();
+    // Every target tried declined the compaction before any upstream call
+    // (web search ended above): the router's own `compaction_unsupported`.
+    // A decline beside any other failure stays `all_targets_failed`. The
+    // client answer is the usual every-target-failed 503 either way.
+    let all_declined = declined > 0 && declined == attempted && !credit.any();
+    // Compaction never reaches a harness, so a pool that declined it is
+    // never busy: the two never both hold.
+    debug_assert!(!(all_busy && all_declined));
     if all_busy {
         // Each tried target's error is the same busy text: the count says
         // it all.
@@ -6379,6 +6405,19 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             Some(503),
             "session_limit",
             &format!("every target tried ({busy_targets}) is at its concurrent session limit"),
+        );
+    } else if all_declined {
+        record_error(
+            state,
+            caller,
+            ErrorProvenance::Local,
+            &plan.model,
+            None,
+            Some(503),
+            "compaction_unsupported",
+            &format!(
+                "every target tried ({declined}) declined compaction before any upstream call"
+            ),
         );
     } else {
         record_error(
@@ -6430,15 +6469,28 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 }
         },
     ));
-    // A target that may serve now or at an unknown time (one exhausted
-    // with no known reset, say) drops the hint, but never on an all-busy
-    // 503: a client told nothing retries the busy pool at once.
     let now = state.router.now();
-    let earliest = retry
-        .earliest()
-        .or_else(|| all_busy.then(|| now + ChronoDuration::seconds(BUSY_RETRY_FLOOR_SECS)));
-    local_retry_after(&mut resp, earliest, now);
+    local_retry_after(
+        &mut resp,
+        final_retry_at(retry.earliest(), all_busy, now),
+        now,
+    );
     resp
+}
+
+/// The retry time of the every-target-failed 503. A target that may serve
+/// now or at an unknown time (one exhausted with no known reset, say) drops
+/// the hint, and so does a time already past (a passed-over lock that ran
+/// out during the request), but never on an all-busy 503: a client told
+/// nothing retries the busy pool at once, so it gets the busy floor.
+fn final_retry_at(
+    earliest: Option<DateTime<Utc>>,
+    all_busy: bool,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    earliest
+        .filter(|t| *t > now)
+        .or_else(|| all_busy.then(|| now + ChronoDuration::seconds(BUSY_RETRY_FLOOR_SECS)))
 }
 
 /// Message for an empty completion log line. Only an HTTP `upstream` body
@@ -8238,6 +8290,35 @@ mod tests {
         assert_eq!(local_retry_after_values(at(cap), now), Some((300, cap)));
         assert_eq!(local_retry_after_values(at(cap + 1), now), None);
         assert_eq!(local_retry_after_values(at(3_600_000), now), None);
+    }
+
+    #[test]
+    fn the_final_503_hint_keeps_the_busy_floor_past_a_stale_time() {
+        let now = Utc::now();
+        let at = |s: i64| Some(now + ChronoDuration::seconds(s));
+        let floor = at(BUSY_RETRY_FLOOR_SECS);
+        // A time that came during the request: the busy floor when every
+        // target tried was busy, else no time (as `local_retry_after` would
+        // drop it anyway).
+        assert_eq!(final_retry_at(at(-3), true, now), floor);
+        assert_eq!(final_retry_at(at(0), true, now), floor);
+        assert_eq!(final_retry_at(at(-3), false, now), None);
+        assert_eq!(final_retry_at(at(0), false, now), None);
+        // A future time stands, busy or not.
+        assert_eq!(final_retry_at(at(7), true, now), at(7));
+        assert_eq!(final_retry_at(at(1), true, now), at(1));
+        assert_eq!(final_retry_at(at(7), false, now), at(7));
+        // No time: the floor only when all busy.
+        assert_eq!(final_retry_at(None, true, now), floor);
+        assert_eq!(final_retry_at(None, false, now), None);
+        // Non-busy answers are the same as before the filter.
+        for s in [-3, 0, 1, 7] {
+            assert_eq!(
+                local_retry_after_values(final_retry_at(at(s), false, now), now),
+                local_retry_after_values(at(s), now),
+                "{s}"
+            );
+        }
     }
 
     #[tokio::test]
