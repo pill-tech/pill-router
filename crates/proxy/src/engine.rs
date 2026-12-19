@@ -22,7 +22,8 @@ use pill_router_core::routing::{
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{
-    AccountConfig, ApiDialect, CallerIdentity, OAuthCredential, RouterConfig, SubscriptionProvider,
+    AccountConfig, ApiDialect, CallerIdentity, ErrorCaller, OAuthCredential, RouterConfig,
+    SubscriptionProvider,
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -166,6 +167,8 @@ pub struct RequestCtx {
     /// The client's Codex `originator`, `version` and `user-agent` headers,
     /// forwarded on a Codex OAuth web search only.
     pub client_headers: CodexClientHeaders,
+    /// The request's non-identifying caller class, for error rows.
+    pub error_caller: ErrorCaller,
 }
 
 impl RequestCtx {
@@ -467,9 +470,15 @@ fn harness_rejected_everywhere(
 
 /// The client 404 for a model nothing routes (or a wildcard model every
 /// harness rejected).
-fn unknown_model_response(state: &ProxyState, client: ApiDialect, model: &str) -> Response {
+fn unknown_model_response(
+    state: &ProxyState,
+    caller: ErrorCaller,
+    client: ApiDialect,
+    model: &str,
+) -> Response {
     record_error(
         state,
+        caller,
         ErrorProvenance::Local,
         model,
         None,
@@ -489,6 +498,7 @@ fn unknown_model_response(state: &ProxyState, client: ApiDialect, model: &str) -
 /// could run them (HTTP OAuth account or API provider) can serve the model.
 fn client_tools_unsupported_response(
     state: &ProxyState,
+    caller: ErrorCaller,
     client: ApiDialect,
     model: &str,
 ) -> Response {
@@ -497,6 +507,7 @@ fn client_tools_unsupported_response(
                (or re-enable one, or raise its $0 spend cap)";
     record_error(
         state,
+        caller,
         ErrorProvenance::Local,
         model,
         None,
@@ -551,6 +562,7 @@ fn route_can_search(state: &ProxyState, cfg: &RouterConfig, plan: &RoutePlan) ->
 /// log keeps the route's canonical name (`canonical`) too.
 fn search_unsupported_response(
     state: &ProxyState,
+    caller: ErrorCaller,
     client: ApiDialect,
     client_model: &str,
     canonical: &str,
@@ -559,6 +571,7 @@ fn search_unsupported_response(
                Responses API provider that can serve it";
     record_error(
         state,
+        caller,
         ErrorProvenance::Local,
         canonical,
         None,
@@ -696,6 +709,7 @@ struct SearchTally {
 /// keeps the canonical name and the last failure (`detail`).
 fn search_failed_response(
     state: &ProxyState,
+    caller: ErrorCaller,
     client_model: &str,
     canonical: &str,
     bad_request: bool,
@@ -724,6 +738,7 @@ fn search_failed_response(
     };
     record_error(
         state,
+        caller,
         ErrorProvenance::Upstream,
         canonical,
         None,
@@ -831,6 +846,7 @@ fn oauth_transport_refused_response(client: ApiDialect, model: &str, has_tools: 
 /// The client 400 for a model no account's plan in the route includes.
 fn model_unsupported_response(
     state: &ProxyState,
+    caller: ErrorCaller,
     client: ApiDialect,
     model: &str,
     reason: &str,
@@ -838,6 +854,7 @@ fn model_unsupported_response(
     let msg = format!("no account in this route can use `{model}`: {reason}");
     record_error(
         state,
+        caller,
         ErrorProvenance::Local,
         model,
         None,
@@ -853,8 +870,10 @@ fn model_unsupported_response(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_error(
     state: &ProxyState,
+    caller: ErrorCaller,
     prov: ErrorProvenance,
     model: &str,
     target: Option<&str>,
@@ -870,7 +889,10 @@ fn record_error(
         status,
         kind: kind.to_string(),
         message: msg.chars().take(2000).collect(),
-    };
+        client: None,
+        session_source: None,
+    }
+    .with_caller(caller);
     if let Err(e) = state.ledger.record_error(&ev) {
         tracing::warn!(error = %e, "failed to record error event");
     }
@@ -2695,6 +2717,8 @@ struct Settle {
     account_id: Option<String>,
     account_provider: Option<SubscriptionProvider>,
     session: Option<SessionKey>,
+    /// The request's client, for the error rows the stream records.
+    caller: ErrorCaller,
     sent_at: DateTime<Utc>,
     ttft_ms: f64,
     typed: Option<TypedErrorSlot>,
@@ -2743,6 +2767,7 @@ impl Settle {
             // the target's search-only key; nothing else is touched.
             record_error(
                 &self.state,
+                self.caller,
                 ErrorProvenance::Upstream,
                 &self.model,
                 Some(&self.target_key),
@@ -2764,6 +2789,7 @@ impl Settle {
         }
         record_error(
             &self.state,
+            self.caller,
             ErrorProvenance::Upstream,
             &self.model,
             Some(&self.target_key),
@@ -3181,6 +3207,7 @@ impl<'a> Engine<'a> {
     ) {
         record_error(
             self.state,
+            self.ctx.error_caller,
             ErrorProvenance::Upstream,
             &self.plan.model,
             Some(&t.key),
@@ -3265,6 +3292,7 @@ impl<'a> Engine<'a> {
     fn empty_completion(&self, t: &Target<'_>, msg: &str) -> Outcome {
         record_error(
             self.state,
+            self.ctx.error_caller,
             ErrorProvenance::Upstream,
             &self.plan.model,
             Some(&t.key),
@@ -3413,6 +3441,7 @@ impl<'a> Engine<'a> {
         let code = status.map(|s| s.as_u16());
         record_error(
             self.state,
+            self.ctx.error_caller,
             ErrorProvenance::Upstream,
             &self.plan.model,
             Some(&t.key),
@@ -3549,6 +3578,7 @@ impl<'a> Engine<'a> {
             account_id: t.account.map(|a| a.id.clone()),
             account_provider: t.account.map(|a| a.provider),
             session: self.ctx.session.clone(),
+            caller: self.ctx.error_caller,
             sent_at,
             ttft_ms,
             typed,
@@ -4099,6 +4129,7 @@ impl<'a> Engine<'a> {
             Err(e) => {
                 record_error(
                     self.state,
+                    self.ctx.error_caller,
                     ErrorProvenance::Local,
                     &self.plan.model,
                     Some(&api_key(&p.id)),
@@ -4377,6 +4408,7 @@ impl<'a> Engine<'a> {
                 if report {
                     record_error(
                         self.state,
+                        self.ctx.error_caller,
                         ErrorProvenance::Upstream,
                         &self.plan.model,
                         Some(&target.key),
@@ -4416,6 +4448,7 @@ impl<'a> Engine<'a> {
                 };
                 record_error(
                     self.state,
+                    self.ctx.error_caller,
                     ErrorProvenance::Upstream,
                     &self.plan.model,
                     Some(&target.key),
@@ -4432,6 +4465,7 @@ impl<'a> Engine<'a> {
                     // Try the next key of the same provider.
                     record_error(
                         self.state,
+                        self.ctx.error_caller,
                         ErrorProvenance::Upstream,
                         &self.plan.model,
                         Some(&target.key),
@@ -4521,6 +4555,7 @@ impl<'a> Engine<'a> {
                     .set_flags(&acct.id, Some(true), None);
                 record_error(
                     self.state,
+                    self.ctx.error_caller,
                     ErrorProvenance::Local,
                     &self.plan.model,
                     Some(&key),
@@ -4795,6 +4830,7 @@ impl<'a> Engine<'a> {
                     // account keeps serving its other models.
                     record_error(
                         self.state,
+                        self.ctx.error_caller,
                         ErrorProvenance::Upstream,
                         &self.plan.model,
                         Some(&target.key),
@@ -4889,6 +4925,7 @@ impl<'a> Engine<'a> {
                                 // lock for the 429, but the refusal stays visible.
                                 record_error(
                                     self.state,
+                                    self.ctx.error_caller,
                                     ErrorProvenance::Upstream,
                                     &self.plan.model,
                                     Some(&target.key),
@@ -4947,6 +4984,7 @@ impl<'a> Engine<'a> {
     ) -> Outcome {
         record_error(
             self.state,
+            self.ctx.error_caller,
             ErrorProvenance::Upstream,
             &self.plan.model,
             Some(&target.key),
@@ -4986,6 +5024,7 @@ impl<'a> Engine<'a> {
         let Some(backend) = self.state.backend.clone() else {
             record_error(
                 self.state,
+                self.ctx.error_caller,
                 ErrorProvenance::Local,
                 &self.plan.model,
                 Some(&key),
@@ -5127,6 +5166,7 @@ impl<'a> Engine<'a> {
                 self.note_attempt_fail(RouteSwitchReason::FailoverExhausted);
                 record_error(
                     self.state,
+                    self.ctx.error_caller,
                     ErrorProvenance::Upstream,
                     &self.plan.model,
                     Some(&target.key),
@@ -5192,6 +5232,7 @@ impl<'a> Engine<'a> {
             ExecError::ModelUnsupported(m) => {
                 record_error(
                     self.state,
+                    self.ctx.error_caller,
                     ErrorProvenance::Upstream,
                     &self.plan.model,
                     Some(&target.key),
@@ -5423,6 +5464,7 @@ fn sticky_lead(plan: &RoutePlan) -> Option<&str> {
 /// retry loops do not sweep the pool again.
 fn empty_completion_response(
     state: &ProxyState,
+    caller: ErrorCaller,
     client: ApiDialect,
     model: &str,
     attempts: usize,
@@ -5434,6 +5476,7 @@ fn empty_completion_response(
     );
     record_error(
         state,
+        caller,
         ErrorProvenance::Upstream,
         model,
         None,
@@ -5610,6 +5653,7 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
 }
 
 async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
+    let caller = ctx.error_caller;
     let guard = state.inflight.enter();
     let search = ctx.endpoint == Endpoint::Search;
     let client = ctx.endpoint.client_dialect();
@@ -5623,6 +5667,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     {
         record_error(
             state,
+            caller,
             ErrorProvenance::Local,
             &ctx.model,
             None,
@@ -5650,7 +5695,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     let plan = match planned {
         Ok(p) => p,
         Err(RouteError::UnknownModel(m)) => {
-            return unknown_model_response(state, client, &m);
+            return unknown_model_response(state, caller, client, &m);
         }
         Err(
             ref e @ RouteError::NoCapacity {
@@ -5664,7 +5709,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 // Every account's plan recently refused this model (and
                 // nothing else is enabled): the same 400 as the refusal
                 // itself, never a retryable 503.
-                return model_unsupported_response(state, client, &ctx.model, &reason);
+                return model_unsupported_response(state, caller, client, &ctx.model, &reason);
             }
             // Web search where no passed-over target could ever serve it.
             let searchable = |k: &str, at: RetryAt| {
@@ -5672,10 +5717,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     && skipped_retry_at(state, &cfg, route_model, k, at) != RetryAt::Never
             };
             if search && !skipped_retry.iter().any(|(k, at)| searchable(k, *at)) {
-                return search_unsupported_response(state, client, &ctx.model, route_model);
+                return search_unsupported_response(state, caller, client, &ctx.model, route_model);
             }
             record_error(
                 state,
+                caller,
                 ErrorProvenance::Local,
                 &ctx.model,
                 None,
@@ -5705,11 +5751,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         }
     };
     log_affinity(&plan, ctx.session.as_ref());
-    if let Some(msg) = state.plan_subscription_refusal(&plan) {
+    if let Some(msg) = state.plan_subscription_refusal(&plan, caller) {
         return error_response(client, StatusCode::FORBIDDEN, "permission_error", &msg);
     }
     if search && !route_can_search(state, &cfg, &plan) {
-        return search_unsupported_response(state, client, &ctx.model, &plan.model);
+        return search_unsupported_response(state, caller, client, &ctx.model, &plan.model);
     }
     let mut engine = Engine {
         state,
@@ -5963,6 +6009,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                     return empty_completion_response(
                                         state,
+                                        caller,
                                         client,
                                         &plan.model,
                                         empty_attempts,
@@ -6117,6 +6164,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             if empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                 return empty_completion_response(
                                     state,
+                                    caller,
                                     client,
                                     &plan.model,
                                     empty_attempts,
@@ -6151,6 +6199,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         ));
         return search_failed_response(
             state,
+            caller,
             &ctx.model,
             &plan.model,
             engine.search_tally.bad_request,
@@ -6172,11 +6221,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 model = %plan.model,
                 "every harness rejected this wildcard-routed model; refusing it for a while"
             );
-            return unknown_model_response(state, client, &ctx.model);
+            return unknown_model_response(state, caller, client, &ctx.model);
         }
         return match last_unsupported {
             Some(r) => r,
-            None => model_unsupported_response(state, client, &ctx.model, &reason),
+            None => model_unsupported_response(state, caller, client, &ctx.model, &reason),
         };
     }
     // Anthropic refused the request's shape over Claude Code HTTP OAuth and
@@ -6222,10 +6271,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     if tool_skips > 0 && tool_skips + tool_refusals + never_admitted == considered {
         let tool_capable_out = tool_capable_skips(&cfg, &skipped, &chain);
         if tool_capable_out.is_empty() {
-            return client_tools_unsupported_response(state, client, &plan.model);
+            return client_tools_unsupported_response(state, caller, client, &plan.model);
         }
         record_error(
             state,
+            caller,
             ErrorProvenance::Local,
             &plan.model,
             None,
@@ -6257,6 +6307,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     }
     record_error(
         state,
+        caller,
         ErrorProvenance::Upstream,
         &plan.model,
         None,

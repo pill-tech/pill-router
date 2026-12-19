@@ -13,10 +13,10 @@ use common::*;
 use futures::StreamExt;
 use pill_router_core::config::PollerConfig;
 use pill_router_core::quota::{BucketKey, BucketKind};
-use pill_router_core::routing::{LockKind, ModelPoolRouter};
+use pill_router_core::routing::{LockKind, ModelPoolRouter, SessionKeySource};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::{
-    AccountConfig, ManualClock, OAuthCredential, SharedClock, SubscriptionProvider,
+    AccountConfig, ClientFamily, ManualClock, OAuthCredential, SharedClock, SubscriptionProvider,
 };
 use pill_router_proxy::oauth::{
     CodexRoute, RateLimitApplier, http_oauth_allowed, oauth_target, parse_unified_headers,
@@ -2201,6 +2201,38 @@ async fn terse_oauth_429_with_client_tools_and_failing_api_provider_returns_503(
     assert!(api_rec.count() >= 1);
     assert_eq!(lock_kind(&h, "acct:cc1"), None);
     assert_eq!(errors_of_kind(&h, "oauth_terse_429_unfallbackable"), 1);
+}
+
+/// The terse-429 row names the client behind it.
+#[tokio::test]
+async fn terse_oauth_429_row_names_the_client() {
+    let (anthropic, _) = anthropic_pool_mock(refuse_tools).await;
+    let (api, _) = anthropic_api_status_mock(503).await;
+    let h = claude_oauth_pool_harness(&anthropic, &["cc1"], Some(&api));
+    let (status, _, _) = h
+        .post_with(
+            "/v1/messages",
+            with_tools(haiku_request(false)),
+            &[
+                ("user-agent", "claude-cli/2.1.0 (external, cli)"),
+                ("x-claude-code-session-id", "conversation-key-3"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 503);
+    let errs = errors(&h);
+    let terse: Vec<_> = errs
+        .iter()
+        .filter(|e| e.kind == "oauth_terse_429_unfallbackable")
+        .collect();
+    assert_eq!(terse.len(), 1, "{errs:?}");
+    assert_eq!(terse[0].client, Some(ClientFamily::ClaudeCode));
+    assert_eq!(terse[0].session_source, Some(SessionKeySource::Header));
+    // Every row this request wrote names it the same way.
+    for e in &errs {
+        assert_eq!(e.client, Some(ClientFamily::ClaudeCode), "{e:?}");
+    }
+    assert!(!format!("{errs:?}").contains("conversation-key-3"));
 }
 
 #[tokio::test]

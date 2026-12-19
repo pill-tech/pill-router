@@ -1,6 +1,7 @@
 //! Shared proxy state.
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use pill_router_core::ErrorCaller;
 use pill_router_core::config::{AccountConfig, ApiProviderConfig};
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, SpillThrottle, is_duplicate_hard_lock,
@@ -826,7 +827,11 @@ impl ProxyState {
     /// Refusal for a route plan that would run a subscription tier while the
     /// gate refuses them (exposed bind, `auth.api = none`, no opt-in). Records
     /// the local error event; callers answer 403 `permission_error`.
-    pub fn plan_subscription_refusal(&self, plan: &RoutePlan) -> Option<String> {
+    pub fn plan_subscription_refusal(
+        &self,
+        plan: &RoutePlan,
+        caller: ErrorCaller,
+    ) -> Option<String> {
         let has_subscription = plan
             .tiers
             .iter()
@@ -843,7 +848,10 @@ impl ProxyState {
             status: Some(403),
             kind: "subscription_remote_refused".into(),
             message: msg.chars().take(2000).collect(),
-        };
+            client: None,
+            session_source: None,
+        }
+        .with_caller(caller);
         if let Err(e) = self.ledger.record_error(&ev) {
             tracing::warn!(error = %e, "failed to record error event");
         }

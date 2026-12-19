@@ -11,7 +11,8 @@ use axum::http::HeaderMap;
 use axum::routing::post;
 use common::*;
 use futures::StreamExt;
-use pill_router_core::routing::AffinityDecision;
+use pill_router_core::ClientFamily;
+use pill_router_core::routing::{AffinityDecision, SessionKeySource};
 use pill_router_core::usage::ErrorProvenance;
 use pill_router_core::{AccountConfig, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::engine::MAX_EMPTY_COMPLETION_ATTEMPTS;
@@ -327,6 +328,41 @@ async fn one_empty_completion_fails_over_without_locking_or_a_warm_retry() {
             && e.message.contains("empty completion from upstream")),
         "{errors:?}"
     );
+}
+
+/// Every `empty_completion` row names the request's client family and
+/// session key source (a Codex CLI keying its session in the body), never
+/// its User-Agent or session key.
+#[tokio::test]
+async fn empty_completion_rows_name_the_client() {
+    let up = Upstream::default();
+    let (api, _) = api_mock().await;
+    let h = oauth_harness(&up.spawn().await, &api);
+    up.set_empty(&ACCOUNTS);
+    let (st, _, body) = h
+        .post_with(
+            "/v1/messages",
+            json!({"model": OPUS, "max_tokens": 8, "stream": true,
+                   "prompt_cache_key": "conversation-key-2",
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            &[("user-agent", "codex_cli_rs/0.179.0 (Linux; x86_64) xterm")],
+        )
+        .await;
+    assert_eq!(st.as_u16(), 502, "{}", String::from_utf8_lossy(&body));
+    let rows: Vec<_> =
+        h.db.recent_errors(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "empty_completion")
+            .collect();
+    assert!(rows.iter().any(|e| e.target.is_none()), "{rows:?}");
+    for e in &rows {
+        assert_eq!(e.client, Some(ClientFamily::CodexCli), "{e:?}");
+        assert_eq!(e.session_source, Some(SessionKeySource::Body), "{e:?}");
+    }
+    let dump = format!("{rows:?}");
+    assert!(!dump.contains("conversation-key-2"), "{dump}");
+    assert!(!dump.contains("codex_cli_rs"), "{dump}");
 }
 
 #[tokio::test]

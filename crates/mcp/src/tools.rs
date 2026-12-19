@@ -2,6 +2,8 @@
 
 use serde_json::{Value, json};
 
+use pill_router_core::usage::ERROR_ROLLUP_MAX_HOURS;
+
 #[derive(Debug, Clone)]
 pub struct ToolDef {
     pub name: &'static str,
@@ -351,9 +353,14 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "errors_recent",
-        description: "Recent failures with upstream vs local provenance.",
+        description: "Recent failures with upstream vs local provenance, each with its client family (codex-cli, claude-code, sdk, other; unknown with no request) and session key source. With rollup_hours, also failure counts per UTC hour and {client, model, kind}.",
         admin: false,
-        schema: || json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 500}}}),
+        schema: || {
+            json!({"type": "object", "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                "rollup_hours": {"type": "integer", "minimum": 1, "maximum": ERROR_ROLLUP_MAX_HOURS, "description": "Add `rollup`: hourly counts over this many hours, the current one included."}
+            }})
+        },
     },
     ToolDef {
         name: "events_recent",

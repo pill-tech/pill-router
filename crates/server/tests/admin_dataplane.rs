@@ -36,6 +36,94 @@ async fn chat_completion_through_api_provider_records_usage() {
     assert!(models.text.contains("gpt-test") && models.text.contains("claude-opus-5-5"));
 }
 
+/// `/api/errors` names each failure's client family; `rollup_hours` adds
+/// the hourly `{client, model, kind}` counts, and without it the response
+/// keeps its earlier shape.
+#[tokio::test]
+async fn errors_api_names_the_client_and_rolls_up_by_hour() {
+    let h = harness().await;
+    for _ in 0..2 {
+        let r = send(
+            &h.app,
+            json_req(
+                "POST",
+                "/v1/chat/completions",
+                json!({"model": "no-such-model", "messages": [{"role": "user", "content": "ping"}]}),
+                &[("user-agent", "codex_cli_rs/0.179.0 (Linux; x86_64) xterm")],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, 404, "{}", r.text);
+    }
+
+    let plain = send(&h.app, get("/api/errors", &[])).await;
+    assert_eq!(plain.status, 200, "{}", plain.text);
+    assert!(plain.body.get("rollup").is_none(), "{}", plain.text);
+    let e = &plain.body["errors"][0];
+    assert_eq!(e["kind"], "unknown_model", "{}", plain.text);
+    assert_eq!(e["client"], "codex-cli");
+    assert!(e["session_source"].is_null());
+    assert!(!plain.text.contains("codex_cli_rs"), "{}", plain.text);
+
+    let r = send(&h.app, get("/api/errors?rollup_hours=24", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let rollup = &r.body["rollup"];
+    assert_eq!(rollup["hours"], 24);
+    assert_eq!(rollup["truncated"], false);
+    assert!(
+        rollup["since"].as_str().unwrap().ends_with(":00:00Z"),
+        "{}",
+        r.text
+    );
+    // The two 404s may straddle a UTC hour: sum the group over its hours.
+    let rows: Vec<_> = rollup["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| {
+            x["kind"] == "unknown_model"
+                && x["client"] == "codex-cli"
+                && x["model"] == "no-such-model"
+        })
+        .collect();
+    assert!(!rows.is_empty(), "{}", r.text);
+    let total: u64 = rows.iter().map(|x| x["count"].as_u64().unwrap()).sum();
+    assert_eq!(total, 2, "{}", r.text);
+    for row in &rows {
+        assert!(
+            row["hour"].as_str().unwrap().ends_with(":00:00Z"),
+            "{}",
+            r.text
+        );
+        let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["client", "count", "hour", "kind", "model"]);
+    }
+
+    // Integers in range, as text, work; every bad value is a JSON 400.
+    let r = send(&h.app, get("/api/errors?limit=1&rollup_hours=1", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["errors"].as_array().unwrap().len(), 1, "{}", r.text);
+    assert_eq!(r.body["rollup"]["hours"], 1, "{}", r.text);
+    for q in [
+        "rollup_hours=0",
+        "rollup_hours=169",
+        "rollup_hours=x",
+        "rollup_hours=-1",
+        "limit=x",
+        "limit=-1",
+    ] {
+        let r = send(&h.app, get(&format!("/api/errors?{q}"), &[])).await;
+        assert_eq!(r.status, 400, "{q}: {}", r.text);
+        assert_eq!(
+            r.body["error"]["type"], "invalid_request",
+            "{q}: {}",
+            r.text
+        );
+        assert!(r.body["error"]["message"].is_string(), "{q}: {}", r.text);
+    }
+}
+
 #[tokio::test]
 async fn admin_api_parity_and_no_secret_leakage() {
     let h = harness().await;
@@ -55,6 +143,7 @@ async fn admin_api_parity_and_no_secret_leakage() {
         "/api/providers",
         "/api/usage",
         "/api/errors",
+        "/api/errors?rollup_hours=24",
         "/api/auth/status",
         "/api/auth/settings",
         "/api/auth/keys",

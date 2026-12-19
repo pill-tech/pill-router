@@ -398,6 +398,20 @@ CREATE TABLE account_health (
 );
 "#,
     ),
+    (
+        9,
+        r#"
+-- Error ledger caller (see `crate::caller`): the client family of the
+-- request that failed (`codex-cli`, `claude-code`, `sdk`, `other`, or
+-- `unknown` with no request in scope) and where its session key came from
+-- (`acp_session_id`, `header`, `body`; NULL with none). Closed enums only:
+-- never a User-Agent, session id, email or address. Rows written before
+-- this version keep both NULL. The hourly rollup filters on `ts` (its
+-- existing index) and groups a bounded window, so no new index.
+ALTER TABLE error_events ADD COLUMN client TEXT;
+ALTER TABLE error_events ADD COLUMN session_source TEXT;
+"#,
+    ),
 ];
 
 /// Schema version that added the usage study tables.

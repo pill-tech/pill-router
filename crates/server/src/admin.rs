@@ -465,13 +465,21 @@ async fn usage_series(State(s): State<AdminState>, Query(q): Query<SeriesQ>) -> 
     )
 }
 
+/// Both as text: the control plane validates them (a bad value is a JSON
+/// 400, exactly as over MCP).
 #[derive(Deserialize)]
-struct LimitQ {
-    limit: Option<usize>,
+struct ErrorsQ {
+    limit: Option<String>,
+    rollup_hours: Option<String>,
 }
 
-async fn errors(State(s): State<AdminState>, Query(q): Query<LimitQ>) -> Response {
-    respond(s.control.errors_recent(json!({"limit": q.limit})).await)
+/// `GET /api/errors?limit=&rollup_hours=`
+async fn errors(State(s): State<AdminState>, Query(q): Query<ErrorsQ>) -> Response {
+    respond(
+        s.control
+            .errors_recent(json!({"limit": q.limit, "rollup_hours": q.rollup_hours}))
+            .await,
+    )
 }
 
 /// Every filter as text: the control plane validates them (a bad value is a

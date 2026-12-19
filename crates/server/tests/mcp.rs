@@ -255,6 +255,17 @@ async fn every_control_tool_works_and_never_leaks_secrets() {
         assert!(v.is_object(), "{name}");
     }
 
+    // MCP passes JSON integers; the admin API's text values share the check.
+    let (t, (err, v)) = call("errors_recent", json!({"limit": 5, "rollup_hours": 24})).await;
+    assert!(!err, "{t}");
+    assert_eq!(v["rollup"]["hours"], 24, "{t}");
+    for bad in [json!(0), json!(-1), json!(169), json!("x")] {
+        let (t, (err, _)) = call("errors_recent", json!({"rollup_hours": bad})).await;
+        assert!(err, "{bad}: {t}");
+    }
+    let (t, (err, _)) = call("errors_recent", json!({"limit": -1})).await;
+    assert!(err, "{t}");
+
     let (t, (_, v)) = call("quotas_summary", json!({})).await;
     assert!(v["headline"].is_string(), "{t}");
     let (t, (_, v)) = call("route_test", json!({"model": "claude-opus-5-5"})).await;

@@ -17,7 +17,7 @@ use pill_router_core::events::{
 };
 use pill_router_core::grants::ConsumeMode;
 use pill_router_core::routing::{ModelRoute, RouteTier, RoutingPriority, account_key};
-use pill_router_core::usage::UsageTotals;
+use pill_router_core::usage::{ERROR_ROLLUP_MAX_HOURS, UsageTotals};
 use pill_router_core::{ApiDialect, CoreError, SecretString, SubscriptionProvider};
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
@@ -1105,17 +1105,45 @@ impl ControlPlane {
         }))
     }
 
+    /// Recent failures, newest first; with `rollup_hours` (1..=168) also
+    /// `rollup`: failure counts per UTC hour and `{client, model, kind}`
+    /// over that many hours, the current one included.
     pub async fn errors_recent(&self, args: Value) -> Result<Value, ControlError> {
-        let limit: usize = opt_arg(&args, "limit")?.unwrap_or(50);
-        let events = self.db.recent_errors(limit.clamp(1, 500))?;
+        // Numbers or numeric text (the admin query string carries text).
+        let limit = super::events::int_arg(&args, "limit")?.unwrap_or(50);
+        if limit < 0 {
+            return Err(ControlError::Invalid(
+                "argument `limit`: must not be negative".into(),
+            ));
+        }
+        let rollup_hours = match super::events::int_arg(&args, "rollup_hours")? {
+            None => None,
+            Some(h) => Some(
+                u32::try_from(h)
+                    .ok()
+                    .filter(|h| (1..=ERROR_ROLLUP_MAX_HOURS).contains(h))
+                    .ok_or_else(|| {
+                        ControlError::Invalid(format!(
+                            "argument `rollup_hours`: must be 1..={ERROR_ROLLUP_MAX_HOURS}"
+                        ))
+                    })?,
+            ),
+        };
+        let events = self.db.recent_errors(limit.clamp(1, 500) as usize)?;
         let upstream = events
             .iter()
             .filter(|e| e.provenance == pill_router_core::usage::ErrorProvenance::Upstream)
             .count();
-        Ok(json!({
+        let mut out = json!({
             "errors": events,
             "counts": {"upstream": upstream, "local": events.len() - upstream},
-        }))
+        });
+        if let Some(h) = rollup_hours {
+            let rollup = self.db.error_rollup(self.clock.now(), h)?;
+            out["rollup"] =
+                serde_json::to_value(rollup).map_err(|e| ControlError::Internal(e.to_string()))?;
+        }
+        Ok(out)
     }
 
     /// Recent served replies' cache diagnostics from the in-memory ring,

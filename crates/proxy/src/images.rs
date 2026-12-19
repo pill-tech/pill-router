@@ -10,7 +10,7 @@ use pill_router_core::routing::{
     skip_is_harness_rejection,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
-use pill_router_core::{ApiDialect, CallerIdentity, RouterConfig};
+use pill_router_core::{ApiDialect, CallerIdentity, ErrorCaller, RouterConfig};
 use serde_json::{Value, json};
 
 use crate::backend::{ExecContext, ExecError, future_reset};
@@ -45,27 +45,48 @@ fn record(state: &ProxyState, model: &str, target: &str, images: u64, actual: f6
     let _ = images;
 }
 
-fn upstream_error(state: &ProxyState, model: &str, target: &str, status: Option<u16>, msg: &str) {
-    record_upstream(state, model, target, status, "image_generation", msg);
+fn upstream_error(
+    state: &ProxyState,
+    error_caller: ErrorCaller,
+    model: &str,
+    target: &str,
+    status: Option<u16>,
+    msg: &str,
+) {
+    record_upstream(
+        state,
+        error_caller,
+        model,
+        target,
+        status,
+        "image_generation",
+        msg,
+    );
 }
 
 fn record_upstream(
     state: &ProxyState,
+    error_caller: ErrorCaller,
     model: &str,
     target: &str,
     status: Option<u16>,
     kind: &str,
     msg: &str,
 ) {
-    let _ = state.ledger.record_error(&ErrorEvent {
-        ts: state.clock.now(),
-        provenance: ErrorProvenance::Upstream,
-        model: Some(model.to_string()),
-        target: Some(target.to_string()),
-        status,
-        kind: kind.into(),
-        message: msg.chars().take(2000).collect(),
-    });
+    let _ = state.ledger.record_error(
+        &ErrorEvent {
+            ts: state.clock.now(),
+            provenance: ErrorProvenance::Upstream,
+            model: Some(model.to_string()),
+            target: Some(target.to_string()),
+            status,
+            kind: kind.into(),
+            message: msg.chars().take(2000).collect(),
+            client: None,
+            session_source: None,
+        }
+        .with_caller(error_caller),
+    );
 }
 
 fn images_json(images: &[(String, String)]) -> Value {
@@ -464,6 +485,7 @@ fn gemini_image_url(base: &str, upstream_model: &str) -> String {
 /// One provider: rotate keys on 401/403, fail over on 429/5xx/network/empty.
 async fn try_provider(
     state: &ProxyState,
+    error_caller: ErrorCaller,
     p: &ApiProviderConfig,
     model: &str,
     body: &Value,
@@ -516,7 +538,7 @@ async fn try_provider(
                 // Never the upstream URL in the ledger (rules §4 redaction).
                 let e = e.without_url().to_string();
                 state.pool.record_failure(p, &upstream_model);
-                upstream_error(state, model, &key, None, &e);
+                upstream_error(state, error_caller, model, &key, None, &e);
                 return Attempt::Next(e, credit.left_early(state, p, &upstream_model));
             }
         };
@@ -527,12 +549,19 @@ async fn try_provider(
             Ok(Err(e)) => {
                 let e = e.without_url().to_string();
                 state.pool.record_failure(p, &upstream_model);
-                upstream_error(state, model, &key, Some(status), &e);
+                upstream_error(state, error_caller, model, &key, Some(status), &e);
                 return Attempt::Next(e, credit.left_early(state, p, &upstream_model));
             }
             Err(_) => {
                 state.pool.record_failure(p, &upstream_model);
-                upstream_error(state, model, &key, Some(status), "timed out reading body");
+                upstream_error(
+                    state,
+                    error_caller,
+                    model,
+                    &key,
+                    Some(status),
+                    "timed out reading body",
+                );
                 return Attempt::Next(
                     "timed out reading upstream body".into(),
                     credit.left_early(state, p, &upstream_model),
@@ -540,7 +569,7 @@ async fn try_provider(
             }
         };
         if !(200..300).contains(&status) {
-            upstream_error(state, model, &key, Some(status), &text);
+            upstream_error(state, error_caller, model, &key, Some(status), &text);
             match status {
                 401 | 403 => {
                     // Next key of this provider; then the next provider.
@@ -609,6 +638,7 @@ async fn try_provider(
             state.pool.record_failure(p, &upstream_model);
             upstream_error(
                 state,
+                error_caller,
                 model,
                 &key,
                 Some(status),
@@ -651,6 +681,7 @@ enum HarnessFailure {
 /// session limit) is neither locked nor recorded, as in the chat engine.
 fn harness_error(
     state: &ProxyState,
+    error_caller: ErrorCaller,
     model: &str,
     account_id: &str,
     e: &ExecError,
@@ -669,7 +700,15 @@ fn harness_error(
                 None,
                 HARNESS_MODEL_REJECTED,
             );
-            record_upstream(state, model, key, None, "model_unsupported", m);
+            record_upstream(
+                state,
+                error_caller,
+                model,
+                key,
+                None,
+                "model_unsupported",
+                m,
+            );
             return HarnessFailure::ModelUnsupported(m.clone());
         }
         _ => {}
@@ -711,7 +750,7 @@ fn harness_error(
         }
         _ => "image_generation",
     };
-    record_upstream(state, model, key, None, kind, &msg);
+    record_upstream(state, error_caller, model, key, None, kind, &msg);
     HarnessFailure::Failed(msg)
 }
 
@@ -776,6 +815,7 @@ pub async fn handle_images(
     body: Value,
     caller: Option<CallerIdentity>,
     private: bool,
+    error_caller: ErrorCaller,
 ) -> Response {
     let _guard = state.inflight.enter();
     let Some(model) = body
@@ -862,7 +902,7 @@ pub async fn handle_images(
             return resp;
         }
     };
-    if let Some(msg) = state.plan_subscription_refusal(&plan) {
+    if let Some(msg) = state.plan_subscription_refusal(&plan, error_caller) {
         return json_response(
             StatusCode::FORBIDDEN,
             dialect::error_body(ApiDialect::OpenaiChat, "permission_error", &msg),
@@ -931,7 +971,9 @@ pub async fn handle_images(
                             continue;
                         }
                     };
-                    match try_provider(state, p, &plan.model, &body, &prompt, parts).await {
+                    match try_provider(state, error_caller, p, &plan.model, &body, &prompt, parts)
+                        .await
+                    {
                         Attempt::Done(images, v) => {
                             if crate::engine::spills_behind_subscription(
                                 state, &cfg, &plan, tier_pos, &p.id,
@@ -1013,6 +1055,7 @@ pub async fn handle_images(
                         Err(e) => {
                             last.harness(harness_error(
                                 state,
+                                error_caller,
                                 &plan.model,
                                 &acct.id,
                                 &e,
@@ -1036,13 +1079,21 @@ pub async fn handle_images(
                             }
                             Ok(StreamEvent::Error { message, .. }) => {
                                 // Not a limit: skip this account without a lock.
-                                upstream_error(state, &plan.model, &key, None, &message);
+                                upstream_error(
+                                    state,
+                                    error_caller,
+                                    &plan.model,
+                                    &key,
+                                    None,
+                                    &message,
+                                );
                                 stream_err = Some(HarnessFailure::Failed(message));
                                 break;
                             }
                             Err(e) => {
                                 stream_err = Some(harness_error(
                                     state,
+                                    error_caller,
                                     &plan.model,
                                     &acct.id,
                                     &e,
@@ -1057,7 +1108,7 @@ pub async fn handle_images(
                         // Keep the harness's own error; else say why it failed.
                         last.harness(stream_err.unwrap_or_else(|| {
                             let msg = "harness returned no images";
-                            upstream_error(state, &plan.model, &key, None, msg);
+                            upstream_error(state, error_caller, &plan.model, &key, None, msg);
                             HarnessFailure::Failed(msg.into())
                         }));
                         continue;

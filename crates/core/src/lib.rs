@@ -4,6 +4,7 @@
 //! crate holds the domain model they share.
 
 pub mod account_health;
+pub mod caller;
 pub mod catalog;
 pub mod clock;
 pub mod config;
@@ -23,6 +24,7 @@ pub mod usage;
 pub mod usage_study;
 pub mod vault;
 
+pub use caller::{ClientFamily, ErrorCaller, classify_client};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, system_clock};
 pub use config::{AccountConfig, ApiProviderConfig, ConfigStore, RouterConfig};
 pub use credentials::{CallerIdentity, CallerPolicy, CredentialRefresher, OAuthCredential};

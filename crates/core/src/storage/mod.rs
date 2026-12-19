@@ -204,7 +204,7 @@ mod tests {
             assert_eq!(v, 3);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
         assert!(db.list_discovered_models().unwrap().is_empty());
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
@@ -227,7 +227,7 @@ mod tests {
             .unwrap();
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
         let rows = db.list_discovered_models().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "gpt-9");
@@ -280,7 +280,7 @@ mod tests {
             assert_eq!(missing, 0);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), 9);
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
             .unwrap();
@@ -303,6 +303,66 @@ mod tests {
         ] {
             assert!(indexes.iter().any(|i| i == want), "missing index {want}");
         }
+    }
+
+    #[test]
+    fn v8_database_migrates_to_v9_keeping_its_error_rows() {
+        use crate::caller::ClientFamily;
+        use crate::routing::SessionKeySource;
+        use crate::usage::{ErrorEvent, ErrorProvenance};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v8.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrations::migrate_to(&conn, 8).unwrap();
+            for (i, kind) in ["no_capacity", "empty_completion"].iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO error_events(ts, provenance, model, target, status, kind, message) VALUES (?1,'local','m-1',NULL,503,?2,'old')",
+                    rusqlite::params![format!("2026-12-01T0{i}:00:00+00:00"), kind],
+                )
+                .unwrap();
+            }
+            let has_client: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('error_events') WHERE name = 'client'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_client, 0);
+        }
+        let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 9);
+        // Old rows stay readable, with no caller.
+        let old = db.recent_errors(10).unwrap();
+        assert_eq!(old.len(), 2);
+        assert!(
+            old.iter()
+                .all(|e| e.client.is_none() && e.session_source.is_none())
+        );
+        assert_eq!(old[0].kind, "empty_completion");
+        assert_eq!(old[1].message, "old");
+        // New rows carry it.
+        db.record_error(&ErrorEvent {
+            ts: chrono::Utc::now(),
+            provenance: ErrorProvenance::Local,
+            model: Some("m-1".into()),
+            target: None,
+            status: Some(503),
+            kind: "no_capacity".into(),
+            message: "new".into(),
+            client: Some(ClientFamily::CodexCli),
+            session_source: Some(SessionKeySource::Body),
+        })
+        .unwrap();
+        let newest = &db.recent_errors(1).unwrap()[0];
+        assert_eq!(newest.client, Some(ClientFamily::CodexCli));
+        assert_eq!(newest.session_source, Some(SessionKeySource::Body));
+        // Reopening applies nothing twice.
+        drop(db);
+        let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 9);
+        assert_eq!(db.recent_errors(10).unwrap().len(), 3);
     }
 
     #[test]
