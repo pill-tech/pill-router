@@ -8,8 +8,12 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
+use chrono::{Duration, Utc};
 use common::*;
+use pill_router_core::ManualClock;
+use pill_router_core::routing::{AffinityDecision, LockKind, SessionKey, SessionKeySource};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// A Codex 0.179 `web.run` search request, as Codex sends it.
 fn search_req(model: &str) -> Value {
@@ -326,6 +330,95 @@ async fn search_refused_everywhere_beside_a_breaker_open_other_dialect_is_a_502(
             .ends_with("provider `an` skipped: BREAKER_OPEN"),
         "{detail:?}"
     );
+}
+
+/// A session's sticky lead that cannot take web search (a Codex account
+/// without HTTP OAuth) and stays locked past the wait budget is no retry
+/// time either: once its lock ends it would only decline the search. The
+/// lead is locked 1s within a 1.5s budget, so the plan waits on it, but the
+/// router's clock stands still and the lock outlasts the wait. Beside it, a
+/// Responses provider with no search endpoint (a 404, never retryable)
+/// leaves nothing that may serve the search later: the 502 refusal with no
+/// `Retry-After`, never a retryable 503 naming the lead's lock.
+#[tokio::test]
+async fn search_beside_a_sticky_non_responses_lead_locked_past_the_wait_is_a_502() {
+    let (oa, roa) = search_upstream(404, r#"{"detail":"Not Found"}"#).await;
+    let toml = format!(
+        r#"
+        [affinity]
+        short_lock_wait_ms = 1500
+        [[accounts]]
+        id = "cx"
+        provider = "codex"
+        [[api_providers]]
+        id = "oa"
+        dialect = "openai_responses"
+        base_url = "{oa}/v1"
+        [[models]]
+        model = "gpt-6-astra"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "codex" }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["oa"] }}
+        "#
+    );
+    let noon = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
+    let clock = ManualClock::new(noon.and_utc());
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            clock: Some(Arc::new(clock)),
+            backend: None,
+        },
+    );
+    h.add_key("oa", "sk-test-search-000043");
+    let session = SessionKey {
+        value: "pinned-search".into(),
+        source: SessionKeySource::Header,
+        field: "x-claude-code-session-id".into(),
+    };
+    h.router.bind("gpt-6-astra", &session, "acct:cx");
+    h.router.observe_rejection(
+        "acct:cx",
+        LockKind::Transient,
+        Some(Duration::seconds(1)),
+        None,
+        "429",
+    );
+    let plan = h
+        .router
+        .plan_readonly(&h.state.config.current(), "gpt-6-astra", Some(&session))
+        .unwrap();
+    assert!(
+        matches!(&plan.affinity, AffinityDecision::WaitThenUse { target, .. } if target == "acct:cx"),
+        "{:?}",
+        plan.affinity
+    );
+
+    let (status, headers, body) = h
+        .post_with(
+            "/v1/alpha/search",
+            search_req("gpt-6-astra"),
+            &[("x-claude-code-session-id", "pinned-search")],
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 502, "{text}");
+    assert_eq!(headers["x-should-retry"], "false", "{text}");
+    assert!(headers.get("retry-after").is_none(), "{headers:?}");
+    assert!(headers.get("retry-after-ms").is_none(), "{headers:?}");
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["type"], "api_error", "{text}");
+    // `cx` was never attempted (still locked); `oa` was tried once.
+    assert_eq!(roa.count(), 1);
+    let detail =
+        h.db.recent_errors(100)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == "search_failed")
+            .expect("a search_failed row");
+    assert_eq!(detail.status, Some(502), "{detail:?}");
 }
 
 #[tokio::test]
