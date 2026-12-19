@@ -5529,8 +5529,9 @@ fn sticky_lead(plan: &RoutePlan) -> Option<&str> {
 }
 
 /// The fast-fail answer once [`MAX_EMPTY_COMPLETION_ATTEMPTS`] targets have
-/// each returned an empty completion: a non-retryable `502`, so SDK and CLI
-/// retry loops do not sweep the pool again.
+/// each returned an empty completion, or every target tried did (however
+/// few): a non-retryable `502` with no `Retry-After`, so SDK and CLI retry
+/// loops do not sweep the pool again.
 fn empty_completion_response(
     state: &ProxyState,
     caller: ErrorCaller,
@@ -5539,10 +5540,16 @@ fn empty_completion_response(
     attempts: usize,
     last: &str,
 ) -> Response {
-    let msg = format!(
-        "upstream returned an empty completion on {attempts} targets; \
-         not trying further targets (last: {last})"
-    );
+    // Below the cap one target was tried and any others were passed over:
+    // nothing was cut short, so the text never says so.
+    let msg = if attempts == 1 {
+        format!("upstream returned an empty completion on 1 target (last: {last})")
+    } else {
+        format!(
+            "upstream returned an empty completion on {attempts} targets; \
+             not trying further targets (last: {last})"
+        )
+    };
     record_error(
         state,
         caller,
@@ -5933,6 +5940,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // they cannot serve, before any upstream call (see
     // `Engine::passthrough_declined`).
     let (mut attempted, mut busy_targets, mut declined) = (0usize, 0usize, 0usize);
+    // Targets tried whose only answer was an empty completion (a blip
+    // retried into an empty one still failed first). When every target
+    // tried ran empty, however few, the request ends in the same
+    // non-retryable 502 as the [`MAX_EMPTY_COMPLETION_ATTEMPTS`] cap.
+    let mut empty_targets = 0usize;
+    // The last empty completion's text: a target skipped after it would
+    // otherwise name its own skip in that 502.
+    let mut last_empty = String::new();
     'tiers: for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
@@ -6114,6 +6129,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                     },
                                 );
                                 empty_attempts += 1;
+                                empty_targets += usize::from(!retried);
+                                last_empty.clone_from(&e);
                                 if search && empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                     last = e;
                                     break 'tiers;
@@ -6304,6 +6321,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 api_retry_at(state, p, upstream_model)
                             });
                             empty_attempts += 1;
+                            empty_targets += 1;
+                            last_empty.clone_from(&e);
                             if search && empty_attempts >= MAX_EMPTY_COMPLETION_ATTEMPTS {
                                 last = e;
                                 break 'tiers;
@@ -6352,6 +6371,24 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             engine.search_tally.bad_request,
             &retry,
             &last,
+        );
+    }
+    // Every target tried answered only with an empty completion, below the
+    // cap (a pool narrowed to one account): the same non-retryable 502 as
+    // the cap, never the retryable every-target-failed 503. An empty
+    // completion is driven by the request's shape, so a client re-sending
+    // it would only get the same empty answer again. Targets never tried
+    // (passed over by the plan or skipped in the loop) do not change that,
+    // as they do not at the cap. Any other failure among those tried keeps
+    // the request `all_targets_failed`.
+    if empty_targets > 0 && empty_targets == attempted {
+        return empty_completion_response(
+            state,
+            caller,
+            client,
+            &plan.model,
+            empty_attempts,
+            &last_empty,
         );
     }
     if let Some(reason) = model_unsupported_everywhere(&skipped, &chain, &unsupported) {

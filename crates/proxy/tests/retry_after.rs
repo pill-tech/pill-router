@@ -383,10 +383,20 @@ async fn a_target_that_may_serve_now_removes_the_header() {
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), None);
     // Again: `a` is skipped as locked, `b` is tried and runs empty again.
+    // Every target tried ran empty: the non-retryable 502, still no hint.
     let (st, hd, body) = ask(&e.h).await;
-    assert_all_failed(st, &body);
-    assert_eq!(hint(&hd), None);
+    assert_empty_completion(st, &hd, &body);
     assert_eq!((e.backend.calls("a"), e.backend.calls("b")), (1, 2));
+}
+
+/// Every target tried ran empty: the non-retryable `502`, with no
+/// `Retry-After` whatever the targets passed over are waiting on.
+fn assert_empty_completion(st: StatusCode, hd: &HeaderMap, body: &str) {
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains("empty completion"), "{body}");
+    assert!(body.contains("api_error"), "{body}");
+    assert_eq!(hd["x-should-retry"], "false", "{body}");
+    assert_eq!(hint(hd), None, "{body}");
 }
 
 /// Every error row recorded so far, oldest first.
@@ -1528,10 +1538,11 @@ async fn a_sticky_lead_locked_past_the_wait_that_cannot_compact_gives_no_hint() 
 /// failure, so the target that sent it may serve again at once.
 const EMPTY_END_TURN_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
-/// 4b. An API target that failed without a lock (an empty completion) may
-///     serve now: the other target's lock is no hint.
+/// 4b. An API target that answered an empty completion was the only one
+///     tried (the other is locked): the non-retryable 502, and the other
+///     target's lock is no hint.
 #[tokio::test]
-async fn an_api_target_that_failed_without_a_lock_may_serve_now_so_no_hint() {
+async fn a_lone_api_target_that_ran_empty_answers_a_502_with_no_hint() {
     let rec = Recorder::default();
     let app = Router::new().route(
         "/v1/messages",
@@ -1574,8 +1585,8 @@ async fn an_api_target_that_failed_without_a_lock_may_serve_now_so_no_hint() {
     );
     h.add_key("a", "sk-test-retry-after-000003");
     h.add_key("b", "sk-test-retry-after-000004");
-    // `b` is out for 4s; `a` answers an empty completion, which leaves it
-    // free. A hint of 4 would send the client away while `a` could serve.
+    // `b` is out for 4s; `a`, the only target tried, answers an empty
+    // completion: the 502 names no retry time, `b`'s 4s included.
     h.router.observe_rejection(
         &format!("api:b:{MODEL}"),
         LockKind::Transient,
@@ -1593,8 +1604,7 @@ async fn an_api_target_that_failed_without_a_lock_may_serve_now_so_no_hint() {
             .unwrap();
         let (st, hd, b) = h.post(path, body).await;
         let body = String::from_utf8_lossy(&b).to_string();
-        assert_all_failed(st, &body);
-        assert_eq!(hint(&hd), None, "{path}: {body}");
+        assert_empty_completion(st, &hd, &body);
         assert_eq!(rec.count(), i + 1, "{path}: only `a` is tried");
     }
 }
