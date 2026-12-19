@@ -296,7 +296,9 @@ pub fn bootstrap(
 
     let pool = Arc::new(ModelPoolRouter::new(clock.clone()));
     // Usage study: every lock install and early release on an account is
-    // written to the lease ledger (observational only).
+    // written to the lease ledger. Those router `lock` / `unlock` rows also
+    // decide which hard locks are put back at the next start
+    // (`restore_locks`); the rest of the ledger is observational only.
     pool.locks().add_observer(Arc::new(
         pill_router_core::usage_study::LedgerLockRecorder::new(db.clone(), clock.clone()),
     ));
@@ -1079,5 +1081,247 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    const LOCK_CFG: &str = r#"
+        [[accounts]]
+        id = "a"
+        provider = "claude_code"
+        [[accounts]]
+        id = "b"
+        provider = "claude_code"
+        [[accounts]]
+        id = "c"
+        provider = "claude_code"
+        [[accounts]]
+        id = "d"
+        provider = "claude_code"
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        target = { kind = "subscription_pool", provider = "claude_code" }
+    "#;
+    const OPUS: &str = "claude-opus-5-5";
+
+    /// A router whose lock changes are written to `db`, as `bootstrap` wires it.
+    fn recorded_router(db: &Database, clock: &SharedClock) -> ModelPoolRouter {
+        let pool = ModelPoolRouter::new(clock.clone());
+        pool.locks().add_observer(Arc::new(
+            pill_router_core::usage_study::LedgerLockRecorder::new(db.clone(), clock.clone()),
+        ));
+        pool
+    }
+
+    fn sorted(mut v: Vec<(String, QuotaLock)>) -> Vec<(String, QuotaLock)> {
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// (target, kind) of each router `lock` / `unlock` row, oldest first.
+    fn lock_rows(db: &Database, now: chrono::DateTime<chrono::Utc>) -> Vec<(String, &'static str)> {
+        use pill_router_core::usage_study::LedgerKind;
+        db.ledger_entries(
+            None,
+            now - chrono::Duration::days(1),
+            now + chrono::Duration::days(1),
+        )
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| {
+            let kind = match r.entry.kind {
+                LedgerKind::Lock => "lock",
+                LedgerKind::Unlock => "unlock",
+                _ => return None,
+            };
+            let target = match r.entry.model {
+                Some(m) => account_model_key(&r.entry.account_id, &m),
+                None => account_key(&r.entry.account_id),
+            };
+            Some((target, kind))
+        })
+        .collect()
+    }
+
+    /// Locks driven through the real table and ledger recorder come back
+    /// after a restart exactly as they were when they are hard and still
+    /// running; every way a lock is cleared writes an `unlock` row that keeps
+    /// it from coming back, and transient locks never do.
+    #[test]
+    fn hard_locks_recorded_to_the_ledger_restore_into_a_fresh_router() {
+        let cfg = RouterConfig::parse(LOCK_CFG).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        // Whole seconds: the ledger keeps microseconds.
+        let t0 = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).unwrap();
+        let manual = ManualClock::new(t0);
+        let clock: SharedClock = Arc::new(manual.clone());
+        let minutes = chrono::Duration::minutes;
+        let step = || {
+            manual.advance(minutes(1));
+            clock.now()
+        };
+
+        let before = recorded_router(&db, &clock);
+        let locks = before.locks();
+        // (a) Hard locks still running at the restart: a whole account
+        // (extended once, so its newest row counts) and one model of another.
+        locks.observe_rejection(
+            &account_key("a"),
+            LockKind::Hard,
+            t0,
+            t0 + chrono::Duration::days(6),
+            "weekly spent",
+        );
+        let at = step();
+        locks.observe_rejection(
+            &account_key("a"),
+            LockKind::Hard,
+            at,
+            t0 + chrono::Duration::days(7),
+            "weekly spent again",
+        );
+        let at = step();
+        locks.observe_rejection(
+            &account_model_key("b", OPUS),
+            LockKind::Hard,
+            at,
+            at + chrono::Duration::hours(3),
+            "model spent",
+        );
+        // (b) Hard locks cleared before the restart, one per clear path.
+        let at = step();
+        for key in [
+            account_key("b"),
+            account_key("c"),
+            account_model_key("c", OPUS),
+            account_key("d"),
+        ] {
+            locks.observe_rejection(&key, LockKind::Hard, at, at + minutes(50), "spent");
+        }
+        let at = step();
+        assert!(locks.observe_success(&account_key("b"), at));
+        locks.clear(&account_key("c"));
+        locks.clear_prefix(&format!("{}:", account_key("c")));
+        assert!(before.clear_hard_lock(&account_key("d"), at));
+        // (c) A transient lock still running at the restart.
+        locks.observe_rejection(
+            &account_model_key("d", OPUS),
+            LockKind::Transient,
+            at,
+            at + minutes(30),
+            "busy",
+        );
+
+        // Every clear path wrote an `unlock` row.
+        let rows = lock_rows(&db, t0);
+        for key in [
+            account_key("b"),
+            account_key("c"),
+            account_model_key("c", OPUS),
+            account_key("d"),
+        ] {
+            assert!(
+                rows.contains(&(key.clone(), "unlock")),
+                "{key} cleared without an unlock row: {rows:?}"
+            );
+        }
+
+        // Restart a few minutes later.
+        manual.advance(minutes(3));
+        let now = clock.now();
+        let running = sorted(locks.snapshot(now));
+        let hard: Vec<_> = running
+            .iter()
+            .filter(|(_, l)| l.kind == LockKind::Hard)
+            .cloned()
+            .collect();
+        assert_eq!(
+            hard.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            [account_key("a"), account_model_key("b", OPUS)]
+        );
+        assert!(
+            running
+                .iter()
+                .any(|(k, l)| *k == account_model_key("d", OPUS) && l.kind == LockKind::Transient)
+        );
+        drop(before);
+
+        let after = recorded_router(&db, &clock);
+        let written = lock_rows(&db, t0).len();
+        restore_locks(&cfg, &db, &after, &clock);
+        // The same hard locks, with the same end, reason and start; the
+        // cleared and transient ones stay off.
+        assert_eq!(sorted(after.locks().snapshot(now)), hard);
+        assert_eq!(
+            after.locks().get(&account_key("a"), now).unwrap().reason,
+            "weekly spent again"
+        );
+        // Restoring wrote nothing.
+        assert_eq!(lock_rows(&db, t0).len(), written);
+
+        // A restored lock that heals writes its own `unlock`, so the next
+        // restart leaves it off too.
+        let at = step();
+        assert!(after.locks().observe_success(&account_key("a"), at));
+        assert_eq!(
+            lock_rows(&db, t0).last(),
+            Some(&(account_key("a"), "unlock"))
+        );
+        let again = recorded_router(&db, &clock);
+        restore_locks(&cfg, &db, &again, &clock);
+        assert_eq!(
+            sorted(again.locks().snapshot(clock.now())),
+            hard[1..].to_vec()
+        );
+    }
+
+    /// A model the ledger cleaned on the way in (emptied, or holding spaces
+    /// or a `[redacted]` mark) is not the key it locked and is skipped; a row
+    /// time ahead of the clock is restored as starting now, so a success
+    /// sent from now on still heals it.
+    #[test]
+    fn restore_skips_cleaned_models_and_clamps_a_future_row_time() {
+        use pill_router_core::usage_study::ts_text;
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).unwrap();
+        let clock: SharedClock = Arc::new(ManualClock::new(now));
+        let until = now + chrono::Duration::hours(1);
+        let past = now - chrono::Duration::minutes(10);
+        let future = now + chrono::Duration::minutes(10);
+        for (ts, account, model) in [
+            (past, "a", Some("")),
+            (past, "a", Some("claude opus")),
+            (past, "a", Some(" claude-opus-5-5")),
+            (past, "a", Some("claude-[redacted]")),
+            (past, "a", Some(OPUS)),
+            (future, "b", None),
+        ] {
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO lease_ledger(ts, kind, source, account_id, model, lock_kind, lock_until, reason, attributed_at)
+                     VALUES (?1, 'lock', 'router', ?2, ?3, 'hard', ?4, 'spent', ?1)",
+                    (ts_text(ts), account, model, ts_text(until)),
+                )
+            })
+            .unwrap();
+        }
+        let pool = ModelPoolRouter::new(clock.clone());
+        restore_locks(&cfg, &db, &pool, &clock);
+        let got = sorted(pool.locks().snapshot(now));
+        let lock = |rejected_at| QuotaLock {
+            kind: LockKind::Hard,
+            rejected_at,
+            until,
+            reason: "spent".into(),
+        };
+        assert_eq!(
+            got,
+            [
+                (account_model_key("a", OPUS), lock(past)),
+                (account_key("b"), lock(now)),
+            ]
+        );
+        // Not clamped, a success sent now would be older than the lock.
+        assert!(pool.locks().observe_success(&account_key("b"), now));
     }
 }

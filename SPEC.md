@@ -352,7 +352,7 @@ Built in React + TypeScript + Vite using `@ui-sdk/react` for accessible interact
 
 ## 10. Usage Study Ledger (quota history & lease ledger)
 
-pill-router records how every account's quota moves and how its grant leases fare. The record is observational: it never steers routing. It lives in two append-only SQLite tables (schema v7):
+pill-router records how every account's quota moves and how its grant leases fare. The record is observational: it never steers routing, with one exception: the router's own `lock` / `unlock` rows decide which hard locks are put back when it starts (below). It lives in two append-only SQLite tables (schema v7):
 
 - **`quota_history`**: one row per account, per poll, per window. A row is written only when a value changed, or as an hourly heartbeat (`heartbeat = 1`). The reset of a window at 0% is ignored, because an unstarted window's reset floats.
   - `source` is `summary` (the provider's windows as polled), `probe` (windows an ACP probe read) or `per_model`. A `per_model` row is one model's own window, from Cloud Code `retrieveUserQuota` on Workspace plans; it keeps `remaining_fraction`, `remaining_amount` and `token_type` as Google sent them, and each model and token type is its own series.
@@ -363,7 +363,7 @@ pill-router records how every account's quota moves and how its grant leases far
   - `lease`: a grant went out, with `lease_id`, `model`, session digest, `node`, `expires_at` and the API key id.
   - `feedback`: every report (§1), with its `outcome`, raw fields, `usage`, interval, `report_id`, and `lease_known` (whether the token named a lease the router still knew). It is written before the report acts. A report dropped because its token was leased while the account held a different Google account, or because its credential has since been removed (§1), is not written: whatever `usage` it carried is not counted (the lease's earlier `usage` reports were).
   - `limit`: one row when a quota limit begins for an account and model, never one per report. It comes from grant feedback (`quota_exhausted`, or the quota banner) or from a data-plane ACP turn that hit a hard quota lock (any subscription provider). No new row is written while that account and model's last limit is still open and still hard-locked: its `lock_until` lies ahead (or, with no known end, it is under an hour old) and the router's hard lock on the account still holds (or, on a Claude Code account, that model's weekly allowance is still spent). A lock a poll healed early lets the next limit be recorded as a new one. Data-plane rows set `reason` to `usage_limit_reached` or `quota_exhausted`.
-  - `lock` / `unlock`: each lock install or change, and each early release, on an account or account model, with its kind, end and reason.
+  - `lock` / `unlock`: each lock install or change, and each early release, on an account or account model, with its kind, end and reason (`source = router`). These rows are not only a record: at start, the router puts back the hard locks they say were still running. For each account, or account and model, the newest router `lock` / `unlock` row decides: a `hard` lock whose end is still ahead is put back with that end and reason, for an account still configured. A newer `unlock`, a newer transient lock, an end already past, or a model the ledger cleaned on the way in means no lock. Restoring writes no rows and never replaces a lock already set. Transient locks are never restored.
   - `attributed_at` is the time the row's tokens count: the interval start, else the row time.
 
 Rows hold account ids only. They never hold tokens: a lease is a one-way digest. Free text is cleaned before it is stored:
@@ -372,7 +372,7 @@ Rows hold account ids only. They never hold tokens: a lease is a one-way digest.
 - bare Google tokens (`ya29.…`, `1//…`, `AIza…`) and every run of 10 or more digits, even inside a word, are removed;
 - the result is cut to 300 characters.
 
-Rows age out after 60 days. Quota rows older than 14 days are thinned to the last reading per window per hour, and both tables are capped in rows. Compaction runs at start and then hourly. The migration is additive: dropping both tables and the version-7 row restores the earlier schema.
+Rows age out after 60 days. Quota rows older than 14 days are thinned to the last reading per window per hour, and both tables are capped in rows. Compaction runs at start and then hourly. It removes the oldest rows first, so it never keeps a `lock` row while removing the `unlock` that followed it; a hard lock whose row was removed is not restored. The migration is additive: dropping both tables and the version-7 row restores the earlier schema.
 
 **Admin-only, read-only API.** Rows are read a day at a time, so a long range never holds the database connection for long.
 
