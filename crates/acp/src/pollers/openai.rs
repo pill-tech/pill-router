@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::BankedGrant;
-use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::quota::{
+    BucketKey, BucketKind, QuotaBucket, UsageWindow, file_usage_windows,
+};
 use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
 
@@ -19,54 +21,57 @@ use super::anthropic::{grant_items, now, parse_grant};
 use super::{PollError, PollResult, QuotaPoller, read_json};
 use crate::util::{first, num, parse_time};
 
-fn parse_window(w: &Value, now: DateTime<Utc>) -> Option<(Option<f64>, QuotaBucketDraft)> {
+fn parse_window(w: &Value, now: DateTime<Utc>) -> Option<UsageWindow> {
     if !w.is_object() {
         return None;
     }
-    let used = num(first(w, &["used_percent", "used_pct", "utilization"]))?;
-    let secs = num(first(w, &["limit_window_seconds", "window_seconds"]));
-    let resets = first(w, &["reset_at", "resets_at"])
+    let used_pct = num(first(w, &["used_percent", "used_pct", "utilization"]))?;
+    let length_secs = num(first(w, &["limit_window_seconds", "window_seconds"]));
+    let resets_at = first(w, &["reset_at", "resets_at"])
         .and_then(parse_time)
-        .or_else(|| num(w.get("reset_after_seconds")).map(|s| now + Duration::seconds(s as i64)));
-    Some((secs, QuotaBucketDraft { used, resets }))
-}
-
-struct QuotaBucketDraft {
-    used: f64,
-    resets: Option<DateTime<Utc>>,
+        .or_else(|| {
+            num(w.get("reset_after_seconds"))
+                .and_then(|s| Duration::try_seconds(s as i64))
+                .and_then(|d| now.checked_add_signed(d))
+        });
+    Some(UsageWindow {
+        used_pct,
+        resets_at,
+        length_secs,
+    })
 }
 
 /// Parse `wham/usage` into buckets (5h, 7d, optional spend cap) and plan tier.
+///
+/// The windows are filed by [`file_usage_windows`], the same rule the Codex
+/// response headers use, so polls and requests fill the same buckets.
 pub fn parse_openai_usage(v: &Value, now: DateTime<Utc>) -> PollResult {
     let mut r = PollResult::default();
     let rl = v.get("rate_limit").unwrap_or(v);
-    let windows = [
-        (
-            first(rl, &["primary_window", "primary"]),
-            BucketKind::FiveHour,
-        ),
-        (
-            first(rl, &["secondary_window", "secondary"]),
-            BucketKind::SevenDay,
-        ),
-    ];
-    for (w, fallback) in windows {
-        let Some((secs, d)) = w.and_then(|w| parse_window(w, now)) else {
-            continue;
-        };
-        let kind = match secs {
-            Some(s) if s <= 6.0 * 3600.0 => BucketKind::FiveHour,
-            Some(_) => BucketKind::SevenDay,
-            None => fallback,
-        };
-        if r.buckets.iter().any(|b| b.key.kind == kind) {
-            continue;
+    let window = |keys: &[&str]| first(rl, keys).and_then(|w| parse_window(w, now));
+    let filed = file_usage_windows(
+        window(&["primary_window", "primary"]),
+        window(&["secondary_window", "secondary"]),
+    );
+    if let Some((slot, dropped)) = &filed.dropped {
+        tracing::debug!(
+            slot = slot.as_str(),
+            dropped_used_pct = dropped.used_pct,
+            dropped_window_seconds = dropped.length_secs,
+            "codex usage poll: both windows map to one slot; keeping the more constraining one"
+        );
+    }
+    for (kind, w) in [
+        (BucketKind::FiveHour, filed.five_hour),
+        (BucketKind::SevenDay, filed.seven_day),
+    ] {
+        if let Some(w) = w {
+            r.buckets.push(QuotaBucket::new(
+                BucketKey::new(kind),
+                w.used_pct.clamp(0.0, 100.0),
+                w.resets_at,
+            ));
         }
-        r.buckets.push(QuotaBucket::new(
-            BucketKey::new(kind),
-            d.used.clamp(0.0, 100.0),
-            d.resets,
-        ));
     }
     if let Some(sc) = first(v, &["spend_control", "spend_cap", "individual_spend_cap"]) {
         let used = num(first(sc, &["used_usd", "spent_usd", "used"]));
@@ -219,6 +224,71 @@ mod tests {
             .unwrap();
         assert_eq!(cap.used_pct, 25.0);
         assert_eq!(r.plan_tier.as_deref(), Some("pro"));
+    }
+
+    fn bucket(r: &PollResult, kind: BucketKind) -> Option<&QuotaBucket> {
+        r.buckets.iter().find(|b| b.key.kind == kind)
+    }
+
+    #[test]
+    fn placeholder_window_is_skipped_like_the_headers() {
+        let now = Utc::now();
+        for secondary in [
+            json!({"used_percent": 0, "limit_window_seconds": 0, "reset_after_seconds": 0}),
+            json!({"used_percent": 0, "reset_after_seconds": 0}),
+        ] {
+            let v = json!({"rate_limit": {
+                "primary_window": {"used_percent": 37, "limit_window_seconds": 604800, "reset_after_seconds": 400000},
+                "secondary_window": secondary
+            }});
+            let r = parse_openai_usage(&v, now);
+            assert_eq!(bucket(&r, BucketKind::SevenDay).unwrap().used_pct, 37.0);
+            assert!(bucket(&r, BucketKind::FiveHour).is_none());
+            assert_eq!(r.buckets.len(), 1);
+        }
+    }
+
+    #[test]
+    fn windows_up_to_a_day_are_five_hour_and_collisions_keep_the_higher() {
+        let now = Utc::now();
+        // An 8h window is the short window (it was 7d under the old 6h rule).
+        let v = json!({"rate_limit": {
+            "primary_window": {"used_percent": 20, "limit_window_seconds": 28800},
+            "secondary_window": {"used_percent": 50, "limit_window_seconds": 604800}
+        }});
+        let r = parse_openai_usage(&v, now);
+        assert_eq!(bucket(&r, BucketKind::FiveHour).unwrap().used_pct, 20.0);
+        assert_eq!(bucket(&r, BucketKind::SevenDay).unwrap().used_pct, 50.0);
+        // Two weekly windows: the higher one wins, not the first.
+        let v = json!({"rate_limit": {
+            "primary_window": {"used_percent": 20, "limit_window_seconds": 604800},
+            "secondary_window": {"used_percent": 70, "limit_window_seconds": 172800}
+        }});
+        let r = parse_openai_usage(&v, now);
+        assert_eq!(bucket(&r, BucketKind::SevenDay).unwrap().used_pct, 70.0);
+        assert!(bucket(&r, BucketKind::FiveHour).is_none());
+        // An unlabeled window takes the slot the labeled one leaves free.
+        let v = json!({"rate_limit": {
+            "primary_window": {"used_percent": 37, "limit_window_seconds": 604800},
+            "secondary_window": {"used_percent": 5}
+        }});
+        let r = parse_openai_usage(&v, now);
+        assert_eq!(bucket(&r, BucketKind::SevenDay).unwrap().used_pct, 37.0);
+        assert_eq!(bucket(&r, BucketKind::FiveHour).unwrap().used_pct, 5.0);
+    }
+
+    #[test]
+    fn out_of_range_reset_after_seconds_drops_the_reset() {
+        let now = Utc::now();
+        for s in [json!(9.3e18), json!(-9.3e18), json!(9.0e15)] {
+            let v = json!({"rate_limit": {
+                "primary_window": {"used_percent": 10, "limit_window_seconds": 18000, "reset_after_seconds": s}
+            }});
+            let r = parse_openai_usage(&v, now);
+            let five = bucket(&r, BucketKind::FiveHour).unwrap();
+            assert_eq!(five.used_pct, 10.0);
+            assert_eq!(five.resets_at, None, "{s}");
+        }
     }
 
     #[test]
