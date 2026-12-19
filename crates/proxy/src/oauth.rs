@@ -1510,12 +1510,15 @@ mod tests {
 
     #[test]
     fn codex_rejection_reset_is_the_latest_full_window_even_when_dropped() {
-        // Both full in one slot: the dropped window's later reset still counts.
+        // Both full in one slot: the kept window is the higher-use one with the
+        // earlier reset; the dropped window's later reset still ends the lock.
         let h = codex_headers(&[
-            ("primary", "100", Some("10080"), "1000"),
+            ("primary", "101", Some("10080"), "1000"),
             ("secondary", "100", Some("2880"), "900000"),
         ]);
         let rl = parse_codex_headers(&h, codex_now());
+        assert_eq!(rl.five_hour, None);
+        assert_eq!(rl.seven_day, win(101.0, 1000));
         assert_eq!(rl.status.as_deref(), Some("rejected"));
         assert_eq!(rl.reset, at(900000));
         // Both full in different slots: the later reset.
