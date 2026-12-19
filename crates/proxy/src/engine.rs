@@ -2484,12 +2484,21 @@ pub(crate) fn assembled_response(
             ErrorKind::Transient | ErrorKind::Other => "api_error",
             ErrorKind::CreditReservation | ErrorKind::CreditExhausted => "overloaded_error",
         };
-        return error_response(
+        let mut resp = error_response(
             client,
             stream_error_status(*kind),
             ty,
             &format!("upstream error: {message}"),
         );
+        // An invalid request (a content-policy refusal among them) fails the
+        // same way on a retry.
+        if *kind == ErrorKind::Invalid {
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-should-retry"),
+                HeaderValue::from_static("false"),
+            );
+        }
+        return resp;
     }
     assembled_json_response(dialect::assemble_parts(client, model, a))
 }
@@ -4091,7 +4100,9 @@ impl<'a> Engine<'a> {
 
     /// Client response for an upstream `Invalid` rejection. With an HTTP
     /// status the upstream body is relayed; an in-stream error (no status)
-    /// carries only a message, so it becomes a 400 client-dialect error.
+    /// carries only a message, so it becomes a 400 client-dialect error with
+    /// `x-should-retry: false` (the same request fails the same way again,
+    /// as a content-policy refusal does on every account).
     fn invalid_request(
         &self,
         status: Option<StatusCode>,
@@ -4100,12 +4111,19 @@ impl<'a> Engine<'a> {
     ) -> Response {
         match status {
             Some(status) => self.client_error(status, text, upstream),
-            None => error_response(
-                self.client(),
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!("upstream error: {text}"),
-            ),
+            None => {
+                let mut resp = error_response(
+                    self.client(),
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &format!("upstream error: {text}"),
+                );
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static("x-should-retry"),
+                    HeaderValue::from_static("false"),
+                );
+                resp
+            }
         }
     }
 
@@ -4419,8 +4437,11 @@ impl<'a> Engine<'a> {
                     ),
                     Ok(_) => false,
                     // The upstream refused the clamped effort too: the ladder
-                    // it named did not hold up, so report none.
-                    Err((ErrorKind::Invalid, ..)) => {
+                    // it named did not hold up, so report none. Only an HTTP
+                    // refusal says so; an in-stream invalid (no status, e.g. a
+                    // content-policy refusal) is about the request, not the
+                    // efforts, and keeps the ladder like any other failure.
+                    Err((ErrorKind::Invalid, Some(_), ..)) => {
                         self.state
                             .effort_clamp_memo
                             .evict_ladder(&p.id, &target.upstream_model);
@@ -4856,6 +4877,14 @@ impl<'a> Engine<'a> {
                             DISCOVERED_MODEL_NOT_FOUND.to_string()
                         }
                         None => {
+                            // An in-stream refusal (no HTTP status, e.g. a
+                            // content-policy code) is otherwise unlogged here:
+                            // record it as `upstream` `invalid`. No lock,
+                            // strike or failover, the account is fine. HTTP
+                            // 4xx answers keep their existing logging.
+                            if status.is_none() {
+                                self.record_rejection(&target, ErrorKind::Invalid, status, &text);
+                            }
                             self.note_model_not_found(status, &text, &self.plan.model);
                             return Outcome::Client(
                                 self.invalid_request(status, &text, ot.dialect),

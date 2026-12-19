@@ -796,10 +796,11 @@ impl Writer for ChatWriter {
                     None,
                 ));
             }
-            StreamEvent::Error { message, .. } => {
+            StreamEvent::Error { kind, message } => {
+                let ty = super::in_band_error_type(*kind, "upstream_error");
                 out.push(frame(
                     None,
-                    &json!({"error": {"message": message, "type": "upstream_error"}}).to_string(),
+                    &json!({"error": {"message": message, "type": ty}}).to_string(),
                 ));
             }
         }
