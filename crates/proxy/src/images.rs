@@ -83,10 +83,15 @@ fn token(raw: &str) -> Option<String> {
 }
 
 /// The client message and string `code` of an upstream 4xx body: the
-/// envelope's `error.message` (or a string `error`), else the text itself,
-/// capped either way. Never the raw JSON envelope.
+/// envelope's `error.message` (or a string `error`), else a top-level
+/// `message` (each shape also inside a one-element array), else the text
+/// itself; capped either way. The `code` is a string `error.code`.
 fn upstream_client_error(text: &str) -> (String, Option<String>) {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let v = match &v {
+        Value::Array(items) if items.len() == 1 => &items[0],
+        other => other,
+    };
     let e = v.get("error");
     let msg = e
         .and_then(|e| {
@@ -94,6 +99,7 @@ fn upstream_client_error(text: &str) -> (String, Option<String>) {
                 .and_then(Value::as_str)
                 .or_else(|| e.as_str())
         })
+        .or_else(|| v.get("message").and_then(Value::as_str))
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| text.trim());
@@ -592,9 +598,12 @@ fn gemini_tokens(v: &Value) -> Tokens {
         .find_map(|c| c.get("usageMetadata"))
         .map(|u| {
             let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            // Thoughts are billed at the output rate and are disjoint from
+            // candidates (as `dialect::gemini` counts them). Cached prompt
+            // tokens stay in `input`: there is no cache-read price here.
             Tokens {
                 input: g("promptTokenCount"),
-                output: g("candidatesTokenCount"),
+                output: g("candidatesTokenCount").saturating_add(g("thoughtsTokenCount")),
             }
         })
         .unwrap_or_default()
@@ -1413,6 +1422,13 @@ pub async fn handle_images(
                             upstream_error(state, error_caller, &plan.model, &key, None, &msg);
                             return refusal_response("refusal");
                         }
+                        // An aborted turn is a failed one, not the model's
+                        // answer: no cap, and a retry may get past it.
+                        if stream_err.is_none() && stop.as_deref() == Some("cancelled") {
+                            let msg = "harness turn was cancelled before an image".to_string();
+                            upstream_error(state, error_caller, &plan.model, &key, None, &msg);
+                            stream_err = Some(HarnessFailure::Failed(msg));
+                        }
                         // Keep the harness's own error.
                         if let Some(f) = stream_err {
                             retry.note(harness_retry_at(state, acct, &plan.model, &f));
@@ -1468,14 +1484,17 @@ pub async fn handle_images(
         }
         return err(StatusCode::BAD_REQUEST, msg);
     }
+    // Only image-less answers (and skips): retrying will not help. Decided
+    // before the pool's credit breakers are folded in: a provider skipped
+    // for credit (or never reached after the cap) was not tried, and a tried
+    // credit failure already made the request transient.
+    if let Some(resp) = last.no_image_response() {
+        return resp;
+    }
     // Providers skipped by an out-of-credit breaker count too.
     credit.absorb_pool(state, &cfg, &plan);
     if credit.any() {
         return credit.response(ApiDialect::OpenaiChat, &last.msg);
-    }
-    // Only image-less answers (and skips): retrying will not help.
-    if let Some(resp) = last.no_image_response() {
-        return resp;
     }
     let mut resp = err(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -2174,6 +2193,39 @@ mod tests {
     }
 
     #[test]
+    fn gemini_thoughts_are_billed_as_output_and_cache_stays_input() {
+        let v = json!({
+            "candidates": [{"content": {"parts": [{"text": "a cat"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {
+                "promptTokenCount": 1_000,
+                "cachedContentTokenCount": 400,
+                "candidatesTokenCount": 100,
+                "thoughtsTokenCount": 900
+            }
+        });
+        let t = gemini_tokens(&v);
+        assert_eq!(
+            t,
+            Tokens {
+                input: 1_000,
+                output: 1_000
+            }
+        );
+        let pricing = pill_router_core::config::Pricing {
+            input_per_mtok: 2.0,
+            output_per_mtok: 30.0,
+            ..Default::default()
+        };
+        // 1000 × $2/M + (100 + 900) × $30/M.
+        assert!((t.cost(&pricing) - 0.032).abs() < 1e-12);
+        assert_eq!(empty_of(&v).tokens, t);
+        // Saturates rather than wrapping.
+        let v =
+            json!({"usageMetadata": {"candidatesTokenCount": u64::MAX, "thoughtsTokenCount": 5}});
+        assert_eq!(gemini_tokens(&v).output, u64::MAX);
+    }
+
+    #[test]
     fn upstream_client_errors_lose_their_envelope() {
         assert_eq!(
             upstream_client_error(
@@ -2193,6 +2245,44 @@ mod tests {
         assert_eq!(
             upstream_client_error(r#"{"error":"nope"}"#),
             ("nope".to_string(), None)
+        );
+        // A top-level `message`, and every shape inside a one-element array.
+        assert_eq!(
+            upstream_client_error(r#"{"message":" too many images "}"#),
+            ("too many images".to_string(), None)
+        );
+        assert_eq!(
+            upstream_client_error(
+                r#"[{"error":{"code":400,"message":"bad size","status":"INVALID_ARGUMENT"}}]"#
+            ),
+            ("bad size".to_string(), None)
+        );
+        assert_eq!(
+            upstream_client_error(
+                r#"[{"error":{"message":"refused","code":"content_policy_violation"}}]"#
+            ),
+            (
+                "refused".to_string(),
+                Some(CONTENT_POLICY_VIOLATION.to_string())
+            )
+        );
+        assert_eq!(
+            upstream_client_error(r#"[{"error":"nope"}]"#),
+            ("nope".to_string(), None)
+        );
+        assert_eq!(
+            upstream_client_error(r#"[{"message":"slow down"}]"#),
+            ("slow down".to_string(), None)
+        );
+        // Nothing to extract: the text, trimmed (an envelope without a
+        // message, a longer array).
+        assert_eq!(
+            upstream_client_error(r#" {"error":{"code":"x"}} "#),
+            (r#"{"error":{"code":"x"}}"#.to_string(), Some("x".into()))
+        );
+        assert_eq!(
+            upstream_client_error(r#"[{"message":"a"},{"message":"b"}]"#),
+            (r#"[{"message":"a"},{"message":"b"}]"#.to_string(), None)
         );
         let long = "x".repeat(800);
         let (msg, code) = upstream_client_error(&long);

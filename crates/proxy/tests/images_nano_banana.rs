@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 use pill_router_core::AccountConfig;
 use pill_router_core::routing::LockKind;
 use pill_router_proxy::{
-    CanonicalRequest, CanonicalStream, ContentPart, ErrorKind, ExecContext, ExecError, ImageSource,
-    StreamEvent, SubscriptionBackend,
+    CanonicalRequest, CanonicalStream, ContentPart, CreditWarningKind, ErrorKind, ExecContext,
+    ExecError, ImageSource, StreamEvent, SubscriptionBackend,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -268,27 +268,45 @@ async fn only_empty_images_everywhere_is_no_image_generated() {
     ))
     .await;
     let c = spawn(images_upstream(rc.clone(), json!({"data": []}))).await;
-    let h = Harness::new(&three_provider_cfg(&a, &b, &c));
-    let (s, hd, body) = h
-        .post(
-            "/v1/images/generations",
-            json!({"model": MODEL, "prompt": "a cat"}),
-        )
-        .await;
-    assert_eq!(s, 422, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(
-        error_of(&body),
-        json!({
-            "message": "upstream returned no image (empty)",
-            "type": "invalid_request_error",
-            "code": "no_image_generated"
-        })
-    );
-    assert_eq!((ra.count(), rb.count(), rc.count()), (1, 1, 0));
-    assert!(hd.get("retry-after").is_none());
-    for p in ["pa", "pb", "pc"] {
-        assert!(breaker_closed(&h, p, MODEL), "{p}");
+    // One failure would open a breaker: an image-less answer must not be one.
+    let h = Harness::new(&breaker_after_one_failure(&three_provider_cfg(&a, &b, &c)));
+    for round in 1..=2 {
+        let (s, hd, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({"model": MODEL, "prompt": "a cat"}),
+            )
+            .await;
+        assert_eq!(s, 422, "{round}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            error_of(&body),
+            json!({
+                "message": "upstream returned no image (empty)",
+                "type": "invalid_request_error",
+                "code": "no_image_generated"
+            })
+        );
+        // Both rounds reach the same two providers: neither was opened.
+        assert_eq!((ra.count(), rb.count(), rc.count()), (round, round, 0));
+        assert!(hd.get("retry-after").is_none());
+        for p in ["pa", "pb", "pc"] {
+            assert!(breaker_closed(&h, p, MODEL), "{round}: {p}");
+        }
     }
+}
+
+/// `cfg` with every API provider's breaker opening on its first failure.
+/// Each `[[api_providers]]` block must carry a `priority = N` line (N < 10).
+fn breaker_after_one_failure(cfg: &str) -> String {
+    let mut out = cfg.to_string();
+    for n in 0..10 {
+        out = out.replace(
+            &format!("priority = {n}\n"),
+            &format!("priority = {n}\n[api_providers.breaker]\nfailure_threshold = 1\n"),
+        );
+    }
+    assert!(out.contains("failure_threshold = 1"), "{out}");
+    out
 }
 
 #[tokio::test]
@@ -839,6 +857,8 @@ enum Mode {
     StartBusy,
     /// The harness refuses the prompt for policy (text, then `refusal`).
     Refusal,
+    /// The harness turn is aborted (`cancelled`) before any image.
+    Cancelled,
 }
 
 /// `count` distinct PNG images: `img-0`, `img-1`, ... as data.
@@ -959,6 +979,15 @@ impl SubscriptionBackend for MockHarness {
                     reason: "end_turn".into(),
                 }),
             ],
+            Mode::Cancelled => vec![
+                start,
+                Ok(StreamEvent::TextDelta {
+                    text: "Drawing".into(),
+                }),
+                Ok(StreamEvent::Stop {
+                    reason: "cancelled".into(),
+                }),
+            ],
         };
         Ok(futures::stream::iter(evs).boxed())
     }
@@ -1032,7 +1061,12 @@ async fn generate(h: &Harness) -> (u16, Value) {
 
 #[tokio::test]
 async fn subscription_non_quota_errors_fail_over_without_locking() {
-    for mode in [Mode::StreamError, Mode::StreamTransient, Mode::TextOnly] {
+    for mode in [
+        Mode::StreamError,
+        Mode::StreamTransient,
+        Mode::TextOnly,
+        Mode::Cancelled,
+    ] {
         let c = subscription_case(mode).await;
         let (s, out) = generate(&c.h).await;
         assert_eq!(s, 200, "{out}");
@@ -2037,9 +2071,17 @@ async fn subscription_busy_fails_over_without_a_lock_or_an_error_record() {
 async fn all_busy_reports_busy_and_never_hides_a_real_failure() {
     // Every account busy: the busy message is reported, nothing is recorded.
     let h = subscription_only(vec![("ag-1", Mode::StartBusy), ("ag-2", Mode::StartBusy)]);
-    let (s, out) = generate(&h).await;
+    let (s, hd, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a red fox"}),
+        )
+        .await;
+    let out = body_json(&body);
     assert_eq!(s, 503, "{out}");
     assert!(out.to_string().contains("at capacity"), "{out}");
+    // A busy account frees up soon: the busy floor, as chat sends it.
+    assert_eq!(hd["retry-after"], "2", "{hd:?}");
     for id in ["acct:ag-1", "acct:ag-2"] {
         assert_eq!(image_generation_rows(&h, id), 0);
         assert!(h.router.locks().get(id, h.router.now()).is_none());
@@ -2108,8 +2150,19 @@ async fn a_busy_harness_on_images_logs_nothing_but_the_spill() {
     assert_eq!(image_events(&c.h, ActivityEventKind::PaidApiSpill).len(), 1);
 }
 
-/// Gemini (priced per token, with a key) then OpenRouter, as separate tiers.
-fn priced_gemini_then_openrouter_cfg(gem: &str, openrouter: &str) -> String {
+/// Gemini (priced per token, with a key) then OpenRouter, as separate
+/// tiers; `gem_breaker` is Gemini's `[api_providers.breaker]` table (none
+/// when empty).
+fn priced_gemini_then_openrouter_cfg_with(
+    gem: &str,
+    openrouter: &str,
+    gem_breaker: &str,
+) -> String {
+    let gem_breaker = if gem_breaker.is_empty() {
+        String::new()
+    } else {
+        format!("[api_providers.breaker]\n{gem_breaker}")
+    };
     format!(
         r#"
         [[api_providers]]
@@ -2120,6 +2173,7 @@ fn priced_gemini_then_openrouter_cfg(gem: &str, openrouter: &str) -> String {
         input_per_mtok = 2.0
         output_per_mtok = 30.0
         per_image = 0.1
+        {gem_breaker}
         [[api_providers]]
         id = "openrouter"
         dialect = "openai_chat"
@@ -2141,6 +2195,14 @@ const GEM_KEY: &str = "sk-test-gemini-no-image-4242";
 /// Gemini answering `reply` (a valid request), then OpenRouter answering
 /// one image; Gemini has a key.
 async fn gemini_reply_case(reply: Value) -> (Harness, Recorder, Recorder, String) {
+    gemini_reply_case_with(reply, "").await
+}
+
+/// As [`gemini_reply_case`], with `gem_breaker` as Gemini's breaker table.
+async fn gemini_reply_case_with(
+    reply: Value,
+    gem_breaker: &str,
+) -> (Harness, Recorder, Recorder, String) {
     let (gem, or) = (Recorder::default(), Recorder::default());
     let gem_base = spawn(strict_gemini_with(gem.clone(), Arc::default(), reply)).await;
     let or_base = spawn(images_upstream(
@@ -2148,7 +2210,11 @@ async fn gemini_reply_case(reply: Value) -> (Harness, Recorder, Recorder, String
         json!({"created": 1, "data": [{"b64_json": "T1I="}]}),
     ))
     .await;
-    let h = Harness::new(&priced_gemini_then_openrouter_cfg(&gem_base, &or_base));
+    let h = Harness::new(&priced_gemini_then_openrouter_cfg_with(
+        &gem_base,
+        &or_base,
+        gem_breaker,
+    ));
     h.add_key("gem", GEM_KEY);
     (h, gem, or, gem_base)
 }
@@ -2268,17 +2334,21 @@ async fn a_gemini_text_only_stop_fails_over_to_tier_two() {
         "content": {"role": "model", "parts": [{"text": "Here is a description."}]},
         "finishReason": "STOP"
     }]});
-    let (h, gem, or, _) = gemini_reply_case(reply).await;
-    let (s, _, body) = h
-        .post(
-            "/v1/images/generations",
-            json!({"model": MODEL, "prompt": "a cat"}),
-        )
-        .await;
-    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(body_json(&body)["data"][0]["b64_json"], "T1I=");
-    assert_eq!((gem.count(), or.count()), (1, 1));
-    assert!(breaker_closed(&h, "gem", MODEL));
+    let (h, gem, or, _) = gemini_reply_case_with(reply, "failure_threshold = 1").await;
+    for round in 1..=2 {
+        let (s, _, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({"model": MODEL, "prompt": "a cat"}),
+            )
+            .await;
+        assert_eq!(s, 200, "{round}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(body_json(&body)["data"][0]["b64_json"], "T1I=");
+        // A breaker that opens on one failure stays closed: the second
+        // request still reaches Tier 1.
+        assert_eq!((gem.count(), or.count()), (round, round));
+        assert!(breaker_closed(&h, "gem", MODEL), "{round}");
+    }
     let errors = h.db.recent_errors(10).unwrap();
     assert!(
         errors.iter().any(|e| e.target.as_deref() == Some("api:gem")
@@ -2445,4 +2515,152 @@ async fn harness_no_image_twice_stops_at_the_cap() {
     // The third account is never asked.
     assert_eq!(usage_of(&h, "acct:ag-3").0, 0);
     assert_eq!(image_generation_rows(&h, "acct:ag-3"), 0);
+}
+
+#[tokio::test]
+async fn a_credit_skipped_provider_never_turns_no_image_into_a_credit_503() {
+    // Tier 1 answers text only; Tier 2's out-of-credit breaker is open, so
+    // it is never tried. Only a no-image answer was seen: the 422, not the
+    // retryable credit 503 (a retry would only pay Tier 1 again).
+    let reply = json!({"candidates": [{
+        "content": {"role": "model", "parts": [{"text": "Here is a description."}]},
+        "finishReason": "STOP"
+    }]});
+    let (h, gem, or, _) = gemini_reply_case(reply).await;
+    let cfg = h.state.config.current();
+    let p = cfg.api_provider("openrouter").unwrap();
+    let model = p.upstream_model(MODEL);
+    h.state.pool.record_credit_warning(
+        "openrouter",
+        CreditWarningKind::Exhausted,
+        model,
+        "insufficient credit",
+        Some(402),
+    );
+    h.state.pool.trip_credit_breaker(p, model, None);
+    assert!(h.state.pool.credit_signal("openrouter", model).is_some());
+    let (s, hd, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 422, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        error_of(&body),
+        json!({
+            "message": "upstream returned no image (STOP)",
+            "type": "invalid_request_error",
+            "code": "no_image_generated"
+        })
+    );
+    assert!(hd.get("retry-after").is_none(), "{hd:?}");
+    assert!(hd.get("retry-after-ms").is_none(), "{hd:?}");
+    assert_eq!((gem.count(), or.count()), (1, 0));
+}
+
+/// Gemini, then OpenRouter, then a third OpenAI-style provider, as three
+/// tiers.
+fn three_tier_cfg(gem: &str, openrouter: &str, third: &str) -> String {
+    format!(
+        r#"
+        [[api_providers]]
+        id = "gem"
+        dialect = "gemini_native"
+        base_url = "{gem}"
+        [[api_providers]]
+        id = "openrouter"
+        dialect = "openai_chat"
+        base_url = "{openrouter}"
+        model_aliases = {{ "{MODEL}" = "google/{MODEL}" }}
+        [[api_providers]]
+        id = "third"
+        dialect = "openai_chat"
+        base_url = "{third}"
+        [[models]]
+        model = "{MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["gem"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["openrouter"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["third"] }}
+        "#
+    )
+}
+
+#[tokio::test]
+async fn the_no_image_cap_spans_tiers() {
+    // One no-image answer in Tier 1 and one in Tier 2 reach the cap: the
+    // third tier, which would serve an image, is never paid.
+    let (gem, or, third) = (
+        Recorder::default(),
+        Recorder::default(),
+        Recorder::default(),
+    );
+    let gem_base = spawn(strict_gemini_with(
+        gem.clone(),
+        Arc::default(),
+        json!({"candidates": [{
+            "content": {"role": "model", "parts": [{"text": "A cat, described."}]},
+            "finishReason": "STOP"
+        }]}),
+    ))
+    .await;
+    let or_base = spawn(images_upstream(or.clone(), json!({"data": []}))).await;
+    let third_base = spawn(images_upstream(
+        third.clone(),
+        json!({"created": 1, "data": [{"b64_json": "VEhJUkQ="}]}),
+    ))
+    .await;
+    let h = Harness::new(&three_tier_cfg(&gem_base, &or_base, &third_base));
+    let (s, hd, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 422, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(error_of(&body)["code"], "no_image_generated");
+    // The last image-less answer's reason.
+    assert_eq!(
+        error_of(&body)["message"],
+        "upstream returned no image (empty)"
+    );
+    assert!(hd.get("retry-after").is_none(), "{hd:?}");
+    assert_eq!((gem.count(), or.count(), third.count()), (1, 1, 0));
+    for p in ["gem", "openrouter"] {
+        assert!(breaker_closed(&h, p, MODEL), "{p}");
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_harness_turn_is_a_failure_not_a_no_image() {
+    // Two cancelled turns do not reach the no-image cap: the third account
+    // is still asked and serves.
+    let h = subscription_only(vec![
+        ("ag-1", Mode::Cancelled),
+        ("ag-2", Mode::Cancelled),
+        ("ag-3", Mode::Image),
+    ]);
+    let (s, out) = generate(&h).await;
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(out["data"][0]["b64_json"], "UklGRg==");
+    for id in ["acct:ag-1", "acct:ag-2"] {
+        assert_eq!(image_generation_rows(&h, id), 1, "{id}");
+        assert!(h.router.locks().get(id, h.router.now()).is_none(), "{id}");
+    }
+
+    // Nothing else answers: the retryable 503, not the 422.
+    let h = subscription_only(vec![("ag-1", Mode::Cancelled)]);
+    let (s, out) = generate(&h).await;
+    assert_eq!(s, 503, "{out}");
+    assert!(out.to_string().contains("cancelled"), "{out}");
+    assert_ne!(out["error"]["code"], "no_image_generated", "{out}");
+
+    // A cancelled turn after a no-image one: still transient, so 503.
+    let h = subscription_only(vec![("ag-1", Mode::TextOnly), ("ag-2", Mode::Cancelled)]);
+    let (s, out) = generate(&h).await;
+    assert_eq!(s, 503, "{out}");
 }
