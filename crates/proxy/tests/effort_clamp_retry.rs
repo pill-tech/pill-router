@@ -662,3 +662,30 @@ async fn capabilities_keep_a_ladder_through_a_transient_clamp_retry_failure() {
     assert_eq!(h.state.effort_clamp_memo.len(), 1);
     assert_eq!(h.state.effort_clamp_memo.ladders_len(), 1);
 }
+
+#[tokio::test]
+async fn capabilities_keep_a_ladder_through_an_in_stream_refusal_of_the_clamp_retry() {
+    // A refusal by code with no HTTP status (here a 200 error body) is about
+    // the request, not its effort: the ladder it was clamped from holds.
+    let refusal = || {
+        json!({"error": {"code": "cyber_policy",
+            "message": "This content was flagged for possible cybersecurity risk."}})
+    };
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+    assert_eq!(chat(&h, "minimal").await, StatusCode::OK);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    assert_eq!(clamp_events(&h), 1);
+
+    up.fail_effort_with("high", 200, refusal());
+    assert_eq!(chat(&h, "medium").await, StatusCode::BAD_REQUEST);
+    assert_eq!(efforts(&rec), vec!["minimal", "low", "medium", "high"]);
+    assert_eq!(listed_efforts(&h).await, ladder(ALL_BUT_MEDIUM));
+    assert_eq!(h.state.effort_clamp_memo.ladders_len(), 1);
+    // The failed clamp is not kept, and its row still shows.
+    assert_eq!(h.state.effort_clamp_memo.len(), 1);
+    assert_eq!(clamp_events(&h), 2);
+    assert_unpoisoned(&h);
+}

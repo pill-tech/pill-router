@@ -4435,8 +4435,11 @@ impl<'a> Engine<'a> {
                     ),
                     Ok(_) => false,
                     // The upstream refused the clamped effort too: the ladder
-                    // it named did not hold up, so report none.
-                    Err((ErrorKind::Invalid, ..)) => {
+                    // it named did not hold up, so report none. Only an HTTP
+                    // refusal says so; an in-stream invalid (no status, e.g. a
+                    // content-policy refusal) is about the request, not the
+                    // efforts, and keeps the ladder like any other failure.
+                    Err((ErrorKind::Invalid, Some(_), ..)) => {
                         self.state
                             .effort_clamp_memo
                             .evict_ladder(&p.id, &target.upstream_model);
@@ -4860,9 +4863,14 @@ impl<'a> Engine<'a> {
                             DISCOVERED_MODEL_NOT_FOUND.to_string()
                         }
                         None => {
-                            // Recorded as the API path's `reject` does: no
-                            // lock, strike or failover, the account is fine.
-                            self.record_rejection(&target, ErrorKind::Invalid, status, &text);
+                            // An in-stream refusal (no HTTP status, e.g. a
+                            // content-policy code) is otherwise unlogged here:
+                            // record it as `upstream` `invalid`. No lock,
+                            // strike or failover, the account is fine. HTTP
+                            // 4xx answers keep their existing logging.
+                            if status.is_none() {
+                                self.record_rejection(&target, ErrorKind::Invalid, status, &text);
+                            }
                             self.note_model_not_found(status, &text, &self.plan.model);
                             return Outcome::Client(
                                 self.invalid_request(status, &text, ot.dialect),

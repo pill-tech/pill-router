@@ -1910,10 +1910,11 @@ mod tests {
         ] {
             assert_eq!(classify_error_text("cyber_policy", msg), ErrorKind::Invalid);
         }
-        // As the Responses decoder formats it, re-read with a masked id.
+        // As the Responses decoder formats it, re-read with a masked id: the
+        // code alone makes it `Invalid`, whatever kind it arrived as.
         let formatted = format!("cyber_policy: {POLICY_MSG} (gpt-test)");
         assert_eq!(
-            reclassify_stream_error(ErrorKind::Invalid, &formatted, &["gpt-test"]),
+            reclassify_stream_error(ErrorKind::Other, &formatted, &["gpt-test"]),
             ErrorKind::Invalid
         );
     }

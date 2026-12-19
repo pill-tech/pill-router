@@ -616,8 +616,8 @@ async fn refusal_reaches_chat_and_anthropic_clients_when_translated() {
 
 // ------------------------------------------------- content-policy refusals
 
-/// Synthetic message in the shape of the Codex backend's `cyber_policy`
-/// refusal (no real prompt or upstream text).
+/// The vendor's public, generic `cyber_policy` refusal wording (the same for
+/// every request, carrying no prompt text), in the Codex backend's shape.
 const POLICY_MSG: &str = "This content was flagged for possible cybersecurity risk. \
     If this seems wrong, try rephrasing your request.";
 
@@ -629,6 +629,30 @@ fn policy_failed() -> Value {
 /// The upstream refuses the turn before any output.
 fn policy_refusal() -> String {
     sse_body(vec![created(), policy_failed()])
+}
+
+/// The same refusal as a top-level Responses `error` event, before any output.
+fn policy_error_event() -> String {
+    sse_body(vec![
+        created(),
+        json!({"type": "error", "code": "cyber_policy", "message": POLICY_MSG, "param": null}),
+    ])
+}
+
+/// No lock and no strike on the API provider's per-model key
+/// (`api:<provider>:<model>`), and its breaker stays closed.
+fn assert_api_model_unpoisoned(h: &Harness, provider: &str, label: &str) {
+    let now = h.router.now();
+    let key = format!("api:{provider}:{MODEL}");
+    assert!(h.router.locks().get(&key, now).is_none(), "{label}: {key}");
+    let health = h.state.pool.status(&h.state.config.current());
+    let p = health.iter().find(|p| p.id == provider).unwrap();
+    assert_eq!(p.consecutive_failures, 0, "{label}: {provider}");
+    assert_eq!(
+        h.state.pool.breaker_state(provider, MODEL),
+        pill_router_proxy::BreakerState::Closed,
+        "{label}: {provider}"
+    );
 }
 
 /// The upstream streams some text, then refuses the turn.
@@ -740,46 +764,58 @@ async fn codex_content_policy_refusal_is_a_400_on_one_account_without_failover()
 
 #[tokio::test]
 async fn api_content_policy_refusal_is_a_400_without_failover_or_lock() {
-    for stream in [true, false] {
-        let (r1, r2) = (Recorder::default(), Recorder::default());
-        let b1 = upstream(&r1, policy_refusal()).await;
-        let b2 = upstream(&r2, sse_body(custom_tool_call_events())).await;
-        let toml = format!(
-            r#"
-            [[api_providers]]
-            id = "first"
-            dialect = "openai_responses"
-            base_url = "{b1}/v1"
-
-            [[api_providers]]
-            id = "second"
-            dialect = "openai_responses"
-            base_url = "{b2}/v1"
-
-            [[models]]
-            model = "{MODEL}"
-            [[models.tiers]]
-            target = {{ kind = "api_provider_pool", providers = ["first"] }}
-            [[models.tiers]]
-            target = {{ kind = "api_provider_pool", providers = ["second"] }}
-            "#
-        );
-        let h = Harness::new(&toml);
-        h.add_key("first", "sk-test-first-00001");
-        h.add_key("second", "sk-test-second-0001");
-        let mut req = codex_request();
-        req["stream"] = json!(stream);
-        let (status, headers, out) = h.post("/v1/responses", req).await;
-        let label = format!("stream={stream}");
-        assert_policy_400(status.as_u16(), &headers, &out, &label);
-        assert_eq!((r1.count(), r2.count()), (1, 0), "{label}");
-        let now = h.router.now();
-        assert!(h.router.locks().get("api:first", now).is_none(), "{label}");
-        let rows = upstream_rows(&h, "invalid");
-        assert_eq!(rows.len(), 1, "{label}: {rows:?}");
-        assert_eq!(rows[0].provenance, ErrorProvenance::Upstream, "{label}");
-        assert!(upstream_rows(&h, "other").is_empty(), "{label}");
+    // `response.failed` and a top-level `error` event carry the same code.
+    let shapes = [
+        ("response.failed", policy_refusal()),
+        ("error", policy_error_event()),
+    ];
+    for (shape, refusal) in shapes {
+        for stream in [true, false] {
+            api_policy_refusal_case(shape, refusal.clone(), stream).await;
+        }
     }
+}
+
+async fn api_policy_refusal_case(shape: &str, refusal: String, stream: bool) {
+    let (r1, r2) = (Recorder::default(), Recorder::default());
+    let b1 = upstream(&r1, refusal).await;
+    let b2 = upstream(&r2, sse_body(custom_tool_call_events())).await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "first"
+        dialect = "openai_responses"
+        base_url = "{b1}/v1"
+
+        [[api_providers]]
+        id = "second"
+        dialect = "openai_responses"
+        base_url = "{b2}/v1"
+
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["first"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["second"] }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.add_key("first", "sk-test-first-00001");
+    h.add_key("second", "sk-test-second-0001");
+    let mut req = codex_request();
+    req["stream"] = json!(stream);
+    let (status, headers, out) = h.post("/v1/responses", req).await;
+    let label = format!("{shape} stream={stream}");
+    assert_policy_400(status.as_u16(), &headers, &out, &label);
+    assert_eq!((r1.count(), r2.count()), (1, 0), "{label}");
+    let now = h.router.now();
+    assert!(h.router.locks().get("api:first", now).is_none(), "{label}");
+    assert_api_model_unpoisoned(&h, "first", &label);
+    let rows = upstream_rows(&h, "invalid");
+    assert_eq!(rows.len(), 1, "{label}: {rows:?}");
+    assert_eq!(rows[0].provenance, ErrorProvenance::Upstream, "{label}");
+    assert!(upstream_rows(&h, "other").is_empty(), "{label}");
 }
 
 #[tokio::test]
@@ -824,6 +860,7 @@ async fn a_refusal_after_output_is_an_in_band_invalid_request_error() {
         assert_policy_400(status.as_u16(), &headers, &out, path);
     }
     assert!(h.router.locks().get("api:oa", h.router.now()).is_none());
+    assert_api_model_unpoisoned(&h, "oa", "after output");
 }
 
 #[tokio::test]
@@ -855,4 +892,61 @@ async fn other_in_stream_errors_keep_their_502() {
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["error"]["type"], "api_error", "{text}");
     assert_eq!(headers.get("x-should-retry"), None);
+}
+
+#[tokio::test]
+async fn a_translated_refusal_after_output_reaches_a_responses_client_in_band() {
+    // A Chat Completions upstream streams text, then refuses by code.
+    let body = [
+        json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": MODEL,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Sure, "}}]}),
+        json!({"error": {"code": "cyber_policy", "message": POLICY_MSG}}),
+    ]
+    .iter()
+    .map(|v| format!("data: {v}\n\n"))
+    .collect::<String>();
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let body = body.clone();
+                async move {
+                    rec.record(&h, &b);
+                    sse(body)
+                }
+            }
+        }),
+    );
+    let base = spawn(app).await;
+    let h = Harness::new(&format!(
+        r#"
+        [[api_providers]]
+        id = "oc"
+        dialect = "openai_chat"
+        base_url = "{base}/v1"
+
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["oc"] }}
+        "#
+    ));
+    h.add_key("oc", "sk-test-oc-000000001");
+    let req = json!({"model": MODEL, "stream": true, "input": "hi"});
+    let (status, _, out) = h.post("/v1/responses", req).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(status, 200, "{text}");
+    let errs: Vec<Value> = frames(&out)
+        .into_iter()
+        .filter(|(e, _)| e.as_deref() == Some("error"))
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(errs.len(), 1, "{text}");
+    assert_eq!(errs[0]["code"], "invalid_request_error", "{text}");
+    assert_eq!(errs[0]["message"], format!("cyber_policy: {POLICY_MSG}"));
+    assert!(!text.contains("upstream_error"), "{text}");
+    assert_eq!(rec.count(), 1);
+    assert_api_model_unpoisoned(&h, "oc", "responses client");
 }
