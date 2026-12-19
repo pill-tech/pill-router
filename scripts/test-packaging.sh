@@ -166,7 +166,7 @@ grep -q "export PATH=\"$HBIN:\$PATH\"" "$LOG" || fail "PATH hint printed" "$LOG"
 grep -q "cd \"$H/.config/pill-router\"" "$LOG" || fail "next steps cd to the config directory" "$LOG"
 grep -q "# example v9.8.7" "$H/.config/pill-router/pill-router.example.toml" || fail "example config copied" "$LOG"
 [[ ! -e "$H/.config/pill-router/pill-router.toml" ]] || fail "no pill-router.toml created" "$LOG"
-if find "$H/.local/bin" -name '.pill-router.tmp*' | grep -q .; then fail "temp file left behind" "$LOG"; fi
+if [[ -n "$(find "$H/.local/bin" -name '.pill-router.tmp*' -print -quit)" ]]; then fail "temp file left behind" "$LOG"; fi
 [[ "$(stat -c '%a' "$H/.local/bin/pill-router" 2>/dev/null || stat -f '%Lp' "$H/.local/bin/pill-router")" == "755" ]] ||
 	fail "binary mode 0755" "$LOG"
 pass "latest release via redirect, default dir, PATH hint, example config"
@@ -206,7 +206,7 @@ if run_install keep sh "$INSTALL_SH" --version v9.9.0 --dir "$WORK/bin-keep" >"$
 fi
 grep -q "failed to run (existing install left untouched)" "$LOG" || fail "smoke failure reported" "$LOG"
 [[ "$("$WORK/bin-keep/pill-router" version)" == "pill-router 9.8.7" ]] || fail "existing binary kept" "$LOG"
-if find "$WORK/bin-keep" -name '.pill-router.tmp*' | grep -q .; then fail "temp file left behind" "$LOG"; fi
+if [[ -n "$(find "$WORK/bin-keep" -name '.pill-router.tmp*' -print -quit)" ]]; then fail "temp file left behind" "$LOG"; fi
 pass "broken download is smoke-tested before mv and leaves the existing binary intact"
 
 # 3c. Another pill-router earlier on PATH (e.g. Homebrew): a notice names it.
@@ -299,8 +299,8 @@ if grep -q '@[A-Z_]*@' "$FORMULA"; then fail "unreplaced placeholder" "$FORMULA"
 grep -q 'environment_variables PATH: std_service_path_env' "$FORMULA" || fail "service PATH" "$FORMULA"
 grep -q 'unless config.sub!(/^data_dir = ' "$FORMULA" || fail "data_dir rewrite is checked (sub!)" "$FORMULA"
 grep -q 'odie "pill-router.example.toml has no' "$FORMULA" || fail "data_dir rewrite fails loudly" "$FORMULA"
-"$RENDER" --version 9.8.7 --checksums "$SUMS" --repo acme/router-fork | grep -q 'homepage "https://github.com/acme/router-fork"' ||
-	fail "--repo and stdout output"
+fork_formula="$("$RENDER" --version 9.8.7 --checksums "$SUMS" --repo acme/router-fork)" || fail "--repo and stdout output"
+grep -q 'homepage "https://github.com/acme/router-fork"' <<<"$fork_formula" || fail "--repo and stdout output"
 if command -v ruby >/dev/null 2>&1; then
 	ruby -c "$FORMULA" >"$LOG" 2>&1 || fail "ruby -c formula" "$LOG"
 	# The formula's data_dir rewrite must match the shipped example config.
