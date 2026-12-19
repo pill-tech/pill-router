@@ -20,3 +20,13 @@ cmd | head -n 1
 cmd | head
 x=$(cmd | head -1)
 cmd || true | grep -q text
+x=$(cmd | head)
+y=`cmd | head`
+cmd | head; echo done
+cmd | head>out.txt
+cmd | grep -L text
+cmd | grep --files-without-match text
+cmd | egrep -q 'a|b'
+cmd | fgrep -q text
+cmd | head&& echo done
+cmd | \grep -q text

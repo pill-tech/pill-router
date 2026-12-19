@@ -2,19 +2,27 @@
 # Under pipefail, piping a command into grep -q (or head) fails at random: the reader
 # exits early, the command dies of SIGPIPE (141) and the pipeline fails. Capture the
 # output first.
-#   scripts/check-pipefail-readers.sh [FILE...]   scan FILEs (default: every
-#       scripts/*.sh that sets pipefail, plus the workflows, which run bash -eo pipefail)
+#   scripts/check-pipefail-readers.sh [FILE...]   scan FILEs, relative to the current
+#       directory (default: every scripts/*.sh that sets pipefail, plus every workflow:
+#       release.yml runs its steps with bash -eo pipefail; the others are scanned too,
+#       so a later pipefail default cannot slip one in)
 #   scripts/check-pipefail-readers.sh --self-test   check the pattern against
 #       scripts/testdata/pipefail-readers/{bad,good}.txt
 # Exit 0: clean. 1: a hit (or a failed self-test). 2: an error.
 
 set -euo pipefail
+caller="$PWD"
 cd "$(dirname "$0")/.."
 
 # A single `|` or `|&` (not the second bar of `||`), optional `command` / VAR=x
-# prefixes, then `head` or a grep that may stop early: -q/-l/-m in any short-option
-# cluster or position, or --quiet/--silent/--max-count/--files-with-matches.
-PATTERN='(^|[^|])\|&?[[:space:]]*(command[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(head([[:space:]]|$)|grep[[:space:]]([^|;&]*[[:space:]])?-(-quiet|-silent|-max-count|-files-with-matches|[[:alnum:]]*[qlm]))'
+# prefixes, then `head` followed by a non-word character or the end of the line, or
+# a grep, egrep or fgrep (`\grep` too) that may stop early: -q/-l/-L/-m in any
+# short-option cluster or position, or --quiet/--silent/--max-count/
+# --files-with-matches/--files-without-match. Options are read only up to the next
+# `|`, `;`, `&`, `)` or backquote, so the `-eq` of `[ "$(... grep -c x)" -eq 0 ]` is
+# not taken for grep's. This is a line check: it cannot see `sed 1q`, `awk ...exit`,
+# a reader inside `{ ...; }`, or a pipeline split over several lines.
+PATTERN='(^|[^|])\|&?[[:space:]]*(command[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(head([^[:alnum:]_.-]|$)|\\?[ef]?grep[[:space:]]([^|;&)`]*[[:space:]])?-(-quiet|-silent|-max-count|-files-with(out)?-match(es)?|[[:alnum:]]*[qlmL]))'
 
 # matches LINE: 0 match, 1 none; anything else is an error.
 matches() {
@@ -56,7 +64,12 @@ if [[ "${1:-}" == --self-test ]]; then
 fi
 
 if (($# > 0)); then
-	files=("$@")
+	# FILE args are relative to the caller's directory, not the repo root.
+	files=()
+	for f in "$@"; do
+		[[ "$f" == /* ]] || f="$caller/$f"
+		files+=("$f")
+	done
 else
 	rc=0
 	list="$(grep -l -- pipefail scripts/*.sh)" || rc=$?
@@ -65,14 +78,14 @@ else
 		exit 2
 	fi
 	mapfile -t files <<<"$list"
-	files+=(.github/workflows/ci.yml .github/workflows/release.yml)
+	files+=(.github/workflows/*.yml)
 fi
 
 rc=0
-grep -nE -- "$PATTERN" "${files[@]}" || rc=$?
+grep -nHE -- "$PATTERN" "${files[@]}" || rc=$?
 case "$rc" in
 0)
-	echo "::error::pipe into an early-exit reader (grep -q/-l/-m, head) under pipefail (SIGPIPE flake); capture the output first"
+	echo "::error::pipe into an early-exit reader (grep -q/-l/-L/-m, head) under pipefail (SIGPIPE flake); capture the output first"
 	exit 1
 	;;
 1) echo "pipefail readers: ${#files[@]} files clean" ;;

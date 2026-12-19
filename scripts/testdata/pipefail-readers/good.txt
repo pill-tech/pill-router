@@ -12,3 +12,9 @@ cmd | sed 's/^/  /'
 cmd | grep -i text
 cmd | headless --run
 grep -qi 'release not found' view-err.txt
+[ "$(cmd | grep -c x)" -eq 0 ]
+[ "$(cmd | grep -c x)" -lt 2 ]
+n=$(cmd | grep -c x) && test "$n" -le 2
+cmd | headless
+cmd | head-start --now
+cmd | grep text >/dev/null
