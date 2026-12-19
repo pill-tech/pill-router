@@ -555,7 +555,11 @@ pub fn parse_ts_text(s: &str) -> Option<DateTime<Utc>> {
 /// Writes a `lock` / `unlock` ledger row for every lock change on a
 /// subscription account (`acct:<id>` or `acct:<id>:<model>`); other targets
 /// (custom API providers) are skipped, and so is the release of a lock that
-/// had already run out. A failed write is logged, never raised.
+/// had already run out. A per-model change whose model the ledger would
+/// clean on the way in ([`sanitize_field`]: padded, empty, over-long or
+/// scrubbed) is skipped too: its row would name another key, or the whole
+/// account, and be restored as that at the next start. A failed write is
+/// logged, never raised.
 pub struct LedgerLockRecorder {
     db: Database,
     clock: SharedClock,
@@ -584,7 +588,16 @@ impl LockObserver for LedgerLockRecorder {
         };
         // Account ids never hold a `:` (`validate_resource_id`).
         let (account, model) = match rest.split_once(':') {
-            Some((a, m)) => (a, Some(m.to_string())),
+            Some((a, m)) => {
+                if sanitize_field(m).as_deref() != Some(m) {
+                    tracing::debug!(
+                        account = %a,
+                        "usage study: lock row not written, its model would be cleaned"
+                    );
+                    return;
+                }
+                (a, Some(m.to_string()))
+            }
             None => (rest, None),
         };
         let mut e = NewLedgerEntry::new(now, kind, SOURCE_ROUTER, account);
@@ -1620,5 +1633,52 @@ mod tests {
         assert!(reason.starts_with("grant:quota_exhausted"), "{reason}");
         assert!(!reason.contains("a@b.co"), "{reason}");
         assert_eq!(rows[0].entry.lock_until, Some(now + Duration::hours(5)));
+    }
+
+    /// A per-model lock whose model the ledger would clean (trimmed, emptied,
+    /// cut or scrubbed) writes no row: stored, it would name another key or
+    /// the whole account, and be restored as that at the next start.
+    #[test]
+    fn lock_rows_skip_models_the_ledger_would_clean() {
+        use crate::clock::ManualClock;
+        use crate::routing::QuotaLockTable;
+        use std::sync::Arc;
+        let db = Database::open_in_memory().unwrap();
+        let now = t("2026-12-16T10:00:00Z");
+        let clock = Arc::new(ManualClock::new(now));
+        let table = QuotaLockTable::new();
+        table.add_observer(Arc::new(LedgerLockRecorder::new(db.clone(), clock.clone())));
+        let long = "m".repeat(LEDGER_FIELD_MAX + 1);
+        let cleaned = [
+            String::new(),
+            " claude-opus-5-5".to_string(),
+            "claude-opus-5-5 ".to_string(),
+            long,
+            "model-12345678901".to_string(),
+        ];
+        let until = now + Duration::hours(1);
+        for m in &cleaned {
+            let target = format!("acct:a:{m}");
+            table.observe_rejection(&target, LockKind::Hard, now, until, "spent");
+            table.clear(&target);
+        }
+        let rows = db
+            .ledger_entries(None, now - Duration::days(1), now + Duration::days(1))
+            .unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+        // A clean model id, and the account itself, are still written.
+        table.observe_rejection(
+            "acct:a:claude-opus-5-5",
+            LockKind::Hard,
+            now,
+            until,
+            "spent",
+        );
+        table.observe_rejection("acct:a", LockKind::Hard, now, until, "spent");
+        let rows = db
+            .ledger_entries(None, now - Duration::days(1), now + Duration::days(1))
+            .unwrap();
+        let got: Vec<Option<&str>> = rows.iter().map(|r| r.entry.model.as_deref()).collect();
+        assert_eq!(got, [Some("claude-opus-5-5"), None]);
     }
 }
